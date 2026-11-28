@@ -935,6 +935,58 @@ fn find_installed_package_baseline_impl(
     Ok(selected_across_stores)
 }
 
+/// Resolve the virtual-store baseline for a single materialized package directory
+/// (`<store>/v{2,3}/links/<key>/node_modules/<name>`) without walking the project
+/// tree or indexing unrelated link entries.
+pub fn find_v2_baseline_for_package_dir(
+    package_dir: &Path,
+    lpm_root: &lpm_common::LpmRoot,
+) -> Option<InstalledPackageBaseline> {
+    for store_version in [crate::StoreVersion::V2, crate::StoreVersion::V3] {
+        let store_v2 = crate::v2::Store::from_lpm_root_for_version(lpm_root, store_version);
+        if let Err(error) = keep_tiers_private(&store_v2) {
+            tracing::warn!(
+                "not reading installed package baseline from {}: {error}",
+                store_v2.paths().links_root().display()
+            );
+            continue;
+        }
+        let links_root = store_v2.paths().links_root();
+        let Some(link_dir) = link_dir_from_target(package_dir, &links_root) else {
+            continue;
+        };
+        let Ok(meta) = crate::v2::LinkMeta::read_from(&link_dir) else {
+            continue;
+        };
+        let expected_package_dir = link_dir.join("node_modules").join(&meta.name);
+        if !is_real_directory(&expected_package_dir) {
+            continue;
+        }
+        let path_matches = expected_package_dir == package_dir
+            || expected_package_dir
+                .canonicalize()
+                .ok()
+                .zip(package_dir.canonicalize().ok())
+                .is_some_and(|(left, right)| left == right);
+        if !path_matches {
+            continue;
+        }
+        let Ok(pristine_dir) = store_v2.paths().object_dir(&meta.source_sri) else {
+            continue;
+        };
+        if !is_real_directory(&pristine_dir) {
+            continue;
+        }
+        return Some(InstalledPackageBaseline {
+            package_dir: expected_package_dir,
+            pristine_dir,
+            integrity: meta.source_sri,
+            layout: PackageBaselineLayout::V2,
+        });
+    }
+    None
+}
+
 fn is_real_directory(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
@@ -1860,6 +1912,60 @@ mod tests {
             hit_link_dir, expected,
             "find_installed_package_baseline must return the lex-smallest \
              link entry on coord collision, not read_dir order"
+        );
+    }
+
+    #[test]
+    fn find_v2_baseline_for_package_dir_resolves_link_entry_without_project_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(temp.path().join("lpm"));
+        let store = V2Store::from_lpm_root(&lpm_root);
+        let key = std::sync::Arc::new(sample_key("demo-patch-pkg", "1.0.0"));
+        let sri = synthetic_sri(b"direct-v2-baseline/demo");
+        write_object(
+            &store,
+            &sri,
+            &[(
+                "package.json",
+                b"{\"name\":\"demo-patch-pkg\",\"version\":\"1.0.0\"}",
+            )],
+        );
+        let object_dir = store.paths().object_dir(&sri).unwrap();
+        store
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: std::sync::Arc::clone(&key),
+                source_sri: sri.clone(),
+                object_dir: object_dir.clone(),
+                deps: vec![],
+                platform: std::sync::Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+
+        let package_dir = store.paths().link_package_dir(&key);
+        let builds_before = V2BaselineIndex::project_index_builds();
+        let resolved = find_v2_baseline_for_package_dir(&package_dir, &lpm_root)
+            .expect("must resolve direct virtual-store package baseline");
+        assert_eq!(
+            V2BaselineIndex::project_index_builds(),
+            builds_before,
+            "direct lookup must not run V2BaselineIndex::for_project"
+        );
+        assert_eq!(resolved.integrity, sri);
+        assert_eq!(resolved.layout, PackageBaselineLayout::V2);
+        assert_eq!(
+            resolved.pristine_dir.canonicalize().unwrap(),
+            object_dir.canonicalize().unwrap()
+        );
+        assert_eq!(
+            resolved.package_dir.canonicalize().unwrap(),
+            package_dir.canonicalize().unwrap()
+        );
+
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(
+            find_v2_baseline_for_package_dir(&outside, &lpm_root).is_none(),
+            "outside-store directory must not resolve a virtual-store baseline"
         );
     }
 }

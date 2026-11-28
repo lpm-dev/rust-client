@@ -39,7 +39,8 @@ use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use source::{
     collect_source_with_fallback, filter_config_files, json_value_to_config_string,
-    read_lpm_config, resolve_noninteractive_required_config, validate_declared_config_values,
+    read_lpm_config, resolve_noninteractive_required_config_after_validation,
+    validate_declared_config_values,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -182,6 +183,7 @@ fn validate_destination_plan(
 ) -> Result<Vec<PathBuf>, LpmError> {
     let mut identities = HashSet::with_capacity(files.len());
     let mut destinations = Vec::with_capacity(files.len());
+    let mut planned_parents: HashMap<PathBuf, PathBuf> = HashMap::new();
     for (_, destination) in files {
         let removed = preview.is_some_and(|preview| preview.removed(&target_dir.join(destination)));
         let resolved = if removed {
@@ -194,7 +196,26 @@ fn validate_destination_plan(
         } else {
             paths::resolve_safe_dest_validate(target_root_canonical, target_dir, destination)
         }?;
-        let resolved = planned_target_root(&resolved)?;
+        let resolved =
+            if let (Some(parent), Some(file_name)) = (resolved.parent(), resolved.file_name()) {
+                if let Some(cached_parent) = planned_parents.get(parent) {
+                    if resolved.symlink_metadata().is_ok() {
+                        planned_target_root(&resolved)?
+                    } else {
+                        cached_parent.join(file_name)
+                    }
+                } else {
+                    let planned_parent = planned_target_root(parent)?;
+                    planned_parents.insert(parent.to_path_buf(), planned_parent.clone());
+                    if resolved.symlink_metadata().is_ok() {
+                        planned_target_root(&resolved)?
+                    } else {
+                        planned_parent.join(file_name)
+                    }
+                }
+            } else {
+                planned_target_root(&resolved)?
+            };
         validate_source_delivery_namespace(project_root_canonical, &resolved)?;
         let identity = portable_destination_identity(&resolved);
         if !identities.insert(identity) {
@@ -808,6 +829,7 @@ async fn run_locked(
     }
 
     // Config schema interactive prompts.
+    let mut prompted_config = false;
     if let Some(config) = &lpm_config
         && let Some(schema) = config.get("configSchema").and_then(|s| s.as_object())
         && !yes
@@ -818,6 +840,7 @@ async fn run_locked(
             if inline_config.contains_key(key) {
                 continue;
             }
+            prompted_config = true;
 
             let field_type = field
                 .get("type")
@@ -941,11 +964,14 @@ async fn run_locked(
             }
         }
     }
-    if !is_non_interactive && let Some(config) = &lpm_config {
+    if !is_non_interactive
+        && prompted_config
+        && let Some(config) = &lpm_config
+    {
         validate_declared_config_values(config, &mut inline_config)?;
     }
     if is_non_interactive && let Some(config) = &lpm_config {
-        resolve_noninteractive_required_config(config, &mut inline_config)?;
+        resolve_noninteractive_required_config_after_validation(config, &mut inline_config)?;
     }
 
     // Detect ecosystem and determine target.
@@ -1227,49 +1253,63 @@ async fn run_locked(
             },
         )?;
         let mut canonical_parents = HashMap::<PathBuf, PathBuf>::new();
-        let final_dest_paths = validate_destination_plan(
-            &project_root_canonical,
-            &target_root_canonical,
-            &target_dir,
-            &files,
-            None,
-        )?
-        .into_iter()
-        .map(|validated| {
-            let parent = validated.parent().ok_or_else(|| {
-                LpmError::Registry(format!(
-                    "destination '{}' has no parent",
-                    validated.display()
-                ))
-            })?;
-            let parent_canonical = if let Some(canonical) = canonical_parents.get(parent) {
-                canonical.clone()
-            } else {
-                let canonical = prepare_safe_dest_parent_tracked(
-                    parent,
-                    &target_root_canonical,
-                    &mut created_directory_rollback,
-                    |directory| {
-                        created_directories_this_run.insert(
-                            crate::added_sources_state::manifest_path_for_file(
-                                project_dir,
-                                directory,
-                            ),
-                        );
-                    },
-                )?;
-                canonical_parents.insert(parent.to_path_buf(), canonical.clone());
-                canonical
-            };
-            let file_name = validated.file_name().ok_or_else(|| {
-                LpmError::Registry(format!(
-                    "destination '{}' has no file name",
-                    validated.display()
-                ))
-            })?;
-            Ok::<PathBuf, LpmError>(parent_canonical.join(file_name))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        let validated_destinations = if target_root_canonical == target_root_planned {
+            planned_destinations
+        } else {
+            validate_destination_plan(
+                &project_root_canonical,
+                &target_root_canonical,
+                &target_dir,
+                &files,
+                None,
+            )?
+        };
+        let final_dest_paths = validated_destinations
+            .into_iter()
+            .map(|validated| {
+                let parent = validated.parent().ok_or_else(|| {
+                    LpmError::Registry(format!(
+                        "destination '{}' has no parent",
+                        validated.display()
+                    ))
+                })?;
+                let parent_canonical = if let Some(canonical) = canonical_parents.get(parent) {
+                    canonical.clone()
+                } else {
+                    let canonical = prepare_safe_dest_parent_tracked(
+                        parent,
+                        &target_root_canonical,
+                        &mut created_directory_rollback,
+                        |directory| {
+                            created_directories_this_run.insert(
+                                crate::added_sources_state::manifest_path_for_file(
+                                    project_dir,
+                                    directory,
+                                ),
+                            );
+                        },
+                    )?;
+                    canonical_parents.insert(parent.to_path_buf(), canonical.clone());
+                    canonical
+                };
+                let file_name = validated.file_name().ok_or_else(|| {
+                    LpmError::Registry(format!(
+                        "destination '{}' has no file name",
+                        validated.display()
+                    ))
+                })?;
+                let candidate = parent_canonical.join(file_name);
+                if let Ok(meta) = candidate.symlink_metadata()
+                    && lpm_common::is_symlink_or_junction(&meta)
+                {
+                    return Err(LpmError::Registry(format!(
+                        "destination '{}' is a symlink",
+                        candidate.display()
+                    )));
+                }
+                Ok::<PathBuf, LpmError>(candidate)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok::<_, LpmError>((target_root_canonical, final_dest_paths))
     })();
     let (_, final_dest_paths) = match prepared_destinations {
@@ -1680,14 +1720,31 @@ async fn run_locked(
     );
     let mut stale_owned_directories = Vec::new();
     if let Some(previous) = previous_package_record.as_ref() {
-        let mut descendant_owners = HashMap::<PathBuf, String>::new();
-        for (package, record) in &added_sources_state.packages {
-            for ancestor in crate::added_sources_state::tracked_file_ancestor_directories(
-                record.files.keys().map(PathBuf::as_path),
-            ) {
-                descendant_owners
-                    .entry(ancestor)
-                    .or_insert_with(|| package.clone());
+        let candidate_dirs: HashSet<&Path> = previous
+            .created_directories
+            .iter()
+            .filter(|directory| !tracked_ancestors.contains(*directory))
+            .map(PathBuf::as_path)
+            .collect();
+        let mut descendant_owners = HashMap::<PathBuf, String>::with_capacity(candidate_dirs.len());
+        if !candidate_dirs.is_empty() {
+            'packages: for (package, record) in &added_sources_state.packages {
+                for file in record.files.keys() {
+                    let mut parent = file.parent();
+                    while let Some(directory) =
+                        parent.filter(|directory| !directory.as_os_str().is_empty())
+                    {
+                        if candidate_dirs.contains(directory)
+                            && !descendant_owners.contains_key(directory)
+                        {
+                            descendant_owners.insert(directory.to_path_buf(), package.clone());
+                            if descendant_owners.len() == candidate_dirs.len() {
+                                break 'packages;
+                            }
+                        }
+                        parent = directory.parent();
+                    }
+                }
             }
         }
         for directory in &previous.created_directories {

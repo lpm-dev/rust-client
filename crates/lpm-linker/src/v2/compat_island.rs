@@ -253,8 +253,111 @@ pub(super) fn create_project_compatibility_links(
             &entries,
             refresh_package_copies,
             warm_link_keys,
+            None,
         )
     }
+}
+
+pub(super) fn refresh_project_compatibility_links_for_mutations(
+    project_dir: &Path,
+    targets: &[Arc<V2Target>],
+    store: &Store,
+    key_map: &KeyMap,
+    compatibility_bin_names: &[String],
+    mutated_keys: &HashSet<&str>,
+) -> Result<(CompatibilityLinks, bool), LpmError> {
+    let requested_bins = normalize_compatibility_bin_names(compatibility_bin_names);
+    if requested_bins.is_empty() {
+        return Ok((CompatibilityLinks::default(), false));
+    }
+
+    let roots = collect_compatibility_roots_for_bins(targets, store, key_map, &requested_bins);
+    let compatibility_root = project_compatibility_root(project_dir);
+    if roots.is_empty() {
+        if compatibility_root.symlink_metadata().is_ok() {
+            remove_project_compatibility_root(project_dir)?;
+            return Ok((CompatibilityLinks::default(), true));
+        }
+        return Ok((CompatibilityLinks::default(), false));
+    }
+
+    let entries = collect_compatibility_entries(roots, targets, key_map)?;
+    let any_entry_mutated = entries
+        .iter()
+        .any(|entry| mutated_keys.contains(entry.key.dir_name()));
+    if !any_entry_mutated && project_compat_matches_entries(&compatibility_root, &entries) {
+        let mut compatibility_links = CompatibilityLinks::with_capacity(entries.len());
+        for entry in &entries {
+            compatibility_links.insert(
+                &entry.key,
+                compatibility_package_dir(&compatibility_root, &entry.key),
+            );
+        }
+        return Ok((compatibility_links, false));
+    }
+
+    #[cfg(target_os = "macos")]
+    let links = create_project_compatibility_links_store_cached(
+        project_dir,
+        store,
+        key_map,
+        &entries,
+        any_entry_mutated,
+        None,
+    )?;
+    #[cfg(not(target_os = "macos"))]
+    let links = create_project_compatibility_links_in_place(
+        project_dir,
+        store,
+        key_map,
+        &entries,
+        false,
+        None,
+        Some(mutated_keys),
+    )?;
+    Ok((links, true))
+}
+
+fn project_compat_matches_entries(
+    compatibility_root: &Path,
+    entries: &[CompatibilityEntry<'_>],
+) -> bool {
+    let Ok(meta) = compatibility_root.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_dir() || is_symlink_or_junction(&meta) {
+        return false;
+    }
+    let Ok(read_dir) = std::fs::read_dir(compatibility_root) else {
+        return false;
+    };
+    let expected_names: HashSet<&str> = entries.iter().map(|entry| entry.key.dir_name()).collect();
+    let mut actual_count = 0usize;
+    for item in read_dir {
+        let Ok(item) = item else {
+            return false;
+        };
+        let name = item.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        if name.starts_with('.') || name.contains(".tmp.") {
+            continue;
+        }
+        if !expected_names.contains(name) {
+            return false;
+        }
+        actual_count += 1;
+    }
+    if actual_count != expected_names.len() {
+        return false;
+    }
+    entries.iter().all(|entry| {
+        compatibility_entry_reusable(
+            &compatibility_entry_dir(compatibility_root, &entry.key),
+            entry,
+        )
+    })
 }
 
 /// Build the island directly under `compatibility_root`: copy each entry's
@@ -267,9 +370,13 @@ fn build_compat_island_at(
     key_map: &KeyMap,
     refresh_package_copies: bool,
     warm_link_keys: Option<&HashSet<String>>,
+    mutated_keys: Option<&HashSet<&str>>,
 ) -> Result<CompatibilityLinks, LpmError> {
     let is_warm_source =
         |key: &GraphKey| warm_link_keys.is_some_and(|keys| keys.contains(key.dir_name()));
+    let should_refresh_entry = |key: &GraphKey| {
+        refresh_package_copies || mutated_keys.is_some_and(|keys| keys.contains(key.dir_name()))
+    };
     #[cfg(target_os = "macos")]
     {
         let mut compatibility_links = CompatibilityLinks::with_capacity(entries.len());
@@ -278,7 +385,7 @@ fn build_compat_island_at(
                 compatibility_root,
                 entry,
                 store,
-                refresh_package_copies,
+                should_refresh_entry(&entry.key),
                 is_warm_source(&entry.key),
             )?;
             compatibility_links.insert(&entry.key, package_dir);
@@ -323,7 +430,7 @@ fn build_compat_island_at(
                         compatibility_root,
                         entry,
                         store,
-                        refresh_package_copies,
+                        should_refresh_entry(&entry.key),
                         is_warm_source(&entry.key),
                     ) {
                         Ok(package_dir) => local.push((entry.key.as_ref(), package_dir)),
@@ -415,7 +522,7 @@ fn build_compat_island_at(
                     compatibility_root,
                     entry,
                     store,
-                    refresh_package_copies,
+                    should_refresh_entry(&entry.key),
                     is_warm_source(&entry.key),
                 )?;
                 compatibility_links.insert(&entry.key, package_dir);
@@ -447,6 +554,7 @@ fn create_project_compatibility_links_in_place(
     entries: &[CompatibilityEntry<'_>],
     refresh_package_copies: bool,
     warm_link_keys: Option<&HashSet<String>>,
+    mutated_keys: Option<&HashSet<&str>>,
 ) -> Result<CompatibilityLinks, LpmError> {
     let compatibility_root = ensure_project_compatibility_root(project_dir)?;
     let desired: HashSet<String> = entries
@@ -461,6 +569,7 @@ fn create_project_compatibility_links_in_place(
         key_map,
         refresh_package_copies,
         warm_link_keys,
+        mutated_keys,
     )
 }
 
@@ -557,7 +666,7 @@ fn ensure_store_compat_island(
 
     let tmp = create_store_compatibility_tmp_dir(store_island)?;
     let build = (|| -> Result<(), LpmError> {
-        build_compat_island_at(&tmp, entries, store, key_map, true, warm_link_keys)?;
+        build_compat_island_at(&tmp, entries, store, key_map, true, warm_link_keys, None)?;
         // Completion sentinel written last; the atomic rename below only
         // publishes a tmp that reached this point.
         write_store_compat_island_completion(&tmp, entries, store).map_err(|e| {

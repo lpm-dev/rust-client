@@ -245,6 +245,7 @@ pub(super) fn retain_omitted_patch_targets<'a>(
 /// Returns the per-entry [`patch_engine::AppliedPatch`] vector. The
 /// caller threads it into the JSON output and the `.lpm/patch-state.json`
 /// persist step.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_patches_for_install(
     patches: &HashMap<String, PatchedDependencyEntry>,
     patch_records: &lpm_lockfile::LockfilePatches,
@@ -252,34 +253,43 @@ pub(super) fn apply_patches_for_install(
     store: &PackageStore,
     project_dir: &Path,
     omitted_targets: &HashSet<(String, String)>,
-    baseline_index: Option<&lpm_store::V2BaselineIndex>,
+    uses_virtual_store: bool,
+    lpm_root: &lpm_common::LpmRoot,
 ) -> Result<Vec<patch_engine::AppliedPatch>, LpmError> {
     if patches.is_empty() {
         return Ok(Vec::new());
     }
-    let mut by_target: HashMap<(&str, &str), Vec<&MaterializedPackage>> =
-        HashMap::with_capacity(link_result.materialized.len());
-    for location in &link_result.materialized {
-        by_target
-            .entry((&location.name, &location.version))
-            .or_default()
-            .push(location);
-    }
-    let mut results = Vec::with_capacity(patches.len());
     let mut sorted_keys: Vec<&String> = patches.keys().collect();
     sorted_keys.sort();
-
+    let mut parsed_entries = Vec::with_capacity(sorted_keys.len());
     for key in sorted_keys {
-        let entry = &patches[key];
         let target = patch_engine::parse_patch_key(key)?;
-        let record = patch_records.get(key).ok_or_else(|| {
+        parsed_entries.push((key, target));
+    }
+    let declared_targets: HashSet<(&str, &str)> = parsed_entries
+        .iter()
+        .map(|(_, (name, version))| (name.as_str(), version.as_str()))
+        .collect();
+    let mut by_target: HashMap<(&str, &str), Vec<&MaterializedPackage>> =
+        HashMap::with_capacity(declared_targets.len());
+    for location in &link_result.materialized {
+        let coords = (location.name.as_str(), location.version.as_str());
+        if declared_targets.contains(&coords) {
+            by_target.entry(coords).or_default().push(location);
+        }
+    }
+    let mut results = Vec::with_capacity(parsed_entries.len());
+
+    for (key, target) in &parsed_entries {
+        let entry = &patches[*key];
+        let record = patch_records.get(*key).ok_or_else(|| {
             LpmError::Script(format!(
                 "patch {key} has no checksum record; re-run `lpm install` to refresh lpm.lock"
             ))
         })?;
         let artifact = crate::patch_fs::load_patch_artifact(project_dir, &entry.path)?;
         validate_apply_artifact_checksum(key, entry, &artifact, record)?;
-        if omitted_targets.contains(&target) {
+        if omitted_targets.contains(target) {
             continue;
         }
         let (name, version) = target;
@@ -294,21 +304,20 @@ pub(super) fn apply_patches_for_install(
                 entry.original_integrity
             ))
         };
-        let v1_baseline;
-        let baseline = if let Some(index) = baseline_index {
-            let mut baseline = None;
+        let baseline = if uses_virtual_store {
+            let mut resolved = None;
             for location in locations {
-                let candidate = index
-                    .lookup_by_package_dir(&location.destination)
-                    .ok_or_else(drift)?;
+                let candidate =
+                    lpm_store::find_v2_baseline_for_package_dir(&location.destination, lpm_root)
+                        .ok_or_else(drift)?;
                 if candidate.integrity != entry.original_integrity {
                     return Err(drift());
                 }
-                baseline = Some(candidate);
+                resolved = Some(candidate);
             }
-            baseline.ok_or_else(drift)?
+            resolved.ok_or_else(drift)?
         } else {
-            let package_dir = store.package_dir(&name, &version);
+            let package_dir = store.package_dir(name, version);
             let integrity = lpm_store::read_stored_integrity(&package_dir).ok_or_else(drift)?;
             if integrity != entry.original_integrity {
                 return Err(drift());
@@ -320,22 +329,21 @@ pub(super) fn apply_patches_for_install(
                     return Err(drift());
                 }
             }
-            v1_baseline = lpm_store::InstalledPackageBaseline {
+            lpm_store::InstalledPackageBaseline {
                 pristine_dir: package_dir.clone(),
                 package_dir,
                 integrity,
                 layout: lpm_store::PackageBaselineLayout::V1,
-            };
-            &v1_baseline
+            }
         };
         let patch_file = project_dir.join(&artifact.relative_path);
         let applied = patch_engine::apply_patch_bytes_from_baseline(
             locations,
             &patch_file,
             &artifact.bytes,
-            baseline,
-            &name,
-            &version,
+            &baseline,
+            name,
+            version,
         )?;
         tracing::debug!(
             "patch applied: {key} to {} locations",

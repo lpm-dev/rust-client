@@ -1215,14 +1215,31 @@ fn plan_owned_directory_cleanup(
     let removable_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
         removable_files.iter().map(PathBuf::as_path),
     );
-    let mut descendant_owners = HashMap::<PathBuf, String>::new();
-    for (package, candidate) in &remaining_state.packages {
-        for ancestor in crate::added_sources_state::tracked_file_ancestor_directories(
-            candidate.files.keys().map(PathBuf::as_path),
-        ) {
-            descendant_owners
-                .entry(ancestor)
-                .or_insert_with(|| package.clone());
+    let candidate_dirs: HashSet<&Path> = record
+        .created_directories
+        .iter()
+        .filter(|directory| !still_owned.contains(*directory))
+        .map(PathBuf::as_path)
+        .collect();
+    let mut descendant_owners = HashMap::<PathBuf, String>::with_capacity(candidate_dirs.len());
+    if !candidate_dirs.is_empty() {
+        'packages: for (package, candidate) in &remaining_state.packages {
+            for file in candidate.files.keys() {
+                let mut parent = file.parent();
+                while let Some(directory) =
+                    parent.filter(|directory| !directory.as_os_str().is_empty())
+                {
+                    if candidate_dirs.contains(directory)
+                        && !descendant_owners.contains_key(directory)
+                    {
+                        descendant_owners.insert(directory.to_path_buf(), package.clone());
+                        if descendant_owners.len() == candidate_dirs.len() {
+                            break 'packages;
+                        }
+                    }
+                    parent = directory.parent();
+                }
+            }
         }
     }
     let mut directories = Vec::with_capacity(record.created_directories.len());

@@ -654,6 +654,85 @@ pub fn refresh_links_after_package_mutation(
     )
 }
 
+/// Refresh only the project compatibility copies, root symlinks, and `.bin` shims
+/// affected by the mutated link package directories. Returns `Ok(None)` when no
+/// direct package or compatibility entry was affected so callers keep the prior
+/// `.bin` count without re-scanning all direct manifests.
+pub fn refresh_links_after_mutated_packages(
+    project_dir: &Path,
+    plan: &LinkPlanV2,
+    store: &Store,
+    mutated_package_dirs: &HashSet<&Path>,
+) -> Result<Option<usize>, LpmError> {
+    if mutated_package_dirs.is_empty() {
+        return Ok(None);
+    }
+
+    let mut mutated_canonical: Option<HashSet<PathBuf>> = None;
+    let mut mutated_keys: HashSet<&str> = HashSet::with_capacity(mutated_package_dirs.len());
+    let mut any_direct_mutated = false;
+
+    for v2t in &plan.augmented_targets {
+        let Some(key) = plan.key_map.get_for(v2t) else {
+            continue;
+        };
+        let package_dir = store.paths().link_package_dir(key);
+        let matched = mutated_package_dirs.contains(package_dir.as_path()) || {
+            let canonical_set = mutated_canonical.get_or_insert_with(|| {
+                mutated_package_dirs
+                    .iter()
+                    .filter_map(|path| path.canonicalize().ok())
+                    .collect()
+            });
+            package_dir
+                .canonicalize()
+                .ok()
+                .is_some_and(|canonical| canonical_set.contains(&canonical))
+        };
+        if matched {
+            mutated_keys.insert(key.dir_name());
+            if reconcile::is_direct(&v2t.target) {
+                any_direct_mutated = true;
+            }
+        }
+    }
+
+    if mutated_keys.is_empty() {
+        return Ok(None);
+    }
+
+    let (compatibility_links, compat_changed) =
+        compat_island::refresh_project_compatibility_links_for_mutations(
+            project_dir,
+            &plan.augmented_targets,
+            store,
+            &plan.key_map,
+            &plan.compatibility_bin_names,
+            &mutated_keys,
+        )?;
+    if compat_changed {
+        create_root_symlinks(
+            project_dir,
+            &plan.augmented_targets,
+            store,
+            &plan.key_map,
+            &compatibility_links,
+        )?;
+    }
+    if compat_changed || any_direct_mutated {
+        let bin_count = create_bin_links_v2(
+            project_dir,
+            &plan.augmented_targets,
+            store,
+            &plan.key_map,
+            &compatibility_links,
+        )?;
+        Ok(Some(bin_count))
+    } else {
+        Ok(None)
+    }
+}
+
 fn link_v2_finalize_inner(
     project_dir: &Path,
     plan: &LinkPlanV2,

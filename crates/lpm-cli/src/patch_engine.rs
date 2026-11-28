@@ -58,7 +58,7 @@ use lpm_lockfile::{LockedPackage, Lockfile};
 use lpm_store::PackageStore;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{BufReader, Read as _};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Files written by LPM into the store directory itself, NOT part of
@@ -600,24 +600,64 @@ pub fn generate_patch(original_dir: &Path, edited_dir: &Path) -> Result<Generate
     let original_files = walk_files_for_diff(original_dir)?;
     let edited_files = walk_files_for_diff(edited_dir)?;
 
-    // Sorted union of relative paths so the diff is deterministic
-    // regardless of filesystem iteration order.
-    let mut all: Vec<PathBuf> = original_files.union(&edited_files).cloned().collect();
-    all.sort();
-
     let mut diff = String::new();
     let mut files_changed = 0;
     let mut insertions = 0;
     let mut deletions = 0;
     let mut binary_files_differ: Vec<String> = Vec::new();
+    let mut left_buffer = vec![0u8; FILE_COMPARE_BUFFER_BYTES];
+    let mut right_buffer = vec![0u8; FILE_COMPARE_BUFFER_BYTES];
+    let mut orig_path = PathBuf::with_capacity(original_dir.as_os_str().len() + 64);
+    let mut edit_path = PathBuf::with_capacity(edited_dir.as_os_str().len() + 64);
 
-    for rel in &all {
-        let in_orig = original_files.contains(rel);
-        let in_edit = edited_files.contains(rel);
-        let orig_path = original_dir.join(rel);
-        let edit_path = edited_dir.join(rel);
+    let mut orig_idx = 0usize;
+    let mut edit_idx = 0usize;
+    while orig_idx < original_files.len() || edit_idx < edited_files.len() {
+        let (rel, orig_size, edit_size) =
+            match (original_files.get(orig_idx), edited_files.get(edit_idx)) {
+                (Some((o_rel, o_size)), Some((e_rel, e_size))) => match o_rel.cmp(e_rel) {
+                    std::cmp::Ordering::Less => {
+                        orig_idx += 1;
+                        (o_rel.as_path(), Some(*o_size), None)
+                    }
+                    std::cmp::Ordering::Greater => {
+                        edit_idx += 1;
+                        (e_rel.as_path(), None, Some(*e_size))
+                    }
+                    std::cmp::Ordering::Equal => {
+                        orig_idx += 1;
+                        edit_idx += 1;
+                        (o_rel.as_path(), Some(*o_size), Some(*e_size))
+                    }
+                },
+                (Some((o_rel, o_size)), None) => {
+                    orig_idx += 1;
+                    (o_rel.as_path(), Some(*o_size), None)
+                }
+                (None, Some((e_rel, e_size))) => {
+                    edit_idx += 1;
+                    (e_rel.as_path(), None, Some(*e_size))
+                }
+                (None, None) => break,
+            };
+        let in_orig = orig_size.is_some();
+        let in_edit = edit_size.is_some();
+        orig_path.clear();
+        orig_path.push(original_dir);
+        orig_path.push(rel);
+        edit_path.clear();
+        edit_path.push(edited_dir);
+        edit_path.push(rel);
 
-        if in_orig && in_edit && files_equal_streaming(&orig_path, &edit_path)? {
+        if let (Some(o_size), Some(e_size)) = (orig_size, edit_size)
+            && o_size == e_size
+            && files_equal_streaming_known_size(
+                &orig_path,
+                &edit_path,
+                &mut left_buffer,
+                &mut right_buffer,
+            )?
+        {
             continue;
         }
 
@@ -702,15 +742,15 @@ pub fn generate_patch(original_dir: &Path, edited_dir: &Path) -> Result<Generate
     })
 }
 
-fn walk_files_for_diff(root: &Path) -> Result<HashSet<PathBuf>, LpmError> {
+fn walk_files_for_diff(root: &Path) -> Result<Vec<(PathBuf, u64)>, LpmError> {
     walk_files_for_diff_with_limits(root, DIFF_TREE_LIMITS)
 }
 
 fn walk_files_for_diff_with_limits(
     root: &Path,
     limits: DiffTreeLimits,
-) -> Result<HashSet<PathBuf>, LpmError> {
-    let mut out = HashSet::new();
+) -> Result<Vec<(PathBuf, u64)>, LpmError> {
+    let mut out = Vec::new();
     let mut pending = vec![(root.to_path_buf(), 0usize)];
     let mut total_bytes = 0u64;
     while let Some((directory, depth)) = pending.pop() {
@@ -767,31 +807,37 @@ fn walk_files_for_diff_with_limits(
                     limits.files
                 )));
             }
-            out.insert(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
+            out.push((path.strip_prefix(root).unwrap_or(&path).to_path_buf(), size));
         }
     }
+    out.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     Ok(out)
 }
 
-fn files_equal_streaming(left: &Path, right: &Path) -> Result<bool, LpmError> {
-    let left_metadata = std::fs::metadata(left).map_err(LpmError::Io)?;
-    let right_metadata = std::fs::metadata(right).map_err(LpmError::Io)?;
-    if left_metadata.len() != right_metadata.len() {
-        return Ok(false);
+fn read_full_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
-    let mut left = BufReader::with_capacity(
-        FILE_COMPARE_BUFFER_BYTES,
-        std::fs::File::open(left).map_err(LpmError::Io)?,
-    );
-    let mut right = BufReader::with_capacity(
-        FILE_COMPARE_BUFFER_BYTES,
-        std::fs::File::open(right).map_err(LpmError::Io)?,
-    );
-    let mut left_buffer = [0u8; FILE_COMPARE_BUFFER_BYTES];
-    let mut right_buffer = [0u8; FILE_COMPARE_BUFFER_BYTES];
+    Ok(filled)
+}
+
+fn files_equal_streaming_known_size(
+    left: &Path,
+    right: &Path,
+    left_buffer: &mut [u8],
+    right_buffer: &mut [u8],
+) -> Result<bool, LpmError> {
+    let mut left = std::fs::File::open(left).map_err(LpmError::Io)?;
+    let mut right = std::fs::File::open(right).map_err(LpmError::Io)?;
     loop {
-        let left_read = left.read(&mut left_buffer).map_err(LpmError::Io)?;
-        let right_read = right.read(&mut right_buffer).map_err(LpmError::Io)?;
+        let left_read = read_full_chunk(&mut left, left_buffer).map_err(LpmError::Io)?;
+        let right_read = read_full_chunk(&mut right, right_buffer).map_err(LpmError::Io)?;
         if left_read != right_read || left_buffer[..left_read] != right_buffer[..right_read] {
             return Ok(false);
         }
@@ -3716,5 +3762,43 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err}").contains("unreadable"));
+    }
+
+    #[test]
+    fn generate_patch_merges_sorted_trees_for_added_deleted_unchanged_and_same_size_edits() {
+        let orig = tempfile::tempdir().unwrap();
+        let edit = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(orig.path().join("lib")).unwrap();
+        std::fs::create_dir_all(edit.path().join("lib")).unwrap();
+
+        std::fs::write(orig.path().join("unchanged.js"), "const x = 1;\n").unwrap();
+        std::fs::write(edit.path().join("unchanged.js"), "const x = 1;\n").unwrap();
+
+        // Same byte length, different content — must still be detected.
+        std::fs::write(orig.path().join("same-size.js"), "export const v = 1;\n").unwrap();
+        std::fs::write(edit.path().join("same-size.js"), "export const v = 2;\n").unwrap();
+
+        // Different byte length — skips streaming compare directly.
+        std::fs::write(orig.path().join("lib/grow.js"), "a\n").unwrap();
+        std::fs::write(edit.path().join("lib/grow.js"), "a\nb\nc\n").unwrap();
+
+        std::fs::write(orig.path().join("removed.js"), "bye\n").unwrap();
+        std::fs::write(edit.path().join("added.js"), "hi\n").unwrap();
+
+        let generated = generate_patch(orig.path(), edit.path()).unwrap();
+        assert_eq!(generated.files_changed, 4);
+        assert!(generated.diff.contains("--- /dev/null\n+++ b/added.js"));
+        assert!(
+            generated
+                .diff
+                .contains("--- a/lib/grow.js\n+++ b/lib/grow.js")
+        );
+        assert!(generated.diff.contains("--- a/removed.js\n+++ /dev/null"));
+        assert!(
+            generated
+                .diff
+                .contains("--- a/same-size.js\n+++ b/same-size.js")
+        );
+        assert!(!generated.diff.contains("unchanged.js"));
     }
 }
