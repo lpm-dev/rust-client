@@ -864,6 +864,58 @@ where
         .await
 }
 
+/// Captured workspace-lockfile task-local state so spawned multi-member worker
+/// tasks inherit the active transaction/importer scope without re-acquiring
+/// `.install.lock`.
+pub(super) struct SpawnedMemberScope {
+    target: Option<(Arc<WorkspaceLockfileCoordinator>, Arc<str>)>,
+    project_install_root: Option<PathBuf>,
+}
+
+pub(super) fn capture_spawned_member_scope(
+    project_dir: &Path,
+) -> Result<SpawnedMemberScope, LpmError> {
+    let target = if let Ok((coordinator, importer)) = ACTIVE_TARGET
+        .try_with(|target| (Arc::clone(&target.coordinator), Arc::clone(&target.importer)))
+    {
+        Some((coordinator, importer))
+    } else if let Ok((root, coordinator)) = ACTIVE_TRANSACTION.try_with(|transaction| {
+        (
+            transaction.root.clone(),
+            Arc::clone(&transaction.coordinator),
+        )
+    }) {
+        let importer = importer_key(&root, project_dir)?;
+        Some((coordinator, Arc::<str>::from(importer)))
+    } else {
+        None
+    };
+    let project_install_root = ACTIVE_PROJECT_INSTALL_ROOT.try_with(Clone::clone).ok();
+    Ok(SpawnedMemberScope {
+        target,
+        project_install_root,
+    })
+}
+
+pub(super) async fn with_spawned_member_scope<F, T>(
+    scope_ctx: SpawnedMemberScope,
+    future: F,
+) -> T
+where
+    F: Future<Output = T>,
+{
+    let inner = async move {
+        match scope_ctx.target {
+            Some((coordinator, importer)) => scope(coordinator, importer, future).await,
+            None => future.await,
+        }
+    };
+    match scope_ctx.project_install_root {
+        Some(root) => ACTIVE_PROJECT_INSTALL_ROOT.scope(root, inner).await,
+        None => inner.await,
+    }
+}
+
 pub(crate) async fn scope_member_install<F, T>(project_dir: &Path, future: F) -> Result<T, LpmError>
 where
     F: Future<Output = Result<T, LpmError>>,

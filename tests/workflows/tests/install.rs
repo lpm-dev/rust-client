@@ -19700,3 +19700,236 @@ async fn filtered_add_installs_multiple_members_and_reuses_unchanged_subgraphs()
         "shared metadata memory/fact cache must deduplicate added-shared metadata fetches across 3 members; got {added_metadata_requests}"
     );
 }
+
+#[tokio::test]
+async fn install_incremental_preserves_unmet_required_peer_warnings_when_auto_install_peers_disabled()
+{
+    let mock = MockRegistry::start().await;
+    let consumer_tarball = {
+        use std::io::Write as _;
+        let mut builder = tar::Builder::new(Vec::new());
+        let manifest = br#"{
+  "name": "required-peer-consumer",
+  "version": "1.0.0",
+  "main": "index.js",
+  "peerDependencies": { "missing-peer": "^1.0.0" }
+}"#;
+        let mut header = tar::Header::new_gnu();
+        header.set_path("package/package.json").unwrap();
+        header.set_size(manifest.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, &manifest[..]).unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    };
+    let consumer_meta = mock
+        .mount_package_manifest_routes(
+            "required-peer-consumer",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({
+                    "peerDependencies": { "missing-peer": "^1.0.0" }
+                }),
+                Some(consumer_tarball),
+            )],
+        )
+        .await;
+    let leaf_meta = mock
+        .mount_package_manifest_routes(
+            "unrelated-leaf",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({}),
+                Some(make_tarball("unrelated-leaf", "1.0.0")),
+            )],
+        )
+        .await;
+    mock.with_batch_metadata(vec![consumer_meta, leaf_meta])
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "unmet-peer-incremental-test",
+  "version": "1.0.0",
+  "lpm": { "autoInstallPeers": false },
+  "dependencies": {
+    "required-peer-consumer": "^1.0.0"
+  }
+}"#,
+    );
+
+    let initial = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills", "--json"])
+        .output()
+        .expect("initial install");
+    assert!(
+        initial.status.success(),
+        "initial install failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&initial.stdout),
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    let initial_json: serde_json::Value =
+        serde_json::from_slice(&initial.stdout).expect("parse initial json");
+    assert!(
+        initial_json["peer_issues"]["missing"]
+            .as_array()
+            .is_some_and(|issues| issues.iter().any(|issue| issue["peer"] == "missing-peer")),
+        "initial install must report unmet missing-peer warning: {initial_json}"
+    );
+
+    let after_add = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "unrelated-leaf",
+            "--no-security-summary",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .expect("install unrelated-leaf");
+    assert!(
+        after_add.status.success(),
+        "install unrelated-leaf failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&after_add.stdout),
+        String::from_utf8_lossy(&after_add.stderr)
+    );
+    let after_json: serde_json::Value =
+        serde_json::from_slice(&after_add.stdout).expect("parse after json");
+    assert!(
+        after_json["peer_issues"]["missing"]
+            .as_array()
+            .is_some_and(|issues| issues.iter().any(|issue| issue["peer"] == "missing-peer")),
+        "installing an unrelated dependency must preserve pre-existing unmet peer warnings: {after_json}"
+    );
+}
+
+#[tokio::test]
+async fn install_incremental_restores_missing_platform_optional_dependency_from_cross_platform_lockfile()
+{
+    let mock = MockRegistry::start().await;
+    let current_os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+
+    let parent_tarball = {
+        use std::io::Write as _;
+        let mut builder = tar::Builder::new(Vec::new());
+        let manifest = br#"{
+  "name": "platform-parent",
+  "version": "1.0.0",
+  "main": "index.js",
+  "optionalDependencies": { "host-native-bin": "1.0.0" }
+}"#;
+        let mut header = tar::Header::new_gnu();
+        header.set_path("package/package.json").unwrap();
+        header.set_size(manifest.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, &manifest[..]).unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    };
+
+    let parent_meta = mock
+        .mount_package_manifest_routes(
+            "platform-parent",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({
+                    "optionalDependencies": { "host-native-bin": "1.0.0" }
+                }),
+                Some(parent_tarball),
+            )],
+        )
+        .await;
+    let native_meta = mock
+        .mount_package_manifest_routes(
+            "host-native-bin",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({
+                    "os": [current_os]
+                }),
+                Some(make_tarball("host-native-bin", "1.0.0")),
+            )],
+        )
+        .await;
+    let unrelated_meta = mock
+        .mount_package_manifest_routes(
+            "unrelated-pkg",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({}),
+                Some(make_tarball("unrelated-pkg", "1.0.0")),
+            )],
+        )
+        .await;
+    mock.with_batch_metadata(vec![parent_meta, native_meta, unrelated_meta])
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "cross-platform-optional-test",
+  "version": "1.0.0",
+  "dependencies": {
+    "platform-parent": "^1.0.0"
+  }
+}"#,
+    );
+
+    // Seed initial install, then simulate a lockfile authored on a different OS where
+    // `host-native-bin` had been omitted from `platform-parent`'s dependency edges.
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+
+    let lockfile_path = project.path().join("lpm.lock");
+    let mut lockfile =
+        lpm_lockfile::Lockfile::read_from_file(&lockfile_path).expect("read initial lockfile");
+    lockfile.packages.retain(|pkg| pkg.name != "host-native-bin");
+    for pkg in &mut lockfile.packages {
+        if pkg.name == "platform-parent" {
+            pkg.dependencies.clear();
+            pkg.dependency_targets.clear();
+        }
+    }
+    lockfile
+        .write_to_file(&lockfile_path)
+        .expect("write simulated cross-platform lockfile");
+
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "unrelated-pkg", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+
+    let updated =
+        lpm_lockfile::Lockfile::read_from_file(&lockfile_path).expect("read updated lockfile");
+    assert!(
+        updated.packages.iter().any(|pkg| pkg.name == "host-native-bin"),
+        "installing an unrelated package on a compatible host must restore the omitted optional dep"
+    );
+    let parent = updated
+        .packages
+        .iter()
+        .find(|pkg| pkg.name == "platform-parent")
+        .expect("platform-parent present");
+    assert!(
+        parent.dependency_targets.contains_key("host-native-bin"),
+        "platform-parent lockfile edge to host-native-bin must be restored"
+    );
+}

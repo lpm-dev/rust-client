@@ -668,27 +668,44 @@ pub fn refresh_links_after_mutated_packages(
         return Ok(None);
     }
 
-    let mut mutated_canonical: Option<HashSet<PathBuf>> = None;
+    let links_root = store.paths().links_root();
+    let mut canonical_links_root: Option<PathBuf> = None;
+    let mut mutated_canonical: HashSet<PathBuf> = HashSet::new();
+    for path in mutated_package_dirs {
+        if path.strip_prefix(&links_root).is_err() {
+            if canonical_links_root.is_none() {
+                canonical_links_root = links_root.canonicalize().ok();
+            }
+            if let Ok(canonical) = path.canonicalize() {
+                mutated_canonical.insert(canonical);
+            }
+        }
+    }
+
     let mut mutated_keys: HashSet<&str> = HashSet::with_capacity(mutated_package_dirs.len());
     let mut any_direct_mutated = false;
+    let mut canonical_scratch = PathBuf::with_capacity(
+        canonical_links_root
+            .as_ref()
+            .map_or(0, |root| root.as_os_str().len() + 96),
+    );
 
     for v2t in &plan.augmented_targets {
         let Some(key) = plan.key_map.get_for(v2t) else {
             continue;
         };
         let package_dir = store.paths().link_package_dir(key);
-        let matched = mutated_package_dirs.contains(package_dir.as_path()) || {
-            let canonical_set = mutated_canonical.get_or_insert_with(|| {
-                mutated_package_dirs
-                    .iter()
-                    .filter_map(|path| path.canonicalize().ok())
-                    .collect()
-            });
-            package_dir
-                .canonicalize()
-                .ok()
-                .is_some_and(|canonical| canonical_set.contains(&canonical))
-        };
+        let matched = mutated_package_dirs.contains(package_dir.as_path())
+            || (!mutated_canonical.is_empty()
+                && canonical_links_root.as_ref().is_some_and(|canonical_root| {
+                    let Ok(rel) = package_dir.strip_prefix(&links_root) else {
+                        return false;
+                    };
+                    canonical_scratch.clear();
+                    canonical_scratch.push(canonical_root);
+                    canonical_scratch.push(rel);
+                    mutated_canonical.contains(canonical_scratch.as_path())
+                }));
         if matched {
             mutated_keys.insert(key.dir_name());
             if reconcile::is_direct(&v2t.target) {

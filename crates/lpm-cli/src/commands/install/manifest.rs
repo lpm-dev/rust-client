@@ -2277,9 +2277,10 @@ pub async fn run_install_filtered_add(
                 return Err(e);
             }
 
-            let finalized_flags: Vec<std::sync::atomic::AtomicBool> = (0..staged_manifests.len())
-                .map(|_| std::sync::atomic::AtomicBool::new(false))
-                .collect();
+            let finalized_flags: Vec<Arc<std::sync::atomic::AtomicBool>> =
+                (0..staged_manifests.len())
+                    .map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+                    .collect();
             let all_distinct_roots = {
                 let mut seen = std::collections::HashSet::with_capacity(member_install_roots.len());
                 member_install_roots
@@ -2289,7 +2290,7 @@ pub async fn run_install_filtered_add(
             let concurrency = if staged_manifests.len() > 1 && all_distinct_roots {
                 std::thread::available_parallelism()
                     .map_or(1, std::num::NonZeroUsize::get)
-                    .clamp(1, 6)
+                    .clamp(1, 4)
                     .min(staged_manifests.len())
             } else {
                 1
@@ -2298,8 +2299,6 @@ pub async fn run_install_filtered_add(
             let mut member_direct_versions: Vec<HashMap<String, lpm_semver::Version>> =
                 vec![HashMap::new(); staged_manifests.len()];
             if concurrency > 1 {
-                use futures::{StreamExt as _, TryStreamExt as _};
-
                 let materialization = Arc::new(
                     super::workspace_materialization::WorkspaceMaterializationCoordinator::default(),
                 );
@@ -2310,102 +2309,156 @@ pub async fn run_install_filtered_add(
                         super::workspace_resolution::current_unix_timestamp(),
                     ),
                 );
-                let staged_ref = &staged_manifests;
-                let roots_ref = &member_install_roots;
-                let finalized_ref = &finalized_flags;
-                let target_paths_ref = &target_paths;
-                let route_table_ref = &route_table;
-                let catalog_policy_ref = &catalog_policy;
-                let lpm_root_ref = &lpm_root;
-                let advisor_ref = &advisor_override;
-                let drift_ref = &drift_ignore_policy;
-                let verify_ref = &verify_policy;
+                let staged_arcs: Vec<Arc<StagedManifest>> = staged_manifests
+                    .iter()
+                    .cloned()
+                    .map(Arc::new)
+                    .collect();
+                let target_paths_arc = Arc::new(target_paths.clone());
+                let catalog_policy_arc = Arc::new(catalog_policy.clone());
+                let min_release_age_exclude_arc = Arc::new(min_release_age_exclude.to_vec());
                 let packages_len = packages.len();
 
-                let mut outcomes = super::workspace_materialization::scope(
-                    Arc::clone(&materialization),
-                    futures::stream::iter(0..staged_manifests.len())
-                        .map(|idx| {
-                            let resolution = Arc::clone(&resolution);
-                            async move {
-                                let staged = &staged_ref[idx];
-                                let install_root = &roots_ref[idx];
-                                let mut direct_versions: HashMap<String, lpm_semver::Version> =
-                                    HashMap::new();
-                                let capture = json_output.then(report_capture::new_capture);
-                                let caller_context =
-                                    InstallCallerContext::from(route_table_ref.clone())
-                                        .with_manifest_finalizer(AddManifestFinalizer {
-                                            staged,
-                                            save_flags,
-                                            save_config,
-                                            catalog_policy: catalog_policy_ref,
-                                            cleanup_unused_catalogs: false,
-                                            finalized: &finalized_ref[idx],
-                                        });
-                                let install = run_with_options_with_lpm_root(
-                                    active_client,
-                                    install_root,
-                                    json_output,
-                                    false, // offline
-                                    FrozenLockfileMode::Never,
-                                    force,
-                                    allow_new,
-                                    install_options.strict_integrity,
-                                    no_engine_strict,
-                                    strict_peer_dependencies_override,
-                                    install_options.linker_override,
-                                    lpm_skills_preference,
-                                    install_options.no_security_summary,
-                                    install_options.auto_build,
-                                    Some(target_paths_ref),
-                                    Some(&mut direct_versions),
-                                    Some(packages_len),
-                                    script_policy_override,
-                                    advisor_ref.clone(),
-                                    min_release_age_override,
-                                    min_release_age_exclude,
-                                    drift_ref.clone(),
-                                    verify_ref.clone(),
-                                    omit_policy,
-                                    strict_sandbox,
-                                    no_sandbox,
-                                    verbose,
-                                    audit_after_install,
-                                    timing,
-                                    &[],
-                                    true,
-                                    false,
-                                    Some(caller_context),
-                                    lpm_root_ref.clone(),
-                                );
-                                let scoped = super::workspace_resolution::scope(
-                                    resolution,
-                                    idx,
-                                    async {
-                                        if let Some(capture) = capture.as_ref() {
-                                            report_capture::scope(Arc::clone(capture), install)
-                                                .await
-                                        } else {
-                                            install.await
-                                        }
-                                    },
-                                );
-                                scoped.await?;
-                                let report = capture.as_ref().and_then(report_capture::take);
-                                Ok::<_, LpmError>((idx, report, direct_versions))
+                let mut in_flight = tokio::task::JoinSet::new();
+                let mut outcomes = Vec::with_capacity(staged_manifests.len());
+                let mut next_idx = 0usize;
+                let mut first_err: Option<LpmError> = None;
+
+                while next_idx < staged_arcs.len() || !in_flight.is_empty() {
+                    while first_err.is_none()
+                        && next_idx < staged_arcs.len()
+                        && in_flight.len() < concurrency
+                    {
+                        let idx = next_idx;
+                        next_idx += 1;
+                        let member_client = active_client.clone_with_config();
+                        let staged = Arc::clone(&staged_arcs[idx]);
+                        let install_root = member_install_roots[idx].clone();
+                        let lockfile_scope =
+                            super::workspace_lockfile::capture_spawned_member_scope(&install_root)?;
+                        let finalized = Arc::clone(&finalized_flags[idx]);
+                        let target_paths_shared = Arc::clone(&target_paths_arc);
+                        let route_table_cloned = route_table.clone();
+                        let catalog_policy_shared = Arc::clone(&catalog_policy_arc);
+                        let lpm_root_cloned = lpm_root.clone();
+                        let advisor_cloned = advisor_override.clone();
+                        let min_release_age_exclude_shared =
+                            Arc::clone(&min_release_age_exclude_arc);
+                        let drift_cloned = drift_ignore_policy.clone();
+                        let verify_cloned = verify_policy.clone();
+                        let materialization_shared = Arc::clone(&materialization);
+                        let resolution_shared = Arc::clone(&resolution);
+
+                        in_flight.spawn(async move {
+                            let mut direct_versions: HashMap<String, lpm_semver::Version> =
+                                HashMap::new();
+                            let capture = json_output.then(report_capture::new_capture);
+                            let caller_context =
+                                InstallCallerContext::from(route_table_cloned)
+                                    .with_manifest_finalizer(AddManifestFinalizer {
+                                        staged: staged.as_ref(),
+                                        save_flags,
+                                        save_config,
+                                        catalog_policy: catalog_policy_shared.as_ref(),
+                                        cleanup_unused_catalogs: false,
+                                        finalized: finalized.as_ref(),
+                                    });
+                            let install = run_with_options_with_lpm_root(
+                                &member_client,
+                                &install_root,
+                                json_output,
+                                false, // offline
+                                FrozenLockfileMode::Never,
+                                force,
+                                allow_new,
+                                install_options.strict_integrity,
+                                no_engine_strict,
+                                strict_peer_dependencies_override,
+                                install_options.linker_override,
+                                lpm_skills_preference,
+                                install_options.no_security_summary,
+                                install_options.auto_build,
+                                Some(target_paths_shared.as_slice()),
+                                Some(&mut direct_versions),
+                                Some(packages_len),
+                                script_policy_override,
+                                advisor_cloned,
+                                min_release_age_override,
+                                min_release_age_exclude_shared.as_slice(),
+                                drift_cloned,
+                                verify_cloned,
+                                omit_policy,
+                                strict_sandbox,
+                                no_sandbox,
+                                verbose,
+                                audit_after_install,
+                                timing,
+                                &[],
+                                true,
+                                false,
+                                Some(caller_context),
+                                lpm_root_cloned,
+                            );
+                            let scoped = super::workspace_lockfile::with_spawned_member_scope(
+                                lockfile_scope,
+                                super::defer_dependency_skills(
+                                    super::workspace_materialization::scope(
+                                        materialization_shared,
+                                        super::workspace_resolution::scope(
+                                            resolution_shared,
+                                            idx,
+                                            async {
+                                                if let Some(capture) = capture.as_ref() {
+                                                    report_capture::scope(
+                                                        Arc::clone(capture),
+                                                        install,
+                                                    )
+                                                    .await
+                                                } else {
+                                                    install.await
+                                                }
+                                            },
+                                        ),
+                                    ),
+                                ),
+                            );
+                            scoped.await?;
+                            let report = capture.as_ref().and_then(report_capture::take);
+                            Ok::<_, LpmError>((idx, report, direct_versions))
+                        });
+                    }
+
+                    if let Some(joined) = in_flight.join_next().await {
+                        match joined {
+                            Ok(Ok(outcome)) => outcomes.push(outcome),
+                            Ok(Err(error)) => {
+                                if first_err.is_none() {
+                                    first_err = Some(error);
+                                    in_flight.abort_all();
+                                }
                             }
-                        })
-                        .buffer_unordered(concurrency)
-                        .try_collect::<Vec<_>>(),
-                )
-                .await?;
+                            Err(join_error) => {
+                                if first_err.is_none() {
+                                    first_err = Some(LpmError::Registry(format!(
+                                        "workspace member install task failed: {join_error}"
+                                    )));
+                                    in_flight.abort_all();
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_millis(250),
                     active_client.flush_pending_cache_writes(),
                 )
                 .await;
+                active_client.clear_metadata_memory_cache();
+
+                if let Some(error) = first_err {
+                    return Err(error);
+                }
 
                 outcomes.sort_unstable_by_key(|(idx, _, _)| *idx);
                 for (idx, report, direct_versions) in outcomes {
@@ -2426,7 +2479,7 @@ pub async fn run_install_filtered_add(
                             save_config,
                             catalog_policy: &catalog_policy,
                             cleanup_unused_catalogs: false,
-                            finalized: &finalized_flags[idx],
+                            finalized: finalized_flags[idx].as_ref(),
                         });
                     let install = run_with_options_with_lpm_root(
                         active_client,

@@ -139,41 +139,35 @@ impl Drop for BuildCacheScratch {
 }
 
 struct ClosurePackageNode {
+    name: String,
+    version: String,
     integrity: Option<String>,
-    canonical_row: String,
+    source: Option<String>,
+    dependencies: Vec<String>,
+    alias_dependencies: Vec<[String; 2]>,
+    peers: Vec<String>,
+    canonical_row: OnceLock<String>,
     patch_key: String,
     instance_edges: Vec<lpm_common::PackageInstanceId>,
     legacy_edges: Vec<(String, String)>,
 }
 
-struct LockfileClosureIndex {
-    nodes: Vec<ClosurePackageNode>,
-    by_instance: HashMap<lpm_common::PackageInstanceId, usize>,
-    by_legacy_coords: HashMap<(String, String), Vec<usize>>,
-    patches: HashMap<String, String>,
-    fallback_full_graph_hash: String,
-}
-
-impl LockfileClosureIndex {
-    fn from_lockfile(lockfile: &lpm_lockfile::Lockfile) -> Self {
-        let mut nodes = Vec::with_capacity(lockfile.packages.len());
-        let mut by_instance = HashMap::with_capacity(lockfile.packages.len());
-        let mut by_legacy_coords: HashMap<(String, String), Vec<usize>> = HashMap::new();
-
-        for package in &lockfile.packages {
-            let mut dependencies = package.dependencies.clone();
+impl ClosurePackageNode {
+    fn canonical_row(&self) -> &str {
+        self.canonical_row.get_or_init(|| {
+            let mut dependencies = self.dependencies.clone();
             dependencies.sort_unstable();
-            let mut aliases = package.alias_dependencies.clone();
+            let mut aliases = self.alias_dependencies.clone();
             aliases.sort_unstable();
-            let mut peers = package.peers.clone();
+            let mut peers = self.peers.clone();
             peers.sort_unstable();
 
-            let canonical_row = format!(
+            format!(
                 "package\0{}\0{}\0{}\0{}\0deps\0{}\0aliases\0{}\0peers\0{}",
-                package.name,
-                package.version,
-                package.integrity.as_deref().unwrap_or(""),
-                package.source.as_deref().unwrap_or(""),
+                self.name,
+                self.version,
+                self.integrity.as_deref().unwrap_or(""),
+                self.source.as_deref().unwrap_or(""),
                 dependencies.join("\0"),
                 aliases
                     .iter()
@@ -181,7 +175,27 @@ impl LockfileClosureIndex {
                     .collect::<Vec<_>>()
                     .join("\0"),
                 peers.join("\0")
-            );
+            )
+        })
+    }
+}
+
+struct LockfileClosureIndex {
+    nodes: Vec<ClosurePackageNode>,
+    by_instance: HashMap<lpm_common::PackageInstanceId, usize>,
+    by_legacy_coords: HashMap<String, Vec<(String, usize)>>,
+    patches: HashMap<String, String>,
+    root_aliases: Vec<(String, String)>,
+    fallback_full_graph_hash: OnceLock<String>,
+}
+
+impl LockfileClosureIndex {
+    fn from_lockfile(lockfile: &lpm_lockfile::Lockfile) -> Self {
+        let mut nodes = Vec::with_capacity(lockfile.packages.len());
+        let mut by_instance = HashMap::with_capacity(lockfile.packages.len());
+        let mut by_legacy_coords: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+
+        for package in &lockfile.packages {
             let mut patch_key =
                 String::with_capacity(package.name.len() + 1 + package.version.len());
             patch_key.push_str(&package.name);
@@ -218,13 +232,19 @@ impl LockfileClosureIndex {
                 by_instance.insert(instance_id, index);
             } else {
                 by_legacy_coords
-                    .entry((package.name.clone(), package.version.clone()))
+                    .entry(package.name.clone())
                     .or_default()
-                    .push(index);
+                    .push((package.version.clone(), index));
             }
             nodes.push(ClosurePackageNode {
+                name: package.name.clone(),
+                version: package.version.clone(),
                 integrity: package.integrity.clone(),
-                canonical_row,
+                source: package.source.clone(),
+                dependencies: package.dependencies.clone(),
+                alias_dependencies: package.alias_dependencies.clone(),
+                peers: package.peers.clone(),
+                canonical_row: OnceLock::new(),
                 patch_key,
                 instance_edges,
                 legacy_edges,
@@ -245,13 +265,54 @@ impl LockfileClosureIndex {
             })
             .collect();
 
+        let root_aliases = lockfile
+            .root_aliases
+            .iter()
+            .map(|(local, target)| (local.clone(), target.clone()))
+            .collect();
+
         Self {
             nodes,
             by_instance,
             by_legacy_coords,
             patches,
-            fallback_full_graph_hash: hash_lockfile_graph(lockfile),
+            root_aliases,
+            fallback_full_graph_hash: OnceLock::new(),
         }
+    }
+
+    fn fallback_full_graph_hash(&self) -> &str {
+        self.fallback_full_graph_hash.get_or_init(|| {
+            let mut rows = Vec::with_capacity(
+                self.nodes.len() + self.patches.len() + self.root_aliases.len() + 1,
+            );
+            rows.push(std::borrow::Cow::Borrowed("graph-schema\0v2"));
+            for node in &self.nodes {
+                rows.push(std::borrow::Cow::Borrowed(node.canonical_row()));
+            }
+            for patch_row in self.patches.values() {
+                rows.push(std::borrow::Cow::Borrowed(patch_row.as_str()));
+            }
+            for (local, target) in &self.root_aliases {
+                rows.push(std::borrow::Cow::Owned(format!(
+                    "root-alias\0{local}\0{target}"
+                )));
+            }
+            rows.sort_unstable();
+            hash_records(rows.iter().map(|row| row.as_bytes()))
+        })
+    }
+
+    fn legacy_indices<'a>(&'a self, name: &str, version: &'a str) -> impl Iterator<Item = usize> + 'a {
+        self.by_legacy_coords
+            .get(name)
+            .into_iter()
+            .flat_map(move |entries| {
+                entries
+                    .iter()
+                    .filter(move |(candidate_version, _)| candidate_version == version)
+                    .map(|&(_, index)| index)
+            })
     }
 
     fn hash_for_package(&self, package: &ScriptablePackage) -> String {
@@ -260,24 +321,26 @@ impl LockfileClosureIndex {
             && let Some(&index) = self.by_instance.get(&instance_id)
         {
             stack.push(index);
-        } else if let Some(indices) = self
-            .by_legacy_coords
-            .get(&(package.name.clone(), package.version.clone()))
-        {
-            let matched = indices
-                .iter()
-                .copied()
-                .filter(|&index| self.nodes[index].integrity == package.integrity)
+        } else {
+            let indices = self
+                .legacy_indices(&package.name, &package.version)
                 .collect::<Vec<_>>();
-            if matched.is_empty() {
-                stack.extend(indices.iter().copied());
-            } else {
-                stack.extend(matched);
+            if !indices.is_empty() {
+                let matched = indices
+                    .iter()
+                    .copied()
+                    .filter(|&index| self.nodes[index].integrity == package.integrity)
+                    .collect::<Vec<_>>();
+                if matched.is_empty() {
+                    stack.extend(indices);
+                } else {
+                    stack.extend(matched);
+                }
             }
         }
 
         if stack.is_empty() {
-            return self.fallback_full_graph_hash.clone();
+            return self.fallback_full_graph_hash().to_owned();
         }
 
         let mut visited = HashSet::new();
@@ -288,7 +351,7 @@ impl LockfileClosureIndex {
                 continue;
             }
             let node = &self.nodes[index];
-            rows.push(node.canonical_row.as_str());
+            rows.push(node.canonical_row());
             if let Some(patch_row) = self.patches.get(&node.patch_key)
                 && included_patches.insert(node.patch_key.as_str())
             {
@@ -301,10 +364,8 @@ impl LockfileClosureIndex {
                     }
                 }
             } else {
-                for edge in &node.legacy_edges {
-                    if let Some(targets) = self.by_legacy_coords.get(edge) {
-                        stack.extend(targets.iter().copied());
-                    }
+                for (edge_name, edge_version) in &node.legacy_edges {
+                    stack.extend(self.legacy_indices(edge_name, edge_version));
                 }
             }
         }
@@ -834,6 +895,7 @@ fn detect_node_runtime(
     })
 }
 
+#[cfg(test)]
 fn hash_lockfile_graph(lockfile: &lpm_lockfile::Lockfile) -> String {
     let mut rows = Vec::with_capacity(lockfile.packages.len() + lockfile.patches.len() + 1);
     rows.push("graph-schema\0v2".to_string());

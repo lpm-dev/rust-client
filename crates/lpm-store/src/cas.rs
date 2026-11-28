@@ -170,19 +170,43 @@ impl PackageStore {
     }
 
     /// File-backed variant of [`Self::store_local_tarball_at_cas_path`] that
-    /// streams extraction from disk without buffering the full archive in memory.
+    /// streams extraction from disk while verifying `integrity_sri` in one pass.
     pub fn store_local_tarball_at_cas_path_from_file(
         &self,
         content_sha256_hex: &str,
         tarball_path: &std::path::Path,
         integrity_sri: &str,
     ) -> Result<PathBuf, LpmError> {
+        let file = std::fs::File::open(tarball_path).map_err(LpmError::Io)?;
+        self.store_local_tarball_at_cas_path_from_file_handle(
+            content_sha256_hex,
+            file,
+            integrity_sri,
+            u64::MAX,
+        )
+    }
+
+    /// Extract a local tarball from an already-open regular file while verifying
+    /// `integrity_sri` over the exact bytes read into extraction in a single pass.
+    pub fn store_local_tarball_at_cas_path_from_file_handle(
+        &self,
+        content_sha256_hex: &str,
+        file: std::fs::File,
+        integrity_sri: &str,
+        max_compressed_size: u64,
+    ) -> Result<PathBuf, LpmError> {
         let dir = self.tarball_local_store_path(content_sha256_hex)?;
         let label = format!(
             "local-tarball:sha256-{}",
             &content_sha256_hex[..16.min(content_sha256_hex.len())]
         );
-        self.store_tarball_from_file_at(dir, &label, tarball_path, integrity_sri)
+        self.store_content_tarball_from_verified_file_handle(
+            dir,
+            &label,
+            file,
+            integrity_sri,
+            max_compressed_size,
+        )
     }
 }
 
@@ -685,6 +709,57 @@ mod tests {
                 .store_local_tarball_at_cas_path("not-a-real-hex", &tarball)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn store_local_tarball_from_file_handle_verifies_single_pass_on_miss_and_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PackageStore::at(dir.path());
+        let valid_tarball = create_test_tarball(&[(
+            "package.json",
+            b"{\"name\":\"v1-local\",\"version\":\"1.0.0\"}",
+        )]);
+        let tampered_tarball = create_test_tarball(&[(
+            "package.json",
+            b"{\"name\":\"v1-tampered\",\"version\":\"1.0.0\"}",
+        )]);
+        let hex = sha256_hex(&valid_tarball);
+        let expected_sri = sha256_sri(&valid_tarball);
+
+        let mut tampered_file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut tampered_file, &tampered_tarball).unwrap();
+        let miss_err = store
+            .store_local_tarball_at_cas_path_from_file_handle(
+                &hex,
+                tampered_file.reopen().unwrap(),
+                &expected_sri,
+                1024 * 1024,
+            )
+            .unwrap_err();
+        assert!(matches!(miss_err, LpmError::IntegrityMismatch { .. }));
+        assert!(!store.has_local_tarball(&hex));
+
+        let mut valid_file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut valid_file, &valid_tarball).unwrap();
+        let stored = store
+            .store_local_tarball_at_cas_path_from_file_handle(
+                &hex,
+                valid_file.reopen().unwrap(),
+                &expected_sri,
+                1024 * 1024,
+            )
+            .unwrap();
+        assert!(stored.join("package.json").exists());
+
+        let hit_err = store
+            .store_local_tarball_at_cas_path_from_file_handle(
+                &hex,
+                tampered_file.reopen().unwrap(),
+                &expected_sri,
+                1024 * 1024,
+            )
+            .unwrap_err();
+        assert!(matches!(hit_err, LpmError::IntegrityMismatch { .. }));
     }
 
     #[test]

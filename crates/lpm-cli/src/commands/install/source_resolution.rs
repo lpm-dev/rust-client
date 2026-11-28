@@ -2134,11 +2134,11 @@ pub(super) fn materialize_local_tarball_streaming(
         if store.has_local_tarball(&content_hash) {
             store.tarball_local_store_path(&content_hash)?
         } else {
-            drop(file);
-            store.store_local_tarball_at_cas_path_from_file(
+            store.store_local_tarball_at_cas_path_from_file_handle(
                 &content_hash,
-                abs_path,
+                file,
                 &integrity_sri,
+                limit,
             )?
         }
     };

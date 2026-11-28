@@ -3524,4 +3524,22 @@ fn refresh_links_after_mutated_packages_skips_untouched_compat_island_and_refres
         "module.exports = 'after';\n",
         "compat island copy must reflect post-patch bytes"
     );
+
+    // Mutating through a canonicalized path whose prefix differs from the raw store path
+    // must still match without per-target canonicalization.
+    std::fs::write(
+        dep_link_dir.join("index.js"),
+        b"module.exports = 'after-canonical';\n",
+    )
+    .unwrap();
+    let canonical_dep_dir = dep_link_dir.canonicalize().unwrap();
+    let canonical_set = HashSet::from([canonical_dep_dir.as_path()]);
+    let refreshed_bins =
+        refresh_links_after_mutated_packages(&project, &plan, &store, &canonical_set).unwrap();
+    assert_eq!(refreshed_bins, Some(1));
+    assert_eq!(
+        std::fs::read_to_string(&compat_dep_file).unwrap(),
+        "module.exports = 'after-canonical';\n",
+        "compat island copy must refresh when matched through canonical path"
+    );
 }

@@ -2502,6 +2502,58 @@ fn extract_object_from_file_rejects_integrity_mismatch_without_publishing_object
 }
 
 #[test]
+fn extract_object_from_file_handle_rejects_tampered_file_even_on_store_hit_and_miss() {
+    use lpm_common::integrity::{HashAlgorithm, Integrity};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let valid_tarball = build_test_tarball(&[(
+        "package.json",
+        b"{\"name\":\"single-pass\",\"version\":\"1.0.0\"}",
+    )]);
+    let other_tarball = build_test_tarball(&[(
+        "package.json",
+        b"{\"name\":\"tampered\",\"version\":\"1.0.0\"}",
+    )]);
+    let expected_sri = Integrity::from_bytes(HashAlgorithm::Sha256, &valid_tarball).to_string();
+
+    // Miss with tampered open file handle must fail with IntegrityMismatch and publish nothing.
+    let mut tampered_file = tempfile::NamedTempFile::new().unwrap();
+    std::io::Write::write_all(&mut tampered_file, &other_tarball).unwrap();
+    let miss_err = store
+        .extract_object_from_file_handle(
+            tampered_file.reopen().unwrap(),
+            &expected_sri,
+            Some(1024 * 1024),
+        )
+        .unwrap_err();
+    assert!(matches!(miss_err, LpmError::IntegrityMismatch { .. }));
+    assert!(!store.paths().object_dir(&expected_sri).unwrap().exists());
+
+    // Valid single-pass extraction populates the store.
+    let mut valid_file = tempfile::NamedTempFile::new().unwrap();
+    std::io::Write::write_all(&mut valid_file, &valid_tarball).unwrap();
+    let (object_dir, _) = store
+        .extract_object_from_file_handle(
+            valid_file.reopen().unwrap(),
+            &expected_sri,
+            Some(1024 * 1024),
+        )
+        .unwrap();
+    assert!(object_dir.join("package.json").exists());
+
+    // Store hit still verifies the open file handle so a mutated local archive fails.
+    let hit_err = store
+        .extract_object_from_file_handle(
+            tampered_file.reopen().unwrap(),
+            &expected_sri,
+            Some(1024 * 1024),
+        )
+        .unwrap_err();
+    assert!(matches!(hit_err, LpmError::IntegrityMismatch { .. }));
+}
+
+#[test]
 fn streamed_object_accepts_declared_integrity_algorithms_and_uses_sha512_identity() {
     use lpm_common::integrity::{HashAlgorithm, Integrity};
 

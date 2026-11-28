@@ -884,7 +884,8 @@ pub(super) async fn run_online_fetch_phase(
                 let verified_local_archives = Arc::clone(&verified_local_archives);
                 async move {
                     tokio::task::spawn_blocking(move || -> Result<(), LpmError> {
-                        let metadata = std::fs::metadata(&archive_path).map_err(LpmError::Io)?;
+                        let file = std::fs::File::open(&archive_path).map_err(LpmError::Io)?;
+                        let metadata = file.metadata().map_err(LpmError::Io)?;
                         if !metadata.is_file() {
                             return Err(LpmError::Io(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
@@ -920,7 +921,11 @@ pub(super) async fn run_online_fetch_phase(
                             {
                                 return Ok(());
                             }
-                            store_v2.extract_object_from_file(&archive_path, &sri)?;
+                            store_v2.extract_object_from_file_handle(
+                                file,
+                                &sri,
+                                Some(MAX_LOCAL_TARBALL_BYTES),
+                            )?;
                         } else {
                             let content_hash = sri_to_sha256_hex(&sri).ok_or_else(|| {
                                 LpmError::Registry(
@@ -930,12 +935,11 @@ pub(super) async fn run_online_fetch_phase(
                             if replay_stamp_matches && store.has_local_tarball(&content_hash) {
                                 return Ok(());
                             }
-                            let integrity = lpm_common::integrity::Integrity::parse(&sri)?;
-                            integrity.verify_file(&archive_path)?;
-                            store.store_local_tarball_at_cas_path_from_file(
+                            store.store_local_tarball_at_cas_path_from_file_handle(
                                 &content_hash,
-                                &archive_path,
+                                file,
                                 &sri,
+                                MAX_LOCAL_TARBALL_BYTES,
                             )?;
                         }
                         Ok(())

@@ -257,6 +257,142 @@ impl PackageStore {
             .map(|(path, _)| path)
     }
 
+    /// Extract a content-keyed tarball from an already-open regular file while
+    /// verifying `expected_sri` over the exact bytes streamed into extraction.
+    pub(crate) fn store_content_tarball_from_verified_file_handle(
+        &self,
+        dir: PathBuf,
+        label: &str,
+        mut file: std::fs::File,
+        expected_sri: &str,
+        max_compressed_size: u64,
+    ) -> Result<PathBuf, LpmError> {
+        use std::io::Seek as _;
+
+        let metadata = file.metadata().map_err(LpmError::Io)?;
+        if !metadata.is_file() {
+            return Err(LpmError::Store(
+                "tarball input must be a regular file".into(),
+            ));
+        }
+        if metadata.len() > max_compressed_size {
+            return Err(LpmError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "file is {} bytes; exceeds local-tarball ceiling of {max_compressed_size} bytes",
+                    metadata.len(),
+                ),
+            )));
+        }
+        file.rewind().map_err(LpmError::Io)?;
+
+        let expected = Integrity::parse(expected_sri)?;
+        let verify_reader = |reader: &dyn StreamingIntegrityReader| -> Result<(), LpmError> {
+            let matches = reader.integrity_matches(&expected).ok_or_else(|| {
+                LpmError::Store("streamed integrity verifier was not initialized".into())
+            })?;
+            if matches {
+                Ok(())
+            } else {
+                let actual = reader.integrity_sri(expected.algorithm).ok_or_else(|| {
+                    LpmError::Store("streamed integrity verifier was not initialized".into())
+                })?;
+                Err(LpmError::IntegrityMismatch {
+                    expected: expected.to_string(),
+                    actual,
+                })
+            }
+        };
+
+        if self.entry_is_published(&dir, label)? {
+            let size_limited =
+                SizeLimitedReader::new(std::io::BufReader::new(file), max_compressed_size);
+            let mut hashing_reader =
+                HashingReader::for_expected_integrity(size_limited, Some(expected_sri))?;
+            std::io::copy(&mut hashing_reader, &mut std::io::sink()).map_err(LpmError::Io)?;
+            verify_reader(&hashing_reader)?;
+            self.backfill_security_cache_if_enabled(&dir, label);
+            tracing::debug!("store hit: {label}");
+            return Ok(dir);
+        }
+
+        let unique_id = std::process::id();
+        let thread_id = format!("{:?}", std::thread::current().id());
+        let tmp_dir = dir.with_extension(format!("tmp.{unique_id}.{thread_id}"));
+        if tmp_dir.exists() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        if let Some(parent) = tmp_dir.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| LpmError::Store(format!("failed to create store dir: {e}")))?;
+        }
+
+        let size_limited =
+            SizeLimitedReader::new(std::io::BufReader::new(file), max_compressed_size);
+        let mut hashing_reader =
+            HashingReader::for_expected_integrity(size_limited, Some(expected_sri))?;
+
+        let source_analysis_enabled = self.security_analysis_policy().is_enabled();
+        let analyzer = std::cell::RefCell::new(lpm_security::behavioral::PackageAnalyzer::new());
+
+        let extract_result = lpm_extractor::extract_tarball_from_reader_with_inspector(
+            &mut hashing_reader,
+            &tmp_dir,
+            |path, size| {
+                source_analysis_enabled
+                    && lpm_security::behavioral::PackageAnalyzer::should_buffer_source(path, size)
+            },
+            |entry| {
+                if !source_analysis_enabled {
+                    return;
+                }
+                analyzer.borrow_mut().note_entry(entry.relative_path);
+                if let Some(bytes) = entry.bytes {
+                    analyzer.borrow_mut().feed(entry.relative_path, bytes);
+                } else {
+                    analyzer.borrow_mut().feed_oversized_source_file(
+                        entry.relative_path,
+                        &tmp_dir.join(entry.relative_path),
+                        entry.size,
+                    );
+                }
+            },
+        );
+
+        if let Err(extract_err) = extract_result {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            if std::io::copy(&mut hashing_reader, &mut std::io::sink()).is_ok() {
+                verify_reader(&hashing_reader)?;
+            }
+            return Err(extract_err);
+        }
+
+        if let Err(e) = std::io::copy(&mut hashing_reader, &mut std::io::sink()) {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(LpmError::Io(e));
+        }
+
+        if let Err(error) = verify_reader(&hashing_reader) {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(error);
+        }
+
+        if let Err(e) = std::fs::write(tmp_dir.join(".integrity"), expected_sri) {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(LpmError::Store(format!("failed to write .integrity: {e}")));
+        }
+
+        if source_analysis_enabled {
+            let analysis = analyzer.into_inner().finalize(&tmp_dir);
+            if let Err(e) = lpm_security::behavioral::write_cached_analysis(&tmp_dir, &analysis) {
+                tracing::warn!("failed to write .lpm-security.json for {label}: {e}");
+            }
+        }
+
+        self.publish_staged(&tmp_dir, &dir, None)?;
+        Ok(dir)
+    }
+
     /// Streaming path: hash + decompress + extract + scan + rename,
     /// all in one pass, no temp file.
     ///

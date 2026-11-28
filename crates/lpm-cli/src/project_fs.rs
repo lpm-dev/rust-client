@@ -140,6 +140,17 @@ fn remove_open_dir_counting_bytes(root: Dir) -> io::Result<u64> {
             };
             let name = entry.file_name();
             let entry_path = Path::new(&name);
+            #[cfg(unix)]
+            if let Ok(file_type) = entry.file_type() {
+                if file_type.is_dir() {
+                    subdirs.push(name);
+                    continue;
+                }
+                if file_type.is_symlink() {
+                    remove_file_or_symlink_clearing_readonly(dir, entry_path, false)?;
+                    continue;
+                }
+            }
             let metadata = match dir.symlink_metadata(entry_path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -198,41 +209,147 @@ fn remove_open_dir_counting_bytes(root: Dir) -> io::Result<u64> {
 }
 
 fn sum_dir_regular_files_bounded(root: &Dir) -> io::Result<u64> {
-    let mut total = 0u64;
-    let mut pending = vec![PathBuf::new()];
-    while let Some(rel) = pending.pop() {
-        let iter = if rel.as_os_str().is_empty() {
-            root.entries()?
-        } else {
-            match root.open_dir_nofollow(&rel) {
-                Ok(dir) => dir.entries()?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            }
-        };
-        for entry in iter {
+    const MAX_SUM_OPEN_DEPTH: usize = 32;
+
+    struct SumFrame {
+        dir: Dir,
+        rel: PathBuf,
+        subdirs: Vec<std::ffi::OsString>,
+    }
+
+    fn scan_regular_file_bytes(dir: &Dir, total: &mut u64) -> io::Result<Vec<std::ffi::OsString>> {
+        let mut subdirs = Vec::new();
+        for entry in dir.entries()? {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            let child_rel = if rel.as_os_str().is_empty() {
-                PathBuf::from(entry.file_name())
-            } else {
-                rel.join(entry.file_name())
-            };
-            let metadata = match root.symlink_metadata(&child_rel) {
+            let name = entry.file_name();
+            let entry_path = Path::new(&name);
+            #[cfg(unix)]
+            if let Ok(file_type) = entry.file_type() {
+                if file_type.is_dir() {
+                    subdirs.push(name);
+                    continue;
+                }
+                if file_type.is_symlink() {
+                    continue;
+                }
+            }
+            let metadata = match dir.symlink_metadata(entry_path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
             if metadata.is_dir() && !is_link(&metadata) {
-                pending.push(child_rel);
+                subdirs.push(name);
             } else if !is_link(&metadata) && metadata.is_file() {
-                total = total.saturating_add(metadata.len());
+                *total = total.saturating_add(metadata.len());
             }
         }
+        Ok(subdirs)
     }
+
+    let mut total = 0u64;
+    let mut overflow_roots: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<SumFrame> = Vec::with_capacity(8);
+
+    let root_subdirs = scan_regular_file_bytes(root, &mut total)?;
+    for child in root_subdirs {
+        match root.open_dir_nofollow(Path::new(&child)) {
+            Ok(dir) => {
+                let subdirs = scan_regular_file_bytes(&dir, &mut total)?;
+                stack.push(SumFrame {
+                    dir,
+                    rel: PathBuf::from(child),
+                    subdirs,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+
+        loop {
+            let depth = stack.len();
+            let Some(frame) = stack.last_mut() else {
+                break;
+            };
+            let Some(child_name) = frame.subdirs.pop() else {
+                stack.pop();
+                continue;
+            };
+            let child_path = Path::new(&child_name);
+            if depth >= MAX_SUM_OPEN_DEPTH {
+                let mut child_rel =
+                    PathBuf::with_capacity(frame.rel.as_os_str().len() + 1 + child_name.len());
+                child_rel.push(&frame.rel);
+                child_rel.push(&child_name);
+                overflow_roots.push(child_rel);
+                continue;
+            }
+            let child_dir = match frame.dir.open_dir_nofollow(child_path) {
+                Ok(dir) => dir,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let subdirs = scan_regular_file_bytes(&child_dir, &mut total)?;
+            let mut child_rel =
+                PathBuf::with_capacity(frame.rel.as_os_str().len() + 1 + child_name.len());
+            child_rel.push(&frame.rel);
+            child_rel.push(&child_name);
+            stack.push(SumFrame {
+                dir: child_dir,
+                rel: child_rel,
+                subdirs,
+            });
+        }
+    }
+
+    while let Some(rel) = overflow_roots.pop() {
+        let dir = match root.open_dir_nofollow(&rel) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let subdirs = scan_regular_file_bytes(&dir, &mut total)?;
+        stack.push(SumFrame { dir, rel, subdirs });
+        loop {
+            let depth = stack.len();
+            let Some(frame) = stack.last_mut() else {
+                break;
+            };
+            let Some(child_name) = frame.subdirs.pop() else {
+                stack.pop();
+                continue;
+            };
+            let child_path = Path::new(&child_name);
+            if depth >= MAX_SUM_OPEN_DEPTH {
+                let mut child_rel =
+                    PathBuf::with_capacity(frame.rel.as_os_str().len() + 1 + child_name.len());
+                child_rel.push(&frame.rel);
+                child_rel.push(&child_name);
+                overflow_roots.push(child_rel);
+                continue;
+            }
+            let child_dir = match frame.dir.open_dir_nofollow(child_path) {
+                Ok(dir) => dir,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let subdirs = scan_regular_file_bytes(&child_dir, &mut total)?;
+            let mut child_rel =
+                PathBuf::with_capacity(frame.rel.as_os_str().len() + 1 + child_name.len());
+            child_rel.push(&frame.rel);
+            child_rel.push(&child_name);
+            stack.push(SumFrame {
+                dir: child_dir,
+                rel: child_rel,
+                subdirs,
+            });
+        }
+    }
+
     Ok(total)
 }
 

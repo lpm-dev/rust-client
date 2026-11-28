@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Clone)]
 pub(super) struct CatalogSavePolicy {
     pub(super) mode: lpm_workspace::CatalogMode,
     pub(super) catalogs: HashMap<String, HashMap<String, String>>,
