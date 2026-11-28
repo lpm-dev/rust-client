@@ -276,6 +276,32 @@ fn workspace_package_link_source(
     Ok(canonical_ancestor.join(pending_tail))
 }
 
+pub(super) fn build_declared_workspace_identities(
+    project_dir: &Path,
+) -> HashSet<(PathBuf, String, String)> {
+    let Ok(Some(workspace)) = crate::workspace_discovery_cache::discover_workspace(project_dir)
+    else {
+        return HashSet::new();
+    };
+    let mut identities = HashSet::with_capacity(workspace.members.len() + 1);
+    for (package, path) in linkable_workspace_packages(&workspace) {
+        let Some(name) = package.name.as_deref() else {
+            continue;
+        };
+        let version = package.version.as_deref().unwrap_or("0.0.0");
+        if let Ok(canonical) = crate::workspace_discovery_cache::canonicalize_cached(path) {
+            identities.insert((canonical, name.to_string(), version.to_string()));
+        }
+        if package.publish_config.directory.is_some()
+            && let Ok(link_source) = workspace_package_link_source(package, path)
+            && let Ok(canonical) = link_source.canonicalize()
+        {
+            identities.insert((canonical, name.to_string(), version.to_string()));
+        }
+    }
+    identities
+}
+
 pub(super) fn is_declared_workspace_package_source(
     project_dir: &Path,
     source_dir: &Path,
@@ -290,17 +316,19 @@ pub(super) fn is_declared_workspace_package_source(
     linkable_workspace_packages(&workspace).any(|(package, path)| {
         package.name.as_deref() == Some(package_name)
             && package.version.as_deref().unwrap_or("0.0.0") == package_version
-            && (path.canonicalize().is_ok_and(|path| path == source_dir)
-                || workspace_package_link_source(package, path)
-                    .and_then(|path| {
-                        path.canonicalize().map_err(|error| {
-                            LpmError::Workspace(format!(
-                                "failed to resolve workspace package source {}: {error}",
-                                path.display()
-                            ))
+            && (crate::workspace_discovery_cache::canonicalize_cached(path)
+                .is_ok_and(|path| path == source_dir)
+                || (package.publish_config.directory.is_some()
+                    && workspace_package_link_source(package, path)
+                        .and_then(|path| {
+                            path.canonicalize().map_err(|error| {
+                                LpmError::Workspace(format!(
+                                    "failed to resolve workspace package source {}: {error}",
+                                    path.display()
+                                ))
+                            })
                         })
-                    })
-                    .is_ok_and(|path| path == source_dir))
+                        .is_ok_and(|path| path == source_dir)))
     })
 }
 

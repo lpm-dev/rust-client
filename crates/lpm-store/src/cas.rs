@@ -168,6 +168,22 @@ impl PackageStore {
         );
         self.store_at_dir(dir, &label, tarball_data, EntryKey::Content)
     }
+
+    /// File-backed variant of [`Self::store_local_tarball_at_cas_path`] that
+    /// streams extraction from disk without buffering the full archive in memory.
+    pub fn store_local_tarball_at_cas_path_from_file(
+        &self,
+        content_sha256_hex: &str,
+        tarball_path: &std::path::Path,
+        integrity_sri: &str,
+    ) -> Result<PathBuf, LpmError> {
+        let dir = self.tarball_local_store_path(content_sha256_hex)?;
+        let label = format!(
+            "local-tarball:sha256-{}",
+            &content_sha256_hex[..16.min(content_sha256_hex.len())]
+        );
+        self.store_tarball_from_file_at(dir, &label, tarball_path, integrity_sri)
+    }
 }
 
 #[cfg(test)]

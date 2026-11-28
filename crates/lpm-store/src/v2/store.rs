@@ -1267,6 +1267,29 @@ impl Store {
         .map(|(object, timings)| (object.path, timings))
     }
 
+    /// Extract a tarball from an already-open regular file whose integrity was
+    /// just computed by the caller on the same file descriptor.
+    pub fn extract_object_from_verified_file(
+        &self,
+        mut file: std::fs::File,
+        verified_sri: &str,
+    ) -> Result<(PathBuf, StageTimings), LpmError> {
+        use std::io::Seek as _;
+
+        if !file.metadata().map_err(LpmError::Io)?.is_file() {
+            return Err(LpmError::Store(
+                "tarball input must be a regular file".into(),
+            ));
+        }
+        file.rewind().map_err(LpmError::Io)?;
+        self.extract_object_from_input_with_policy(
+            verified_sri,
+            TarballInput::File(std::io::BufReader::new(file)),
+            self.object_integrity_policy,
+        )
+        .map(|(object, timings)| (object.path, timings))
+    }
+
     /// Extract a downloaded file-backed tarball and return the fresh object
     /// proof used by same-task link population. The caller must supply the
     /// SHA-512 SRI computed while writing this exact file. The object key is

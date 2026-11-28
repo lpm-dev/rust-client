@@ -550,6 +550,8 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
         &'a std::collections::BTreeMap<String, lpm_lockfile::LockedProvenance>,
     pub(super) trust_no_downgrade: bool,
     pub(super) used_lockfile: bool,
+    pub(super) verified_local_archives: HashMap<PathBuf, (u64, std::time::SystemTime)>,
+    pub(super) fresh_non_registry_materialized: HashSet<String>,
     pub(super) lockfile_peer_context_authoritative: bool,
     pub(super) defer_link_for_peer_validation: bool,
     pub(super) force: bool,
@@ -781,6 +783,8 @@ pub(super) async fn run_online_fetch_phase(
         lockfile_provenance,
         trust_no_downgrade,
         used_lockfile,
+        verified_local_archives,
+        fresh_non_registry_materialized,
         lockfile_peer_context_authoritative,
         defer_link_for_peer_validation,
         force,
@@ -848,6 +852,9 @@ pub(super) async fn run_online_fetch_phase(
     let patch_fingerprints = compute_patch_fingerprints(current_patches, current_lockfile_patches)?;
 
     if used_lockfile {
+        use futures::stream::{self, StreamExt as _, TryStreamExt as _};
+
+        let mut local_archives = Vec::new();
         for package in &packages {
             let Ok(lpm_lockfile::Source::Tarball { url }) = package.source_kind() else {
                 continue;
@@ -856,24 +863,92 @@ pub(super) async fn run_online_fetch_phase(
                 continue;
             };
             validate_local_tarball_raw_path(path).map_err(LpmError::Registry)?;
-            let data =
-                read_local_tarball_bounded(&project_dir.join(path), 500 * 1024 * 1024).await?;
-            let sri = package.integrity.as_deref().ok_or_else(|| {
-                LpmError::Registry(format!(
-                    "local archive {} has no locked integrity",
-                    package.name
-                ))
-            })?;
-            let integrity = lpm_common::integrity::Integrity::parse(sri)?;
-            integrity.verify(&data)?;
-            if let Some(store_v2) = store_v2_handle.as_deref() {
-                store_v2.extract_object(sri, &data)?;
-            } else {
-                let content_hash = sri_to_sha256_hex(sri).ok_or_else(|| {
-                    LpmError::Registry("local archive requires SHA-256 integrity".to_string())
-                })?;
-                store.store_local_tarball_at_cas_path(&content_hash, &data)?;
-            }
+            let sri = package
+                .integrity
+                .as_deref()
+                .ok_or_else(|| {
+                    LpmError::Registry(format!(
+                        "local archive {} has no locked integrity",
+                        package.name
+                    ))
+                })?
+                .to_string();
+            local_archives.push((project_dir.join(path), sri));
+        }
+
+        if !local_archives.is_empty() {
+            let verified_local_archives = Arc::new(verified_local_archives);
+            stream::iter(local_archives.into_iter().map(|(archive_path, sri)| {
+                let store = store.clone();
+                let store_v2 = store_v2_handle.clone();
+                let verified_local_archives = Arc::clone(&verified_local_archives);
+                async move {
+                    tokio::task::spawn_blocking(move || -> Result<(), LpmError> {
+                        let metadata = std::fs::metadata(&archive_path).map_err(LpmError::Io)?;
+                        if !metadata.is_file() {
+                            return Err(LpmError::Io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "local archive {} is not a regular file",
+                                    archive_path.display()
+                                ),
+                            )));
+                        }
+                        if metadata.len() > MAX_LOCAL_TARBALL_BYTES {
+                            return Err(LpmError::Io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "file is {} bytes; exceeds local-tarball ceiling of {} bytes",
+                                    metadata.len(),
+                                    MAX_LOCAL_TARBALL_BYTES
+                                ),
+                            )));
+                        }
+
+                        let replay_stamp_matches = !force
+                            && archive_path
+                                .canonicalize()
+                                .ok()
+                                .and_then(|canonical| verified_local_archives.get(&canonical))
+                                .is_some_and(|&(expected_len, expected_mtime)| {
+                                    metadata.len() == expected_len
+                                        && metadata.modified().ok() == Some(expected_mtime)
+                                });
+
+                        if let Some(store_v2) = store_v2.as_deref() {
+                            if replay_stamp_matches && store_v2.reusable_object_dir(&sri)?.is_some()
+                            {
+                                return Ok(());
+                            }
+                            store_v2.extract_object_from_file(&archive_path, &sri)?;
+                        } else {
+                            let content_hash = sri_to_sha256_hex(&sri).ok_or_else(|| {
+                                LpmError::Registry(
+                                    "local archive requires SHA-256 integrity".to_string(),
+                                )
+                            })?;
+                            if replay_stamp_matches && store.has_local_tarball(&content_hash) {
+                                return Ok(());
+                            }
+                            let integrity = lpm_common::integrity::Integrity::parse(&sri)?;
+                            integrity.verify_file(&archive_path)?;
+                            store.store_local_tarball_at_cas_path_from_file(
+                                &content_hash,
+                                &archive_path,
+                                &sri,
+                            )?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|error| {
+                        LpmError::Registry(format!("local archive verify task panicked: {error}"))
+                    })?
+                }
+            }))
+            .buffer_unordered(8)
+            .try_collect::<Vec<()>>()
+            .await?;
         }
     }
 
@@ -1261,6 +1336,7 @@ pub(super) async fn run_online_fetch_phase(
         // wastes network on every package. Mock-registry workflow tests also
         // expect one tarball request per package.
         let package_key = install_pkg_key(p);
+        let freshly_pre_resolved = fresh_non_registry_materialized.contains(&package_key);
         let pin = p.integrity.as_deref();
         let stored_sri = pin.map(|pin| checked_pins.get(&package_key).map_or(pin, String::as_str));
         if !force
@@ -1284,6 +1360,35 @@ pub(super) async fn run_online_fetch_phase(
             {
                 let mut target = (**target).clone();
                 target.verified_object_integrity = Some(reusable_object.object_integrity.clone());
+                cached_link_jobs.push(p.unpacked_size, Arc::new(target));
+            }
+            record_timing_detail_ms(
+                &mut fetch_stage_timings.cache_classify_v2_reusable_hit_ms,
+                classification_start,
+            );
+            continue;
+        }
+
+        // Pre-resolve already downloaded, verified, and extracted remote
+        // tarball and GitHub sources into the virtual store during this exact
+        // install run; reuse them even under `--force` rather than downloading
+        // the same archive twice.
+        if freshly_pre_resolved
+            && v2_mode
+            && !is_local_source
+            && let Some(v2_store) = store_v2_handle.as_deref()
+            && let Some(source_sri) = p.integrity.as_deref()
+            && let Ok(Some(reusable_object)) = v2_store.reusable_object(source_sri)
+        {
+            let classification_start = timing_detail_start(fetch_detail_timing_enabled);
+            cached += 1;
+            if v2_event_driven
+                && let Some(target) = p
+                    .instance_id
+                    .and_then(|instance_id| v2_target_by_instance.get(&instance_id))
+            {
+                let mut target = (**target).clone();
+                target.verified_object_integrity = Some(reusable_object.object_integrity);
                 cached_link_jobs.push(p.unpacked_size, Arc::new(target));
             }
             record_timing_detail_ms(
@@ -1390,7 +1495,9 @@ pub(super) async fn run_online_fetch_phase(
             }
         }
 
-        if (!force || is_local_archive) && !v2_mode && p.store_has_source_aware(&store, project_dir)
+        if (!force || is_local_archive || freshly_pre_resolved)
+            && !v2_mode
+            && p.store_has_source_aware(&store, project_dir)
         {
             let classification_start = timing_detail_start(fetch_detail_timing_enabled);
             cached += 1;

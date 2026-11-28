@@ -555,17 +555,8 @@ impl InstallPackage {
                 // available" to the offline gate.
                 let abs = project_dir.join(&path);
                 let canonical = abs.canonicalize().ok()?;
-                // Warn when the canonical resolution escapes the
-                // project tree. A `link:./packages/foo` whose target
-                // is a symlink pointing at `/etc/secret-pkg` is
-                // technically valid (the lockfile allows it) but the
-                // pattern is surprising enough — and load-bearing for
-                // any "the workspace only references content within
-                // the project tree" assumption — that it deserves a
-                // visible warning. Best-effort: only emit when
-                // `project_dir.canonicalize()` succeeds (it usually
-                // does; failures fall through silently).
-                if let Ok(project_canonical) = project_dir.canonicalize()
+                if let Ok(project_canonical) =
+                    crate::workspace_discovery_cache::canonicalize_cached(project_dir)
                     && !canonical.starts_with(&project_canonical)
                     && !is_declared_workspace_package_source(
                         project_dir,

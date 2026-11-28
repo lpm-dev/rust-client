@@ -86,7 +86,6 @@ pub(crate) use firewall::{
 };
 pub(crate) use github_source::download_github_archive_to_file;
 pub(crate) use github_source::github_archive_url;
-use github_source::resolve_github_source;
 use gitignore::*;
 use lifecycle::*;
 use linking::*;
@@ -2069,6 +2068,7 @@ async fn run_with_options_under_store_lock(
             additional_workspace_links,
             optional_registry_roots,
             resolved_git_sources,
+            fresh_non_registry_materialized: _,
         } = pre_resolve_non_registry_deps_with_optional_registry_roots(
             &arc_client,
             &store,
@@ -2245,6 +2245,8 @@ async fn run_with_options_under_store_lock(
         fast_path_lockfile,
         lockfile_peer_context_authoritative,
         obsolete_binary_lockfile,
+        verified_local_archives,
+        fresh_non_registry_materialized,
         wf_setup_ms,
         wf_resolve_end_ms,
         auto_isolated_peer_conflicts,
@@ -2428,6 +2430,8 @@ async fn run_with_options_under_store_lock(
         lockfile_provenance: &lockfile_provenance,
         trust_no_downgrade: resolver_trust_policy.is_no_downgrade(),
         used_lockfile,
+        verified_local_archives,
+        fresh_non_registry_materialized,
         lockfile_peer_context_authoritative,
         defer_link_for_peer_validation: used_lockfile && strict_peer_dependencies,
         force,

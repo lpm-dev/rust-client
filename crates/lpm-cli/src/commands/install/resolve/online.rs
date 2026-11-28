@@ -86,6 +86,9 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseResult {
     pub(in crate::commands::install) fast_path_lockfile: Option<Arc<lpm_lockfile::Lockfile>>,
     pub(in crate::commands::install) lockfile_peer_context_authoritative: bool,
     pub(in crate::commands::install) obsolete_binary_lockfile: bool,
+    pub(in crate::commands::install) verified_local_archives:
+        HashMap<PathBuf, (u64, std::time::SystemTime)>,
+    pub(in crate::commands::install) fresh_non_registry_materialized: HashSet<String>,
     pub(in crate::commands::install) wf_setup_ms: u128,
     pub(in crate::commands::install) wf_resolve_end_ms: u128,
     pub(in crate::commands::install) auto_isolated_peer_conflicts: bool,
@@ -154,6 +157,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         additional_workspace_links,
         optional_registry_roots,
         resolved_git_sources,
+        fresh_non_registry_materialized,
     } = if lockfile_result.is_some() {
         NonRegistryPreResolveResult {
             install_pkgs: Vec::new(),
@@ -163,6 +167,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                 .optional_registry_roots
                 .clone(),
             resolved_git_sources: HashMap::new(),
+            fresh_non_registry_materialized: HashSet::new(),
         }
     } else {
         pre_resolve_non_registry_deps_with_optional_registry_roots(
@@ -223,6 +228,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     let mut fast_path_lockfile: Option<Arc<lpm_lockfile::Lockfile>> = None;
     let mut lockfile_peer_context_authoritative = false;
     let mut obsolete_binary_lockfile = false;
+    let mut verified_local_archives = HashMap::new();
     let wf_setup_ms = start.elapsed().as_millis();
     let mut applied_overrides: Vec<OverrideHit> = Vec::new();
     let mut peer_conflicts: Vec<lpm_resolver::PeerConflictReport> = Vec::new();
@@ -247,6 +253,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                     fast_path.lockfile.ambient_peer_installs.clone();
                 fast_path_lockfile = Some(fast_path.lockfile);
                 obsolete_binary_lockfile = fast_path.obsolete_binary_lockfile;
+                verified_local_archives = fast_path.verified_local_archives;
                 (fast_path.packages, 0u128, true, 0usize, HashMap::new())
             }
             None => {
@@ -881,6 +888,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         fast_path_lockfile,
         lockfile_peer_context_authoritative,
         obsolete_binary_lockfile,
+        verified_local_archives,
+        fresh_non_registry_materialized,
         wf_setup_ms,
         wf_resolve_end_ms,
         auto_isolated_peer_conflicts,

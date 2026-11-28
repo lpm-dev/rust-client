@@ -1,7 +1,8 @@
 use super::*;
-use lpm_common::integrity::{HashAlgorithm, Integrity};
+use lpm_common::integrity::{HashAlgorithm, Integrity, IntegrityHasher};
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const GITHUB_API_BASE: &str = "https://api.github.com/";
@@ -13,7 +14,7 @@ const MAX_GITHUB_ARCHIVE_BYTES: u64 = lpm_registry::MAX_COMPRESSED_TARBALL_SIZE;
 pub(super) struct GitHubRepository {
     owner: String,
     repository: String,
-    canonical_source: String,
+    pub(super) canonical_source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,20 +89,44 @@ pub(super) fn canonicalize_github_repository(url: &str) -> Result<GitHubReposito
     })
 }
 
+pub(super) fn normalize_github_request(
+    url: &str,
+    reference: Option<&str>,
+) -> Result<(GitHubRepository, Option<String>), LpmError> {
+    let repository = canonicalize_github_repository(url)?;
+    let original_ref = validate_git_reference(reference)?;
+    let normalized_ref = original_ref.map(|reference| {
+        if is_full_commit(&reference) {
+            reference.to_ascii_lowercase()
+        } else {
+            reference
+        }
+    });
+    Ok((repository, normalized_ref))
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) async fn resolve_github_source(
     url: &str,
     reference: Option<&str>,
 ) -> Result<ResolvedGitHubSource, LpmError> {
-    let repository = canonicalize_github_repository(url)?;
-    let original_ref = validate_git_reference(reference)?;
+    let (repository, original_ref) = normalize_github_request(url, reference)?;
+    resolve_normalized_github_source(&repository, original_ref.as_deref()).await
+}
+
+pub(super) async fn resolve_normalized_github_source(
+    repository: &GitHubRepository,
+    normalized_ref: Option<&str>,
+) -> Result<ResolvedGitHubSource, LpmError> {
     let endpoints = GitHubEndpoints::from_env()?;
-    let commit = match original_ref.as_deref() {
+    let commit = match normalized_ref {
         Some(reference) if is_full_commit(reference) => reference.to_ascii_lowercase(),
         reference => {
-            resolve_github_commit(&repository, reference.unwrap_or("HEAD"), &endpoints).await?
+            resolve_github_commit(repository, reference.unwrap_or("HEAD"), &endpoints).await?
         }
     };
-    let archive_url = endpoints.archive_url(&repository, &commit)?;
+    let archive_url = endpoints.archive_url(repository, &commit)?;
     let locked_source = format!("{}#{commit}", repository.canonical_source);
 
     Ok(ResolvedGitHubSource {
@@ -136,32 +161,34 @@ pub(crate) async fn download_github_archive_to_file(
             "locked GitHub archive URL is outside the configured direct GitHub origin".to_string(),
         ));
     }
+    let expected = expected_integrity.map(Integrity::parse).transpose()?;
 
     let client = github_http_client()?;
     let mut body_retry = lpm_registry::TarballBodyRetry::default();
     let spooled = loop {
-        match spool_github_archive(&client, &url).await {
+        match spool_github_archive(&client, &url, expected.as_ref()).await {
             Ok(spooled) => break spooled,
             Err(error) => body_retry.before_retry(error).await?,
         }
     };
     let SpooledGitHubArchive {
         file,
-        sha512_sri,
+        sha512_integrity,
+        expected_computed,
         compressed_size,
         spool_reservation,
     } = spooled;
-    let sri = match expected_integrity {
+    let sha512_sri = sha512_integrity.to_string();
+    let sri = match expected {
         Some(expected) => {
-            let integrity = Integrity::parse(expected)?;
-            let path = file.path().to_path_buf();
-            let integrity_for_verification = integrity.clone();
-            tokio::task::spawn_blocking(move || integrity_for_verification.verify_file(&path))
-                .await
-                .map_err(|error| {
-                    LpmError::Registry(format!("GitHub integrity task panicked: {error}"))
-                })??;
-            integrity.to_string()
+            let computed = match expected.algorithm {
+                HashAlgorithm::Sha512 => &sha512_integrity,
+                HashAlgorithm::Sha256 | HashAlgorithm::Sha1 => expected_computed
+                    .as_ref()
+                    .expect("non-SHA-512 expected integrity is hashed while spooling"),
+            };
+            expected.verify_integrity(computed)?;
+            expected.to_string()
         }
         None => sha512_sri.clone(),
     };
@@ -171,7 +198,8 @@ pub(crate) async fn download_github_archive_to_file(
 
 struct SpooledGitHubArchive {
     file: tempfile::NamedTempFile,
-    sha512_sri: String,
+    sha512_integrity: Integrity,
+    expected_computed: Option<Integrity>,
     compressed_size: u64,
     spool_reservation: lpm_registry::CompressedTarballSpoolReservation,
 }
@@ -181,6 +209,7 @@ struct SpooledGitHubArchive {
 async fn spool_github_archive(
     client: &reqwest::Client,
     url: &Url,
+    expected_integrity: Option<&Integrity>,
 ) -> Result<SpooledGitHubArchive, lpm_registry::TarballBodyError> {
     use lpm_registry::TarballBodyError;
 
@@ -226,6 +255,9 @@ async fn spool_github_archive(
     use sha2::Digest;
 
     let mut sha512 = sha2::Sha512::new();
+    let mut expected_hasher = expected_integrity
+        .filter(|expected| expected.algorithm != HashAlgorithm::Sha512)
+        .map(Integrity::hasher);
     let mut compressed_size = 0_u64;
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         TarballBodyError::Transport(LpmError::Network(format!(
@@ -240,17 +272,21 @@ async fn spool_github_archive(
         }
         spool_reservation.ensure_size(compressed_size)?;
         sha512.update(&chunk);
+        if let Some(hasher) = expected_hasher.as_mut() {
+            hasher.update(&chunk);
+        }
         std::io::Write::write_all(&mut file, &chunk).map_err(LpmError::Io)?;
     }
     std::io::Write::flush(&mut file).map_err(LpmError::Io)?;
-    let sha512_sri = Integrity {
+    let sha512_integrity = Integrity {
         algorithm: HashAlgorithm::Sha512,
         hash: sha512.finalize().to_vec(),
-    }
-    .to_string();
+    };
+    let expected_computed = expected_hasher.map(IntegrityHasher::finish);
     Ok(SpooledGitHubArchive {
         file,
-        sha512_sri,
+        sha512_integrity,
+        expected_computed,
         compressed_size,
         spool_reservation,
     })
@@ -332,13 +368,50 @@ fn response_size_error(operation: &str, limit: u64) -> LpmError {
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitHubProxyEnvFingerprint([Option<String>; 8]);
+
+impl GitHubProxyEnvFingerprint {
+    fn capture() -> Self {
+        Self([
+            std::env::var("HTTP_PROXY").ok(),
+            std::env::var("http_proxy").ok(),
+            std::env::var("HTTPS_PROXY").ok(),
+            std::env::var("https_proxy").ok(),
+            std::env::var("ALL_PROXY").ok(),
+            std::env::var("all_proxy").ok(),
+            std::env::var("NO_PROXY").ok(),
+            std::env::var("no_proxy").ok(),
+        ])
+    }
+}
+
 fn github_http_client() -> Result<reqwest::Client, LpmError> {
-    lpm_http::client_builder()
+    static CACHED_CLIENT: OnceLock<Mutex<Option<(GitHubProxyEnvFingerprint, reqwest::Client)>>> =
+        OnceLock::new();
+    let fingerprint = GitHubProxyEnvFingerprint::capture();
+    let cache = CACHED_CLIENT.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_fingerprint, client)) = guard.as_ref()
+            && *cached_fingerprint == fingerprint
+        {
+            return Ok(client.clone());
+        }
+    }
+    let client = lpm_http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
         .build()
-        .map_err(|error| LpmError::Network(format!("failed to build GitHub client: {error}")))
+        .map_err(|error| LpmError::Network(format!("failed to build GitHub client: {error}")))?;
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some((fingerprint, client.clone()));
+    Ok(client)
 }
 
 fn ensure_success_status(status: StatusCode, operation: &str) -> Result<(), LpmError> {
@@ -608,6 +681,47 @@ mod security_and_resolution_tests {
         let downloaded = downloaded.expect("an interrupted archive body must be downloaded again");
 
         assert_eq!(std::fs::read(downloaded.file.path()).unwrap(), archive);
+    }
+
+    #[tokio::test]
+    async fn github_file_download_verifies_declared_sha512_and_sha256_mismatches() {
+        use lpm_common::integrity::{HashAlgorithm, Integrity};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let archive = b"github archive integrity fixture";
+        let sha512 = Integrity::from_bytes(HashAlgorithm::Sha512, archive).to_string();
+        let wrong_sha512 = Integrity::from_bytes(HashAlgorithm::Sha512, b"tampered").to_string();
+        let wrong_sha256 = Integrity::from_bytes(HashAlgorithm::Sha256, b"tampered").to_string();
+        Mock::given(method("GET"))
+            .and(path(format!("/owner/repository/tar.gz/{COMMIT}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.to_vec()))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/", server.uri());
+        let _env = crate::test_env::ScopedEnv::set([(
+            "LPM_GITHUB_CODELOAD_BASE_URL",
+            endpoint.clone().into(),
+        )]);
+        let url = format!("{endpoint}owner/repository/tar.gz/{COMMIT}");
+
+        let matched = download_github_archive_to_file(&url, Some(&sha512))
+            .await
+            .expect("matching sha512 integrity must succeed");
+        assert_eq!(matched.sri, sha512);
+        assert_eq!(matched.sha512_sri, sha512);
+
+        let err_sha512 = download_github_archive_to_file(&url, Some(&wrong_sha512))
+            .await
+            .expect_err("mismatched sha512 integrity must fail");
+        assert!(matches!(err_sha512, LpmError::IntegrityMismatch { .. }));
+
+        let err_sha256 = download_github_archive_to_file(&url, Some(&wrong_sha256))
+            .await
+            .expect_err("mismatched sha256 integrity must fail");
+        assert!(matches!(err_sha256, LpmError::IntegrityMismatch { .. }));
     }
 }
 

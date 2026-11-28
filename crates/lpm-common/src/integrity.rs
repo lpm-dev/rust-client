@@ -124,10 +124,12 @@ impl Integrity {
     /// constant time like [`Self::verify`]. A hasher of another algorithm
     /// never matches.
     pub fn verify_hasher(&self, hasher: IntegrityHasher) -> Result<(), LpmError> {
-        self.verify_digest(hasher.finish())
+        self.verify_integrity(&hasher.finish())
     }
 
-    fn verify_digest(&self, computed: Integrity) -> Result<(), LpmError> {
+    /// Verify a pre-computed [`Integrity`] digest against this expected hash in
+    /// constant time. Digests from different algorithms never match.
+    pub fn verify_integrity(&self, computed: &Integrity) -> Result<(), LpmError> {
         if computed.algorithm == self.algorithm
             && self.hash.len() == computed.hash.len()
             && bool::from(self.hash.ct_eq(&computed.hash))
@@ -139,6 +141,10 @@ impl Integrity {
                 actual: computed.to_string(),
             })
         }
+    }
+
+    fn verify_digest(&self, computed: Integrity) -> Result<(), LpmError> {
+        self.verify_integrity(&computed)
     }
 
     /// Returns the base64-encoded hash string (without algorithm prefix).
