@@ -3542,4 +3542,23 @@ fn refresh_links_after_mutated_packages_skips_untouched_compat_island_and_refres
         "module.exports = 'after-canonical';\n",
         "compat island copy must refresh when matched through canonical path"
     );
+
+    // Mutating through a symlink/junction alias placed inside `links_root` itself
+    // must still match via unconditional canonicalization of mutated paths.
+    let in_tree_alias = store.paths().links_root().join("in-tree-alias-dep");
+    lpm_common::create_dir_symlink_or_junction(&dep_link_dir, &in_tree_alias).unwrap();
+    std::fs::write(
+        dep_link_dir.join("index.js"),
+        b"module.exports = 'after-in-tree-alias';\n",
+    )
+    .unwrap();
+    let alias_set = HashSet::from([in_tree_alias.as_path()]);
+    let refreshed_bins =
+        refresh_links_after_mutated_packages(&project, &plan, &store, &alias_set).unwrap();
+    assert_eq!(refreshed_bins, Some(1));
+    assert_eq!(
+        std::fs::read_to_string(&compat_dep_file).unwrap(),
+        "module.exports = 'after-in-tree-alias';\n",
+        "compat island copy must refresh when matched through an in-tree alias"
+    );
 }

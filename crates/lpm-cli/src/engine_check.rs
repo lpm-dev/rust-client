@@ -48,6 +48,10 @@ tokio::task_local! {
     static SHARED_NODE_VERSIONS: Arc<PathNodeVersionCache>;
 }
 
+pub(crate) fn capture_shared_node_versions() -> Option<Arc<PathNodeVersionCache>> {
+    SHARED_NODE_VERSIONS.try_with(Arc::clone).ok()
+}
+
 pub(crate) async fn scope_shared_node_versions<F>(
     versions: Arc<PathNodeVersionCache>,
     future: F,

@@ -155,27 +155,49 @@ struct ClosurePackageNode {
 impl ClosurePackageNode {
     fn canonical_row(&self) -> &str {
         self.canonical_row.get_or_init(|| {
-            let mut dependencies = self.dependencies.clone();
-            dependencies.sort_unstable();
-            let mut aliases = self.alias_dependencies.clone();
-            aliases.sort_unstable();
-            let mut peers = self.peers.clone();
-            peers.sort_unstable();
-
-            format!(
-                "package\0{}\0{}\0{}\0{}\0deps\0{}\0aliases\0{}\0peers\0{}",
-                self.name,
-                self.version,
-                self.integrity.as_deref().unwrap_or(""),
-                self.source.as_deref().unwrap_or(""),
-                dependencies.join("\0"),
-                aliases
-                    .iter()
-                    .map(|[local, target]| format!("{local}\0{target}"))
-                    .collect::<Vec<_>>()
-                    .join("\0"),
-                peers.join("\0")
-            )
+            let mut out = String::with_capacity(
+                self.name.len()
+                    + self.version.len()
+                    + self.integrity.as_ref().map_or(0, String::len)
+                    + self.source.as_ref().map_or(0, String::len)
+                    + 64,
+            );
+            out.push_str("package\0");
+            out.push_str(&self.name);
+            out.push('\0');
+            out.push_str(&self.version);
+            out.push('\0');
+            if let Some(integrity) = self.integrity.as_deref() {
+                out.push_str(integrity);
+            }
+            out.push('\0');
+            if let Some(source) = self.source.as_deref() {
+                out.push_str(source);
+            }
+            out.push_str("\0deps\0");
+            for (idx, dep) in self.dependencies.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\0');
+                }
+                out.push_str(dep);
+            }
+            out.push_str("\0aliases\0");
+            for (idx, [local, target]) in self.alias_dependencies.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\0');
+                }
+                out.push_str(local);
+                out.push('\0');
+                out.push_str(target);
+            }
+            out.push_str("\0peers\0");
+            for (idx, peer) in self.peers.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\0');
+                }
+                out.push_str(peer);
+            }
+            out
         })
     }
 }
@@ -236,14 +258,20 @@ impl LockfileClosureIndex {
                     .or_default()
                     .push((package.version.clone(), index));
             }
+            let mut dependencies = package.dependencies.clone();
+            dependencies.sort_unstable();
+            let mut alias_dependencies = package.alias_dependencies.clone();
+            alias_dependencies.sort_unstable();
+            let mut peers = package.peers.clone();
+            peers.sort_unstable();
             nodes.push(ClosurePackageNode {
                 name: package.name.clone(),
                 version: package.version.clone(),
                 integrity: package.integrity.clone(),
                 source: package.source.clone(),
-                dependencies: package.dependencies.clone(),
-                alias_dependencies: package.alias_dependencies.clone(),
-                peers: package.peers.clone(),
+                dependencies,
+                alias_dependencies,
+                peers,
                 canonical_row: OnceLock::new(),
                 patch_key,
                 instance_edges,
@@ -303,7 +331,11 @@ impl LockfileClosureIndex {
         })
     }
 
-    fn legacy_indices<'a>(&'a self, name: &str, version: &'a str) -> impl Iterator<Item = usize> + 'a {
+    fn legacy_indices<'a>(
+        &'a self,
+        name: &str,
+        version: &'a str,
+    ) -> impl Iterator<Item = usize> + 'a {
         self.by_legacy_coords
             .get(name)
             .into_iter()

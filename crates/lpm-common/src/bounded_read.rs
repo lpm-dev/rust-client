@@ -123,6 +123,47 @@ pub fn read_file_capped(path: &Path, limit: u64) -> Result<Vec<u8>, BoundedReadE
     read_file_capped_with_metadata(path, limit).map(|(bytes, _)| bytes)
 }
 
+/// Open a local path without blocking on Unix special files (such as FIFOs),
+/// verify the opened descriptor refers to a regular file, and clear `O_NONBLOCK`
+/// before returning the handle so normal buffered/streaming reads proceed safely.
+/// Symlinks are followed, matching `File::open`, while refusing non-regular targets.
+pub fn open_regular_file_nonblocking(path: &Path) -> io::Result<(std::fs::File, Metadata)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd as _;
+
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open file descriptor owned by `file`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & libc::O_NONBLOCK != 0 {
+            // SAFETY: `fd` is a valid open file descriptor and clearing `O_NONBLOCK` is safe.
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok((file, metadata))
+}
+
 /// Read a bounded regular file without blocking on Unix special files.
 /// Symlinks are allowed, but the opened target must be a regular file.
 pub fn read_regular_file_capped_with_metadata(
@@ -976,5 +1017,19 @@ mod tests {
         std::fs::hard_link(&path, dir.path().join("other-name")).unwrap();
 
         assert_eq!(link_count(&File::open(&path).unwrap()).unwrap(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nonblocking_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("archive.tgz");
+        let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `fifo_name` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+
+        let err = open_regular_file_nonblocking(&fifo).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("not a regular file"), "{err}");
     }
 }

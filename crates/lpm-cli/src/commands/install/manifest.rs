@@ -2187,8 +2187,8 @@ pub async fn run_install_filtered_add(
         // reachable from a workspace context, but the fallback keeps the
         // loader call infallible if `discover_workspace` ever returns None
         // through some future code change).
-        let shared_client = (targets.member_manifests.len() > 1)
-            .then(|| client.clone_with_metadata_memory_cache());
+        let shared_client =
+            (targets.member_manifests.len() > 1).then(|| client.clone_with_metadata_memory_cache());
         let active_client = shared_client.as_ref().unwrap_or(client);
         let save_config =
             crate::save_config::SaveConfigLoader::load_for_project(&workspace_root_for_config)?;
@@ -2277,10 +2277,10 @@ pub async fn run_install_filtered_add(
                 return Err(e);
             }
 
-            let finalized_flags: Vec<Arc<std::sync::atomic::AtomicBool>> =
-                (0..staged_manifests.len())
-                    .map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)))
-                    .collect();
+            let finalized_flags: Vec<Arc<std::sync::atomic::AtomicBool>> = (0..staged_manifests
+                .len())
+                .map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+                .collect();
             let all_distinct_roots = {
                 let mut seen = std::collections::HashSet::with_capacity(member_install_roots.len());
                 member_install_roots
@@ -2300,7 +2300,8 @@ pub async fn run_install_filtered_add(
                 vec![HashMap::new(); staged_manifests.len()];
             if concurrency > 1 {
                 let materialization = Arc::new(
-                    super::workspace_materialization::WorkspaceMaterializationCoordinator::default(),
+                    super::workspace_materialization::WorkspaceMaterializationCoordinator::default(
+                    ),
                 );
                 let resolution = Arc::new(
                     super::workspace_resolution::WorkspaceResolutionCoordinator::new_at_unix(
@@ -2309,22 +2310,23 @@ pub async fn run_install_filtered_add(
                         super::workspace_resolution::current_unix_timestamp(),
                     ),
                 );
-                let staged_arcs: Vec<Arc<StagedManifest>> = staged_manifests
-                    .iter()
-                    .cloned()
-                    .map(Arc::new)
-                    .collect();
+                let staged_arcs: Vec<Arc<StagedManifest>> =
+                    staged_manifests.iter().cloned().map(Arc::new).collect();
                 let target_paths_arc = Arc::new(target_paths.clone());
                 let catalog_policy_arc = Arc::new(catalog_policy.clone());
                 let min_release_age_exclude_arc = Arc::new(min_release_age_exclude.to_vec());
                 let packages_len = packages.len();
 
+                let shared_managed_policy =
+                    crate::security_approval::current_or_new_managed_policy_cache();
+                let shared_node_versions =
+                    crate::engine_check::capture_shared_node_versions().unwrap_or_default();
                 let mut in_flight = tokio::task::JoinSet::new();
                 let mut outcomes = Vec::with_capacity(staged_manifests.len());
                 let mut next_idx = 0usize;
                 let mut first_err: Option<LpmError> = None;
 
-                while next_idx < staged_arcs.len() || !in_flight.is_empty() {
+                loop {
                     while first_err.is_none()
                         && next_idx < staged_arcs.len()
                         && in_flight.len() < concurrency
@@ -2336,6 +2338,10 @@ pub async fn run_install_filtered_add(
                         let install_root = member_install_roots[idx].clone();
                         let lockfile_scope =
                             super::workspace_lockfile::capture_spawned_member_scope(&install_root)?;
+                        let recovery_scope = crate::install_recovery::capture_spawned_scope();
+                        let trust_snapshot_scope = crate::trust_snapshot::capture_spawned_scope();
+                        let managed_policy_shared = Arc::clone(&shared_managed_policy);
+                        let node_versions_shared = Arc::clone(&shared_node_versions);
                         let finalized = Arc::clone(&finalized_flags[idx]);
                         let target_paths_shared = Arc::clone(&target_paths_arc);
                         let route_table_cloned = route_table.clone();
@@ -2353,16 +2359,15 @@ pub async fn run_install_filtered_add(
                             let mut direct_versions: HashMap<String, lpm_semver::Version> =
                                 HashMap::new();
                             let capture = json_output.then(report_capture::new_capture);
-                            let caller_context =
-                                InstallCallerContext::from(route_table_cloned)
-                                    .with_manifest_finalizer(AddManifestFinalizer {
-                                        staged: staged.as_ref(),
-                                        save_flags,
-                                        save_config,
-                                        catalog_policy: catalog_policy_shared.as_ref(),
-                                        cleanup_unused_catalogs: false,
-                                        finalized: finalized.as_ref(),
-                                    });
+                            let caller_context = InstallCallerContext::from(route_table_cloned)
+                                .with_manifest_finalizer(AddManifestFinalizer {
+                                    staged: staged.as_ref(),
+                                    save_flags,
+                                    save_config,
+                                    catalog_policy: catalog_policy_shared.as_ref(),
+                                    cleanup_unused_catalogs: false,
+                                    finalized: finalized.as_ref(),
+                                });
                             let install = run_with_options_with_lpm_root(
                                 &member_client,
                                 &install_root,
@@ -2399,25 +2404,39 @@ pub async fn run_install_filtered_add(
                                 Some(caller_context),
                                 lpm_root_cloned,
                             );
-                            let scoped = super::workspace_lockfile::with_spawned_member_scope(
-                                lockfile_scope,
-                                super::defer_dependency_skills(
-                                    super::workspace_materialization::scope(
-                                        materialization_shared,
-                                        super::workspace_resolution::scope(
-                                            resolution_shared,
-                                            idx,
-                                            async {
-                                                if let Some(capture) = capture.as_ref() {
-                                                    report_capture::scope(
-                                                        Arc::clone(capture),
-                                                        install,
-                                                    )
-                                                    .await
-                                                } else {
-                                                    install.await
-                                                }
-                                            },
+                            let scoped = crate::install_recovery::with_spawned_scope(
+                                recovery_scope,
+                                crate::trust_snapshot::with_spawned_scope(
+                                    trust_snapshot_scope,
+                                    crate::security_approval::scope_managed_policy_cache(
+                                        managed_policy_shared,
+                                        crate::engine_check::scope_shared_node_versions(
+                                            node_versions_shared,
+                                            super::workspace_lockfile::with_spawned_member_scope(
+                                                lockfile_scope,
+                                                super::defer_dependency_skills(
+                                                    super::workspace_materialization::scope(
+                                                        materialization_shared,
+                                                        super::workspace_resolution::scope(
+                                                            resolution_shared,
+                                                            idx,
+                                                            async {
+                                                                if let Some(capture) =
+                                                                    capture.as_ref()
+                                                                {
+                                                                    report_capture::scope(
+                                                                        Arc::clone(capture),
+                                                                        install,
+                                                                    )
+                                                                    .await
+                                                                } else {
+                                                                    install.await
+                                                                }
+                                                            },
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
                                         ),
                                     ),
                                 ),
@@ -2428,22 +2447,23 @@ pub async fn run_install_filtered_add(
                         });
                     }
 
-                    if let Some(joined) = in_flight.join_next().await {
-                        match joined {
-                            Ok(Ok(outcome)) => outcomes.push(outcome),
-                            Ok(Err(error)) => {
-                                if first_err.is_none() {
-                                    first_err = Some(error);
-                                    in_flight.abort_all();
-                                }
+                    let Some(joined) = in_flight.join_next().await else {
+                        break;
+                    };
+                    match joined {
+                        Ok(Ok(outcome)) => outcomes.push(outcome),
+                        Ok(Err(error)) => {
+                            if first_err.is_none() {
+                                first_err = Some(error);
+                                in_flight.abort_all();
                             }
-                            Err(join_error) => {
-                                if first_err.is_none() {
-                                    first_err = Some(LpmError::Registry(format!(
-                                        "workspace member install task failed: {join_error}"
-                                    )));
-                                    in_flight.abort_all();
-                                }
+                        }
+                        Err(join_error) => {
+                            if first_err.is_none() && !join_error.is_cancelled() {
+                                first_err = Some(LpmError::Registry(format!(
+                                    "workspace member install task failed: {join_error}"
+                                )));
+                                in_flight.abort_all();
                             }
                         }
                     }
@@ -2705,10 +2725,9 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
 
     let mut finalized_importer =
         finalized_importer_snapshot(&package, catalogs, auto_install_peers)?;
-    finalized_importer.workspace_root_peer_providers_fingerprint =
-        current_importer_snapshot
-            .workspace_root_peer_providers_fingerprint
-            .take();
+    finalized_importer.workspace_root_peer_providers_fingerprint = current_importer_snapshot
+        .workspace_root_peer_providers_fingerprint
+        .take();
     *current_importer_snapshot = finalized_importer;
 
     let mut updated_catalogs =

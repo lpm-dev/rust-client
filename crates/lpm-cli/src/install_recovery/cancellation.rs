@@ -10,6 +10,14 @@ pub(crate) fn cancellation_flag() -> Arc<AtomicBool> {
     CANCELLED.try_with(Arc::clone).unwrap_or_default()
 }
 
+pub(super) fn capture_flag() -> Option<Arc<AtomicBool>> {
+    CANCELLED.try_with(Arc::clone).ok()
+}
+
+pub(super) async fn with_flag<F: Future>(flag: Arc<AtomicBool>, future: F) -> F::Output {
+    CANCELLED.scope(flag, future).await
+}
+
 pub(super) struct SignalCancellation {
     flag: Arc<AtomicBool>,
     #[cfg(unix)]

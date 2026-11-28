@@ -6,16 +6,15 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use futures::stream::{self, StreamExt as _};
 use lpm_common::{LpmError, PackageInstanceId};
-use lpm_registry::{RegistryClient, RouteTable};
-use lpm_resolver::{CanonicalKey, NpmRange, NpmVersion, OverrideSet, PlatformMeta};
-use serde::Deserialize;
+use lpm_registry::{RegistryClient, RouteTable, UpstreamRoute};
+use lpm_resolver::{CanonicalKey, NpmRange, NpmVersion, OverrideSet};
+use serde::{Deserialize, Serialize};
 
 use super::super::lockfile::{
-    LockedRows, RegistrySourceContext, build_latest_versions,
-    locked_package_to_install_package, locked_registry_source_matches_active_route,
-    lockfile_needs_dependency_engine_repair, lockfile_needs_peer_state_repair,
-    resolved_to_install_packages, select_locked_ambient_root_package_from_rows,
-    select_locked_root_package_from_rows,
+    LockedRows, RegistrySourceContext, build_latest_versions, locked_package_to_install_package,
+    locked_registry_source_matches_active_route, lockfile_needs_dependency_engine_repair,
+    lockfile_needs_peer_state_repair, resolved_to_install_packages,
+    select_locked_ambient_root_package_from_rows, select_locked_root_package_from_rows,
 };
 use super::super::{
     GateStats, InstallPackage, V2WorkspaceRootPreResolveResult, WorkspaceMemberLink,
@@ -26,6 +25,10 @@ const PEER_DEPENDENCIES_NEEDLE: &[u8] = b"peerDependencies";
 const OPTIONAL_DEPENDENCIES_NEEDLE: &[u8] = b"optionalDependencies";
 const UNICODE_ESCAPE_NEEDLE: &[u8] = b"\\u";
 const MAX_CACHED_MANIFEST_SUMMARIES: usize = 16_384;
+const MAX_UNCACHED_OPTIONAL_PROBES: usize = 64;
+const INCREMENTAL_SUMMARY_INDEX_FILE: &str = "incremental-kept-summaries-v1.json";
+const INCREMENTAL_SUMMARY_INDEX_VERSION: u32 = 1;
+const INCREMENTAL_SUMMARY_INDEX_CAP_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Deserialize, Default)]
 struct PeerMetaEntry {
@@ -47,12 +50,18 @@ struct KeptManifestFields {
     bundled_dependencies: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct CachedKeptManifestSummary {
     /// `(peer_local_name, range_spec, is_optional)`
     peers: Vec<(String, String, bool)>,
     /// `(optional_dep_local_name, range_spec)` excluding bundled dependencies
     optional_deps: Vec<(String, String)>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DiskKeptManifestSummaryIndex {
+    version: u32,
+    entries: HashMap<String, CachedKeptManifestSummary>,
 }
 
 fn empty_manifest_summary() -> Arc<CachedKeptManifestSummary> {
@@ -65,6 +74,237 @@ fn kept_manifest_summary_cache() -> &'static RwLock<HashMap<String, Arc<CachedKe
     static CACHE: OnceLock<RwLock<HashMap<String, Arc<CachedKeptManifestSummary>>>> =
         OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn route_summary_scope<'a>(client: &'a RegistryClient, route: &'a UpstreamRoute) -> &'a str {
+    match route {
+        UpstreamRoute::LpmWorker => client.base_url(),
+        UpstreamRoute::NpmDirect => client.npm_registry_url(),
+        UpstreamRoute::Custom { target, .. } => target.base_url.as_ref(),
+    }
+}
+
+fn registry_summary_cache_key(
+    client: &RegistryClient,
+    route: &UpstreamRoute,
+    pkg_name: &str,
+    pkg_version: &str,
+    integrity: &str,
+) -> String {
+    let scope = route_summary_scope(client, route);
+    let mut key = String::with_capacity(
+        4 + scope.len() + pkg_name.len() + pkg_version.len() + integrity.len() + 3,
+    );
+    key.push_str("reg:");
+    key.push_str(scope);
+    key.push('\0');
+    key.push_str(pkg_name);
+    key.push('\0');
+    key.push_str(pkg_version);
+    key.push('\0');
+    key.push_str(integrity);
+    key
+}
+
+fn load_disk_kept_summary_index(
+    cache_dir: &Path,
+) -> HashMap<String, Arc<CachedKeptManifestSummary>> {
+    use std::io::Read as _;
+
+    let path = cache_dir.join(INCREMENTAL_SUMMARY_INDEX_FILE);
+    let Ok((file, metadata)) = lpm_common::open_regular_file_nonblocking(&path) else {
+        return HashMap::new();
+    };
+    if metadata.len() > INCREMENTAL_SUMMARY_INDEX_CAP_BYTES {
+        return HashMap::new();
+    }
+    let reader = std::io::BufReader::new(file.take(INCREMENTAL_SUMMARY_INDEX_CAP_BYTES));
+    let Ok(index): Result<DiskKeptManifestSummaryIndex, _> = serde_json::from_reader(reader) else {
+        return HashMap::new();
+    };
+    if index.version != INCREMENTAL_SUMMARY_INDEX_VERSION {
+        return HashMap::new();
+    }
+    let mut out = HashMap::with_capacity(index.entries.len().min(MAX_CACHED_MANIFEST_SUMMARIES));
+    for (key, summary) in index
+        .entries
+        .into_iter()
+        .take(MAX_CACHED_MANIFEST_SUMMARIES)
+    {
+        let arc = if summary.peers.is_empty() && summary.optional_deps.is_empty() {
+            empty_manifest_summary()
+        } else {
+            Arc::new(summary)
+        };
+        out.insert(key, arc);
+    }
+    out
+}
+
+fn persist_disk_kept_summary_index(
+    cache_dir: &Path,
+    new_entries: &[(String, Arc<CachedKeptManifestSummary>)],
+) {
+    use std::io::Read as _;
+
+    if new_entries.is_empty() {
+        return;
+    }
+    let path = cache_dir.join(INCREMENTAL_SUMMARY_INDEX_FILE);
+    let mut entries: HashMap<String, CachedKeptManifestSummary> =
+        match lpm_common::open_regular_file_nonblocking(&path) {
+            Ok((file, metadata)) if metadata.len() <= INCREMENTAL_SUMMARY_INDEX_CAP_BYTES => {
+                let reader =
+                    std::io::BufReader::new(file.take(INCREMENTAL_SUMMARY_INDEX_CAP_BYTES));
+                serde_json::from_reader::<_, DiskKeptManifestSummaryIndex>(reader)
+                    .ok()
+                    .filter(|idx| idx.version == INCREMENTAL_SUMMARY_INDEX_VERSION)
+                    .map(|idx| idx.entries)
+                    .unwrap_or_default()
+            }
+            _ => HashMap::new(),
+        };
+
+    let mut changed = false;
+    for (key, summary) in new_entries {
+        if entries.len() >= MAX_CACHED_MANIFEST_SUMMARIES && !entries.contains_key(key) {
+            break;
+        }
+        if entries.get(key) != Some(summary.as_ref()) {
+            entries.insert(key.clone(), (**summary).clone());
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+
+    let payload = DiskKeptManifestSummaryIndex {
+        version: INCREMENTAL_SUMMARY_INDEX_VERSION,
+        entries,
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    if bytes.len() as u64 > INCREMENTAL_SUMMARY_INDEX_CAP_BYTES {
+        return;
+    }
+    if lpm_registry::ensure_private_metadata_cache_dir(cache_dir).is_err() {
+        return;
+    }
+    let _ = lpm_common::write_file_atomic_with_options(
+        &path,
+        bytes,
+        lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+    );
+}
+
+pub(super) fn record_resolved_manifest_summaries(
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    packages: &[InstallPackage],
+    cache: &HashMap<CanonicalKey, Arc<lpm_resolver::CachedPackageInfo>>,
+) {
+    let mut updates: Vec<(String, Arc<CachedKeptManifestSummary>)> = Vec::new();
+    for pkg in packages {
+        let Some(integrity) = pkg.integrity.as_deref() else {
+            continue;
+        };
+        let canonical = CanonicalKey::from_dep_name(&pkg.name);
+        let Some(info) = cache.get(&canonical) else {
+            continue;
+        };
+        let Some(peer_iter) = info.peer_dependencies(&pkg.version) else {
+            continue;
+        };
+        let Some(dep_iter) = info.dependencies(&pkg.version) else {
+            continue;
+        };
+
+        let peers: Vec<(String, String, bool)> = peer_iter
+            .map(|peer| {
+                let range = match peer.alias {
+                    Some(target) => format!("npm:{target}@{}", peer.range),
+                    None => peer.range.to_owned(),
+                };
+                (peer.name.to_owned(), range, peer.optional)
+            })
+            .collect();
+        let optional_deps: Vec<(String, String)> = dep_iter
+            .filter(|dep| dep.optional && !dep.bundled)
+            .map(|dep| {
+                let range = match dep.alias {
+                    Some(target) => format!("npm:{target}@{}", dep.range),
+                    None => dep.range.to_owned(),
+                };
+                (dep.name.to_owned(), range)
+            })
+            .collect();
+
+        let summary = if peers.is_empty() && optional_deps.is_empty() {
+            empty_manifest_summary()
+        } else {
+            Arc::new(CachedKeptManifestSummary {
+                peers,
+                optional_deps,
+            })
+        };
+        let route = route_table.route_for_package(&pkg.name);
+        let key = registry_summary_cache_key(client, &route, &pkg.name, &pkg.version, integrity);
+        updates.push((key, summary));
+    }
+
+    if updates.is_empty() {
+        return;
+    }
+
+    {
+        let mut mem = kept_manifest_summary_cache()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (key, summary) in &updates {
+            if mem.len() >= MAX_CACHED_MANIFEST_SUMMARIES && !mem.contains_key(key) {
+                break;
+            }
+            mem.insert(key.clone(), Arc::clone(summary));
+        }
+    }
+
+    if let Some(cache_dir) = client.cache_dir() {
+        persist_disk_kept_summary_index(cache_dir, &updates);
+    }
+}
+
+fn summary_from_cached_version_manifest(
+    version_meta: lpm_registry::CachedVersionManifestSummary,
+) -> Arc<CachedKeptManifestSummary> {
+    if version_meta.peer_dependencies.is_empty() && version_meta.optional_dependencies.is_empty() {
+        return empty_manifest_summary();
+    }
+    let bundled: HashSet<String> = version_meta.bundle_dependencies.into_iter().collect();
+    let peers = version_meta
+        .peer_dependencies
+        .into_iter()
+        .map(|(name, range)| {
+            let is_optional = version_meta
+                .peer_dependencies_meta
+                .get(&name)
+                .is_some_and(|meta| meta.optional);
+            (name, range, is_optional)
+        })
+        .collect::<Vec<_>>();
+    let optional_deps = version_meta
+        .optional_dependencies
+        .into_iter()
+        .filter(|(name, _)| !bundled.contains(name))
+        .collect::<Vec<_>>();
+    if peers.is_empty() && optional_deps.is_empty() {
+        return empty_manifest_summary();
+    }
+    Arc::new(CachedKeptManifestSummary {
+        peers,
+        optional_deps,
+    })
 }
 
 fn extract_bundled_dependency_names(
@@ -136,43 +376,6 @@ fn parse_kept_manifest_summary_bytes(bytes: &[u8]) -> Option<Arc<CachedKeptManif
     }))
 }
 
-fn summary_from_version_metadata(
-    version_meta: &lpm_registry::VersionMetadata,
-) -> Arc<CachedKeptManifestSummary> {
-    if version_meta.peer_dependencies.is_empty() && version_meta.optional_dependencies.is_empty() {
-        return empty_manifest_summary();
-    }
-    let bundled: HashSet<&str> = version_meta
-        .bundle_dependencies
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let peers = version_meta
-        .peer_dependencies
-        .iter()
-        .map(|(name, range)| {
-            let is_optional = version_meta
-                .peer_dependencies_meta
-                .get(name)
-                .is_some_and(|meta| meta.optional);
-            (name.clone(), range.clone(), is_optional)
-        })
-        .collect::<Vec<_>>();
-    let optional_deps = version_meta
-        .optional_dependencies
-        .iter()
-        .filter(|(name, _)| !bundled.contains(name.as_str()))
-        .map(|(name, range)| (name.clone(), range.clone()))
-        .collect::<Vec<_>>();
-    if peers.is_empty() && optional_deps.is_empty() {
-        return empty_manifest_summary();
-    }
-    Arc::new(CachedKeptManifestSummary {
-        peers,
-        optional_deps,
-    })
-}
-
 pub(super) struct IncrementalResolutionInput<'a> {
     pub(super) lockfile_path: &'a Path,
     pub(super) current_importer_snapshot: &'a lpm_lockfile::ImporterSnapshot,
@@ -219,7 +422,7 @@ pub(super) enum IncrementalResolutionAttempt {
 
 struct KeptSubgraphSpec {
     cached_lockfile: Option<Arc<lpm_lockfile::Lockfile>>,
-    kept_instance_ids: Vec<PackageInstanceId>,
+    kept_row_indices: Vec<usize>,
     root_link_map: HashMap<PackageInstanceId, Vec<String>>,
     kept_ambient_peer_installs: Vec<String>,
     delta_deps: HashMap<String, String>,
@@ -358,6 +561,13 @@ pub(super) async fn try_incremental_resolution(
         });
     }
 
+    record_resolved_manifest_summaries(
+        input.arc_client.as_ref(),
+        input.route_table,
+        &merged.packages[merged.kept_count..],
+        &delta_resolve.cache,
+    );
+
     let latest_versions = build_latest_versions(&delta_resolve.cache);
     tracing::debug!(
         kept = merged.kept_count,
@@ -408,9 +618,7 @@ fn is_eligible(input: &IncrementalResolutionInput<'_>) -> bool {
     workspace_lockfile::exists(input.lockfile_path)
 }
 
-fn importer_raw_specs(
-    snapshot: &lpm_lockfile::ImporterSnapshot,
-) -> HashMap<&str, (&str, bool)> {
+fn importer_raw_specs(snapshot: &lpm_lockfile::ImporterSnapshot) -> HashMap<&str, (&str, bool)> {
     let total = snapshot.dependencies.len()
         + snapshot.dev_dependencies.len()
         + snapshot.optional_dependencies.len();
@@ -432,11 +640,11 @@ fn locked_package_platform_compatible(lp: &lpm_lockfile::LockedPackage) -> bool 
     if lp.os.is_empty() && lp.cpu.is_empty() && lp.libc.is_empty() {
         return true;
     }
-    lpm_resolver::is_platform_compatible(&PlatformMeta {
-        os: lp.os.clone(),
-        cpu: lp.cpu.clone(),
-        libc: lp.libc.clone(),
-    })
+    lpm_resolver::is_platform_compatible_values(
+        lp.os.iter().map(String::as_str),
+        lp.cpu.iter().map(String::as_str),
+        lp.libc.iter().map(String::as_str),
+    )
 }
 
 fn extract_kept_subgraph_spec(input: &IncrementalResolutionInput<'_>) -> Option<KeptSubgraphSpec> {
@@ -456,11 +664,10 @@ fn materialize_kept_packages(
     spec: &KeptSubgraphSpec,
     input: &IncrementalResolutionInput<'_>,
 ) -> Option<Vec<InstallPackage>> {
-    let build = |rows: &[&lpm_lockfile::LockedPackage]| -> Option<Vec<InstallPackage>> {
-        let indexed = LockedRows::indexed(rows);
-        let mut kept_packages = Vec::with_capacity(spec.kept_instance_ids.len());
-        for &instance_id in &spec.kept_instance_ids {
-            let lp = indexed.instance(instance_id)?;
+    if let Some(lockfile) = spec.cached_lockfile.as_ref() {
+        let mut kept_packages = Vec::with_capacity(spec.kept_row_indices.len());
+        for &row_idx in &spec.kept_row_indices {
+            let lp = lockfile.packages.get(row_idx)?;
             kept_packages.push(locked_package_to_install_package(
                 lp,
                 &spec.root_link_map,
@@ -472,15 +679,25 @@ fn materialize_kept_packages(
             ));
         }
         Some(kept_packages)
-    };
-
-    if let Some(lockfile) = spec.cached_lockfile.as_ref() {
-        let rows: Vec<&lpm_lockfile::LockedPackage> = lockfile.packages.iter().collect();
-        build(&rows)
     } else {
-        workspace_lockfile::with_package_rows(input.lockfile_path, |_, rows| build(rows))
-            .ok()
-            .flatten()
+        workspace_lockfile::with_package_rows(input.lockfile_path, |_, rows| {
+            let mut kept_packages = Vec::with_capacity(spec.kept_row_indices.len());
+            for &row_idx in &spec.kept_row_indices {
+                let lp = *rows.get(row_idx)?;
+                kept_packages.push(locked_package_to_install_package(
+                    lp,
+                    &spec.root_link_map,
+                    input.constrained_deps,
+                    &spec.kept_ambient_peer_installs,
+                    input.arc_client.as_ref(),
+                    input.route_table,
+                    input.gate_stats,
+                ));
+            }
+            Some(kept_packages)
+        })
+        .ok()
+        .flatten()
     }
 }
 
@@ -533,16 +750,20 @@ fn extract_kept_subgraph_spec_from_rows(
 
     for (local, constrained_spec) in input.constrained_deps {
         let is_optional = input.optional_registry_roots.contains(local);
-        let raw_spec_matches = old_specs.get(local.as_str()).is_some_and(|&(old_raw, old_opt)| {
-            current_specs.get(local.as_str()) == Some(&(old_raw, old_opt)) && old_opt == is_optional
-        });
+        let raw_spec_matches = old_specs
+            .get(local.as_str())
+            .is_some_and(|&(old_raw, old_opt)| {
+                current_specs.get(local.as_str()) == Some(&(old_raw, old_opt))
+                    && old_opt == is_optional
+            });
         let catalog_matches = dep_catalogs.get(local.as_str()).is_none_or(|resolution| {
             lockfile
                 .catalogs
                 .get(&resolution.catalog_name)
                 .and_then(|entries| entries.get(local.as_str()))
                 .is_some_and(|entry| {
-                    entry.specifier == resolution.specifier && entry.reference == resolution.reference
+                    entry.specifier == resolution.specifier
+                        && entry.reference == resolution.reference
                 })
         });
 
@@ -683,14 +904,25 @@ fn extract_kept_subgraph_spec_from_rows(
         locals.sort();
     }
 
-    let kept_instance_ids = kept_rows
+    let mut row_index_by_id: HashMap<PackageInstanceId, usize> =
+        HashMap::with_capacity(package_rows.len());
+    for (idx, lp) in package_rows.iter().enumerate() {
+        if let Some(instance_id) = lp.instance_id {
+            row_index_by_id.insert(instance_id, idx);
+        }
+    }
+
+    let kept_row_indices = kept_rows
         .iter()
-        .filter_map(|lp| lp.instance_id)
-        .collect::<Vec<_>>();
+        .map(|lp| {
+            lp.instance_id
+                .and_then(|id| row_index_by_id.get(&id).copied())
+        })
+        .collect::<Option<Vec<_>>>()?;
 
     Some(KeptSubgraphSpec {
         cached_lockfile: None,
-        kept_instance_ids,
+        kept_row_indices,
         root_link_map,
         kept_ambient_peer_installs,
         delta_deps,
@@ -786,7 +1018,10 @@ fn unify_and_merge_delta_packages(
     for (delta_pkg, kept_idx) in &overlapping {
         let kept_pkg = &kept_packages[*kept_idx];
         for (local, delta_target_id) in &delta_pkg.dependency_targets {
-            let mapped_target_id = id_remap.get(delta_target_id).copied().unwrap_or(*delta_target_id);
+            let mapped_target_id = id_remap
+                .get(delta_target_id)
+                .copied()
+                .unwrap_or(*delta_target_id);
             if kept_pkg.dependency_targets.get(local) != Some(&mapped_target_id) {
                 return None;
             }
@@ -957,35 +1192,33 @@ fn collect_omitted_optional_deps(
     }
 }
 
-fn metadata_proves_optional_dep_unresolvable_on_current_platform(
-    metadata: &lpm_registry::PackageMetadata,
+fn platform_slices_prove_optional_dep_unresolvable<'a>(
+    dist_tags: &HashMap<String, String>,
+    versions: impl Iterator<Item = (&'a str, &'a [String], &'a [String], &'a [String])>,
     range_spec: &str,
 ) -> bool {
     let Ok(parsed_range) = NpmRange::parse_registry_spec(range_spec) else {
         return false;
     };
     let tagged_version = parsed_range.dist_tag().and_then(|tag| {
-        metadata
-            .dist_tags
+        dist_tags
             .get(tag)
             .and_then(|version| NpmVersion::parse(version).ok())
     });
 
-    for (ver_str, ver_meta) in &metadata.versions {
+    for (ver_str, os, cpu, libc) in versions {
         let Ok(ver) = NpmVersion::parse(ver_str) else {
             continue;
         };
         if !parsed_range.satisfies_with_dist_tag(&ver, tagged_version.as_ref()) {
             continue;
         }
-        let compatible = (ver_meta.os.is_empty()
-            && ver_meta.cpu.is_empty()
-            && ver_meta.libc.is_empty())
-            || lpm_resolver::is_platform_compatible(&PlatformMeta {
-                os: ver_meta.os.clone(),
-                cpu: ver_meta.cpu.clone(),
-                libc: ver_meta.libc.clone(),
-            });
+        let compatible = (os.is_empty() && cpu.is_empty() && libc.is_empty())
+            || lpm_resolver::is_platform_compatible_values(
+                os.iter().map(String::as_str),
+                cpu.iter().map(String::as_str),
+                libc.iter().map(String::as_str),
+            );
         if compatible {
             return false;
         }
@@ -994,13 +1227,49 @@ fn metadata_proves_optional_dep_unresolvable_on_current_platform(
     true
 }
 
+fn cached_platform_proves_optional_dep_unresolvable(
+    metadata: &lpm_registry::CachedPlatformMetadata,
+    range_spec: &str,
+) -> bool {
+    platform_slices_prove_optional_dep_unresolvable(
+        &metadata.dist_tags,
+        metadata.versions.iter().map(|(ver, meta)| {
+            (
+                ver.as_str(),
+                meta.os.as_slice(),
+                meta.cpu.as_slice(),
+                meta.libc.as_slice(),
+            )
+        }),
+        range_spec,
+    )
+}
+
+fn package_metadata_proves_optional_dep_unresolvable(
+    metadata: &lpm_registry::PackageMetadata,
+    range_spec: &str,
+) -> bool {
+    platform_slices_prove_optional_dep_unresolvable(
+        &metadata.dist_tags,
+        metadata.versions.iter().map(|(ver, meta)| {
+            (
+                ver.as_str(),
+                meta.os.as_slice(),
+                meta.cpu.as_slice(),
+                meta.libc.as_slice(),
+            )
+        }),
+        range_spec,
+    )
+}
+
 enum LocalScanEntry {
     Parsed {
         idx: usize,
-        integrity: String,
+        cache_key: String,
         summary: Arc<CachedKeptManifestSummary>,
     },
-    Missing(usize),
+    Missing,
     Invalid,
 }
 
@@ -1012,8 +1281,9 @@ async fn kept_packages_are_consistent_for_incremental(
     route_table: &RouteTable,
 ) -> bool {
     let lookup = KeptPeerLookup::from_packages(kept_packages);
-    let mut summaries: Vec<Option<Arc<CachedKeptManifestSummary>>> = vec![None; kept_packages.len()];
-    let mut uncached_indices: Vec<(usize, String)> = Vec::new();
+    let mut summaries: Vec<Option<Arc<CachedKeptManifestSummary>>> =
+        vec![None; kept_packages.len()];
+    let mut uncached_indices: Vec<(usize, String, String)> = Vec::new();
 
     {
         let cache = kept_manifest_summary_cache()
@@ -1023,33 +1293,168 @@ async fn kept_packages_are_consistent_for_incremental(
             let Some(integrity) = pkg.integrity.as_deref() else {
                 return false;
             };
-            if let Some(summary) = cache.get(integrity) {
+            let route = route_table.route_for_package(&pkg.name);
+            let reg_key =
+                registry_summary_cache_key(client, &route, &pkg.name, &pkg.version, integrity);
+            if let Some(summary) = cache.get(&reg_key) {
                 if !kept_package_peers_are_clean(pkg, summary, target_names, &lookup) {
                     return false;
                 }
                 summaries[idx] = Some(Arc::clone(summary));
             } else {
-                uncached_indices.push((idx, integrity.to_string()));
+                uncached_indices.push((idx, integrity.to_string(), reg_key));
             }
         }
     }
 
-    let missing_indices = if uncached_indices.is_empty() {
-        Vec::new()
-    } else if let Some(store_v2) = store_v2_handle {
-        let mut object_jobs: Vec<(usize, String, PathBuf)> =
-            Vec::with_capacity(uncached_indices.len());
-        let mut unmapped_indices: Vec<usize> = Vec::new();
-        for (idx, integrity) in uncached_indices {
-            match store_v2.paths().object_dir(&integrity) {
-                Ok(dir) => object_jobs.push((idx, integrity, dir.join("package.json"))),
-                Err(_) => unmapped_indices.push(idx),
+    // Load the compact per-cache-dir summary index once when any kept package
+    // misses the in-process cache so warm CLI runs avoid per-package file reads
+    // and zstd packument decompression.
+    if !uncached_indices.is_empty()
+        && let Some(cache_dir) = client.cache_dir().map(Path::to_path_buf)
+    {
+        let disk_entries =
+            tokio::task::spawn_blocking(move || load_disk_kept_summary_index(&cache_dir))
+                .await
+                .unwrap_or_default();
+        if !disk_entries.is_empty() {
+            let mut remaining = Vec::with_capacity(uncached_indices.len());
+            for (idx, integrity, reg_key) in uncached_indices {
+                if let Some(summary) = disk_entries.get(&reg_key) {
+                    if !kept_package_peers_are_clean(
+                        &kept_packages[idx],
+                        summary,
+                        target_names,
+                        &lookup,
+                    ) {
+                        return false;
+                    }
+                    summaries[idx] = Some(Arc::clone(summary));
+                } else {
+                    remaining.push((idx, integrity, reg_key));
+                }
+            }
+            uncached_indices = remaining;
+
+            let mut cache = kept_manifest_summary_cache()
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (key, summary) in disk_entries {
+                if cache.len() >= MAX_CACHED_MANIFEST_SUMMARIES && !cache.contains_key(&key) {
+                    break;
+                }
+                cache.entry(key).or_insert(summary);
+            }
+        }
+    }
+
+    // Prefer registry metadata from cache so divergent registry peer declarations
+    // (absent from tarball `package.json`) preserve full-resolution peer warnings.
+    let mut need_store_fallback: Vec<(usize, String)> = Vec::new();
+    if !uncached_indices.is_empty() {
+        let fetched: Vec<(
+            usize,
+            String,
+            String,
+            Option<Arc<CachedKeptManifestSummary>>,
+        )> = stream::iter(
+            uncached_indices
+                .into_iter()
+                .map(|(idx, integrity, reg_key)| {
+                    let pkg_name = kept_packages[idx].name.clone();
+                    let pkg_version = kept_packages[idx].version.clone();
+                    let route = route_table.route_for_package(&pkg_name);
+                    let client = Arc::clone(client);
+                    async move {
+                        let summary = client
+                            .cached_version_manifest_summary(&pkg_name, &pkg_version, &route)
+                            .await
+                            .map(summary_from_cached_version_manifest);
+                        (idx, integrity, reg_key, summary)
+                    }
+                }),
+        )
+        .buffer_unordered(16)
+        .collect()
+        .await;
+
+        let mut cache_updates: Vec<(String, Arc<CachedKeptManifestSummary>)> = Vec::new();
+        for (idx, integrity, reg_key, summary) in fetched {
+            if let Some(summary) = summary {
+                if !kept_package_peers_are_clean(
+                    &kept_packages[idx],
+                    &summary,
+                    target_names,
+                    &lookup,
+                ) {
+                    return false;
+                }
+                cache_updates.push((reg_key, Arc::clone(&summary)));
+                summaries[idx] = Some(summary);
+            } else {
+                need_store_fallback.push((idx, integrity));
+            }
+        }
+        if !cache_updates.is_empty() {
+            {
+                let mut cache = kept_manifest_summary_cache()
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (key, summary) in &cache_updates {
+                    if cache.len() >= MAX_CACHED_MANIFEST_SUMMARIES && !cache.contains_key(key) {
+                        break;
+                    }
+                    cache
+                        .entry(key.clone())
+                        .or_insert_with(|| Arc::clone(summary));
+                }
+            }
+            if let Some(cache_dir) = client.cache_dir().map(Path::to_path_buf) {
+                let _ = tokio::task::spawn_blocking(move || {
+                    persist_disk_kept_summary_index(&cache_dir, &cache_updates);
+                })
+                .await;
+            }
+        }
+    }
+
+    if !need_store_fallback.is_empty() {
+        let mut store_uncached: Vec<(usize, String)> = Vec::new();
+        {
+            let cache = kept_manifest_summary_cache()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (idx, integrity) in need_store_fallback {
+                let tar_key = format!("tar:{integrity}");
+                if let Some(summary) = cache.get(&tar_key) {
+                    if !kept_package_peers_are_clean(
+                        &kept_packages[idx],
+                        summary,
+                        target_names,
+                        &lookup,
+                    ) {
+                        return false;
+                    }
+                    summaries[idx] = Some(Arc::clone(summary));
+                } else {
+                    store_uncached.push((idx, integrity));
+                }
             }
         }
 
-        if object_jobs.is_empty() {
-            unmapped_indices
-        } else {
+        if !store_uncached.is_empty() {
+            let Some(store_v2) = store_v2_handle else {
+                return false;
+            };
+            let mut object_jobs: Vec<(usize, String, PathBuf)> =
+                Vec::with_capacity(store_uncached.len());
+            for (idx, integrity) in store_uncached {
+                let Ok(dir) = store_v2.paths().object_dir(&integrity) else {
+                    return false;
+                };
+                object_jobs.push((idx, format!("tar:{integrity}"), dir.join("package.json")));
+            }
+
             let scan_targets = target_names.clone();
             let scan_result = tokio::task::spawn_blocking(move || {
                 let job_count = object_jobs.len();
@@ -1072,13 +1477,14 @@ async fn kept_packages_are_consistent_for_incremental(
                                 if pos >= job_count {
                                     break;
                                 }
-                                let (idx, ref integrity, ref manifest_path) = jobs_ref[pos];
+                                let (idx, ref cache_key, ref manifest_path) = jobs_ref[pos];
                                 let Ok(bytes) = lpm_common::read_file_capped(
                                     manifest_path,
                                     lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
                                 ) else {
-                                    out.push(LocalScanEntry::Missing(idx));
-                                    continue;
+                                    cancelled.store(true, Ordering::Relaxed);
+                                    out.push(LocalScanEntry::Missing);
+                                    break;
                                 };
                                 let Some(summary) = parse_kept_manifest_summary_bytes(&bytes)
                                 else {
@@ -1099,7 +1505,7 @@ async fn kept_packages_are_consistent_for_incremental(
                                 }
                                 out.push(LocalScanEntry::Parsed {
                                     idx,
-                                    integrity: integrity.clone(),
+                                    cache_key: cache_key.clone(),
                                     summary,
                                 });
                             }
@@ -1108,7 +1514,11 @@ async fn kept_packages_are_consistent_for_incremental(
                     }
                     handles
                         .into_iter()
-                        .map(|handle| handle.join().unwrap_or_else(|_| vec![LocalScanEntry::Invalid]))
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .unwrap_or_else(|_| vec![LocalScanEntry::Invalid])
+                        })
                         .collect()
                 });
 
@@ -1120,22 +1530,22 @@ async fn kept_packages_are_consistent_for_incremental(
                 return false;
             };
             let mut newly_parsed: Vec<(String, Arc<CachedKeptManifestSummary>)> = Vec::new();
-            let mut missing = unmapped_indices;
-            let mut saw_invalid = cancelled;
+            let mut saw_invalid_or_missing = cancelled;
 
             for batch in batches {
                 for entry in batch {
                     match entry {
                         LocalScanEntry::Parsed {
                             idx,
-                            integrity,
+                            cache_key,
                             summary,
                         } => {
-                            newly_parsed.push((integrity, Arc::clone(&summary)));
+                            newly_parsed.push((cache_key, Arc::clone(&summary)));
                             summaries[idx] = Some(summary);
                         }
-                        LocalScanEntry::Missing(idx) => missing.push(idx),
-                        LocalScanEntry::Invalid => saw_invalid = true,
+                        LocalScanEntry::Missing | LocalScanEntry::Invalid => {
+                            saw_invalid_or_missing = true;
+                        }
                     }
                 }
             }
@@ -1144,16 +1554,15 @@ async fn kept_packages_are_consistent_for_incremental(
                 let mut cache = kept_manifest_summary_cache()
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (integrity, summary) in newly_parsed {
-                    if cache.len() >= MAX_CACHED_MANIFEST_SUMMARIES && !cache.contains_key(&integrity)
-                    {
+                for (key, summary) in newly_parsed {
+                    if cache.len() >= MAX_CACHED_MANIFEST_SUMMARIES && !cache.contains_key(&key) {
                         break;
                     }
-                    cache.entry(integrity).or_insert(summary);
+                    cache.entry(key).or_insert(summary);
                 }
             }
 
-            if saw_invalid {
+            if saw_invalid_or_missing {
                 return false;
             }
 
@@ -1163,59 +1572,6 @@ async fn kept_packages_are_consistent_for_incremental(
                 {
                     return false;
                 }
-            }
-
-            missing
-        }
-    } else {
-        uncached_indices.into_iter().map(|(idx, _)| idx).collect()
-    };
-
-    if !missing_indices.is_empty() {
-        let fetched: Vec<(usize, Option<Arc<CachedKeptManifestSummary>>)> =
-            stream::iter(missing_indices.into_iter().map(|idx| {
-                let pkg_name = kept_packages[idx].name.clone();
-                let pkg_version = kept_packages[idx].version.clone();
-                let route = route_table.route_for_package(&pkg_name);
-                let client = Arc::clone(client);
-                async move {
-                    let summary = client
-                        .cached_package_metadata(&pkg_name, &route)
-                        .await
-                        .and_then(|metadata| {
-                            metadata
-                                .version(&pkg_version)
-                                .map(summary_from_version_metadata)
-                        });
-                    (idx, summary)
-                }
-            }))
-            .buffer_unordered(16)
-            .collect()
-            .await;
-
-        let mut cache_updates: Vec<(String, Arc<CachedKeptManifestSummary>)> = Vec::new();
-        for (idx, summary) in fetched {
-            let Some(summary) = summary else {
-                return false;
-            };
-            if !kept_package_peers_are_clean(&kept_packages[idx], &summary, target_names, &lookup) {
-                return false;
-            }
-            if let Some(integrity) = kept_packages[idx].integrity.as_ref() {
-                cache_updates.push((integrity.clone(), Arc::clone(&summary)));
-            }
-            summaries[idx] = Some(summary);
-        }
-        if !cache_updates.is_empty() {
-            let mut cache = kept_manifest_summary_cache()
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (integrity, summary) in cache_updates {
-                if cache.len() >= MAX_CACHED_MANIFEST_SUMMARIES && !cache.contains_key(&integrity) {
-                    break;
-                }
-                cache.entry(integrity).or_insert(summary);
             }
         }
     }
@@ -1229,28 +1585,69 @@ async fn kept_packages_are_consistent_for_incremental(
     }
 
     if !omitted_optional_deps.is_empty() {
-        let checks: Vec<bool> = stream::iter(omitted_optional_deps.into_iter().map(
-            |(target_name, target_range)| {
-                let route = route_table.route_for_package(&target_name);
-                let client = Arc::clone(client);
-                async move {
-                    let Some(metadata) = client.cached_package_metadata(&target_name, &route).await
-                    else {
-                        return false;
-                    };
-                    metadata_proves_optional_dep_unresolvable_on_current_platform(
-                        &metadata,
-                        &target_range,
-                    )
-                }
-            },
-        ))
+        let checks: Vec<(String, String, Option<bool>)> = stream::iter(
+            omitted_optional_deps
+                .into_iter()
+                .map(|(target_name, target_range)| {
+                    let route = route_table.route_for_package(&target_name);
+                    let client = Arc::clone(client);
+                    async move {
+                        let result = client
+                            .cached_platform_metadata(&target_name, &route)
+                            .await
+                            .map(|metadata| {
+                                cached_platform_proves_optional_dep_unresolvable(
+                                    &metadata,
+                                    &target_range,
+                                )
+                            });
+                        (target_name, target_range, result)
+                    }
+                }),
+        )
         .buffer_unordered(16)
         .collect()
         .await;
 
-        if checks.into_iter().any(|proven_unresolvable| !proven_unresolvable) {
-            return false;
+        let mut uncached: Vec<(String, String)> = Vec::new();
+        for (target_name, target_range, result) in checks {
+            match result {
+                Some(true) => {}
+                Some(false) => return false,
+                None => uncached.push((target_name, target_range)),
+            }
+        }
+
+        // On a fresh clone with an empty metadata cache, probe only the omitted
+        // optional packages (bounded) instead of falling back to full resolution
+        // of the entire lockfile graph. This also warms the cache for future runs.
+        if !uncached.is_empty() {
+            if uncached.len() > MAX_UNCACHED_OPTIONAL_PROBES {
+                return false;
+            }
+            let probed: Vec<bool> =
+                stream::iter(uncached.into_iter().map(|(target_name, target_range)| {
+                    let route = route_table.route_for_package(&target_name);
+                    let client = Arc::clone(client);
+                    async move {
+                        let Ok(metadata) =
+                            client.get_npm_metadata_routed(&target_name, route).await
+                        else {
+                            return false;
+                        };
+                        package_metadata_proves_optional_dep_unresolvable(&metadata, &target_range)
+                    }
+                }))
+                .buffer_unordered(16)
+                .collect()
+                .await;
+
+            if probed
+                .into_iter()
+                .any(|proven_unresolvable| !proven_unresolvable)
+            {
+                return false;
+            }
         }
     }
 
@@ -1341,7 +1738,13 @@ mod tests {
     fn merge_unifies_shared_leaf_onto_existing_kept_instance() {
         let kept_shared = make_pkg("ms", "1.0.0", "existing->ms", &[], false);
         let kept_shared_id = kept_shared.instance_id.unwrap();
-        let kept_root = make_pkg("existing", "1.0.0", "existing", &[("ms", kept_shared_id)], true);
+        let kept_root = make_pkg(
+            "existing",
+            "1.0.0",
+            "existing",
+            &[("ms", kept_shared_id)],
+            true,
+        );
 
         let delta_shared = make_pkg("ms", "1.0.0", "added->ms", &[], false);
         let delta_shared_id = delta_shared.instance_id.unwrap();
@@ -1377,7 +1780,13 @@ mod tests {
     fn merge_promotes_shared_transitive_to_direct_root_and_flags_for_peer_check() {
         let kept_shared = make_pkg("ms", "1.0.0", "existing->ms", &[], false);
         let kept_shared_id = kept_shared.instance_id.unwrap();
-        let kept_root = make_pkg("existing", "1.0.0", "existing", &[("ms", kept_shared_id)], true);
+        let kept_root = make_pkg(
+            "existing",
+            "1.0.0",
+            "existing",
+            &[("ms", kept_shared_id)],
+            true,
+        );
 
         let delta_direct = make_pkg("ms", "1.0.0", "ms", &[], true);
 
@@ -1416,7 +1825,12 @@ mod tests {
         )
         .expect("summary parses");
         assert!(
-            !kept_package_peers_are_clean(&kept_with_unmet, &required_missing, &empty_targets, &lookup),
+            !kept_package_peers_are_clean(
+                &kept_with_unmet,
+                &required_missing,
+                &empty_targets,
+                &lookup
+            ),
             "existing unmet required peer must decline incremental reuse so warnings are preserved"
         );
 
@@ -1425,7 +1839,12 @@ mod tests {
         )
         .expect("summary parses");
         assert!(
-            kept_package_peers_are_clean(&kept_with_unmet, &optional_missing, &empty_targets, &lookup),
+            kept_package_peers_are_clean(
+                &kept_with_unmet,
+                &optional_missing,
+                &empty_targets,
+                &lookup
+            ),
             "missing optional peer emits no warning and stays eligible"
         );
 
@@ -1462,7 +1881,7 @@ mod tests {
         }))
         .expect("parse metadata");
         assert!(
-            !metadata_proves_optional_dep_unresolvable_on_current_platform(&metadata, "^1.0.0"),
+            !package_metadata_proves_optional_dep_unresolvable(&metadata, "^1.0.0"),
             "optional dep compatible with current platform must decline incremental reuse"
         );
 
@@ -1479,8 +1898,32 @@ mod tests {
             }))
             .expect("parse incompatible metadata");
         assert!(
-            metadata_proves_optional_dep_unresolvable_on_current_platform(&incompatible, "^1.0.0"),
+            package_metadata_proves_optional_dep_unresolvable(&incompatible, "^1.0.0"),
             "optional dep incompatible with current platform remains eligible"
+        );
+    }
+
+    #[test]
+    fn disk_kept_manifest_summary_index_round_trips_persisted_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = Arc::new(CachedKeptManifestSummary {
+            peers: vec![("react".to_string(), "^18.0.0".to_string(), false)],
+            optional_deps: vec![("@esbuild/linux-x64".to_string(), "0.25.0".to_string())],
+        });
+        persist_disk_kept_summary_index(
+            tmp.path(),
+            &[(
+                "reg:test\x00pkg\x001.0.0\x00sha512-abc".to_string(),
+                Arc::clone(&entry),
+            )],
+        );
+
+        let loaded = load_disk_kept_summary_index(tmp.path());
+        assert_eq!(
+            loaded
+                .get("reg:test\x00pkg\x001.0.0\x00sha512-abc")
+                .map(Arc::as_ref),
+            Some(entry.as_ref())
         );
     }
 

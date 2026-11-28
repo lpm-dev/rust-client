@@ -875,9 +875,12 @@ pub(super) struct SpawnedMemberScope {
 pub(super) fn capture_spawned_member_scope(
     project_dir: &Path,
 ) -> Result<SpawnedMemberScope, LpmError> {
-    let target = if let Ok((coordinator, importer)) = ACTIVE_TARGET
-        .try_with(|target| (Arc::clone(&target.coordinator), Arc::clone(&target.importer)))
-    {
+    let target = if let Ok((coordinator, importer)) = ACTIVE_TARGET.try_with(|target| {
+        (
+            Arc::clone(&target.coordinator),
+            Arc::clone(&target.importer),
+        )
+    }) {
         Some((coordinator, importer))
     } else if let Ok((root, coordinator)) = ACTIVE_TRANSACTION.try_with(|transaction| {
         (
@@ -897,10 +900,7 @@ pub(super) fn capture_spawned_member_scope(
     })
 }
 
-pub(super) async fn with_spawned_member_scope<F, T>(
-    scope_ctx: SpawnedMemberScope,
-    future: F,
-) -> T
+pub(super) async fn with_spawned_member_scope<F, T>(scope_ctx: SpawnedMemberScope, future: F) -> T
 where
     F: Future<Output = T>,
 {

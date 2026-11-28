@@ -449,6 +449,56 @@ fn sanitize_cache_key_for_log(key: &str) -> String {
     key.split(['?', '#']).next().unwrap_or(key).to_string()
 }
 
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct CachedPlatformVersion {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub os: Vec<String>,
+    #[serde(default)]
+    pub cpu: Vec<String>,
+    #[serde(default)]
+    pub libc: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct CachedPlatformMetadata {
+    pub name: String,
+    #[serde(default, rename = "dist-tags")]
+    pub dist_tags: HashMap<String, String>,
+    #[serde(default)]
+    pub versions: HashMap<String, CachedPlatformVersion>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CachedVersionManifestSummary {
+    pub peer_dependencies: HashMap<String, String>,
+    pub peer_dependencies_meta: HashMap<String, PeerDependencyMeta>,
+    pub optional_dependencies: HashMap<String, String>,
+    pub bundle_dependencies: Vec<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct PartialManifestVersion {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "peerDependencies")]
+    peer_dependencies: HashMap<String, String>,
+    #[serde(default, rename = "peerDependenciesMeta")]
+    peer_dependencies_meta: HashMap<String, PeerDependencyMeta>,
+    #[serde(default, rename = "optionalDependencies")]
+    optional_dependencies: HashMap<String, String>,
+    #[serde(default, rename = "bundleDependencies")]
+    bundle_dependencies: Vec<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct PartialManifestPackument {
+    name: String,
+    #[serde(default)]
+    versions: HashMap<String, PartialManifestVersion>,
+}
+
 impl RegistryClient {
     // ─── Metadata Cache ──────────────────────────────────────────────
 
@@ -614,6 +664,86 @@ impl RegistryClient {
             return None;
         }
         Some(Arc::new(metadata))
+    }
+
+    /// Read only the `dist-tags` and per-version `os`/`cpu`/`libc` fields of a
+    /// cached packument without decoding full `PackageMetadata`.
+    pub async fn cached_platform_metadata(
+        &self,
+        name: &str,
+        route: &crate::UpstreamRoute,
+    ) -> Option<CachedPlatformMetadata> {
+        if let Some(metadata) = self.npm_metadata_memory_cache(name, route) {
+            let versions = metadata
+                .versions
+                .iter()
+                .map(|(ver, meta)| {
+                    (
+                        ver.clone(),
+                        CachedPlatformVersion {
+                            name: meta.name.clone(),
+                            os: meta.os.clone(),
+                            cpu: meta.cpu.clone(),
+                            libc: meta.libc.clone(),
+                        },
+                    )
+                })
+                .collect();
+            return Some(CachedPlatformMetadata {
+                name: metadata.name.clone(),
+                dist_tags: metadata.dist_tags.clone(),
+                versions,
+            });
+        }
+        let key = self.routed_metadata_storage_cache_key(name, route)?;
+        let (metadata, _) = self
+            .read_metadata_cache_as_async::<CachedPlatformMetadata>(&key)
+            .await?;
+        if metadata.name != name
+            || metadata
+                .versions
+                .values()
+                .any(|version| version.name != name)
+        {
+            return None;
+        }
+        Some(metadata)
+    }
+
+    /// Read only the peer/optional/bundled dependency fields for one cached
+    /// package version via streaming partial-struct deserialization.
+    pub async fn cached_version_manifest_summary(
+        &self,
+        name: &str,
+        version: &str,
+        route: &crate::UpstreamRoute,
+    ) -> Option<CachedVersionManifestSummary> {
+        if let Some(metadata) = self.npm_metadata_memory_cache(name, route) {
+            let version_meta = metadata.version(version)?;
+            return Some(CachedVersionManifestSummary {
+                peer_dependencies: version_meta.peer_dependencies.clone(),
+                peer_dependencies_meta: version_meta.peer_dependencies_meta.clone(),
+                optional_dependencies: version_meta.optional_dependencies.clone(),
+                bundle_dependencies: version_meta.bundle_dependencies.clone(),
+            });
+        }
+        let key = self.routed_metadata_storage_cache_key(name, route)?;
+        let (mut metadata, _) = self
+            .read_metadata_cache_as_async::<PartialManifestPackument>(&key)
+            .await?;
+        if metadata.name != name {
+            return None;
+        }
+        let version_meta = metadata.versions.remove(version)?;
+        if version_meta.name != name {
+            return None;
+        }
+        Some(CachedVersionManifestSummary {
+            peer_dependencies: version_meta.peer_dependencies,
+            peer_dependencies_meta: version_meta.peer_dependencies_meta,
+            optional_dependencies: version_meta.optional_dependencies,
+            bundle_dependencies: version_meta.bundle_dependencies,
+        })
     }
 
     /// Seed one immutable, already-validated packument for later resolver use.

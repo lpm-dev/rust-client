@@ -1514,7 +1514,8 @@ mod tests {
 
         let directory =
             cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
-        remove_owned_cmd_shim(&directory, &shim, &target).unwrap();
+        let freed = remove_owned_cmd_shim(&directory, &shim, &target, true).unwrap();
+        assert!(freed > 0);
 
         assert!(
             shim.symlink_metadata().is_err(),
@@ -1588,7 +1589,10 @@ mod tests {
         let directory =
             cap_std::fs::Dir::open_ambient_dir(&bin, cap_std::ambient_authority()).unwrap();
         for path in [&shim, &other] {
-            remove_owned_cmd_shim(&directory, path, &target).unwrap();
+            assert_eq!(
+                remove_owned_cmd_shim(&directory, path, &target, false).unwrap(),
+                0
+            );
         }
 
         assert!(shim.symlink_metadata().is_err());
@@ -1617,7 +1621,10 @@ mod tests {
 
         let directory =
             cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
-        remove_owned_cmd_shim(&directory, &shim, &expected_target).unwrap();
+        assert_eq!(
+            remove_owned_cmd_shim(&directory, &shim, &expected_target, true).unwrap(),
+            0
+        );
 
         assert!(
             shim.is_file(),

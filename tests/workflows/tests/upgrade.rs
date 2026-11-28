@@ -3054,7 +3054,11 @@ async fn upgrade_single_package_reuses_unchanged_locked_subgraphs() {
         mock.with_full_package_metadata(
             name,
             version,
-            &[(version, serde_json::json!({}), Some(make_tarball(name, version)))],
+            &[(
+                version,
+                serde_json::json!({}),
+                Some(make_tarball(name, version)),
+            )],
         )
         .await;
     }
@@ -3062,8 +3066,16 @@ async fn upgrade_single_package_reuses_unchanged_locked_subgraphs() {
         "bump-me",
         "1.1.0",
         &[
-            ("1.0.0", serde_json::json!({}), Some(make_tarball("bump-me", "1.0.0"))),
-            ("1.1.0", serde_json::json!({}), Some(make_tarball("bump-me", "1.1.0"))),
+            (
+                "1.0.0",
+                serde_json::json!({}),
+                Some(make_tarball("bump-me", "1.0.0")),
+            ),
+            (
+                "1.1.0",
+                serde_json::json!({}),
+                Some(make_tarball("bump-me", "1.1.0")),
+            ),
         ],
     )
     .await;

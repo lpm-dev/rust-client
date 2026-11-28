@@ -669,16 +669,12 @@ pub fn refresh_links_after_mutated_packages(
     }
 
     let links_root = store.paths().links_root();
-    let mut canonical_links_root: Option<PathBuf> = None;
-    let mut mutated_canonical: HashSet<PathBuf> = HashSet::new();
+    let canonical_links_root = links_root.canonicalize().ok();
+    let mut mutated_canonical: HashSet<PathBuf> =
+        HashSet::with_capacity(mutated_package_dirs.len());
     for path in mutated_package_dirs {
-        if path.strip_prefix(&links_root).is_err() {
-            if canonical_links_root.is_none() {
-                canonical_links_root = links_root.canonicalize().ok();
-            }
-            if let Ok(canonical) = path.canonicalize() {
-                mutated_canonical.insert(canonical);
-            }
+        if let Ok(canonical) = path.canonicalize() {
+            mutated_canonical.insert(canonical);
         }
     }
 

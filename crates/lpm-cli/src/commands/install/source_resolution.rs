@@ -2080,20 +2080,48 @@ pub(super) fn materialize_local_tarball_streaming(
     use sha2::Digest as _;
     use std::io::Read as _;
 
-    let mut file = std::fs::File::open(abs_path).map_err(LpmError::Io)?;
-    let metadata = file.metadata().map_err(LpmError::Io)?;
-    if !metadata.is_file() {
-        return Err(LpmError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "local tarball path is not a regular file",
-        )));
-    }
+    let (mut file, metadata) =
+        lpm_common::open_regular_file_nonblocking(abs_path).map_err(LpmError::Io)?;
     let declared_len = metadata.len();
     if declared_len > limit {
         return Err(LpmError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("file is {declared_len} bytes; exceeds local-tarball ceiling of {limit} bytes"),
         )));
+    }
+
+    // Small/medium archives that fit the buffered libdeflate fast path are read once
+    // into memory so a store miss hashes and extracts in a single pass with zero re-reads.
+    if let Some(store_v2) = store_v2
+        && lpm_extractor::file_fits_buffered_extraction(&file)
+    {
+        let mut bytes = Vec::with_capacity(declared_len as usize);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(LpmError::Io)?;
+            if n == 0 {
+                break;
+            }
+            if (bytes.len() as u64).saturating_add(n as u64) > limit {
+                return Err(LpmError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("file exceeds local-tarball ceiling of {limit} bytes while reading"),
+                )));
+            }
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        let digest = sha2::Sha256::digest(&bytes).to_vec();
+        let integrity = lpm_common::integrity::Integrity {
+            algorithm: lpm_common::integrity::HashAlgorithm::Sha256,
+            hash: digest,
+        };
+        let integrity_sri = integrity.to_string();
+        let cas_path = if let Some(reusable_dir) = store_v2.reusable_object_dir(&integrity_sri)? {
+            reusable_dir
+        } else {
+            store_v2.extract_object(&integrity_sri, &bytes)?
+        };
+        return Ok((cas_path, integrity_sri));
     }
 
     let mut hasher = sha2::Sha256::new();
@@ -2126,7 +2154,7 @@ pub(super) fn materialize_local_tarball_streaming(
             reusable_dir
         } else {
             store_v2
-                .extract_object_from_verified_file(file, &integrity_sri)?
+                .extract_object_from_verified_file(file, &integrity_sri, Some(limit))?
                 .0
         }
     } else {

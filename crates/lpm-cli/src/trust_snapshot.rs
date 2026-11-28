@@ -197,6 +197,28 @@ tokio::task_local! {
     static PENDING_INSTALL_SNAPSHOTS: std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, TrustSnapshot>>>;
 }
 
+pub(crate) type SpawnedTrustSnapshotScope =
+    std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, TrustSnapshot>>>;
+
+pub(crate) fn capture_spawned_scope() -> Option<SpawnedTrustSnapshotScope> {
+    PENDING_INSTALL_SNAPSHOTS
+        .try_with(std::sync::Arc::clone)
+        .ok()
+}
+
+pub(crate) async fn with_spawned_scope<F, T>(
+    scope_ctx: Option<SpawnedTrustSnapshotScope>,
+    future: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    match scope_ctx {
+        Some(pending) => PENDING_INSTALL_SNAPSHOTS.scope(pending, future).await,
+        None => future.await,
+    }
+}
+
 // The outer command includes root lifecycle scripts and manifest finalization.
 // Keep the pre-script capture, but publish it only if that whole command succeeds.
 pub(crate) fn scope_install<F, T>(
@@ -572,5 +594,40 @@ mod tests {
         let notice = format_new_bindings_notice(&adds).expect("non-empty");
         assert!(notice.contains("axios@1.14.1"));
         assert!(notice.contains("lpm trust diff"));
+    }
+
+    #[tokio::test]
+    async fn spawned_trust_snapshot_scope_defers_writes_and_discards_on_failure() {
+        let dir = tempdir().unwrap();
+        let member_dir = dir.path().join("member-a");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        let member_for_spawn = member_dir.clone();
+
+        let outcome: Result<(), LpmError> = scope_install(async move {
+            let captured = capture_spawned_scope();
+            assert!(
+                captured.is_some(),
+                "capture_spawned_scope must capture pending trust snapshot map"
+            );
+            tokio::spawn(with_spawned_scope(captured, async move {
+                let snap = TrustSnapshot::capture_current(&TrustedDependencies::default());
+                stage_install_snapshot(&member_for_spawn, snap).unwrap();
+            }))
+            .await
+            .unwrap();
+
+            assert!(
+                !snapshot_path(&member_dir).exists(),
+                "spawned worker must defer trust-snapshot.json until outer install succeeds"
+            );
+            Err(LpmError::Registry("sibling member failed".into()))
+        })
+        .await;
+
+        assert!(outcome.is_err());
+        assert!(
+            !snapshot_path(&dir.path().join("member-a")).exists(),
+            "failed outer install must not flush staged trust snapshots from succeeding siblings"
+        );
     }
 }

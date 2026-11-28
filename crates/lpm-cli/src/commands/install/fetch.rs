@@ -884,17 +884,9 @@ pub(super) async fn run_online_fetch_phase(
                 let verified_local_archives = Arc::clone(&verified_local_archives);
                 async move {
                     tokio::task::spawn_blocking(move || -> Result<(), LpmError> {
-                        let file = std::fs::File::open(&archive_path).map_err(LpmError::Io)?;
-                        let metadata = file.metadata().map_err(LpmError::Io)?;
-                        if !metadata.is_file() {
-                            return Err(LpmError::Io(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                format!(
-                                    "local archive {} is not a regular file",
-                                    archive_path.display()
-                                ),
-                            )));
-                        }
+                        let (file, metadata) =
+                            lpm_common::open_regular_file_nonblocking(&archive_path)
+                                .map_err(LpmError::Io)?;
                         if metadata.len() > MAX_LOCAL_TARBALL_BYTES {
                             return Err(LpmError::Io(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,

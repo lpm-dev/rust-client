@@ -7678,3 +7678,122 @@ fn read_only_store_reuses_link_entry_when_lock_file_already_exists() {
         .expect("read-only store must reuse a valid link entry even when its lock file exists");
     assert!(!reused.freshly_populated);
 }
+
+#[test]
+fn extract_object_from_pipelined_stream_preserves_extraction_error_when_cancelled() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CancellableBytesReader {
+        data: Vec<u8>,
+        pos: usize,
+        cancelled: Arc<AtomicBool>,
+        yielded_interrupt: bool,
+    }
+
+    impl std::io::Read for CancellableBytesReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.cancelled.load(Ordering::Acquire) {
+                if !self.yielded_interrupt {
+                    self.yielded_interrupt = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "cancelled",
+                    ));
+                }
+                return Ok(0);
+            }
+            let remaining = &self.data[self.pos..];
+            if remaining.is_empty() {
+                return Ok(0);
+            }
+            let take = remaining.len().min(buf.len()).min(256);
+            buf[..take].copy_from_slice(&remaining[..take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    // Build a valid gzipped tar containing an unsafe path traversal entry followed
+    // by trailing bytes so extraction fails mid-stream and cancels the input.
+    let mut tar_buf = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_buf);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_link(&mut header, "package/escape", "../../etc/passwd")
+            .unwrap();
+        let mut big_header = tar::Header::new_gnu();
+        let big_payload = vec![b'x'; 64 * 1024];
+        big_header.set_size(big_payload.len() as u64);
+        big_header.set_mode(0o644);
+        big_header.set_cksum();
+        builder
+            .append_data(&mut big_header, "package/data.txt", big_payload.as_slice())
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &tar_buf).unwrap();
+    let tgz = encoder.finish().unwrap();
+    let expected_sri =
+        Integrity::from_bytes(lpm_common::integrity::HashAlgorithm::Sha512, &tgz).to_string();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_flag = Arc::clone(&cancelled);
+    let reader = CancellableBytesReader {
+        data: tgz,
+        pos: 0,
+        cancelled,
+        yielded_interrupt: false,
+    };
+
+    let err = store
+        .extract_object_from_pipelined_stream(reader, Some(&expected_sri), 1024 * 1024, move || {
+            cancel_flag.store(true, Ordering::Release)
+        })
+        .unwrap_err();
+    assert!(
+        !matches!(err, LpmError::IntegrityMismatch { .. }),
+        "cancelled pipelined extraction must report the extraction error, not IntegrityMismatch: {err:?}"
+    );
+}
+
+#[test]
+fn extract_object_from_verified_file_enforces_max_compressed_size_ceiling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let mut tar_buf = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_buf);
+        let payload = br#"{"name":"capped","version":"1.0.0"}"#;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "package/package.json", payload.as_slice())
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &tar_buf).unwrap();
+    let tgz = encoder.finish().unwrap();
+    let sri = Integrity::from_bytes(lpm_common::integrity::HashAlgorithm::Sha256, &tgz).to_string();
+    let archive_path = tmp.path().join("capped.tgz");
+    std::fs::write(&archive_path, &tgz).unwrap();
+
+    let file = std::fs::File::open(&archive_path).unwrap();
+    let err = store
+        .extract_object_from_verified_file(file, &sri, Some((tgz.len() - 1) as u64))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds local-tarball ceiling"),
+        "expected byte-ceiling error, got: {err}"
+    );
+    assert!(store.reusable_object_dir(&sri).unwrap().is_none());
+}
