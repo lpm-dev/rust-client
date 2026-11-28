@@ -515,8 +515,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                             },
                                         ));
                                     Some(selected_tx)
-                                } else if route_table.supports_workspace_fetch_sharing()
-                                    && let Some(hub) = workspace_resolution::fetch_overlap_hub()
+                                } else if let Some(hub) =
+                                    workspace_resolution::fetch_overlap_hub_for_route(&route_table)
                                 {
                                     let (tx, rx) = selected_package_channel(&fetch_semaphore);
                                     fetch_overlap_join =

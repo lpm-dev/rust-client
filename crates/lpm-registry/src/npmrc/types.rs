@@ -236,6 +236,128 @@ impl TlsOverrides {
             && self.identity_keyfile.is_none()
             && self.per_origin.is_empty()
     }
+
+    /// Compute a canonical SHA-256 fingerprint of all effective TLS overrides
+    /// for security-preserving workspace equivalence grouping.
+    ///
+    /// Returns `Ok(None)` when no custom TLS overrides are active, `Ok(Some(digest))`
+    /// when every configured TLS input can be uniquely identified, or `Err(())`
+    /// when a configured file path is relative without a resolved anchor and
+    /// cannot be canonicalized unambiguously.
+    pub(crate) fn workspace_fingerprint(&self) -> Result<Option<[u8; 32]>, ()> {
+        use sha2::{Digest, Sha256};
+
+        if self.is_empty() {
+            return Ok(None);
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"lpm-tls-workspace-v1\0");
+
+        let strict_ssl_disabled = matches!(self.strict_ssl.as_ref(), Some(t) if !t.value);
+        hasher.update([u8::from(strict_ssl_disabled)]);
+
+        hasher.update((self.extra_roots.len() as u64).to_le_bytes());
+        for root in &self.extra_roots {
+            let bytes = root.pem_bytes.as_ref();
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+
+        hash_optional_tagged_path(&mut hasher, self.identity_certfile.as_ref())?;
+        hash_optional_tagged_path(&mut hasher, self.identity_keyfile.as_ref())?;
+
+        let mut per_origin: Vec<(&OriginKey, &OriginTlsOverrides)> = self
+            .per_origin
+            .iter()
+            .filter(|(_, overrides)| !overrides.is_empty())
+            .collect();
+        per_origin.sort_unstable_by(|(left, _), (right, _)| {
+            left.host_lower
+                .cmp(&right.host_lower)
+                .then_with(|| left.port.cmp(&right.port))
+        });
+        hasher.update((per_origin.len() as u64).to_le_bytes());
+        for (origin, overrides) in per_origin {
+            hasher.update((origin.host_lower.len() as u64).to_le_bytes());
+            hasher.update(origin.host_lower.as_bytes());
+            match origin.port {
+                Some(port) => {
+                    hasher.update([1u8]);
+                    hasher.update(port.to_le_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+            hasher.update((overrides.cafiles.len() as u64).to_le_bytes());
+            for cafile in &overrides.cafiles {
+                hash_tagged_path(&mut hasher, cafile)?;
+            }
+            hash_optional_tagged_path(&mut hasher, overrides.certfile.as_ref())?;
+            hash_optional_tagged_path(&mut hasher, overrides.keyfile.as_ref())?;
+        }
+
+        Ok(Some(hasher.finalize().into()))
+    }
+}
+
+fn hash_optional_tagged_path(
+    hasher: &mut sha2::Sha256,
+    path: Option<&TaggedPath>,
+) -> Result<(), ()> {
+    use sha2::Digest as _;
+
+    match path {
+        Some(tagged) => {
+            hasher.update([1u8]);
+            hash_tagged_path(hasher, tagged)
+        }
+        None => {
+            hasher.update([0u8]);
+            Ok(())
+        }
+    }
+}
+
+fn hash_tagged_path(hasher: &mut sha2::Sha256, tagged: &TaggedPath) -> Result<(), ()> {
+    use sha2::Digest as _;
+
+    let resolved = tagged.resolve();
+    let canonical = match std::fs::canonicalize(&resolved) {
+        Ok(canonical) => canonical,
+        Err(_) if resolved.is_absolute() => resolved,
+        Err(_) => return Err(()),
+    };
+    let path_bytes = canonical.as_os_str().as_encoded_bytes();
+    hasher.update((path_bytes.len() as u64).to_le_bytes());
+    hasher.update(path_bytes);
+
+    match std::fs::metadata(&canonical) {
+        Ok(metadata) => {
+            hasher.update([1u8]);
+            hasher.update(metadata.len().to_le_bytes());
+            if let Ok(modified) = metadata.modified()
+                && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                hasher.update([1u8]);
+                hasher.update(duration.as_secs().to_le_bytes());
+                hasher.update(duration.subsec_nanos().to_le_bytes());
+            } else {
+                hasher.update([0u8]);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                hasher.update(metadata.dev().to_le_bytes());
+                hasher.update(metadata.ino().to_le_bytes());
+                hasher.update(metadata.ctime().to_le_bytes());
+                hasher.update(metadata.ctime_nsec().to_le_bytes());
+            }
+        }
+        Err(_) => {
+            hasher.update([0u8]);
+        }
+    }
+    Ok(())
 }
 
 /// Origin key for auth lookup: case-insensitive host + optional port.

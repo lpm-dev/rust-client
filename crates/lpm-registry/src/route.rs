@@ -59,8 +59,8 @@ pub enum RouteMode {
     Direct,
 }
 
-/// Route and credential identity used to decide whether workspace importer
-/// requests may share one resolver traversal.
+/// Route, credential, and TLS identity used to decide whether workspace importer
+/// requests may share one resolver traversal and HTTP client pool.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkspaceResolutionKey {
     mode: RouteMode,
@@ -68,6 +68,7 @@ pub struct WorkspaceResolutionKey {
     scope_registries: Vec<(String, String)>,
     credentialed_origins: Vec<(AuthScope, [u8; 32])>,
     package_route_overrides: Vec<(String, RouteMode)>,
+    tls_fingerprint: Option<[u8; 32]>,
 }
 
 /// The concrete upstream selected for a single package.
@@ -518,6 +519,19 @@ impl RouteTable {
         self.npmrc.auth_for_url(url)
     }
 
+    /// Whether `.npmrc` configured any origin-scoped credentials.
+    #[inline]
+    pub fn has_any_origin_auth(&self) -> bool {
+        !self.npmrc.origin_auth.is_empty()
+    }
+
+    /// Whether `.npmrc` configured any active TLS overrides (`cafile`, `ca`,
+    /// `strict-ssl=false`, client identity, or per-origin TLS).
+    #[inline]
+    pub fn has_tls_overrides(&self) -> bool {
+        !self.npmrc.tls.is_empty()
+    }
+
     /// Borrow the underlying `RouteMode`. Useful for code paths that
     /// haven't been npmrc-aware-ified yet.
     pub fn mode(&self) -> RouteMode {
@@ -537,12 +551,11 @@ impl RouteTable {
     }
 
     /// Return an equivalence key for resolver inputs that may safely share a
-    /// workspace union. Registry mappings and opaque credential fingerprints
-    /// participate in the key; TLS-customized routes stay isolated.
+    /// workspace union, resolver caches, and HTTP client pools. Registry
+    /// mappings, opaque credential fingerprints, and a cryptographic
+    /// fingerprint of all effective TLS overrides participate in the key.
     pub fn workspace_resolution_key(&self) -> Option<WorkspaceResolutionKey> {
-        if !self.npmrc.tls.is_empty() {
-            return None;
-        }
+        let tls_fingerprint = self.npmrc.tls.workspace_fingerprint().ok()?;
 
         let mut scope_registries = self
             .npmrc
@@ -581,6 +594,7 @@ impl RouteTable {
             scope_registries,
             credentialed_origins,
             package_route_overrides,
+            tls_fingerprint,
         })
     }
 
@@ -1316,6 +1330,68 @@ mod tests {
         let table = make_table("strict-ssl=true\n", RouteMode::Direct);
 
         assert!(table.workspace_resolution_key().is_some());
+    }
+
+    #[test]
+    fn workspace_resolution_key_groups_matching_tls_and_separates_differing_tls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_a = dir.path().join("ca-a.pem");
+        let ca_b = dir.path().join("ca-b.pem");
+        let cert_a = rcgen::generate_simple_self_signed(vec!["a.internal".to_string()])
+            .expect("cert a")
+            .cert
+            .pem();
+        let cert_b = rcgen::generate_simple_self_signed(vec!["b.internal".to_string()])
+            .expect("cert b")
+            .cert
+            .pem();
+        std::fs::write(&ca_a, &cert_a).unwrap();
+        std::fs::write(&ca_b, &cert_b).unwrap();
+
+        let first_ca = make_table(
+            &format!("registry=https://npm.internal/\ncafile={}\n", ca_a.display()),
+            RouteMode::Direct,
+        );
+        let second_ca = make_table(
+            &format!("registry=https://npm.internal/\ncafile={}\n", ca_a.display()),
+            RouteMode::Direct,
+        );
+        let other_ca = make_table(
+            &format!("registry=https://npm.internal/\ncafile={}\n", ca_b.display()),
+            RouteMode::Direct,
+        );
+        let strict_ssl_false = make_table("strict-ssl=false\n", RouteMode::Direct);
+        let default_table = make_table("", RouteMode::Direct);
+
+        assert!(first_ca.workspace_resolution_key().is_some());
+        assert_eq!(
+            first_ca.workspace_resolution_key(),
+            second_ca.workspace_resolution_key(),
+            "matching cafile must produce the same workspace resolution key"
+        );
+        assert_ne!(
+            first_ca.workspace_resolution_key(),
+            other_ca.workspace_resolution_key(),
+            "distinct cafile roots must produce distinct workspace resolution keys"
+        );
+        assert!(strict_ssl_false.workspace_resolution_key().is_some());
+        assert_ne!(
+            strict_ssl_false.workspace_resolution_key(),
+            default_table.workspace_resolution_key(),
+            "strict-ssl=false must never share a workspace resolution key with strict-ssl=true"
+        );
+    }
+
+    #[test]
+    fn workspace_resolution_key_rejects_unanchored_missing_relative_tls_path() {
+        let npmrc = NpmrcConfig::parse(
+            "//npm.internal/:cafile=relative/missing-ca.pem\n",
+            "test",
+            &no_env,
+        );
+        let table = RouteTable::new(RouteMode::Direct, npmrc).expect("valid npmrc");
+
+        assert!(table.workspace_resolution_key().is_none());
     }
 
     /// Empty top-level → empty effective set, no matter what's in

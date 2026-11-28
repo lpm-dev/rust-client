@@ -460,37 +460,51 @@ where
     let mut method = request.method().clone();
     let mut url = request.url().clone();
     let mut headers = request.headers().clone();
-    let mut send_body = request.body().is_some() || replayable_body.is_some();
-    let request_template = request.try_clone();
-    if replayable_body.is_none() && request.body().is_some() && request_template.is_none() {
-        return Err(ReplayableRequestError::NonReplayableBody);
-    }
+    let has_inline_body = request.body().is_some();
+    let mut send_body = has_inline_body || replayable_body.is_some();
+    let request_template = if replayable_body.is_none() && has_inline_body {
+        let Some(cloned) = request.try_clone() else {
+            return Err(ReplayableRequestError::NonReplayableBody);
+        };
+        Some(cloned)
+    } else {
+        None
+    };
+    let mut first_hop_request = if replayable_body.is_none() && !has_inline_body {
+        Some(request)
+    } else {
+        None
+    };
     let mut chain_used_https = url.scheme() == "https";
     let mut redirects_followed = 0usize;
 
     loop {
-        let mut hop_request = request_template
-            .as_ref()
-            .and_then(reqwest::Request::try_clone)
-            .unwrap_or_else(|| reqwest::Request::new(method.clone(), url.clone()));
-        *hop_request.method_mut() = method.clone();
-        *hop_request.url_mut() = url.clone();
-        *hop_request.headers_mut() = headers.clone();
-        *hop_request.version_mut() = version;
-        if replayable_body.is_some() {
-            *hop_request.body_mut() = if send_body {
-                replayable_body.map(ReplayableRequestBody::body)
-            } else {
-                None
-            };
-        } else if !send_body {
-            *hop_request.body_mut() = None;
-        }
-        if send_body && let Some(replayable_body) = replayable_body {
-            hop_request
-                .headers_mut()
-                .insert(CONTENT_LENGTH, replayable_body.len().into());
-        }
+        let mut hop_request = if let Some(initial) = first_hop_request.take() {
+            initial
+        } else {
+            let mut req = request_template
+                .as_ref()
+                .and_then(reqwest::Request::try_clone)
+                .unwrap_or_else(|| reqwest::Request::new(method.clone(), url.clone()));
+            *req.method_mut() = method.clone();
+            *req.url_mut() = url.clone();
+            *req.headers_mut() = headers.clone();
+            *req.version_mut() = version;
+            if replayable_body.is_some() {
+                *req.body_mut() = if send_body {
+                    replayable_body.map(ReplayableRequestBody::body)
+                } else {
+                    None
+                };
+            } else if !send_body {
+                *req.body_mut() = None;
+            }
+            if send_body && let Some(replayable_body) = replayable_body {
+                req.headers_mut()
+                    .insert(CONTENT_LENGTH, replayable_body.len().into());
+            }
+            req
+        };
 
         let client_future = provider.client_for_url(&url);
         let client = match deadline {
@@ -779,6 +793,20 @@ pub fn client_builder_with_redirect_limit(limit: usize) -> reqwest::ClientBuilde
     reqwest::Client::builder()
         .redirect(redirect_policy(limit))
         .tls_certs_only(bundled_root_certificates())
+}
+
+/// Validate DER-encoded root certificates against `rustls::RootCertStore` so
+/// lazily-constructed HTTP clients cannot fail later on malformed X.509 input.
+pub fn validate_der_root_certificates<'a>(
+    roots: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), String> {
+    let mut store = rustls::RootCertStore::empty();
+    for (index, der) in roots.into_iter().enumerate() {
+        store
+            .add(rustls::pki_types::CertificateDer::from(der))
+            .map_err(|error| format!("certificate #{} rejected by rustls: {error}", index + 1))?;
+    }
+    Ok(())
 }
 
 /// Build an asynchronous reqwest client with the workspace redirect policy

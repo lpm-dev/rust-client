@@ -75,7 +75,7 @@ pub(super) fn validate_pem_root(
     pem_bytes: &[u8],
     source: &str,
     line: usize,
-) -> Result<(), LpmError> {
+) -> Result<Vec<Vec<u8>>, LpmError> {
     use base64::Engine as _;
     let text = std::str::from_utf8(pem_bytes).map_err(|e| {
         LpmError::Cert(format!(
@@ -91,6 +91,7 @@ pub(super) fn validate_pem_root(
     }
     let mut cursor = text;
     let mut block_no: usize = 0;
+    let mut ders = Vec::new();
     while let Some(begin_off) = cursor.find(BEGIN) {
         block_no += 1;
         let after_begin = &cursor[begin_off + BEGIN.len()..];
@@ -120,9 +121,10 @@ pub(super) fn validate_pem_root(
                 "npmrc cafile/ca at {source}:{line} block #{block_no}: certificate body decodes to zero bytes"
             )));
         }
+        ders.push(decoded);
         cursor = &after_begin[end_off + END.len()..];
     }
-    Ok(())
+    Ok(ders)
 }
 
 /// Check if a URL uses the HTTP scheme.

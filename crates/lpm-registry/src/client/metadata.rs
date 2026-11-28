@@ -775,6 +775,29 @@ impl RegistryClient {
         Ok(self.http.for_url(url).await?.post(url))
     }
 
+    fn build_direct_get_request(
+        destination: &RequestDestination,
+        accept: &'static str,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+        cache_validator: Option<&CacheValidator>,
+    ) -> Result<reqwest::Request, LpmError> {
+        let mut request =
+            reqwest::Request::new(reqwest::Method::GET, destination.as_url().clone());
+        request.headers_mut().insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static(accept),
+        );
+        apply_npmrc_auth_to_request(&mut request, destination, auth)?;
+        if let Some(etag) = cache_validator.and_then(|validator| validator.etag.as_deref())
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(etag)
+        {
+            request
+                .headers_mut()
+                .insert(reqwest::header::IF_NONE_MATCH, value);
+        }
+        Ok(request)
+    }
+
     fn apply_cached_etag(
         req: reqwest::RequestBuilder,
         cache_validator: Option<&CacheValidator>,
@@ -4182,19 +4205,20 @@ impl RegistryClient {
             }};
         }
 
-        let req = self
-            .http
-            .for_destination(&destination)
-            .await?
-            .get(destination.as_url().clone())
-            .header("Accept", "application/json");
-        let req = apply_npmrc_auth_to_destination(req, &destination, auth)?;
-        let req = Self::apply_cached_etag(req, cache_validator.as_ref());
+        let request = Self::build_direct_get_request(
+            &destination,
+            "application/json",
+            auth,
+            cache_validator.as_ref(),
+        )?;
         let mut response = match self
-            .send_package_metadata_request_with_npmrc_auth(req, auth)
+            .send_request_with_retry_and_npmrc_auth(request, None, auth)
             .await
         {
-            Ok(response) => response,
+            Ok(response) => {
+                crate::timing::record_metadata_http_version(response.version());
+                response
+            }
             Err(err) => return finish!(Err(err)),
         };
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
@@ -4221,18 +4245,16 @@ impl RegistryClient {
                 );
                 return finish!(Ok(Arc::unwrap_or_clone(metadata)));
             }
-            let req = self
-                .http
-                .for_destination(&destination)
-                .await?
-                .get(destination.as_url().clone())
-                .header("Accept", "application/json");
-            let req = apply_npmrc_auth_to_destination(req, &destination, auth)?;
+            let request =
+                Self::build_direct_get_request(&destination, "application/json", auth, None)?;
             response = match self
-                .send_package_metadata_request_with_npmrc_auth(req, auth)
+                .send_request_with_retry_and_npmrc_auth(request, None, auth)
                 .await
             {
-                Ok(response) => response,
+                Ok(response) => {
+                    crate::timing::record_metadata_http_version(response.version());
+                    response
+                }
                 Err(err) => return finish!(Err(err)),
             };
         }
@@ -4609,23 +4631,20 @@ impl RegistryClient {
         }
 
         tracing::debug!(registry = %lpm_common::safe_url_origin(base_url), "fetching {name} from custom registry");
-        let req = self
-            .http
-            .for_destination(&destination)
-            .await?
-            .get(destination.as_url().clone())
-            .header("Accept", "application/vnd.npm.install-v1+json");
-        // `apply_npmrc_auth_to_destination` does the origin-mismatch defensive check
-        // and attaches Bearer/Basic. Anonymous = no-op.
-        let req = apply_npmrc_auth_to_destination(req, &destination, auth)?;
-        let req = Self::apply_cached_etag(req, cache_validator.as_ref());
+        let request = Self::build_direct_get_request(
+            &destination,
+            "application/vnd.npm.install-v1+json",
+            auth,
+            cache_validator.as_ref(),
+        )?;
 
         let http_start = std::time::Instant::now();
         let mut response = match self
-            .send_package_metadata_request_with_npmrc_auth(req, auth)
+            .send_request_with_retry_and_npmrc_auth(request, None, auth)
             .await
         {
             Ok(r) => {
+                crate::timing::record_metadata_http_version(r.version());
                 timings.http_ms = http_start.elapsed().as_millis();
                 r
             }
@@ -4657,19 +4676,19 @@ impl RegistryClient {
             }
             timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
             timings.not_modified = false;
-            let req = self
-                .http
-                .for_destination(&destination)
-                .await?
-                .get(destination.as_url().clone())
-                .header("Accept", "application/vnd.npm.install-v1+json");
-            let req = apply_npmrc_auth_to_destination(req, &destination, auth)?;
+            let request = Self::build_direct_get_request(
+                &destination,
+                "application/vnd.npm.install-v1+json",
+                auth,
+                None,
+            )?;
             let retry_http_start = std::time::Instant::now();
             response = match self
-                .send_package_metadata_request_with_npmrc_auth(req, auth)
+                .send_request_with_retry_and_npmrc_auth(request, None, auth)
                 .await
             {
                 Ok(r) => {
+                    crate::timing::record_metadata_http_version(r.version());
                     timings.http_ms = timings
                         .http_ms
                         .saturating_add(retry_http_start.elapsed().as_millis());
@@ -4756,19 +4775,20 @@ impl RegistryClient {
             }};
         }
 
-        let req = self
-            .http
-            .for_destination(&destination)
-            .await?
-            .get(destination.as_url().clone())
-            .header("Accept", "application/json");
-        let req = apply_npmrc_auth_to_destination(req, &destination, auth)?;
-        let req = Self::apply_cached_etag(req, cache_validator.as_ref());
+        let request = Self::build_direct_get_request(
+            &destination,
+            "application/json",
+            auth,
+            cache_validator.as_ref(),
+        )?;
         let mut response = match self
-            .send_package_metadata_request_with_npmrc_auth(req, auth)
+            .send_request_with_retry_and_npmrc_auth(request, None, auth)
             .await
         {
-            Ok(r) => r,
+            Ok(r) => {
+                crate::timing::record_metadata_http_version(r.version());
+                r
+            }
             Err(e) => return finish!(Err(e)),
         };
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
@@ -4784,18 +4804,16 @@ impl RegistryClient {
                 tracing::debug!("metadata cache revalidated (custom full 304)");
                 return finish!(Ok(cached.value));
             }
-            let req = self
-                .http
-                .for_destination(&destination)
-                .await?
-                .get(destination.as_url().clone())
-                .header("Accept", "application/json");
-            let req = apply_npmrc_auth_to_destination(req, &destination, auth)?;
+            let request =
+                Self::build_direct_get_request(&destination, "application/json", auth, None)?;
             response = match self
-                .send_package_metadata_request_with_npmrc_auth(req, auth)
+                .send_request_with_retry_and_npmrc_auth(request, None, auth)
                 .await
             {
-                Ok(r) => r,
+                Ok(r) => {
+                    crate::timing::record_metadata_http_version(r.version());
+                    r
+                }
                 Err(e) => return finish!(Err(e)),
             };
         }
@@ -4922,14 +4940,12 @@ impl RegistryClient {
             return Ok(keys);
         }
 
-        let req = self
-            .http
-            .for_destination(&destination)
-            .await?
-            .get(destination.as_url().clone())
-            .header("Accept", "application/json");
-        let req = apply_npmrc_auth_to_destination(req, &destination, auth)?;
-        let response = match self.send_with_retry_with_npmrc_auth(req, auth).await {
+        let request =
+            Self::build_direct_get_request(&destination, "application/json", auth, None)?;
+        let response = match self
+            .send_request_with_retry_and_npmrc_auth(request, None, auth)
+            .await
+        {
             Ok(response) => response,
             Err(error) if error.is_not_found() => {
                 let empty: Arc<[RegistrySigningKey]> = Arc::from(Vec::new());

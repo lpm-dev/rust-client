@@ -309,11 +309,13 @@ fn cached(client: reqwest::Client) -> CachedClient {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("build redirect-disabled test client");
-    CachedClient {
-        policy_metadata_lanes: std::sync::Arc::from([client.clone()]),
-        client,
-        request_lanes: std::sync::Arc::from([manual_redirect_client.clone()]),
-        transfer_client: manual_redirect_client,
-        identity_fp: None,
-    }
+    CachedClient::from_eager(
+        HttpClientSet {
+            policy_metadata_lanes: std::sync::Arc::from([client.clone()]),
+            client,
+            request_lanes: std::sync::Arc::from([manual_redirect_client.clone()]),
+            transfer_client: manual_redirect_client,
+        },
+        None,
+    )
 }

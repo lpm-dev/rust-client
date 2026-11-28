@@ -13,13 +13,17 @@ impl RequestDestination {
                 lpm_common::safe_url_origin(url)
             ))
         })?;
+        Self::from_parsed(parsed)
+    }
+
+    pub(super) fn from_parsed(parsed: reqwest::Url) -> Result<Self, LpmError> {
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(LpmError::Registry(lpm_http::URL_CREDENTIALS_REFUSAL.into()));
         }
         let origin = crate::npmrc::OriginKey::from_parsed_url(&parsed).ok_or_else(|| {
             LpmError::Registry(format!(
                 "invalid URL '{}' — must be http(s) with a host",
-                lpm_common::safe_url_origin(url)
+                lpm_common::safe_url_origin(parsed.as_str())
             ))
         })?;
         Ok(Self {
@@ -133,9 +137,33 @@ pub(super) fn apply_npmrc_auth_to_destination(
     destination: &RequestDestination,
     auth: Option<&crate::npmrc::RegistryAuth>,
 ) -> Result<reqwest::RequestBuilder, LpmError> {
+    let Some(header_value) = npmrc_auth_header_value(destination, auth)? else {
+        return Ok(req);
+    };
+    Ok(req.header(reqwest::header::AUTHORIZATION, header_value))
+}
+
+pub(super) fn apply_npmrc_auth_to_request(
+    request: &mut reqwest::Request,
+    destination: &RequestDestination,
+    auth: Option<&crate::npmrc::RegistryAuth>,
+) -> Result<(), LpmError> {
+    let Some(header_value) = npmrc_auth_header_value(destination, auth)? else {
+        return Ok(());
+    };
+    request
+        .headers_mut()
+        .insert(reqwest::header::AUTHORIZATION, header_value);
+    Ok(())
+}
+
+fn npmrc_auth_header_value(
+    destination: &RequestDestination,
+    auth: Option<&crate::npmrc::RegistryAuth>,
+) -> Result<Option<reqwest::header::HeaderValue>, LpmError> {
     use secrecy::ExposeSecret;
     let Some(a) = auth else {
-        return Ok(req);
+        return Ok(None);
     };
     if destination.is_cleartext_non_loopback() {
         return Err(LpmError::Registry(format!(
@@ -150,16 +178,21 @@ pub(super) fn apply_npmrc_auth_to_destination(
             lpm_common::safe_url_origin(destination.as_str())
         )));
     }
-    let req = match a {
+    let formatted = match a {
         crate::npmrc::RegistryAuth::Bearer { token, .. } => {
-            req.header("Authorization", format!("Bearer {}", token.expose_secret()))
+            format!("Bearer {}", token.expose_secret())
         }
-        crate::npmrc::RegistryAuth::Basic { credential, .. } => req.header(
-            "Authorization",
-            format!("Basic {}", credential.expose_secret()),
-        ),
+        crate::npmrc::RegistryAuth::Basic { credential, .. } => {
+            format!("Basic {}", credential.expose_secret())
+        }
     };
-    Ok(req)
+    let mut value = reqwest::header::HeaderValue::from_str(&formatted).map_err(|_| {
+        LpmError::Registry(
+            "registry credential contains invalid HTTP Authorization header characters".to_string(),
+        )
+    })?;
+    value.set_sensitive(true);
+    Ok(Some(value))
 }
 
 /// Compute a stable opaque fingerprint for a `RegistryAuth` credential
