@@ -62,32 +62,6 @@ where
     }
 }
 
-impl MapStorage for serde_json::Map<String, serde_json::Value> {
-    type Key = String;
-    type Value = serde_json::Value;
-
-    fn with_capacity(capacity: usize) -> Self {
-        serde_json::Map::with_capacity(capacity)
-    }
-
-    fn insert(&mut self, key: String, value: serde_json::Value) {
-        serde_json::Map::insert(self, key, value);
-    }
-}
-
-impl MapStorage for serde_yaml::Mapping {
-    type Key = serde_yaml::Value;
-    type Value = serde_yaml::Value;
-
-    fn with_capacity(capacity: usize) -> Self {
-        Self::with_capacity(capacity)
-    }
-
-    fn insert(&mut self, key: Self::Key, value: Self::Value) {
-        serde_yaml::Mapping::insert(self, key, value);
-    }
-}
-
 pub(crate) struct BoundedMap<M, const LIMIT: usize>(M);
 
 impl<M, const LIMIT: usize> Default for BoundedMap<M, LIMIT>
@@ -379,6 +353,15 @@ fn keep_expanded_registries_unshown(
 ///
 /// Does NOT write files — caller decides what to do with the result.
 pub fn migrate(project_dir: &Path) -> Result<MigrateResult, LpmError> {
+    migrate_with_workspace_members(project_dir, None)
+}
+
+/// Run the full migration pipeline, optionally reusing a precomputed workspace
+/// member count when the caller has already discovered the workspace under lock.
+pub fn migrate_with_workspace_members(
+    project_dir: &Path,
+    known_workspace_members: Option<usize>,
+) -> Result<MigrateResult, LpmError> {
     let selected = detect::detect_lockfile(project_dir)?.ok_or_else(|| LpmError::Script(
         "no lockfile found. Expected package-lock.json, yarn.lock, pnpm-lock.yaml, bun.lockb, or bun.lock".into(),
     ))?;
@@ -425,8 +408,11 @@ pub fn migrate(project_dir: &Path) -> Result<MigrateResult, LpmError> {
         normalize::mark_dev_optional(&mut packages, &dev_deps, &optional_deps);
     }
 
-    // Detect workspace members
-    let workspace_members = detect_workspace_members(project_dir)?;
+    // Detect workspace members unless already discovered by the caller.
+    let workspace_members = match known_workspace_members {
+        Some(count) => count,
+        None => detect_workspace_members(project_dir)?,
+    };
 
     // Yarn v1 and npm record a URL for every registry package, and pnpm
     // takes its registries from `.npmrc`, as LPM does.

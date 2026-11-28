@@ -50,9 +50,380 @@ fn parse_json_lockfile(path: &Path) -> Result<Vec<MigratedPackage>, LpmError> {
     parse_json_str(&content)
 }
 
+/// Zero-allocation JSONC skipper that works with `serde_json_lenient`
+/// (unlike `serde::de::IgnoredAny`, which rejects trailing commas under
+/// `serde_json_lenient`).
+struct LenientSkip;
+
+impl<'de> serde::Deserialize<'de> for LenientSkip {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SkipVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SkipVisitor {
+            type Value = LenientSkip;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSONC value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientSkip)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientSkip)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientSkip)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientSkip)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientSkip)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientSkip)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientSkip)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<LenientSkip>()?.is_some() {}
+                Ok(LenientSkip)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map.next_entry::<LenientSkip, LenientSkip>()?.is_some() {}
+                Ok(LenientSkip)
+            }
+        }
+
+        deserializer.deserialize_any(SkipVisitor)
+    }
+}
+
+struct LenientBool(bool);
+
+impl<'de> serde::Deserialize<'de> for LenientBool {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LenientBool;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSONC value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(LenientBool(v))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientBool(false))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientBool(false))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientBool(false))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientBool(false))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientBool(false))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientBool(false))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<LenientSkip>()?.is_some() {}
+                Ok(LenientBool(false))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map.next_entry::<LenientSkip, LenientSkip>()?.is_some() {}
+                Ok(LenientBool(false))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct LenientDepKeys(Vec<String>);
+
+impl<'de> serde::Deserialize<'de> for LenientDepKeys {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LenientDepKeys;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a dependency map or non-object value")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut keys = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some(key) = map.next_key::<String>()? {
+                    map.next_value::<LenientSkip>()?;
+                    keys.push(key);
+                }
+                Ok(LenientDepKeys(keys))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientDepKeys(Vec::new()))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientDepKeys(Vec::new()))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientDepKeys(Vec::new()))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientDepKeys(Vec::new()))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientDepKeys(Vec::new()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientDepKeys(Vec::new()))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientDepKeys(Vec::new()))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<LenientSkip>()?.is_some() {}
+                Ok(LenientDepKeys(Vec::new()))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Default)]
+struct BunMetadata {
+    dependencies: Vec<String>,
+    optional_dependencies: Vec<String>,
+    is_optional: bool,
+    is_dev: bool,
+}
+
+enum BunTupleElement {
+    String(String),
+    Object(BunMetadata),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for BunTupleElement {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BunTupleElement;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Bun package tuple element")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BunTupleElement::String(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BunTupleElement::String(v))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut meta = BunMetadata::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "dependencies" => {
+                            meta.dependencies = map.next_value::<LenientDepKeys>()?.0;
+                        }
+                        "optionalDependencies" => {
+                            meta.optional_dependencies = map.next_value::<LenientDepKeys>()?.0;
+                        }
+                        "optional" => meta.is_optional = map.next_value::<LenientBool>()?.0,
+                        "dev" => meta.is_dev = map.next_value::<LenientBool>()?.0,
+                        _ => {
+                            map.next_value::<LenientSkip>()?;
+                        }
+                    }
+                }
+                Ok(BunTupleElement::Object(meta))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(BunTupleElement::Other)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(BunTupleElement::Other)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(BunTupleElement::Other)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(BunTupleElement::Other)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BunTupleElement::Other)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BunTupleElement::Other)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<LenientSkip>()?.is_some() {}
+                Ok(BunTupleElement::Other)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+enum BunPackageValue {
+    Array(Vec<BunTupleElement>),
+    NonArray,
+}
+
+impl<'de> serde::Deserialize<'de> for BunPackageValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BunPackageValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Bun package tuple array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut elements = Vec::with_capacity(4);
+                while let Some(element) = seq.next_element::<BunTupleElement>()? {
+                    if elements.len() < 4 {
+                        elements.push(element);
+                    }
+                }
+                Ok(BunPackageValue::Array(elements))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(BunPackageValue::NonArray)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(BunPackageValue::NonArray)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(BunPackageValue::NonArray)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(BunPackageValue::NonArray)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(BunPackageValue::NonArray)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BunPackageValue::NonArray)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BunPackageValue::NonArray)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map.next_entry::<LenientSkip, LenientSkip>()?.is_some() {}
+                Ok(BunPackageValue::NonArray)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 /// Parse a Bun text lockfile with comments and trailing commas.
 pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
-    type Packages = BoundedMap<serde_json::Map<String, serde_json::Value>, MAX_PACKAGES>;
+    type Packages = BoundedMap<HashMap<String, BunPackageValue>, MAX_PACKAGES>;
     struct LockfileVisitor;
     impl<'de> serde::de::Visitor<'de> for LockfileVisitor {
         type Value = Option<Packages>;
@@ -73,9 +444,7 @@ pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
                     }
                     packages = Some(map.next_value()?);
                 } else {
-                    // IgnoredAny in the JSONC parser rejects trailing commas in objects.
-                    // Decode and discard each metadata field without retaining the root.
-                    map.next_value::<serde_json::Value>()?;
+                    map.next_value::<LenientSkip>()?;
                 }
             }
             Ok(packages)
@@ -96,8 +465,8 @@ pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
     // Each package entry's arr[0] is "name@version" with the exact resolved version.
     let mut version_lookup: HashMap<String, String> = HashMap::with_capacity(packages.len());
     for (key, value) in packages.iter() {
-        if let Some(arr) = value.as_array()
-            && let Some(nv) = arr.first().and_then(|v| v.as_str())
+        if let BunPackageValue::Array(arr) = value
+            && let Some(BunTupleElement::String(nv)) = arr.first()
         {
             let (n, v) = split_name_version(nv);
             if !n.is_empty() && !v.is_empty() {
@@ -109,9 +478,9 @@ pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
     let mut result = Vec::with_capacity(packages.len());
 
     for (key, value) in packages.iter() {
-        let arr = match value.as_array() {
-            Some(a) => a,
-            None => {
+        let arr = match value {
+            BunPackageValue::Array(a) => a,
+            BunPackageValue::NonArray => {
                 return Err(LpmError::Script(format!(
                     "bun.lock: package entry must be an array: {key}"
                 )));
@@ -124,9 +493,14 @@ pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
             )));
         }
 
-        let name_version = arr[0].as_str().ok_or_else(|| {
-            LpmError::Script(format!("bun.lock: package resolution must be text: {key}"))
-        })?;
+        let name_version = match &arr[0] {
+            BunTupleElement::String(s) => s.as_str(),
+            _ => {
+                return Err(LpmError::Script(format!(
+                    "bun.lock: package resolution must be text: {key}"
+                )));
+            }
+        };
         let (name, version) = split_name_version(name_version);
         if name.is_empty() || version.is_empty() {
             return Err(LpmError::Script(format!(
@@ -134,20 +508,21 @@ pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
             )));
         }
         let (resolved, integrity, metadata) = if lpm_semver::Version::parse(&version).is_ok() {
-            let source = arr.get(1).and_then(|value| value.as_str()).ok_or_else(|| {
-                LpmError::Script(format!("bun.lock: missing package source: {key}"))
-            })?;
+            let source = match arr.get(1) {
+                Some(BunTupleElement::String(s)) => s.as_str(),
+                _ => {
+                    return Err(LpmError::Script(format!(
+                        "bun.lock: missing package source: {key}"
+                    )));
+                }
+            };
             let (metadata, integrity) = match (arr.get(2), arr.get(3)) {
-                (Some(metadata), Some(integrity))
-                    if metadata.is_object() && integrity.is_string() =>
-                {
-                    (metadata, integrity)
+                (Some(BunTupleElement::Object(metadata)), Some(BunTupleElement::String(integrity))) => {
+                    (metadata, integrity.as_str())
                 }
                 // Retain compatibility with files accepted by older CLI releases.
-                (Some(integrity), Some(metadata))
-                    if metadata.is_object() && integrity.is_string() =>
-                {
-                    (metadata, integrity)
+                (Some(BunTupleElement::String(integrity)), Some(BunTupleElement::Object(metadata))) => {
+                    (metadata, integrity.as_str())
                 }
                 _ => {
                     return Err(LpmError::Script(format!(
@@ -161,10 +536,7 @@ pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
                 } else {
                     Some(source.to_owned())
                 },
-                integrity
-                    .as_str()
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned),
+                (!integrity.is_empty()).then(|| integrity.to_owned()),
                 Some(metadata),
             )
         } else {
@@ -186,7 +558,16 @@ pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
             .iter()
             .any(|prefix| version.starts_with(prefix))
                 || version.ends_with(".tgz");
-            if !supported_reference || arr.get(1).is_some_and(|metadata| !metadata.is_object()) {
+            let meta = match arr.get(1) {
+                None => None,
+                Some(BunTupleElement::Object(meta)) => Some(meta),
+                Some(_) => {
+                    return Err(LpmError::Script(format!(
+                        "bun.lock: invalid non-registry package entry: {key}"
+                    )));
+                }
+            };
+            if !supported_reference {
                 return Err(LpmError::Script(format!(
                     "bun.lock: invalid non-registry package entry: {key}"
                 )));
@@ -201,26 +582,24 @@ pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
             } else {
                 format!("file:{version}")
             };
-            (Some(source), None, arr.get(1))
+            (Some(source), None, meta)
         };
 
-        // Parse dependencies from metadata, resolving ranges to exact versions
-        let mut dependencies =
-            extract_deps_from_metadata(metadata, "dependencies", key, &version_lookup);
-        let optional_deps =
-            extract_deps_from_metadata(metadata, "optionalDependencies", key, &version_lookup);
+        let mut dependencies = metadata.map_or_else(Vec::new, |m| {
+            resolve_bun_dep_list(&m.dependencies, key, &version_lookup)
+        });
+        if let Some(m) = metadata
+            && !m.optional_dependencies.is_empty()
+        {
+            dependencies.extend(resolve_bun_dep_list(
+                &m.optional_dependencies,
+                key,
+                &version_lookup,
+            ));
+        }
 
-        let is_optional = metadata
-            .and_then(|m| m.get("optional"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let is_dev = metadata
-            .and_then(|m| m.get("dev"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        dependencies.extend(optional_deps);
+        let is_optional = metadata.is_some_and(|m| m.is_optional);
+        let is_dev = metadata.is_some_and(|m| m.is_dev);
 
         result.push(MigratedPackage {
             lockfile_key: None,
@@ -515,34 +894,23 @@ fn split_name_version(s: &str) -> (String, String) {
     }
 }
 
-/// Extract dependency pairs from a metadata object's named field.
-///
-/// Bun stores dependency ranges (e.g., `"~1.3.8"`) in metadata, not exact versions.
-/// The `version_lookup` resolves each dep name to its exact installed version.
-fn extract_deps_from_metadata(
-    metadata: Option<&serde_json::Value>,
-    field: &str,
+fn resolve_bun_dep_list(
+    dep_names: &[String],
     package_key: &str,
     version_lookup: &HashMap<String, String>,
 ) -> Vec<(String, String)> {
-    let deps = metadata
-        .and_then(|m| m.get(field))
-        .and_then(|d| d.as_object());
-
-    match deps {
-        Some(obj) => {
-            let mut out: Vec<(String, String)> = obj
-                .keys()
-                .filter_map(|dep_name| {
-                    resolve_bun_dependency(package_key, dep_name, version_lookup)
-                        .map(|exact_ver| (dep_name.clone(), exact_ver.to_owned()))
-                })
-                .collect();
-            out.sort_by(|a, b| a.0.cmp(&b.0));
-            out
-        }
-        None => Vec::new(),
+    if dep_names.is_empty() {
+        return Vec::new();
     }
+    let mut out: Vec<(String, String)> = dep_names
+        .iter()
+        .filter_map(|dep_name| {
+            resolve_bun_dependency(package_key, dep_name, version_lookup)
+                .map(|exact_ver| (dep_name.clone(), exact_ver.to_owned()))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 fn resolve_bun_dependency<'a>(

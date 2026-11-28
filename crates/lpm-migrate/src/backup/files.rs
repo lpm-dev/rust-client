@@ -1,7 +1,7 @@
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
 use cap_std::fs::{Dir, File, OpenOptions};
 use lpm_common::LpmError;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path};
 
@@ -127,8 +127,29 @@ fn copy_bounded(source: &mut File, destination: &mut File) -> Result<(), LpmErro
     if copied > FILE_LIMIT {
         return Err(LpmError::Script("migration file exceeds size limit".into()));
     }
-    destination.sync_all()?;
     Ok(())
+}
+
+fn copy_and_hash_bounded(source: &mut File, destination: &mut File) -> Result<String, LpmError> {
+    use sha2::Digest as _;
+
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let read = source.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        copied = copied.saturating_add(read as u64);
+        if copied > FILE_LIMIT {
+            return Err(LpmError::Script("migration file exceeds size limit".into()));
+        }
+        let chunk = &buffer[..read];
+        hasher.update(chunk);
+        destination.write_all(chunk)?;
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[cfg_attr(
@@ -160,7 +181,6 @@ pub(super) fn write(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), LpmErr
         keeping_private(mode).sync_file().sync_parent(),
         |file| -> Result<(), LpmError> {
             file.write_all(bytes)?;
-            file.sync_all()?;
             Ok(())
         },
     )
@@ -310,36 +330,24 @@ fn drop_inherited_access(directory: &Dir) -> Result<(), LpmError> {
     Ok(lpm_common::macos_acl::drop_extended_acl(directory)?)
 }
 
-/// Copies the regular file at `path` into `blobs` under its SHA-256 and
-/// returns that and its permission bits.
+/// Copies the regular file at `path` into `blobs` under its SHA-256 in a single
+/// streaming pass and returns that digest and its permission bits.
 pub(super) fn store_blob(root: &Path, path: &Path, blobs: &Dir) -> Result<(String, u32), LpmError> {
     let (directory, name) = parent(root, path, false)?
         .ok_or_else(|| LpmError::Script("migration source disappeared".into()))?;
-    let source = open_regular(&directory, &name)?;
-    let mode = file_mode(&source)?;
-    let sha256 = hash(source)?;
-    if blobs.symlink_metadata(&sha256).is_ok() {
-        if hash(open_regular(blobs, &OsString::from(&sha256))?)? == sha256 {
-            return Ok((sha256, mode));
-        }
-        blobs.remove_file(&sha256)?;
-    }
     let mut source = open_regular(&directory, &name)?;
-    lpm_common::write_file_atomic_in_dir_with_options(
+    let mode = file_mode(&source)?;
+    let sha256 = lpm_common::write_file_atomic_in_dir_with_derived_name(
         blobs,
-        OsStr::new(&sha256),
         lpm_common::AtomicWriteOptions::new()
             .owner_only()
             .sync_file()
             .sync_parent(),
-        |file| copy_bounded(&mut source, file),
+        |destination| -> Result<(OsString, String), LpmError> {
+            let digest = copy_and_hash_bounded(&mut source, destination)?;
+            Ok((OsString::from(&digest), digest))
+        },
     )?;
-    if hash(open_regular(blobs, &OsString::from(&sha256))?)? != sha256 {
-        return Err(LpmError::Script(format!(
-            "{} changed while it was being backed up; retry the migration",
-            path.display()
-        )));
-    }
     Ok((sha256, mode))
 }
 

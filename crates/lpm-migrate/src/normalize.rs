@@ -58,16 +58,21 @@ pub fn to_lockfile_with_registries(
     let mut locked_packages: Vec<LockedPackage> = Vec::with_capacity(packages.len());
     let mut locked_at: HashMap<(String, String, Option<String>), usize> =
         HashMap::with_capacity(packages.len());
-    let alias_targets: HashMap<(String, String), String> = packages
-        .iter()
-        .filter_map(|package| {
-            let target = package.published_as.as_ref()?;
-            Some((
-                (package.name.clone(), package.version.clone()),
-                target.clone(),
-            ))
-        })
-        .collect();
+    let alias_targets: HashMap<(String, String), String> =
+        if packages.iter().any(|package| package.published_as.is_some()) {
+            packages
+                .iter()
+                .filter_map(|package| {
+                    let target = package.published_as.as_ref()?;
+                    Some((
+                        (package.name.clone(), package.version.clone()),
+                        target.clone(),
+                    ))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
 
     for pkg in packages {
         // Skip packages with empty names
@@ -290,16 +295,26 @@ pub enum RegistryOrigin {
 /// known registry's name, such as `registry.npmjs.org.example`, is custom,
 /// and so is any host under `lpm.dev` other than the registry's own.
 pub fn registry_origin(url: &str) -> RegistryOrigin {
-    let Some(host) = url::Url::parse(url)
+    url::Url::parse(url)
         .ok()
-        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-    else {
+        .map_or(RegistryOrigin::Custom, |parsed| {
+            registry_origin_from_url(&parsed)
+        })
+}
+
+#[inline]
+fn registry_origin_from_url(url: &url::Url) -> RegistryOrigin {
+    let Some(host) = url.host_str() else {
         return RegistryOrigin::Custom;
     };
-    match host.as_str() {
-        "registry.npmjs.org" | "registry.yarnpkg.com" => RegistryOrigin::Npm,
-        "lpm.dev" => RegistryOrigin::Lpm,
-        _ => RegistryOrigin::Custom,
+    if host.eq_ignore_ascii_case("registry.npmjs.org")
+        || host.eq_ignore_ascii_case("registry.yarnpkg.com")
+    {
+        RegistryOrigin::Npm
+    } else if host.eq_ignore_ascii_case("lpm.dev") {
+        RegistryOrigin::Lpm
+    } else {
+        RegistryOrigin::Custom
     }
 }
 
@@ -330,7 +345,7 @@ fn source_of(package: &MigratedPackage) -> (String, Option<CustomRegistryPackage
             });
         return (NPM_SOURCE.to_owned(), unreadable);
     };
-    match registry_origin(url.as_str()) {
+    match registry_origin_from_url(&url) {
         RegistryOrigin::Npm => (NPM_SOURCE.to_owned(), None),
         RegistryOrigin::Lpm => (LPM_SOURCE.to_owned(), None),
         RegistryOrigin::Custom => (

@@ -189,6 +189,57 @@ where
     result
 }
 
+/// Write a temporary file inside `directory` via `write`, which returns the
+/// final single-component destination file name (for example, a content-addressed
+/// digest computed in a single streaming pass), then atomically replace that
+/// destination with the requested permissions and durability barriers.
+pub fn write_file_atomic_in_dir_with_derived_name<T, E>(
+    directory: &cap_std::fs::Dir,
+    options: AtomicWriteOptions,
+    write: impl FnOnce(&mut cap_std::fs::File) -> Result<(OsString, T), E>,
+) -> Result<T, E>
+where
+    E: From<io::Error>,
+{
+    let (temporary_name, mut temporary) =
+        create_capability_temporary(directory, options.unix_mode, options.owner_only)
+            .map_err(E::from)?;
+
+    let result = (|| {
+        #[cfg(any(target_os = "macos", windows))]
+        if options.owner_only {
+            restrict_to_owner(&temporary).map_err(E::from)?;
+        }
+        let (destination, output) = write(&mut temporary)?;
+        validate_relative_file_name(&destination).map_err(E::from)?;
+        let exact_mode = match options.unix_mode {
+            Some(mode) => Some(mode),
+            None => capability_destination_mode(directory, &destination).map_err(E::from)?,
+        };
+        if let Some(mode) = exact_mode {
+            set_capability_file_mode(&temporary, mode).map_err(E::from)?;
+        }
+        if options.sync_file {
+            temporary.sync_all().map_err(E::from)?;
+        }
+        replace_capability_file(directory, &temporary_name, &destination, temporary)
+            .map_err(E::from)?;
+        #[cfg(unix)]
+        if options.sync_parent {
+            directory
+                .open(".")
+                .map_err(E::from)?
+                .sync_all()
+                .map_err(E::from)?;
+        }
+        Ok(output)
+    })();
+    if result.is_err() {
+        let _ = directory.remove_file(&temporary_name);
+    }
+    result
+}
+
 /// Creates `destination` in `directory` with complete contents, never
 /// replacing an existing entry: the contents go to a temporary file that is
 /// hard-linked, or else renamed without replacing, into place, so readers
@@ -2150,5 +2201,52 @@ mod tests {
         write_file_atomic(&path, b"sha256-test\n").unwrap();
 
         assert_eq!(fs::read(&path).unwrap(), b"sha256-test\n");
+    }
+
+    #[test]
+    fn write_file_atomic_with_derived_name_publishes_and_cleans_up_on_error() {
+        use std::ffi::OsString;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cap_dir =
+            cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
+
+        let written = super::write_file_atomic_in_dir_with_derived_name(
+            &cap_dir,
+            AtomicWriteOptions::new().owner_only().sync_file(),
+            |file| -> io::Result<(OsString, usize)> {
+                file.write_all(b"derived-blob")?;
+                Ok((OsString::from("deadbeef"), 12))
+            },
+        )
+        .unwrap();
+        assert_eq!(written, 12);
+        assert_eq!(fs::read(dir.path().join("deadbeef")).unwrap(), b"derived-blob");
+
+        let invalid = super::write_file_atomic_in_dir_with_derived_name(
+            &cap_dir,
+            AtomicWriteOptions::new().owner_only(),
+            |file| -> io::Result<(OsString, ())> {
+                file.write_all(b"bad-name")?;
+                Ok((OsString::from("../escape"), ()))
+            },
+        );
+        assert!(invalid.is_err());
+
+        let failed = super::write_file_atomic_in_dir_with_derived_name(
+            &cap_dir,
+            AtomicWriteOptions::new().owner_only(),
+            |file| -> io::Result<(OsString, ())> {
+                file.write_all(b"partial")?;
+                Err(io::Error::other("simulated write failure"))
+            },
+        );
+        assert!(failed.is_err());
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["deadbeef"]);
     }
 }

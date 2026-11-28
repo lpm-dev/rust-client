@@ -244,6 +244,18 @@ pub fn build_plan(
         .cloned()
         .unwrap_or_default();
 
+    let lockfile_integrities: std::collections::HashMap<(&str, &str), Option<&str>> =
+        if entries.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let mut map = std::collections::HashMap::with_capacity(lockfile.packages.len());
+            for package in &lockfile.packages {
+                map.entry((package.name.as_str(), package.version.as_str()))
+                    .or_insert(package.integrity.as_deref());
+            }
+            map
+        };
+
     let mut plan = PnpmPatchesPlan::default();
 
     for (raw_key, value) in entries {
@@ -327,7 +339,7 @@ pub fn build_plan(
             }
         };
 
-        let integrity = match lookup_integrity(lockfile, &name, &version) {
+        let integrity = match lookup_integrity_indexed(&lockfile_integrities, &name, &version) {
             IntegrityLookup::Found(integrity) => integrity,
             IntegrityLookup::NotInLockfile => {
                 plan.integrity_misses.push(IntegrityMiss {
@@ -422,17 +434,15 @@ enum IntegrityLookup {
     NoIntegrity,
 }
 
-fn lookup_integrity(lockfile: &Lockfile, name: &str, version: &str) -> IntegrityLookup {
-    let entry = lockfile
-        .packages
-        .iter()
-        .find(|p| p.name == name && p.version == version);
-    match entry {
+fn lookup_integrity_indexed(
+    index: &std::collections::HashMap<(&str, &str), Option<&str>>,
+    name: &str,
+    version: &str,
+) -> IntegrityLookup {
+    match index.get(&(name, version)) {
         None => IntegrityLookup::NotInLockfile,
-        Some(p) => match p.integrity.as_deref() {
-            Some(i) if !i.is_empty() => IntegrityLookup::Found(i.to_string()),
-            _ => IntegrityLookup::NoIntegrity,
-        },
+        Some(Some(i)) if !i.is_empty() => IntegrityLookup::Found((*i).to_string()),
+        Some(_) => IntegrityLookup::NoIntegrity,
     }
 }
 

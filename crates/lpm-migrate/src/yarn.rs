@@ -7,11 +7,13 @@
 //! 2. Build a specifier→version map, then resolve each dependency range to an exact version.
 
 use crate::{
-    BoundedMap, FetchedFrom, MAX_PACKAGES, MigratedPackage, enforce_package_limit,
-    read_lockfile_snapshot,
+    FetchedFrom, MAX_PACKAGES, MigratedPackage, enforce_package_limit, read_lockfile_snapshot,
 };
 use lpm_common::LpmError;
+use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::Path;
 
 pub fn parse(path: &Path, _project_dir: &Path) -> Result<Vec<MigratedPackage>, LpmError> {
@@ -35,59 +37,417 @@ fn parse_v1_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
     Ok(resolve_entries(entries))
 }
 
-fn parse_berry_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
-    let root: BoundedMap<serde_yaml::Mapping, { MAX_PACKAGES + 1 }> = serde_yaml::from_str(content)
-        .map_err(|e| LpmError::Script(format!("failed to parse Yarn Berry lockfile: {e}")))?;
-    let package_count = root
-        .keys()
-        .filter(|key| key.as_str() != Some("__metadata"))
-        .count();
-    enforce_package_limit(package_count)?;
+struct BerryScalar(Option<String>);
 
-    let mut entries = Vec::with_capacity(package_count);
+impl<'de> Deserialize<'de> for BerryScalar {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ScalarVisitor;
 
-    for (key, value) in root.iter() {
-        let descriptor_key = key
-            .as_str()
-            .ok_or_else(|| LpmError::Script("yarn.lock: package descriptor must be text".into()))?;
-        if descriptor_key == "__metadata" {
-            continue;
+        impl<'de> Visitor<'de> for ScalarVisitor {
+            type Value = BerryScalar;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a YAML scalar")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BerryScalar((!v.is_empty()).then(|| v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BerryScalar((!v.is_empty()).then_some(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(BerryScalar(Some(v.to_string())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(BerryScalar(Some(v.to_string())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(BerryScalar(Some(v.to_string())))
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(BerryScalar(Some(v.to_string())))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BerryScalar(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BerryScalar(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(BerryScalar(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(BerryScalar(None))
+            }
         }
-        let entry = value.as_mapping().ok_or_else(|| {
-            LpmError::Script(format!(
-                "yarn.lock: package entry must be a mapping: {descriptor_key}"
-            ))
-        })?;
-        let version = mapping_string(entry, "version")
-            .filter(|version| !version.is_empty())
-            .ok_or_else(|| {
-                LpmError::Script(format!("yarn.lock: missing version for {descriptor_key}"))
-            })?;
-        let name = yarn_descriptor_name(descriptor_key)
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                LpmError::Script(format!(
-                    "yarn.lock: invalid package descriptor: {descriptor_key}"
-                ))
-            })?;
 
-        let resolution = mapping_string(entry, "resolution");
-        let mut deps_with_ranges = extract_berry_deps(entry, "dependencies");
-        deps_with_ranges.extend(extract_berry_deps(entry, "optionalDependencies"));
-        let (published_as, fetched_from, resolved) = berry_resolution(&name, resolution.as_deref());
-
-        entries.push(YarnEntry {
-            specifiers: split_descriptor_list(descriptor_key),
-            name,
-            version,
-            resolved,
-            integrity: None,
-            deps_with_ranges,
-            published_as,
-            fetched_from,
-        });
+        deserializer.deserialize_any(ScalarVisitor)
     }
+}
 
+struct BerryDeps(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for BerryDeps {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct DepsVisitor;
+
+        impl<'de> Visitor<'de> for DepsVisitor {
+            type Value = BerryDeps;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a YAML dependency mapping")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some(name) = map.next_key::<BerryKeyString>()? {
+                    let range = map.next_value::<BerryScalar>()?.0;
+                    if let (Some(name), Some(range)) = (name.0, range)
+                        && !name.is_empty()
+                        && !range.is_empty()
+                    {
+                        out.push((name, range));
+                    }
+                }
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok(BerryDeps(out))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(BerryDeps(Vec::new()))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(BerryDeps(Vec::new()))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(BerryDeps(Vec::new()))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(BerryDeps(Vec::new()))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(BerryDeps(Vec::new()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BerryDeps(Vec::new()))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BerryDeps(Vec::new()))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(BerryDeps(Vec::new()))
+            }
+        }
+
+        deserializer.deserialize_any(DepsVisitor)
+    }
+}
+
+struct BerryKeyString(Option<String>);
+
+impl<'de> Deserialize<'de> for BerryKeyString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KeyVisitor;
+
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = BerryKeyString;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a YAML string key")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BerryKeyString(Some(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BerryKeyString(Some(v)))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(BerryKeyString(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(BerryKeyString(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(BerryKeyString(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(BerryKeyString(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BerryKeyString(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BerryKeyString(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(BerryKeyString(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(BerryKeyString(None))
+            }
+        }
+
+        deserializer.deserialize_any(KeyVisitor)
+    }
+}
+
+enum BerryPackageEntry {
+    Mapping {
+        version: Option<String>,
+        resolution: Option<String>,
+        dependencies: Vec<(String, String)>,
+        optional_dependencies: Vec<(String, String)>,
+    },
+    NonMapping,
+}
+
+impl<'de> Deserialize<'de> for BerryPackageEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct EntryVisitor;
+
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = BerryPackageEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Yarn Berry package entry mapping")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut version = None;
+                let mut resolution = None;
+                let mut dependencies = Vec::new();
+                let mut optional_dependencies = Vec::new();
+                while let Some(key) = map.next_key::<BerryKeyString>()? {
+                    match key.0.as_deref() {
+                        Some("version") => version = map.next_value::<BerryScalar>()?.0,
+                        Some("resolution") => resolution = map.next_value::<BerryScalar>()?.0,
+                        Some("dependencies") => dependencies = map.next_value::<BerryDeps>()?.0,
+                        Some("optionalDependencies") => {
+                            optional_dependencies = map.next_value::<BerryDeps>()?.0;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(BerryPackageEntry::Mapping {
+                    version,
+                    resolution,
+                    dependencies,
+                    optional_dependencies,
+                })
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(BerryPackageEntry::NonMapping)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(BerryPackageEntry::NonMapping)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(BerryPackageEntry::NonMapping)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(BerryPackageEntry::NonMapping)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(BerryPackageEntry::NonMapping)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BerryPackageEntry::NonMapping)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BerryPackageEntry::NonMapping)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(BerryPackageEntry::NonMapping)
+            }
+        }
+
+        deserializer.deserialize_any(EntryVisitor)
+    }
+}
+
+struct BerryLockfile(Vec<YarnEntry>);
+
+impl<'de> Deserialize<'de> for BerryLockfile {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RootVisitor;
+
+        impl<'de> Visitor<'de> for RootVisitor {
+            type Value = BerryLockfile;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Yarn Berry lockfile mapping")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entries: Vec<Option<YarnEntry>> = Vec::new();
+                let mut entry_by_key: HashMap<String, usize> = HashMap::new();
+                let mut raw_count = 0usize;
+                let mut package_count = 0usize;
+
+                while let Some(key) = map.next_key::<BerryKeyString>()? {
+                    if raw_count == MAX_PACKAGES + 1 {
+                        return Err(serde::de::Error::custom(format!(
+                            "package map exceeds the {}-entry limit",
+                            MAX_PACKAGES + 1
+                        )));
+                    }
+                    let descriptor_key = key.0.ok_or_else(|| {
+                        serde::de::Error::custom("yarn.lock: package descriptor must be text")
+                    })?;
+                    raw_count += 1;
+                    if descriptor_key == "__metadata" {
+                        map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                    let parsed = map.next_value::<BerryPackageEntry>()?;
+                    let BerryPackageEntry::Mapping {
+                        version,
+                        resolution,
+                        mut dependencies,
+                        optional_dependencies,
+                    } = parsed
+                    else {
+                        return Err(serde::de::Error::custom(format!(
+                            "yarn.lock: package entry must be a mapping: {descriptor_key}"
+                        )));
+                    };
+                    let version = version.filter(|v| !v.is_empty()).ok_or_else(|| {
+                        serde::de::Error::custom(format!(
+                            "yarn.lock: missing version for {descriptor_key}"
+                        ))
+                    })?;
+                    let name = yarn_descriptor_name(&descriptor_key)
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            serde::de::Error::custom(format!(
+                                "yarn.lock: invalid package descriptor: {descriptor_key}"
+                            ))
+                        })?;
+                    dependencies.extend(optional_dependencies);
+                    let (published_as, fetched_from, resolved) =
+                        berry_resolution(&name, resolution.as_deref());
+                    let entry = YarnEntry {
+                        specifiers: split_descriptor_list(&descriptor_key),
+                        name,
+                        version,
+                        resolved,
+                        integrity: None,
+                        deps_with_ranges: dependencies,
+                        published_as,
+                        fetched_from,
+                    };
+                    if let Some(&slot) = entry_by_key.get(&descriptor_key) {
+                        entries[slot] = Some(entry);
+                    } else {
+                        package_count += 1;
+                        if package_count > MAX_PACKAGES {
+                            return Err(serde::de::Error::custom(format!(
+                                "lockfile contains {package_count} packages (max: {MAX_PACKAGES}). This may indicate a corrupt lockfile."
+                            )));
+                        }
+                        let slot = entries.len();
+                        entries.push(Some(entry));
+                        entry_by_key.insert(descriptor_key, slot);
+                    }
+                }
+
+                Ok(BerryLockfile(entries.into_iter().flatten().collect()))
+            }
+        }
+
+        deserializer.deserialize_map(RootVisitor)
+    }
+}
+
+fn parse_berry_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
+    let BerryLockfile(entries) = serde_yaml::from_str(content)
+        .map_err(|e| LpmError::Script(format!("failed to parse Yarn Berry lockfile: {e}")))?;
+    enforce_package_limit(entries.len())?;
     Ok(resolve_entries(entries))
 }
 
@@ -135,7 +495,7 @@ fn resolve_entries(entries: Vec<YarnEntry>) -> Vec<MigratedPackage> {
 }
 
 pub(crate) fn is_berry_lockfile(content: &str) -> bool {
-    content.lines().any(|line| line.trim() == "__metadata:")
+    content.contains("__metadata:") && content.lines().any(|line| line.trim() == "__metadata:")
 }
 
 fn split_descriptor_list(descriptor_key: &str) -> Vec<String> {
@@ -279,44 +639,6 @@ fn split_yarn_descriptor(descriptor: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((name, range))
-}
-
-fn mapping_string(mapping: &serde_yaml::Mapping, key: &str) -> Option<String> {
-    mapping
-        .get(serde_yaml::Value::String(key.to_string()))
-        .and_then(yaml_scalar_to_string)
-        .filter(|s| !s.is_empty())
-}
-
-fn yaml_scalar_to_string(value: &serde_yaml::Value) -> Option<String> {
-    match value {
-        serde_yaml::Value::String(s) => Some(s.clone()),
-        serde_yaml::Value::Number(n) => Some(n.to_string()),
-        serde_yaml::Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
-}
-
-fn extract_berry_deps(entry: &serde_yaml::Mapping, field: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let Some(deps) = entry
-        .get(serde_yaml::Value::String(field.to_string()))
-        .and_then(|v| v.as_mapping())
-    else {
-        return out;
-    };
-
-    out.reserve(deps.len());
-    for (name, range) in deps {
-        let (Some(name), Some(range)) = (name.as_str(), yaml_scalar_to_string(range)) else {
-            continue;
-        };
-        if !name.is_empty() && !range.is_empty() {
-            out.push((name.to_owned(), range));
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
 }
 
 /// The name Yarn Berry's `resolution` locator publishes a package under,

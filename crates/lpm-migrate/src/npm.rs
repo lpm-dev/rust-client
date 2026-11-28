@@ -9,8 +9,7 @@
 //! the package-specific `node_modules` scopes visible from those paths.
 
 use crate::{
-    BoundedMap, FetchedFrom, MAX_PACKAGES, MigratedPackage, enforce_package_limit,
-    read_lockfile_snapshot,
+    FetchedFrom, MAX_PACKAGES, MigratedPackage, enforce_package_limit, read_lockfile_snapshot,
 };
 use lpm_common::LpmError;
 use serde::Deserialize;
@@ -34,11 +33,14 @@ const MAX_NPM_DEPENDENCY_EDGES: usize = 1_000_000;
 const MAX_NPM_PACKAGE_PATH_BYTES: usize = 32 * 1024;
 const MAX_NPM_PACKAGE_DEPTH: usize = 256;
 
-type NpmPackageMap = BoundedMap<serde_json::Map<String, Value>, MAX_PACKAGES>;
+struct V2PackagesDecoded {
+    entries: Vec<RawEntry>,
+    url_specs: HashSet<(String, String)>,
+}
 
 struct NpmLockfile {
     lockfile_version: Option<Value>,
-    packages: Option<NpmPackageMap>,
+    packages: Option<V2PackagesDecoded>,
     dependencies: Option<V1Dependencies>,
 }
 
@@ -86,7 +88,7 @@ impl<'de> Visitor<'de> for NpmLockfileVisitor {
                     if packages.is_some() {
                         return Err(de::Error::duplicate_field("packages"));
                     }
-                    packages = Some(map.next_value::<NpmPackageMap>()?);
+                    packages = Some(map.next_value_seed(V2PackagesSeed)?);
                 }
                 "dependencies" => {
                     if saw_dependencies {
@@ -165,6 +167,10 @@ pub fn lockfile_version_from_value(json: &Value) -> Result<u32, LpmError> {
     lockfile_version_from_field(json.get("lockfileVersion"))
 }
 
+pub(crate) fn lockfile_version_from_field_pub(value: Option<&Value>) -> Result<u32, LpmError> {
+    lockfile_version_from_field(value)
+}
+
 fn lockfile_version_from_field(value: Option<&Value>) -> Result<u32, LpmError> {
     let value = value.ok_or_else(|| {
         LpmError::Script("package-lock.json is missing lockfileVersion".to_string())
@@ -195,7 +201,7 @@ fn parse_lockfile_maps(
         )));
     }
     if let Some(packages) = lockfile.packages {
-        return parse_packages_block(&packages);
+        return finalize_v2_decoded(packages);
     }
     if lockfile_version == 1 {
         return match lockfile.dependencies {
@@ -373,6 +379,500 @@ fn extract_name_from_key(key: &str) -> Option<String> {
 }
 
 /// Parse the v2/v3 `packages` block.
+fn finalize_v2_decoded(decoded: V2PackagesDecoded) -> Result<Vec<MigratedPackage>, LpmError> {
+    let V2PackagesDecoded {
+        mut entries,
+        url_specs,
+    } = decoded;
+    enforce_package_limit(entries.len())?;
+
+    let mut dependency_edge_count = 0usize;
+    for entry in &mut entries {
+        dependency_edge_count = dependency_edge_count
+            .checked_add(entry.dep_names.len())
+            .ok_or_else(|| LpmError::Script("npm dependency edge count overflowed".to_string()))?;
+        if dependency_edge_count > MAX_NPM_DEPENDENCY_EDGES {
+            return Err(LpmError::Script(format!(
+                "npm lockfile contains more than {MAX_NPM_DEPENDENCY_EDGES} dependency edges"
+            )));
+        }
+        if !url_specs.is_empty()
+            && let Some(resolved) = entry.resolved.as_deref()
+        {
+            entry.fetched_from_spec = url_specs.contains(&(
+                entry.name.clone(),
+                without_fragment(resolved).to_owned(),
+            ));
+        }
+    }
+
+    finalize_entries(entries)
+}
+
+struct OptString(Option<String>);
+
+impl<'de> Deserialize<'de> for OptString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OptStringVisitor;
+
+        impl<'de> Visitor<'de> for OptStringVisitor {
+            type Value = OptString;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptString(Some(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptString(Some(v)))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptString(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptString(None))
+            }
+        }
+
+        deserializer.deserialize_any(OptStringVisitor)
+    }
+}
+
+struct OptBool(bool);
+
+impl<'de> Deserialize<'de> for OptBool {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OptBoolVisitor;
+
+        impl<'de> Visitor<'de> for OptBoolVisitor {
+            type Value = OptBool;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(OptBool(v))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptBool(false))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptBool(false))
+            }
+        }
+
+        deserializer.deserialize_any(OptBoolVisitor)
+    }
+}
+
+struct V2DepMapSeed<'a> {
+    collect_names: Option<&'a mut Vec<String>>,
+    declared_count: Option<&'a mut usize>,
+    url_specs: &'a mut HashSet<(String, String)>,
+}
+
+impl<'de> DeserializeSeed<'de> for V2DepMapSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V2DepMapVisitor<'a> {
+            collect_names: Option<&'a mut Vec<String>>,
+            declared_count: Option<&'a mut usize>,
+            url_specs: &'a mut HashSet<(String, String)>,
+        }
+
+        impl<'de> Visitor<'de> for V2DepMapVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a dependency map or non-object value")
+            }
+
+            fn visit_map<A>(mut self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while let Some(dep_name) = map.next_key::<String>()? {
+                    let spec = map.next_value::<OptString>()?.0;
+                    if let Some(spec) = spec
+                        && (spec.starts_with("https://") || spec.starts_with("http://"))
+                    {
+                        self.url_specs
+                            .insert((dep_name.clone(), without_fragment(&spec).to_owned()));
+                    }
+                    if let Some(count) = self.declared_count.as_deref_mut() {
+                        *count = count.saturating_add(1);
+                    }
+                    if let Some(names) = self.collect_names.as_deref_mut()
+                        && names.len() <= MAX_NPM_DEPENDENCIES_PER_PACKAGE
+                    {
+                        names.push(dep_name);
+                    }
+                }
+                Ok(())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_any(V2DepMapVisitor {
+            collect_names: self.collect_names,
+            declared_count: self.declared_count,
+            url_specs: self.url_specs,
+        })
+    }
+}
+
+struct V2PackageEntrySeed<'a> {
+    may_keep: bool,
+    url_specs: &'a mut HashSet<(String, String)>,
+}
+
+struct V2PackageEntry {
+    link: bool,
+    version: Option<String>,
+    name: Option<String>,
+    resolved: Option<String>,
+    integrity: Option<String>,
+    is_optional: bool,
+    is_dev: bool,
+    declared_dep_count: usize,
+    dep_names: Vec<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for V2PackageEntrySeed<'_> {
+    type Value = Option<V2PackageEntry>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V2PackageEntryVisitor<'a> {
+            may_keep: bool,
+            url_specs: &'a mut HashSet<(String, String)>,
+        }
+
+        impl<'de> Visitor<'de> for V2PackageEntryVisitor<'_> {
+            type Value = Option<V2PackageEntry>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an npm v2/v3 package entry")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entry = V2PackageEntry {
+                    link: false,
+                    version: None,
+                    name: None,
+                    resolved: None,
+                    integrity: None,
+                    is_optional: false,
+                    is_dev: false,
+                    declared_dep_count: 0,
+                    dep_names: Vec::new(),
+                };
+                while let Some(field) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match field.as_ref() {
+                        "link" => entry.link = map.next_value::<OptBool>()?.0,
+                        "version" => entry.version = map.next_value::<OptString>()?.0,
+                        "name" => entry.name = map.next_value::<OptString>()?.0,
+                        "resolved" => entry.resolved = map.next_value::<OptString>()?.0,
+                        "integrity" => entry.integrity = map.next_value::<OptString>()?.0,
+                        "optional" => entry.is_optional = map.next_value::<OptBool>()?.0,
+                        "dev" => entry.is_dev = map.next_value::<OptBool>()?.0,
+                        "dependencies" | "optionalDependencies" => {
+                            if self.may_keep {
+                                map.next_value_seed(V2DepMapSeed {
+                                    collect_names: Some(&mut entry.dep_names),
+                                    declared_count: Some(&mut entry.declared_dep_count),
+                                    url_specs: self.url_specs,
+                                })?;
+                            } else {
+                                map.next_value_seed(V2DepMapSeed {
+                                    collect_names: None,
+                                    declared_count: None,
+                                    url_specs: self.url_specs,
+                                })?;
+                            }
+                        }
+                        "devDependencies" | "peerDependencies" => {
+                            map.next_value_seed(V2DepMapSeed {
+                                collect_names: None,
+                                declared_count: None,
+                                url_specs: self.url_specs,
+                            })?;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Some(entry))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+
+        deserializer.deserialize_any(V2PackageEntryVisitor {
+            may_keep: self.may_keep,
+            url_specs: self.url_specs,
+        })
+    }
+}
+
+struct V2PackagesSeed;
+
+impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
+    type Value = V2PackagesDecoded;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V2PackagesVisitor;
+
+        impl<'de> Visitor<'de> for V2PackagesVisitor {
+            type Value = V2PackagesDecoded;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "a package map with at most {MAX_PACKAGES} entries")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let capacity = map.size_hint().unwrap_or(0).min(1024);
+                let mut slots: Vec<Option<RawEntry>> = Vec::with_capacity(capacity);
+                let mut slot_by_key: HashMap<String, usize> = HashMap::with_capacity(capacity);
+                let mut url_specs: HashSet<(String, String)> = HashSet::new();
+                let mut entry_count = 0usize;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    if entry_count == MAX_PACKAGES {
+                        return Err(de::Error::custom(format!(
+                            "package map exceeds the {MAX_PACKAGES}-entry limit"
+                        )));
+                    }
+                    let may_keep = !key.is_empty() && key.contains("node_modules/");
+                    let decoded = map.next_value_seed(V2PackageEntrySeed {
+                        may_keep,
+                        url_specs: &mut url_specs,
+                    })?;
+                    entry_count += 1;
+
+                    let maybe_entry = match decoded {
+                        Some(mut pkg)
+                            if may_keep
+                                && !pkg.link
+                                && pkg.resolved.is_some() =>
+                        {
+                            validate_package_path(&key).map_err(de::Error::custom)?;
+                            let name = extract_name_from_key(&key).ok_or_else(|| {
+                                de::Error::custom(format!(
+                                    "package-lock.json contains an invalid package path: {key}"
+                                ))
+                            })?;
+                            if let Some(version) = pkg.version {
+                                if pkg.declared_dep_count > MAX_NPM_DEPENDENCIES_PER_PACKAGE {
+                                    return Err(de::Error::custom(format!(
+                                        "npm package {name} declares more than 10,000 dependencies"
+                                    )));
+                                }
+                                pkg.dep_names.sort_unstable();
+                                pkg.dep_names.dedup();
+                                let registry_name =
+                                    pkg.name.filter(|registry_name| registry_name != &name);
+                                Some(RawEntry {
+                                    name,
+                                    version,
+                                    registry_name,
+                                    fetched_from_spec: false,
+                                    resolved: pkg.resolved,
+                                    integrity: pkg.integrity,
+                                    is_optional: pkg.is_optional,
+                                    is_dev: pkg.is_dev,
+                                    dep_names: pkg.dep_names,
+                                    key: key.clone(),
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(&existing_slot) = slot_by_key.get(&key) {
+                        slots[existing_slot] = maybe_entry;
+                    } else if let Some(entry) = maybe_entry {
+                        let slot = slots.len();
+                        slots.push(Some(entry));
+                        slot_by_key.insert(key, slot);
+                    }
+                }
+
+                let entries = slots.into_iter().flatten().collect();
+                Ok(V2PackagesDecoded { entries, url_specs })
+            }
+        }
+
+        deserializer.deserialize_map(V2PackagesVisitor)
+    }
+}
+
+/// Parse the v2/v3 `packages` block from an already-decoded JSON DOM.
 fn parse_packages_block(
     packages: &serde_json::Map<String, Value>,
 ) -> Result<Vec<MigratedPackage>, LpmError> {
