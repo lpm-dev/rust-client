@@ -276,6 +276,55 @@ pub fn check_port(port: u16) -> PortStatus {
     }
 }
 
+/// Fast check for whether a local port is available without looking up the owning process.
+pub fn is_port_free(port: u16) -> bool {
+    loopback_port_available(port)
+}
+
+/// Check multiple ports, querying the platform listener table at most once when
+/// more than one port is in use.
+pub fn check_ports_batch(ports: &[u16]) -> Vec<PortStatus> {
+    let mut statuses = Vec::with_capacity(ports.len());
+    let mut busy_indices = Vec::new();
+    for (idx, &port) in ports.iter().enumerate() {
+        if loopback_port_available(port) {
+            statuses.push(PortStatus::Free);
+        } else {
+            statuses.push(PortStatus::InUse {
+                pid: None,
+                process_name: None,
+            });
+            busy_indices.push((idx, port));
+        }
+    }
+
+    match busy_indices.as_slice() {
+        [] => {}
+        &[(idx, port)] => {
+            let (pid, process_name) = find_port_owner(port);
+            statuses[idx] = PortStatus::InUse { pid, process_name };
+        }
+        many => {
+            let mut owners_by_port: HashMap<u16, (Option<u32>, Option<String>)> =
+                HashMap::with_capacity(many.len());
+            for row in list_listening_ports() {
+                owners_by_port
+                    .entry(row.port)
+                    .or_insert_with(|| (row.pid, row.process));
+            }
+            for &(idx, port) in many {
+                let (pid, process_name) = owners_by_port
+                    .get(&port)
+                    .cloned()
+                    .unwrap_or_else(|| find_port_owner(port));
+                statuses[idx] = PortStatus::InUse { pid, process_name };
+            }
+        }
+    }
+
+    statuses
+}
+
 pub(crate) fn loopback_port_available(port: u16) -> bool {
     bind_probe_available(Ipv4Addr::LOCALHOST.into(), port)
         && bind_probe_available(Ipv6Addr::LOCALHOST.into(), port)
@@ -2512,6 +2561,10 @@ fn find_port_owner_lsof(port: u16) -> (Option<u32>, Option<String>) {
         let stdout = String::from_utf8_lossy(&output);
         let pid_str = stdout.trim().lines().next().unwrap_or("").trim();
         if let Ok(pid) = pid_str.parse::<u32>() {
+            #[cfg(target_os = "macos")]
+            if let Some(name) = macos_process_name(pid) {
+                return (Some(pid), Some(name));
+            }
             let pid_arg = pid.to_string();
             let mut ps = Command::new("ps");
             ps.args(["-p", &pid_arg, "-o", "comm="]);
@@ -2947,10 +3000,216 @@ fn query_listening_ports_unix_for_pids(
         let _ = deadline;
         list_listening_ports_linux_for_pids(pids)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        query_listening_ports_macos_for_pids(pids, deadline)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         query_listening_ports_lsof_for_pids(pids, deadline)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_name(pid: u32) -> Option<String> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let expected = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: `info` points to an allocation of exactly `expected` bytes and
+    // `proc_pidinfo` initializes it only when it reports that full size.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            expected,
+        )
+    };
+    if written != expected {
+        return None;
+    }
+    // SAFETY: the successful call above initialized the complete structure.
+    let info = unsafe { info.assume_init() };
+    // Prefer `pbi_name` (up to 32 bytes) when present, falling back to `pbi_comm` (16 bytes).
+    for field in [&info.pbi_name[..], &info.pbi_comm[..]] {
+        let len = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+        if len > 0 {
+            let bytes: Vec<u8> = field[..len].iter().map(|&c| c as u8).collect();
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn query_listening_ports_macos_for_pids(
+    pids: &HashSet<u32>,
+    deadline: std::time::Instant,
+) -> Vec<ListeningPort> {
+    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    const SOCKINFO_TCP: i32 = 2;
+    const TSI_S_LISTEN: i32 = 1;
+    const SOCKET_FDINFO_SIZE: usize = 792;
+    const OFF_SOI_FAMILY: usize = 184;
+    const OFF_SOI_KIND: usize = 256;
+    const OFF_INSI_LPORT: usize = 268;
+    const OFF_INSI_LADDR_V6: usize = 312;
+    const OFF_INSI_LADDR_V4: usize = 324;
+    const OFF_TCPSI_STATE: usize = 344;
+
+    fn read_i32_ne(buf: &[u8; SOCKET_FDINFO_SIZE], offset: usize) -> i32 {
+        i32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap())
+    }
+
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut fallback_pids = HashSet::new();
+    let mut fd_buf: Vec<libc::proc_fdinfo> = Vec::new();
+    let mut sock_buf = [0u8; SOCKET_FDINFO_SIZE];
+
+    for &pid in pids {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let Ok(c_pid) = libc::c_int::try_from(pid) else {
+            continue;
+        };
+        // Query required buffer size for open FDs.
+        // SAFETY: NULL buffer asks Darwin `proc_pidinfo` for the required byte count.
+        let required =
+            unsafe { libc::proc_pidinfo(c_pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if required <= 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EPERM) {
+                fallback_pids.insert(pid);
+            }
+            continue;
+        }
+        let fd_size = std::mem::size_of::<libc::proc_fdinfo>();
+        let cap_fds = (required as usize / fd_size).saturating_add(16);
+        fd_buf.resize(
+            cap_fds,
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0,
+            },
+        );
+        let buf_bytes = match libc::c_int::try_from(fd_buf.len().saturating_mul(fd_size)) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                fallback_pids.insert(pid);
+                continue;
+            }
+        };
+        // SAFETY: `fd_buf` is allocated with `buf_bytes` writable bytes.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                c_pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fd_buf.as_mut_ptr().cast(),
+                buf_bytes,
+            )
+        };
+        if written < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EPERM) {
+                fallback_pids.insert(pid);
+            }
+            continue;
+        }
+        let fd_count = (written as usize) / fd_size;
+        let mut process_name: Option<Option<String>> = None;
+
+        for fd_info in &fd_buf[..fd_count] {
+            if fd_info.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+                continue;
+            }
+            // SAFETY: `sock_buf` holds exactly `SOCKET_FDINFO_SIZE` bytes matching
+            // Darwin's `struct socket_fdinfo`.
+            let info_written = unsafe {
+                libc::proc_pidfdinfo(
+                    c_pid,
+                    fd_info.proc_fd,
+                    PROC_PIDFDSOCKETINFO,
+                    sock_buf.as_mut_ptr().cast(),
+                    SOCKET_FDINFO_SIZE as libc::c_int,
+                )
+            };
+            if info_written != SOCKET_FDINFO_SIZE as libc::c_int {
+                if info_written > 0 {
+                    fallback_pids.insert(pid);
+                }
+                continue;
+            }
+            if read_i32_ne(&sock_buf, OFF_SOI_KIND) != SOCKINFO_TCP {
+                continue;
+            }
+            if read_i32_ne(&sock_buf, OFF_TCPSI_STATE) != TSI_S_LISTEN {
+                continue;
+            }
+            let raw_port = read_i32_ne(&sock_buf, OFF_INSI_LPORT);
+            let port = u16::from_be((raw_port & 0xffff) as u16);
+            if port == 0 {
+                continue;
+            }
+            let family = read_i32_ne(&sock_buf, OFF_SOI_FAMILY);
+            let (address_family, address) = match family {
+                libc::AF_INET => {
+                    let octets: [u8; 4] = sock_buf[OFF_INSI_LADDR_V4..OFF_INSI_LADDR_V4 + 4]
+                        .try_into()
+                        .unwrap();
+                    let ip = Ipv4Addr::from(octets);
+                    let addr = (!ip.is_unspecified()).then(|| ip.to_string());
+                    (Some(ListeningAddressFamily::Ipv4), addr)
+                }
+                libc::AF_INET6 => {
+                    let octets: [u8; 16] = sock_buf[OFF_INSI_LADDR_V6..OFF_INSI_LADDR_V6 + 16]
+                        .try_into()
+                        .unwrap();
+                    let ip = Ipv6Addr::from(octets);
+                    let addr = (!ip.is_unspecified()).then(|| ip.to_string());
+                    (Some(ListeningAddressFamily::Ipv6), addr)
+                }
+                _ => continue,
+            };
+            if !seen.insert(ListeningSocketIdentity::new(
+                port,
+                Some(pid),
+                address_family,
+                address.clone(),
+            )) {
+                continue;
+            }
+            let process = process_name
+                .get_or_insert_with(|| macos_process_name(pid))
+                .clone();
+            rows.push(ListeningPort {
+                port,
+                address,
+                address_family,
+                pid: Some(pid),
+                process,
+                command: None,
+                cwd: None,
+                project_dir: None,
+                project: None,
+                framework: None,
+                uptime: None,
+            });
+        }
+    }
+
+    if !fallback_pids.is_empty() && std::time::Instant::now() < deadline {
+        for row in query_listening_ports_lsof_for_pids(&fallback_pids, deadline) {
+            if seen.insert(row.socket_identity()) {
+                rows.push(row);
+            }
+        }
+    }
+
+    rows
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -6294,5 +6553,56 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
 
         let env = build_cross_service_env(services.keys(), &services, true);
         assert_eq!(env["web"].get("API_URL").unwrap(), "https://localhost:4000");
+    }
+
+    #[test]
+    fn is_port_free_and_check_ports_batch_detect_listening_socket() {
+        let busy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = busy_listener.local_addr().unwrap().port();
+        let free_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free_port = free_listener.local_addr().unwrap().port();
+        drop(free_listener);
+
+        assert!(!is_port_free(busy_port));
+        assert!(is_port_free(free_port));
+
+        let batch = check_ports_batch(&[busy_port, free_port]);
+        assert_eq!(batch.len(), 2);
+        assert!(matches!(batch[0], PortStatus::InUse { .. }));
+        assert!(matches!(batch[1], PortStatus::Free));
+        drop(busy_listener);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_libproc_finds_ipv4_and_ipv6_listeners_for_current_process() {
+        let v4 = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let v4_port = v4.local_addr().unwrap().port();
+        let v6 = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let v6_port = v6.local_addr().unwrap().port();
+
+        let pids = HashSet::from([std::process::id()]);
+        let rows = query_listening_ports_macos_for_pids(
+            &pids,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+
+        assert!(
+            rows.iter().any(|row| {
+                row.pid == Some(std::process::id())
+                    && row.port == v4_port
+                    && row.address.as_deref() == Some("127.0.0.1")
+            }),
+            "expected IPv4 listener on port {v4_port} in {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| {
+                row.pid == Some(std::process::id())
+                    && row.port == v6_port
+                    && row.address.as_deref() == Some("::1")
+            }),
+            "expected IPv6 listener on port {v6_port} in {rows:?}"
+        );
+        drop((v4, v6));
     }
 }

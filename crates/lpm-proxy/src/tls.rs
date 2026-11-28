@@ -42,8 +42,8 @@ impl TlsCertificateStore {
     }
 
     pub(crate) fn get(&self, host: &str) -> Option<Arc<CertifiedKey>> {
-        let host = canonical_host(host).ok()?;
-        self.keys_by_host.read().ok()?.get(&host).cloned()
+        let host = canonical_host_cow(host).ok()?;
+        self.keys_by_host.read().ok()?.get(host.as_ref()).cloned()
     }
 }
 
@@ -114,7 +114,7 @@ impl rustls::server::ResolvesServerCert for TlsCertResolver {
 }
 
 pub(crate) async fn start_tls_proxy(
-    registry: Arc<tokio::sync::Mutex<RouteRegistry>>,
+    registry: Arc<RwLock<RouteRegistry>>,
     cert_store: TlsCertificateStore,
     port: u16,
 ) -> Result<HttpProxyHandle, ProxyError> {
@@ -191,7 +191,7 @@ pub async fn start_tls_frontend_on_listener_with_pem_and_upstream(
 }
 
 fn start_tls_proxy_on_listener(
-    registry: Arc<tokio::sync::Mutex<RouteRegistry>>,
+    registry: Arc<RwLock<RouteRegistry>>,
     cert_store: TlsCertificateStore,
     listener: tokio::net::TcpListener,
 ) -> Result<HttpProxyHandle, ProxyError> {
@@ -262,6 +262,7 @@ async fn run_tls_listener(
                 }
             }
         };
+        let _ = stream.set_nodelay(true);
         let acceptor = acceptor.clone();
         let state = state.clone();
         let mut connection_shutdown = shutdown.clone();

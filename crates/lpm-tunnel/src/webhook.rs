@@ -100,48 +100,65 @@ impl CapturedWebhook {
     }
 }
 
+pub(crate) fn find_header_ignore_ascii_case<'a>(
+    headers: &'a HashMap<String, String>,
+    target_lowercase: &str,
+) -> Option<&'a str> {
+    if let Some(value) = headers.get(target_lowercase) {
+        return Some(value.as_str());
+    }
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(target_lowercase))
+        .map(|(_, value)| value.as_str())
+}
+
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle_lowercase: &str) -> bool {
+    let needle = needle_lowercase.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Detect the webhook provider from request path and headers.
 ///
 /// Checks specific headers first (most reliable), then falls back to
 /// path-based heuristics.
 pub fn detect_provider(path: &str, headers: &HashMap<String, String>) -> Option<WebhookProvider> {
-    // Normalize header keys to lowercase for case-insensitive matching.
-    // Build a set of lowercase keys to avoid repeated allocations.
-    let lower_keys: HashMap<String, &String> =
-        headers.iter().map(|(k, v)| (k.to_lowercase(), v)).collect();
-
     // Header-based detection (ordered by specificity)
-    if lower_keys.contains_key("stripe-signature") {
+    if find_header_ignore_ascii_case(headers, "stripe-signature").is_some() {
         return Some(WebhookProvider::Stripe);
     }
-    if lower_keys.contains_key("x-github-event") {
+    if find_header_ignore_ascii_case(headers, "x-github-event").is_some() {
         return Some(WebhookProvider::GitHub);
     }
-    if lower_keys.contains_key("svix-id") {
+    if find_header_ignore_ascii_case(headers, "svix-id").is_some() {
         // Clerk uses Svix under the hood. Check if the path hints at Clerk,
         // otherwise report as Svix.
-        let path_lower = path.to_lowercase();
-        if path_lower.contains("clerk") {
+        if contains_ignore_ascii_case(path, "clerk") {
             return Some(WebhookProvider::Clerk);
         }
         return Some(WebhookProvider::Svix);
     }
-    if lower_keys.contains_key("x-sendgrid-event-id") {
+    if find_header_ignore_ascii_case(headers, "x-sendgrid-event-id").is_some() {
         return Some(WebhookProvider::SendGrid);
     }
-    if lower_keys.contains_key("x-twilio-signature") {
+    if find_header_ignore_ascii_case(headers, "x-twilio-signature").is_some() {
         return Some(WebhookProvider::Twilio);
     }
-    if lower_keys.contains_key("x-resend-signature") {
+    if find_header_ignore_ascii_case(headers, "x-resend-signature").is_some() {
         return Some(WebhookProvider::Resend);
     }
 
     // Path-based fallback
-    let path_lower = path.to_lowercase();
-    if path_lower.contains("stripe") {
+    if contains_ignore_ascii_case(path, "stripe") {
         return Some(WebhookProvider::Stripe);
     }
-    if path_lower.contains("github") {
+    if contains_ignore_ascii_case(path, "github") {
         return Some(WebhookProvider::GitHub);
     }
 
@@ -180,13 +197,7 @@ fn summarize_stripe(webhook: &CapturedWebhook) -> String {
 
 /// GitHub: read the `x-github-event` header.
 fn summarize_github(webhook: &CapturedWebhook) -> String {
-    let lower_headers: HashMap<String, &String> = webhook
-        .request_headers
-        .iter()
-        .map(|(k, v)| (k.to_lowercase(), v))
-        .collect();
-
-    if let Some(event) = lower_headers.get("x-github-event") {
+    if let Some(event) = find_header_ignore_ascii_case(&webhook.request_headers, "x-github-event") {
         format!("GitHub: {event}")
     } else {
         format_generic(webhook)
@@ -202,10 +213,17 @@ fn summarize_clerk(webhook: &CapturedWebhook) -> String {
     }
 }
 
-/// Try to parse JSON and extract the top-level `.type` field.
+/// Try to parse JSON and extract the top-level `.type` field without building a full DOM.
 fn extract_json_type(body: &[u8]) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    value.get("type")?.as_str().map(|s| s.to_string())
+    #[derive(Deserialize)]
+    struct EventTypeOnly<'a> {
+        #[serde(default, borrow, rename = "type")]
+        event_type: Option<std::borrow::Cow<'a, str>>,
+    }
+    serde_json::from_slice::<EventTypeOnly<'_>>(body)
+        .ok()?
+        .event_type
+        .map(std::borrow::Cow::into_owned)
 }
 
 /// Generic summary: `METHOD /path (size)`.

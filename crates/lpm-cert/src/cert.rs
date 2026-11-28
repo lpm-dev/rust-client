@@ -224,6 +224,129 @@ pub fn validate_project_server_chain(
     validate_project_server_chain_bytes(&cert_pem, &root_pem, requested_hostnames)
 }
 
+pub(crate) struct ExistingProjectCertAssessment {
+    pub(crate) invalid_chain: bool,
+    pub(crate) key_mismatch: bool,
+    pub(crate) missing_project_intermediate: bool,
+    pub(crate) constraints_miss_dns: bool,
+    pub(crate) needs_renewal: bool,
+    pub(crate) misses_requested_hostnames: bool,
+}
+
+impl ExistingProjectCertAssessment {
+    pub(crate) fn needs_reissue(&self) -> bool {
+        self.invalid_chain
+            || self.key_mismatch
+            || self.missing_project_intermediate
+            || self.constraints_miss_dns
+            || self.needs_renewal
+            || self.misses_requested_hostnames
+    }
+}
+
+/// Evaluate an existing project certificate + key against the active root and
+/// requested hostnames in a single PEM and X.509 parse pass.
+pub(crate) fn assess_existing_project_cert(
+    cert_pem: &[u8],
+    key_pem: Option<&[u8]>,
+    root_pem: &[u8],
+    extra_hostnames: &[String],
+    extra_permitted_dns_subtrees: &[String],
+) -> ExistingProjectCertAssessment {
+    let needs_project_intermediate =
+        !extra_hostnames.is_empty() || !extra_permitted_dns_subtrees.is_empty();
+
+    let Ok(cert_chain) = parse_cert_chain_der_bytes(cert_pem) else {
+        return ExistingProjectCertAssessment {
+            invalid_chain: true,
+            key_mismatch: true,
+            missing_project_intermediate: needs_project_intermediate,
+            constraints_miss_dns: needs_project_intermediate,
+            needs_renewal: true,
+            misses_requested_hostnames: !extra_hostnames.is_empty(),
+        };
+    };
+    let Ok((_, leaf)) = x509_parser::parse_x509_certificate(&cert_chain[0]) else {
+        return ExistingProjectCertAssessment {
+            invalid_chain: true,
+            key_mismatch: true,
+            missing_project_intermediate: needs_project_intermediate && cert_chain.len() <= 1,
+            constraints_miss_dns: needs_project_intermediate,
+            needs_renewal: true,
+            misses_requested_hostnames: !extra_hostnames.is_empty(),
+        };
+    };
+
+    let parsed_intermediate = cert_chain.get(1).map(|der| {
+        x509_parser::parse_x509_certificate(der)
+            .map(|(_, cert)| cert)
+            .map_err(|error| LpmError::Cert(format!("invalid project intermediate X.509: {error}")))
+    });
+
+    let now = OffsetDateTime::now_utc();
+    let validity = leaf.validity();
+    let needs_renewal = validity.not_before.to_datetime() > now
+        || validity.not_after.to_datetime() <= now + Duration::days(30);
+    let covers_requested = certificate_covers_requested_hostnames(&leaf, extra_hostnames)
+        .unwrap_or(false);
+
+    let key_mismatch = key_pem.is_none_or(|key| {
+        std::str::from_utf8(key)
+            .ok()
+            .and_then(|text| KeyPair::from_pem(text).ok())
+            .is_none_or(|kp| leaf.public_key().raw != kp.subject_public_key_info())
+    });
+
+    let missing_project_intermediate = needs_project_intermediate && cert_chain.len() <= 1;
+
+    let constraints_miss_dns = if needs_project_intermediate {
+        let mut required =
+            Vec::with_capacity(extra_hostnames.len() + extra_permitted_dns_subtrees.len());
+        for hostname in extra_hostnames {
+            if hostname.parse::<IpAddr>().is_err() {
+                push_unique_string(&mut required, hostname.to_ascii_lowercase());
+            }
+        }
+        for subtree in extra_permitted_dns_subtrees {
+            push_unique_string(&mut required, subtree.to_ascii_lowercase());
+        }
+        if required.is_empty() {
+            false
+        } else {
+            let constraints = match parsed_intermediate.as_ref() {
+                Some(Ok(intermediate)) => read_intermediate_dns_constraints(intermediate).ok(),
+                _ => None,
+            };
+            constraints.is_none_or(|actual| !constraints_cover_required_dns(&required, actual))
+        }
+    } else {
+        false
+    };
+
+    let chain_result = (|| -> Result<(), LpmError> {
+        let parsed_root_pem = pem::parse(root_pem)
+            .map_err(|error| LpmError::Cert(format!("invalid root certificate PEM: {error}")))?;
+        let (_, root) = x509_parser::parse_x509_certificate(parsed_root_pem.contents())
+            .map_err(|error| LpmError::Cert(format!("invalid root X.509: {error}")))?;
+        validate_parsed_project_server_chain(
+            &leaf,
+            cert_chain.len(),
+            parsed_intermediate.as_ref(),
+            &root,
+            extra_hostnames,
+        )
+    })();
+
+    ExistingProjectCertAssessment {
+        invalid_chain: chain_result.is_err(),
+        key_mismatch,
+        missing_project_intermediate,
+        constraints_miss_dns,
+        needs_renewal,
+        misses_requested_hostnames: !covers_requested,
+    }
+}
+
 pub(crate) fn validate_project_server_chain_bytes(
     cert_pem: &[u8],
     root_pem: &[u8],
@@ -236,30 +359,50 @@ pub(crate) fn validate_project_server_chain_bytes(
         .map_err(|error| LpmError::Cert(format!("invalid project leaf X.509: {error}")))?;
     let (_, root) = x509_parser::parse_x509_certificate(root_pem.contents())
         .map_err(|error| LpmError::Cert(format!("invalid root X.509: {error}")))?;
+    let parsed_intermediate = cert_chain.get(1).map(|der| {
+        x509_parser::parse_x509_certificate(der)
+            .map(|(_, cert)| cert)
+            .map_err(|error| LpmError::Cert(format!("invalid project intermediate X.509: {error}")))
+    });
+    validate_parsed_project_server_chain(
+        &leaf,
+        cert_chain.len(),
+        parsed_intermediate.as_ref(),
+        &root,
+        requested_hostnames,
+    )
+}
 
-    validate_certificate_validity(&leaf, "project leaf")?;
+fn validate_parsed_project_server_chain(
+    leaf: &x509_parser::certificate::X509Certificate<'_>,
+    chain_len: usize,
+    parsed_intermediate: Option<&Result<x509_parser::certificate::X509Certificate<'_>, LpmError>>,
+    root: &x509_parser::certificate::X509Certificate<'_>,
+    requested_hostnames: &[String],
+) -> Result<(), LpmError> {
+    validate_certificate_validity(leaf, "project leaf")?;
     if leaf.validity().not_after.to_datetime() <= OffsetDateTime::now_utc() + Duration::days(30) {
         return Err(LpmError::Cert(
             "project leaf is expired or needs renewal".to_string(),
         ));
     }
-    validate_leaf_usage(&leaf)?;
-    if !certificate_covers_requested_hostnames(&leaf, requested_hostnames)? {
+    validate_leaf_usage(leaf)?;
+    if !certificate_covers_requested_hostnames(leaf, requested_hostnames)? {
         return Err(LpmError::Cert(
             "project leaf does not cover every requested hostname".to_string(),
         ));
     }
-    validate_certificate_validity(&root, "active root")?;
-    validate_ca_usage(&root, "active root", false)?;
-    root_constraints::validate_leaf(&root, &leaf)?;
+    validate_certificate_validity(root, "active root")?;
+    validate_ca_usage(root, "active root", false)?;
+    root_constraints::validate_leaf(root, leaf)?;
     if root.issuer() != root.subject() || root.verify_signature(Some(root.public_key())).is_err() {
         return Err(LpmError::Cert(
             "active root certificate is not self-signed".to_string(),
         ));
     }
 
-    match cert_chain.as_slice() {
-        [_leaf] if requested_hostnames.is_empty() => {
+    match chain_len {
+        1 if requested_hostnames.is_empty() => {
             if leaf.issuer() != root.subject()
                 || leaf.verify_signature(Some(root.public_key())).is_err()
             {
@@ -268,19 +411,24 @@ pub(crate) fn validate_project_server_chain_bytes(
                 ));
             }
         }
-        [_leaf] => {
+        1 => {
             return Err(LpmError::Cert(
                 "custom-host TLS publication requires a constrained project intermediate"
                     .to_string(),
             ));
         }
-        [_leaf, intermediate_der] => {
-            let (_, intermediate) =
-                x509_parser::parse_x509_certificate(intermediate_der).map_err(|error| {
-                    LpmError::Cert(format!("invalid project intermediate X.509: {error}"))
-                })?;
-            validate_certificate_validity(&intermediate, "project intermediate")?;
-            validate_ca_usage(&intermediate, "project intermediate", true)?;
+        2 => {
+            let intermediate = match parsed_intermediate {
+                Some(Ok(intermediate)) => intermediate,
+                Some(Err(error)) => return Err(LpmError::Cert(error.to_string())),
+                None => {
+                    return Err(LpmError::Cert(
+                        "missing project intermediate certificate".to_string(),
+                    ));
+                }
+            };
+            validate_certificate_validity(intermediate, "project intermediate")?;
+            validate_ca_usage(intermediate, "project intermediate", true)?;
             if leaf.issuer() != intermediate.subject()
                 || intermediate.issuer() != root.subject()
                 || leaf
@@ -294,7 +442,7 @@ pub(crate) fn validate_project_server_chain_bytes(
                     "project certificate chain signatures are invalid".to_string(),
                 ));
             }
-            if !intermediate_constraints_cover_leaf(&intermediate, &leaf)? {
+            if !intermediate_constraints_cover_leaf(intermediate, leaf)? {
                 return Err(LpmError::Cert(
                     "project intermediate constraints do not permit every leaf hostname"
                         .to_string(),
@@ -558,11 +706,6 @@ pub fn project_cert_has_intermediate(cert_path: &Path) -> Result<bool, LpmError>
     Ok(read_cert_chain_der(cert_path)?.len() > 1)
 }
 
-pub(crate) fn project_cert_has_intermediate_bytes(cert_pem: &[u8]) -> Result<bool, LpmError> {
-    let cert_chain = parse_cert_chain_der_bytes(cert_pem)?;
-    Ok(cert_chain.len() > 1)
-}
-
 /// Return DNS permitted-subtree entries from the project intermediate in
 /// `cert_path`. Direct root-signed leaf files return an empty list.
 pub fn read_project_dns_constraints(cert_path: &Path) -> Result<Vec<String>, LpmError> {
@@ -587,6 +730,12 @@ fn read_project_dns_constraints_der(cert_chain: &[Vec<u8>]) -> Result<Vec<String
     };
     let (_, intermediate) = x509_parser::parse_x509_certificate(intermediate_der)
         .map_err(|e| LpmError::Cert(format!("invalid intermediate X.509: {e}")))?;
+    read_intermediate_dns_constraints(&intermediate)
+}
+
+fn read_intermediate_dns_constraints(
+    intermediate: &x509_parser::certificate::X509Certificate<'_>,
+) -> Result<Vec<String>, LpmError> {
     let Some(constraints) = intermediate
         .name_constraints()
         .map_err(|e| LpmError::Cert(format!("failed to parse intermediate constraints: {e}")))?
@@ -630,31 +779,6 @@ pub fn project_cert_constraints_cover_dns(
     Ok(constraints_cover_required_dns(
         &required,
         read_project_dns_constraints(cert_path)?,
-    ))
-}
-
-pub(crate) fn project_cert_constraints_cover_dns_bytes(
-    cert_pem: &[u8],
-    requested_hostnames: &[String],
-    extra_permitted_dns_subtrees: &[String],
-) -> Result<bool, LpmError> {
-    let mut required =
-        Vec::with_capacity(requested_hostnames.len() + extra_permitted_dns_subtrees.len());
-    for hostname in requested_hostnames {
-        if hostname.parse::<IpAddr>().is_err() {
-            push_unique_string(&mut required, hostname.to_ascii_lowercase());
-        }
-    }
-    for subtree in extra_permitted_dns_subtrees {
-        push_unique_string(&mut required, subtree.to_ascii_lowercase());
-    }
-    if required.is_empty() {
-        return Ok(true);
-    }
-    let chain = parse_cert_chain_der_bytes(cert_pem)?;
-    Ok(constraints_cover_required_dns(
-        &required,
-        read_project_dns_constraints_der(&chain)?,
     ))
 }
 

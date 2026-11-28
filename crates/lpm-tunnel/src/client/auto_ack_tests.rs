@@ -34,7 +34,7 @@ async fn failed_forward(
     )
     .await;
     server.await.unwrap();
-    response
+    response.into_client_message()
 }
 
 #[tokio::test]

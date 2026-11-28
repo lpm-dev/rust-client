@@ -13,8 +13,44 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 /// Maximum local response body size before returning 502 (50 MB).
 const MAX_RESPONSE_BODY_SIZE: usize = 50 * 1024 * 1024;
 
+pub(crate) struct RawHttpResponse {
+    pub(crate) id: String,
+    pub(crate) status: u16,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) set_cookie: Vec<String>,
+    pub(crate) body: Vec<u8>,
+}
+
+pub(crate) enum ForwardedPayload {
+    RawHttpResponse(RawHttpResponse),
+    Message(ClientMessage),
+}
+
+impl ForwardedPayload {
+    pub(crate) fn into_client_message(self) -> ClientMessage {
+        match self {
+            Self::RawHttpResponse(raw) => ClientMessage::HttpResponse {
+                id: raw.id,
+                status: raw.status,
+                headers: raw.headers,
+                set_cookie: raw.set_cookie,
+                body: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    raw.body,
+                ),
+            },
+            Self::Message(message) => message,
+        }
+    }
+}
+
+pub(crate) enum DecodedRequestBody<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
 pub(crate) struct ForwardedResponse {
-    pub(crate) message: ClientMessage,
+    pub(crate) payload: ForwardedPayload,
     pub(crate) stream_end: Option<ClientMessage>,
     pub(crate) capture_incomplete: bool,
     pub(crate) memory_permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -118,9 +154,10 @@ pub async fn forward_request(
     request: &ServerMessage,
 ) -> Result<ClientMessage, LpmError> {
     Ok(
-        forward_request_inner(http_client, local_target, None, request, None, None)
+        forward_request_inner(http_client, local_target, None, request, None, None, None)
             .await?
-            .message,
+            .payload
+            .into_client_message(),
     )
 }
 
@@ -130,6 +167,7 @@ pub(crate) async fn forward_request_with_memory_budget(
     local_target: &lpm_common::LocalTarget,
     live_target: Option<&std::sync::RwLock<lpm_common::LocalTarget>>,
     request: &ServerMessage,
+    decoded_request_body: Option<DecodedRequestBody<'_>>,
     memory_budget: Arc<tokio::sync::Semaphore>,
     memory_budget_permits: usize,
     memory_unit_bytes: usize,
@@ -141,6 +179,7 @@ pub(crate) async fn forward_request_with_memory_budget(
         local_target,
         live_target,
         request,
+        decoded_request_body,
         Some((
             memory_budget,
             memory_budget_permits,
@@ -157,6 +196,7 @@ async fn forward_request_inner(
     local_target: &lpm_common::LocalTarget,
     live_target: Option<&std::sync::RwLock<lpm_common::LocalTarget>>,
     request: &ServerMessage,
+    decoded_request_body: Option<DecodedRequestBody<'_>>,
     memory_budget: Option<(Arc<tokio::sync::Semaphore>, usize, usize, usize)>,
     stream: Option<crate::http_stream::StreamOutput>,
 ) -> Result<ForwardedResponse, LpmError> {
@@ -173,6 +213,22 @@ async fn forward_request_inner(
         _ => return Err(LpmError::Tunnel("expected HttpRequest message".into())),
     };
 
+    let (mut owned_request_body, borrowed_request_body): (Option<Vec<u8>>, &[u8]) =
+        match decoded_request_body {
+            Some(DecodedRequestBody::Owned(bytes)) => (Some(bytes), &[]),
+            Some(DecodedRequestBody::Borrowed(bytes)) => (None, bytes),
+            None if body.is_empty() => (None, &[]),
+            None => (
+                Some(
+                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body)
+                        .map_err(|e| {
+                            LpmError::Tunnel(format!("failed to decode request body: {e}"))
+                        })?,
+                ),
+                &[],
+            ),
+        };
+
     let local_request = LocalRequest {
         http_client,
         method: method
@@ -180,27 +236,50 @@ async fn forward_request_inner(
             .map_err(|e| LpmError::Tunnel(format!("invalid HTTP method '{method}': {e}")))?,
         url,
         headers,
-        body,
         streaming: stream.is_some(),
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
     };
+    let sibling = local_target.loopback_sibling();
+    let first_body = if let Some(bytes) = owned_request_body.as_ref() {
+        if bytes.is_empty() {
+            None
+        } else if sibling.is_some() {
+            Some(bytes.clone())
+        } else {
+            owned_request_body.take()
+        }
+    } else if !borrowed_request_body.is_empty() {
+        Some(borrowed_request_body.to_vec())
+    } else {
+        None
+    };
+
     // A refused connection never reached the server, so retrying it on the
     // other loopback family is safe for every method.
-    let response = match local_request.send(local_target).await? {
+    let response = match local_request.send(local_target, first_body).await? {
         Ok(response) => response,
-        Err(error) if error.is_connect() => match local_target.loopback_sibling() {
-            Some(sibling) => match local_request.send(&sibling).await? {
-                Ok(response) => {
-                    if let Some(live_target) = live_target {
-                        crate::adopt_loopback_sibling(live_target, local_target, sibling);
+        Err(error) if error.is_connect() => match sibling {
+            Some(sibling) => {
+                let retry_body = if let Some(bytes) = owned_request_body.take() {
+                    (!bytes.is_empty()).then_some(bytes)
+                } else if !borrowed_request_body.is_empty() {
+                    Some(borrowed_request_body.to_vec())
+                } else {
+                    None
+                };
+                match local_request.send(&sibling, retry_body).await? {
+                    Ok(response) => {
+                        if let Some(live_target) = live_target {
+                            crate::adopt_loopback_sibling(live_target, local_target, sibling);
+                        }
+                        response
                     }
-                    response
+                    Err(error) if error.is_connect() => {
+                        return Err(local_request.error(local_target, error));
+                    }
+                    Err(error) => return Err(local_request.error(&sibling, error)),
                 }
-                Err(error) if error.is_connect() => {
-                    return Err(local_request.error(local_target, error));
-                }
-                Err(error) => return Err(local_request.error(&sibling, error)),
-            },
+            }
             None => return Err(local_request.error(local_target, error)),
         },
         Err(error) => return Err(local_request.error(local_target, error)),
@@ -220,16 +299,13 @@ async fn forward_request_inner(
             .forward(id, status, &resp_headers, &set_cookie, response)
             .await?;
         return Ok(ForwardedResponse {
-            message: ClientMessage::HttpResponse {
+            payload: ForwardedPayload::RawHttpResponse(RawHttpResponse {
                 id: id.clone(),
                 status,
                 headers: resp_headers,
                 set_cookie,
-                body: base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    capture.body,
-                ),
-            },
+                body: capture.body,
+            }),
             stream_end: Some(ClientMessage::HttpResponseEnd {
                 id: id.clone(),
                 failed: capture.failed,
@@ -245,7 +321,7 @@ async fn forward_request_inner(
         && cl > MAX_RESPONSE_BODY_SIZE as u64
     {
         return Ok(ForwardedResponse {
-            message: response_too_large(id, cl),
+            payload: ForwardedPayload::Message(response_too_large(id, cl)),
             stream_end: None,
             capture_incomplete: false,
             memory_permit: None,
@@ -281,7 +357,7 @@ async fn forward_request_inner(
         let next_len = body_bytes.len().saturating_add(chunk.len());
         if next_len > MAX_RESPONSE_BODY_SIZE {
             return Ok(ForwardedResponse {
-                message: response_too_large(id, next_len as u64),
+                payload: ForwardedPayload::Message(response_too_large(id, next_len as u64)),
                 stream_end: None,
                 capture_incomplete: false,
                 memory_permit: reservation.and_then(|reservation| reservation.permit),
@@ -301,16 +377,14 @@ async fn forward_request_inner(
         body_bytes.extend_from_slice(&chunk);
     }
 
-    let body_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &body_bytes);
-
     Ok(ForwardedResponse {
-        message: ClientMessage::HttpResponse {
+        payload: ForwardedPayload::RawHttpResponse(RawHttpResponse {
             id: id.clone(),
             status,
             headers: resp_headers,
             set_cookie,
-            body: body_b64,
-        },
+            body: body_bytes,
+        }),
         memory_permit: reservation.and_then(|reservation| reservation.permit),
         stream_end: None,
         capture_incomplete: false,
@@ -319,7 +393,7 @@ async fn forward_request_inner(
 
 fn busy_response(id: &str) -> ForwardedResponse {
     ForwardedResponse {
-        message: service_unavailable_response(id),
+        payload: ForwardedPayload::Message(service_unavailable_response(id)),
         stream_end: None,
         capture_incomplete: false,
         memory_permit: None,
@@ -332,7 +406,6 @@ struct LocalRequest<'a> {
     method: reqwest::Method,
     url: &'a str,
     headers: &'a HashMap<String, String>,
-    body: &'a str,
     streaming: bool,
     deadline: tokio::time::Instant,
 }
@@ -343,6 +416,7 @@ impl LocalRequest<'_> {
     async fn send(
         &self,
         target: &lpm_common::LocalTarget,
+        body: Option<Vec<u8>>,
     ) -> Result<Result<reqwest::Response, reqwest::Error>, LpmError> {
         let local_url = format!(
             "{}://{}{}",
@@ -360,10 +434,7 @@ impl LocalRequest<'_> {
         }
         builder = builder.header("host", target.authority());
 
-        if !self.body.is_empty() {
-            let body_bytes =
-                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, self.body)
-                    .map_err(|e| LpmError::Tunnel(format!("failed to decode request body: {e}")))?;
+        if let Some(body_bytes) = body {
             builder = builder.body(body_bytes);
         }
         if !self.streaming {
@@ -963,6 +1034,7 @@ mod tests {
                 None,
                 &request,
                 None,
+                None,
                 Some(crate::http_stream::StreamOutput {
                     messages,
                     credits: credit_rx,
@@ -995,15 +1067,10 @@ mod tests {
             response.stream_end,
             Some(ClientMessage::HttpResponseEnd { failed: false, .. })
         ));
-        let ClientMessage::HttpResponse { body, .. } = response.message else {
+        let ForwardedPayload::RawHttpResponse(raw) = response.payload else {
             panic!("missing inspector response")
         };
-        assert_eq!(
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body)
-                .unwrap()
-                .len(),
-            64 * 1024
-        );
+        assert_eq!(raw.body.len(), 64 * 1024);
     }
 
     #[tokio::test]
@@ -1024,6 +1091,7 @@ mod tests {
                 &lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, address.port()),
                 None,
                 &get_request("stream-cookies"),
+                None,
                 None,
                 Some(crate::http_stream::StreamOutput {
                     messages,
@@ -1106,8 +1174,8 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            response.message,
-            ClientMessage::HttpResponse { status: 200, .. }
+            response.payload,
+            ForwardedPayload::RawHttpResponse(RawHttpResponse { status: 200, .. })
         ));
         assert_eq!(budget.available_permits(), 62);
         drop(response);
@@ -1126,9 +1194,9 @@ mod tests {
             1024,
         )
         .await;
-        let ClientMessage::HttpResponse {
+        let ForwardedPayload::Message(ClientMessage::HttpResponse {
             status, headers, ..
-        } = response.message
+        }) = response.payload
         else {
             panic!("expected HTTP response")
         };
@@ -1150,8 +1218,8 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            response.message,
-            ClientMessage::HttpResponse { status: 503, .. }
+            response.payload,
+            ForwardedPayload::Message(ClientMessage::HttpResponse { status: 503, .. })
         ));
         assert_eq!(budget.available_permits(), 3);
         drop(held);
@@ -1188,7 +1256,7 @@ mod tests {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             forward_request_with_memory_budget(
-                &client, &target, None, &request, budget, permits, unit_bytes, 4, None,
+                &client, &target, None, &request, None, budget, permits, unit_bytes, 4, None,
             ),
         )
         .await;
@@ -1208,17 +1276,14 @@ mod tests {
             16,
         )
         .await;
-        let ClientMessage::HttpResponse {
+        let ForwardedPayload::RawHttpResponse(RawHttpResponse {
             status, ref body, ..
-        } = response.message
+        }) = response.payload
         else {
             panic!("expected HTTP response")
         };
         assert_eq!(status, 200);
-        assert_eq!(
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body).unwrap(),
-            b"ok0123456789abcd"
-        );
+        assert_eq!(body.as_slice(), b"ok0123456789abcd");
         assert_eq!(budget.available_permits(), 0);
         drop(response);
         assert_eq!(budget.available_permits(), 4);
@@ -1267,6 +1332,7 @@ mod tests {
                 &target,
                 None,
                 &request,
+                None,
                 forward_budget,
                 64,
                 1024 * 1024,
@@ -1483,15 +1549,16 @@ mod tests {
             &get_root("ipv6"),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
 
-        let ClientMessage::HttpResponse { status, body, .. } = response.message else {
+        let ForwardedPayload::RawHttpResponse(RawHttpResponse { status, body, .. }) =
+            response.payload
+        else {
             panic!("expected HTTP response")
         };
-        let body =
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body).unwrap();
         assert_eq!((status, body.as_slice()), (200, b"over ipv6".as_slice()));
         assert_eq!(
             live_target.read().unwrap().url(),

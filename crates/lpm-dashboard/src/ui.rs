@@ -318,19 +318,15 @@ fn render_webhooks(frame: &mut Frame, app: &DashboardApp, area: Rect) {
     let inner = block.inner(chunks[0]);
     let visible_height = inner.height as usize;
 
-    // Build webhook lines in newest-first order.
-    // Collect into Vec first because WebhookBuffer::iter() returns
-    // impl Iterator which doesn't support .rev() directly.
-    let webhooks: Vec<&lpm_tunnel::webhook::CapturedWebhook> = app.webhooks.iter().collect();
-    let total = webhooks.len();
+    let total = app.webhooks.len();
     let max_scroll = total.saturating_sub(visible_height);
     let effective_scroll = app.webhook_scroll.min(max_scroll);
 
-    // Newest first: reverse the iterator
+    // Newest first without allocating an intermediate Vec of all webhooks.
     let start_from_end = effective_scroll;
-    let webhook_lines: Vec<Line> = webhooks
-        .iter()
-        .rev()
+    let webhook_lines: Vec<Line> = app
+        .webhooks
+        .iter_rev()
         .skip(start_from_end)
         .take(visible_height)
         .map(|wh| {
@@ -412,9 +408,7 @@ fn render_webhooks(frame: &mut Frame, app: &DashboardApp, area: Rect) {
 
 /// Render detail view for a single webhook.
 fn render_webhook_detail(frame: &mut Frame, app: &DashboardApp, area: Rect, index: usize) {
-    let mut webhooks: Vec<&lpm_tunnel::webhook::CapturedWebhook> = app.webhooks.iter().collect();
-    webhooks.reverse();
-    let wh = match webhooks.get(index) {
+    let wh = match app.webhooks.get_newest(index) {
         Some(w) => w,
         None => return,
     };
@@ -470,10 +464,10 @@ fn render_webhook_detail(frame: &mut Frame, app: &DashboardApp, area: Rect, inde
             }
             let k: &String = key;
             let v: &String = value;
-            let display_val = if k.to_lowercase().contains("authorization")
-                || k.to_lowercase().contains("secret")
+            let display_val = if contains_ascii_case_insensitive(k, b"authorization")
+                || contains_ascii_case_insensitive(k, b"secret")
             {
-                format!("{}...", &v[..v.len().min(12)])
+                format!("{}...", &v[..v.floor_char_boundary(12)])
             } else {
                 v.clone()
             };
@@ -485,25 +479,20 @@ fn render_webhook_detail(frame: &mut Frame, app: &DashboardApp, area: Rect, inde
         lines.push(Line::raw(""));
     }
 
-    // Request body preview
+    // Request body preview (cached per webhook id to avoid re-parsing JSON on every draw)
     if !wh.request_body.is_empty() {
         lines.push(Line::styled(
             format!("Request Body ({} bytes):", wh.request_body.len()),
             Style::default().bold(),
         ));
-        let body_str = String::from_utf8_lossy(&wh.request_body);
-        let display =
-            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&wh.request_body) {
-                serde_json::to_string_pretty(&json).unwrap_or_else(|_| body_str.to_string())
-            } else {
-                body_str.to_string()
-            };
-        for line in display.lines().take(20) {
-            lines.push(Line::raw(format!("  {line}")));
-        }
-        if display.lines().count() > 20 {
-            lines.push(Line::styled("  ...", Style::default().fg(Color::DarkGray)));
-        }
+        app.with_webhook_body_preview(wh, |preview| {
+            for line in &preview.lines {
+                lines.push(Line::raw(line.clone()));
+            }
+            if preview.truncated {
+                lines.push(Line::styled("  ...", Style::default().fg(Color::DarkGray)));
+            }
+        });
         lines.push(Line::raw(""));
     }
 
@@ -598,6 +587,16 @@ fn pad_to_column(text: &str, columns: usize) -> String {
 ///
 /// Uses `char_indices()` instead of byte-indexing to prevent panics
 /// on paths containing multi-byte UTF-8 characters (emoji, CJK, etc.).
+fn contains_ascii_case_insensitive(haystack: &str, needle_lowercase: &[u8]) -> bool {
+    if needle_lowercase.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_lowercase.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_lowercase))
+}
+
 fn truncate_path(path: &str, max: usize) -> String {
     if path.chars().count() <= max {
         path.to_string()

@@ -5,7 +5,9 @@
 //! HMAC for known providers (Stripe, GitHub) and compares against the
 //! provided signature, producing a human-readable diagnostic message.
 
-use crate::webhook::{CapturedWebhook, WebhookProvider};
+use crate::webhook::{
+    CapturedWebhook, WebhookProvider, contains_ignore_ascii_case, find_header_ignore_ascii_case,
+};
 use std::collections::HashMap;
 
 /// Check if a failed webhook might be due to a signature mismatch.
@@ -38,13 +40,7 @@ fn diagnose_stripe(
     webhook: &CapturedWebhook,
     env_vars: &HashMap<String, String>,
 ) -> Option<String> {
-    let lower_headers: HashMap<String, &String> = webhook
-        .request_headers
-        .iter()
-        .map(|(k, v)| (k.to_lowercase(), v))
-        .collect();
-
-    let sig_header = lower_headers.get("stripe-signature")?;
+    let sig_header = find_header_ignore_ascii_case(&webhook.request_headers, "stripe-signature")?;
     let secret = env_vars
         .get("STRIPE_WEBHOOK_SECRET")
         .or_else(|| env_vars.get("STRIPE_SIGNING_SECRET"))?;
@@ -65,12 +61,15 @@ fn diagnose_stripe(
 
     type HmacSha256 = Hmac<Sha256>;
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
-    let payload = format!(
-        "{}.{}",
-        timestamp,
-        String::from_utf8_lossy(&webhook.request_body)
-    );
-    mac.update(payload.as_bytes());
+    mac.update(timestamp.as_bytes());
+    mac.update(b".");
+    match std::str::from_utf8(&webhook.request_body) {
+        Ok(utf8) => mac.update(utf8.as_bytes()),
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(&webhook.request_body);
+            mac.update(lossy.as_bytes());
+        }
+    }
 
     // Use constant-time comparison via verify_slice to prevent timing attacks
     match hex::decode(provided_sig) {
@@ -102,13 +101,8 @@ fn diagnose_github(
     webhook: &CapturedWebhook,
     env_vars: &HashMap<String, String>,
 ) -> Option<String> {
-    let lower_headers: HashMap<String, &String> = webhook
-        .request_headers
-        .iter()
-        .map(|(k, v)| (k.to_lowercase(), v))
-        .collect();
-
-    let sig_header = lower_headers.get("x-hub-signature-256")?;
+    let sig_header =
+        find_header_ignore_ascii_case(&webhook.request_headers, "x-hub-signature-256")?;
     let secret = env_vars.get("GITHUB_WEBHOOK_SECRET")?;
 
     // Parse: sha256=<hex>
@@ -148,8 +142,7 @@ fn diagnose_github(
 /// and the response was an error — likely a signing issue.
 fn diagnose_generic(webhook: &CapturedWebhook) -> Option<String> {
     let has_sig = webhook.request_headers.keys().any(|k| {
-        let lower = k.to_lowercase();
-        lower.contains("signature") || lower.contains("hmac")
+        contains_ignore_ascii_case(k, "signature") || contains_ignore_ascii_case(k, "hmac")
     });
 
     if has_sig {

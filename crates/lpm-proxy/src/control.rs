@@ -10,12 +10,28 @@ pub(crate) struct ProxyListenerAddrs {
 
 #[derive(Clone)]
 pub(crate) struct ControlStreamContext {
-    registry: Arc<tokio::sync::Mutex<RouteRegistry>>,
+    registry: Arc<RwLock<RouteRegistry>>,
     state_write_lock: Arc<tokio::sync::Mutex<()>>,
     state_path: PathBuf,
     endpoint: String,
     listener_addrs: ProxyListenerAddrs,
     tls_cert_store: Option<TlsCertificateStore>,
+}
+
+#[inline]
+fn read_registry(registry: &RwLock<RouteRegistry>) -> std::sync::RwLockReadGuard<'_, RouteRegistry> {
+    registry
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[inline]
+fn write_registry(
+    registry: &RwLock<RouteRegistry>,
+) -> std::sync::RwLockWriteGuard<'_, RouteRegistry> {
+    registry
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(unix)]
@@ -109,7 +125,7 @@ pub async fn serve_control_at_path_with_options(
 
     let listener = UnixListener::bind(socket_path)
         .map_err(|err| ProxyError::Ipc(format!("bind {}: {err}", socket_path.display())))?;
-    let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
     let state_write_lock = Arc::new(tokio::sync::Mutex::new(()));
     let tls_cert_store = options.tls_port.map(|_| TlsCertificateStore::default());
     let tls_proxy = match (options.tls_port, tls_cert_store.clone()) {
@@ -222,7 +238,7 @@ pub(crate) async fn serve_control_at_first_pipe<S: AsRef<str> + Sync>(
         Err(err) => return Err(err),
     }
 
-    let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
     let state_write_lock = Arc::new(tokio::sync::Mutex::new(()));
     let tls_cert_store = options.tls_port.map(|_| TlsCertificateStore::default());
     let tls_proxy = match (options.tls_port, tls_cert_store.clone()) {
@@ -297,7 +313,7 @@ pub(crate) async fn serve_control_at_first_pipe<S: AsRef<str> + Sync>(
 #[cfg(unix)]
 async fn serve_unix_listener(
     listener: tokio::net::UnixListener,
-    registry: Arc<tokio::sync::Mutex<RouteRegistry>>,
+    registry: Arc<RwLock<RouteRegistry>>,
     state_write_lock: Arc<tokio::sync::Mutex<()>>,
     state_path: &Path,
     socket_path: &Path,
@@ -347,7 +363,7 @@ async fn serve_unix_listener(
                 // Under the write lock, so a route commit in progress can't
                 // publish a registry that still holds the pruned leases.
                 let _write_guard = state_write_lock.lock().await;
-                let removed = registry.lock().await.prune_dead_leases();
+                let removed = write_registry(&registry).prune_dead_leases();
                 // A failed refresh keeps the daemon serving the routes it
                 // has; stopping it would drop every project's routes.
                 if removed > 0
@@ -375,7 +391,7 @@ async fn serve_unix_listener(
 #[cfg(windows)]
 async fn serve_named_pipe_listener(
     pipe_name: &str,
-    registry: Arc<tokio::sync::Mutex<RouteRegistry>>,
+    registry: Arc<RwLock<RouteRegistry>>,
     state_write_lock: Arc<tokio::sync::Mutex<()>>,
     state_path: &Path,
     listener_addrs: ProxyListenerAddrs,
@@ -423,7 +439,7 @@ async fn serve_named_pipe_listener(
                 });
             }
             _ = prune_interval.tick() => {
-                let removed = registry.lock().await.prune_dead_leases();
+                let removed = write_registry(&registry).prune_dead_leases();
                 if removed > 0 {
                     write_current_state(&registry, &state_write_lock, state_path, pipe_name.to_string(), listener_addrs.clone(), tls_cert_store.as_ref()).await?;
                 }
@@ -477,7 +493,7 @@ where
         }
         request => {
             let (response, should_stop) =
-                handle_request(&context.registry, request, context.listener_addrs.clone()).await;
+                handle_request(&context.registry, request, context.listener_addrs.clone());
             write_response(stream, &response).await?;
             Ok(should_stop)
         }
@@ -518,14 +534,14 @@ where
     }
 
     let _write_guard = context.state_write_lock.lock().await;
-    let previous_registry = context.registry.lock().await.clone();
+    let previous_registry = read_registry(&context.registry).clone();
     let previous_certificates = context
         .tls_cert_store
         .as_ref()
         .map(TlsCertificateStore::snapshot)
         .transpose()?;
     let (response, should_stop) =
-        handle_request(&context.registry, request, context.listener_addrs.clone()).await;
+        handle_request(&context.registry, request, context.listener_addrs.clone());
     if matches!(response, ProxyResponse::Error { .. }) {
         write_response(stream, &response).await?;
         return Ok(should_stop);
@@ -540,7 +556,7 @@ where
     )
     .await
     {
-        *context.registry.lock().await = previous_registry;
+        *write_registry(&context.registry) = previous_registry;
         if let (Some(cert_store), Some(previous_certificates)) =
             (context.tls_cert_store.as_ref(), previous_certificates)
             && let Err(restore_error) = cert_store.replace(previous_certificates)
@@ -560,7 +576,7 @@ where
     }
 
     if let Err(response_error) = write_response(stream, &response).await {
-        *context.registry.lock().await = previous_registry;
+        *write_registry(&context.registry) = previous_registry;
         if let (Some(cert_store), Some(previous_certificates)) =
             (context.tls_cert_store.as_ref(), previous_certificates)
             && let Err(restore_error) = cert_store.replace(previous_certificates)
@@ -633,25 +649,25 @@ where
         return Ok(false);
     }
 
-    let lease_id = {
-        let mut registry = context.registry.lock().await;
+    let registration = {
+        let mut registry = write_registry(&context.registry);
         registry.prune_dead_leases();
-        let registration = match initial_routes {
+        match initial_routes {
             Some(routes) => registry.register_routes(owner_pid, routes),
             None => Ok(registry.register_lease(owner_pid)),
-        };
-        match registration {
-            Ok(lease_id) => lease_id,
-            Err(err) => {
-                write_response(
-                    stream,
-                    &ProxyResponse::Error {
-                        message: err.to_string(),
-                    },
-                )
-                .await?;
-                return Ok(false);
-            }
+        }
+    };
+    let lease_id = match registration {
+        Ok(lease_id) => lease_id,
+        Err(err) => {
+            write_response(
+                stream,
+                &ProxyResponse::Error {
+                    message: err.to_string(),
+                },
+            )
+            .await?;
+            return Ok(false);
         }
     };
     let result = async {
@@ -710,7 +726,7 @@ where
                     continue;
                 }
                 let validation = {
-                    let mut registry = context.registry.lock().await;
+                    let mut registry = write_registry(&context.registry);
                     registry.prune_dead_leases();
                     registry.validate_replacement(lease_id, &routes)
                 };
@@ -869,7 +885,7 @@ where
                 .await?;
             }
             ProxyRequest::Stop => {
-                context.registry.lock().await.release(lease_id);
+                write_registry(&context.registry).release(lease_id);
                 write_response(stream, &ProxyResponse::Stopped).await?;
                 return Ok(true);
             }
@@ -878,11 +894,10 @@ where
                     &context.registry,
                     request,
                     context.listener_addrs.clone(),
-                )
-                .await;
+                );
                 write_response(stream, &response).await?;
                 if should_stop {
-                    context.registry.lock().await.release(lease_id);
+                    write_registry(&context.registry).release(lease_id);
                     return Ok(true);
                 }
             }
@@ -908,7 +923,7 @@ async fn commit_connection_backed_routes(
 ) -> Result<(), ProxyError> {
     let _write_guard = context.state_write_lock.lock().await;
     let (previous, mut candidate) = {
-        let mut registry = context.registry.lock().await;
+        let mut registry = write_registry(&context.registry);
         registry.prune_dead_leases();
         (registry.clone(), registry.clone())
     };
@@ -926,7 +941,7 @@ async fn commit_connection_backed_release(
 ) -> Result<usize, ProxyError> {
     let _write_guard = context.state_write_lock.lock().await;
     let (previous, mut candidate) = {
-        let registry = context.registry.lock().await;
+        let registry = read_registry(&context.registry);
         (registry.clone(), registry.clone())
     };
     let removed = candidate.release(lease_id);
@@ -957,7 +972,7 @@ async fn publish_registry(
     ) {
         cert_store.replace(certificates_for(current_keys, published_routes.clone()).await?)?;
     }
-    *context.registry.lock().await = candidate;
+    *write_registry(&context.registry) = candidate;
 
     let state = ProxyDaemonState {
         pid: std::process::id(),
@@ -973,7 +988,7 @@ async fn publish_registry(
         .await
         .map_err(|error| ProxyError::StateWrite(format!("state write task failed: {error}")))?;
     if let Err(write_error) = write_result {
-        *context.registry.lock().await = previous;
+        *write_registry(&context.registry) = previous;
         if let (Some(cert_store), Some(previous_certificates)) =
             (context.tls_cert_store.as_ref(), previous_certificates)
             && let Err(restore_error) = cert_store.replace(previous_certificates)
@@ -1009,7 +1024,7 @@ pub(crate) async fn release_connection_backed_lease(
 }
 
 pub(crate) async fn write_current_state(
-    registry: &tokio::sync::Mutex<RouteRegistry>,
+    registry: &RwLock<RouteRegistry>,
     state_write_lock: &tokio::sync::Mutex<()>,
     state_path: &Path,
     endpoint: String,
@@ -1043,13 +1058,13 @@ pub(crate) async fn write_current_state(
 }
 
 async fn write_current_state_locked(
-    registry: &tokio::sync::Mutex<RouteRegistry>,
+    registry: &RwLock<RouteRegistry>,
     state_path: &Path,
     endpoint: &str,
     listener_addrs: &ProxyListenerAddrs,
     tls_cert_store: Option<&TlsCertificateStore>,
 ) -> Result<(), ProxyError> {
-    let routes = registry.lock().await.statuses();
+    let routes = read_registry(registry).statuses();
     if let Some(cert_store) = tls_cert_store {
         cert_store.replace(certificates_for(cert_store.snapshot()?, routes.clone()).await?)?;
     }
@@ -1068,15 +1083,14 @@ async fn write_current_state_locked(
         .map_err(|error| ProxyError::StateWrite(format!("state write task failed: {error}")))?
 }
 
-pub(crate) async fn handle_request(
-    registry: &tokio::sync::Mutex<RouteRegistry>,
+pub(crate) fn handle_request(
+    registry: &RwLock<RouteRegistry>,
     request: ProxyRequest,
     listener_addrs: ProxyListenerAddrs,
 ) -> (ProxyResponse, bool) {
     match request {
         ProxyRequest::Status => {
-            let registry = registry.lock().await;
-            let routes = registry.statuses();
+            let routes = read_registry(registry).statuses();
             (
                 ProxyResponse::Status {
                     status: ProxyStatus {
@@ -1095,13 +1109,12 @@ pub(crate) async fn handle_request(
             )
         }
         ProxyRequest::List => {
-            let registry = registry.lock().await;
-            let routes = registry.statuses();
+            let routes = read_registry(registry).statuses();
             (ProxyResponse::Routes { routes }, false)
         }
         ProxyRequest::Register { owner_pid, routes }
         | ProxyRequest::RegisterLease { owner_pid, routes } => {
-            let mut registry = registry.lock().await;
+            let mut registry = write_registry(registry);
             registry.prune_dead_leases();
             match registry.register_routes(owner_pid, routes) {
                 Ok(lease_id) => (ProxyResponse::Registered { lease_id }, false),
@@ -1114,13 +1127,13 @@ pub(crate) async fn handle_request(
             }
         }
         ProxyRequest::RegisterStagedLease { owner_pid } => {
-            let mut registry = registry.lock().await;
+            let mut registry = write_registry(registry);
             registry.prune_dead_leases();
             let lease_id = registry.register_lease(owner_pid);
             (ProxyResponse::Registered { lease_id }, false)
         }
         ProxyRequest::Replace { lease_id, routes } => {
-            let mut registry = registry.lock().await;
+            let mut registry = write_registry(registry);
             registry.prune_dead_leases();
             match registry.replace_routes(lease_id, routes) {
                 Ok(()) => (ProxyResponse::Replaced, false),
@@ -1133,7 +1146,7 @@ pub(crate) async fn handle_request(
             }
         }
         ProxyRequest::Release { lease_id } => {
-            let mut registry = registry.lock().await;
+            let mut registry = write_registry(registry);
             let removed = registry.release(lease_id);
             (ProxyResponse::Released { removed }, false)
         }
@@ -1156,7 +1169,7 @@ mod connection_cleanup_tests {
     #[tokio::test]
     async fn failed_registration_response_releases_the_connection_backed_lease() {
         let temp = tempfile::tempdir().unwrap();
-        let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+        let registry = Arc::new(RwLock::new(RouteRegistry::new()));
         let context = ControlStreamContext {
             registry: Arc::clone(&registry),
             state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1178,7 +1191,7 @@ mod connection_cleanup_tests {
             .await
             .unwrap_err();
 
-        assert!(registry.lock().await.statuses().is_empty());
+        assert!(read_registry(&registry).statuses().is_empty());
     }
 
     #[tokio::test]
@@ -1186,7 +1199,7 @@ mod connection_cleanup_tests {
         let temp = tempfile::tempdir().unwrap();
         let state_path = temp.path().join("proxy.json");
         std::fs::create_dir(&state_path).unwrap();
-        let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+        let registry = Arc::new(RwLock::new(RouteRegistry::new()));
         let context = ControlStreamContext {
             registry: Arc::clone(&registry),
             state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1212,7 +1225,7 @@ mod connection_cleanup_tests {
         )
         .await;
 
-        assert!(registry.lock().await.statuses().is_empty());
+        assert!(read_registry(&registry).statuses().is_empty());
     }
 
     #[tokio::test]
@@ -1232,7 +1245,7 @@ mod connection_cleanup_tests {
                 }],
             )
             .unwrap();
-        let registry = Arc::new(tokio::sync::Mutex::new(initial));
+        let registry = Arc::new(RwLock::new(initial));
         let context = ControlStreamContext {
             registry: Arc::clone(&registry),
             state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1259,9 +1272,7 @@ mod connection_cleanup_tests {
         .await;
 
         assert_eq!(
-            registry
-                .lock()
-                .await
+            read_registry(&registry)
                 .lookup_host("app.localhost")
                 .unwrap()
                 .upstream_port,
@@ -1273,7 +1284,7 @@ mod connection_cleanup_tests {
     async fn failed_legacy_registration_response_restores_registry_and_state() {
         let temp = tempfile::tempdir().unwrap();
         let state_path = temp.path().join("proxy.json");
-        let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+        let registry = Arc::new(RwLock::new(RouteRegistry::new()));
         let context = ControlStreamContext {
             registry: Arc::clone(&registry),
             state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1300,7 +1311,7 @@ mod connection_cleanup_tests {
         .await
         .unwrap_err();
 
-        assert!(registry.lock().await.statuses().is_empty());
+        assert!(read_registry(&registry).statuses().is_empty());
         let persisted: ProxyDaemonState =
             serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
         assert!(persisted.routes.is_empty());
@@ -1310,7 +1321,7 @@ mod connection_cleanup_tests {
     async fn failed_connection_replace_keeps_the_previous_published_routes() {
         let temp = tempfile::tempdir().unwrap();
         let state_path = temp.path().join("proxy.json");
-        let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+        let registry = Arc::new(RwLock::new(RouteRegistry::new()));
         let context = ControlStreamContext {
             registry: Arc::clone(&registry),
             state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1357,9 +1368,7 @@ mod connection_cleanup_tests {
 
         assert!(matches!(response, Ok(ProxyResponse::Error { .. })));
         assert_eq!(
-            registry
-                .lock()
-                .await
+            read_registry(&registry)
                 .lookup_host("app.localhost")
                 .unwrap()
                 .upstream_port,
@@ -1372,7 +1381,7 @@ mod connection_cleanup_tests {
     async fn failed_connection_release_keeps_the_lease_published() {
         let temp = tempfile::tempdir().unwrap();
         let state_path = temp.path().join("proxy.json");
-        let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+        let registry = Arc::new(RwLock::new(RouteRegistry::new()));
         let context = ControlStreamContext {
             registry: Arc::clone(&registry),
             state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1407,7 +1416,7 @@ mod connection_cleanup_tests {
             send_request_on_stream_ref(&mut client, ProxyRequest::Release { lease_id }).await;
 
         assert!(matches!(response, Ok(ProxyResponse::Error { .. })));
-        assert!(registry.lock().await.lookup_host("app.localhost").is_some());
+        assert!(read_registry(&registry).lookup_host("app.localhost").is_some());
         handler.abort();
     }
 
@@ -1415,7 +1424,7 @@ mod connection_cleanup_tests {
     async fn control_stream_times_out_before_an_initial_frame() {
         let temp = tempfile::tempdir().unwrap();
         let context = ControlStreamContext {
-            registry: Arc::new(tokio::sync::Mutex::new(RouteRegistry::new())),
+            registry: Arc::new(RwLock::new(RouteRegistry::new())),
             state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             state_path: temp.path().join("proxy.json"),
             endpoint: "test-endpoint".to_string(),
@@ -1441,7 +1450,7 @@ mod connection_cleanup_tests {
 
         let temp = tempfile::tempdir().unwrap();
         let context = ControlStreamContext {
-            registry: Arc::new(tokio::sync::Mutex::new(RouteRegistry::new())),
+            registry: Arc::new(RwLock::new(RouteRegistry::new())),
             state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             state_path: temp.path().join("proxy.json"),
             endpoint: "test-endpoint".to_string(),
@@ -1493,7 +1502,7 @@ mod connection_cleanup_tests {
         let tls_cert_store = TlsCertificateStore::default();
         refresh_tls_cert_store(&tls_cert_store, &initial_registry.statuses()).unwrap();
         std::fs::remove_file(project.join(".lpm/certs/key.pem")).unwrap();
-        let registry = Arc::new(tokio::sync::Mutex::new(initial_registry));
+        let registry = Arc::new(RwLock::new(initial_registry));
         let context = ControlStreamContext {
             registry: Arc::clone(&registry),
             state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1524,7 +1533,7 @@ mod connection_cleanup_tests {
         .await
         .unwrap_err();
 
-        let routes = registry.lock().await.statuses();
+        let routes = read_registry(&registry).statuses();
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].upstream_port, 3000);
         assert!(tls_cert_store.get("app.localhost").is_some());

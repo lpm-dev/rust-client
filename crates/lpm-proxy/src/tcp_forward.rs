@@ -338,9 +338,11 @@ impl AcceptBackoff {
 }
 
 async fn forward_tcp_connection(mut inbound: tokio::net::TcpStream, target_addr: SocketAddr) {
+    let _ = inbound.set_nodelay(true);
     let Ok(mut outbound) = tokio::net::TcpStream::connect(target_addr).await else {
         return;
     };
+    let _ = outbound.set_nodelay(true);
     let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
 }
 

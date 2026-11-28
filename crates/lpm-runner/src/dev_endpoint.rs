@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 pub(crate) const ENDPOINT_DISCOVERY_CANCELLED: &str = "endpoint discovery cancelled";
 const MAX_ADVERTISED_TARGETS: usize = 64;
 const MAX_CANDIDATES_PER_POLL: usize = 64;
+const SYSTEM_FALLBACK_INITIAL_INTERVAL: Duration = Duration::from_millis(250);
+const SYSTEM_FALLBACK_MAX_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Child-owned local endpoint discovered during dev-server startup.
@@ -124,6 +126,8 @@ fn resolve_spawned_endpoint_with_probes(
         .unwrap_or_else(|_| project_dir.to_path_buf());
     let mut advertised = Vec::with_capacity(4);
     let mut last_owned = Vec::new();
+    let mut next_system_fallback = Instant::now();
+    let mut system_fallback_interval = SYSTEM_FALLBACK_INITIAL_INTERVAL;
 
     'discovery: loop {
         if should_cancel() {
@@ -133,9 +137,10 @@ fn resolve_spawned_endpoint_with_probes(
         if remaining.is_zero() {
             return Err(endpoint_timeout_error(requested_port, &last_owned));
         }
+        let mut received_candidate = false;
         match candidates.recv_timeout(remaining.min(Duration::from_millis(75))) {
             Ok(candidate) => {
-                push_recent_target(&mut advertised, candidate);
+                received_candidate |= push_recent_target(&mut advertised, candidate);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -148,9 +153,17 @@ fn resolve_spawned_endpoint_with_probes(
             let Ok(candidate) = candidates.try_recv() else {
                 break;
             };
-            push_recent_target(&mut advertised, candidate);
+            received_candidate |= push_recent_target(&mut advertised, candidate);
         }
 
+        let now = Instant::now();
+        if received_candidate {
+            system_fallback_interval = SYSTEM_FALLBACK_INITIAL_INTERVAL;
+        }
+        let allow_system_fallback = received_candidate
+            || now >= next_system_fallback
+            || deadline.saturating_duration_since(now) <= Duration::from_millis(150);
+        let mut ran_system_fallback = false;
         let Some(owned) = owned_listeners_for_process_tree(
             &project_dir,
             baseline,
@@ -158,6 +171,8 @@ fn resolve_spawned_endpoint_with_probes(
             &advertised,
             requested_port,
             deadline,
+            allow_system_fallback,
+            &mut ran_system_fallback,
             &mut should_cancel,
         ) else {
             if should_cancel() {
@@ -168,6 +183,11 @@ fn resolve_spawned_endpoint_with_probes(
             }
             continue;
         };
+        if ran_system_fallback {
+            next_system_fallback = Instant::now() + system_fallback_interval;
+            system_fallback_interval =
+                (system_fallback_interval * 2).min(SYSTEM_FALLBACK_MAX_INTERVAL);
+        }
         last_owned = owned;
         let owned = &last_owned;
 
@@ -188,6 +208,7 @@ fn resolve_spawned_endpoint_with_probes(
                 target,
                 || reachable(target),
                 || {
+                    let mut ignored = false;
                     owned_listeners_for_process_tree(
                         &project_dir,
                         baseline,
@@ -195,6 +216,8 @@ fn resolve_spawned_endpoint_with_probes(
                         &advertised,
                         requested_port,
                         deadline,
+                        true,
+                        &mut ignored,
                         &mut should_cancel,
                     )
                     .unwrap_or_default()
@@ -232,6 +255,7 @@ fn resolve_spawned_endpoint_with_probes(
                         &target,
                         || reachable(&target),
                         || {
+                            let mut ignored = false;
                             owned_listeners_for_process_tree(
                                 &project_dir,
                                 baseline,
@@ -239,6 +263,8 @@ fn resolve_spawned_endpoint_with_probes(
                                 &advertised,
                                 requested_port,
                                 deadline,
+                                true,
+                                &mut ignored,
                                 &mut should_cancel,
                             )
                             .unwrap_or_default()
@@ -269,6 +295,7 @@ fn resolve_spawned_endpoint_with_probes(
                             &target,
                             || reachable(&target),
                             || {
+                                let mut ignored = false;
                                 owned_listeners_for_process_tree(
                                     &project_dir,
                                     baseline,
@@ -276,6 +303,8 @@ fn resolve_spawned_endpoint_with_probes(
                                     &advertised,
                                     requested_port,
                                     deadline,
+                                    true,
+                                    &mut ignored,
                                     &mut should_cancel,
                                 )
                                 .unwrap_or_default()
@@ -342,6 +371,7 @@ fn endpoint_timeout_error(requested_port: Option<u16>, owned: &[ports::Listening
     "timed out waiting for the launched dev server to open a local HTTP endpoint".to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn owned_listeners_for_process_tree(
     project_dir: &Path,
     baseline: Option<&ListenerSnapshot>,
@@ -349,6 +379,8 @@ fn owned_listeners_for_process_tree(
     advertised: &[LocalTarget],
     requested_port: Option<u16>,
     deadline: Instant,
+    allow_system_fallback: bool,
+    ran_system_fallback: &mut bool,
     should_cancel: &mut dyn FnMut() -> bool,
 ) -> Option<Vec<ports::ListeningPort>> {
     let root = HashSet::from([root_pid]);
@@ -386,6 +418,10 @@ fn owned_listeners_for_process_tree(
     let Some(baseline) = baseline else {
         return Some(Vec::new());
     };
+    if !allow_system_fallback {
+        return Some(Vec::new());
+    }
+    *ran_system_fallback = true;
     Some(
         ports::list_listening_ports_until(deadline, should_cancel)?
             .into_iter()
