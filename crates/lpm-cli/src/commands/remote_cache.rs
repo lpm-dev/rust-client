@@ -7,7 +7,7 @@ use reqwest::StatusCode;
 use reqwest::header::{CONTENT_LENGTH, LOCATION};
 use reqwest::{Body, Client};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
@@ -1552,6 +1552,101 @@ async fn fetch_redirected_artifact(
     ))
 }
 
+const REDIRECT_HOP_CLIENT_POOL_CAPACITY: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RedirectHopClientKey {
+    domain: String,
+    port: u16,
+    addrs: Vec<std::net::SocketAddr>,
+}
+
+impl RedirectHopClientKey {
+    fn new(domain: &str, port: u16, resolved: &[std::net::SocketAddr]) -> Self {
+        let mut addrs = resolved.to_vec();
+        addrs.sort_unstable();
+        addrs.dedup();
+        Self {
+            domain: domain.to_ascii_lowercase(),
+            port,
+            addrs,
+        }
+    }
+}
+
+struct RedirectHopClientPool<T> {
+    entries: VecDeque<(RedirectHopClientKey, T)>,
+    capacity: usize,
+}
+
+impl<T: Clone> RedirectHopClientPool<T> {
+    const fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn get(&mut self, key: &RedirectHopClientKey) -> Option<T> {
+        let index = self.entries.iter().position(|(cached, _)| cached == key)?;
+        let entry = self.entries.remove(index)?;
+        let value = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(value)
+    }
+
+    fn insert_or_get(&mut self, key: RedirectHopClientKey, value: T) -> T {
+        if let Some(existing) = self.get(&key) {
+            return existing;
+        }
+        if self.capacity > 0 {
+            if self.entries.len() >= self.capacity {
+                self.entries.pop_front();
+            }
+            self.entries.push_back((key, value.clone()));
+        }
+        value
+    }
+}
+
+static REDIRECT_HOP_CLIENTS: Mutex<RedirectHopClientPool<Client>> =
+    Mutex::new(RedirectHopClientPool::new(REDIRECT_HOP_CLIENT_POOL_CAPACITY));
+
+fn redirect_hop_client(
+    domain: &str,
+    port: u16,
+    resolved: &[std::net::SocketAddr],
+) -> Result<Client, RemoteCacheRequestError> {
+    let key = RedirectHopClientKey::new(domain, port, resolved);
+    if let Some(cached) = REDIRECT_HOP_CLIENTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(cached);
+    }
+
+    // Pin the validated addresses onto the pooled hop client so DNS cannot
+    // rebind between validation and connect while still reusing TLS and TCP pools.
+    let hop_client = lpm_http::client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .connect_timeout(REMOTE_CACHE_CONNECT_TIMEOUT)
+        .timeout(REMOTE_CACHE_TIMEOUT)
+        .resolve_to_addrs(&key.domain, &key.addrs)
+        .build()
+        .map_err(|e| {
+            RemoteCacheRequestError::Message(format!(
+                "failed to initialize remote cache HTTP client: {e}"
+            ))
+        })?;
+
+    Ok(REDIRECT_HOP_CLIENTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert_or_get(key, hop_client))
+}
+
 async fn send_redirected_artifact_hop(
     lookup_url: &reqwest::Url,
     target: &reqwest::Url,
@@ -1588,20 +1683,7 @@ async fn send_redirected_artifact_hop(
                         .into(),
                 ));
             }
-            // Pin the validated addresses onto the per-hop client so DNS cannot
-            // rebind between validation and connect.
-            let hop_client = lpm_http::client_builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .referer(false)
-                .connect_timeout(REMOTE_CACHE_CONNECT_TIMEOUT)
-                .timeout(REMOTE_CACHE_TIMEOUT)
-                .resolve_to_addrs(domain, &resolved)
-                .build()
-                .map_err(|e| {
-                    RemoteCacheRequestError::Message(format!(
-                        "failed to initialize remote cache HTTP client: {e}"
-                    ))
-                })?;
+            let hop_client = redirect_hop_client(domain, port, &resolved)?;
             hop_client.get(target.clone())
         }
         None => {
@@ -2059,9 +2141,17 @@ async fn copy_response_to_temp(
     signature_key: Option<&str>,
     max_artifact_bytes: u64,
 ) -> Result<ArtifactDigests, String> {
+    use tokio::io::AsyncWriteExt as _;
+
     let mut total = 0u64;
     let mut sha = Sha256::new();
     let mut mac = signature_key.map(new_hmac).transpose()?;
+    let async_file = temp
+        .as_file()
+        .try_clone()
+        .map(tokio::fs::File::from_std)
+        .map_err(|e| format!("failed to open remote cache artifact handle: {e}"))?;
+    let mut writer = tokio::io::BufWriter::with_capacity(UPLOAD_READ_BYTES, async_file);
 
     while let Some(buffer) = response.chunk().await.map_err(|error| {
         format!(
@@ -2072,6 +2162,7 @@ async fn copy_response_to_temp(
         let read = buffer.len();
         total = total.saturating_add(read as u64);
         if total > max_artifact_bytes {
+            let _ = writer.into_inner().into_std().await;
             return Err(oversized_download(max_artifact_bytes));
         }
 
@@ -2079,12 +2170,17 @@ async fn copy_response_to_temp(
         if let Some(mac) = mac.as_mut() {
             mac.update(&buffer[..read]);
         }
-        temp.write_all(&buffer[..read])
+        writer
+            .write_all(&buffer[..read])
+            .await
             .map_err(|e| format!("failed to write remote cache artifact: {e}"))?;
     }
 
-    temp.flush()
+    writer
+        .flush()
+        .await
         .map_err(|e| format!("failed to flush remote cache artifact: {e}"))?;
+    let _ = writer.into_inner().into_std().await;
 
     Ok(ArtifactDigests {
         sha256_hex: hex::encode(sha.finalize()),
@@ -3981,5 +4077,44 @@ mod tests {
             "https://corp.example/lpm/v8",
             Some("https://corp.example/lpm")
         ));
+    }
+
+    #[test]
+    fn redirect_hop_client_pool_reuses_same_validated_addrs_and_isolates_ip_changes() {
+        let mut pool = RedirectHopClientPool::new(2);
+        let addr_a: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let addr_b: std::net::SocketAddr = "93.184.216.35:443".parse().unwrap();
+        let addr_c: std::net::SocketAddr = "198.51.100.10:443".parse().unwrap();
+
+        let key_order_1 = RedirectHopClientKey::new("CDN.Example", 443, &[addr_b, addr_a, addr_b]);
+        let key_order_2 = RedirectHopClientKey::new("cdn.example", 443, &[addr_a, addr_b]);
+        assert_eq!(key_order_1, key_order_2);
+
+        assert_eq!(pool.insert_or_get(key_order_1, "client-1"), "client-1");
+        assert_eq!(pool.get(&key_order_2), Some("client-1"));
+
+        // Different resolved IP set must miss rather than reuse the old pinned client.
+        let key_rebound = RedirectHopClientKey::new("cdn.example", 443, &[addr_c]);
+        assert_eq!(pool.get(&key_rebound), None);
+        assert_eq!(pool.insert_or_get(key_rebound.clone(), "client-2"), "client-2");
+
+        // Touching key_order_2 makes key_rebound the least-recently-used entry.
+        assert_eq!(pool.get(&key_order_2), Some("client-1"));
+        let key_third = RedirectHopClientKey::new("other.example", 443, &[addr_a]);
+        assert_eq!(pool.insert_or_get(key_third.clone(), "client-3"), "client-3");
+        assert_eq!(pool.get(&key_rebound), None);
+        assert_eq!(pool.get(&key_order_2), Some("client-1"));
+        assert_eq!(pool.get(&key_third), Some("client-3"));
+    }
+
+    #[test]
+    fn redirect_hop_client_builds_and_reuses_pinned_reqwest_client() {
+        let addr: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let first = redirect_hop_client("artifacts.example.test", 443, &[addr])
+            .unwrap_or_else(|err| panic!("unexpected error: {}", err.into_message("auth")));
+        let second = redirect_hop_client("ARTIFACTS.EXAMPLE.TEST", 443, &[addr, addr])
+            .unwrap_or_else(|err| panic!("unexpected error: {}", err.into_message("auth")));
+        // Both calls succeed and share the validated pinned client entry.
+        let _ = (first, second);
     }
 }

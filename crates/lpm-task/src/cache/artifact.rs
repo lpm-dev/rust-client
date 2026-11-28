@@ -87,8 +87,15 @@ pub(super) fn write_remote_artifact_from_local_entry_with_root<W: Write>(
         let mut copied = 0;
         if let Some(archive) = archive {
             let mut total_bytes = 0;
+            let reader = std::io::BufReader::with_capacity(
+                super::ARCHIVE_IO_BUFFER_BYTES,
+                flate2::bufread::GzDecoder::new(std::io::BufReader::with_capacity(
+                    super::ARCHIVE_IO_BUFFER_BYTES,
+                    archive,
+                )),
+            );
             lpm_extractor::visit_tar_archive(
-                flate2::read::GzDecoder::new(archive),
+                reader,
                 archive_limits(),
                 |mut entry| {
                     let path = entry.path().to_path_buf();
@@ -165,12 +172,21 @@ fn write_local_entry_from_remote_artifact(
     let mut meta_json = None;
     let mut stdout = None;
     let mut stderr = None;
-    let mut outputs: Option<tar::Builder<flate2::write::GzEncoder<std::fs::File>>> = None;
+    let mut outputs: Option<
+        tar::Builder<flate2::write::GzEncoder<std::io::BufWriter<std::fs::File>>>,
+    > = None;
     let mut output_file_count = 0;
     let mut total_bytes = 0;
 
+    let reader = std::io::BufReader::with_capacity(
+        super::ARCHIVE_IO_BUFFER_BYTES,
+        flate2::bufread::GzDecoder::new(std::io::BufReader::with_capacity(
+            super::ARCHIVE_IO_BUFFER_BYTES,
+            artifact,
+        )),
+    );
     lpm_extractor::visit_tar_archive(
-        flate2::read::GzDecoder::new(artifact),
+        reader,
         archive_limits(),
         |mut entry| {
             let path = entry.path().to_path_buf();
@@ -208,7 +224,10 @@ fn write_local_entry_from_remote_artifact(
             let builder = match &mut outputs {
                 Some(builder) => builder,
                 empty => empty.insert(tar::Builder::new(flate2::write::GzEncoder::new(
-                    create_private_cache_file(staging, "outputs.tar.gz")?,
+                    std::io::BufWriter::with_capacity(
+                        super::ARCHIVE_IO_BUFFER_BYTES,
+                        create_private_cache_file(staging, "outputs.tar.gz")?,
+                    ),
                     flate2::Compression::fast(),
                 ))),
             };
@@ -240,10 +259,13 @@ fn write_local_entry_from_remote_artifact(
         stderr.ok_or_else(|| LpmError::Task(format!("{label} is missing {REMOTE_STDERR}")))?;
 
     if let Some(builder) = outputs {
-        let file = builder
+        let buffered = builder
             .into_inner()
             .and_then(flate2::write::GzEncoder::finish)
             .map_err(|e| LpmError::Task(format!("failed to finish task cache archive: {e}")))?;
+        let file = buffered
+            .into_inner()
+            .map_err(|error| LpmError::Io(error.into_error()))?;
         file.sync_all()?;
     }
     write_private_cache_file(staging, "stdout.log", stdout.as_bytes())?;

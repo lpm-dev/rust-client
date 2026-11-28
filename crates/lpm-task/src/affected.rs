@@ -5,7 +5,7 @@
 
 use crate::graph::WorkspaceGraph;
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -99,12 +99,17 @@ pub fn find_affected_direct_sets_with_options(
 
     let test_matcher = compile_changed_files_test_patterns(options.test_patterns)?;
 
-    // Collect all member relative paths for root-level detection
-    let member_paths: Vec<&Path> = graph
-        .members
-        .iter()
-        .map(|m| m.path.strip_prefix(workspace_root).unwrap_or(&m.path))
-        .collect();
+    // Index non-empty member relative paths for O(F * depth) ancestor lookup.
+    let mut members_by_rel: HashMap<&Path, Vec<usize>> = HashMap::with_capacity(graph.members.len());
+    for (idx, member) in graph.members.iter().enumerate() {
+        let member_rel = member
+            .path
+            .strip_prefix(workspace_root)
+            .unwrap_or(&member.path);
+        if !member_rel.as_os_str().is_empty() {
+            members_by_rel.entry(member_rel).or_default().push(idx);
+        }
+    }
 
     // Map changed files to workspace members
     let mut directly_changed = AffectedSets::default();
@@ -114,13 +119,14 @@ pub fn find_affected_direct_sets_with_options(
         let change_type = classify_changed_file(file, test_matcher.as_ref());
         let mut matched_any = false;
 
-        for (idx, member_rel) in member_paths.iter().enumerate() {
-            if member_rel.as_os_str().is_empty() {
-                continue;
+        for ancestor in file.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                break;
             }
-
-            if file.starts_with(member_rel) {
-                record_change(&mut directly_changed, idx, change_type);
+            if let Some(indices) = members_by_rel.get(ancestor) {
+                for &idx in indices {
+                    record_change(&mut directly_changed, idx, change_type);
+                }
                 matched_any = true;
             }
         }
@@ -194,10 +200,23 @@ pub fn find_affected_with_options(
         return Ok(all_affected);
     }
 
-    // Add transitive dependents
+    // Add transitive dependents in one O(V + E) multi-source BFS.
+    let mut visited = vec![false; graph.members.len()];
+    let mut queue: VecDeque<usize> = VecDeque::with_capacity(directly_changed.source_changed.len());
     for &idx in &directly_changed.source_changed {
-        let dependents = graph.transitive_dependents(idx);
-        all_affected.extend(dependents);
+        if !visited[idx] {
+            visited[idx] = true;
+            queue.push_back(idx);
+        }
+    }
+    while let Some(node) = queue.pop_front() {
+        for &dep in &graph.reverse_edges[node] {
+            if !visited[dep] {
+                visited[dep] = true;
+                all_affected.insert(dep);
+                queue.push_back(dep);
+            }
+        }
     }
 
     Ok(all_affected)
@@ -1011,5 +1030,56 @@ mod tests {
         assert_eq!(direct.source_changed, HashSet::from([0usize]));
         assert!(direct.test_only_changed.is_empty());
         assert_eq!(affected, HashSet::from([0usize, 1]));
+    }
+
+    #[test]
+    fn find_affected_matches_nested_members_without_sibling_prefix_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        git(root, &["init", "-b", "main"]);
+        std::fs::create_dir_all(root.join("packages/api/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/api/sub/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/api-client/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/web/src")).unwrap();
+        std::fs::write(root.join("packages/api/src/index.js"), "v1").unwrap();
+        std::fs::write(root.join("packages/api/sub/src/index.js"), "v1").unwrap();
+        std::fs::write(root.join("packages/api-client/src/index.js"), "v1").unwrap();
+        std::fs::write(root.join("packages/web/src/index.js"), "v1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "init"]);
+
+        git(root, &["checkout", "-b", "feature"]);
+        std::fs::write(root.join("packages/api/sub/src/index.js"), "v2").unwrap();
+        std::fs::write(root.join("packages/api-client/src/index.js"), "v2").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "change nested and sibling"]);
+
+        // 0 = api, 1 = api-sub (nested inside api), 2 = api-client (sibling prefix), 3 = web (depends on api-client)
+        let graph = make_graph(
+            &[
+                ("api", &root.join("packages/api").to_string_lossy()),
+                ("api-sub", &root.join("packages/api/sub").to_string_lossy()),
+                (
+                    "api-client",
+                    &root.join("packages/api-client").to_string_lossy(),
+                ),
+                ("web", &root.join("packages/web").to_string_lossy()),
+            ],
+            vec![vec![], vec![], vec![], vec![2]],
+        );
+
+        let direct = find_affected_direct_only(&graph, root, "main").unwrap();
+        assert_eq!(
+            direct,
+            HashSet::from([0usize, 1, 2]),
+            "nested member file should match both outer and nested members, plus sibling api-client"
+        );
+        let affected = find_affected(&graph, root, "main").unwrap();
+        assert_eq!(
+            affected,
+            HashSet::from([0usize, 1, 2, 3]),
+            "transitive dependent web of api-client should be included"
+        );
     }
 }
