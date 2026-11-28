@@ -239,17 +239,18 @@ impl<'a> FilterEngine<'a> {
         if cache.is_some() {
             return;
         }
-        let paths = self
-            .graph
-            .members
-            .iter()
-            .map(|node| {
-                node.path
-                    .canonicalize()
-                    .unwrap_or_else(|_| node.path.clone())
-            })
-            .collect();
-        *cache = Some(paths);
+        let mut by_id = Vec::with_capacity(self.graph.members.len());
+        let mut by_path: std::collections::HashMap<PathBuf, Vec<PackageId>> =
+            std::collections::HashMap::with_capacity(self.graph.members.len());
+        for (idx, node) in self.graph.members.iter().enumerate() {
+            let canonical = node
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| node.path.clone());
+            by_path.entry(canonical.clone()).or_default().push(idx);
+            by_id.push(canonical);
+        }
+        *cache = Some(super::CanonicalMemberPaths { by_id, by_path });
     }
 
     /// Exact directory match. The path is canonicalized against the
@@ -258,10 +259,10 @@ impl<'a> FilterEngine<'a> {
         let canonical = canonicalize_workspace_path(self.workspace_root, path)?;
         self.ensure_canonical_member_paths();
         let cache = self.canonical_member_paths.borrow();
-        let member_paths = cache.as_deref().expect("canonical member paths initialized");
+        let member_paths = cache.as_ref().expect("canonical member paths initialized");
         let mut bits = PackageBits::empty(self.graph.len());
-        for (idx, member_canonical) in member_paths.iter().enumerate() {
-            if member_canonical == &canonical {
+        if let Some(ids) = member_paths.by_path.get(&canonical) {
+            for &idx in ids {
                 bits.set(idx);
             }
         }
@@ -286,7 +287,10 @@ impl<'a> FilterEngine<'a> {
 
         self.ensure_canonical_member_paths();
         let cache = self.canonical_member_paths.borrow();
-        let member_paths = cache.as_deref().expect("canonical member paths initialized");
+        let member_paths = &cache
+            .as_ref()
+            .expect("canonical member paths initialized")
+            .by_id;
         let mut bits = PackageBits::empty(self.graph.len());
         for (idx, member_path) in member_paths.iter().enumerate() {
             let Ok(relative) = member_path.strip_prefix(&literal_canonical) else {
@@ -399,31 +403,14 @@ impl<'a> FilterEngine<'a> {
         let mut result = base.clone();
         let mut queue: VecDeque<PackageId> = base.iter_ids().collect();
         while let Some(node) = queue.pop_front() {
-            for next in self.closure_neighbors(node, direction) {
+            self.for_each_closure_neighbor(node, direction, |next| {
                 if !result.contains(next) {
                     result.set(next);
                     queue.push_back(next);
                 }
-            }
+            });
         }
         result
-    }
-
-    fn closure_neighbors(&self, node: PackageId, direction: ClosureDirection) -> Vec<PackageId> {
-        match (direction, self.options.follow_prod_deps_only) {
-            (ClosureDirection::Dependencies, false) => self.graph.edges[node].clone(),
-            (ClosureDirection::Dependents, false) => self.graph.reverse_edges[node].clone(),
-            (ClosureDirection::Dependencies, true) => self.graph.dependency_edges[node]
-                .iter()
-                .filter(|edge| edge.kind.is_production_graph_edge())
-                .map(|edge| edge.target)
-                .collect(),
-            (ClosureDirection::Dependents, true) => self.graph.reverse_dependency_edges[node]
-                .iter()
-                .filter(|edge| edge.kind.is_production_graph_edge())
-                .map(|edge| edge.target)
-                .collect(),
-        }
     }
 
     /// Compute unique-or-ambiguous closure origins for every node reachable by

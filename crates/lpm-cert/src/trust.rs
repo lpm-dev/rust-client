@@ -868,9 +868,11 @@ pub(crate) fn is_ca_installed_bytes(
     Ok(false)
 }
 
-/// Fast warm-start trust check used by `ensure_https`: reuses an mtime- and
-/// inode-validated macOS Keychain cache (bounded by a short TTL) so warm runs
-/// skip spawning `security find-certificate` and `security verify-cert`.
+/// Fast warm-start trust check used by `ensure_https`: combines an mtime- and
+/// inode-validated macOS Keychain cache (bounded by a short TTL) with an
+/// in-process `Security.framework` trust evaluation so warm runs skip spawning
+/// `security find-certificate` and `security verify-cert` while detecting
+/// user-domain trust revocations immediately.
 pub(crate) fn is_ca_installed_bytes_cached(
     cert_pem: &[u8],
     display_path: &Path,
@@ -878,7 +880,9 @@ pub(crate) fn is_ca_installed_bytes_cached(
     #[cfg(target_os = "macos")]
     if test_trust_store_path().is_none() {
         let expected_hex = cert::fingerprint_hex(&cert::fingerprint_sha256_bytes(cert_pem)?);
-        if macos_trust_cache_matches(display_path, &expected_hex) {
+        if macos_trust_cache_matches(display_path, &expected_hex)
+            && is_ca_trusted_macos_in_process(cert_pem) == Some(true)
+        {
             return Ok(true);
         }
         let installed = is_ca_installed_bytes(cert_pem, display_path)?;
@@ -1338,11 +1342,93 @@ struct MacosTrustCacheFileStat {
 }
 
 #[cfg(target_os = "macos")]
+fn is_ca_trusted_macos_in_process(cert_pem: &[u8]) -> Option<bool> {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    const K_SEC_TRUST_OPTION_LEAF_IS_CA: u32 = 0x0000_0002;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize)
+        -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecCertificateCreateWithData(
+            allocator: *const c_void,
+            data: *const c_void,
+        ) -> *const c_void;
+        fn SecPolicyCreateBasicX509() -> *const c_void;
+        fn SecTrustCreateWithCertificates(
+            certificates: *const c_void,
+            policies: *const c_void,
+            trust: *mut *const c_void,
+        ) -> i32;
+        fn SecTrustSetOptions(trust: *const c_void, options: u32) -> i32;
+        fn SecTrustSetNetworkFetchAllowed(trust: *const c_void, allow_fetch: u8) -> i32;
+        fn SecTrustEvaluateWithError(trust: *const c_void, error: *mut *const c_void) -> bool;
+    }
+
+    struct CfOwned(*const c_void);
+    impl CfOwned {
+        fn new(ptr: *const c_void) -> Option<Self> {
+            (!ptr.is_null()).then_some(Self(ptr))
+        }
+        fn as_ptr(&self) -> *const c_void {
+            self.0
+        }
+    }
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a non-null owned CoreFoundation reference returned by Create/Copy.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+
+    let pem_block = pem::parse(cert_pem).ok()?;
+    let der = pem_block.contents();
+    let len = isize::try_from(der.len()).ok()?;
+    // SAFETY: `der` is valid for `len` bytes and `CFDataCreate` copies them.
+    let cf_data = CfOwned::new(unsafe { CFDataCreate(null(), der.as_ptr(), len) })?;
+    // SAFETY: `cf_data` is a valid CFDataRef.
+    let cert = CfOwned::new(unsafe { SecCertificateCreateWithData(null(), cf_data.as_ptr()) })?;
+    // SAFETY: Creates an owned basic X.509 SecPolicyRef.
+    let policy = CfOwned::new(unsafe { SecPolicyCreateBasicX509() })?;
+    let mut trust_ptr: *const c_void = null();
+    // SAFETY: `SecTrustCreateWithCertificates` accepts either a single SecCertificateRef or a CFArrayRef;
+    // `trust_ptr` receives an owned SecTrustRef when status == errSecSuccess (0).
+    let status = unsafe {
+        SecTrustCreateWithCertificates(cert.as_ptr(), policy.as_ptr(), &mut trust_ptr)
+    };
+    if status != 0 {
+        return None;
+    }
+    let trust = CfOwned::new(trust_ptr)?;
+    // SAFETY: `trust` is a valid SecTrustRef; matches `security verify-cert -L -l`.
+    if unsafe { SecTrustSetOptions(trust.as_ptr(), K_SEC_TRUST_OPTION_LEAF_IS_CA) } != 0 {
+        return None;
+    }
+    // SAFETY: `trust` is a valid SecTrustRef; disables network fetches matching `verify-cert -L`.
+    if unsafe { SecTrustSetNetworkFetchAllowed(trust.as_ptr(), 0) } != 0 {
+        return None;
+    }
+    // SAFETY: `trust` is a valid SecTrustRef and `error` may be null.
+    Some(unsafe { SecTrustEvaluateWithError(trust.as_ptr(), null_mut()) })
+}
+
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct MacosTrustCacheSnapshot {
     keychain: MacosTrustCacheFileStat,
     trust_settings_dir: Option<MacosTrustCacheFileStat>,
     trust_settings_files: Vec<MacosTrustCacheFileStat>,
+    #[serde(default)]
+    user_trust_settings_dir: Option<MacosTrustCacheFileStat>,
+    #[serde(default)]
+    user_trust_settings_files: Vec<MacosTrustCacheFileStat>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1370,25 +1456,45 @@ fn stat_macos_trust_path(path: &Path) -> Option<MacosTrustCacheFileStat> {
 }
 
 #[cfg(target_os = "macos")]
+fn collect_trust_settings_dir_stats(
+    dir: &Path,
+) -> (Option<MacosTrustCacheFileStat>, Vec<MacosTrustCacheFileStat>) {
+    let dir_stat = stat_macos_trust_path(dir);
+    let mut files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(stat) = stat_macos_trust_path(&entry.path()) {
+                files.push(stat);
+            }
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    (dir_stat, files)
+}
+
+#[cfg(target_os = "macos")]
+fn user_trust_settings_dir() -> Option<std::path::PathBuf> {
+    dirs::home_dir().map(|home| home.join("Library/Security/Trust Settings"))
+}
+
+#[cfg(target_os = "macos")]
 fn collect_macos_trust_snapshot(
     keychain_path: &Path,
     trust_settings_dir: &Path,
+    user_trust_dir: Option<&Path>,
 ) -> Option<MacosTrustCacheSnapshot> {
     let keychain = stat_macos_trust_path(keychain_path)?;
-    let dir_stat = stat_macos_trust_path(trust_settings_dir);
-    let mut trust_settings_files = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(trust_settings_dir) {
-        for entry in entries.flatten() {
-            if let Some(stat) = stat_macos_trust_path(&entry.path()) {
-                trust_settings_files.push(stat);
-            }
-        }
-        trust_settings_files.sort_by(|a, b| a.path.cmp(&b.path));
-    }
+    let (dir_stat, trust_settings_files) = collect_trust_settings_dir_stats(trust_settings_dir);
+    let (user_dir_stat, user_trust_settings_files) = match user_trust_dir {
+        Some(dir) => collect_trust_settings_dir_stats(dir),
+        None => (None, Vec::new()),
+    };
     Some(MacosTrustCacheSnapshot {
         keychain,
         trust_settings_dir: dir_stat,
         trust_settings_files,
+        user_trust_settings_dir: user_dir_stat,
+        user_trust_settings_files,
     })
 }
 
@@ -1426,7 +1532,9 @@ fn macos_trust_cache_matches_with(
         .fingerprint_sha256
         .eq_ignore_ascii_case(expected_fingerprint_hex)
         && entry.snapshot == *snapshot
-        && now_unix_secs.saturating_sub(entry.verified_at_unix_secs) <= MACOS_TRUST_CACHE_TTL_SECS
+        && now_unix_secs
+            .checked_sub(entry.verified_at_unix_secs)
+            .is_some_and(|age| age <= MACOS_TRUST_CACHE_TTL_SECS)
 }
 
 #[cfg(target_os = "macos")]
@@ -1437,9 +1545,12 @@ fn macos_trust_cache_matches(display_path: &Path, expected_fingerprint_hex: &str
     let Ok(keychain) = login_keychain_path() else {
         return false;
     };
-    let Some(snapshot) =
-        collect_macos_trust_snapshot(Path::new(&keychain), Path::new(MACOS_TRUST_SETTINGS_DIR))
-    else {
+    let user_dir = user_trust_settings_dir();
+    let Some(snapshot) = collect_macos_trust_snapshot(
+        Path::new(&keychain),
+        Path::new(MACOS_TRUST_SETTINGS_DIR),
+        user_dir.as_deref(),
+    ) else {
         return false;
     };
     macos_trust_cache_matches_with(
@@ -1480,9 +1591,12 @@ fn write_macos_trust_cache(display_path: &Path, fingerprint_hex: &str) {
     let Ok(keychain) = login_keychain_path() else {
         return;
     };
-    let Some(snapshot) =
-        collect_macos_trust_snapshot(Path::new(&keychain), Path::new(MACOS_TRUST_SETTINGS_DIR))
-    else {
+    let user_dir = user_trust_settings_dir();
+    let Some(snapshot) = collect_macos_trust_snapshot(
+        Path::new(&keychain),
+        Path::new(MACOS_TRUST_SETTINGS_DIR),
+        user_dir.as_deref(),
+    ) else {
         return;
     };
     write_macos_trust_cache_entry(&cache_path, fingerprint_hex, snapshot, current_unix_secs());
@@ -2495,16 +2609,38 @@ mod macos_trust_tests {
     }
 
     #[test]
+    fn in_process_macos_trust_check_matches_system_trust_decisions() {
+        let (untrusted_pem, _) = crate::ca::generate_ca().unwrap();
+        assert_eq!(
+            is_ca_trusted_macos_in_process(untrusted_pem.as_bytes()),
+            Some(false)
+        );
+
+        let output = Command::new(SECURITY_EXECUTABLE)
+            .args(["find-certificate", "-c", "ISRG Root X1", "-p"])
+            .arg("/System/Library/Keychains/SystemRootCertificates.keychain")
+            .output()
+            .unwrap();
+        if output.status.success() && !output.stdout.is_empty() {
+            assert_eq!(is_ca_trusted_macos_in_process(&output.stdout), Some(true));
+        }
+    }
+
+    #[test]
     fn macos_trust_cache_validates_snapshot_fingerprint_and_ttl() {
         let dir = tempfile::tempdir().unwrap();
         let keychain = dir.path().join("login.keychain-db");
-        let trust_dir = dir.path().join("TrustSettings");
+        let trust_dir = dir.path().join("AdminTrustSettings");
+        let user_trust_dir = dir.path().join("UserTrustSettings");
         std::fs::write(&keychain, b"kc-v1").unwrap();
         std::fs::create_dir_all(&trust_dir).unwrap();
-        std::fs::write(trust_dir.join("user.plist"), b"plist-v1").unwrap();
+        std::fs::create_dir_all(&user_trust_dir).unwrap();
+        std::fs::write(trust_dir.join("admin.plist"), b"plist-v1").unwrap();
+        std::fs::write(user_trust_dir.join("user.plist"), b"user-plist-v1").unwrap();
 
         let cache_path = dir.path().join(MACOS_TRUST_CACHE_FILENAME);
-        let initial_snapshot = collect_macos_trust_snapshot(&keychain, &trust_dir).unwrap();
+        let initial_snapshot =
+            collect_macos_trust_snapshot(&keychain, &trust_dir, Some(&user_trust_dir)).unwrap();
         let fp = "AA:BB:CC";
         let t0 = 1_700_000_000;
         write_macos_trust_cache_entry(&cache_path, fp, initial_snapshot.clone(), t0);
@@ -2515,6 +2651,10 @@ mod macos_trust_tests {
             &initial_snapshot,
             t0 + MACOS_TRUST_CACHE_TTL_SECS
         ));
+        assert!(
+            !macos_trust_cache_matches_with(&cache_path, fp, &initial_snapshot, t0 - 1),
+            "backward clock adjustment must miss the trust cache"
+        );
         assert!(!macos_trust_cache_matches_with(
             &cache_path,
             "DD:EE:FF",
@@ -2529,7 +2669,8 @@ mod macos_trust_tests {
         ));
 
         std::fs::write(&keychain, b"kc-v2-changed-size").unwrap();
-        let mutated_keychain = collect_macos_trust_snapshot(&keychain, &trust_dir).unwrap();
+        let mutated_keychain =
+            collect_macos_trust_snapshot(&keychain, &trust_dir, Some(&user_trust_dir)).unwrap();
         assert!(!macos_trust_cache_matches_with(
             &cache_path,
             fp,
@@ -2539,12 +2680,22 @@ mod macos_trust_tests {
 
         std::fs::write(&keychain, b"kc-v1").unwrap();
         std::fs::write(trust_dir.join("added.plist"), b"new").unwrap();
-        let mutated_trust = collect_macos_trust_snapshot(&keychain, &trust_dir).unwrap();
+        let mutated_trust =
+            collect_macos_trust_snapshot(&keychain, &trust_dir, Some(&user_trust_dir)).unwrap();
         assert!(!macos_trust_cache_matches_with(
             &cache_path,
             fp,
             &mutated_trust,
             t0
         ));
+
+        let _ = std::fs::remove_file(trust_dir.join("added.plist"));
+        std::fs::write(user_trust_dir.join("user.plist"), b"user-plist-v2-revoked").unwrap();
+        let mutated_user_trust =
+            collect_macos_trust_snapshot(&keychain, &trust_dir, Some(&user_trust_dir)).unwrap();
+        assert!(
+            !macos_trust_cache_matches_with(&cache_path, fp, &mutated_user_trust, t0),
+            "mutating user-domain trust settings must invalidate the cache"
+        );
     }
 }

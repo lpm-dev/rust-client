@@ -1559,7 +1559,7 @@ async fn forward_http_request(
     http_client: reqwest::Client,
     local_target: lpm_common::LocalTarget,
     live_target: Option<Arc<RwLock<lpm_common::LocalTarget>>>,
-    server_msg: ServerMessage,
+    mut server_msg: ServerMessage,
     auto_ack: bool,
     webhook_tx: Option<tokio::sync::mpsc::Sender<CapturedWebhookEvent>>,
     memory_budget: Arc<tokio::sync::Semaphore>,
@@ -1573,21 +1573,27 @@ async fn forward_http_request(
     let mut was_auto_acked = false;
     let memory_multiplier = HTTP_RESPONSE_ESTIMATED_OVERHEAD_MULTIPLIER;
 
-    let mut decoded_request_body = match &server_msg {
-        ServerMessage::HttpRequest { body, .. } if body.is_empty() => Some(Vec::new()),
+    let mut decoded_request_body: Option<tokio_util::bytes::Bytes> = match &mut server_msg {
+        ServerMessage::HttpRequest { body, .. } if body.is_empty() => {
+            Some(tokio_util::bytes::Bytes::new())
+        }
         ServerMessage::HttpRequest { body, .. } => {
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body).ok()
+            match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body.as_str())
+            {
+                Ok(decoded) => {
+                    // Release the base64 wire copy before forwarding so peak RAM stays ~1x body size.
+                    *body = String::new();
+                    Some(tokio_util::bytes::Bytes::from(decoded))
+                }
+                Err(_) => None,
+            }
         }
         _ => None,
     };
     let forward_body = if webhook_tx.is_some() {
-        decoded_request_body
-            .as_deref()
-            .map(proxy::DecodedRequestBody::Borrowed)
+        decoded_request_body.clone()
     } else {
-        decoded_request_body
-            .take()
-            .map(proxy::DecodedRequestBody::Owned)
+        decoded_request_body.take()
     };
 
     let mut capture_incomplete = false;
@@ -1679,7 +1685,7 @@ async fn forward_http_request(
         } = server_msg
     {
         let fallback_id = was_auto_acked.then(|| id.clone());
-        let request_body = decoded_request_body.unwrap_or_default();
+        let request_body = decoded_request_body.map(Vec::from).unwrap_or_default();
         let (response_status, response_headers, response_body) =
             captured_response.take().unwrap_or_default();
         let provider = webhook::detect_provider(&url, &headers);

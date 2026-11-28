@@ -62,6 +62,48 @@ where
     }
 }
 
+/// Insertion-ordered map preserving first-seen key order with last-write-wins
+/// value updates, matching `serde_json::Map` under `preserve_order`.
+pub(crate) struct OrderedMap<K, V> {
+    entries: Vec<(K, V)>,
+    index: HashMap<K, usize>,
+}
+
+impl<K, V> OrderedMap<K, V> {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, (K, V)> {
+        self.entries.iter()
+    }
+}
+
+impl<K, V> MapStorage for OrderedMap<K, V>
+where
+    K: Eq + Hash + Clone,
+{
+    type Key = K;
+    type Value = V;
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+            index: HashMap::with_capacity(capacity),
+        }
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if let Some(&slot) = self.index.get(&key) {
+            self.entries[slot].1 = value;
+        } else {
+            let slot = self.entries.len();
+            self.index.insert(key.clone(), slot);
+            self.entries.push((key, value));
+        }
+    }
+}
+
 pub(crate) struct BoundedMap<M, const LIMIT: usize>(M);
 
 impl<M, const LIMIT: usize> Default for BoundedMap<M, LIMIT>

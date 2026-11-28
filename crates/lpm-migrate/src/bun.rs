@@ -1,8 +1,8 @@
 //! Parser for Bun lockfiles (`bun.lock` JSONC and `bun.lockb` binary).
 
 use crate::{
-    BoundedMap, MAX_PACKAGES, MigratedPackage, enforce_package_limit, ensure_lockfile_size,
-    read_lockfile_snapshot,
+    BoundedMap, MAX_PACKAGES, MigratedPackage, OrderedMap, enforce_package_limit,
+    ensure_lockfile_size, read_lockfile_snapshot,
 };
 use lpm_common::LpmError;
 use std::collections::HashMap;
@@ -423,7 +423,7 @@ impl<'de> serde::Deserialize<'de> for BunPackageValue {
 
 /// Parse a Bun text lockfile with comments and trailing commas.
 pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
-    type Packages = BoundedMap<HashMap<String, BunPackageValue>, MAX_PACKAGES>;
+    type Packages = BoundedMap<OrderedMap<String, BunPackageValue>, MAX_PACKAGES>;
     struct LockfileVisitor;
     impl<'de> serde::de::Visitor<'de> for LockfileVisitor {
         type Value = Option<Packages>;
@@ -1482,5 +1482,43 @@ mod tests {
         let error = parse_json_str(&lockfile).unwrap_err();
 
         assert!(error.to_string().contains("package map exceeds"));
+    }
+
+    #[test]
+    fn duplicate_package_locations_preserve_source_order_tie_breaking() {
+        let json = r#"{
+  "lockfileVersion": 0,
+  "packages": {
+    "a": ["a@1.0.0", "", {}, "sha512-a"],
+    "a/shared": ["shared@1.0.0", "", { "dependencies": { "leaf": "^1.0.0" } }, "sha512-shared"],
+    "a/shared/leaf": ["leaf@1.1.0", "", {}, "sha512-leaf1"],
+    "b": ["b@1.0.0", "", {}, "sha512-b"],
+    "b/shared": ["shared@1.0.0", "", { "dependencies": { "leaf": "^1.0.0" } }, "sha512-shared"],
+    "b/shared/leaf": ["leaf@1.2.0", "", {}, "sha512-leaf2"]
+  }
+}"#;
+        for _ in 0..8 {
+            let packages = parse_json_str(json).unwrap();
+            let shared_entries: Vec<&MigratedPackage> =
+                packages.iter().filter(|pkg| pkg.name == "shared").collect();
+            assert_eq!(shared_entries.len(), 2);
+            assert_eq!(
+                shared_entries[0].dependencies,
+                vec![("leaf".to_string(), "1.1.0".to_string())]
+            );
+            assert_eq!(
+                shared_entries[1].dependencies,
+                vec![("leaf".to_string(), "1.2.0".to_string())]
+            );
+
+            let (lockfile, skipped) = crate::normalize::to_lockfile(packages).unwrap();
+            assert!(skipped.is_empty());
+            let shared = lockfile
+                .packages
+                .iter()
+                .find(|pkg| pkg.name == "shared")
+                .unwrap();
+            assert_eq!(shared.dependencies, vec!["leaf@1.1.0".to_string()]);
+        }
     }
 }

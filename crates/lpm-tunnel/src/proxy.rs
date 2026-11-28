@@ -9,6 +9,7 @@ use lpm_common::LpmError;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_util::bytes::Bytes;
 
 /// Maximum local response body size before returning 502 (50 MB).
 const MAX_RESPONSE_BODY_SIZE: usize = 50 * 1024 * 1024;
@@ -42,11 +43,6 @@ impl ForwardedPayload {
             Self::Message(message) => message,
         }
     }
-}
-
-pub(crate) enum DecodedRequestBody<'a> {
-    Borrowed(&'a [u8]),
-    Owned(Vec<u8>),
 }
 
 pub(crate) struct ForwardedResponse {
@@ -167,7 +163,7 @@ pub(crate) async fn forward_request_with_memory_budget(
     local_target: &lpm_common::LocalTarget,
     live_target: Option<&std::sync::RwLock<lpm_common::LocalTarget>>,
     request: &ServerMessage,
-    decoded_request_body: Option<DecodedRequestBody<'_>>,
+    decoded_request_body: Option<Bytes>,
     memory_budget: Arc<tokio::sync::Semaphore>,
     memory_budget_permits: usize,
     memory_unit_bytes: usize,
@@ -196,7 +192,7 @@ async fn forward_request_inner(
     local_target: &lpm_common::LocalTarget,
     live_target: Option<&std::sync::RwLock<lpm_common::LocalTarget>>,
     request: &ServerMessage,
-    decoded_request_body: Option<DecodedRequestBody<'_>>,
+    decoded_request_body: Option<Bytes>,
     memory_budget: Option<(Arc<tokio::sync::Semaphore>, usize, usize, usize)>,
     stream: Option<crate::http_stream::StreamOutput>,
 ) -> Result<ForwardedResponse, LpmError> {
@@ -213,21 +209,15 @@ async fn forward_request_inner(
         _ => return Err(LpmError::Tunnel("expected HttpRequest message".into())),
     };
 
-    let (mut owned_request_body, borrowed_request_body): (Option<Vec<u8>>, &[u8]) =
-        match decoded_request_body {
-            Some(DecodedRequestBody::Owned(bytes)) => (Some(bytes), &[]),
-            Some(DecodedRequestBody::Borrowed(bytes)) => (None, bytes),
-            None if body.is_empty() => (None, &[]),
-            None => (
-                Some(
-                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body)
-                        .map_err(|e| {
-                            LpmError::Tunnel(format!("failed to decode request body: {e}"))
-                        })?,
-                ),
-                &[],
-            ),
-        };
+    let mut request_body: Option<Bytes> = match decoded_request_body {
+        Some(bytes) => (!bytes.is_empty()).then_some(bytes),
+        None if body.is_empty() => None,
+        None => {
+            let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body)
+                .map_err(|e| LpmError::Tunnel(format!("failed to decode request body: {e}")))?;
+            (!decoded.is_empty()).then(|| Bytes::from(decoded))
+        }
+    };
 
     let local_request = LocalRequest {
         http_client,
@@ -240,18 +230,12 @@ async fn forward_request_inner(
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
     };
     let sibling = local_target.loopback_sibling();
-    let first_body = if let Some(bytes) = owned_request_body.as_ref() {
-        if bytes.is_empty() {
-            None
-        } else if sibling.is_some() {
-            Some(bytes.clone())
-        } else {
-            owned_request_body.take()
-        }
-    } else if !borrowed_request_body.is_empty() {
-        Some(borrowed_request_body.to_vec())
+    let first_body = if sibling.is_some() {
+        // `Bytes::clone` is an O(1) reference-count bump, sharing one buffer across
+        // the initial attempt, any loopback-sibling retry, and webhook capture.
+        request_body.clone()
     } else {
-        None
+        request_body.take()
     };
 
     // A refused connection never reached the server, so retrying it on the
@@ -260,13 +244,7 @@ async fn forward_request_inner(
         Ok(response) => response,
         Err(error) if error.is_connect() => match sibling {
             Some(sibling) => {
-                let retry_body = if let Some(bytes) = owned_request_body.take() {
-                    (!bytes.is_empty()).then_some(bytes)
-                } else if !borrowed_request_body.is_empty() {
-                    Some(borrowed_request_body.to_vec())
-                } else {
-                    None
-                };
+                let retry_body = request_body.take();
                 match local_request.send(&sibling, retry_body).await? {
                     Ok(response) => {
                         if let Some(live_target) = live_target {
@@ -284,6 +262,7 @@ async fn forward_request_inner(
         },
         Err(error) => return Err(local_request.error(local_target, error)),
     };
+    drop(request_body);
 
     let status = response.status().as_u16();
     let (resp_headers, set_cookie) = relay_response_headers(response.headers());
@@ -416,7 +395,7 @@ impl LocalRequest<'_> {
     async fn send(
         &self,
         target: &lpm_common::LocalTarget,
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
     ) -> Result<Result<reqwest::Response, reqwest::Error>, LpmError> {
         let local_url = format!(
             "{}://{}{}",
@@ -1729,5 +1708,75 @@ mod tests {
         let target = lpm_common::LocalTarget::loopback_port(lpm_common::LocalScheme::Http, port);
 
         assert_eq!(probe_local_target(&target).await, None);
+    }
+
+    #[tokio::test]
+    async fn loopback_sibling_retry_forwards_shared_bytes_body_without_corruption() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (listener, refused) = ipv6_only_listener().await;
+        let port = listener.local_addr().unwrap().port();
+        let expected_payload = vec![b'z'; 64 * 1024];
+        let expected_len = expected_payload.len();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    && raw.len() >= pos + 4 + expected_len
+                {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            raw[header_end..].to_vec()
+        });
+
+        let target = lpm_common::LocalTarget::loopback_port(lpm_common::LocalScheme::Http, port);
+        assert!(target.loopback_sibling().is_some());
+        let shared_body = Bytes::from(expected_payload.clone());
+        let ptr_before = shared_body.as_ptr();
+        let request = ServerMessage::HttpRequest {
+            id: "req-shared-bytes".to_owned(),
+            method: "POST".to_owned(),
+            url: "/upload".to_owned(),
+            headers: HashMap::new(),
+            body: String::new(),
+            accepted_requests: None,
+        };
+        let http_client = reqwest::Client::new();
+        let forwarded = forward_request_inner(
+            &http_client,
+            &target,
+            None,
+            &request,
+            Some(shared_body.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        drop(refused);
+
+        let received = server.await.unwrap();
+        assert_eq!(received, expected_payload);
+        assert_eq!(shared_body.as_ptr(), ptr_before);
+        match forwarded.payload {
+            ForwardedPayload::RawHttpResponse(raw) => {
+                assert_eq!(raw.status, 200);
+                assert_eq!(raw.body, b"ok");
+            }
+            ForwardedPayload::Message(other) => panic!("unexpected message payload: {other:?}"),
+        }
     }
 }

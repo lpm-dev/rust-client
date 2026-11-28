@@ -15,6 +15,7 @@ use lpm_common::LpmError;
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
@@ -35,7 +36,7 @@ const MAX_NPM_PACKAGE_DEPTH: usize = 256;
 
 struct V2PackagesDecoded {
     entries: Vec<RawEntry>,
-    url_specs: HashSet<(String, String)>,
+    url_specs: HashMap<String, HashSet<String>>,
 }
 
 struct NpmLockfile {
@@ -399,10 +400,9 @@ fn finalize_v2_decoded(decoded: V2PackagesDecoded) -> Result<Vec<MigratedPackage
         if !url_specs.is_empty()
             && let Some(resolved) = entry.resolved.as_deref()
         {
-            entry.fetched_from_spec = url_specs.contains(&(
-                entry.name.clone(),
-                without_fragment(resolved).to_owned(),
-            ));
+            entry.fetched_from_spec = url_specs
+                .get(entry.name.as_str())
+                .is_some_and(|urls| urls.contains(without_fragment(resolved)));
         }
     }
 
@@ -543,10 +543,83 @@ impl<'de> Deserialize<'de> for OptBool {
     }
 }
 
+struct OptCowStr<'de>(Option<Cow<'de, str>>);
+
+impl<'de> Deserialize<'de> for OptCowStr<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OptCowStrVisitor;
+
+        impl<'de> Visitor<'de> for OptCowStrVisitor {
+            type Value = OptCowStr<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(OptCowStr(Some(Cow::Borrowed(v))))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptCowStr(Some(Cow::Owned(v.to_owned()))))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptCowStr(Some(Cow::Owned(v))))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptCowStr(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptCowStr(None))
+            }
+        }
+
+        deserializer.deserialize_any(OptCowStrVisitor)
+    }
+}
+
 struct V2DepMapSeed<'a> {
     collect_names: Option<&'a mut Vec<String>>,
     declared_count: Option<&'a mut usize>,
-    url_specs: &'a mut HashSet<(String, String)>,
+    url_specs: &'a mut HashMap<String, HashSet<String>>,
 }
 
 impl<'de> DeserializeSeed<'de> for V2DepMapSeed<'_> {
@@ -559,7 +632,7 @@ impl<'de> DeserializeSeed<'de> for V2DepMapSeed<'_> {
         struct V2DepMapVisitor<'a> {
             collect_names: Option<&'a mut Vec<String>>,
             declared_count: Option<&'a mut usize>,
-            url_specs: &'a mut HashSet<(String, String)>,
+            url_specs: &'a mut HashMap<String, HashSet<String>>,
         }
 
         impl<'de> Visitor<'de> for V2DepMapVisitor<'_> {
@@ -573,13 +646,21 @@ impl<'de> DeserializeSeed<'de> for V2DepMapSeed<'_> {
             where
                 A: MapAccess<'de>,
             {
-                while let Some(dep_name) = map.next_key::<String>()? {
-                    let spec = map.next_value::<OptString>()?.0;
+                while let Some(dep_name) = map.next_key::<Cow<'de, str>>()? {
+                    let spec = map.next_value::<OptCowStr<'de>>()?.0;
                     if let Some(spec) = spec
                         && (spec.starts_with("https://") || spec.starts_with("http://"))
                     {
-                        self.url_specs
-                            .insert((dep_name.clone(), without_fragment(&spec).to_owned()));
+                        let url = without_fragment(spec.as_ref());
+                        if let Some(urls) = self.url_specs.get_mut(dep_name.as_ref()) {
+                            if !urls.contains(url) {
+                                urls.insert(url.to_owned());
+                            }
+                        } else {
+                            let mut urls = HashSet::with_capacity(1);
+                            urls.insert(url.to_owned());
+                            self.url_specs.insert(dep_name.as_ref().to_owned(), urls);
+                        }
                     }
                     if let Some(count) = self.declared_count.as_deref_mut() {
                         *count = count.saturating_add(1);
@@ -587,7 +668,7 @@ impl<'de> DeserializeSeed<'de> for V2DepMapSeed<'_> {
                     if let Some(names) = self.collect_names.as_deref_mut()
                         && names.len() <= MAX_NPM_DEPENDENCIES_PER_PACKAGE
                     {
-                        names.push(dep_name);
+                        names.push(dep_name.into_owned());
                     }
                 }
                 Ok(())
@@ -640,7 +721,7 @@ impl<'de> DeserializeSeed<'de> for V2DepMapSeed<'_> {
 
 struct V2PackageEntrySeed<'a> {
     may_keep: bool,
-    url_specs: &'a mut HashSet<(String, String)>,
+    url_specs: &'a mut HashMap<String, HashSet<String>>,
 }
 
 struct V2PackageEntry {
@@ -664,7 +745,7 @@ impl<'de> DeserializeSeed<'de> for V2PackageEntrySeed<'_> {
     {
         struct V2PackageEntryVisitor<'a> {
             may_keep: bool,
-            url_specs: &'a mut HashSet<(String, String)>,
+            url_specs: &'a mut HashMap<String, HashSet<String>>,
         }
 
         impl<'de> Visitor<'de> for V2PackageEntryVisitor<'_> {
@@ -797,7 +878,7 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
                 let capacity = map.size_hint().unwrap_or(0).min(1024);
                 let mut slots: Vec<Option<RawEntry>> = Vec::with_capacity(capacity);
                 let mut slot_by_key: HashMap<String, usize> = HashMap::with_capacity(capacity);
-                let mut url_specs: HashSet<(String, String)> = HashSet::new();
+                let mut url_specs: HashMap<String, HashSet<String>> = HashMap::new();
                 let mut entry_count = 0usize;
 
                 while let Some(key) = map.next_key::<String>()? {

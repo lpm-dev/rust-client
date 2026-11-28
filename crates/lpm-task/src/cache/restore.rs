@@ -14,6 +14,22 @@ const RESTORE_TOKEN_BYTES: usize = 32;
 const MAX_RESTORE_REGISTRY_BYTES: u64 = 16 * 1024;
 const MAX_RESTORE_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 
+fn copy_with_reusable_buffer(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    loop {
+        let bytes_read = match reader.read(buf) {
+            Ok(0) => return Ok(()),
+            Ok(bytes_read) => bytes_read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        writer.write_all(&buf[..bytes_read])?;
+    }
+}
+
 /// Restore a cache archive only after all entries pass validation.
 #[cfg(test)]
 pub(super) fn restore_archive(
@@ -192,6 +208,7 @@ pub(super) struct StagedOutputs {
     cleanup_registry_on_drop: bool,
     seen_paths: HashSet<PathBuf>,
     files: Vec<PathBuf>,
+    io_buf: Vec<u8>,
 }
 
 impl StagedOutputs {
@@ -258,6 +275,7 @@ impl StagedOutputs {
             cleanup_registry_on_drop: true,
             seen_paths: HashSet::new(),
             files: Vec::new(),
+            io_buf: vec![0u8; ARCHIVE_IO_BUFFER_BYTES],
         })
     }
 
@@ -316,7 +334,7 @@ impl StagedOutputs {
             use cap_std::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        let staged_file = parent
+        let mut staged_file = parent
             .open_with(name, &options)
             .map(cap_std::fs::File::into_std)
             .map_err(|error| {
@@ -331,18 +349,10 @@ impl StagedOutputs {
                 archive_path.display()
             ))
         })?;
-        let mut writer = std::io::BufWriter::with_capacity(ARCHIVE_IO_BUFFER_BYTES, staged_file);
-        std::io::copy(entry, &mut writer).map_err(|error| {
+        copy_with_reusable_buffer(entry, &mut staged_file, &mut self.io_buf).map_err(|error| {
             LpmError::Task(format!(
                 "failed to stage task cache output {}: {error}",
                 archive_path.display()
-            ))
-        })?;
-        let mut staged_file = writer.into_inner().map_err(|error| {
-            LpmError::Task(format!(
-                "failed to stage task cache output {}: {}",
-                archive_path.display(),
-                error.into_error()
             ))
         })?;
         staged_file.set_times(
