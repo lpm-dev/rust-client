@@ -211,6 +211,221 @@ impl StoreVerifyCounts {
     }
 }
 
+const MAX_STAGE_ONE_VERIFY_THREADS: usize = 8;
+const MAX_DEEP_SECURITY_VERIFY_THREADS: usize = 4;
+
+fn stage_one_verify_threads(job_count: usize) -> usize {
+    lpm_common::resources::effective_cpu_count()
+        .min(MAX_STAGE_ONE_VERIFY_THREADS)
+        .min(job_count.max(1))
+}
+
+fn deep_security_verify_threads(job_count: usize) -> usize {
+    let mem_cap = if lpm_common::resources::effective_memory_limit_bytes()
+        .is_some_and(|bytes| bytes <= 768 * 1024 * 1024)
+    {
+        2
+    } else {
+        MAX_DEEP_SECURITY_VERIFY_THREADS
+    };
+    lpm_common::resources::effective_cpu_count()
+        .min(mem_cap)
+        .min(job_count.max(1))
+}
+
+/// Execute store verification work on a dedicated, thread-bounded Rayon pool
+/// so deep AST security analysis cannot fan out across all host cores, spike
+/// RSS, or trigger allocator/VFS contention on high-core machines.
+fn run_bounded_verify_pool<I: Send, T: Send>(
+    num_threads: usize,
+    name_prefix: &'static str,
+    input: I,
+    parallel: impl FnOnce(I) -> T + Send,
+    fallback: impl FnOnce(I) -> T,
+) -> T {
+    if num_threads <= 1 {
+        return fallback(input);
+    }
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .thread_name(move |index| format!("{name_prefix}-{index}"))
+        .build()
+    {
+        Ok(pool) => pool.install(|| parallel(input)),
+        Err(_) => fallback(input),
+    }
+}
+
+/// Minimal package.json projection for `lpm store verify --deep`.
+///
+/// Validates that the root is a syntactically valid JSON object while skipping
+/// all fields other than `name` and `version` without building a `serde_json::Value` DOM.
+/// `Some(Some(s))` means the field was present with string value `s`;
+/// `Some(None)` means the field was present with a non-string JSON value.
+#[derive(Debug, PartialEq, Eq)]
+struct PackageIdentityManifest {
+    name: Option<Option<String>>,
+    version: Option<Option<String>>,
+}
+
+enum FieldValue {
+    String(String),
+    NonString,
+}
+
+impl<'de> serde::Deserialize<'de> for FieldValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FieldValueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for FieldValueVisitor {
+            type Value = FieldValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FieldValue::String(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(FieldValue::String(v))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(FieldValue::NonString)
+            }
+        }
+
+        deserializer.deserialize_any(FieldValueVisitor)
+    }
+}
+
+enum PackageIdentityParseResult {
+    Object(PackageIdentityManifest),
+    NonObject,
+}
+
+impl<'de> serde::Deserialize<'de> for PackageIdentityParseResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RootVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RootVisitor {
+            type Value = PackageIdentityParseResult;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut name = None;
+                let mut version = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "name" => {
+                            name = Some(match map.next_value::<FieldValue>()? {
+                                FieldValue::String(s) => Some(s),
+                                FieldValue::NonString => None,
+                            });
+                        }
+                        "version" => {
+                            version = Some(match map.next_value::<FieldValue>()? {
+                                FieldValue::String(s) => Some(s),
+                                FieldValue::NonString => None,
+                            });
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(PackageIdentityParseResult::Object(PackageIdentityManifest {
+                    name,
+                    version,
+                }))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PackageIdentityParseResult::NonObject)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PackageIdentityParseResult::NonObject)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PackageIdentityParseResult::NonObject)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PackageIdentityParseResult::NonObject)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PackageIdentityParseResult::NonObject)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PackageIdentityParseResult::NonObject)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(PackageIdentityParseResult::NonObject)
+            }
+        }
+
+        deserializer.deserialize_any(RootVisitor)
+    }
+}
+
 /// Verify presence and lockfile-marker consistency of every store
 /// entry.
 ///
@@ -281,7 +496,8 @@ fn run_verify(
         print_verify_counts(verify_counts);
     }
 
-    let mut lockfile_verification = lockfile_verification::load(deep, &packages);
+    let store_root = lpm_root.store_root();
+    let mut lockfile_verification = lockfile_verification::load(deep, &store_root, &packages);
     let mut corrupted = std::mem::take(&mut lockfile_verification.issues);
     corrupted.append(&mut sidecar_issues);
     if packages.is_empty() && corrupted.is_empty() && verify_counts.is_empty() {
@@ -304,7 +520,6 @@ fn run_verify(
     let mut referenced_objects_ok = true;
     let v2_paths = lpm_store::v2::StoreV2Paths::from_lpm_root(lpm_root);
     let v3_paths = lpm_store::v2::StoreV2Paths::from_lpm_root_v3(lpm_root);
-    let store_root = lpm_root.store_root();
 
     struct EntryStageOneOutcome {
         entry_index: usize,
@@ -452,19 +667,22 @@ fn run_verify(
                 &pkg_json_path,
                 lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
             ) {
-                Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
-                    Ok(pkg) => {
-                        if !pkg.is_object() {
-                            outcome.corrupted.push(format!(
-                                "{}@{} — package.json must contain an object",
-                                outcome.safe_name, outcome.safe_version
-                            ));
-                            return outcome;
-                        }
+                Ok(content) => match serde_json::from_str::<PackageIdentityParseResult>(&content) {
+                    Ok(PackageIdentityParseResult::NonObject) => {
+                        outcome.corrupted.push(format!(
+                            "{}@{} — package.json must contain an object",
+                            outcome.safe_name, outcome.safe_version
+                        ));
+                        return outcome;
+                    }
+                    Ok(PackageIdentityParseResult::Object(pkg)) => {
                         let mut invalid_identity = false;
-                        for (field, expected) in [("name", name), ("version", version)] {
-                            if let Some(value) = pkg.get(field)
-                                && value.as_str() != Some(expected.as_str())
+                        for (field, actual, expected) in [
+                            ("name", pkg.name.as_ref(), name),
+                            ("version", pkg.version.as_ref(), version),
+                        ] {
+                            if let Some(value) = actual
+                                && value.as_deref() != Some(expected.as_str())
                             {
                                 outcome.corrupted.push(format!(
                                     "{}@{} — package.json {field} mismatch: expected '{}'",
@@ -554,8 +772,16 @@ fn run_verify(
     };
 
     let stage_one_outcomes: Vec<EntryStageOneOutcome> = if packages.len() >= 4 {
-        use rayon::prelude::*;
-        packages.par_iter().enumerate().map(check_entry).collect()
+        run_bounded_verify_pool(
+            stage_one_verify_threads(packages.len()),
+            "lpm-store-verify-meta",
+            packages.as_slice(),
+            |slice| {
+                use rayon::prelude::*;
+                slice.par_iter().enumerate().map(check_entry).collect()
+            },
+            |slice| slice.iter().enumerate().map(check_entry).collect(),
+        )
     } else {
         packages.iter().enumerate().map(check_entry).collect()
     };
@@ -686,12 +912,18 @@ fn run_verify(
             (job.entry_index, outcome)
         };
 
-        let results: Vec<_> = if security_jobs.len() >= 4 {
-            use rayon::prelude::*;
-            security_jobs
-                .into_par_iter()
-                .map(run_security_job)
-                .collect()
+        let results: Vec<_> = if security_jobs.len() >= 2 {
+            let threads = deep_security_verify_threads(security_jobs.len());
+            run_bounded_verify_pool(
+                threads,
+                "lpm-store-verify-deep",
+                security_jobs,
+                |jobs| {
+                    use rayon::prelude::*;
+                    jobs.into_par_iter().map(run_security_job).collect()
+                },
+                |jobs| jobs.into_iter().map(run_security_job).collect(),
+            )
         } else {
             security_jobs.into_iter().map(run_security_job).collect()
         };
@@ -962,7 +1194,7 @@ fn truncate_chars_safe(s: &str, max_chars: usize) -> String {
 fn compute_verify_dedup_counts(entries: &[StoreVerifyEntry]) -> (usize, usize) {
     let mut seen = std::collections::HashSet::with_capacity(entries.len());
     for entry in entries {
-        seen.insert((entry.name.clone(), entry.version.clone()));
+        seen.insert((entry.name.as_str(), entry.version.as_str()));
     }
     let unique = seen.len();
     let duplicated = entries.len().saturating_sub(unique);
@@ -1875,5 +2107,69 @@ mod tests {
         let (unique, duplicated) = compute_verify_dedup_counts(&entries);
         assert_eq!(unique, 3);
         assert_eq!(duplicated, 0);
+    }
+
+    #[test]
+    fn verify_pool_thread_budgets_and_fallback_stay_bounded() {
+        assert_eq!(stage_one_verify_threads(0), 1);
+        assert_eq!(stage_one_verify_threads(1), 1);
+        assert!(stage_one_verify_threads(10_000) <= MAX_STAGE_ONE_VERIFY_THREADS);
+        assert_eq!(deep_security_verify_threads(0), 1);
+        assert_eq!(deep_security_verify_threads(1), 1);
+        assert!(deep_security_verify_threads(10_000) <= MAX_DEEP_SECURITY_VERIFY_THREADS);
+
+        let single = run_bounded_verify_pool(
+            1,
+            "lpm-test-single",
+            vec![1usize, 2, 3],
+            |_| unreachable!("single-thread budget must take sequential path"),
+            |items| items.into_iter().map(|n| n * 2).collect::<Vec<_>>(),
+        );
+        assert_eq!(single, vec![2, 4, 6]);
+
+        let parallel = run_bounded_verify_pool(
+            2,
+            "lpm-test-parallel",
+            vec![1usize, 2, 3, 4],
+            |items| {
+                use rayon::prelude::*;
+                items.into_par_iter().map(|n| n * 3).collect::<Vec<_>>()
+            },
+            |items| items.into_iter().map(|n| n * 3).collect::<Vec<_>>(),
+        );
+        assert_eq!(parallel, vec![3, 6, 9, 12]);
+    }
+
+    #[test]
+    fn package_identity_manifest_parses_object_and_rejects_non_object_or_non_string_fields() {
+        let valid = serde_json::from_str::<PackageIdentityParseResult>(
+            r#"{"name":"pkg","version":"1.2.3","scripts":{"postinstall":"x"},"nested":{"a":[1,2,3]}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            valid,
+            PackageIdentityParseResult::Object(PackageIdentityManifest {
+                name: Some(Some(ref n)),
+                version: Some(Some(ref v)),
+            }) if n == "pkg" && v == "1.2.3"
+        ));
+
+        let non_string = serde_json::from_str::<PackageIdentityParseResult>(
+            r#"{"name":123,"version":["1.0.0"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            non_string,
+            PackageIdentityParseResult::Object(PackageIdentityManifest {
+                name: Some(None),
+                version: Some(None),
+            })
+        ));
+
+        let array_root =
+            serde_json::from_str::<PackageIdentityParseResult>(r#"["not","an","object"]"#).unwrap();
+        assert!(matches!(array_root, PackageIdentityParseResult::NonObject));
+
+        assert!(serde_json::from_str::<PackageIdentityParseResult>(r#"{"name":"a", bad}"#).is_err());
     }
 }
