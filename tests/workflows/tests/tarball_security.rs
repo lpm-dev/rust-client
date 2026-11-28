@@ -534,9 +534,10 @@ async fn tarball_with_dot_dot_path_entry_is_rejected_by_install() {
 #[cfg(not(windows))]
 #[tokio::test]
 async fn tarball_with_windows_device_names_installs_off_windows() {
-    let files: [(&str, &[u8]); 2] = [
+    let files: [(&str, &[u8]); 3] = [
         ("lib/NUL.txt", b"an ordinary file off Windows"),
         ("dist/chunks/aux.d.ts.map", b"{\"version\":3}"),
+        ("COM1/readme.md", b"# a folder named for a port\n"),
     ];
     let tgz = tarball_with_extra_entries("device-name-pkg", "1.0.0", |builder| {
         for (path, content) in files {
@@ -613,12 +614,19 @@ async fn tarball_with_windows_device_name_is_rejected_by_install_on_windows() {
         stderr_l.contains("reserved") && stderr_l.contains("windows"),
         "reserved-device rejection should name the Windows device-name concern. stderr:\n{stderr}"
     );
+    // Windows can resolve a path ending in `NUL.txt` to the NUL device, so
+    // whether that path exists says nothing about the folder.
+    let linked: Vec<_> =
+        std::fs::read_dir(project.path().join("node_modules/reserved-name-pkg/lib"))
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.expect("read lib entry").file_name())
+                    .collect()
+            })
+            .unwrap_or_default();
     assert!(
-        !project
-            .path()
-            .join("node_modules/reserved-name-pkg/lib/NUL.txt")
-            .exists(),
-        "reserved-device-name entry must not be linked into node_modules"
+        linked.is_empty(),
+        "reserved-device-name entry must not be linked into node_modules: {linked:?}"
     );
 }
 

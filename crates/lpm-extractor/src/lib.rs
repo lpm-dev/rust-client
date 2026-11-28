@@ -2298,9 +2298,9 @@ pub fn sanitize_entry_path(path: &Path) -> Result<Option<PathBuf>, LpmError> {
 ///
 /// The first component, conventionally `package/`, is stripped, and `None`
 /// is that component itself. A remaining traversal, root, or platform-prefix
-/// component is an error. Unlike [`sanitize_entry_path`], `.git` paths are
-/// kept, and so are the names Windows can't create, on every host: npm
-/// unpacks them.
+/// component is an error. Unlike [`sanitize_entry_path`], it keeps `.git`
+/// paths, and on every host the names Windows can't create, as npm unpacks
+/// them on macOS and Linux.
 pub fn package_relative_entry_path(path: &Path) -> Result<Option<PathBuf>, LpmError> {
     let Some(relative_path) = strip_first_component(path) else {
         return Ok(None);
@@ -3970,6 +3970,13 @@ mod tests {
                 "dist/chunks/aux.d.ts.map",
             ),
             ("package/lib/conout$.js", "lib/conout$.js"),
+            ("package/lib/COM\u{00B9}.js", "lib/COM\u{00B9}.js"),
+            ("package/lib/CON:x", "lib/CON:x"),
+            ("package/NUL:", "NUL:"),
+            ("package/CLOCK$", "CLOCK$"),
+            ("package/lib/prn ", "lib/prn "),
+            ("package/lib/a:b.js", "lib/a:b.js"),
+            ("package/docs/what?.md", "docs/what?.md"),
         ] {
             assert_eq!(
                 sanitize_entry_path(Path::new(entry)).unwrap(),
@@ -3979,9 +3986,28 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn sanitize_entry_path_rejects_characters_windows_forbids() {
+        for path in [
+            "package/lib/a:b.js",
+            "package/docs/what?.md",
+            "package/lib/tab\tname.js",
+        ] {
+            let error = sanitize_entry_path(Path::new(path))
+                .expect_err("a forbidden character must be rejected")
+                .to_string();
+
+            assert!(
+                error.contains("invalid Windows filename characters"),
+                "expected forbidden-character diagnostic for {path:?}, got: {error}"
+            );
+        }
+    }
+
     #[cfg(not(windows))]
     #[test]
-    fn every_extraction_route_writes_files_named_for_windows_devices_off_windows() {
+    fn extraction_routes_write_files_named_for_windows_devices_off_windows() {
         let entries: [(&str, &[u8]); 3] = [
             (
                 "dist/render/static/runtime/chunks/aux.d.ts.map",
@@ -3993,39 +4019,55 @@ mod tests {
         let tarball = create_test_tarball_with_entries(&entries);
         let mut tar = Vec::new();
         std::io::Read::read_to_end(&mut GzDecoder::new(tarball.as_slice()), &mut tar).unwrap();
+        let archive = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(archive.path(), &tarball).unwrap();
         let mut expected: Vec<PathBuf> = entries.iter().map(|(path, _)| path.into()).collect();
         expected.sort();
+        let digest_paths = |files: Vec<ExtractedFileDigest>| -> Vec<PathBuf> {
+            files.into_iter().map(|file| file.relative_path).collect()
+        };
 
-        let buffered = tempfile::tempdir().unwrap();
-        let streaming = tempfile::tempdir().unwrap();
-        let pipelined = tempfile::tempdir().unwrap();
-        let routes = [
+        type Route<'a> = Box<dyn Fn(&Path) -> Result<Vec<PathBuf>, LpmError> + 'a>;
+        let routes: [(&str, Route<'_>); 6] = [
+            ("buffered", Box::new(|dir| extract_tarball(&tarball, dir))),
             (
-                "buffered",
-                buffered.path(),
-                extract_tarball(&tarball, buffered.path()).unwrap(),
+                "file",
+                Box::new(|dir| extract_tarball_from_file(archive.path(), dir)),
             ),
             (
                 "streaming",
-                streaming.path(),
-                extract_tarball_from_reader_streaming_digests(tarball.as_slice(), streaming.path())
-                    .unwrap()
-                    .into_iter()
-                    .map(|file| file.relative_path)
-                    .collect(),
+                Box::new(|dir| {
+                    extract_tarball_from_reader_streaming_digests(tarball.as_slice(), dir)
+                        .map(digest_paths)
+                }),
             ),
             (
-                "pipelined",
-                pipelined.path(),
-                extract_tar_from_reader_pipelined(tar.as_slice(), pipelined.path(), || {}).unwrap(),
+                "hybrid",
+                Box::new(|dir| {
+                    extract_tarball_from_reader_hybrid_digests(tarball.as_slice(), dir)
+                        .map(digest_paths)
+                }),
+            ),
+            (
+                "pipelined gzip",
+                Box::new(|dir| {
+                    extract_tarball_from_reader_pipelined_digests(tarball.as_slice(), dir, || {})
+                        .map(digest_paths)
+                }),
+            ),
+            (
+                "pipelined tar",
+                Box::new(|dir| extract_tar_from_reader_pipelined(tar.as_slice(), dir, || {})),
             ),
         ];
-        for (route, dir, mut files) in routes {
+        for (route, extract) in routes {
+            let dir = tempfile::tempdir().unwrap();
+            let mut files = extract(dir.path()).unwrap();
             files.sort();
             assert_eq!(files, expected, "{route}");
             for (path, content) in entries {
                 assert_eq!(
-                    std::fs::read(dir.join(path)).unwrap(),
+                    std::fs::read(dir.path().join(path)).unwrap(),
                     content,
                     "{route}: {path}"
                 );
