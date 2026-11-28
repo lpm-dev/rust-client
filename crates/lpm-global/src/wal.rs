@@ -430,7 +430,6 @@ impl WalWriter {
     }
 
     fn truncate_file_to(&mut self, offset: u64) -> Result<(), WalError> {
-        self.file.sync_all()?;
         self.file.set_len(offset)?;
         self.file.sync_all()?;
         self.file.seek(SeekFrom::End(0))?;
@@ -651,46 +650,39 @@ impl WalReader {
                 break;
             }
 
-            // Two-phase parse: validate JSON shape and `op` discriminator
-            // first, then attempt the strongly-typed deserialize. This
-            // lets us distinguish "torn / corrupt" from "valid but
-            // unknown variant" — critical because they require opposite
-            // recovery actions (truncate vs. bail-out).
-            let value: serde_json::Value = match serde_json::from_slice(payload) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::debug!("wal: malformed JSON at offset {}: {}", offset, e);
-                    stop = ScanStop::TornTail {
-                        offset: offset as u64,
+            // Fast path: deserialize directly into `WalRecord` without building
+            // an intermediate `serde_json::Value` tree. Only on failure do we
+            // inspect the generic JSON `op` tag to distinguish a torn tail from
+            // a valid record written by a newer `lpm` or a known-op schema bug.
+            let record: WalRecord = match serde_json::from_slice(payload) {
+                Ok(record) => record,
+                Err(typed_error) => {
+                    let value: serde_json::Value = match serde_json::from_slice(payload) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::debug!("wal: malformed JSON at offset {}: {}", offset, e);
+                            stop = ScanStop::TornTail {
+                                offset: offset as u64,
+                            };
+                            break;
+                        }
                     };
-                    break;
+                    let Some(op) = value.get("op").and_then(|v| v.as_str()) else {
+                        stop = ScanStop::TornTail {
+                            offset: offset as u64,
+                        };
+                        break;
+                    };
+                    if !is_known_op(op) {
+                        stop = ScanStop::UnknownOp {
+                            offset: offset as u64,
+                            op: op.to_string(),
+                        };
+                        break;
+                    }
+                    return Err(WalError::Serialize(typed_error));
                 }
             };
-            let op = match value.get("op").and_then(|v| v.as_str()) {
-                Some(op) => op,
-                None => {
-                    // No op tag — the JSON is well-formed but not a
-                    // WalRecord at all. Treat as corrupt; truncating
-                    // is safer than refusing recovery on garbage data.
-                    stop = ScanStop::TornTail {
-                        offset: offset as u64,
-                    };
-                    break;
-                }
-            };
-            if !is_known_op(op) {
-                stop = ScanStop::UnknownOp {
-                    offset: offset as u64,
-                    op: op.to_string(),
-                };
-                break;
-            }
-
-            // Op is known to us — strongly-typed deserialize must succeed.
-            // If it doesn't, the on-disk shape of a known variant has
-            // diverged from this binary's expectation, which is a real
-            // bug rather than a torn tail.
-            let record: WalRecord = serde_json::from_value(value).map_err(WalError::Serialize)?;
             records.push(record);
             last_good_offset = frame_end;
             offset = frame_end;

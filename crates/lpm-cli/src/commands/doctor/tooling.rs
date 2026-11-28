@@ -234,7 +234,16 @@ fn spawn_tail_reader(
                     Ok(Some(0)) => return tail.into_vec(),
                     Ok(Some(read)) => tail.push(&chunk[..read]),
                     Ok(None) if finished_at.is_some() => return tail.into_vec(),
-                    Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                    Ok(None) => {
+                        if lpm_common::process_output::wait_readable(
+                            &reader,
+                            Duration::from_millis(25),
+                        )
+                        .is_err()
+                        {
+                            return tail.into_vec();
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => return tail.into_vec(),
                 }

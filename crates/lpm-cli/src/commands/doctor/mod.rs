@@ -38,9 +38,7 @@ use self::local_sources::check_local_source_paths;
 use self::lockfile::{DiagnosticLockfile, check_deps_in_sync, check_lockfile_state};
 use self::manifest::check_manifest_compat;
 use self::policy::check_policy_extensions;
-use self::runtime::{
-    get_system_bun_version, get_system_node_version, probe_system_version_if_unmanaged,
-};
+use self::runtime::{TrustedRuntimeEnv, probe_system_version_if_unmanaged};
 use self::script_policy::check_script_policy_surface_with_global;
 use self::sigstore::check_sigstore_verify_posture;
 use self::storage::{auth_storage_check, lpm_home_default_state_check, vault_storage_check};
@@ -308,19 +306,25 @@ async fn run_inner(
     // both consumers are gated behind `if all`.
     let mut auth_verified = false;
 
-    let registry_auth_task = all.then(|| {
+    let registry_health_task = all.then(|| {
         let diagnostic_client = client.clone_with_config();
-        let auth_source = diagnostic_client.auth_source_label();
         tokio::spawn(async move {
-            tokio::join!(
-                tokio::time::timeout(
-                    DIAGNOSTIC_NETWORK_DEADLINE,
-                    diagnostic_client.diagnostic_health_check_once()
-                ),
-                probe_auth(&diagnostic_client, auth_source)
+            tokio::time::timeout(
+                DIAGNOSTIC_NETWORK_DEADLINE,
+                diagnostic_client.diagnostic_health_check_once(),
             )
+            .await
         })
     });
+    let auth_task = all.then(|| {
+        let diagnostic_client = client.clone_with_config();
+        let auth_source = diagnostic_client.auth_source_label();
+        tokio::spawn(async move { probe_auth(&diagnostic_client, auth_source).await })
+    });
+    let lockfile_task = {
+        let project = project_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || DiagnosticLockfile::load(&project))
+    };
     let installed_plugins = all.then(|| {
         let (plugins, plugin_checks) = discover_installed_plugins(project_dir);
         checks.extend(plugin_checks);
@@ -546,7 +550,9 @@ async fn run_inner(
     }
 
     // 6. Lockfile? (Fast — load-bearing for install)
-    let diagnostic_lockfile = DiagnosticLockfile::load(project_dir);
+    let diagnostic_lockfile = lockfile_task
+        .await
+        .unwrap_or_else(|_| DiagnosticLockfile::load(project_dir));
     checks.extend(check_lockfile_state(&diagnostic_lockfile));
 
     // 6b. Tracked `.lpm/` state (Extended) — git hygiene, not a
@@ -634,9 +640,13 @@ async fn run_inner(
     let matched_managed_node = detected.as_ref().and_then(|detected| {
         lpm_runtime::node::find_matching_installed(&detected.spec, &managed_versions)
     });
+    let mut trusted_runtime_env: Option<Option<TrustedRuntimeEnv>> = None;
     let system_node_version =
         probe_system_version_if_unmanaged(matched_managed_node.as_deref(), || {
-            get_system_node_version(project_dir)
+            trusted_runtime_env
+                .get_or_insert_with(|| TrustedRuntimeEnv::new(project_dir))
+                .as_ref()?
+                .probe_node(project_dir)
         });
     let effective_node_version = matched_managed_node
         .as_deref()
@@ -752,7 +762,10 @@ async fn run_inner(
         let spec = &det.spec;
         let matched_managed = lpm_runtime::bun::find_matching_installed(spec, &managed_versions);
         let system_bun = probe_system_version_if_unmanaged(matched_managed.as_deref(), || {
-            get_system_bun_version(project_dir)
+            trusted_runtime_env
+                .get_or_insert_with(|| TrustedRuntimeEnv::new(project_dir))
+                .as_ref()?
+                .probe_bun(project_dir)
         });
 
         if let Some(ver) = matched_managed {
@@ -781,59 +794,32 @@ async fn run_inner(
         }
     }
 
-    if let Some(task) = registry_auth_task {
-        let display_registry_url = install_ui::safe_url_origin(registry_url);
-        let mut infrastructure_checks = Vec::with_capacity(2);
-        match task.await {
-            Ok((registry_result, auth_result)) => {
-                let registry_ok = registry_result.is_ok_and(|result| result.unwrap_or(false));
-                if registry_ok {
-                    infrastructure_checks.push(Check::pass(
-                        &doctor_catalog::REGISTRY_REACHABLE,
-                        &display_registry_url,
-                    ));
-                } else {
-                    infrastructure_checks.push(Check::fail(
-                        &doctor_catalog::REGISTRY_UNREACHABLE,
-                        &format!(
-                            "{display_registry_url} — unreachable. Check your network or try again later"
-                        ),
-                    ));
-                }
-                match auth_result {
-                    AuthProbe::Valid(source) => {
-                        auth_verified = true;
-                        infrastructure_checks.push(Check::pass(
-                            &doctor_catalog::AUTH_VALID,
-                            &format!("valid token from {source}"),
-                        ));
-                    }
-                    AuthProbe::Invalid { source, recovery } => {
-                        infrastructure_checks.push(Check::fail(
-                            &doctor_catalog::AUTH_INVALID,
-                            &format!("token from {source} was rejected — {recovery}"),
-                        ))
-                    }
-                    AuthProbe::Missing => infrastructure_checks.push(Check::fail(
-                        &doctor_catalog::AUTH_MISSING,
-                        "no token — run: lpm login",
-                    )),
-                    AuthProbe::Unverified(error) => infrastructure_checks
-                        .push(Check::warn(&doctor_catalog::AUTH_UNVERIFIED, &error)),
-                }
+    let mut auth_check = None;
+    if let Some(task) = auth_task {
+        auth_check = Some(match task.await {
+            Ok(AuthProbe::Valid(source)) => {
+                auth_verified = true;
+                Check::pass(
+                    &doctor_catalog::AUTH_VALID,
+                    &format!("valid token from {source}"),
+                )
             }
-            Err(error) => {
-                infrastructure_checks.push(Check::fail(
-                    &doctor_catalog::REGISTRY_UNREACHABLE,
-                    &format!("{display_registry_url} — diagnostic worker failed: {error}"),
-                ));
-                infrastructure_checks.push(Check::warn(
-                    &doctor_catalog::AUTH_UNVERIFIED,
-                    &format!("authentication diagnostic worker failed: {error}"),
-                ));
+            Ok(AuthProbe::Invalid { source, recovery }) => Check::fail(
+                &doctor_catalog::AUTH_INVALID,
+                &format!("token from {source} was rejected — {recovery}"),
+            ),
+            Ok(AuthProbe::Missing) => Check::fail(
+                &doctor_catalog::AUTH_MISSING,
+                "no token — run: lpm login",
+            ),
+            Ok(AuthProbe::Unverified(error)) => {
+                Check::warn(&doctor_catalog::AUTH_UNVERIFIED, &error)
             }
-        }
-        checks.splice(0..0, infrastructure_checks);
+            Err(error) => Check::warn(
+                &doctor_catalog::AUTH_UNVERIFIED,
+                &format!("authentication diagnostic worker failed: {error}"),
+            ),
+        });
     }
 
     // === Tunnel + Code Quality + TypeScript + Plugins ===
@@ -847,12 +833,40 @@ async fn run_inner(
             client,
             auth_verified,
         );
-        let (tunnel_checks, plugin_result, lint_result, fmt_result) = tokio::join!(
+        let (registry_health_result, tunnel_checks, plugin_result, lint_result, fmt_result) = tokio::join!(
+            registry_health_task.expect("registry health task exists in all mode"),
             tunnel_future,
             plugin_task.expect("plugin task exists in all mode"),
             lint_task.expect("lint task exists in all mode"),
             fmt_task.expect("format task exists in all mode"),
         );
+
+        let display_registry_url = install_ui::safe_url_origin(registry_url);
+        let registry_check = match registry_health_result {
+            Ok(registry_result) => {
+                let registry_ok = registry_result.is_ok_and(|result| result.unwrap_or(false));
+                if registry_ok {
+                    Check::pass(&doctor_catalog::REGISTRY_REACHABLE, &display_registry_url)
+                } else {
+                    Check::fail(
+                        &doctor_catalog::REGISTRY_UNREACHABLE,
+                        &format!(
+                            "{display_registry_url} — unreachable. Check your network or try again later"
+                        ),
+                    )
+                }
+            }
+            Err(error) => Check::fail(
+                &doctor_catalog::REGISTRY_UNREACHABLE,
+                &format!("{display_registry_url} — diagnostic worker failed: {error}"),
+            ),
+        };
+        let mut infrastructure_checks = Vec::with_capacity(2);
+        infrastructure_checks.push(registry_check);
+        if let Some(auth_check) = auth_check {
+            infrastructure_checks.push(auth_check);
+        }
+        checks.splice(0..0, infrastructure_checks);
 
         checks.extend(tunnel_checks);
         match lint_result {

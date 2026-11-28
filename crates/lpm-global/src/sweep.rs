@@ -80,22 +80,45 @@ pub struct SweepFailure {
 /// they don't want to block on another process's sweep, and they don't
 /// want an error either. `lpm cache prune --apply` should use
 /// [`sweep_tombstones`] instead, which blocks until it gets the lock.
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const SWEEP_STAGING_PREFIX: &str = ".lpm-sweep-";
+static SWEEP_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct StagedTombstone {
+    relative_path: String,
+    original_abs: PathBuf,
+    staging_abs: PathBuf,
+}
+
+struct LockedSweepPlan {
+    swept: Vec<String>,
+    retained: Vec<SweepFailure>,
+    staged: Vec<StagedTombstone>,
+}
+
 pub fn try_sweep_tombstones(root: &LpmRoot) -> Result<SweepReport, LpmError> {
     let lock_path = root.global_tx_lock();
-    match try_with_exclusive_lock(&lock_path, || sweep_under_lock(root))? {
-        Some(report) => Ok(report),
-        None => Ok(SweepReport {
-            skipped_locked: true,
-            ..SweepReport::default()
-        }),
-    }
+    let plan = match try_with_exclusive_lock(&lock_path, || plan_sweep_under_lock(root))? {
+        Some(plan) => plan,
+        None => {
+            return Ok(SweepReport {
+                skipped_locked: true,
+                ..SweepReport::default()
+            });
+        }
+    };
+    finish_staged_deletes(root, plan, false)
 }
 
 /// Blocking sweep under the global tx lock. Used by `lpm cache prune --apply`
 /// and tests. Callers that may run during another user-facing global command
 /// should prefer [`try_sweep_tombstones`].
 pub fn sweep_tombstones(root: &LpmRoot) -> Result<SweepReport, LpmError> {
-    lpm_common::with_exclusive_lock(root.global_tx_lock(), || sweep_under_lock(root))
+    let plan = lpm_common::with_exclusive_lock(root.global_tx_lock(), || {
+        plan_sweep_under_lock(root)
+    })?;
+    finish_staged_deletes(root, plan, true)
 }
 
 /// Count pending tombstones without acquiring the tx lock. Used for
@@ -126,38 +149,24 @@ pub fn try_count_pending_tombstones(root: &LpmRoot) -> Result<usize, LpmError> {
     Ok(read_for(root)?.tombstones.len())
 }
 
-fn sweep_under_lock(root: &LpmRoot) -> Result<SweepReport, LpmError> {
+fn plan_sweep_under_lock(root: &LpmRoot) -> Result<LockedSweepPlan, LpmError> {
     let mut manifest = read_for(root)?;
     if manifest.tombstones.is_empty() {
-        return Ok(SweepReport::default());
+        return Ok(LockedSweepPlan {
+            swept: Vec::new(),
+            retained: Vec::new(),
+            staged: Vec::new(),
+        });
     }
 
     let global_root = root.global_root();
     let mut swept = Vec::new();
     let mut retained = Vec::new();
-    let mut freed_bytes: u64 = 0;
-    // `tombstones.drain(..)` would work too, but taking ownership via
-    // `std::mem::take` keeps the manifest in a valid state during the
-    // loop in case a future refactor starts reading `manifest.tombstones`
-    // mid-sweep (a bug we'd rather not create silently).
+    let mut staged = Vec::new();
     let pending: Vec<String> = std::mem::take(&mut manifest.tombstones);
+    let pid = std::process::id();
 
     for relative_path in pending {
-        // Manifests are not necessarily trustworthy. Recovery's `relative_install_root` already
-        // refuses to *write* a tombstone path that escapes
-        // `global_root`, but a corrupted, hand-edited, or
-        // adversarially-poisoned manifest could still feed us paths
-        // like `"../../../etc"` or `"/etc/passwd"`. `Path::join` does
-        // NOT normalize parent traversals, and joining an absolute
-        // arg REPLACES the base entirely — both of which would let a
-        // bad tombstone reach `remove_dir_all` outside the global
-        // tree. Validate before we touch the disk.
-        //
-        // Bad entries are RETAINED in the manifest (not silently
-        // dropped) and surfaced via `SweepReport.retained` so an
-        // operator running `lpm cache prune --apply` actually sees that the
-        // manifest is poisoned, instead of having the evidence
-        // quietly cleaned up.
         let abs = match validated_tombstone_path(&global_root, &relative_path) {
             Ok(abs) => abs,
             Err(reason) => {
@@ -186,33 +195,124 @@ fn sweep_under_lock(root: &LpmRoot) -> Result<SweepReport, LpmError> {
             }
             InstallRootReferenceStatus::Unreferenced => {}
         }
-        match delete_install_root(&abs) {
-            Ok(bytes) => {
-                freed_bytes = freed_bytes.saturating_add(bytes);
+
+        let extended = as_extended_path(&abs);
+        let meta = match std::fs::symlink_metadata(&extended) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
                 swept.push(relative_path);
+                continue;
             }
-            Err(reason) => {
+            Err(e) => {
                 retained.push(SweepFailure {
                     relative_path: relative_path.clone(),
-                    reason,
+                    reason: format!("stat failed: {e}"),
+                });
+                manifest.tombstones.push(relative_path);
+                continue;
+            }
+        };
+        if !meta.file_type().is_dir() {
+            retained.push(SweepFailure {
+                relative_path: relative_path.clone(),
+                reason: "remove_dir_all failed: tombstone path is not a directory".to_string(),
+            });
+            manifest.tombstones.push(relative_path);
+            continue;
+        }
+
+        // Atomically rename the unreferenced directory aside under `.tx.lock`
+        // so the expensive recursive delete runs without holding the lock.
+        let leaf = abs
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("tombstone");
+        let seq = SWEEP_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let staging_abs = abs.with_file_name(format!("{SWEEP_STAGING_PREFIX}{pid}-{seq}-{leaf}"));
+        let extended_staging = as_extended_path(&staging_abs);
+        match std::fs::rename(&extended, &extended_staging) {
+            Ok(()) => {
+                staged.push(StagedTombstone {
+                    relative_path,
+                    original_abs: abs,
+                    staging_abs,
+                });
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                swept.push(relative_path);
+            }
+            Err(e) => {
+                retained.push(SweepFailure {
+                    relative_path: relative_path.clone(),
+                    reason: format!("rename for sweep failed: {e}"),
                 });
                 manifest.tombstones.push(relative_path);
             }
         }
     }
 
-    // Only rewrite the manifest if we actually changed it. Manifest writes
-    // are cheap (TOML serialise + rename) but not free, and the "empty
-    // tombstones" early-return above already handled the no-change case.
-    // Here we either swept some (drain removed entries) or retained all
-    // (count unchanged but Vec re-populated in same order).
-    if !swept.is_empty() {
+    if !swept.is_empty() || !staged.is_empty() {
         write_for(root, &manifest)?;
     }
 
-    Ok(SweepReport {
+    Ok(LockedSweepPlan {
         swept,
         retained,
+        staged,
+    })
+}
+
+fn finish_staged_deletes(
+    root: &LpmRoot,
+    mut plan: LockedSweepPlan,
+    blocking_requeue: bool,
+) -> Result<SweepReport, LpmError> {
+    let mut freed_bytes: u64 = 0;
+    let mut failed_requeue: Vec<String> = Vec::new();
+
+    for entry in plan.staged {
+        match delete_staged_dir(&entry.staging_abs) {
+            Ok(bytes) => {
+                freed_bytes = freed_bytes.saturating_add(bytes);
+                plan.swept.push(entry.relative_path);
+            }
+            Err(reason) => {
+                // Best-effort restore to original path if nothing took its place,
+                // and re-queue the tombstone so a future sweep retries it.
+                let _ = std::fs::rename(
+                    as_extended_path(&entry.staging_abs),
+                    as_extended_path(&entry.original_abs),
+                );
+                failed_requeue.push(entry.relative_path.clone());
+                plan.retained.push(SweepFailure {
+                    relative_path: entry.relative_path,
+                    reason,
+                });
+            }
+        }
+    }
+
+    if !failed_requeue.is_empty() {
+        let requeue = || -> Result<(), LpmError> {
+            let mut manifest = read_for(root)?;
+            for rel in &failed_requeue {
+                if !manifest.tombstones.contains(rel) {
+                    manifest.tombstones.push(rel.clone());
+                }
+            }
+            write_for(root, &manifest)?;
+            Ok(())
+        };
+        if blocking_requeue {
+            lpm_common::with_exclusive_lock(root.global_tx_lock(), requeue)?;
+        } else {
+            let _ = try_with_exclusive_lock(root.global_tx_lock(), requeue)?;
+        }
+    }
+
+    Ok(SweepReport {
+        swept: plan.swept,
+        retained: plan.retained,
         freed_bytes,
         skipped_locked: false,
     })
@@ -440,52 +540,52 @@ fn validated_tombstone_path(global_root: &Path, relative_path: &str) -> Result<P
     Ok(joined)
 }
 
-/// Try to remove an install root and return bytes freed. A missing path
-/// is success (returns 0) — tombstones can outlive their targets if the
-/// user manually cleaned up or if a crash happened after the disk delete
-/// but before the manifest rewrite in a previous sweep.
-///
-/// Computes size BEFORE deletion (walking the tree once for bytes, then
-/// letting `remove_dir_all` walk it again for deletion). The size walk
-/// is wrapped in `extend_path` to handle Windows extended-length paths
-/// when the tree is deeply nested.
-fn delete_install_root(abs: &Path) -> Result<u64, String> {
+/// Delete a staged install-root directory and sum freed regular-file bytes in a
+/// single recursive traversal (never following symlinks).
+fn delete_staged_dir(abs: &Path) -> Result<u64, String> {
     let extended = as_extended_path(abs);
-    match std::fs::symlink_metadata(&extended) {
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(format!("stat failed: {e}")),
-    }
-    let bytes = dir_size(&extended);
-    match std::fs::remove_dir_all(&extended) {
-        Ok(()) => Ok(bytes),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(format!("remove_dir_all failed: {e}")),
-    }
+    remove_dir_all_and_count_bytes(&extended)
 }
 
-/// Recursive tree size. Tolerant of disappearing entries (race with
-/// another process cleaning up) — missing entries contribute 0 rather
-/// than propagating the error, since this is best-effort accounting.
-fn dir_size(path: &Path) -> u64 {
-    let mut total: u64 = 0;
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
+fn remove_dir_all_and_count_bytes(dir: &Path) -> Result<u64, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("read_dir failed: {e}")),
     };
-    for entry in entries.flatten() {
+    let mut total: u64 = 0;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("read_dir entry failed: {e}")),
+        };
+        let path = entry.path();
         let ft = match entry.file_type() {
             Ok(ft) => ft,
-            Err(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("file_type failed: {e}")),
         };
         if ft.is_dir() {
-            total = total.saturating_add(dir_size(&entry.path()));
-        } else if ft.is_file()
-            && let Ok(meta) = entry.metadata()
-        {
-            total = total.saturating_add(meta.len());
+            total = total.saturating_add(remove_dir_all_and_count_bytes(&path)?);
+        } else {
+            if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(meta.len());
+            }
+            if let Err(e) = std::fs::remove_file(&path)
+                && e.kind() != ErrorKind::NotFound
+            {
+                return Err(format!("remove_file failed: {e}"));
+            }
         }
     }
-    total
+    match std::fs::remove_dir(dir) {
+        Ok(()) => Ok(total),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(total),
+        Err(e) => Err(format!("remove_dir failed: {e}")),
+    }
 }
 
 #[cfg(test)]
@@ -618,6 +718,14 @@ mod tests {
         // Install roots physically gone.
         assert!(!root.global_root().join("installs/eslint@9.24.0").exists());
         assert!(!root.global_root().join("installs/prettier@3.8.3").exists());
+        let remaining: Vec<_> = fs::read_dir(root.global_root().join("installs"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "sweep must not leave staging directories behind: {remaining:?}"
+        );
     }
 
     #[test]

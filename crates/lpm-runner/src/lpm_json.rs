@@ -914,6 +914,41 @@ pub fn parse_lpm_json_in(project_dir: &Path, content: &str) -> Result<LpmJsonCon
     parse_lpm_json_in_detailed(project_dir, content).map_err(|error| error.to_string())
 }
 
+/// Deserialize and validate an already-parsed `serde_json::Value` for `lpm.json`
+/// without re-parsing the raw JSON text.
+pub fn parse_lpm_json_from_value_in(
+    project_dir: &Path,
+    content: &str,
+    value: &serde_json::Value,
+) -> Result<LpmJsonConfig, String> {
+    let config: LpmJsonConfig = serde_path_to_error::deserialize(value).map_err(|failure| {
+        let path = failure.path().to_string();
+        let error = failure.inner();
+        if path == "envSchema" || path.starts_with("envSchema.") {
+            if let Some(message) = unknown_env_schema_field_in_value(value)
+                .map(|unknown| lpm_env_source::unknown_field_error("lpm.json", &unknown).to_string())
+            {
+                return message;
+            }
+            let safe_path: String = path.chars().flat_map(char::escape_default).collect();
+            return format!(
+                "invalid lpm.json data at {safe_path} (line {}, column {}): check envSchema field names and value types",
+                error.line(),
+                error.column()
+            );
+        }
+        match error.classify() {
+            serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
+                format!("failed to parse lpm.json: {error}")
+            }
+            serde_json::error::Category::Data => format!("invalid lpm.json data: {error}"),
+            serde_json::error::Category::Io => format!("failed to read lpm.json: {error}"),
+        }
+    })?;
+    finalize_parsed_lpm_json(config, content, Some(project_dir), None)
+        .map_err(|error| error.to_string())
+}
+
 /// Parse one captured document while retaining source diagnostics and project settings.
 pub fn parse_lpm_json_in_detailed(
     project_dir: &Path,
@@ -969,13 +1004,17 @@ pub fn parse_lpm_json_with_root(
     parse_lpm_json_inner(content, None, Some(root)).map_err(|error| error.to_string())
 }
 
+fn unknown_env_schema_field_in_value(value: &serde_json::Value) -> Option<lpm_env::UnknownField> {
+    let schema = serde_json::to_vec(value.get("envSchema")?).ok()?;
+    lpm_env::first_unknown_definition_field(&schema)
+}
+
 /// The first field of `envSchema` this version doesn't know, read again only
 /// after the typed parse failed.
 fn unknown_env_schema_field_in(content: &str) -> Option<lpm_env::UnknownField> {
     let value: serde_json::Value =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(content)).ok()?;
-    let schema = serde_json::to_vec(value.get("envSchema")?).ok()?;
-    lpm_env::first_unknown_definition_field(&schema)
+    unknown_env_schema_field_in_value(&value)
 }
 
 fn unknown_env_schema_field(content: &str) -> Option<String> {
@@ -990,7 +1029,7 @@ fn parse_lpm_json_inner(
 ) -> Result<LpmJsonConfig, ConfigReadError> {
     let mut deserializer =
         serde_json::Deserializer::from_str(lpm_common::strip_utf8_bom_str(content));
-    let mut config: LpmJsonConfig = serde_path_to_error::deserialize(&mut deserializer)
+    let config: LpmJsonConfig = serde_path_to_error::deserialize(&mut deserializer)
         .map_err(|failure| {
             let path = failure.path().to_string();
             let error = failure.inner();
@@ -1010,6 +1049,16 @@ fn parse_lpm_json_inner(
     deserializer
         .end()
         .map_err(|error| format!("failed to parse lpm.json: {error}"))?;
+
+    finalize_parsed_lpm_json(config, content, project_dir, root)
+}
+
+fn finalize_parsed_lpm_json(
+    mut config: LpmJsonConfig,
+    content: &str,
+    project_dir: Option<&Path>,
+    root: Option<std::sync::Arc<cap_std::fs::Dir>>,
+) -> Result<LpmJsonConfig, ConfigReadError> {
 
     validate_task_cache_globs(&config)?;
 

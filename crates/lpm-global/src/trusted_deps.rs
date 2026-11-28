@@ -303,24 +303,41 @@ impl GlobalTrustedDependencies {
         self.trusted.len() != previous_len
     }
 
-    /// Bulk-remove trust bindings. Returns the count of entries that
-    /// were actually present and removed (entries that weren't in the
-    /// map are silently skipped — idempotent).
-    ///
-    /// Used by the uninstall path's M76 trust-prune step + recovery's
-    /// `roll_forward_uninstall` replay. Both consume an
-    /// `uninstall_trust_prune: Vec<TrustPruneEntry>` set computed
-    /// against the uninstalling install's reachable tree, and apply
-    /// it via this helper for atomic transaction shape (one
-    /// read-modify-write under `.tx.lock`).
+    /// Bulk-remove trust bindings. Returns the count of unique `(name, version)`
+    /// coordinates from `entries` that were actually present and removed
+    /// (entries that weren't in the map are silently skipped — idempotent).
     pub fn remove_many(&mut self, entries: &[(&str, &str)]) -> usize {
-        let mut removed = 0usize;
-        for (name, version) in entries {
-            if self.remove(name, version) {
-                removed += 1;
+        if entries.is_empty() || self.trusted.is_empty() {
+            return 0;
+        }
+        let mut targets: std::collections::HashMap<(&str, &str), usize> =
+            std::collections::HashMap::with_capacity(entries.len());
+        for &entry in entries {
+            let next_idx = targets.len();
+            targets.entry(entry).or_insert(next_idx);
+        }
+        let mut hits = vec![false; targets.len()];
+        self.trusted.retain(|key, _| {
+            if let Some(coord) = parse_rich_key(key)
+                && let Some(&idx) = targets.get(&coord)
+            {
+                hits[idx] = true;
+                return false;
+            }
+            true
+        });
+        hits.into_iter().filter(|&hit| hit).count()
+    }
+
+    /// Return the set of distinct `(name, version)` coordinates present in `self.trusted`.
+    pub fn trusted_coordinates(&self) -> std::collections::HashSet<(&str, &str)> {
+        let mut coords = std::collections::HashSet::with_capacity(self.trusted.len());
+        for key in self.trusted.keys() {
+            if let Some(coord) = parse_rich_key(key) {
+                coords.insert(coord);
             }
         }
-        removed
+        coords
     }
 }
 
@@ -942,5 +959,36 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
             .collect();
         assert!(leaks.is_empty(), "tempfile leaked: {leaks:?}");
+    }
+
+    #[test]
+    fn remove_many_handles_duplicates_and_multi_artifact_keys_in_single_pass() {
+        let mut gtd = GlobalTrustedDependencies::default();
+        gtd.insert_strict(
+            "esbuild",
+            "0.25.1",
+            Some("sha512-a".into()),
+            Some("sha256-1".into()),
+        );
+        gtd.insert_strict(
+            "esbuild",
+            "0.25.1",
+            Some("sha512-b".into()),
+            Some("sha256-2".into()),
+        );
+        gtd.insert_strict("sharp", "0.33.0", Some("sha512-c".into()), None);
+        gtd.insert_strict("@scope/pkg", "2.0.0", Some("sha512-d".into()), None);
+        assert_eq!(gtd.trusted.len(), 4);
+
+        let removed = gtd.remove_many(&[
+            ("esbuild", "0.25.1"),
+            ("esbuild", "0.25.1"),
+            ("@scope/pkg", "2.0.0"),
+            ("missing", "1.0.0"),
+        ]);
+
+        assert_eq!(removed, 2);
+        assert_eq!(gtd.trusted.len(), 1);
+        assert!(gtd.trusted.contains_key("sharp@0.33.0"));
     }
 }

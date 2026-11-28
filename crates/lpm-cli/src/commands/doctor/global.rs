@@ -650,6 +650,73 @@ fn check_global_shim_targets(
     )
 }
 
+enum PackageRootCheck {
+    Healthy { is_local_link: bool },
+    Missing { is_local_link: bool, name: String },
+    NotReady { is_local_link: bool, detail: String },
+}
+
+fn validate_one_global_package(
+    global_root: &std::path::Path,
+    name: &str,
+    entry: &lpm_global::PackageEntry,
+) -> PackageRootCheck {
+    use lpm_global::InstallRootStatus;
+
+    let install_root = global_root.join(&entry.root);
+    if entry.source == lpm_global::PackageSource::LocalLink {
+        if !install_root.is_dir() {
+            return PackageRootCheck::Missing {
+                is_local_link: true,
+                name: name.to_string(),
+            };
+        }
+        let install_bin = install_root.join("node_modules").join(".bin");
+        let missing_shims: Vec<String> = entry
+            .commands
+            .iter()
+            .filter(|command| !lpm_global::artifacts_complete(&install_bin, command))
+            .cloned()
+            .collect();
+        return if missing_shims.is_empty() {
+            PackageRootCheck::Healthy {
+                is_local_link: true,
+            }
+        } else {
+            PackageRootCheck::NotReady {
+                is_local_link: true,
+                detail: format!(
+                    "{name} [LocalLinkMissingShims({})]",
+                    missing_shims.join(", ")
+                ),
+            }
+        };
+    }
+
+    let status = match lpm_global::validate_install_root(&install_root, Some(&entry.commands)) {
+        Ok(s) => s,
+        Err(e) => {
+            return PackageRootCheck::NotReady {
+                is_local_link: false,
+                detail: format!("{name} [validate I/O error: {e}]"),
+            };
+        }
+    };
+    match status {
+        InstallRootStatus::Ready { .. } => PackageRootCheck::Healthy {
+            is_local_link: false,
+        },
+        InstallRootStatus::RootMissing => PackageRootCheck::Missing {
+            is_local_link: false,
+            name: name.to_string(),
+        },
+        other => PackageRootCheck::NotReady {
+            is_local_link: false,
+            detail: format!("{name} [{other:?}]"),
+        },
+    }
+}
+
 fn check_install_root_consistency(
     root: &lpm_common::LpmRoot,
     manifest: &lpm_global::GlobalManifest,
@@ -660,66 +727,81 @@ fn check_install_root_consistency(
             "no packages to check",
         );
     }
-    // Use `validate_install_root`, the authoritative predicate the
-    // install pipeline and recovery both rely on. Marker presence alone
-    // is weaker than the recovery contract: a half-corrupted install
-    // can still have `.lpm-install-ready` while declared bin targets or
-    // the lockfile are missing.
-    //
-    // `validate_install_root(install_root, Some(&entry.commands))`
-    // covers:
-    //   - root dir exists
-    //   - `.lpm-install-ready` marker present + parseable
-    //   - every command in `entry.commands` is in the marker's list
-    //     AND has an executable bin target inside the root
-    //   - `lpm.lock` is present + parseable
-    //
-    // Any deviation collapses into one bucket in the doctor report
-    // — detailed diagnosis lives in `lpm install -g <pkg>`'s error
-    // path, not in doctor's one-line-per-check surface.
-    use lpm_global::InstallRootStatus;
+
+    let global_root = root.global_root();
+    let entries: Vec<(&String, &lpm_global::PackageEntry)> = manifest.packages.iter().collect();
+    let outcomes: Vec<PackageRootCheck> = if entries.len() <= 2 {
+        entries
+            .iter()
+            .map(|(name, entry)| validate_one_global_package(&global_root, name, entry))
+            .collect()
+    } else {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cursor = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<PackageRootCheck>>> =
+            (0..entries.len()).map(|_| Mutex::new(None)).collect();
+        let workers = entries.len().min(4);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(name, entry)) = entries.get(idx) else {
+                        break;
+                    };
+                    let outcome = validate_one_global_package(&global_root, name, entry);
+                    *slots[idx]
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .expect("every package slot was populated")
+            })
+            .collect()
+    };
+
     let mut missing = IssuePreview::default();
     let mut not_ready = IssuePreview::default();
     let mut registry_roots = 0usize;
     let mut local_link_roots = 0usize;
-    for (name, entry) in &manifest.packages {
-        let install_root = root.global_root().join(&entry.root);
-        if entry.source == lpm_global::PackageSource::LocalLink {
-            local_link_roots += 1;
-            if !install_root.is_dir() {
-                missing.push(name.clone());
-                continue;
+    for outcome in outcomes {
+        match outcome {
+            PackageRootCheck::Healthy { is_local_link } => {
+                if is_local_link {
+                    local_link_roots += 1;
+                } else {
+                    registry_roots += 1;
+                }
             }
-            let install_bin = install_root.join("node_modules").join(".bin");
-            let missing_shims: Vec<String> = entry
-                .commands
-                .iter()
-                .filter(|command| !lpm_global::artifacts_complete(&install_bin, command))
-                .cloned()
-                .collect();
-            if !missing_shims.is_empty() {
-                not_ready.push(format!(
-                    "{name} [LocalLinkMissingShims({})]",
-                    missing_shims.join(", ")
-                ));
+            PackageRootCheck::Missing {
+                is_local_link,
+                name,
+            } => {
+                if is_local_link {
+                    local_link_roots += 1;
+                } else {
+                    registry_roots += 1;
+                }
+                missing.push(name);
             }
-            continue;
-        }
-
-        registry_roots += 1;
-        let status = match lpm_global::validate_install_root(&install_root, Some(&entry.commands)) {
-            Ok(s) => s,
-            Err(e) => {
-                // I/O error reading the root (permissions, etc.) —
-                // treat as not-ready with the error as reason.
-                not_ready.push(format!("{name} [validate I/O error: {e}]"));
-                continue;
+            PackageRootCheck::NotReady {
+                is_local_link,
+                detail,
+            } => {
+                if is_local_link {
+                    local_link_roots += 1;
+                } else {
+                    registry_roots += 1;
+                }
+                not_ready.push(detail);
             }
-        };
-        match status {
-            InstallRootStatus::Ready { .. } => {} // healthy
-            InstallRootStatus::RootMissing => missing.push(name.clone()),
-            other => not_ready.push(format!("{name} [{other:?}]")),
         }
     }
 
@@ -837,6 +919,58 @@ mod tests {
         let check = check_global_manifest_validity(&root);
         assert!(matches!(check.severity, Severity::Pass));
         assert!(check.detail.contains("not present"));
+    }
+
+    #[test]
+    fn check_install_root_consistency_reports_mixed_states_across_more_than_two_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(tmp.path());
+        let mut manifest = GlobalManifest::default();
+
+        for name in ["alpha", "beta", "gamma"] {
+            let rel = format!("installs/{name}@1.0.0");
+            let install_root = root.global_root().join(&rel);
+            let bin_dir = install_root.join("node_modules").join(".bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let cmd = lpm_global::project_command_path(&bin_dir, "bin-a");
+            std::fs::write(&cmd, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::write(
+                install_root.join("lpm.lock"),
+                lpm_global::install_root::MINIMAL_VALID_LOCKFILE_TOML,
+            )
+            .unwrap();
+            write_marker(
+                &install_root,
+                &InstallReadyMarker::new(vec!["bin-a".into()]),
+            )
+            .unwrap();
+            manifest.packages.insert(name.into(), pkg_entry(&rel));
+        }
+        // Missing root
+        manifest.packages.insert(
+            "delta".into(),
+            pkg_entry("installs/delta@1.0.0"),
+        );
+        // Existing root without ready marker
+        let epsilon_rel = "installs/epsilon@1.0.0";
+        std::fs::create_dir_all(root.global_root().join(epsilon_rel)).unwrap();
+        manifest
+            .packages
+            .insert("epsilon".into(), pkg_entry(epsilon_rel));
+
+        let check = check_install_root_consistency(&root, &manifest);
+        assert!(matches!(check.severity, Severity::Fail));
+        assert!(check.detail.contains("1 missing: delta"), "{}", check.detail);
+        assert!(
+            check.detail.contains("1 not ready: epsilon"),
+            "{}",
+            check.detail
+        );
     }
 
     #[test]

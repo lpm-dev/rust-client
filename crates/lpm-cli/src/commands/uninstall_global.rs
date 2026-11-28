@@ -133,24 +133,31 @@ fn run_under_lock(root: &LpmRoot, package: &str) -> Result<UninstallOutcome, Lpm
     let install_directory = installs.open_install_if_exists(install_leaf)?;
     let tx_id = mk_tx_id();
 
-    // ─── Step 0: compute trust prune set (M76) ─────────────────────
+    // ─── Step 0: compute trust prune set ───────────────────────────
     //
-    // Read THIS install's lockfile + every OTHER remaining global
-    // install's lockfile to find `(name, version)` pairs reachable
-    // only through this install's tree. The prune set lands in the
-    // WAL Intent below so recovery can replay it after a crash, and
-    // is applied in step 4 before the manifest mutation.
-    //
-    // Fail-safe: any unreadable lockfile collapses to an empty prune.
-    // Stale trust is preferable to lost trust — an over-broad prune
-    // could break a sibling install's next reinstall.
-    let trust_prune = compute_uninstall_trust_prune(
-        root,
-        &manifest,
-        package,
-        &active.resolved,
-        &install_root_abs,
-    );
+    // Pre-read trusted-dependencies.json once: when no global trust bindings
+    // exist, pruning is a guaranteed no-op so we avoid parsing N+1 lockfiles
+    // under `.tx.lock`. When bindings exist, only coordinates present in the
+    // trust map need sibling reachability checks.
+    let mut preloaded_trust = lpm_global::trusted_deps::read_for(root).ok();
+    let trust_prune = match preloaded_trust.as_ref() {
+        Some(trust) if trust.trusted.is_empty() => Vec::new(),
+        Some(trust) => compute_uninstall_trust_prune_with_filter(
+            root,
+            &manifest,
+            package,
+            &active.resolved,
+            &install_root_abs,
+            Some(trust),
+        ),
+        None => compute_uninstall_trust_prune(
+            root,
+            &manifest,
+            package,
+            &active.resolved,
+            &install_root_abs,
+        ),
+    };
 
     // ─── Step 1: write Intent ──────────────────────────────────────
     let mut wal = WalWriter::open(root.global_wal())?;
@@ -309,7 +316,10 @@ fn run_under_lock(root: &LpmRoot, package: &str) -> Result<UninstallOutcome, Lpm
     // invocation.
     let mut trust_entries_pruned = 0usize;
     if !trust_prune.is_empty() {
-        let mut trust = lpm_global::trusted_deps::read_for(root)?;
+        let mut trust = match preloaded_trust.take() {
+            Some(trust) => trust,
+            None => lpm_global::trusted_deps::read_for(root)?,
+        };
         let prune_pairs: Vec<(&str, &str)> = trust_prune
             .iter()
             .map(|e| (e.name.as_str(), e.version.as_str()))
@@ -511,6 +521,24 @@ fn compute_uninstall_trust_prune(
     uninstalling_version: &str,
     install_root_abs: &Path,
 ) -> Vec<TrustPruneEntry> {
+    compute_uninstall_trust_prune_with_filter(
+        root,
+        manifest,
+        uninstalling_package,
+        uninstalling_version,
+        install_root_abs,
+        None,
+    )
+}
+
+fn compute_uninstall_trust_prune_with_filter(
+    root: &LpmRoot,
+    manifest: &GlobalManifest,
+    uninstalling_package: &str,
+    uninstalling_version: &str,
+    install_root_abs: &Path,
+    trust_filter: Option<&lpm_global::trusted_deps::GlobalTrustedDependencies>,
+) -> Vec<TrustPruneEntry> {
     // 1. Enumerate (name, version) pairs reachable through this
     //    install's tree. Include the top-level pair itself so a
     //    trust binding for the uninstalled top-level — rare but
@@ -523,6 +551,13 @@ fn compute_uninstall_trust_prune(
         uninstalling_package.to_string(),
         uninstalling_version.to_string(),
     ));
+    if let Some(trust) = trust_filter {
+        let trusted_coords = trust.trusted_coordinates();
+        this_tree.retain(|(name, version)| trusted_coords.contains(&(name.as_str(), version.as_str())));
+        if this_tree.is_empty() {
+            return Vec::new();
+        }
+    }
 
     // 2. Remove pairs reachable through every OTHER remaining install.
     //    ANY failure here collapses to "don't prune": stale-trust is

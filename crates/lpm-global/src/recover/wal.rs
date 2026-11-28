@@ -1,8 +1,4 @@
-use std::collections::BTreeSet;
-
-use lpm_common::{LpmError, LpmRoot};
-
-use crate::wal::{WalRecord, WalWriter};
+use lpm_common::LpmRoot;
 
 /// Convert an absolute install root path into the relative form the
 /// `manifest.tombstones` list expects (`installs/<name>@<ver>`).
@@ -23,30 +19,6 @@ pub(super) fn relative_install_root(root: &LpmRoot, abs_path: &std::path::Path) 
         serialized.push_str(&segment.to_string_lossy());
     }
     (!serialized.is_empty()).then_some(serialized)
-}
-
-pub(super) fn compact_wal_if_quiescent(
-    wal_path: &std::path::Path,
-    records: &[WalRecord],
-) -> Result<bool, LpmError> {
-    let mut intents = BTreeSet::new();
-    let mut resolved = BTreeSet::new();
-    for r in records {
-        match r {
-            WalRecord::Intent(p) => {
-                intents.insert(p.tx_id.clone());
-            }
-            WalRecord::Commit { tx_id, .. } | WalRecord::Abort { tx_id, .. } => {
-                resolved.insert(tx_id.clone());
-            }
-        }
-    }
-    if intents.is_subset(&resolved) && !records.is_empty() {
-        let mut w = WalWriter::open(wal_path)?;
-        w.truncate_to_zero()?;
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 #[cfg(test)]
