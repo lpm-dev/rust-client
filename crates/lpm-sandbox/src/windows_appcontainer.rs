@@ -956,6 +956,9 @@ fn tool_dirs_needing_explicit_grant(cmd: &SandboxedCommand, spec: &SandboxSpec) 
 
     let system_root =
         std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let canon_system_root = system_root
+        .canonicalize()
+        .unwrap_or_else(|_| system_root.clone());
 
     // A grant reaches the entry's whole tree.
     let held: Vec<PathBuf> = [
@@ -982,16 +985,19 @@ fn tool_dirs_needing_explicit_grant(cmd: &SandboxedCommand, spec: &SandboxSpec) 
             warn_once_about_path_entry(&entry, "which isn't an absolute path");
             continue;
         }
-        // Skip dirs already covered by stock Windows ACEs (no
-        // perf benefit to re-walking System32). The starts_with
-        // check is canonical-path-friendly because Windows PATH
-        // entries are typically lowercase normalized in our env.
-        if is_under_system_root(&entry, &system_root) {
-            continue;
-        }
-        // Dedup canonicalized paths so case-only variants don't
-        // double the DACL walk cost.
-        let canon = std::fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
+        // Canonicalize once: skip dirs already covered by stock Windows ACEs
+        // (conservatively treating canonicalize errors as non-system-rooted),
+        // then dedup canonical paths so case-only variants don't double the
+        // DACL walk cost.
+        let canon = match std::fs::canonicalize(&entry) {
+            Ok(canon) => {
+                if canon.starts_with(&canon_system_root) {
+                    continue;
+                }
+                canon
+            }
+            Err(_) => entry.clone(),
+        };
         if held.iter().any(|held| held.starts_with(&canon)) {
             warn_once_about_path_entry(
                 &entry,
@@ -1003,7 +1009,7 @@ fn tool_dirs_needing_explicit_grant(cmd: &SandboxedCommand, spec: &SandboxSpec) 
             warn_once_about_path_entry(&entry, "which is in the project's .lpm");
             continue;
         }
-        if !seen.insert(canon.clone()) {
+        if !seen.insert(canon) {
             continue;
         }
         out.push(entry);
@@ -1026,21 +1032,6 @@ fn warn_once_about_path_entry(entry: &std::path::Path, reason: &str) {
         "lifecycle scripts get no read access to the PATH entry {}, {reason}",
         entry.display()
     );
-}
-
-fn is_under_system_root(candidate: &std::path::Path, system_root: &std::path::Path) -> bool {
-    let Ok(c) = candidate.canonicalize() else {
-        // If canonicalization fails (e.g. permissions on a parent
-        // dir), be conservative and assume NOT system-rooted so
-        // the caller still grants the path. Better to walk an
-        // unnecessary dir than to leave the AppContainer unable
-        // to access a tool the user expects in PATH.
-        return false;
-    };
-    let s = system_root
-        .canonicalize()
-        .unwrap_or_else(|_| system_root.to_path_buf());
-    c.starts_with(&s)
 }
 
 // ── Helper locator ───────────────────────────────────────────────────

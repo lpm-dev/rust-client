@@ -123,7 +123,7 @@ pub(crate) fn render_profile_with_toolchain(
         extras.push(quoted_path(p, &field)?);
     }
 
-    let mut out = String::with_capacity(1024 + 64 * extras.len());
+    let mut out = String::with_capacity(4096 + 64 * extras.len());
     out.push_str("(version 1)\n");
     out.push_str("(deny default)\n");
     out.push('\n');
@@ -147,19 +147,19 @@ pub(crate) fn render_profile_with_toolchain(
     // this entry even `/usr/bin/true` fails to launch under a
     // deny-default profile.
     out.push_str("  (literal \"/\")\n");
-    out.push_str(&format!("  (subpath {package_dir})\n"));
+    push_subpath_rule(&mut out, &package_dir);
     for path in &spec.dependency_read_dirs {
         let canonical = canonicalize_or_passthrough(path, "dependency read directory")?;
         let quoted = quoted_path(&canonical, "dependency read directory")?;
-        out.push_str(&format!("  (subpath {quoted})\n"));
+        push_subpath_rule(&mut out, &quoted);
     }
     if build_cache_isolation {
         let dependency_root = quoted_path(
             &package_dependency_root(spec, &canon_package_dir),
             "package dependency root",
         )?;
-        out.push_str(&format!("  (subpath {dependency_root})\n"));
-        out.push_str(&format!("  (subpath {home_node_gyp})\n"));
+        push_subpath_rule(&mut out, &dependency_root);
+        push_subpath_rule(&mut out, &home_node_gyp);
     } else {
         let read_files: std::collections::BTreeSet<_> = spec.secret_read_allow.iter().collect();
         for path in crate::project_reads::allowed_project_reads(spec) {
@@ -169,32 +169,28 @@ pub(crate) fn render_profile_with_toolchain(
             } else {
                 "subpath"
             };
-            out.push_str(&format!("  ({filter} {quoted})\n"));
+            push_filter_rule(&mut out, filter, &quoted);
         }
         for path in extras
             .iter()
             .chain([&home_cache, &home_node_gyp, &home_npm])
         {
-            out.push_str(&format!("  (subpath {path})\n"));
+            push_subpath_rule(&mut out, path);
         }
     }
-    out.push_str(&format!("  (subpath {tmpdir})\n"));
+    push_subpath_rule(&mut out, &tmpdir);
     out.push_str("  (subpath \"/usr\")\n");
     out.push_str("  (subpath \"/bin\")\n");
     out.push_str("  (subpath \"/sbin\")\n");
     out.push_str("  (subpath \"/System\")\n");
     out.push_str("  (subpath \"/Library/Developer/CommandLineTools\")\n");
     if let Some(path) = &developer_dir {
-        out.push_str(&format!(
-            "  (subpath {})\n",
-            quoted_path(path, "apple_developer_dir")?
-        ));
+        let quoted = quoted_path(path, "apple_developer_dir")?;
+        push_subpath_rule(&mut out, &quoted);
         if path.ends_with("Contents/Developer") {
             let frameworks = path.parent().unwrap().join("SharedFrameworks");
-            out.push_str(&format!(
-                "  (subpath {})\n",
-                quoted_path(&frameworks, "Apple shared frameworks")?
-            ));
+            let quoted = quoted_path(&frameworks, "Apple shared frameworks")?;
+            push_subpath_rule(&mut out, &quoted);
         }
     }
     out.push_str("  (subpath \"/Library/Preferences\")\n");
@@ -222,7 +218,7 @@ pub(crate) fn render_profile_with_toolchain(
     // /dev has no secrets (raw disks etc. would need additional
     // iokit-open narrowing to expose, and those aren't granted here).
     out.push_str("  (subpath \"/dev\")\n");
-    out.push_str(&format!("  (subpath {home_nvm})\n"));
+    push_subpath_rule(&mut out, &home_nvm);
     out.push_str(")\n");
     out.push('\n');
 
@@ -233,16 +229,12 @@ pub(crate) fn render_profile_with_toolchain(
     }
     // Keychain files stay unreadable wherever a script has read access,
     // except the system's own, which certificate trust needs.
-    out.push_str(&format!(
-        "(deny file-read* (regex {}))\n",
-        seatbelt_regex_literal(&format!("{KEYCHAIN_FILE_SUFFIX}$"))
-    ));
-    out.push_str(&format!(
-        "(allow file-read* (regex {}))\n",
-        seatbelt_regex_literal(&format!(
-            "^/System/Library/Keychains/[^/]+{KEYCHAIN_FILE_SUFFIX}$"
-        ))
-    ));
+    out.push_str("(deny file-read* (regex #\"");
+    out.push_str(KEYCHAIN_FILE_SUFFIX);
+    out.push_str("$\"))\n");
+    out.push_str("(allow file-read* (regex #\"^/System/Library/Keychains/[^/]+");
+    out.push_str(KEYCHAIN_FILE_SUFFIX);
+    out.push_str("$\"))\n");
     render_secret_read_allow_overrides(&mut out, &spec.secret_read_allow)?;
     out.push('\n');
 
@@ -255,33 +247,32 @@ pub(crate) fn render_profile_with_toolchain(
     // `~/.npm` (tooling caches), and per-script scratch directory.
     // `/dev/null` permits shell redirection.
     out.push_str("(allow file-write*\n");
-    out.push_str(&format!("  (subpath {package_dir})\n"));
+    push_subpath_rule(&mut out, &package_dir);
     if !build_cache_isolation {
         if let Some(path) = &prisma_client {
-            out.push_str(&format!("  (subpath {path})\n"));
+            push_subpath_rule(&mut out, path);
         }
         if let Some(path) = &package_layout_dir {
-            out.push_str(&format!("  (subpath {path})\n"));
+            push_subpath_rule(&mut out, path);
         }
-        out.push_str(&format!("  (subpath {home_cache})\n"));
-        out.push_str(&format!("  (subpath {home_node_gyp})\n"));
-        out.push_str(&format!("  (subpath {home_npm})\n"));
+        push_subpath_rule(&mut out, &home_cache);
+        push_subpath_rule(&mut out, &home_node_gyp);
+        push_subpath_rule(&mut out, &home_npm);
     }
-    out.push_str(&format!("  (subpath {tmpdir})\n"));
+    push_subpath_rule(&mut out, &tmpdir);
     out.push_str("  (literal \"/dev/null\")\n");
     out.push_str("  (literal \"/dev/tty\")\n");
     if !build_cache_isolation {
         for e in &extras {
-            out.push_str(&format!("  (subpath {e})\n"));
+            push_subpath_rule(&mut out, e);
         }
     }
     out.push_str(")\n");
     // A keychain file in a directory the script can write stays put, so a
     // rename can't take it out of the read deny above.
-    out.push_str(&format!(
-        "(deny file-write* (regex {}))\n",
-        seatbelt_regex_literal(&format!("{KEYCHAIN_FILE_SUFFIX}$"))
-    ));
+    out.push_str("(deny file-write* (regex #\"");
+    out.push_str(KEYCHAIN_FILE_SUFFIX);
+    out.push_str("$\"))\n");
     out.push('\n');
 
     // Network denial is opt-in, not default. The default posture
@@ -336,10 +327,10 @@ pub(crate) fn render_profile_with_toolchain(
         } else {
             path.join("usr/bin")
         };
-        out.push_str(&format!(
-            "(allow process-exec (subpath {}))\n",
-            quoted_path(&compilers, "Apple compiler directory")?
-        ));
+        let quoted = quoted_path(&compilers, "Apple compiler directory")?;
+        out.push_str("(allow process-exec (subpath ");
+        out.push_str(&quoted);
+        out.push_str("))\n");
     }
     // Signals stay within this spawn's processes. Otherwise a script could
     // kill the LPM process that would end its tree, or the user's others.
@@ -362,19 +353,36 @@ pub(crate) fn render_profile_with_toolchain(
     // The mark that follows lets a refused `lpm` say which sandbox refused it.
     out.push_str("(deny mach-lookup\n");
     for service in lpm_common::platform::MACOS_KEYCHAIN_MACH_SERVICES {
-        out.push_str(&format!("  (global-name \"{service}\")\n"));
+        out.push_str("  (global-name \"");
+        out.push_str(service);
+        out.push_str("\")\n");
     }
-    out.push_str(&format!(
-        "  (global-name \"{}\")\n",
+    out.push_str("  (global-name \"");
+    out.push_str(
         lpm_common::platform::MACOS_LIFECYCLE_SANDBOX_MARK
             .to_str()
-            .expect("the mark is ASCII")
-    ));
+            .expect("the mark is ASCII"),
+    );
+    out.push_str("\")\n");
     out.push_str(")\n");
     out.push_str("(allow sysctl-read)\n");
     out.push_str("(allow iokit-open)\n");
 
     Ok(out)
+}
+
+#[inline]
+fn push_subpath_rule(out: &mut String, quoted: &str) {
+    push_filter_rule(out, "subpath", quoted);
+}
+
+#[inline]
+fn push_filter_rule(out: &mut String, filter: &str, quoted: &str) {
+    out.push_str("  (");
+    out.push_str(filter);
+    out.push(' ');
+    out.push_str(quoted);
+    out.push_str(")\n");
 }
 
 fn package_dependency_root(spec: &SandboxSpec, canonical_package_dir: &Path) -> PathBuf {
@@ -421,25 +429,44 @@ fn render_secret_denies(out: &mut String, canon_project_dir: &Path) -> Result<()
                     canon_project_dir.display()
                 ),
             })?;
+    let project_quoted = scheme_quote_strict(project_str, "secret_deny_literal")?;
+    let project_quoted_inner = &project_quoted[1..project_quoted.len() - 1];
+    let needs_sep = !project_str.ends_with('/');
     let project_re_escaped = regex_escape_literal_path(project_str);
+    let mut project_re_sbpl = String::with_capacity(project_re_escaped.len() + 4);
+    push_seatbelt_regex_escaped(&mut project_re_sbpl, &project_re_escaped);
 
     out.push_str("(deny file-read*\n");
     for rel in SECRET_LITERAL_PATHS {
-        let abs = canon_project_dir.join(rel);
-        let q = quoted_path(&abs, "secret_deny_literal")?;
-        out.push_str(&format!("  (literal {q})\n"));
+        out.push_str("  (literal \"");
+        out.push_str(project_quoted_inner);
+        if needs_sep {
+            out.push('/');
+        }
+        out.push_str(rel);
+        out.push_str("\")\n");
     }
     for rel in SECRET_SUBPATH_DIRS {
-        let abs = canon_project_dir.join(rel);
-        let q = quoted_path(&abs, "secret_deny_subpath")?;
-        out.push_str(&format!("  (subpath {q})\n"));
+        out.push_str("  (subpath \"");
+        out.push_str(project_quoted_inner);
+        if needs_sep {
+            out.push('/');
+        }
+        out.push_str(rel);
+        out.push_str("\")\n");
     }
     for ext in SECRET_FILE_EXTENSIONS {
-        // `.tfvars.json` → `\.tfvars\.json` — escape every dot in
-        // the extension before stitching into the anchored regex.
-        let escaped_ext = ext.replace('.', r"\.");
-        let pattern = format!("^{project_re_escaped}/.*{escaped_ext}$");
-        out.push_str(&format!("  (regex {})\n", seatbelt_regex_literal(&pattern)));
+        out.push_str("  (regex #\"^");
+        out.push_str(&project_re_sbpl);
+        out.push_str("/.*");
+        for ch in ext.chars() {
+            if ch == '.' {
+                out.push_str(r"\.");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push_str("$\")\n");
     }
     out.push_str(")\n");
     Ok(())
@@ -465,7 +492,7 @@ fn render_secret_read_allow_overrides(
     out.push_str("(allow file-read*\n");
     for p in allow_list {
         let q = quoted_path(p, "secret_read_allow_override")?;
-        out.push_str(&format!("  (literal {q})\n"));
+        push_filter_rule(out, "literal", &q);
     }
     out.push_str(")\n");
     Ok(())
@@ -480,15 +507,21 @@ fn render_secret_read_allow_overrides(
 /// opens it.
 const KEYCHAIN_FILE_SUFFIX: &str = r"\.[kK][eE][yY][cC][hH][aA][iI][nN](-[dD][bB])?";
 
-fn seatbelt_regex_literal(r: &str) -> String {
-    let mut out = String::with_capacity(r.len() + 4);
-    out.push_str("#\"");
+#[inline]
+fn push_seatbelt_regex_escaped(out: &mut String, r: &str) {
     for c in r.chars() {
         match c {
             '"' => out.push_str("\\\""),
             _ => out.push(c),
         }
     }
+}
+
+#[cfg(test)]
+fn seatbelt_regex_literal(r: &str) -> String {
+    let mut out = String::with_capacity(r.len() + 4);
+    out.push_str("#\"");
+    push_seatbelt_regex_escaped(&mut out, r);
     out.push('"');
     out
 }

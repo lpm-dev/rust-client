@@ -73,7 +73,7 @@ use self::package_dir::prepare_live_package_dir;
 #[cfg(test)]
 use self::sandbox_env::build_sanitized_env;
 pub(crate) use self::script_execution::NPM_CONFIG_NODE_GYP;
-use self::script_execution::execute_script;
+use self::script_execution::PreparedPackageScripts;
 pub(in crate::commands) use self::script_execution::{
     build_lifecycle_path as publish_lifecycle_path, execute_publish_lifecycle_script,
 };
@@ -1605,34 +1605,43 @@ async fn run_under_store_lock(
         package_sandbox_options.build_cache_isolation = build_key.is_some();
 
         let lifecycle_start = std::time::Instant::now();
+        let mut prepared_scripts: Option<PreparedPackageScripts> = None;
         for phase in EXECUTED_INSTALL_PHASES {
             let cmd = match pkg.scripts.get(*phase) {
                 Some(c) => c,
                 None => continue,
             };
 
-            match execute_script(
-                cmd,
-                phase,
-                &tools,
-                &pkg.name,
-                &pkg.version,
-                &live_pkg_dir,
-                project_dir,
-                &sanitized_env,
-                &timeout,
-                &cancelled,
-                sandbox_mode,
-                read_project_full,
-                &package_sandbox_options,
-                &extra_write_dirs,
-                &extra_secret_read_allow,
-                &store_root,
-                &home_dir,
-                &script_tmpdir,
-                json_output,
-                policy_project_dir,
-            ) {
+            let phase_result = if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                Err("Lifecycle script interrupted".to_string())
+            } else {
+                let runner = match prepared_scripts.as_ref() {
+                    Some(runner) => Ok(runner),
+                    None => PreparedPackageScripts::new(
+                        &tools,
+                        &pkg.name,
+                        &pkg.version,
+                        &live_pkg_dir,
+                        project_dir,
+                        &sanitized_env,
+                        sandbox_mode,
+                        read_project_full,
+                        &package_sandbox_options,
+                        &extra_write_dirs,
+                        &extra_secret_read_allow,
+                        &store_root,
+                        &home_dir,
+                        &script_tmpdir,
+                        policy_project_dir,
+                    )
+                    .map(|runner| &*prepared_scripts.insert(runner)),
+                };
+                runner.and_then(|runner| {
+                    runner.execute_phase(cmd, phase, &timeout, &cancelled, json_output)
+                })
+            };
+
+            match phase_result {
                 Ok(()) => {
                     if !json_output {
                         let label = format!("{:<package_label_width$}", rebuild_package_label(pkg));

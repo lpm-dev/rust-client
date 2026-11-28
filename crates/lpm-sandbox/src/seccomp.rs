@@ -132,6 +132,7 @@
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -447,6 +448,35 @@ pub(crate) fn build_x32_abi_deny_filter() -> BpfProgram {
         ),
         op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
     ]
+}
+
+/// Process-cached compiled socket() deny filter. The rule matrix depends only
+/// on the compile-time target architecture, so compiling once avoids repeated
+/// BPF compilation and heap allocation on every sandboxed spawn.
+pub(crate) fn cached_socket_deny_filter() -> Result<&'static BpfProgram, String> {
+    static CACHED: OnceLock<Result<BpfProgram, String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| build_socket_deny_filter().map_err(|err| err.to_string()))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Process-cached compiled containment filters for both process-group modes.
+pub(crate) fn cached_containment_filters(
+    virtualize_self_process_group: bool,
+) -> Result<&'static [BpfProgram], String> {
+    static CACHED_DIRECT: OnceLock<Result<Vec<BpfProgram>, String>> = OnceLock::new();
+    static CACHED_VIRTUALIZED: OnceLock<Result<Vec<BpfProgram>, String>> = OnceLock::new();
+    let slot = if virtualize_self_process_group {
+        &CACHED_VIRTUALIZED
+    } else {
+        &CACHED_DIRECT
+    };
+    slot.get_or_init(|| {
+        build_containment_filters(virtualize_self_process_group).map_err(|err| err.to_string())
+    })
+    .as_deref()
+    .map_err(Clone::clone)
 }
 
 /// The seccomp filters every enforce posture installs, whatever its network

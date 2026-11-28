@@ -30,6 +30,7 @@ pub(crate) struct ProfileMark {
 
 impl ProfileMark {
     pub(crate) fn new() -> Self {
+        let _ = ensure_preexisting_baseline();
         let mut token = [0_u8; 16];
         // SAFETY: arc4random_buf fills exactly `token.len()` bytes and cannot fail.
         unsafe { libc::arc4random_buf(token.as_mut_ptr().cast(), token.len()) };
@@ -61,9 +62,12 @@ impl ProfileMark {
     /// Whether `pid` is a live process running under a profile with this
     /// mark. Unsandboxed processes allow both names, other profiles deny
     /// both or allow both, and exited processes deny both.
+    ///
+    /// Checks `denied` before `allowed`: unsandboxed processes and other
+    /// LPM sandboxes allow `denied` and short-circuit on one syscall.
     fn is_on(&self, pid: libc::pid_t) -> bool {
-        lookup_denied(pid, &self.allowed) == Some(false)
-            && lookup_denied(pid, &self.denied) == Some(true)
+        lookup_denied(pid, &self.denied) == Some(true)
+            && lookup_denied(pid, &self.allowed) == Some(false)
     }
 
     /// Sends `signal` to `pid` while it carries this mark. The PID version
@@ -100,10 +104,49 @@ trait ProcessTable {
 struct MarkedProcesses<'a> {
     mark: &'a ProfileMark,
     uid: libc::uid_t,
+    baseline: Option<&'static PreexistingBaseline>,
+    kinfo: Vec<KinfoProc>,
+    stopped_pids: Vec<libc::pid_t>,
+    have_kinfo: bool,
+}
+
+impl<'a> MarkedProcesses<'a> {
+    fn new(mark: &'a ProfileMark, uid: libc::uid_t) -> Self {
+        Self {
+            mark,
+            uid,
+            baseline: ensure_preexisting_baseline(),
+            kinfo: Vec::new(),
+            stopped_pids: Vec::new(),
+            have_kinfo: false,
+        }
+    }
 }
 
 impl ProcessTable for MarkedProcesses<'_> {
     fn list(&mut self, pids: &mut Vec<libc::pid_t>) {
+        pids.clear();
+        self.stopped_pids.clear();
+        if let Some(baseline) = self.baseline.filter(|b| b.uid == self.uid)
+            && list_kinfo_of_real_user(self.uid, &mut self.kinfo)
+        {
+            self.have_kinfo = true;
+            for proc_info in &self.kinfo {
+                let pid = proc_info.pid;
+                if pid <= 1 || pid == baseline.self_pid {
+                    continue;
+                }
+                if baseline.contains(pid, proc_info.starttime_sec, proc_info.starttime_usec) {
+                    continue;
+                }
+                pids.push(pid);
+                if u32::from(proc_info.stat) == libc::SSTOP {
+                    self.stopped_pids.push(pid);
+                }
+            }
+            return;
+        }
+        self.have_kinfo = false;
         list_processes_of_real_user(self.uid, pids);
     }
 
@@ -112,7 +155,11 @@ impl ProcessTable for MarkedProcesses<'_> {
     }
 
     fn is_stopped(&self, pid: libc::pid_t) -> bool {
-        process_status(pid) == Some(libc::SSTOP)
+        if self.have_kinfo {
+            self.stopped_pids.contains(&pid)
+        } else {
+            process_status(pid) == Some(libc::SSTOP)
+        }
     }
 
     fn signal_marked(&mut self, pid: libc::pid_t, signal: c_int) {
@@ -179,6 +226,10 @@ fn end_marked_processes(table: &mut impl ProcessTable) -> usize {
 /// The scheduler state (`SRUN`, `SSTOP`, ...) of a live process; `None`
 /// once it has exited.
 fn process_status(pid: libc::pid_t) -> Option<u32> {
+    process_bsdinfo(pid).map(|info| info.pbi_status)
+}
+
+fn process_bsdinfo(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = size_of::<libc::proc_bsdinfo>() as c_int;
     // SAFETY: the buffer holds `size` writable bytes.
@@ -192,7 +243,170 @@ fn process_status(pid: libc::pid_t) -> Option<u32> {
         )
     };
     // SAFETY: a full-size answer initialized the whole struct.
-    (written == size).then(|| unsafe { info.assume_init() }.pbi_status)
+    (written == size).then(|| unsafe { info.assume_init() })
+}
+
+/// Prefix of XNU's LP64 `struct kinfo_proc` (`<sys/sysctl.h>`).
+/// Live-verified against `proc_pidinfo(PROC_PIDTBSDINFO)` on `getpid()` once
+/// before baseline filtering is enabled; any mismatch falls back cleanly to
+/// `proc_listpids` with zero skipped processes.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct KinfoProc {
+    starttime_sec: i64,
+    starttime_usec: i32,
+    _pad0: [u8; 24],
+    stat: u8,
+    _pad1: [u8; 3],
+    pid: libc::pid_t,
+    _rest: [u8; 648 - 44],
+}
+
+const _: () = assert!(size_of::<KinfoProc>() == 648);
+const _: () = assert!(std::mem::offset_of!(KinfoProc, starttime_sec) == 0);
+const _: () = assert!(std::mem::offset_of!(KinfoProc, starttime_usec) == 8);
+const _: () = assert!(std::mem::offset_of!(KinfoProc, stat) == 36);
+const _: () = assert!(std::mem::offset_of!(KinfoProc, pid) == 40);
+
+fn list_kinfo_of_real_user(uid: libc::uid_t, procs: &mut Vec<KinfoProc>) -> bool {
+    let mut mib: [c_int; 4] = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_RUID,
+        uid as c_int,
+    ];
+    let entry_size = size_of::<KinfoProc>();
+    for _ in 0..LIST_ATTEMPTS {
+        procs.clear();
+        let mut bytes: libc::size_t = 0;
+        // SAFETY: querying required buffer size with a null output pointer.
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                4,
+                std::ptr::null_mut(),
+                &mut bytes,
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            return false;
+        }
+        if bytes == 0 {
+            return true;
+        }
+        let needed_entries = bytes.div_ceil(entry_size) + LIST_HEADROOM;
+        procs.reserve(needed_entries);
+        let mut capacity_bytes = procs.capacity().saturating_mul(entry_size);
+        // SAFETY: `procs` has `capacity_bytes` writable bytes aligned to `KinfoProc`.
+        let ret = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                4,
+                procs.as_mut_ptr().cast(),
+                &mut capacity_bytes,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ret == 0 {
+            if !capacity_bytes.is_multiple_of(entry_size) {
+                return false;
+            }
+            // SAFETY: `sysctl` initialized `capacity_bytes` bytes of whole `KinfoProc` structs.
+            unsafe { procs.set_len(capacity_bytes / entry_size) };
+            return true;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Processes already running before this process generated its first
+/// [`ProfileMark`]. Because XNU Seatbelt profiles cannot be attached to an
+/// existing process by another process and every mark is generated strictly
+/// after this snapshot, matching `(pid, starttime_sec, starttime_usec)`
+/// proves a process predates every spawn and needs no `sandbox_check`.
+struct PreexistingBaseline {
+    uid: libc::uid_t,
+    self_pid: libc::pid_t,
+    entries: Vec<(libc::pid_t, i64, i32)>,
+}
+
+impl PreexistingBaseline {
+    fn contains(&self, pid: libc::pid_t, sec: i64, usec: i32) -> bool {
+        if sec == 0 && usec == 0 {
+            return false;
+        }
+        self.entries
+            .binary_search_by_key(&pid, |&(entry_pid, _, _)| entry_pid)
+            .ok()
+            .is_some_and(|idx| {
+                let (_, entry_sec, entry_usec) = self.entries[idx];
+                entry_sec == sec && entry_usec == usec
+            })
+    }
+}
+
+fn ensure_preexisting_baseline() -> Option<&'static PreexistingBaseline> {
+    static BASELINE: LazyLock<Option<PreexistingBaseline>> = LazyLock::new(|| {
+        // SAFETY: getuid and getpid have no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let self_pid = unsafe { libc::getpid() };
+        let self_bsd = process_bsdinfo(self_pid)?;
+        let expected_sec = i64::try_from(self_bsd.pbi_start_tvsec).ok()?;
+        let expected_usec = i32::try_from(self_bsd.pbi_start_tvusec).ok()?;
+        if expected_sec == 0 && expected_usec == 0 {
+            return None;
+        }
+
+        let mut procs = Vec::new();
+        if !list_kinfo_of_real_user(uid, &mut procs) {
+            return None;
+        }
+
+        // Confirm `KinfoProc` field offsets match the running kernel on our own PID.
+        let self_matches = procs.iter().any(|p| {
+            p.pid == self_pid
+                && p.starttime_sec == expected_sec
+                && p.starttime_usec == expected_usec
+        });
+        if !self_matches {
+            return None;
+        }
+
+        let mut entries: Vec<(libc::pid_t, i64, i32)> = procs
+            .iter()
+            .filter(|p| p.pid > 1 && (p.starttime_sec != 0 || p.starttime_usec != 0))
+            .map(|p| (p.pid, p.starttime_sec, p.starttime_usec))
+            .collect();
+        entries.sort_unstable_by_key(|&(pid, _, _)| pid);
+
+        // If any PID appeared more than once, drop all occurrences so we check it conservatively.
+        let mut deduped = Vec::with_capacity(entries.len());
+        let mut i = 0;
+        while i < entries.len() {
+            let pid = entries[i].0;
+            let mut j = i + 1;
+            while j < entries.len() && entries[j].0 == pid {
+                j += 1;
+            }
+            if j == i + 1 {
+                deduped.push(entries[i]);
+            }
+            i = j;
+        }
+
+        Some(PreexistingBaseline {
+            uid,
+            self_pid,
+            entries: deduped,
+        })
+    });
+    BASELINE.as_ref()
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -361,7 +575,8 @@ pub(crate) fn terminate_sandbox_tree(pid: u32) -> Result<(), crate::SurvivingPro
     };
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
-    match end_marked_processes(&mut MarkedProcesses { mark: &mark, uid }) {
+    let mut processes = MarkedProcesses::new(&mark, uid);
+    match end_marked_processes(&mut processes) {
         0 => Ok(()),
         count => Err(crate::SurvivingProcesses { count }),
     }
@@ -701,5 +916,61 @@ mod tests {
         let _ = unsandboxed.kill();
         let _ = unsandboxed.wait();
         assert!(alive);
+    }
+
+    #[test]
+    fn preexisting_baseline_filters_self_and_preexisting_processes_while_keeping_new_spawns() {
+        let mark = ProfileMark::new();
+        let baseline = ensure_preexisting_baseline()
+            .expect("macOS sysctl(KERN_PROC_RUID) baseline should self-verify");
+        // SAFETY: getuid and getpid have no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let self_pid = unsafe { libc::getpid() };
+
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let child_pid = libc::pid_t::try_from(child.id()).unwrap();
+
+        let mut table = MarkedProcesses::new(&mark, uid);
+        let mut pids = Vec::new();
+        table.list(&mut pids);
+
+        // SAFETY: send SIGSTOP to our own test child, then verify kinfo_proc reports SSTOP.
+        unsafe { libc::kill(child_pid, libc::SIGSTOP) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut observed_stopped = false;
+        while Instant::now() < deadline {
+            table.list(&mut pids);
+            if table.is_stopped(child_pid) {
+                observed_stopped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(table.have_kinfo, "expected sysctl kinfo_proc path");
+        assert!(
+            !pids.contains(&self_pid),
+            "current process should be excluded from sandbox_check candidates"
+        );
+        assert!(
+            pids.len() < baseline.entries.len().max(1),
+            "expected baseline to filter pre-existing processes (candidates={}, baseline={})",
+            pids.len(),
+            baseline.entries.len()
+        );
+        assert!(
+            pids.contains(&child_pid),
+            "process spawned after ProfileMark::new must still be inspected"
+        );
+        assert!(
+            observed_stopped,
+            "kinfo_proc stat field must report SIGSTOP without extra proc_pidinfo"
+        );
     }
 }
