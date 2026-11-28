@@ -119,6 +119,15 @@ fn elapsed_millis(duration: Duration) -> u64 {
     duration.as_millis().min(u128::from(u64::MAX)) as u64
 }
 
+fn name_matches_specific_request(name: &str, requests: &[String]) -> bool {
+    requests.iter().any(|request| {
+        name == request
+            || name
+                .strip_suffix(request.as_str())
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
 fn rebuild_store_version(
     package_path: &Path,
     v3_root: &Path,
@@ -398,10 +407,33 @@ async fn run_under_store_lock(
             Some(instance_baselines.get(&instance_id)?.package_dir.clone())
         });
 
-    // Collect packages that have lifecycle scripts
+    // Collect packages that have lifecycle scripts.
+    // When specific package names are requested, inspect only matching packages
+    // (plus trustedDependencies names needed for stale-entry warnings in text
+    // mode) and defer scanning unrelated packages unless the all-already-built
+    // text summary actually needs global totals.
+    let filter_for_named_request = !specific_packages.is_empty();
+    let trusted_dep_names: std::collections::HashSet<String> =
+        if filter_for_named_request && !json_output {
+            policy
+                .trusted_dependencies
+                .iter()
+                .map(|(name, _)| name)
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+    let mut skipped_during_named_filter: Vec<&lpm_lockfile::LockedPackage> = Vec::new();
     let mut scriptable_packages: Vec<ScriptablePackage> = Vec::new();
 
     for lp in &lockfile.packages {
+        if filter_for_named_request
+            && !name_matches_specific_request(&lp.name, specific_packages)
+            && !trusted_dep_names.contains(&lp.name)
+        {
+            skipped_during_named_filter.push(lp);
+            continue;
+        }
         // Virtual-store-aware lookup, routed through the invocation-local index.
         // `live_package_dir` returns `None` when the package isn't in
         // either store, including workspace/file/link sources. Once a
@@ -423,7 +455,10 @@ async fn run_under_store_lock(
             None => continue,
         };
         let graph_key_digest = if baseline.layout == PackageBaselineLayout::V2 {
-            read_v2_graph_key_digest(&baseline.package_dir)
+            baseline_index
+                .graph_digest_for_package_dir(&baseline.package_dir)
+                .map(str::to_owned)
+                .or_else(|| read_v2_graph_key_digest(&baseline.package_dir))
         } else {
             None
         };
@@ -692,8 +727,43 @@ async fn run_under_store_lock(
                 println!("{}", serde_json::to_string_pretty(&result).unwrap());
             }
         } else {
-            let total = scriptable_packages.len();
-            let built = scriptable_packages.iter().filter(|p| p.is_built).count();
+            let mut total = scriptable_packages.len();
+            let mut built = scriptable_packages.iter().filter(|p| p.is_built).count();
+            for lp in &skipped_during_named_filter {
+                let baseline = match lp.instance_id {
+                    Some(instance_id) => instance_baselines
+                        .get(&instance_id)
+                        .map(|baseline| baseline.as_ref().clone()),
+                    None => lpm_store::find_installed_package_baseline_by_identity_indexed(
+                        &baseline_index,
+                        &lpm_root,
+                        &lp.name,
+                        &lp.version,
+                        lp.integrity.as_deref(),
+                    ),
+                };
+                let Some(baseline) = baseline else {
+                    continue;
+                };
+                let pkg_dir = baseline.package_dir;
+                let Some(scripts) = read_lifecycle_scripts(&pkg_dir.join("package.json"))? else {
+                    continue;
+                };
+                total += 1;
+                let script_hash = lpm_security::script_hash::compute_script_hash(&pkg_dir);
+                if matches!(
+                    read_build_marker(&pkg_dir.join(BUILD_MARKER))?,
+                    BuildMarkerState::Present { key }
+                        if marker_matches_scripts(
+                            key.as_deref(),
+                            &lp.name,
+                            &scripts,
+                            script_hash.as_deref(),
+                        )
+                ) {
+                    built += 1;
+                }
+            }
             // fix: distinguish "all built" from
             // "none trusted". The all-built success message was
             // firing under deny/triage when every scripted package
@@ -1250,9 +1320,12 @@ async fn run_under_store_lock(
         .build()
         .map_err(|error| LpmError::Registry(format!("failed to start rebuild workers: {error}")))?;
 
+    let mut previous_layer_dirs: Vec<PathBuf> = Vec::new();
     for layer in &to_build_layers {
-        if let Some(invocation) = &build_cache_invocation {
-            invocation.begin_layer();
+        if let Some(invocation) = &build_cache_invocation
+            && !previous_layer_dirs.is_empty()
+        {
+            invocation.invalidate_directories(previous_layer_dirs.drain(..));
         }
         let active_layer_directories = layer
             .iter()
@@ -1652,6 +1725,8 @@ async fn run_under_store_lock(
             built_packages.extend(result.built_packages);
             build_cache_metrics.merge(result.build_cache);
         }
+        previous_layer_dirs.extend(layer.iter().map(|package| package.store_path.clone()));
+        previous_layer_dirs.extend(active_layer_directories);
     }
 
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {

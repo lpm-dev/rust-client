@@ -350,11 +350,18 @@ impl V2BaselineIndex {
             } else {
                 by_integrity.insert(meta_sri, Arc::clone(&baseline));
             }
+            let canonical_pkg_dir = baseline
+                .package_dir
+                .canonicalize()
+                .unwrap_or_else(|_| baseline.package_dir.clone());
+            if canonical_pkg_dir != baseline.package_dir {
+                graph_digest_by_package_dir.insert(
+                    baseline.package_dir.clone(),
+                    (graph_digest.clone(), Arc::clone(&baseline)),
+                );
+            }
             graph_digest_by_package_dir.insert(
-                baseline
-                    .package_dir
-                    .canonicalize()
-                    .unwrap_or_else(|_| baseline.package_dir.clone()),
+                canonical_pkg_dir,
                 (graph_digest.clone(), Arc::clone(&baseline)),
             );
             by_graph_digest
@@ -455,11 +462,18 @@ impl V2BaselineIndex {
                 } else {
                     by_integrity.insert(meta.source_sri.clone(), Arc::clone(&baseline));
                 }
+                let canonical_pkg_dir = baseline
+                    .package_dir
+                    .canonicalize()
+                    .unwrap_or_else(|_| baseline.package_dir.clone());
+                if canonical_pkg_dir != baseline.package_dir {
+                    graph_digest_by_package_dir.insert(
+                        baseline.package_dir.clone(),
+                        (meta.graph_key_digest_hex.clone(), Arc::clone(&baseline)),
+                    );
+                }
                 graph_digest_by_package_dir.insert(
-                    baseline
-                        .package_dir
-                        .canonicalize()
-                        .unwrap_or_else(|_| baseline.package_dir.clone()),
+                    canonical_pkg_dir,
                     (meta.graph_key_digest_hex.clone(), Arc::clone(&baseline)),
                 );
                 by_graph_digest
@@ -537,6 +551,9 @@ impl V2BaselineIndex {
 
     /// Match a project-side symlink target to its exact link-entry digest.
     pub fn graph_digest_for_package_dir(&self, package_dir: &Path) -> Option<&str> {
+        if let Some((digest, _)) = self.graph_digest_by_package_dir.get(package_dir) {
+            return Some(digest.as_str());
+        }
         let canonical = package_dir.canonicalize().ok()?;
         self.graph_digest_by_package_dir
             .get(&canonical)
@@ -545,6 +562,9 @@ impl V2BaselineIndex {
 
     /// Resolve a materialized directory without conflating graph digests across store versions.
     pub fn lookup_by_package_dir(&self, package_dir: &Path) -> Option<&InstalledPackageBaseline> {
+        if let Some((_, baseline)) = self.graph_digest_by_package_dir.get(package_dir) {
+            return Some(baseline.as_ref());
+        }
         let canonical = package_dir.canonicalize().ok()?;
         self.graph_digest_by_package_dir
             .get(&canonical)

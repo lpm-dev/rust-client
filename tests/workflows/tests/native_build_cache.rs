@@ -559,3 +559,102 @@ async fn native_cache_scratch_failure_records_a_lifecycle_fingerprint() {
         "fallback marker must bind script input: {marker:?}"
     );
 }
+
+#[tokio::test]
+async fn unrelated_dependency_addition_preserves_native_build_cache_hit() {
+    if !node_available() {
+        eprintln!("skipping: node is required for the native build-cache workflow");
+        return;
+    }
+
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": PACKAGE_NAME,
+                "version": PACKAGE_VERSION,
+                "scripts": {
+                    "postinstall": "node install.js"
+                }
+            }),
+            &[("install.js", BUILD_SCRIPT.as_bytes())],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "unrelated-helper",
+                "version": "1.0.0"
+            }),
+            &[("index.js", b"module.exports = 42;\n")],
+        )
+        .await;
+
+    let project = TempProject::empty(&project_manifest());
+    support::write_signed_unlock(&project, &["scripts-allow"]);
+
+    let install = lpm_with_registry(&project, &registry.url())
+        .arg("install")
+        .env("LPM_STORE_VERSION", "v2")
+        .output()
+        .expect("initial install");
+    assert!(install.status.success());
+
+    let first_rebuild = lpm_with_registry(&project, &registry.url())
+        .args(["rebuild", "--all", "--strict-sandbox"])
+        .env("LPM_STORE_VERSION", "v2")
+        .output()
+        .expect("first native rebuild");
+    assert!(first_rebuild.status.success());
+    let first_output =
+        std::fs::read_to_string(installed_package_dir(&project).join("native-output.txt"))
+            .expect("first build must produce native-output.txt");
+
+    // Add an unrelated package and rematerialize cleanly — esbuild's cache key must still hit.
+    project.write_file(
+        "package.json",
+        &format!(
+            r#"{{
+  "name": "native-build-cache-workflow",
+  "version": "1.0.0",
+  "dependencies": {{
+    "{PACKAGE_NAME}": "{PACKAGE_VERSION}",
+    "unrelated-helper": "1.0.0"
+  }}
+}}"#
+        ),
+    );
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let reinstall = lpm_with_registry(&project, &registry.url())
+        .args(["install", "--force"])
+        .env("LPM_STORE_VERSION", "v2")
+        .output()
+        .expect("reinstall with unrelated dep");
+    assert!(
+        reinstall.status.success(),
+        "reinstall failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&reinstall.stdout),
+        String::from_utf8_lossy(&reinstall.stderr)
+    );
+
+    let second_rebuild = lpm_with_registry(&project, &registry.url())
+        .args(["--json", "rebuild", "--all", "--strict-sandbox"])
+        .env("LPM_STORE_VERSION", "v2")
+        .output()
+        .expect("cached rebuild after adding unrelated dep");
+    assert!(
+        second_rebuild.status.success(),
+        "second rebuild failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&second_rebuild.stdout),
+        String::from_utf8_lossy(&second_rebuild.stderr)
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&second_rebuild.stdout).expect("second rebuild stdout must be JSON");
+    assert_eq!(envelope["build_cache"]["hits"], 1);
+    assert_eq!(envelope["build_cache"]["misses"], 0);
+    assert_eq!(
+        std::fs::read_to_string(installed_package_dir(&project).join("native-output.txt"))
+            .expect("restored native output"),
+        first_output
+    );
+}

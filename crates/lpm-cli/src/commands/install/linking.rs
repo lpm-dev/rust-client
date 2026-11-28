@@ -1156,6 +1156,7 @@ pub(super) async fn run_link_and_finish(
         &offline_requested_capabilities,
         &offline_user_bound,
         &blocked_capture,
+        baseline_index.as_ref(),
         json_output,
     )?;
 

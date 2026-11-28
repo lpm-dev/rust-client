@@ -188,15 +188,23 @@ fn validation_hash(
 ) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(b"lpm-toolchain-validation-v1\0");
-    for path in [
-        Path::new("/etc/os-release"),
-        Path::new("/etc/ld.so.cache"),
-        Path::new("/etc/hostname"),
-        Path::new("/proc/sys/kernel/osrelease"),
-        Path::new("/proc/sys/kernel/version"),
-        Path::new("/System/Library/CoreServices/SystemVersion.plist"),
-        Path::new("/var/db/xcode_select_link"),
-    ] {
+    #[cfg(target_os = "linux")]
+    const SYSTEM_FILES: &[&str] = &[
+        "/etc/os-release",
+        "/etc/ld.so.cache",
+        "/etc/hostname",
+        "/proc/sys/kernel/osrelease",
+        "/proc/sys/kernel/version",
+    ];
+    #[cfg(target_os = "macos")]
+    const SYSTEM_FILES: &[&str] = &[
+        "/etc/hostname",
+        "/System/Library/CoreServices/SystemVersion.plist",
+        "/var/db/xcode_select_link",
+    ];
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const SYSTEM_FILES: &[&str] = &["/etc/hostname"];
+    for path in SYSTEM_FILES.iter().map(Path::new) {
         hash_path_metadata(path, &mut hasher)?;
         if path != Path::new("/var/db/xcode_select_link") {
             hash_optional_file(path, &mut hasher)?;
@@ -208,11 +216,13 @@ fn validation_hash(
     for path in pkg_config_paths {
         hash_directory_entry_metadata(path, &mut hasher)?;
     }
-    for cellar in [
-        Path::new("/opt/homebrew/Cellar"),
-        Path::new("/usr/local/Cellar"),
-        Path::new("/home/linuxbrew/.linuxbrew/Cellar"),
-    ] {
+    #[cfg(target_os = "macos")]
+    const HOMEBREW_CELLARS: &[&str] = &["/opt/homebrew/Cellar", "/usr/local/Cellar"];
+    #[cfg(target_os = "linux")]
+    const HOMEBREW_CELLARS: &[&str] = &["/home/linuxbrew/.linuxbrew/Cellar"];
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    const HOMEBREW_CELLARS: &[&str] = &[];
+    for cellar in HOMEBREW_CELLARS.iter().map(Path::new) {
         hash_homebrew_metadata(cellar, &mut hasher)?;
     }
     #[cfg(target_os = "macos")]
@@ -259,18 +269,24 @@ fn hash_node_gyp_metadata(root: &Path, hasher: &mut Sha256) -> std::io::Result<(
         Err(error) => return Err(error),
     };
     versions.sort_unstable_by_key(std::fs::DirEntry::file_name);
+    let mut path_buf = PathBuf::with_capacity(root.as_os_str().len() + 64);
     for version in versions {
         if !version.file_type()?.is_dir() {
             continue;
         }
-        hash_os_path(hasher, Path::new(&version.file_name()));
+        let version_name = version.file_name();
+        hash_os_path(hasher, Path::new(&version_name));
+        let version_path = version.path();
         for relative in [
             "installVersion",
             "common.gypi",
             "include/node/node_version.h",
             "include/node/config.gypi",
         ] {
-            hash_path_metadata(&version.path().join(relative), hasher)?;
+            path_buf.clear();
+            path_buf.push(&version_path);
+            path_buf.push(relative);
+            hash_path_metadata(&path_buf, hasher)?;
         }
     }
     Ok(())
@@ -332,6 +348,7 @@ fn hash_homebrew_metadata(root: &Path, hasher: &mut Sha256) -> std::io::Result<(
         Err(error) => return Err(error),
     };
     formulae.sort_unstable_by_key(std::fs::DirEntry::file_name);
+    let mut receipt_path = PathBuf::with_capacity(root.as_os_str().len() + 64);
     for formula in formulae {
         if !formula.file_type()?.is_dir() {
             continue;
@@ -342,7 +359,10 @@ fn hash_homebrew_metadata(root: &Path, hasher: &mut Sha256) -> std::io::Result<(
         for version in versions {
             if version.file_type()?.is_dir() {
                 hash_os_path(hasher, Path::new(&version.file_name()));
-                hash_path_metadata(&version.path().join("INSTALL_RECEIPT.json"), hasher)?;
+                receipt_path.clear();
+                receipt_path.push(version.path());
+                receipt_path.push("INSTALL_RECEIPT.json");
+                hash_path_metadata(&receipt_path, hasher)?;
             }
         }
     }

@@ -2653,7 +2653,7 @@ async fn run_with_options_under_store_lock(
         materialized: &link_result.materialized,
         package: policy_package,
         store: &store,
-        baseline_index,
+        baseline_index: baseline_index.as_ref(),
         used_lockfile,
         script_policy_override,
         advisor_override: advisor_override.as_deref(),
@@ -3080,6 +3080,7 @@ async fn run_with_options_under_store_lock(
             &install_requested_capabilities,
             &install_user_bound,
             &blocked_capture,
+            baseline_index.as_ref(),
             json_output,
         )?;
     }

@@ -18,9 +18,247 @@ pub(super) fn package_baseline_dir_indexed(
     find_installed_package_baseline_indexed(index, lpm_root, name, version).map(|b| b.package_dir)
 }
 
+enum ParsedScriptsField {
+    NotAnObject,
+    NonStringPhase(&'static str),
+    Phases(HashMap<String, String>),
+}
+
+struct ScriptsFieldValue(ParsedScriptsField);
+
+impl<'de> serde::Deserialize<'de> for ScriptsFieldValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OptionalScriptString(Option<String>);
+
+        impl<'de> serde::Deserialize<'de> for OptionalScriptString {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct ValueVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+                    type Value = OptionalScriptString;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        formatter.write_str("any JSON value")
+                    }
+
+                    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(OptionalScriptString(Some(v.to_owned())))
+                    }
+
+                    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                        Ok(OptionalScriptString(Some(v)))
+                    }
+
+                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(OptionalScriptString(None))
+                    }
+
+                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(OptionalScriptString(None))
+                    }
+
+                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(OptionalScriptString(None))
+                    }
+
+                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(OptionalScriptString(None))
+                    }
+
+                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                        Ok(OptionalScriptString(None))
+                    }
+
+                    fn visit_none<E>(self) -> Result<Self::Value, E> {
+                        Ok(OptionalScriptString(None))
+                    }
+
+                    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: serde::de::SeqAccess<'de>,
+                    {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(OptionalScriptString(None))
+                    }
+
+                    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: serde::de::MapAccess<'de>,
+                    {
+                        while map
+                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                            .is_some()
+                        {}
+                        Ok(OptionalScriptString(None))
+                    }
+                }
+
+                deserializer.deserialize_any(ValueVisitor)
+            }
+        }
+
+        struct ScriptsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ScriptsVisitor {
+            type Value = ScriptsFieldValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a scripts object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut seen: [Option<Option<String>>; 3] = [None, None, None];
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if let Some(slot) = EXECUTED_INSTALL_PHASES
+                        .iter()
+                        .position(|phase| *phase == key.as_ref())
+                    {
+                        let value = map.next_value::<OptionalScriptString>()?;
+                        seen[slot] = Some(value.0);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                let mut phases = HashMap::new();
+                for (phase, value) in EXECUTED_INSTALL_PHASES.iter().zip(seen) {
+                    if let Some(value) = value {
+                        let Some(cmd) = value else {
+                            return Ok(ScriptsFieldValue(ParsedScriptsField::NonStringPhase(
+                                phase,
+                            )));
+                        };
+                        if !cmd.is_empty() {
+                            phases.insert((*phase).to_string(), cmd);
+                        }
+                    }
+                }
+                Ok(ScriptsFieldValue(ParsedScriptsField::Phases(phases)))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ScriptsFieldValue(ParsedScriptsField::NotAnObject))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ScriptsFieldValue(ParsedScriptsField::NotAnObject))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ScriptsFieldValue(ParsedScriptsField::NotAnObject))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ScriptsFieldValue(ParsedScriptsField::NotAnObject))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ScriptsFieldValue(ParsedScriptsField::NotAnObject))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ScriptsFieldValue(ParsedScriptsField::NotAnObject))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ScriptsFieldValue(ParsedScriptsField::NotAnObject))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ScriptsFieldValue(ParsedScriptsField::NotAnObject))
+            }
+        }
+
+        deserializer.deserialize_any(ScriptsVisitor)
+    }
+}
+
+struct OptionalBoolField(Option<bool>);
+
+impl<'de> serde::Deserialize<'de> for OptionalBoolField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct BoolVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for BoolVisitor {
+            type Value = OptionalBoolField;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(OptionalBoolField(Some(v)))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptionalBoolField(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptionalBoolField(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptionalBoolField(None))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptionalBoolField(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptionalBoolField(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptionalBoolField(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptionalBoolField(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(OptionalBoolField(None))
+            }
+        }
+
+        deserializer.deserialize_any(BoolVisitor)
+    }
+}
+
 struct LifecycleScriptsManifest {
-    scripts: Option<serde_json::Value>,
-    gypfile: Option<serde_json::Value>,
+    scripts: Option<ParsedScriptsField>,
+    gypfile: Option<bool>,
 }
 
 impl<'de> serde::Deserialize<'de> for LifecycleScriptsManifest {
@@ -46,9 +284,9 @@ impl<'de> serde::Deserialize<'de> for LifecycleScriptsManifest {
                 while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
                     match key.as_ref() {
                         // Last-wins matches JSON.parse / serde_json::Map, and
-                        // keeps explicit `"scripts": null` as `Some(Value::Null)`.
-                        "scripts" => scripts = Some(map.next_value::<serde_json::Value>()?),
-                        "gypfile" => gypfile = Some(map.next_value::<serde_json::Value>()?),
+                        // keeps explicit `"scripts": null` as `Some(NotAnObject)`.
+                        "scripts" => scripts = Some(map.next_value::<ScriptsFieldValue>()?.0),
+                        "gypfile" => gypfile = map.next_value::<OptionalBoolField>()?.0,
                         _ => {
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -86,39 +324,27 @@ pub(super) fn read_lifecycle_scripts(
             pkg_json_path.display()
         ))
     })?;
-    let no_scripts = serde_json::Map::new();
-    let scripts = match manifest.scripts.as_ref() {
-        Some(scripts) => scripts.as_object().ok_or_else(|| {
-            lpm_common::LpmError::Store(format!(
+    let mut lifecycle = match manifest.scripts {
+        Some(ParsedScriptsField::NotAnObject) => {
+            return Err(lpm_common::LpmError::Store(format!(
                 "installed manifest {} is malformed: scripts must be an object",
                 pkg_json_path.display()
-            ))
-        })?,
-        None => &no_scripts,
-    };
-
-    let mut lifecycle = HashMap::new();
-    for phase in EXECUTED_INSTALL_PHASES {
-        if let Some(value) = scripts.get(*phase) {
-            let cmd = value.as_str().ok_or_else(|| {
-                lpm_common::LpmError::Store(format!(
-                    "installed manifest {} has a non-string {phase} script",
-                    pkg_json_path.display()
-                ))
-            })?;
-            if !cmd.is_empty() {
-                lifecycle.insert((*phase).to_string(), cmd.to_string());
-            }
+            )));
         }
-    }
+        Some(ParsedScriptsField::NonStringPhase(phase)) => {
+            return Err(lpm_common::LpmError::Store(format!(
+                "installed manifest {} has a non-string {phase} script",
+                pkg_json_path.display()
+            )));
+        }
+        Some(ParsedScriptsField::Phases(phases)) => phases,
+        None => HashMap::new(),
+    };
 
     if lpm_security::native_build::scripts_leave_install_to_binding_gyp(
         lifecycle.get("install").map(String::as_str),
         lifecycle.get("preinstall").map(String::as_str),
-        manifest
-            .gypfile
-            .as_ref()
-            .and_then(serde_json::Value::as_bool),
+        manifest.gypfile,
     ) && let Some(package_dir) = pkg_json_path.parent()
         && lpm_security::native_build::has_binding_gyp(package_dir)
     {
@@ -632,54 +858,113 @@ pub(super) fn package_build_layers<'a>(
     let mut dependents = vec![Vec::<usize>::new(); packages.len()];
     let mut edges = HashSet::new();
 
-    for (consumer_index, package) in packages.iter().enumerate() {
-        if let Some(instance_id) = package.instance_id
-            && let Some(locked) = locked_by_instance.get(&instance_id)
-        {
-            let mut pending = locked
+    // Memoize selected packages reachable through non-selected intermediate
+    // nodes using reverse-BFS from each selected package over the non-selected
+    // subgraph. Every non-selected node is visited at most once per selected
+    // dependency instead of re-traversing shared transitive tails per consumer.
+    let mut non_selected_reverse_instance: HashMap<
+        lpm_common::PackageInstanceId,
+        Vec<lpm_common::PackageInstanceId>,
+    > = HashMap::new();
+    let mut selected_consumers_by_target_instance: HashMap<
+        lpm_common::PackageInstanceId,
+        Vec<usize>,
+    > = HashMap::new();
+    if !selected_by_instance.is_empty() {
+        for (&source_id, locked) in &locked_by_instance {
+            let source_selected = selected_by_instance.get(&source_id).copied();
+            for target_id in locked
                 .dependency_targets
                 .values()
                 .chain(locked.peer_targets.values())
                 .copied()
-                .collect::<Vec<_>>();
-            let mut visited = HashSet::new();
-            while let Some(target) = pending.pop() {
-                if !visited.insert(target) {
-                    continue;
+            {
+                if let Some(consumer_index) = source_selected {
+                    selected_consumers_by_target_instance
+                        .entry(target_id)
+                        .or_default()
+                        .push(consumer_index);
+                } else {
+                    non_selected_reverse_instance
+                        .entry(target_id)
+                        .or_default()
+                        .push(source_id);
                 }
-                if let Some(&dependency_index) = selected_by_instance.get(&target) {
+            }
+        }
+
+        let mut visited_non_selected = HashSet::new();
+        let mut stack = Vec::new();
+        for (&dep_id, &dependency_index) in &selected_by_instance {
+            if let Some(direct_consumers) = selected_consumers_by_target_instance.get(&dep_id) {
+                for &consumer_index in direct_consumers {
                     if dependency_index != consumer_index
                         && edges.insert((dependency_index, consumer_index))
                     {
                         in_degree[consumer_index] += 1;
                         dependents[dependency_index].push(consumer_index);
                     }
-                } else if let Some(dependency) = locked_by_instance.get(&target) {
-                    pending.extend(
-                        dependency
-                            .dependency_targets
-                            .values()
-                            .chain(dependency.peer_targets.values())
-                            .copied(),
-                    );
                 }
             }
-            continue;
+            let Some(non_selected_parents) = non_selected_reverse_instance.get(&dep_id) else {
+                continue;
+            };
+            visited_non_selected.clear();
+            stack.clear();
+            stack.extend(non_selected_parents.iter().copied());
+            while let Some(intermediate_id) = stack.pop() {
+                if !visited_non_selected.insert(intermediate_id) {
+                    continue;
+                }
+                if let Some(consumers) = selected_consumers_by_target_instance.get(&intermediate_id)
+                {
+                    for &consumer_index in consumers {
+                        if dependency_index != consumer_index
+                            && edges.insert((dependency_index, consumer_index))
+                        {
+                            in_degree[consumer_index] += 1;
+                            dependents[dependency_index].push(consumer_index);
+                        }
+                    }
+                }
+                if let Some(parents) = non_selected_reverse_instance.get(&intermediate_id) {
+                    stack.extend(parents.iter().copied());
+                }
+            }
+        }
+    }
+
+    if !selected_legacy.is_empty() {
+        let mut legacy_selected_indices_by_locked: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (consumer_index, package) in packages
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.instance_id.is_none())
+        {
+            for locked_idx in locked_legacy
+                .get(&(package.name.as_str(), package.version.as_str()))
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&index| lockfile.packages[index].integrity == package.integrity)
+            {
+                legacy_selected_indices_by_locked
+                    .entry(locked_idx)
+                    .or_default()
+                    .push(consumer_index);
+            }
         }
 
-        let mut pending = locked_legacy
-            .get(&(package.name.as_str(), package.version.as_str()))
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&index| lockfile.packages[index].integrity == package.integrity)
-            .collect::<Vec<_>>();
-        let mut visited = HashSet::new();
-        while let Some(index) = pending.pop() {
-            if !visited.insert(index) {
-                continue;
-            }
-            let locked = &lockfile.packages[index];
+        let mut non_selected_reverse_legacy: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut selected_consumers_by_target_locked: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut selected_consumers_by_target_selected: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (locked_idx, locked) in lockfile
+            .packages
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.instance_id.is_none())
+        {
+            let source_consumers = legacy_selected_indices_by_locked.get(&locked_idx);
             for dependency in locked.dependencies.iter().chain(&locked.peers) {
                 let Some((local_name, version)) = dependency.rsplit_once('@') else {
                     continue;
@@ -689,8 +974,78 @@ pub(super) fn package_build_layers<'a>(
                     .iter()
                     .find(|alias| alias[0] == local_name)
                     .map_or(local_name, |alias| alias[1].as_str());
-                if let Some(selected) = selected_legacy.get(&(target_name, version)) {
-                    for &dependency_index in selected {
+                if let Some(selected_targets) = selected_legacy.get(&(target_name, version)) {
+                    if let Some(consumers) = source_consumers {
+                        for &dep_index in selected_targets {
+                            selected_consumers_by_target_selected
+                                .entry(dep_index)
+                                .or_default()
+                                .extend(consumers.iter().copied());
+                        }
+                    } else {
+                        for &dep_index in selected_targets {
+                            non_selected_reverse_legacy
+                                .entry(usize::MAX - dep_index)
+                                .or_default()
+                                .push(locked_idx);
+                        }
+                    }
+                } else if let Some(target_locked_indices) =
+                    locked_legacy.get(&(target_name, version))
+                {
+                    if let Some(consumers) = source_consumers {
+                        for &target_locked in target_locked_indices {
+                            selected_consumers_by_target_locked
+                                .entry(target_locked)
+                                .or_default()
+                                .extend(consumers.iter().copied());
+                        }
+                    } else {
+                        for &target_locked in target_locked_indices {
+                            non_selected_reverse_legacy
+                                .entry(target_locked)
+                                .or_default()
+                                .push(locked_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut visited_non_selected = HashSet::new();
+        let mut stack = Vec::new();
+        for dependency_index in packages
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| p.instance_id.is_none().then_some(idx))
+        {
+            if let Some(direct_consumers) =
+                selected_consumers_by_target_selected.get(&dependency_index)
+            {
+                for &consumer_index in direct_consumers {
+                    if dependency_index != consumer_index
+                        && edges.insert((dependency_index, consumer_index))
+                    {
+                        in_degree[consumer_index] += 1;
+                        dependents[dependency_index].push(consumer_index);
+                    }
+                }
+            }
+            let Some(non_selected_parents) =
+                non_selected_reverse_legacy.get(&(usize::MAX - dependency_index))
+            else {
+                continue;
+            };
+            visited_non_selected.clear();
+            stack.clear();
+            stack.extend(non_selected_parents.iter().copied());
+            while let Some(intermediate_idx) = stack.pop() {
+                if !visited_non_selected.insert(intermediate_idx) {
+                    continue;
+                }
+                if let Some(consumers) = selected_consumers_by_target_locked.get(&intermediate_idx)
+                {
+                    for &consumer_index in consumers {
                         if dependency_index != consumer_index
                             && edges.insert((dependency_index, consumer_index))
                         {
@@ -698,8 +1053,9 @@ pub(super) fn package_build_layers<'a>(
                             dependents[dependency_index].push(consumer_index);
                         }
                     }
-                } else if let Some(targets) = locked_legacy.get(&(target_name, version)) {
-                    pending.extend(targets);
+                }
+                if let Some(parents) = non_selected_reverse_legacy.get(&intermediate_idx) {
+                    stack.extend(parents.iter().copied());
                 }
             }
         }
@@ -817,6 +1173,115 @@ mod tests {
         assert_eq!(
             implied.get("install").map(String::as_str),
             Some(lpm_security::native_build::IMPLIED_INSTALL_SCRIPT)
+        );
+
+        std::fs::write(
+            &pkg,
+            r#"{"name":"a","scripts":{"build":123,"postinstall":["not-a-string"]}}"#,
+        )
+        .unwrap();
+        let err = read_lifecycle_scripts(&pkg)
+            .expect_err("non-string lifecycle script must still be rejected");
+        assert!(err.to_string().contains("non-string postinstall script"));
+
+        // Non-lifecycle non-string scripts do not fail lifecycle parsing.
+        std::fs::write(
+            &pkg,
+            r#"{"name":"a","scripts":{"build":123,"postinstall":"echo ok"}}"#,
+        )
+        .unwrap();
+        let parsed = read_lifecycle_scripts(&pkg).unwrap().unwrap();
+        assert_eq!(
+            parsed.get("postinstall").map(String::as_str),
+            Some("echo ok")
+        );
+    }
+
+    #[test]
+    fn package_build_layers_orders_consumers_across_shared_non_selected_cycles() {
+        let id_consumer_a =
+            lpm_common::PackageInstanceId::derive("consumer-a", "1.0.0", "registry", "a");
+        let id_consumer_b =
+            lpm_common::PackageInstanceId::derive("consumer-b", "1.0.0", "registry", "b");
+        let id_mid_1 = lpm_common::PackageInstanceId::derive("mid1", "1.0.0", "registry", "mid1");
+        let id_mid_2 = lpm_common::PackageInstanceId::derive("mid2", "1.0.0", "registry", "mid2");
+        let id_dep = lpm_common::PackageInstanceId::derive("dep", "1.0.0", "registry", "dep");
+
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(id_consumer_a),
+            dependency_targets: std::collections::BTreeMap::from([("mid1".into(), id_mid_1)]),
+            name: "consumer-a".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        });
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(id_consumer_b),
+            dependency_targets: std::collections::BTreeMap::from([("mid2".into(), id_mid_2)]),
+            name: "consumer-b".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        });
+        // Non-selected cycle mid1 <-> mid2 -> dep
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(id_mid_1),
+            dependency_targets: std::collections::BTreeMap::from([("mid2".into(), id_mid_2)]),
+            name: "mid1".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        });
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(id_mid_2),
+            dependency_targets: std::collections::BTreeMap::from([
+                ("mid1".into(), id_mid_1),
+                ("dep".into(), id_dep),
+            ]),
+            name: "mid2".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        });
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(id_dep),
+            name: "dep".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        });
+
+        let make_pkg = |name: &str, id: lpm_common::PackageInstanceId| ScriptablePackage {
+            instance_id: Some(id),
+            name: name.into(),
+            version: "1.0.0".into(),
+            integrity: None,
+            wrapper_id: None,
+            store_path: std::path::PathBuf::from(name),
+            pristine_path: std::path::PathBuf::from(name),
+            source_integrity: "sha512-x".into(),
+            graph_key_digest: None,
+            scripts: HashMap::from([("postinstall".into(), "echo ok".into())]),
+            is_built: false,
+            build_marker_key: None,
+            is_trusted: true,
+            trust_reason: TrustReason::StrictBinding,
+        };
+        let a = make_pkg("consumer-a", id_consumer_a);
+        let b = make_pkg("consumer-b", id_consumer_b);
+        let dep = make_pkg("dep", id_dep);
+
+        let layers = package_build_layers(vec![&a, &b, &dep], &lockfile);
+        assert_eq!(layers.len(), 2);
+        assert_eq!(
+            layers[0]
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dep"]
+        );
+        assert_eq!(
+            layers[1]
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["consumer-a", "consumer-b"]
         );
     }
 }

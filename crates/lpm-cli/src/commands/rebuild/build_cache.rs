@@ -12,20 +12,20 @@ use lpm_store::v2::{
     BuildSandboxFingerprint, BuildScriptFingerprint, PlatformTuple,
 };
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod toolchain_snapshot;
 
 const TOOLCHAIN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const TOOLCHAIN_PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
-const TOOLCHAIN_PROBE_CONCURRENCY: usize = 4;
+const TOOLCHAIN_PROBE_CONCURRENCY: usize = 8;
 const RUNTIME_ONLY_TOOLCHAIN_FINGERPRINT: &str = "runtime-and-dependency-graph-v2";
 
 const TOOLCHAIN_PROBES: &[(&str, &[&str])] = &[
@@ -39,7 +39,9 @@ const TOOLCHAIN_PROBES: &[(&str, &[&str])] = &[
     ("c++", &["-print-search-dirs"]),
     ("clang", &["--version"]),
     ("ld", &["-v"]),
+    #[cfg(target_os = "macos")]
     ("xcrun", &["--show-sdk-path"]),
+    #[cfg(target_os = "macos")]
     ("xcrun", &["--show-sdk-version"]),
     ("rustc", &["-vV"]),
     ("cargo", &["-V"]),
@@ -48,20 +50,28 @@ const TOOLCHAIN_PROBES: &[(&str, &[&str])] = &[
     ("pkg-config", &["--version"]),
     ("pkg-config", &["--variable=pc_path", "pkg-config"]),
     ("pkg-config", &["--list-all"]),
+    #[cfg(target_os = "linux")]
     (
         "dpkg-query",
         &["-W", "-f=${Package}\t${Version}\t${Architecture}\\n"],
     ),
+    #[cfg(target_os = "linux")]
     (
         "rpm",
         &["-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\\n"],
     ),
+    #[cfg(target_os = "linux")]
     ("pacman", &["-Q"]),
+    #[cfg(target_os = "linux")]
     ("apk", &["info", "-vv"]),
+    #[cfg(target_os = "macos")]
     ("pkgutil", &["--pkgs"]),
+    #[cfg(target_os = "macos")]
     ("xcodebuild", &["-version"]),
     ("uname", &["-a"]),
+    #[cfg(target_os = "macos")]
     ("sw_vers", &[]),
+    #[cfg(target_os = "linux")]
     ("ldd", &["--version"]),
 ];
 
@@ -128,8 +138,185 @@ impl Drop for BuildCacheScratch {
     }
 }
 
+struct ClosurePackageNode {
+    integrity: Option<String>,
+    canonical_row: String,
+    patch_key: String,
+    instance_edges: Vec<lpm_common::PackageInstanceId>,
+    legacy_edges: Vec<(String, String)>,
+}
+
+struct LockfileClosureIndex {
+    nodes: Vec<ClosurePackageNode>,
+    by_instance: HashMap<lpm_common::PackageInstanceId, usize>,
+    by_legacy_coords: HashMap<(String, String), Vec<usize>>,
+    patches: HashMap<String, String>,
+    fallback_full_graph_hash: String,
+}
+
+impl LockfileClosureIndex {
+    fn from_lockfile(lockfile: &lpm_lockfile::Lockfile) -> Self {
+        let mut nodes = Vec::with_capacity(lockfile.packages.len());
+        let mut by_instance = HashMap::with_capacity(lockfile.packages.len());
+        let mut by_legacy_coords: HashMap<(String, String), Vec<usize>> = HashMap::new();
+
+        for package in &lockfile.packages {
+            let mut dependencies = package.dependencies.clone();
+            dependencies.sort_unstable();
+            let mut aliases = package.alias_dependencies.clone();
+            aliases.sort_unstable();
+            let mut peers = package.peers.clone();
+            peers.sort_unstable();
+
+            let canonical_row = format!(
+                "package\0{}\0{}\0{}\0{}\0deps\0{}\0aliases\0{}\0peers\0{}",
+                package.name,
+                package.version,
+                package.integrity.as_deref().unwrap_or(""),
+                package.source.as_deref().unwrap_or(""),
+                dependencies.join("\0"),
+                aliases
+                    .iter()
+                    .map(|[local, target]| format!("{local}\0{target}"))
+                    .collect::<Vec<_>>()
+                    .join("\0"),
+                peers.join("\0")
+            );
+            let mut patch_key =
+                String::with_capacity(package.name.len() + 1 + package.version.len());
+            patch_key.push_str(&package.name);
+            patch_key.push('@');
+            patch_key.push_str(&package.version);
+
+            let instance_edges = package
+                .dependency_targets
+                .values()
+                .chain(package.peer_targets.values())
+                .copied()
+                .collect::<Vec<_>>();
+            let legacy_edges = if package.instance_id.is_none() {
+                package
+                    .dependencies
+                    .iter()
+                    .chain(&package.peers)
+                    .filter_map(|edge| {
+                        let (local_name, version) = edge.rsplit_once('@')?;
+                        let target_name = package
+                            .alias_dependencies
+                            .iter()
+                            .find(|alias| alias[0] == local_name)
+                            .map_or(local_name, |alias| alias[1].as_str());
+                        Some((target_name.to_owned(), version.to_owned()))
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+
+            let index = nodes.len();
+            if let Some(instance_id) = package.instance_id {
+                by_instance.insert(instance_id, index);
+            } else {
+                by_legacy_coords
+                    .entry((package.name.clone(), package.version.clone()))
+                    .or_default()
+                    .push(index);
+            }
+            nodes.push(ClosurePackageNode {
+                integrity: package.integrity.clone(),
+                canonical_row,
+                patch_key,
+                instance_edges,
+                legacy_edges,
+            });
+        }
+
+        let patches = lockfile
+            .patches
+            .iter()
+            .map(|(package, patch)| {
+                (
+                    package.clone(),
+                    format!(
+                        "patch\0{package}\0{}\0{}\0{}",
+                        patch.path, patch.sha256, patch.original_integrity
+                    ),
+                )
+            })
+            .collect();
+
+        Self {
+            nodes,
+            by_instance,
+            by_legacy_coords,
+            patches,
+            fallback_full_graph_hash: hash_lockfile_graph(lockfile),
+        }
+    }
+
+    fn hash_for_package(&self, package: &ScriptablePackage) -> String {
+        let mut stack = Vec::new();
+        if let Some(instance_id) = package.instance_id
+            && let Some(&index) = self.by_instance.get(&instance_id)
+        {
+            stack.push(index);
+        } else if let Some(indices) = self
+            .by_legacy_coords
+            .get(&(package.name.clone(), package.version.clone()))
+        {
+            let matched = indices
+                .iter()
+                .copied()
+                .filter(|&index| self.nodes[index].integrity == package.integrity)
+                .collect::<Vec<_>>();
+            if matched.is_empty() {
+                stack.extend(indices.iter().copied());
+            } else {
+                stack.extend(matched);
+            }
+        }
+
+        if stack.is_empty() {
+            return self.fallback_full_graph_hash.clone();
+        }
+
+        let mut visited = HashSet::new();
+        let mut rows = Vec::new();
+        let mut included_patches = HashSet::new();
+        while let Some(index) = stack.pop() {
+            if !visited.insert(index) {
+                continue;
+            }
+            let node = &self.nodes[index];
+            rows.push(node.canonical_row.as_str());
+            if let Some(patch_row) = self.patches.get(&node.patch_key)
+                && included_patches.insert(node.patch_key.as_str())
+            {
+                rows.push(patch_row.as_str());
+            }
+            if !node.instance_edges.is_empty() {
+                for target_id in &node.instance_edges {
+                    if let Some(&target_index) = self.by_instance.get(target_id) {
+                        stack.push(target_index);
+                    }
+                }
+            } else {
+                for edge in &node.legacy_edges {
+                    if let Some(targets) = self.by_legacy_coords.get(edge) {
+                        stack.extend(targets.iter().copied());
+                    }
+                }
+            }
+        }
+
+        rows.push("closure-schema\0v1");
+        rows.sort_unstable();
+        hash_records(rows.iter().map(|row| row.as_bytes()))
+    }
+}
+
 pub(super) struct BuildCacheInvocation {
-    dependency_closure_hash: String,
+    dependency_closure_index: LockfileClosureIndex,
     platform: BuildPlatformFingerprint,
     runtime: BuildRuntimeFingerprint,
     sandbox: BuildSandboxFingerprint,
@@ -138,15 +325,18 @@ pub(super) struct BuildCacheInvocation {
     project_dir: PathBuf,
     toolchain_cache: Option<ToolchainFingerprintCache>,
     native_toolchain_hash: OnceLock<Option<String>>,
-    dependency_input_hashes: Mutex<HashMap<PathBuf, String>>,
+    dependency_input_hashes: Mutex<HashMap<PathBuf, Arc<Mutex<Option<String>>>>>,
 }
 
 impl BuildCacheInvocation {
-    pub(super) fn begin_layer(&self) {
-        self.dependency_input_hashes
+    pub(super) fn invalidate_directories(&self, directories: impl IntoIterator<Item = PathBuf>) {
+        let mut cache = self
+            .dependency_input_hashes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for directory in directories {
+            cache.remove(&directory);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -188,7 +378,7 @@ impl BuildCacheInvocation {
         };
         let platform = PlatformTuple::current();
         Some(Self {
-            dependency_closure_hash: hash_lockfile_graph(lockfile),
+            dependency_closure_index: LockfileClosureIndex::from_lockfile(lockfile),
             platform: BuildPlatformFingerprint {
                 os: platform.os,
                 architecture: platform.cpu,
@@ -548,9 +738,11 @@ pub(super) fn build_key_for_package(
             debug_bypass("native toolchain fingerprint unavailable");
             return None;
         };
+        let bin_index = lifecycle_bin_index(tools);
         let invoked_executables =
-            hash_invoked_build_executables(package, &build_environment, Some(tools));
-        let visible = hash_build_visible_toolchain_executables(&build_environment, Some(tools));
+            hash_invoked_build_executables(package, &build_environment, Some(&bin_index));
+        let visible =
+            hash_build_visible_toolchain_executables(&build_environment, Some(&bin_index));
         hash_records([
             hash.as_bytes(),
             invoked_executables.as_bytes(),
@@ -562,10 +754,13 @@ pub(super) fn build_key_for_package(
     let tools_hash = lifecycle_tools_identity(tools, invocation).ok()?;
     let toolchain_hash = hash_records([toolchain_hash.as_bytes(), tools_hash.as_bytes()]);
     let environment_hash = hash_records(phase_environments.iter().map(String::as_bytes));
+    let dependency_closure_hash = invocation
+        .dependency_closure_index
+        .hash_for_package(package);
     let key = BuildCacheKey::derive(&BuildKeyInputs {
         source_integrity: package.source_integrity.clone(),
         graph_key_digest: graph_key_digest.clone(),
-        dependency_closure_hash: invocation.dependency_closure_hash.clone(),
+        dependency_closure_hash,
         scripts,
         platform: invocation.platform.clone(),
         runtime: invocation.runtime.clone(),
@@ -917,40 +1112,87 @@ fn run_bounded_toolchain_probe(
         let _ = child.wait();
         return None;
     };
-    let stdout_reader = std::thread::spawn(move || read_bounded_probe_stream(stdout));
-    let stderr_reader = std::thread::spawn(move || read_bounded_probe_stream(stderr));
+    let pipe_state = Arc::new((Mutex::new(0_u8), Condvar::new()));
+    let stdout_pipe_state = Arc::clone(&pipe_state);
+    let stdout_reader = std::thread::spawn(move || {
+        let stream = read_bounded_probe_stream(stdout);
+        let (lock, cvar) = &*stdout_pipe_state;
+        let mut done = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *done += 1;
+        cvar.notify_all();
+        stream
+    });
+    let stderr_pipe_state = Arc::clone(&pipe_state);
+    let stderr_reader = std::thread::spawn(move || {
+        let stream = read_bounded_probe_stream(stderr);
+        let (lock, cvar) = &*stderr_pipe_state;
+        let mut done = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *done += 1;
+        cvar.notify_all();
+        stream
+    });
+
     let started = Instant::now();
-    let mut status = None;
-    loop {
-        if status.is_none() {
-            match child.try_wait() {
-                Ok(Some(exit_status)) => status = Some(exit_status),
-                Ok(None) => {}
-                Err(_) => {
-                    terminate_toolchain_probe(&mut child);
-                    let _ = child.wait();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
-                    return None;
-                }
-            }
-        }
-        if status.is_some() && stdout_reader.is_finished() && stderr_reader.is_finished() {
-            break;
-        }
-        if started.elapsed() >= TOOLCHAIN_PROBE_TIMEOUT {
+    let deadline = started + TOOLCHAIN_PROBE_TIMEOUT;
+    let (lock, cvar) = &*pipe_state;
+    let mut done_guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *done_guard < 2 {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            drop(done_guard);
+            terminate_toolchain_probe(&mut child);
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return None;
+        };
+        let (guard, timeout_result) = cvar
+            .wait_timeout(done_guard, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        done_guard = guard;
+        if timeout_result.timed_out() && *done_guard < 2 {
+            drop(done_guard);
             terminate_toolchain_probe(&mut child);
             let _ = child.wait();
             let _ = stdout_reader.join();
             let _ = stderr_reader.join();
             return None;
         }
-        std::thread::sleep(Duration::from_millis(10));
     }
+    drop(done_guard);
+
+    let mut backoff = Duration::from_micros(200);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(exit_status)) => break exit_status,
+            Ok(None) => {}
+            Err(_) => {
+                terminate_toolchain_probe(&mut child);
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return None;
+            }
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            terminate_toolchain_probe(&mut child);
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return None;
+        };
+        std::thread::sleep(backoff.min(remaining));
+        backoff = (backoff * 2).min(Duration::from_millis(5));
+    };
     let stdout = stdout_reader.join().ok()?;
     let stderr = stderr_reader.join().ok()?;
     Some(ToolchainProbeOutput {
-        status: status?,
+        status,
         stdout,
         stderr,
     })
@@ -1092,7 +1334,7 @@ fn toolchain_snapshot_base_key(
 
 fn hash_build_visible_toolchain_executables(
     build_environment: &super::sandbox_env::ChildEnvironment,
-    tools: Option<&LifecycleTools>,
+    bin_index: Option<&HashMap<&Path, &lpm_linker::v2::LifecycleBin>>,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"lpm-build-visible-toolchain-v1\0");
@@ -1107,7 +1349,7 @@ fn hash_build_visible_toolchain_executables(
             .entry(*program)
             .or_insert_with(|| {
                 let executable = resolve_executable(program, build_environment)?;
-                let identity = build_executable_identity(&executable, tools).ok()?;
+                let identity = build_executable_identity(&executable, bin_index).ok()?;
                 Some((executable, identity))
             })
             .as_ref()
@@ -1164,11 +1406,13 @@ fn compute_toolchain_fingerprint(
         }
         hasher.update(b"\x1e");
     }
-    for path in [
-        Path::new("/etc/os-release"),
-        Path::new("/etc/ld.so.cache"),
-        Path::new("/System/Library/CoreServices/SystemVersion.plist"),
-    ] {
+    #[cfg(target_os = "linux")]
+    const OS_STATE_FILES: &[&str] = &["/etc/os-release", "/etc/ld.so.cache"];
+    #[cfg(target_os = "macos")]
+    const OS_STATE_FILES: &[&str] = &["/System/Library/CoreServices/SystemVersion.plist"];
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const OS_STATE_FILES: &[&str] = &[];
+    for path in OS_STATE_FILES.iter().map(Path::new) {
         hash_optional_file(path, &mut hasher)?;
     }
     let host_state_paths = host_package_state_paths()
@@ -1196,11 +1440,13 @@ fn compute_toolchain_fingerprint(
             });
     let pkg_config_paths = pkg_config_search_paths(trusted_environment, pkg_config_pc_path);
     hash_pkg_config_directories(&pkg_config_paths, &mut hasher)?;
-    for cellar in [
-        Path::new("/opt/homebrew/Cellar"),
-        Path::new("/usr/local/Cellar"),
-        Path::new("/home/linuxbrew/.linuxbrew/Cellar"),
-    ] {
+    #[cfg(target_os = "macos")]
+    const HOMEBREW_CELLARS: &[&str] = &["/opt/homebrew/Cellar", "/usr/local/Cellar"];
+    #[cfg(target_os = "linux")]
+    const HOMEBREW_CELLARS: &[&str] = &["/home/linuxbrew/.linuxbrew/Cellar"];
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    const HOMEBREW_CELLARS: &[&str] = &[];
+    for cellar in HOMEBREW_CELLARS.iter().map(Path::new) {
         hash_homebrew_state(cellar, &mut hasher)?;
     }
     #[cfg(target_os = "macos")]
@@ -1395,10 +1641,19 @@ fn hash_optional_file(path: &Path, hasher: &mut Sha256) -> std::io::Result<()> {
     Ok(())
 }
 
+fn lifecycle_bin_index(tools: &LifecycleTools) -> HashMap<&Path, &lpm_linker::v2::LifecycleBin> {
+    let mut index = HashMap::with_capacity(tools.bins.len() * 2);
+    for bin in &tools.bins {
+        index.entry(bin.shim.as_path()).or_insert(bin);
+        index.entry(bin.target.as_path()).or_insert(bin);
+    }
+    index
+}
+
 fn hash_invoked_build_executables(
     package: &ScriptablePackage,
     environment: &super::sandbox_env::ChildEnvironment,
-    tools: Option<&LifecycleTools>,
+    bin_index: Option<&HashMap<&Path, &lpm_linker::v2::LifecycleBin>>,
 ) -> String {
     let mut identities = Vec::new();
     for command in package.scripts.values() {
@@ -1416,7 +1671,7 @@ fn hash_invoked_build_executables(
             let Some(path) = resolve_executable(executable, environment) else {
                 continue;
             };
-            if let Ok(identity) = build_executable_identity(&path, tools) {
+            if let Ok(identity) = build_executable_identity(&path, bin_index) {
                 identities.push(format!("{executable}\0{identity}"));
             }
         }
@@ -1425,51 +1680,76 @@ fn hash_invoked_build_executables(
     hash_records(identities.iter().map(String::as_bytes))
 }
 
+fn lifecycle_bin_identity(bin: &lpm_linker::v2::LifecycleBin) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lifecycle-bin-v2\0");
+    hash_os_path(&mut hasher, &bin.target);
+    if std::fs::symlink_metadata(&bin.shim)?
+        .file_type()
+        .is_symlink()
+    {
+        hash_os_path(&mut hasher, &std::fs::read_link(&bin.shim)?);
+    } else {
+        let recipe =
+            lpm_common::read_file_capped(&bin.shim, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        hasher.update(recipe);
+    }
+    Ok(format!("sha256-{}", hex::encode(hasher.finalize())))
+}
+
 fn build_executable_identity(
     path: &Path,
-    tools: Option<&LifecycleTools>,
+    bin_index: Option<&HashMap<&Path, &lpm_linker::v2::LifecycleBin>>,
 ) -> std::io::Result<String> {
-    if let Some(bin) = tools.and_then(|tools| {
-        tools
-            .bins
-            .iter()
-            .find(|bin| bin.shim == path || bin.target == path)
-    }) {
-        let mut hasher = Sha256::new();
-        hasher.update(b"lifecycle-bin-v2\0");
-        hash_os_path(&mut hasher, &bin.target);
-        if std::fs::symlink_metadata(&bin.shim)?
-            .file_type()
-            .is_symlink()
-        {
-            hash_os_path(&mut hasher, &std::fs::read_link(&bin.shim)?);
-        } else {
-            let recipe =
-                lpm_common::read_file_capped(&bin.shim, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-            hasher.update(recipe);
-        }
-        return Ok(format!("sha256-{}", hex::encode(hasher.finalize())));
+    if let Some(bin) = bin_index.and_then(|index| index.get(path).copied()) {
+        return lifecycle_bin_identity(bin);
     }
     runtime_executable_identity(path)
+}
+
+fn cached_dependency_input_hash(
+    invocation: &BuildCacheInvocation,
+    directory: &Path,
+) -> std::io::Result<String> {
+    // Acquire only the outer map briefly to get a per-directory single-flight
+    // slot so concurrent rebuild workers hash distinct trees in parallel.
+    let slot = {
+        let mut cache = invocation
+            .dependency_input_hashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            cache
+                .entry(directory.to_path_buf())
+                .or_insert_with(|| Arc::new(Mutex::new(None))),
+        )
+    };
+    let mut entry = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(fingerprint) = entry.as_ref() {
+        return Ok(fingerprint.clone());
+    }
+    let mut hasher = Sha256::new();
+    hash_os_path(&mut hasher, directory);
+    hash_directory_tree(directory, &mut hasher)?;
+    let fingerprint = format!("sha256-{}", hex::encode(hasher.finalize()));
+    *entry = Some(fingerprint.clone());
+    Ok(fingerprint)
 }
 
 fn lifecycle_tools_identity(
     tools: &LifecycleTools,
     invocation: &BuildCacheInvocation,
 ) -> std::io::Result<String> {
-    let mut identities = tools.graph_identities.clone();
+    let mut identities = Vec::with_capacity(
+        tools.graph_identities.len() + tools.bins.len() + tools.read_dirs.len() + 1,
+    );
+    identities.extend(tools.graph_identities.iter().cloned());
     for bin in &tools.bins {
-        identities.push(format!(
-            "{}\0{}",
-            bin.name,
-            build_executable_identity(&bin.shim, Some(tools))?
-        ));
+        identities.push(format!("{}\0{}", bin.name, lifecycle_bin_identity(bin)?));
     }
-    let mut input_hashes = invocation
-        .dependency_input_hashes
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // npm's modules hold the offered node-gyp and what it requires. They
     // are fingerprinted by content like a dependency's directory: the
     // command's text names only a version.
@@ -1480,18 +1760,7 @@ fn lifecycle_tools_identity(
         .filter(|directory| **directory != tools.bin_dir)
         .chain(offered_modules)
     {
-        let fingerprint = match input_hashes.get(directory) {
-            Some(fingerprint) => fingerprint.clone(),
-            None => {
-                let mut hasher = Sha256::new();
-                hash_os_path(&mut hasher, directory);
-                hash_directory_tree(directory, &mut hasher)?;
-                let fingerprint = format!("sha256-{}", hex::encode(hasher.finalize()));
-                input_hashes.insert(directory.clone(), fingerprint.clone());
-                fingerprint
-            }
-        };
-        identities.push(fingerprint);
+        identities.push(cached_dependency_input_hash(invocation, directory)?);
     }
     identities.sort_unstable();
     Ok(hash_records(identities.iter().map(String::as_bytes)))
@@ -2124,7 +2393,9 @@ mod tests {
         let trusted_environment =
             HashMap::from([("PATH".into(), trusted_bin.as_os_str().to_owned())]);
         let invocation = BuildCacheInvocation {
-            dependency_closure_hash: "graph".into(),
+            dependency_closure_index: LockfileClosureIndex::from_lockfile(
+                &lpm_lockfile::Lockfile::new(),
+            ),
             platform: BuildPlatformFingerprint {
                 os: platform.os,
                 architecture: platform.cpu,
@@ -2441,5 +2712,148 @@ mod tests {
         let first = hash();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_ne!(first, hash());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_dependency_closure_hash_ignores_unrelated_lockfile_packages_and_patches() {
+        let mut base = lpm_lockfile::Lockfile::new();
+        let esbuild_id =
+            lpm_common::PackageInstanceId::derive("esbuild", "1.0.0", "registry", "esbuild");
+        let helper_id =
+            lpm_common::PackageInstanceId::derive("helper", "1.0.0", "registry", "esbuild>helper");
+        let unrelated_id =
+            lpm_common::PackageInstanceId::derive("unrelated", "2.0.0", "registry", "unrelated");
+
+        base.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(esbuild_id),
+            dependency_targets: std::collections::BTreeMap::from([("helper".into(), helper_id)]),
+            peer_targets: std::collections::BTreeMap::new(),
+            name: "esbuild".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            integrity: Some("sha512-esbuild".into()),
+            dependencies: vec!["helper@1.0.0".into()],
+            ..Default::default()
+        });
+        base.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(helper_id),
+            name: "helper".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            integrity: Some("sha512-helper-v1".into()),
+            ..Default::default()
+        });
+
+        let mut pkg = scriptable_package("esbuild", "node install.js");
+        pkg.instance_id = Some(esbuild_id);
+        pkg.integrity = Some("sha512-esbuild".into());
+
+        let base_hash = LockfileClosureIndex::from_lockfile(&base).hash_for_package(&pkg);
+
+        // Adding an unrelated package and an unrelated patch must not perturb esbuild's closure hash.
+        let mut with_unrelated = base.clone();
+        with_unrelated.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(unrelated_id),
+            name: "unrelated".into(),
+            version: "2.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            integrity: Some("sha512-unrelated".into()),
+            ..Default::default()
+        });
+        with_unrelated.patches.insert(
+            "unrelated@2.0.0".into(),
+            lpm_lockfile::LockfilePatch {
+                path: "patches/unrelated.patch".into(),
+                sha256: "sha256-unrelated".into(),
+                original_integrity: "sha512-unrelated".into(),
+            },
+        );
+        assert_eq!(
+            base_hash,
+            LockfileClosureIndex::from_lockfile(&with_unrelated).hash_for_package(&pkg),
+            "unrelated dependency or patch must not invalidate native package closure hash"
+        );
+
+        // Patching or modifying a dependency inside esbuild's closure MUST change the hash.
+        let mut with_dep_patch = with_unrelated.clone();
+        with_dep_patch.patches.insert(
+            "helper@1.0.0".into(),
+            lpm_lockfile::LockfilePatch {
+                path: "patches/helper.patch".into(),
+                sha256: "sha256-helper".into(),
+                original_integrity: "sha512-helper-v1".into(),
+            },
+        );
+        assert_ne!(
+            base_hash,
+            LockfileClosureIndex::from_lockfile(&with_dep_patch).hash_for_package(&pkg),
+            "patch on a transitive dependency must invalidate native package closure hash"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selective_directory_invalidation_keeps_untouched_dependency_hashes_cached() {
+        let temp = tempfile::tempdir().unwrap();
+        let kept_dir = temp.path().join("kept");
+        let mutated_dir = temp.path().join("mutated");
+        std::fs::create_dir(&kept_dir).unwrap();
+        std::fs::create_dir(&mutated_dir).unwrap();
+        std::fs::write(kept_dir.join("index.js"), b"kept-v1").unwrap();
+        std::fs::write(mutated_dir.join("index.js"), b"mutated-v1").unwrap();
+
+        let platform = PlatformTuple::current();
+        let invocation = BuildCacheInvocation {
+            dependency_closure_index: LockfileClosureIndex::from_lockfile(
+                &lpm_lockfile::Lockfile::new(),
+            ),
+            platform: BuildPlatformFingerprint {
+                os: platform.os,
+                architecture: platform.cpu,
+                libc: platform.libc.unwrap_or_default(),
+                cpu_features_hash: "cpu".into(),
+            },
+            runtime: BuildRuntimeFingerprint {
+                runtime: "node".into(),
+                version: "22.0.0".into(),
+                modules_abi: "127".into(),
+                napi: "10".into(),
+                engine: "v8".into(),
+                executable_hash: "node".into(),
+            },
+            sandbox: BuildSandboxFingerprint {
+                mode: "enforce".into(),
+                posture: "strict".into(),
+                network_denied: true,
+                environment_scrubbed: true,
+                allowed_inputs_hash: "inputs".into(),
+            },
+            environment: HashMap::new(),
+            trusted_toolchain_environment: HashMap::new(),
+            project_dir: temp.path().to_path_buf(),
+            toolchain_cache: None,
+            native_toolchain_hash: OnceLock::new(),
+            dependency_input_hashes: Mutex::new(HashMap::new()),
+        };
+
+        let kept_first = cached_dependency_input_hash(&invocation, &kept_dir).unwrap();
+        let mutated_first = cached_dependency_input_hash(&invocation, &mutated_dir).unwrap();
+
+        // Modify both directories on disk, then invalidate ONLY mutated_dir.
+        std::fs::write(kept_dir.join("index.js"), b"kept-v2").unwrap();
+        std::fs::write(mutated_dir.join("index.js"), b"mutated-v2").unwrap();
+        invocation.invalidate_directories([mutated_dir.clone()]);
+
+        assert_eq!(
+            cached_dependency_input_hash(&invocation, &kept_dir).unwrap(),
+            kept_first,
+            "untouched directory must remain cached across layers"
+        );
+        assert_ne!(
+            cached_dependency_input_hash(&invocation, &mutated_dir).unwrap(),
+            mutated_first,
+            "invalidated directory must be re-hashed on next layer"
+        );
     }
 }
