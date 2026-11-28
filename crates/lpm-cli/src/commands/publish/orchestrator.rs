@@ -301,15 +301,14 @@ impl PublishIntent {
         target_index: usize,
         client: &RegistryClient,
         clients: &ReleasePublishClients,
-        permits: &tokio::sync::Semaphore,
-        permit_limit: u32,
+        permits: &ReleasePreflightPermits,
     ) -> Result<PublishTargetPreflight, LpmError> {
         let resolved = self.targets.get(target_index).ok_or_else(|| {
             LpmError::Registry("release publish preflight target index is invalid".into())
         })?;
         let version_exists = match &resolved.target {
             PublishTarget::Lpm => {
-                let light_permit = acquire_preflight_permits(permits, 1).await?;
+                let light_permit = permits.acquire_light().await?;
                 let oidc_client;
                 let client = if clients.registry_oidc.is_some() {
                     let oidc_token = clients
@@ -355,7 +354,7 @@ impl PublishIntent {
                 if !verdict.into_result()?.package_exists {
                     false
                 } else {
-                    let _metadata_permit = acquire_preflight_permits(permits, permit_limit).await?;
+                    let _metadata_permit = permits.acquire_heavy_metadata().await?;
                     let package_name = PackageName::parse(&resolved.name)?;
                     match client.refetch_package_metadata(&package_name).await {
                         Ok(metadata) => {
@@ -390,12 +389,11 @@ impl PublishIntent {
                     })?
                     .for_registry(&endpoint.registry_url)
                     .await?;
-                let permit_count = if endpoint.tag_explicit {
-                    1
+                let _permit = if endpoint.tag_explicit {
+                    permits.acquire_light().await?
                 } else {
-                    permit_limit
+                    permits.acquire_heavy_metadata().await?
                 };
-                let _permit = acquire_preflight_permits(permits, permit_count).await?;
                 let credential = resolve_npm_target_credential(
                     client,
                     &resolved.target,
@@ -443,14 +441,53 @@ impl PublishIntent {
     }
 }
 
-async fn acquire_preflight_permits(
-    permits: &tokio::sync::Semaphore,
-    count: u32,
-) -> Result<tokio::sync::SemaphorePermit<'_>, LpmError> {
-    permits
-        .acquire_many(count)
-        .await
-        .map_err(|_| LpmError::Registry("release preflight scheduler closed unexpectedly".into()))
+/// Bounds release preflight HTTP concurrency separately from full-packument
+/// memory concurrency so lightweight preflight probes do not stall behind one
+/// large metadata download while full packuments remain strictly capped.
+pub(crate) struct ReleasePreflightPermits {
+    requests: tokio::sync::Semaphore,
+    heavy_metadata: tokio::sync::Semaphore,
+}
+
+pub(crate) struct ReleasePreflightGuard<'a> {
+    _request: tokio::sync::SemaphorePermit<'a>,
+    _heavy: Option<tokio::sync::SemaphorePermit<'a>>,
+}
+
+impl ReleasePreflightPermits {
+    pub(crate) fn new(request_limit: usize, heavy_metadata_limit: usize) -> Self {
+        Self {
+            requests: tokio::sync::Semaphore::new(request_limit),
+            heavy_metadata: tokio::sync::Semaphore::new(heavy_metadata_limit),
+        }
+    }
+
+    pub(crate) async fn acquire_light(&self) -> Result<ReleasePreflightGuard<'_>, LpmError> {
+        let request = self.requests.acquire().await.map_err(|_| {
+            LpmError::Registry("release preflight scheduler closed unexpectedly".into())
+        })?;
+        Ok(ReleasePreflightGuard {
+            _request: request,
+            _heavy: None,
+        })
+    }
+
+    pub(crate) async fn acquire_heavy_metadata(
+        &self,
+    ) -> Result<ReleasePreflightGuard<'_>, LpmError> {
+        // Acquire heavy_metadata before requests so waiting packument fetches
+        // never hold an HTTP slot idle while queued behind another packument.
+        let heavy = self.heavy_metadata.acquire().await.map_err(|_| {
+            LpmError::Registry("release preflight scheduler closed unexpectedly".into())
+        })?;
+        let request = self.requests.acquire().await.map_err(|_| {
+            LpmError::Registry("release preflight scheduler closed unexpectedly".into())
+        })?;
+        Ok(ReleasePreflightGuard {
+            _request: request,
+            _heavy: Some(heavy),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1152,6 +1189,8 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         lpm_config,
         detected_ecosystem,
         swift_manifest,
+        quality_collector,
+        package_json_bytes,
     } = prepare_publish_project_from_manifest(
         publish_manifest,
         workspace,
@@ -1273,22 +1312,31 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         &mut rewritten_tarballs,
     )?;
 
-    // The quality checks score the tarball LPM.dev Registry receives.
+    // The quality checks score the tarball LPM.dev Registry receives, using
+    // the archive data collected during packing without re-decompressing it.
     let quality_report = if targets_lpm {
-        let lpm_tarball = lpm_target_request(LpmTargetSource {
-            target_names: &target_names,
-            name: &name,
-            version: &version,
-            version_data: &version_data,
-            tarball_data: &tarball_data,
-            tarball_hashes: &tarball_hashes,
-            rewritten_tarballs: &rewritten_tarballs,
-        })?
-        .tarball
-        .read_data()?;
+        let mut collector = quality_collector.ok_or_else(|| {
+            LpmError::Registry("publish artifact was prepared without quality collection".into())
+        })?;
+        let lpm_name = lpm_target_name(&target_names, &name);
+        let lpm_manifest = if lpm_name != name {
+            let rewritten_manifest = rewritten_tarballs
+                .get(lpm_name)
+                .and_then(|tarball| tarball.package_json_content.as_deref())
+                .ok_or_else(|| {
+                    LpmError::Registry(format!(
+                        "missing rewritten package.json for renamed package {lpm_name}"
+                    ))
+                })?;
+            collector.replace_manifest_size(rewritten_manifest.len() as u64);
+            (rewritten_manifest.len() as u64 <= lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+                .then_some(rewritten_manifest)
+        } else {
+            package_json_bytes.as_deref()
+        };
         Some(run_publish_quality_gate(PublishQualityGateInput {
-            tarball: lpm_tarball.as_slice(),
-            detected_ecosystem: &detected_ecosystem,
+            collector,
+            manifest: lpm_manifest,
             swift_manifest: swift_manifest.as_ref(),
             min_score,
             json_output,
@@ -2997,6 +3045,40 @@ mod npm_compatible_publish_endpoint_tests {
         .expect("custom registries must resolve an npm-compatible endpoint");
 
         assert_eq!(endpoint.registry_url, registry);
+    }
+
+    #[tokio::test]
+    async fn preflight_permits_allow_lightweight_probes_while_one_heavy_metadata_is_held() {
+        let permits = super::ReleasePreflightPermits::new(4, 1);
+
+        let heavy = permits.acquire_heavy_metadata().await.unwrap();
+        let light_1 = permits.acquire_light().await.unwrap();
+        let light_2 = permits.acquire_light().await.unwrap();
+        let light_3 = permits.acquire_light().await.unwrap();
+
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                permits.acquire_light(),
+            )
+            .await
+            .is_err(),
+            "fifth concurrent request must wait on the request semaphore"
+        );
+        drop(light_3);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                permits.acquire_heavy_metadata(),
+            )
+            .await
+            .is_err(),
+            "second heavy metadata fetch must wait while one heavy permit is held"
+        );
+
+        drop((light_1, light_2, heavy));
+        let next_heavy = permits.acquire_heavy_metadata().await.unwrap();
+        drop(next_heavy);
     }
 }
 

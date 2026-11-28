@@ -1449,7 +1449,7 @@ async fn release_publish_refreshes_workspace_once_after_remote_preflight() {
         String::from_utf8_lossy(&output.stderr),
     );
     let discoveries = std::fs::read_to_string(marker).expect("read workspace discovery marker");
-    assert_eq!(discoveries.lines().count(), 3);
+    assert_eq!(discoveries.lines().count(), 2);
 }
 
 #[tokio::test]

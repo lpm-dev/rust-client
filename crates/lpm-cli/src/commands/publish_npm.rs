@@ -36,8 +36,107 @@ struct NpmPublishVersionSummary {
     name: Option<String>,
     #[serde(default)]
     version: Option<String>,
-    #[serde(default)]
-    deprecated: Option<serde_json::Value>,
+}
+
+/// Zero-allocation summary for non-requested versions in a packument: only
+/// checks whether `"deprecated"` is a JSON string and skips every other field.
+struct NpmNonRequestedVersionSummary {
+    is_deprecated: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for NpmNonRequestedVersionSummary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SummaryVisitor;
+
+        impl<'de> Visitor<'de> for SummaryVisitor {
+            type Value = NpmNonRequestedVersionSummary;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an npm version summary object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut is_deprecated = false;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key.as_ref() == "deprecated" {
+                        is_deprecated = map.next_value::<IsJsonString>()?.0;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(NpmNonRequestedVersionSummary { is_deprecated })
+            }
+        }
+
+        deserializer.deserialize_map(SummaryVisitor)
+    }
+}
+
+struct IsJsonString(bool);
+
+impl<'de> serde::Deserialize<'de> for IsJsonString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct JsonStringVisitor;
+
+        impl<'de> Visitor<'de> for JsonStringVisitor {
+            type Value = IsJsonString;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(IsJsonString(true))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(IsJsonString(false))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(IsJsonString(false))
+            }
+        }
+
+        deserializer.deserialize_any(JsonStringVisitor)
+    }
 }
 
 struct NpmPublishPackumentEvaluation {
@@ -150,9 +249,9 @@ impl<'de> Visitor<'de> for NpmPublishVersionsVisitor<'_> {
     {
         let mut requested_version = None;
         let mut highest_stable_version = None;
-        while let Some(published_version) = map.next_key::<String>()? {
-            let summary = map.next_value::<Option<NpmPublishVersionSummary>>()?;
-            if published_version == self.requested_version {
+        while let Some(published_version) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            if published_version.as_ref() == self.requested_version {
+                let summary = map.next_value::<Option<NpmPublishVersionSummary>>()?;
                 if requested_version.is_some() {
                     return Err(serde::de::Error::custom(format!(
                         "duplicate npm version entry {published_version}"
@@ -161,14 +260,11 @@ impl<'de> Visitor<'de> for NpmPublishVersionsVisitor<'_> {
                 requested_version = Some(summary);
                 continue;
             }
-            let is_deprecated = summary
-                .as_ref()
-                .and_then(|data| data.deprecated.as_ref())
-                .is_some_and(serde_json::Value::is_string);
-            if is_deprecated {
+            let summary = map.next_value::<Option<NpmNonRequestedVersionSummary>>()?;
+            if summary.is_some_and(|data| data.is_deprecated) {
                 continue;
             }
-            let Ok(version) = lpm_semver::Version::parse(&published_version) else {
+            let Ok(version) = lpm_semver::Version::parse(published_version.as_ref()) else {
                 continue;
             };
             if version.is_prerelease() {
@@ -2026,6 +2122,43 @@ mod tests {
         assert!(
             !direct_err.contains(token_secret),
             "token leaked: {direct_err}"
+        );
+    }
+
+    #[test]
+    fn packument_preflight_parser_handles_non_requested_deprecations_without_losing_requested_summary()
+    {
+        let packument = serde_json::json!({
+            "name": "sample-pkg",
+            "versions": {
+                "1.0.0": { "name": "sample-pkg", "version": "1.0.0", "deprecated": false },
+                "2.0.0": { "name": "sample-pkg", "version": "2.0.0", "deprecated": "use 1.x" },
+                "2.1.0-alpha.1": { "name": "sample-pkg", "version": "2.1.0-alpha.1" },
+                "1.5.0": { "name": "sample-pkg", "version": "1.5.0", "dist": { "tarball": "https://example.test/t.tgz" } }
+            }
+        });
+        let bytes = serde_json::to_vec(&packument).unwrap();
+        let mut de = serde_json::Deserializer::from_slice(&bytes);
+        let parsed = NpmPublishPackumentSeed {
+            requested_version: "1.5.0",
+        }
+        .deserialize(&mut de)
+        .expect("parse packument");
+
+        assert_eq!(parsed.name, "sample-pkg");
+        let requested = parsed
+            .requested_version
+            .expect("requested version present")
+            .expect("requested version non-null");
+        assert_eq!(requested.name.as_deref(), Some("sample-pkg"));
+        assert_eq!(requested.version.as_deref(), Some("1.5.0"));
+        assert_eq!(
+            parsed
+                .highest_stable_version
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("1.0.0")
         );
     }
 }

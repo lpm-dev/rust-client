@@ -139,19 +139,29 @@ async fn publish_current_project_locked(
         options.json_output,
         options.allow_secrets,
     )?;
-    let staged_tarball = match &rewritten_tarball {
-        Some(tarball) => std::sync::Arc::new(tarball.read_data()?),
-        None => std::sync::Arc::clone(&prepared.tarball_data),
+    let mut collector = prepared.quality_collector.take().ok_or_else(|| {
+        LpmError::Registry("stage artifact was prepared without quality collection".into())
+    })?;
+    let staged_manifest = if let Some(tarball) = &rewritten_tarball {
+        let rewritten_manifest = tarball.package_json_content.as_deref().ok_or_else(|| {
+            LpmError::Registry(format!(
+                "missing rewritten package.json for renamed package {npm_name}"
+            ))
+        })?;
+        collector.replace_manifest_size(rewritten_manifest.len() as u64);
+        (rewritten_manifest.len() as u64 <= lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            .then_some(rewritten_manifest)
+    } else {
+        prepared.package_json_bytes.as_deref()
     };
     let quality = publish::run_publish_quality_gate(publish::PublishQualityGateInput {
-        tarball: staged_tarball.as_slice(),
-        detected_ecosystem: &prepared.detected_ecosystem,
+        collector,
+        manifest: staged_manifest,
         swift_manifest: prepared.swift_manifest.as_ref(),
         min_score: options.min_score,
         json_output: options.json_output,
         check_only: false,
     })?;
-    drop(staged_tarball);
 
     if options.dry_run {
         let json = serde_json::json!({

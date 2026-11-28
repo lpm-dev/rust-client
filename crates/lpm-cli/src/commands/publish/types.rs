@@ -438,6 +438,8 @@ pub(crate) struct PublishProject {
     pub(crate) lpm_config: Option<serde_json::Value>,
     pub(crate) detected_ecosystem: String,
     pub(crate) swift_manifest: Option<serde_json::Value>,
+    pub(crate) quality_collector: Option<lpm_security::quality::QualityCollector>,
+    pub(crate) package_json_bytes: Option<Vec<u8>>,
 }
 
 pub(crate) struct PublishControl {
@@ -471,9 +473,10 @@ pub(crate) struct NpmTargetArtifact {
 }
 
 pub(crate) struct PublishQualityGateInput<'a> {
-    /// The gzipped tarball LPM.dev Registry receives.
-    pub(crate) tarball: &'a [u8],
-    pub(crate) detected_ecosystem: &'a str,
+    /// Pre-collected archive quality data built during the single tarball
+    /// packing pass, scored with the exact `package.json` LPM.dev Registry receives.
+    pub(crate) collector: lpm_security::quality::QualityCollector,
+    pub(crate) manifest: Option<&'a [u8]>,
     pub(crate) swift_manifest: Option<&'a serde_json::Value>,
     pub(crate) min_score: Option<u32>,
     pub(crate) json_output: bool,

@@ -630,6 +630,14 @@ fn prepare_publish_project_from_manifest_with_hook(
             .verify_dependencies()
             .map_err(|error| LpmError::Registry(error.to_string()))?;
     }
+    let lpm_config = lpm_config_content
+        .as_deref()
+        .map(parse_validated_lpm_config_metadata)
+        .transpose()?;
+    let explicit_ecosystem = lpm_config
+        .as_ref()
+        .and_then(|config| config.get("ecosystem"))
+        .and_then(serde_json::Value::as_str);
     let prepared_tarball = publish_common::prepare_tarball_from_source_root(
         &pkg_json,
         publish_common::TarballOptions {
@@ -639,6 +647,8 @@ fn prepare_publish_project_from_manifest_with_hook(
             content_overrides: &content_overrides,
             excluded_paths: &excluded_paths,
             validated_authored_skills: &validated_skill_overrides,
+            collect_quality: true,
+            explicit_ecosystem,
         },
         &package_json_parent,
         &project_root,
@@ -653,11 +663,6 @@ fn prepare_publish_project_from_manifest_with_hook(
     let tarball_size = tarball_data.len();
     let readme = prepared_tarball.readme;
     validate_publish_tarball_size(tarball_size)?;
-
-    let lpm_config = lpm_config_content
-        .as_deref()
-        .map(parse_validated_lpm_config_metadata)
-        .transpose()?;
 
     let (detected_ecosystem, swift_manifest) =
         detect_publish_ecosystem(&tarball_data, &prepared_tarball.files, lpm_config.as_ref())?;
@@ -683,6 +688,8 @@ fn prepare_publish_project_from_manifest_with_hook(
         lpm_config,
         detected_ecosystem,
         swift_manifest,
+        quality_collector: prepared_tarball.quality_collector,
+        package_json_bytes: prepared_tarball.package_json_bytes,
     })
 }
 
@@ -946,7 +953,7 @@ fn dump_swift_manifest_from_publish_artifact_with_command(
     let snapshot = tempfile::tempdir().map_err(LpmError::Io)?;
     let package_root = snapshot.path().join("package");
     std::fs::create_dir(&package_root).map_err(LpmError::Io)?;
-    let decoder = flate2::read::GzDecoder::new(tarball_data);
+    let decoder = std::io::BufReader::with_capacity(64 * 1024, flate2::read::GzDecoder::new(tarball_data));
     let archive_limits = lpm_extractor::TarArchiveLimits {
         max_entry_bytes: publish_common::MAX_UNCOMPRESSED_TARBALL_BYTES,
         max_path_depth: publish_common::MAX_PUBLISH_ARCHIVE_PATH_DEPTH,
@@ -988,13 +995,14 @@ fn dump_swift_manifest_from_publish_artifact_with_command(
         if let Some(parent) = output.parent() {
             std::fs::create_dir_all(parent).map_err(LpmError::Io)?;
         }
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(output)
             .map_err(LpmError::Io)?;
-        std::io::copy(&mut entry, &mut file).map_err(LpmError::Io)?;
-        file.flush().map_err(LpmError::Io)?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        std::io::copy(&mut entry, &mut writer).map_err(LpmError::Io)?;
+        writer.flush().map_err(LpmError::Io)?;
         Ok(std::ops::ControlFlow::<()>::Continue(()))
     })
     .map_err(swift_inspection_error)?;

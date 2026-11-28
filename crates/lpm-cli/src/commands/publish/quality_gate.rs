@@ -6,7 +6,6 @@
 use super::types::PublishQualityGateInput;
 use crate::install_ui;
 use lpm_common::LpmError;
-use lpm_security::behavioral::release::analyze_release_quality;
 use lpm_security::quality::{
     Category, CheckResult, CheckSpec, CheckStatus, Decider, QualityEcosystem, QualityReport, spec,
 };
@@ -14,8 +13,9 @@ use lpm_security::quality::{
 pub(crate) fn run_publish_quality_gate(
     input: PublishQualityGateInput<'_>,
 ) -> Result<QualityReport, LpmError> {
-    let ecosystem = quality_ecosystem(input.detected_ecosystem);
-    let report = analyze_release_quality(input.tarball, ecosystem, input.swift_manifest)?;
+    let report = input
+        .collector
+        .finish(input.manifest, input.swift_manifest);
     if !input.json_output {
         if input.check_only {
             print_quality_checks(&report);
@@ -27,13 +27,6 @@ pub(crate) fn run_publish_quality_gate(
         enforce_minimum_score(&report, minimum)?;
     }
     Ok(report)
-}
-
-fn quality_ecosystem(detected: &str) -> QualityEcosystem {
-    match detected {
-        "swift" => QualityEcosystem::Swift,
-        _ => QualityEcosystem::Js,
-    }
 }
 
 /// The archive points as a share of the points the archive checks are
