@@ -3946,7 +3946,7 @@ mod tests {
     #[test]
     fn sanitize_entry_path_rejects_characters_windows_forbids() {
         for path in [
-            "package/lib/a:b.js",
+            "package/lib/name:stream.js",
             "package/docs/what?.md",
             "package/lib/tab\tname.js",
         ] {
