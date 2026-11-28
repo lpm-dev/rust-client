@@ -18,6 +18,12 @@ pub(super) enum MetadataCommandCachePolicy {
 }
 pub(super) type MetadataCommandCachePolicies =
     Arc<std::sync::Mutex<HashMap<String, MetadataCommandCachePolicy>>>;
+pub(super) struct CachedRegistrySigningKeys {
+    pub(super) keys: Arc<[RegistrySigningKey]>,
+    pub(super) from_disk_cache: bool,
+}
+pub(super) type RegistrySigningKeysCache =
+    Arc<std::sync::RwLock<HashMap<String, CachedRegistrySigningKeys>>>;
 pub(super) const MAX_NPMRC_TLS_CLIENT_SETS: usize = 64;
 const HTTP_CLIENTS_PER_TLS_SET: u64 = 3;
 
@@ -630,8 +636,7 @@ pub struct RegistryClient {
     pub(super) package_read_recovery: Arc<tokio::sync::Mutex<bool>>,
     /// Process-local cache for registry package-signing keys, keyed by
     /// registry URL plus auth/mTLS principal.
-    pub(super) registry_signing_keys_cache:
-        Arc<tokio::sync::Mutex<HashMap<String, Vec<RegistrySigningKey>>>>,
+    pub(super) registry_signing_keys_cache: RegistrySigningKeysCache,
     /// Precomputed ASCII-serialized origin of `base_url`.
     /// Avoids re-parsing + re-allocating on every `is_configured_origin` call.
     pub(super) base_url_origin: String,

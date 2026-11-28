@@ -101,15 +101,84 @@ where
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(from = "RawKey")]
 struct Key {
+    parsed: Option<ParsedTufKey>,
+}
+
+#[derive(Deserialize)]
+struct RawKey {
     keytype: String,
     scheme: String,
     keyval: KeyValue,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 struct KeyValue {
     public: String,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedTufKey {
+    identity: Vec<u8>,
+    verifying_key: TufVerifyingKey,
+}
+
+#[derive(Debug, Clone)]
+enum TufVerifyingKey {
+    P256(p256::ecdsa::VerifyingKey),
+    P384(p384::ecdsa::VerifyingKey),
+    Ed25519(ed25519_dalek::VerifyingKey),
+}
+
+impl From<RawKey> for Key {
+    fn from(raw: RawKey) -> Self {
+        Self {
+            parsed: parse_tuf_key(&raw.keytype, &raw.scheme, &raw.keyval.public),
+        }
+    }
+}
+
+fn parse_tuf_key(keytype: &str, scheme: &str, public: &str) -> Option<ParsedTufKey> {
+    use p256::pkcs8::{DecodePublicKey, EncodePublicKey};
+
+    match (keytype, scheme) {
+        ("ecdsa" | "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256") => {
+            let key = p256::ecdsa::VerifyingKey::from_public_key_pem(public).ok()?;
+            let der = key.to_public_key_der().ok()?;
+            let mut identity = Vec::with_capacity(der.as_bytes().len() + 1);
+            identity.push(b'1');
+            identity.extend_from_slice(der.as_bytes());
+            Some(ParsedTufKey {
+                identity,
+                verifying_key: TufVerifyingKey::P256(key),
+            })
+        }
+        ("ecdsa" | "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384") => {
+            let key = p384::ecdsa::VerifyingKey::from_public_key_pem(public).ok()?;
+            let der = key.to_public_key_der().ok()?;
+            let mut identity = Vec::with_capacity(der.as_bytes().len() + 1);
+            identity.push(b'3');
+            identity.extend_from_slice(der.as_bytes());
+            Some(ParsedTufKey {
+                identity,
+                verifying_key: TufVerifyingKey::P384(key),
+            })
+        }
+        ("ed25519", "ed25519") => {
+            let bytes = hex::decode(public).ok()?;
+            let raw: [u8; 32] = bytes.as_slice().try_into().ok()?;
+            let key = ed25519_dalek::VerifyingKey::from_bytes(&raw).ok()?;
+            let mut identity = Vec::with_capacity(bytes.len() + 1);
+            identity.push(b'e');
+            identity.extend_from_slice(&bytes);
+            Some(ParsedTufKey {
+                identity,
+                verifying_key: TufVerifyingKey::Ed25519(key),
+            })
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -206,7 +275,9 @@ impl<T: Role> Signed<T> {
                 detail: format!("the {} role has a threshold of 0", T::NAME),
             });
         }
-        let mut counted: Vec<Vec<u8>> = Vec::with_capacity(role.keyids.len());
+        let mut counted: Vec<&[u8]> = Vec::with_capacity(role.keyids.len());
+        let mut sha256_digest: Option<[u8; 32]> = None;
+        let mut sha384_digest: Option<[u8; 48]> = None;
         for keyid in &role.keyids {
             let Some(key) = delegator.keys.get(keyid) else {
                 continue;
@@ -221,7 +292,14 @@ impl<T: Role> Signed<T> {
                 .signatures
                 .iter()
                 .filter(|signature| &signature.keyid == keyid)
-                .any(|signature| key.verifies(&self.canonical, &signature.sig));
+                .any(|signature| {
+                    key.verifies(
+                        &self.canonical,
+                        &mut sha256_digest,
+                        &mut sha384_digest,
+                        &signature.sig,
+                    )
+                });
             if signed_by_key {
                 counted.push(identity);
             }
@@ -273,9 +351,9 @@ impl Root {
         self.role_keys(role) != other.role_keys(role)
     }
 
-    fn role_keys(&self, role: &str) -> Option<(Vec<Vec<u8>>, u32)> {
+    fn role_keys(&self, role: &str) -> Option<(Vec<&[u8]>, u32)> {
         self.roles.get(role).map(|keys| {
-            let mut identities: Vec<Vec<u8>> = keys
+            let mut identities: Vec<&[u8]> = keys
                 .keyids
                 .iter()
                 .filter_map(|keyid| self.keys.get(keyid))
@@ -292,32 +370,8 @@ impl Key {
     /// The key itself, independent of how the metadata encodes it: the
     /// scheme and the DER public key or raw Ed25519 bytes. `None` for a key
     /// this client can't use.
-    fn identity(&self) -> Option<Vec<u8>> {
-        use p256::pkcs8::{DecodePublicKey, EncodePublicKey};
-        let (tag, bytes) = match (self.keytype.as_str(), self.scheme.as_str()) {
-            ("ecdsa" | "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256") => (
-                b'1',
-                p256::ecdsa::VerifyingKey::from_public_key_pem(&self.keyval.public)
-                    .ok()?
-                    .to_public_key_der()
-                    .ok()?
-                    .into_vec(),
-            ),
-            ("ecdsa" | "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384") => (
-                b'3',
-                p384::ecdsa::VerifyingKey::from_public_key_pem(&self.keyval.public)
-                    .ok()?
-                    .to_public_key_der()
-                    .ok()?
-                    .into_vec(),
-            ),
-            ("ed25519", "ed25519") => (b'e', hex::decode(&self.keyval.public).ok()?),
-            _ => return None,
-        };
-        let mut identity = Vec::with_capacity(bytes.len() + 1);
-        identity.push(tag);
-        identity.extend_from_slice(&bytes);
-        Some(identity)
+    fn identity(&self) -> Option<&[u8]> {
+        self.parsed.as_ref().map(|key| key.identity.as_slice())
     }
 
     /// Whether `signature_hex` is this key's signature over `message`.
@@ -325,64 +379,46 @@ impl Key {
     /// Supports the key types securesystemslib signs TUF metadata with;
     /// a key of any other type never verifies, so it can't count toward a
     /// threshold.
-    fn verifies(&self, message: &[u8], signature_hex: &str) -> bool {
+    fn verifies(
+        &self,
+        message: &[u8],
+        sha256_digest: &mut Option<[u8; 32]>,
+        sha384_digest: &mut Option<[u8; 48]>,
+        signature_hex: &str,
+    ) -> bool {
+        use ecdsa::signature::hazmat::PrehashVerifier;
+
+        let Some(parsed) = self.parsed.as_ref() else {
+            return false;
+        };
         let Ok(signature) = hex::decode(signature_hex) else {
             return false;
         };
-        match (self.keytype.as_str(), self.scheme.as_str()) {
-            ("ecdsa" | "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256") => {
-                verify_p256(&self.keyval.public, message, &signature)
+        match &parsed.verifying_key {
+            TufVerifyingKey::P256(key) => {
+                let Ok(signature) = p256::ecdsa::Signature::from_der(&signature) else {
+                    return false;
+                };
+                let digest = sha256_digest.get_or_insert_with(|| Sha256::digest(message).into());
+                key.verify_prehash(digest, &signature).is_ok()
             }
-            ("ecdsa" | "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384") => {
-                verify_p384(&self.keyval.public, message, &signature)
+            TufVerifyingKey::P384(key) => {
+                let Ok(signature) = p384::ecdsa::Signature::from_der(&signature) else {
+                    return false;
+                };
+                let digest =
+                    sha384_digest.get_or_insert_with(|| sha2::Sha384::digest(message).into());
+                key.verify_prehash(digest, &signature).is_ok()
             }
-            ("ed25519", "ed25519") => verify_ed25519(&self.keyval.public, message, &signature),
-            _ => false,
+            TufVerifyingKey::Ed25519(key) => {
+                let Ok(signature) = <[u8; 64]>::try_from(signature.as_slice()) else {
+                    return false;
+                };
+                key.verify_strict(message, &ed25519_dalek::Signature::from_bytes(&signature))
+                    .is_ok()
+            }
         }
     }
-}
-
-fn verify_p256(public_pem: &str, message: &[u8], signature_der: &[u8]) -> bool {
-    use ecdsa::signature::hazmat::PrehashVerifier;
-    use p256::pkcs8::DecodePublicKey;
-    let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_pem(public_pem) else {
-        return false;
-    };
-    let Ok(signature) = p256::ecdsa::Signature::from_der(signature_der) else {
-        return false;
-    };
-    key.verify_prehash(&Sha256::digest(message), &signature)
-        .is_ok()
-}
-
-fn verify_p384(public_pem: &str, message: &[u8], signature_der: &[u8]) -> bool {
-    use ecdsa::signature::hazmat::PrehashVerifier;
-    use p384::pkcs8::DecodePublicKey;
-    let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_pem(public_pem) else {
-        return false;
-    };
-    let Ok(signature) = p384::ecdsa::Signature::from_der(signature_der) else {
-        return false;
-    };
-    key.verify_prehash(&sha2::Sha384::digest(message), &signature)
-        .is_ok()
-}
-
-fn verify_ed25519(public_hex: &str, message: &[u8], signature: &[u8]) -> bool {
-    let Ok(public) = hex::decode(public_hex) else {
-        return false;
-    };
-    let (Ok(public), Ok(signature)) = (
-        <[u8; 32]>::try_from(public.as_slice()),
-        <[u8; 64]>::try_from(signature),
-    ) else {
-        return false;
-    };
-    let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&public) else {
-        return false;
-    };
-    key.verify_strict(message, &ed25519_dalek::Signature::from_bytes(&signature))
-        .is_ok()
 }
 
 /// Check `bytes` against a recorded length and set of hashes.

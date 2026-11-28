@@ -852,7 +852,11 @@ async fn registry_signing_keys_for_route_falls_back_to_npm_keys_on_custom_endpoi
         .mount(&npm_registry)
         .await;
 
-    let client = Arc::new(RegistryClient::new().with_npm_registry_url(npm_registry.uri()));
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_npm_registry_url(npm_registry.uri())
+            .with_cache_dir(None),
+    );
     let route = UpstreamRoute::Custom {
         target: lpm_registry::RegistryTarget {
             base_url: Arc::from(custom_registry.uri()),
@@ -906,7 +910,11 @@ async fn registry_signing_keys_for_route_preserves_custom_error_when_npm_keys_do
         .mount(&npm_registry)
         .await;
 
-    let client = Arc::new(RegistryClient::new().with_npm_registry_url(npm_registry.uri()));
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_npm_registry_url(npm_registry.uri())
+            .with_cache_dir(None),
+    );
     let route = UpstreamRoute::Custom {
         target: lpm_registry::RegistryTarget {
             base_url: Arc::from(custom_registry.uri()),

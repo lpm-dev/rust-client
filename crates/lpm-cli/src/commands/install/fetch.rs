@@ -1904,7 +1904,221 @@ pub(super) async fn run_online_fetch_phase(
                 HashSet::new()
             };
 
-            for p in &packages {
+            // On fresh resolution, pre-fetch and verify unique eligible
+            // provenance bundles concurrently so network latency and Sigstore
+            // verification run in parallel across packages while keeping
+            // warnings, map inserts, drift reports, and error precedence
+            // strictly in `packages` order.
+            enum FreshProvenanceOutcome {
+                Skipped(lpm_common::ProvenanceStatus),
+                Verified(lpm_lockfile::LockedProvenance),
+                Absent,
+                TransportDegraded,
+                VerificationRejected(String),
+                OtherError(Option<LpmError>),
+            }
+
+            #[derive(Hash, PartialEq, Eq)]
+            struct FreshProvenanceJobKey {
+                is_lpm: bool,
+                registry_url: String,
+                name: String,
+                version: String,
+                integrity: Option<String>,
+                skip_verify: bool,
+            }
+
+            let mut fresh_job_indices: Vec<Option<usize>> = Vec::new();
+            let mut fresh_outcomes: Vec<FreshProvenanceOutcome> = Vec::new();
+            if !used_lockfile {
+                use futures::StreamExt as _;
+
+                let http = http.as_ref().ok_or_else(|| {
+                    LpmError::Network(
+                        "provenance HTTP client unavailable during fresh resolution".to_string(),
+                    )
+                })?;
+                let mut job_lookup: HashMap<FreshProvenanceJobKey, usize> =
+                    HashMap::with_capacity(packages.len());
+                let mut jobs: Vec<(usize, FreshProvenanceJobKey)> =
+                    Vec::with_capacity(packages.len());
+                fresh_job_indices.resize(packages.len(), None);
+
+                for (pkg_idx, p) in packages.iter().enumerate() {
+                    if !install_package_is_registry_source(p) {
+                        continue;
+                    }
+                    let provenance_reference = trusted.provenance_reference_for_candidate(
+                        &p.name,
+                        &p.version,
+                        p.integrity.as_deref(),
+                        None,
+                    );
+                    if provenance_reference.is_none()
+                        && !verification_scope.verifies_all()
+                        && !trust_no_downgrade
+                        && !(availability_mode.is_strict()
+                            && trusted
+                                .binding_for_artifact(
+                                    &p.name,
+                                    &p.version,
+                                    p.integrity.as_deref(),
+                                    None,
+                                )
+                                .is_some())
+                    {
+                        continue;
+                    }
+                    let drift_waived = provenance_reference
+                        .as_ref()
+                        .is_some_and(|_| drift_ignore_policy.ignores_name(&p.name));
+                    if drift_waived
+                        && !verification_scope.verifies_all()
+                        && !trust_no_downgrade
+                        && !availability_mode.is_strict()
+                    {
+                        continue;
+                    }
+                    let skip_verify = verify_policy.should_skip_verification_for(&p.name);
+                    if skip_verify
+                        && trust_no_downgrade
+                        && prior_verified_names.contains(p.name.as_str())
+                    {
+                        continue;
+                    }
+                    let registry_url =
+                        registry_source_url_for(&p.name, &route_table, arc_client.as_ref());
+                    let key = FreshProvenanceJobKey {
+                        is_lpm: p.is_lpm,
+                        registry_url,
+                        name: p.name.clone(),
+                        version: p.version.clone(),
+                        integrity: p.integrity.clone(),
+                        skip_verify,
+                    };
+                    let job_idx = match job_lookup.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let idx = jobs.len();
+                            let job = FreshProvenanceJobKey {
+                                is_lpm: p.is_lpm,
+                                registry_url: entry.key().registry_url.clone(),
+                                name: p.name.clone(),
+                                version: p.version.clone(),
+                                integrity: p.integrity.clone(),
+                                skip_verify,
+                            };
+                            entry.insert(idx);
+                            jobs.push((idx, job));
+                            idx
+                        }
+                    };
+                    fresh_job_indices[pkg_idx] = Some(job_idx);
+                }
+                drop(job_lookup);
+
+                if !jobs.is_empty() {
+                    const INSTALL_PROVENANCE_CONCURRENCY: usize = 16;
+                    let cache_root_ref = &cache_root;
+                    let route_table_ref = &route_table;
+                    let arc_client_ref = &arc_client;
+                    let timings_ref = provenance_timings.as_ref();
+                    let enforce_mode = verify_policy.enforce;
+                    let total_jobs = jobs.len();
+                    let mut indexed_results: Vec<(usize, FreshProvenanceOutcome)> =
+                        futures::stream::iter(jobs.into_iter().map(|(job_idx, job)| async move {
+                            let attestation_ref = if job.is_lpm {
+                                match lpm_common::PackageName::parse(&job.name) {
+                                    Ok(pkg_name) => lpm_registry::timing::with_metadata_purpose(
+                                        lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
+                                        arc_client_ref.get_package_metadata(&pkg_name),
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(|meta| {
+                                        meta.versions
+                                            .get(&job.version)
+                                            .and_then(|v| v.dist.as_ref())
+                                            .and_then(|d| d.attestations.clone())
+                                    }),
+                                    Err(_) => None,
+                                }
+                            } else {
+                                let route = route_table_ref.route_for_package(&job.name);
+                                lpm_registry::timing::with_metadata_purpose(
+                                    lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
+                                    arc_client_ref.get_npm_metadata_routed(&job.name, route),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|meta| {
+                                    meta.versions
+                                        .get(&job.version)
+                                        .and_then(|v| v.dist.as_ref())
+                                        .and_then(|d| d.attestations.clone())
+                                })
+                            };
+
+                            let outcome = if job.skip_verify {
+                                let raw = crate::provenance_fetch::fetch_unverified_snapshot(
+                                    http,
+                                    &job.registry_url,
+                                    &job.name,
+                                    &job.version,
+                                    attestation_ref.as_ref(),
+                                )
+                                .await;
+                                let status =
+                                    crate::provenance_fetch::relabel_skip_status_for_enforce_mode(
+                                        raw,
+                                        enforce_mode,
+                                    );
+                                FreshProvenanceOutcome::Skipped(status)
+                            } else {
+                                match crate::provenance_fetch::fetch_provenance_evidence(
+                                    http,
+                                    cache_root_ref,
+                                    crate::provenance_fetch::ProvenanceFetchRequest::new(
+                                        &job.registry_url,
+                                        &job.name,
+                                        &job.version,
+                                        job.integrity.as_deref(),
+                                        attestation_ref.as_ref(),
+                                    ),
+                                    timings_ref,
+                                )
+                                .await
+                                {
+                                    Ok(crate::provenance_fetch::ProvenanceFetch::Verified(
+                                        evidence,
+                                    )) => FreshProvenanceOutcome::Verified(evidence),
+                                    Ok(crate::provenance_fetch::ProvenanceFetch::Absent) => {
+                                        FreshProvenanceOutcome::Absent
+                                    }
+                                    Ok(
+                                        crate::provenance_fetch::ProvenanceFetch::TransportDegraded,
+                                    ) => FreshProvenanceOutcome::TransportDegraded,
+                                    Err(lpm_common::LpmError::ProvenanceVerification(reason)) => {
+                                        FreshProvenanceOutcome::VerificationRejected(reason)
+                                    }
+                                    Err(other) => FreshProvenanceOutcome::OtherError(Some(other)),
+                                }
+                            };
+                            (job_idx, outcome)
+                        }))
+                        .buffer_unordered(INSTALL_PROVENANCE_CONCURRENCY)
+                        .collect()
+                        .await;
+                    indexed_results.sort_unstable_by_key(|(idx, _)| *idx);
+                    debug_assert_eq!(indexed_results.len(), total_jobs);
+                    fresh_outcomes = indexed_results
+                        .into_iter()
+                        .map(|(_, outcome)| outcome)
+                        .collect();
+                }
+            }
+
+            for (pkg_idx, p) in packages.iter().enumerate() {
                 let prior_verified = prior_verified_names.contains(p.name.as_str());
                 if !install_package_is_registry_source(p) {
                     if trust_no_downgrade && prior_verified && !used_lockfile {
@@ -1995,231 +2209,134 @@ pub(super) async fn run_online_fetch_phase(
                         lpm_common::ProvenanceStatus::Verified(snapshot.clone()),
                     );
                     Some(snapshot)
-                } else {
-                    let http = http.as_ref().ok_or_else(|| {
-                        LpmError::Network(
-                            "provenance HTTP client unavailable during fresh resolution"
-                                .to_string(),
-                        )
-                    })?;
-                    let registry_url =
-                        registry_source_url_for(&p.name, &route_table, arc_client.as_ref());
-
-                    // Extract the candidate version's attestation ref
-                    // from the resolver's TTL cache (same pattern as the
-                    // cooldown gate above).
-                    let attestation_ref = if p.is_lpm {
-                        match lpm_common::PackageName::parse(&p.name) {
-                            Ok(pkg_name) => lpm_registry::timing::with_metadata_purpose(
-                                lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
-                                arc_client.get_package_metadata(&pkg_name),
-                            )
-                            .await
-                            .ok()
-                            .and_then(|meta| {
-                                meta.versions
-                                    .get(&p.version)
-                                    .and_then(|v| v.dist.as_ref())
-                                    .and_then(|d| d.attestations.clone())
-                            }),
-                            Err(_) => None,
-                        }
-                    } else {
-                        let route = route_table.route_for_package(&p.name);
-                        lpm_registry::timing::with_metadata_purpose(
-                            lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
-                            arc_client.get_npm_metadata_routed(&p.name, route),
-                        )
-                        .await
-                        .ok()
-                        .and_then(|meta| {
-                            meta.versions
-                                .get(&p.version)
-                                .and_then(|v| v.dist.as_ref())
-                                .and_then(|d| d.attestations.clone())
-                        })
-                    };
-
-                    if verify_policy.should_skip_verification_for(&p.name) {
-                        if trust_no_downgrade && prior_verified {
-                            return Err(provenance_downgrade_error(
-                                &p.name,
-                                &p.version,
-                                "verification is disabled or explicitly skipped for this version",
-                            ));
-                        }
-                        let raw = crate::provenance_fetch::fetch_unverified_snapshot(
-                            http,
-                            &registry_url,
+                } else if verify_policy.should_skip_verification_for(&p.name) {
+                    if trust_no_downgrade && prior_verified {
+                        return Err(provenance_downgrade_error(
                             &p.name,
                             &p.version,
-                            attestation_ref.as_ref(),
-                        )
-                        .await;
-                        // Re-label `Unverified` → `Disabled` when fleet-
-                        // wide `EnforceMode::Off` was the trigger, so the
-                        // JSON envelope distinguishes wholesale opt-out
-                        // (`"disabled"`) from per-package CLI carve-out
-                        // (`"skipped"`). Logic shared with the batch
-                        // caller in `provenance_fetch.rs` so the two
-                        // sites cannot drift on the labeling rule.
-                        let status = crate::provenance_fetch::relabel_skip_status_for_enforce_mode(
-                            raw,
-                            verify_policy.enforce,
-                        );
-                        // Record for the install --json envelope
-                        // before consuming for the drift gate.
-                        install_provenance_status_map
-                            .insert((p.name.clone(), p.version.clone()), status.clone());
-                        // Projection: `Unverified(snap)` / `Disabled(snap)`
-                        // → Some(snap), `Absent` → Some(present:false),
-                        // `TransportDegraded` → None. `VerificationRejected`
-                        // is unreachable on the skip path (the verifier
-                        // didn't run).
-                        status.into_snapshot_for_binding(&p.name, &p.version)?
-                    } else {
-                        let raw = crate::provenance_fetch::fetch_provenance_evidence(
-                            http,
-                            &cache_root,
-                            crate::provenance_fetch::ProvenanceFetchRequest::new(
-                                &registry_url,
+                            "verification is disabled or explicitly skipped for this version",
+                        ));
+                    }
+                    let job_idx = fresh_job_indices[pkg_idx]
+                        .expect("eligible fresh provenance package has scheduled job");
+                    let status = match &fresh_outcomes[job_idx] {
+                        FreshProvenanceOutcome::Skipped(status) => status.clone(),
+                        _ => unreachable!("skip job always produces skipped outcome"),
+                    };
+                    install_provenance_status_map
+                        .insert((p.name.clone(), p.version.clone()), status.clone());
+                    status.into_snapshot_for_binding(&p.name, &p.version)?
+                } else {
+                    let job_idx = fresh_job_indices[pkg_idx]
+                        .expect("eligible fresh provenance package has scheduled job");
+                    let (snapshot_for_drift, status_for_map) = match &mut fresh_outcomes[job_idx] {
+                        FreshProvenanceOutcome::Verified(evidence) => {
+                            verified_provenance_for_lockfile
+                                .insert(provenance_lockfile_id(p)?, evidence.clone());
+                            let snap = evidence.snapshot.clone();
+                            let status = lpm_common::ProvenanceStatus::Verified(snap.clone());
+                            (Some(snap), status)
+                        }
+                        FreshProvenanceOutcome::Absent => {
+                            if trust_no_downgrade && prior_verified {
+                                return Err(provenance_downgrade_error(
+                                    &p.name,
+                                    &p.version,
+                                    "this version has no attestation",
+                                ));
+                            }
+                            availability_mode.require(
+                                &lpm_common::ProvenanceStatus::Absent,
                                 &p.name,
                                 &p.version,
-                                p.integrity.as_deref(),
-                                attestation_ref.as_ref(),
-                            ),
-                            provenance_timings.as_ref(),
-                        )
-                        .await;
-                        // Branch arms:
-                        // - `Ok(Verified(evidence))`: verified snapshot
-                        // plus artifact-bound lockfile evidence.
-                        // - `Ok(Absent)`: registry served no attestation.
-                        // - `Ok(TransportDegraded)`: drift comparator
-                        // absorbs as NoDrift unless stricter policy applies.
-                        // - `Err(ProvenanceVerification)`: policy
-                        // decision per `verify_policy.enforce`.
-                        // Warn degrades to None + loud log; Deny
-                        // propagates the typed error and `?`
-                        // refuses the install.
-                        // - `Err(other)`: infrastructure failure
-                        // (cache unwritable, etc.) — propagate
-                        // as-is so the user sees a real diagnostic,
-                        // not a silent degrade.
-                        let (snapshot_for_drift, status_for_map) = match raw {
-                            Ok(crate::provenance_fetch::ProvenanceFetch::Verified(evidence)) => {
-                                verified_provenance_for_lockfile
-                                    .insert(provenance_lockfile_id(p)?, evidence.clone());
-                                let snap = evidence.snapshot;
-                                let status = lpm_common::ProvenanceStatus::Verified(snap.clone());
-                                (Some(snap), status)
-                            }
-                            Ok(crate::provenance_fetch::ProvenanceFetch::Absent) => {
-                                if trust_no_downgrade && prior_verified {
-                                    return Err(provenance_downgrade_error(
-                                        &p.name,
-                                        &p.version,
-                                        "this version has no attestation",
-                                    ));
-                                }
-                                availability_mode.require(
-                                    &lpm_common::ProvenanceStatus::Absent,
+                            )?;
+                            (
+                                Some(lpm_workspace::ProvenanceSnapshot {
+                                    present: false,
+                                    ..Default::default()
+                                }),
+                                lpm_common::ProvenanceStatus::Absent,
+                            )
+                        }
+                        FreshProvenanceOutcome::TransportDegraded => {
+                            if trust_no_downgrade && prior_verified {
+                                return Err(provenance_downgrade_error(
                                     &p.name,
                                     &p.version,
-                                )?;
-                                (
-                                    Some(lpm_workspace::ProvenanceSnapshot {
-                                        present: false,
-                                        ..Default::default()
-                                    }),
-                                    lpm_common::ProvenanceStatus::Absent,
-                                )
+                                    "this version's attestation could not be retrieved",
+                                ));
                             }
-                            Ok(crate::provenance_fetch::ProvenanceFetch::TransportDegraded) => {
-                                if trust_no_downgrade && prior_verified {
-                                    return Err(provenance_downgrade_error(
-                                        &p.name,
-                                        &p.version,
-                                        "this version's attestation could not be retrieved",
-                                    ));
-                                }
-                                availability_mode.require(
-                                    &lpm_common::ProvenanceStatus::TransportDegraded,
+                            availability_mode.require(
+                                &lpm_common::ProvenanceStatus::TransportDegraded,
+                                &p.name,
+                                &p.version,
+                            )?;
+                            (None, lpm_common::ProvenanceStatus::TransportDegraded)
+                        }
+                        FreshProvenanceOutcome::VerificationRejected(reason) => {
+                            if trust_no_downgrade && prior_verified {
+                                return Err(provenance_downgrade_error(
                                     &p.name,
                                     &p.version,
-                                )?;
-                                (None, lpm_common::ProvenanceStatus::TransportDegraded)
+                                    &format!(
+                                        "this version's attestation failed verification: {reason}"
+                                    ),
+                                ));
                             }
-                            Err(lpm_common::LpmError::ProvenanceVerification(reason)) => {
-                                if trust_no_downgrade && prior_verified {
-                                    return Err(provenance_downgrade_error(
-                                        &p.name,
-                                        &p.version,
-                                        &format!(
-                                            "this version's attestation failed verification: {reason}"
-                                        ),
-                                    ));
+                            let status = lpm_common::ProvenanceStatus::VerificationRejected {
+                                reason: reason.clone(),
+                            };
+                            let snapshot = match verify_policy.enforce {
+                                crate::provenance_fetch::EnforceMode::Warn => {
+                                    if !json_output {
+                                        let pkg = lpm_common::sanitize_terminal_inline(&p.name);
+                                        let ver =
+                                            lpm_common::sanitize_terminal_inline(&p.version);
+                                        let reason =
+                                            lpm_common::sanitize_terminal_inline(reason);
+                                        crate::output::warn(&format!(
+                                            "provenance verification FAILED for {pkg}@{ver}: {reason}\n  \
+                                         LPM_PROVENANCE_ENFORCE=warn — install proceeds without \
+                                         verified provenance for this package. Re-run with \
+                                         LPM_PROVENANCE_ENFORCE=deny (default) to refuse, or pass \
+                                         `--unverified-provenance {pkg}` to opt out explicitly.",
+                                        ));
+                                    }
+                                    tracing::warn!(
+                                        target = "lpm::provenance",
+                                        pkg = %p.name,
+                                        version = %p.version,
+                                        reason = %reason,
+                                        enforce_mode = "warn",
+                                        "install drift gate: verifier rejected bundle \
+                                         under warn enforce-mode — degrading to NoDrift",
+                                    );
+                                    None
                                 }
-                                let status = lpm_common::ProvenanceStatus::VerificationRejected {
-                                    reason: reason.clone(),
-                                };
-                                let snapshot = match verify_policy.enforce {
-                                    crate::provenance_fetch::EnforceMode::Warn => {
-                                        if !json_output {
-                                            let pkg = lpm_common::sanitize_terminal_inline(&p.name);
-                                            let ver =
-                                                lpm_common::sanitize_terminal_inline(&p.version);
-                                            let reason =
-                                                lpm_common::sanitize_terminal_inline(&reason);
-                                            crate::output::warn(&format!(
-                                                "provenance verification FAILED for {pkg}@{ver}: {reason}\n  \
-                                             LPM_PROVENANCE_ENFORCE=warn — install proceeds without \
-                                             verified provenance for this package. Re-run with \
-                                             LPM_PROVENANCE_ENFORCE=deny (default) to refuse, or pass \
-                                             `--unverified-provenance {pkg}` to opt out explicitly.",
-                                            ));
-                                        }
-                                        tracing::warn!(
-                                            target = "lpm::provenance",
-                                            pkg = %p.name,
-                                            version = %p.version,
-                                            reason = %reason,
-                                            enforce_mode = "warn",
-                                            "install drift gate: verifier rejected bundle \
-                                             under warn enforce-mode — degrading to NoDrift",
-                                        );
-                                        None
-                                    }
-                                    // `Off` short-circuits the verifier
-                                    // upstream via `should_skip_verification_for`,
-                                    // so the verifier-rejection path is
-                                    // unreachable in `Off` mode. Defensive
-                                    // arm to keep the match exhaustive if
-                                    // a future refactor accidentally
-                                    // bypasses the skip-route — degrade
-                                    // identically to Warn so the install
-                                    // doesn't fail on a state that the
-                                    // operator already declared "fleet-wide
-                                    // off".
-                                    crate::provenance_fetch::EnforceMode::Off => None,
-                                    crate::provenance_fetch::EnforceMode::Deny => {
-                                        // Surface the status in the map before
-                                        // returning so a `--json` consumer that
-                                        // tees stderr can correlate the failure
-                                        // with the per-package envelope.
-                                        install_provenance_status_map
-                                            .insert((p.name.clone(), p.version.clone()), status);
-                                        return Err(LpmError::ProvenanceVerification(reason));
-                                    }
-                                };
-                                (snapshot, status)
-                            }
-                            Err(other) => return Err(other),
-                        };
-                        install_provenance_status_map
-                            .insert((p.name.clone(), p.version.clone()), status_for_map);
-                        snapshot_for_drift
-                    }
+                                crate::provenance_fetch::EnforceMode::Off => None,
+                                crate::provenance_fetch::EnforceMode::Deny => {
+                                    install_provenance_status_map
+                                        .insert((p.name.clone(), p.version.clone()), status);
+                                    return Err(LpmError::ProvenanceVerification(reason.clone()));
+                                }
+                            };
+                            (snapshot, status)
+                        }
+                        FreshProvenanceOutcome::OtherError(slot) => {
+                            return Err(slot.take().unwrap_or_else(|| {
+                                LpmError::Registry(format!(
+                                    "provenance fetch failed for {}@{}",
+                                    p.name, p.version
+                                ))
+                            }));
+                        }
+                        FreshProvenanceOutcome::Skipped(_) => {
+                            unreachable!("verify job cannot produce skipped outcome")
+                        }
+                    };
+                    install_provenance_status_map
+                        .insert((p.name.clone(), p.version.clone()), status_for_map);
+                    snapshot_for_drift
                 };
 
                 let Some((approved_version, reference_binding)) = provenance_reference else {

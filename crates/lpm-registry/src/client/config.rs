@@ -457,7 +457,7 @@ impl RegistryClient {
             allow_insecure: false,
             session: None,
             package_read_recovery: Arc::new(tokio::sync::Mutex::new(false)),
-            registry_signing_keys_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            registry_signing_keys_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             base_url_origin: Self::url_origin(DEFAULT_REGISTRY_URL),
             npm_registry_url_origin: Self::url_origin(NPM_REGISTRY_URL),
             worker_metadata_http3_enabled: Self::worker_metadata_http3_enabled_from_env(),

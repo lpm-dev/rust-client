@@ -233,6 +233,30 @@ async fn sigstores_current_root_is_fetched_at_most_once_an_hour() {
 }
 
 #[tokio::test]
+async fn concurrent_verifications_on_missing_key_share_single_tuf_refresh() {
+    let roles = RoleSet::new();
+    let server = sigstore_serving(&roles, EMBEDDED_TRUST_ROOT_JSON, 1).await;
+    let store = Arc::new(store_holding(
+        &roles,
+        trust_root_without_the_axios_log(),
+        1,
+        None,
+        Repository::Url(server.uri()),
+    ));
+
+    let results = futures::future::join_all((0..4).map(|_| {
+        let store = Arc::clone(&store);
+        async move { verify_axios(&store, TrustRefresh::WhenMissing).await }
+    }))
+    .await;
+
+    for result in results {
+        result.expect("every concurrent verification succeeds after shared refresh");
+    }
+    assert_eq!(timestamp_requests(&server).await, 1);
+}
+
+#[tokio::test]
 async fn a_cached_trust_root_that_no_longer_verifies_is_ignored() {
     let roles = RoleSet::new();
     let server = sigstore_serving(&roles, EMBEDDED_TRUST_ROOT_JSON, 1).await;

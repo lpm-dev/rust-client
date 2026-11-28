@@ -580,15 +580,16 @@ fn npm_provenance_from(
         crate::sigstore_verify::VerifyError,
     >,
 ) -> Result<VerifiedNpmProvenance, LpmError> {
-    use crate::sigstore_verify::extract_npm_subject_sha512;
+    use crate::sigstore_verify::extract_subject_digest_from_statement;
     match outcome {
         Ok(verified) => {
             let (subject_name, subject_sha512) =
-                extract_npm_subject_sha512(body).map_err(|error| {
-                    LpmError::ProvenanceVerification(format!(
-                        "verified bundle has invalid npm subject: {error}"
-                    ))
-                })?;
+                extract_subject_digest_from_statement(&verified.statement, "sha512", true)
+                    .map_err(|error| {
+                        LpmError::ProvenanceVerification(format!(
+                            "verified bundle has invalid npm subject: {error}"
+                        ))
+                    })?;
             if subject_name != expectation.subject_name {
                 return Err(LpmError::ProvenanceVerification(format!(
                     "attestation subject {subject_name:?} does not match package {:?}",

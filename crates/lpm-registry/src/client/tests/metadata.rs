@@ -3452,6 +3452,155 @@ async fn registry_signing_keys_are_singleflight_cached() {
 }
 
 #[tokio::test]
+async fn registry_signing_keys_persist_on_disk_and_refresh_on_key_rotation() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let initial_body = serde_json::json!({
+        "keys": [{
+            "expires": null,
+            "keyid": "SHA256:key-v1",
+            "keytype": "ecdsa-sha2-nistp256",
+            "scheme": "ecdsa-sha2-nistp256",
+            "key": "public-key-v1"
+        }]
+    });
+    Mock::given(method("GET"))
+        .and(path("/-/npm/v1/keys"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(initial_body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let server_uri = server.uri();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let first_client = RegistryClient::new()
+        .with_base_url(&server_uri)
+        .with_cache_dir(Some(cache_dir.path().to_path_buf()))
+        .with_synchronous_cache_writes(true);
+
+    let fetched = first_client
+        .get_registry_signing_keys_arc(&server_uri, None)
+        .await
+        .expect("initial signing key fetch succeeds");
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].keyid, "SHA256:key-v1");
+
+    // A fresh client sharing the disk cache hits disk without contacting the server.
+    server.reset().await;
+    let rotated_body = serde_json::json!({
+        "keys": [{
+            "expires": null,
+            "keyid": "SHA256:key-v2",
+            "keytype": "ecdsa-sha2-nistp256",
+            "scheme": "ecdsa-sha2-nistp256",
+            "key": "public-key-v2"
+        }]
+    });
+    Mock::given(method("GET"))
+        .and(path("/-/npm/v1/keys"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rotated_body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let second_client = RegistryClient::new()
+        .with_base_url(&server_uri)
+        .with_cache_dir(Some(cache_dir.path().to_path_buf()))
+        .with_synchronous_cache_writes(true);
+
+    let from_disk = second_client
+        .get_registry_signing_keys_arc(&server_uri, None)
+        .await
+        .expect("disk cache hit succeeds");
+    assert_eq!(from_disk[0].keyid, "SHA256:key-v1");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "disk cache hit must not issue an HTTP request"
+    );
+
+    // Refreshing after a keyid miss fetches the rotated key from the server once.
+    let refreshed = second_client
+        .refresh_registry_signing_keys_arc(&server_uri, None)
+        .await
+        .expect("refresh after key rotation succeeds");
+    assert_eq!(refreshed[0].keyid, "SHA256:key-v2");
+
+    // A subsequent refresh in the same process is a zero-HTTP no-op once fresh from network.
+    let again = second_client
+        .refresh_registry_signing_keys_arc(&server_uri, None)
+        .await
+        .expect("repeated refresh returns fresh network keys");
+    assert!(Arc::ptr_eq(&refreshed, &again));
+}
+
+#[tokio::test]
+async fn registry_signing_keys_for_distinct_registries_fetch_concurrently() {
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let slow_server = MockServer::start().await;
+    let fast_server = MockServer::start().await;
+    let body = serde_json::json!({
+        "keys": [{
+            "expires": null,
+            "keyid": "SHA256:key",
+            "keytype": "ecdsa-sha2-nistp256",
+            "scheme": "ecdsa-sha2-nistp256",
+            "key": "public-key"
+        }]
+    });
+    Mock::given(method("GET"))
+        .and(path("/-/npm/v1/keys"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(body.clone())
+                .set_delay(Duration::from_millis(250)),
+        )
+        .expect(1)
+        .mount(&slow_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/-/npm/v1/keys"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&fast_server)
+        .await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let client = RegistryClient::new().with_cache_dir(Some(cache_dir.path().to_path_buf()));
+    let slow_uri = slow_server.uri();
+    let fast_uri = fast_server.uri();
+
+    let started = Instant::now();
+    let slow_fut = async {
+        let keys = client
+            .get_registry_signing_keys_arc(&slow_uri, None)
+            .await
+            .expect("slow fetch succeeds");
+        (keys, started.elapsed())
+    };
+    let fast_fut = async {
+        // Yield once so slow_fut starts first and would hold any shared lock.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let keys = client
+            .get_registry_signing_keys_arc(&fast_uri, None)
+            .await
+            .expect("fast fetch succeeds");
+        (keys, started.elapsed())
+    };
+    let ((slow_keys, slow_elapsed), (fast_keys, fast_elapsed)) = tokio::join!(slow_fut, fast_fut);
+    assert_eq!(slow_keys.len(), 1);
+    assert_eq!(fast_keys.len(), 1);
+    assert!(
+        fast_elapsed < slow_elapsed,
+        "distinct registry signing-key fetch must not block behind slow server (fast={fast_elapsed:?}, slow={slow_elapsed:?})"
+    );
+}
+
+#[tokio::test]
 async fn get_npm_metadata_from_attaches_bearer_auth() {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

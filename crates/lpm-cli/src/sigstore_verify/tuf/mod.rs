@@ -168,18 +168,23 @@ impl TrustedMetadata {
     }
 }
 
-/// Run the TUF client workflow against `fetcher` and return the metadata it
-/// verified.
-///
-/// `stored` is what an earlier refresh returned. It anchors the rollback
-/// checks, and its roots spare refetching every rotation since the embedded
-/// root. Stored metadata that no longer verifies is ignored.
-pub(crate) async fn refresh<F: Fetcher>(
+/// The verified result of [`refresh_verified`]: stored metadata plus the
+/// already-verified freshness and trusted root payload, avoiding repeated
+/// verification passes by the caller.
+pub(crate) struct RefreshedMetadata {
+    pub(crate) metadata: TrustedMetadata,
+    pub(crate) freshness: Freshness,
+    pub(crate) verified: VerifiedTrustedRoot,
+}
+
+/// Run the TUF client workflow against `fetcher` and return the verified
+/// metadata together with its freshness and verified trusted-root payload.
+pub(crate) async fn refresh_verified<F: Fetcher>(
     embedded_root: &[u8],
     stored: Option<&TrustedMetadata>,
     fetcher: &F,
     now: SystemTime,
-) -> Result<TrustedMetadata, TufError> {
+) -> Result<RefreshedMetadata, TufError> {
     let embedded = Signed::<Root>::parse(embedded_root)?;
     let stored = stored.and_then(|stored| {
         follow_roots(embedded.clone(), &stored.roots)
@@ -314,13 +319,43 @@ pub(crate) async fn refresh<F: Fetcher>(
     let trusted_root = fetch_required(fetcher, &target_path, target.length).await?;
     check_trusted_root(&targets, &trusted_root)?;
 
-    Ok(TrustedMetadata {
+    let freshness = Freshness {
+        root: root.version(),
+        targets: targets.version(),
+        snapshot: snapshot.version(),
+        timestamp: timestamp.version(),
+    };
+    let trusted_root_string = into_text(trusted_root, &target_path)?;
+    let verified = VerifiedTrustedRoot {
+        bytes: trusted_root_string.as_bytes().to_vec(),
+        targets_version: targets.version(),
+    };
+    let metadata = TrustedMetadata {
         roots,
         timestamp: into_text(timestamp_text, "timestamp.json")?,
         snapshot: into_text(snapshot_text, &snapshot_path)?,
         targets: into_text(targets_text, &targets_path)?,
-        trusted_root: into_text(trusted_root, &target_path)?,
+        trusted_root: trusted_root_string,
+    };
+    Ok(RefreshedMetadata {
+        metadata,
+        freshness,
+        verified,
     })
+}
+
+/// Run the TUF client workflow against `fetcher` and return the metadata it
+/// verified.
+#[cfg(test)]
+pub(crate) async fn refresh<F: Fetcher>(
+    embedded_root: &[u8],
+    stored: Option<&TrustedMetadata>,
+    fetcher: &F,
+    now: SystemTime,
+) -> Result<TrustedMetadata, TufError> {
+    refresh_verified(embedded_root, stored, fetcher, now)
+        .await
+        .map(|refreshed| refreshed.metadata)
 }
 
 /// Timestamp and snapshot metadata from the previous refresh that still

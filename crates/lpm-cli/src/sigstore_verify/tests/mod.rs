@@ -1323,16 +1323,16 @@ fn synth_tlog_entry_with_set(
 fn rekor_key_active_around(log_id: Vec<u8>, spki_der: Vec<u8>, around_secs: i64) -> RekorKey {
     let start = Timestamp::from_unix_seconds(around_secs - 365 * 86400).unwrap();
     let end = Timestamp::from_unix_seconds(around_secs + 365 * 86400).unwrap();
-    RekorKey {
+    RekorKey::new(
         log_id,
         spki_der,
-        valid_for: ValidityWindow {
+        ValidityWindow {
             start,
             end: Some(end),
         },
-        base_url: "https://rekor.sigstore.dev".into(),
-        checkpoint_key_id: None,
-    }
+        "https://rekor.sigstore.dev".into(),
+        None,
+    )
 }
 
 #[test]
@@ -1531,16 +1531,16 @@ fn rejects_bundle_with_rekor_key_outside_validity_at_integrated_time() {
     let log_id_hex = hex::encode(&log_id_bytes);
     let tlog = synth_tlog_entry_with_set(&signing_key, &log_id_hex, 42, 1700000000, "Zm9vYmFy");
     // Key valid 2010-2015 only; integratedTime is 2023.
-    let key = RekorKey {
-        log_id: log_id_bytes,
+    let key = RekorKey::new(
+        log_id_bytes,
         spki_der,
-        valid_for: ValidityWindow {
+        ValidityWindow {
             start: Timestamp::parse_rfc3339("2010-01-01T00:00:00Z").unwrap(),
             end: Some(Timestamp::parse_rfc3339("2015-01-01T00:00:00Z").unwrap()),
         },
-        base_url: "https://rekor.test.example".into(),
-        checkpoint_key_id: None,
-    };
+        "https://rekor.test.example".into(),
+        None,
+    );
     let err = verify_rekor_set(
         &tlog,
         std::slice::from_ref(&key),
@@ -2470,13 +2470,13 @@ fn ts_year(year: i32) -> SystemTime {
 }
 
 fn fulcio_root_active_at(year: i32, root_der: Vec<u8>) -> FulcioRoot {
-    FulcioRoot {
-        cert_chain_der: vec![root_der],
-        valid_for: ValidityWindow {
+    FulcioRoot::new(
+        vec![root_der],
+        ValidityWindow {
             start: start_of_day(year - 10, 1, 1),
             end: Some(start_of_day(year + 10, 1, 1)),
         },
-    }
+    )
 }
 
 #[test]
@@ -2971,14 +2971,14 @@ fn synth_ct_log_key(at_year: i32) -> (SigningKey, CtLogKey) {
     let log_id = Sha256::digest(&spki_der).to_vec();
     let start = start_of_day(at_year - 5, 1, 1);
     let end = start_of_day(at_year + 5, 1, 1);
-    let ct_log_key = CtLogKey {
+    let ct_log_key = CtLogKey::new(
         log_id,
         spki_der,
-        valid_for: ValidityWindow {
+        ValidityWindow {
             start,
             end: Some(end),
         },
-    };
+    );
     (signing_key, ct_log_key)
 }
 

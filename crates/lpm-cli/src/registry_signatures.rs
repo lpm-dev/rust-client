@@ -364,12 +364,16 @@ async fn verify_one_package(
         Err(reason) => return not_verified(input, reason),
     };
 
-    if allow_metadata_hydration
+    let abbreviated_hint = if allow_metadata_hydration
         && (input.signatures.is_empty() || input.integrity.is_none())
-        && let Err(reason) = hydrate_from_metadata(&client, &route, &mut input, timings).await
     {
-        return not_verified(input, reason);
-    }
+        match hydrate_from_metadata(&client, &route, &mut input, timings).await {
+            Ok(hint) => hint,
+            Err(reason) => return not_verified(input, reason),
+        }
+    } else {
+        None
+    };
 
     if input.signatures.is_empty() {
         return not_verified(input, RegistrySignatureReason::MissingSignatures);
@@ -415,7 +419,8 @@ async fn verify_one_package(
     if allow_metadata_hydration
         && input.published_at.is_none()
         && signed_by_an_expiring_key(&input.signatures, &keys)
-        && let Err(reason) = hydrate_publish_time(&client, &route, &mut input, timings).await
+        && let Err(reason) =
+            hydrate_publish_time(&client, &route, &mut input, abbreviated_hint, timings).await
     {
         return not_verified(input, reason);
     }
@@ -485,12 +490,17 @@ async fn verify_one_package(
     }
 }
 
+struct AbbreviatedSuffixHint {
+    modified: String,
+    known_versions: Vec<String>,
+}
+
 async fn hydrate_from_metadata(
     client: &RegistryClient,
     route: &UpstreamRoute,
     input: &mut RegistrySignatureInput,
     timings: Option<&RegistrySignatureTimings>,
-) -> Result<(), RegistrySignatureReason> {
+) -> Result<Option<AbbreviatedSuffixHint>, RegistrySignatureReason> {
     let hydration_start = std::time::Instant::now();
     let metadata = lpm_registry::timing::with_metadata_purpose(
         lpm_registry::timing::MetadataPurpose::SignatureHydration,
@@ -522,7 +532,20 @@ async fn hydrate_from_metadata(
         input.published_at = metadata.time.get(&input.version).cloned();
     }
 
-    Ok(())
+    let suffix_hint = if matches!(route, UpstreamRoute::NpmDirect)
+        && input.published_at.is_none()
+        && let Some(modified) = metadata.modified.as_deref()
+        && !metadata.versions.is_empty()
+    {
+        Some(AbbreviatedSuffixHint {
+            modified: modified.to_string(),
+            known_versions: metadata.versions.keys().cloned().collect(),
+        })
+    } else {
+        None
+    };
+
+    Ok(suffix_hint)
 }
 
 /// A signature by a key with an expiry is valid only if the version was
@@ -544,15 +567,66 @@ async fn hydrate_publish_time(
     client: &RegistryClient,
     route: &UpstreamRoute,
     input: &mut RegistrySignatureInput,
+    abbreviated_hint: Option<AbbreviatedSuffixHint>,
     timings: Option<&RegistrySignatureTimings>,
 ) -> Result<(), RegistrySignatureReason> {
     let hydration_start = std::time::Instant::now();
-    let release_times = lpm_registry::timing::with_metadata_purpose(
-        lpm_registry::timing::MetadataPurpose::SignatureHydration,
-        client.get_npm_release_times_routed_full(&input.name, route.clone()),
-    )
-    .await
-    .map_err(|error| RegistrySignatureReason::MetadataUnavailable(error.to_string()))?;
+    let hint = if matches!(route, UpstreamRoute::NpmDirect) {
+        if abbreviated_hint.is_some() {
+            abbreviated_hint
+        } else if let Ok(metadata) = lpm_registry::timing::with_metadata_purpose(
+            lpm_registry::timing::MetadataPurpose::SignatureHydration,
+            client.get_npm_metadata_routed(&input.name, route.clone()),
+        )
+        .await
+        {
+            if let Some(published_at) = metadata.time.get(&input.version).cloned() {
+                if let Some(timings) = timings {
+                    timings.record_hydration(hydration_start.elapsed());
+                }
+                input.published_at = Some(published_at);
+                return Ok(());
+            }
+            metadata
+                .modified
+                .filter(|_| !metadata.versions.is_empty())
+                .map(|modified| AbbreviatedSuffixHint {
+                    modified,
+                    known_versions: metadata.versions.keys().cloned().collect(),
+                })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let release_times = if let Some(hint) = hint.as_ref() {
+        let known_versions: Vec<&str> = hint.known_versions.iter().map(String::as_str).collect();
+        let suffix_hint = lpm_registry::ReleaseTimeSuffixHint {
+            expected_modified: &hint.modified,
+            known_versions: &known_versions,
+        };
+        lpm_registry::timing::with_metadata_purpose(
+            lpm_registry::timing::MetadataPurpose::SignatureHydration,
+            client.get_npm_release_times_routed_full_with_hint(
+                &input.name,
+                route.clone(),
+                Some(&hint.modified),
+                Some(suffix_hint),
+            ),
+        )
+        .await
+        .map_err(|error| RegistrySignatureReason::MetadataUnavailable(error.to_string()))?
+    } else {
+        lpm_registry::timing::with_metadata_purpose(
+            lpm_registry::timing::MetadataPurpose::SignatureHydration,
+            client.get_npm_release_times_routed_full(&input.name, route.clone()),
+        )
+        .await
+        .map(Arc::new)
+        .map_err(|error| RegistrySignatureReason::MetadataUnavailable(error.to_string()))?
+    };
     if let Some(timings) = timings {
         timings.record_hydration(hydration_start.elapsed());
     }
@@ -703,31 +777,76 @@ fn url_is_below_registry(candidate: &str, registry: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
+async fn registry_signing_keys_matching_or_refresh(
+    client: &RegistryClient,
+    base_url: &str,
+    auth: Option<&lpm_registry::npmrc::RegistryAuth>,
+    signatures: &[RegistrySignature],
+) -> Result<Arc<[RegistrySigningKey]>, LpmError> {
+    let keys = client.get_registry_signing_keys_arc(base_url, auth).await?;
+    if registry_signatures_have_matching_key(signatures, &keys) {
+        return Ok(keys);
+    }
+    match client
+        .refresh_registry_signing_keys_arc(base_url, auth)
+        .await
+    {
+        Ok(refreshed) => Ok(refreshed),
+        Err(error) if !keys.is_empty() => {
+            tracing::debug!(
+                target: "lpm_cli::registry_signatures",
+                registry = %base_url,
+                error = %error,
+                "failed to refresh disk-cached signing keys after keyid miss; keeping cached keys"
+            );
+            Ok(keys)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) async fn registry_signing_keys_for_route(
     client: &RegistryClient,
     route: &UpstreamRoute,
     signatures: &[RegistrySignature],
-) -> Result<Vec<RegistrySigningKey>, LpmError> {
+) -> Result<Arc<[RegistrySigningKey]>, LpmError> {
     match route {
         UpstreamRoute::Custom { target, auth } => {
-            match client
-                .get_registry_signing_keys(target.base_url.as_ref(), auth.as_deref())
-                .await
+            match registry_signing_keys_matching_or_refresh(
+                client,
+                target.base_url.as_ref(),
+                auth.as_deref(),
+                signatures,
+            )
+            .await
             {
-                Ok(mut keys) => {
-                    if !registry_signatures_have_matching_key(signatures, &keys) {
-                        keys.extend(
-                            client
-                                .get_registry_signing_keys(client.npm_registry_url(), None)
-                                .await?,
-                        );
+                Ok(keys) => {
+                    if registry_signatures_have_matching_key(signatures, &keys) {
+                        return Ok(keys);
                     }
-                    Ok(keys)
+                    let npm_keys = registry_signing_keys_matching_or_refresh(
+                        client,
+                        client.npm_registry_url(),
+                        None,
+                        signatures,
+                    )
+                    .await?;
+                    if keys.is_empty() {
+                        return Ok(npm_keys);
+                    }
+                    let mut combined = Vec::with_capacity(keys.len() + npm_keys.len());
+                    combined.extend_from_slice(&keys);
+                    combined.extend_from_slice(&npm_keys);
+                    Ok(Arc::from(combined))
                 }
                 Err(custom_error) => {
-                    let npm_keys = match client
-                        .get_registry_signing_keys(client.npm_registry_url(), None)
-                        .await
+                    let npm_keys = match registry_signing_keys_matching_or_refresh(
+                        client,
+                        client.npm_registry_url(),
+                        None,
+                        signatures,
+                    )
+                    .await
                     {
                         Ok(keys) => keys,
                         Err(npm_error) => {
@@ -752,9 +871,13 @@ pub(crate) async fn registry_signing_keys_for_route(
             }
         }
         UpstreamRoute::LpmWorker | UpstreamRoute::NpmDirect => {
-            client
-                .get_registry_signing_keys(client.npm_registry_url(), None)
-                .await
+            registry_signing_keys_matching_or_refresh(
+                client,
+                client.npm_registry_url(),
+                None,
+                signatures,
+            )
+            .await
         }
     }
 }
@@ -976,6 +1099,105 @@ mod tests {
         assert_eq!(
             report.packages[2].status,
             RegistrySignatureStatus::NotVerified
+        );
+    }
+
+    #[tokio::test]
+    async fn hydrate_publish_time_uses_suffix_range_on_npm_direct_without_full_packument() {
+        use wiremock::matchers::{header, header_exists, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let modified = "2025-05-01T12:00:00.000Z";
+        let mut versions = serde_json::Map::new();
+        let mut time = serde_json::Map::new();
+        time.insert("created".to_string(), serde_json::json!(modified));
+        time.insert("modified".to_string(), serde_json::json!(modified));
+        for minor in 0..25 {
+            let ver = format!("1.{minor}.0");
+            versions.insert(
+                ver.clone(),
+                serde_json::json!({
+                    "name": "suffix-sig-pkg",
+                    "version": ver,
+                    "dist": {
+                        "tarball": format!("{}/suffix-sig-pkg/-/suffix-sig-pkg-1.{minor}.0.tgz", server.uri()),
+                        "integrity": "sha512-test"
+                    }
+                }),
+            );
+            time.insert(format!("1.{minor}.0"), serde_json::json!(modified));
+        }
+        let abbreviated = serde_json::json!({
+            "name": "suffix-sig-pkg",
+            "modified": modified,
+            "versions": versions
+        });
+        let full_body = serde_json::to_vec(&serde_json::json!({
+            "name": "suffix-sig-pkg",
+            "versions": { "1.0.0": { "name": "suffix-sig-pkg", "licenseText": "a".repeat(8192) } },
+            "time": time,
+            "readme": "short"
+        }))
+        .unwrap();
+        let tail_start = full_body.len() - 2048;
+        let tail = full_body[tail_start..].to_vec();
+        let content_range = format!(
+            "bytes {}-{}/{}",
+            tail_start,
+            full_body.len() - 1,
+            full_body.len()
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/suffix-sig-pkg"))
+            .and(header("Accept", "application/vnd.npm.install-v1+json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(abbreviated))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/suffix-sig-pkg"))
+            .and(header("Accept", "application/json"))
+            .and(header_exists("Range"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("Content-Range", content_range.as_str())
+                    .set_body_bytes(tail),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(Some(cache_dir.path().to_path_buf()));
+        let mut input = RegistrySignatureInput {
+            name: "suffix-sig-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(format!("registry+{}", server.uri())),
+            resolved_url: None,
+            integrity: Some("sha512-test".to_string()),
+            signatures: Vec::new(),
+            published_at: None,
+        };
+
+        hydrate_publish_time(&client, &UpstreamRoute::NpmDirect, &mut input, None, None)
+            .await
+            .expect("suffix range hydration succeeds");
+
+        assert_eq!(input.published_at.as_deref(), Some(modified));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2, "expected abbreviated + 206 suffix range only");
+        assert!(
+            requests
+                .iter()
+                .filter(|req| req.headers.get("accept").and_then(|v| v.to_str().ok())
+                    == Some("application/json"))
+                .all(|req| req.headers.contains_key("range")),
+            "full packument request without Range must not be issued"
         );
     }
 }

@@ -43,7 +43,8 @@ pub use self::bundle::{
     CertificateBuildClaims, IdentityExpectations, VerifiedProvenance, VerifyOptions,
     verify_sigstore_bundle,
 };
-pub(crate) use self::bundle::{extract_npm_subject_sha512, extract_subject_digest_from_statement};
+pub(crate) use self::bundle::extract_subject_digest_from_statement;
+#[cfg(test)]
 pub use self::chain::verify_cert_chain;
 pub(crate) use self::checkpoint::unverified_tree_head;
 pub(crate) use self::dsse::pae;
@@ -54,6 +55,7 @@ pub use self::inclusion::verify_inclusion_proof;
 pub(crate) use self::rekor_body::EntryHeader;
 pub use self::rekor_body::verify_rekor_body;
 pub use self::rekor_set::verify_rekor_set;
+#[cfg(test)]
 pub use self::sct::verify_embedded_sct;
 pub use self::trust_root::{
     CtLogKey, FulcioRoot, RekorKey, TimestampAuthority, TrustRoot, trust_root,

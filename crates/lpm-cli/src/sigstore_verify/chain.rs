@@ -1,8 +1,9 @@
 use lpm_common::Timestamp;
-use p256::ecdsa::{Signature, VerifyingKey};
+use p256::ecdsa::Signature;
 use std::time::SystemTime;
 use x509_parser::prelude::*;
 
+use super::trust_root::{CachedCaCert, CachedEcdsaKey};
 use super::{FulcioRoot, VerifyError};
 
 // AIA fetch is intentionally not implemented. A Sigstore bundle that's
@@ -20,40 +21,22 @@ const MAX_CHAIN_LENGTH: usize = 3;
 /// the pinned Fulcio roots, with every link valid at `at_time` and
 /// every cert satisfying its position-appropriate X.509 extension
 /// profile.
-///
-/// `bundle_chain_der`: ordered from leaf upward — `[leaf, intermediates...]`.
-/// `fulcio_roots`: filtered by [`TrustRoot::fulcio_roots_at(at_time)`]
-/// at the call site; this function further enforces that the chain's
-/// final cert byte-equals one of those roots (or is signed by one).
-///
-/// Returns `Ok(())` only when:
-/// 1. `bundle_chain_der.len() <= MAX_CHAIN_LENGTH`.
-/// 2. Every cert has `notBefore <= at_time <= notAfter`.
-/// 3. The leaf (`chain[0]`) satisfies the Sigstore leaf profile
-///    via [`enforce_leaf_constraints`] — not flagged as a CA, no
-///    `keyCertSign` if `KeyUsage` is present, `codeSigning` in
-///    `ExtendedKeyUsage` if EKU is present.
-/// 4. Every issuer (`chain[1..]`) satisfies the issuer profile via
-///    [`enforce_issuer_constraints`] — `BasicConstraints` present
-///    and critical with `cA = TRUE`, `keyCertSign` set if `KeyUsage`
-///    is present, and `pathLenConstraint >= remaining_depth` if set.
-/// 5. Every adjacent (child, parent) pair: child's signature
-///    verifies under parent's SPKI AND child.issuer == parent.subject.
-/// 6. The chain's top cert byte-equals a trust anchor cert, OR its
-///    signature verifies under one of the trust anchors (which also
-///    must satisfy the issuer profile).
-///
-/// Without (3) and (4), a Sigstore-issued leaf cert (which any party
-/// can obtain via OIDC) could be used as an "intermediate" to sign a
-/// forged child leaf with attacker-controlled SAN, bypassing
-/// Sigstore's identity binding entirely. The extension enforcement
-/// is load-bearing for the verifier's core guarantee.
 #[allow(dead_code)] // wired into provenance_bundle
 pub fn verify_cert_chain(
     bundle_chain_der: &[&[u8]],
     fulcio_roots: &[&FulcioRoot],
     at_time: SystemTime,
 ) -> Result<(), VerifyError> {
+    verify_cert_chain_parsed(bundle_chain_der, fulcio_roots, at_time).map(|_| ())
+}
+
+/// Like [`verify_cert_chain`], returning the parsed bundle certificates so
+/// callers can reuse them without re-parsing DER bytes.
+pub(super) fn verify_cert_chain_parsed<'a>(
+    bundle_chain_der: &[&'a [u8]],
+    fulcio_roots: &[&FulcioRoot],
+    at_time: SystemTime,
+) -> Result<Vec<X509Certificate<'a>>, VerifyError> {
     if bundle_chain_der.is_empty() {
         return Err(VerifyError::Chain(
             "bundle cert chain is empty (must include at least the leaf)".into(),
@@ -73,11 +56,9 @@ pub fn verify_cert_chain(
         });
     }
 
-    let at_time_dt: Timestamp = at_time.into();
-
     // Parse every cert in the bundle's chain once up-front. Reject
     // any malformed DER before any signature work runs.
-    let mut parsed: Vec<X509Certificate<'_>> = Vec::with_capacity(bundle_chain_der.len());
+    let mut parsed: Vec<X509Certificate<'a>> = Vec::with_capacity(bundle_chain_der.len());
     for (i, der) in bundle_chain_der.iter().enumerate() {
         let (_, cert) = X509Certificate::from_der(der).map_err(|e| {
             VerifyError::Chain(format!(
@@ -87,24 +68,34 @@ pub fn verify_cert_chain(
         parsed.push(cert);
     }
 
-    // Step 1: every chain cert must be valid at `at_time`. This is
-    // the load-bearing "at_time = signing time" check that lets
-    // old bundles still verify against retired Fulcio chains.
+    verify_parsed_cert_chain_at(bundle_chain_der, &parsed, fulcio_roots, at_time)?;
+    Ok(parsed)
+}
+
+/// Verify an already-parsed bundle chain at `at_time` against `fulcio_roots`.
+pub(super) fn verify_parsed_cert_chain_at(
+    bundle_chain_der: &[&[u8]],
+    parsed: &[X509Certificate<'_>],
+    fulcio_roots: &[&FulcioRoot],
+    at_time: SystemTime,
+) -> Result<(), VerifyError> {
+    if fulcio_roots.is_empty() {
+        return Err(VerifyError::MissingTrustMaterial {
+            check: "X.509 chain",
+            detail: "no Fulcio roots active at the signing time — cannot anchor any chain".into(),
+        });
+    }
+
+    let at_time_dt: Timestamp = at_time.into();
+
+    // Step 1: every chain cert must be valid at `at_time`.
     for (i, cert) in parsed.iter().enumerate() {
         check_cert_validity_at(cert, at_time_dt, &format!("chain[{i}]"))?;
     }
 
     // Step 2: position-appropriate X.509 extension profile.
-    // Leaf MUST be non-CA; every issuer above the leaf MUST be a CA
-    // with keyCertSign authority. This is the defense against the
-    // "use a real Sigstore leaf cert as a CA" forgery — closes the
-    // identity-binding bypass.
     enforce_leaf_constraints(&parsed[0], "chain[0] (leaf)")?;
     for (i, cert) in parsed.iter().enumerate().skip(1) {
-        // "remaining_depth" = number of intermediate CAs that follow
-        // this cert on the path to the leaf (exclusive of both this
-        // cert and the leaf). For cert at chain index i (i >= 1),
-        // that's i - 1.
         let remaining_depth = i - 1;
         enforce_issuer_constraints(cert, remaining_depth, &format!("chain[{i}]"))?;
     }
@@ -119,44 +110,31 @@ pub fn verify_cert_chain(
         )?;
     }
 
-    // Step 4: terminate at a trusted anchor. Two valid shapes:
-    //   (a) the chain's top cert IS one of the trust anchor certs
-    //       (bundle included the Fulcio root).
-    //   (b) the chain's top cert is signed by a trust anchor
-    //       (bundle stopped at the intermediate).
+    // Step 4: terminate at a trusted anchor.
     let top_der = bundle_chain_der.last().expect("non-empty checked above");
     if anchor_contains_der(fulcio_roots, top_der) {
         return Ok(());
     }
 
     let top_parsed = parsed.last().expect("non-empty checked above");
-    // The anchor in case (b) sits "above" the chain — its
-    // remaining_depth equals the number of intermediates already in
-    // the chain (`bundle_chain_der.len() - 1`, since chain[0] is the
-    // leaf and the leaf doesn't count as an intermediate following
-    // the anchor).
     let anchor_remaining_depth = bundle_chain_der.len() - 1;
     for root in fulcio_roots {
-        for root_der in &root.cert_chain_der {
-            let Ok((_, root_cert)) = X509Certificate::from_der(root_der) else {
+        for anchor in &root.cached_certs {
+            let (Some(not_before), Some(not_after)) = (anchor.not_before, anchor.not_after) else {
                 continue;
             };
-            // The root's own validity is gated upstream by
-            // TrustRoot::fulcio_roots_at; but the cert's intrinsic
-            // notBefore/notAfter is still a defense — fail-closed
-            // if the trust root's cert itself is out of window.
-            if check_cert_validity_at(&root_cert, at_time_dt, "fulcio_root").is_err() {
+            if at_time_dt < not_before || at_time_dt > not_after {
                 continue;
             }
-            // The anchor must satisfy the issuer profile too — a
-            // misissued or rotated trust-root that lacks cA=TRUE
-            // should never anchor a chain.
-            if enforce_issuer_constraints(&root_cert, anchor_remaining_depth, "fulcio_root")
-                .is_err()
+            if !anchor.issuer_valid {
+                continue;
+            }
+            if let Some(plc) = anchor.path_len_constraint
+                && (plc as usize) < anchor_remaining_depth
             {
                 continue;
             }
-            if try_anchor_signature(top_parsed, &root_cert).is_ok() {
+            if try_cached_anchor_signature(top_parsed, anchor).is_ok() {
                 return Ok(());
             }
         }
@@ -348,19 +326,24 @@ pub(super) fn verify_chain_link(
     verify_ecdsa_signature_by_oid(sig_alg_oid, tbs_bytes, sig_bytes, parent, label)
 }
 
-fn try_anchor_signature(
+fn try_cached_anchor_signature(
     top: &X509Certificate<'_>,
-    anchor: &X509Certificate<'_>,
+    anchor: &CachedCaCert,
 ) -> Result<(), VerifyError> {
-    if top.tbs_certificate.issuer.as_raw() != anchor.tbs_certificate.subject.as_raw() {
+    if top.tbs_certificate.issuer.as_raw() != anchor.subject_dn_der.as_slice() {
         return Err(VerifyError::Chain(
             "top cert issuer DN does not equal trust anchor subject DN".into(),
         ));
     }
+    let Some(verifying_key) = anchor.verifying_key.as_ref() else {
+        return Err(VerifyError::Chain(
+            "anchor-link: the signing key is not an ECDSA P-256 or P-384 key".into(),
+        ));
+    };
     let tbs = top.tbs_certificate.as_ref();
     let sig = &top.signature_value.data;
     let sig_alg = &top.signature_algorithm.algorithm;
-    verify_ecdsa_signature_by_oid(sig_alg, tbs, sig, anchor, "anchor-link")
+    verify_ecdsa_signature_by_oid_with_key(sig_alg, tbs, sig, verifying_key, "anchor-link")
 }
 
 /// ECDSA signature OIDs we accept (Sigstore profile).
@@ -375,11 +358,29 @@ pub(super) fn oid_components_match(
     oid: &x509_parser::der_parser::oid::Oid<'_>,
     expected: &[u64],
 ) -> bool {
-    let components: Vec<u64> = match oid.iter() {
-        Some(iter) => iter.collect(),
-        None => return false,
-    };
-    components.as_slice() == expected
+    oid.iter()
+        .is_some_and(|iter| iter.eq(expected.iter().copied()))
+}
+
+fn hash_tbs_by_oid(
+    sig_alg_oid: &x509_parser::der_parser::oid::Oid<'_>,
+    tbs_bytes: &[u8],
+    label: &str,
+) -> Result<Vec<u8>, VerifyError> {
+    use sha2::{Digest, Sha256, Sha384, Sha512};
+
+    if oid_components_match(sig_alg_oid, &OID_ECDSA_WITH_SHA256) {
+        Ok(Sha256::digest(tbs_bytes).to_vec())
+    } else if oid_components_match(sig_alg_oid, &OID_ECDSA_WITH_SHA384) {
+        Ok(Sha384::digest(tbs_bytes).to_vec())
+    } else if oid_components_match(sig_alg_oid, &OID_ECDSA_WITH_SHA512) {
+        Ok(Sha512::digest(tbs_bytes).to_vec())
+    } else {
+        Err(VerifyError::Chain(format!(
+            "{label}: unsupported signature algorithm OID {sig_alg_oid} \
+             (accepted: ecdsa-with-SHA256, ecdsa-with-SHA384, ecdsa-with-SHA512)"
+        )))
+    }
 }
 
 fn verify_ecdsa_signature_by_oid(
@@ -389,22 +390,44 @@ fn verify_ecdsa_signature_by_oid(
     parent: &X509Certificate<'_>,
     label: &str,
 ) -> Result<(), VerifyError> {
-    use sha2::{Digest, Sha256, Sha384, Sha512};
-
-    let digest: Vec<u8> = if oid_components_match(sig_alg_oid, &OID_ECDSA_WITH_SHA256) {
-        Sha256::digest(tbs_bytes).to_vec()
-    } else if oid_components_match(sig_alg_oid, &OID_ECDSA_WITH_SHA384) {
-        Sha384::digest(tbs_bytes).to_vec()
-    } else if oid_components_match(sig_alg_oid, &OID_ECDSA_WITH_SHA512) {
-        Sha512::digest(tbs_bytes).to_vec()
-    } else {
-        return Err(VerifyError::Chain(format!(
-            "{label}: unsupported signature algorithm OID {sig_alg_oid} \
-             (accepted: ecdsa-with-SHA256, ecdsa-with-SHA384, ecdsa-with-SHA512)"
-        )));
-    };
+    let digest = hash_tbs_by_oid(sig_alg_oid, tbs_bytes, label)?;
     verify_ecdsa_prehash(parent.public_key().raw, &digest, sig_bytes)
         .map_err(|why| VerifyError::Chain(format!("{label}: {why}")))
+}
+
+fn verify_ecdsa_signature_by_oid_with_key(
+    sig_alg_oid: &x509_parser::der_parser::oid::Oid<'_>,
+    tbs_bytes: &[u8],
+    sig_bytes: &[u8],
+    key: &CachedEcdsaKey,
+    label: &str,
+) -> Result<(), VerifyError> {
+    let digest = hash_tbs_by_oid(sig_alg_oid, tbs_bytes, label)?;
+    verify_ecdsa_prehash_with_key(key, &digest, sig_bytes)
+        .map_err(|why| VerifyError::Chain(format!("{label}: {why}")))
+}
+
+pub(super) fn verify_ecdsa_prehash_with_key(
+    key: &CachedEcdsaKey,
+    digest: &[u8],
+    signature_der: &[u8],
+) -> Result<(), String> {
+    use ecdsa::signature::hazmat::PrehashVerifier;
+
+    match key {
+        CachedEcdsaKey::P256(key) => {
+            let signature = Signature::from_der(signature_der)
+                .map_err(|e| format!("signature is not valid DER ECDSA: {e}"))?;
+            key.verify_prehash(digest, &signature)
+                .map_err(|e| format!("ECDSA P-256 signature did not verify: {e}"))
+        }
+        CachedEcdsaKey::P384(key) => {
+            let signature = p384::ecdsa::Signature::from_der(signature_der)
+                .map_err(|e| format!("signature is not valid DER ECDSA: {e}"))?;
+            key.verify_prehash(digest, &signature)
+                .map_err(|e| format!("ECDSA P-384 signature did not verify: {e}"))
+        }
+    }
 }
 
 /// Verify a DER ECDSA signature over `digest` under a P-256 or P-384
@@ -416,22 +439,8 @@ pub(super) fn verify_ecdsa_prehash(
     digest: &[u8],
     signature_der: &[u8],
 ) -> Result<(), String> {
-    use ecdsa::signature::hazmat::PrehashVerifier;
-    use p256::pkcs8::DecodePublicKey;
-
-    if let Ok(key) = VerifyingKey::from_public_key_der(spki_der) {
-        let signature = Signature::from_der(signature_der)
-            .map_err(|e| format!("signature is not valid DER ECDSA: {e}"))?;
-        return key
-            .verify_prehash(digest, &signature)
-            .map_err(|e| format!("ECDSA P-256 signature did not verify: {e}"));
-    }
-    if let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_der(spki_der) {
-        let signature = p384::ecdsa::Signature::from_der(signature_der)
-            .map_err(|e| format!("signature is not valid DER ECDSA: {e}"))?;
-        return key
-            .verify_prehash(digest, &signature)
-            .map_err(|e| format!("ECDSA P-384 signature did not verify: {e}"));
-    }
-    Err("the signing key is not an ECDSA P-256 or P-384 key".into())
+    let Some(key) = CachedEcdsaKey::from_spki_der(spki_der) else {
+        return Err("the signing key is not an ECDSA P-256 or P-384 key".into());
+    };
+    verify_ecdsa_prehash_with_key(&key, digest, signature_der)
 }

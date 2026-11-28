@@ -2,8 +2,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use lpm_common::Timestamp;
 use lpm_common::timestamp::Duration;
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
+use x509_parser::prelude::*;
 
 use super::VerifyError;
 
@@ -13,6 +15,116 @@ pub(super) const EMBEDDED_TRUST_ROOT_JSON: &[u8] =
 /// Warn-window in days before `expires_at_soonest`. Operator hint
 /// only — does not affect fail-closed behaviour.
 pub(super) const TRUST_ROOT_EXPIRY_WARN_DAYS: i64 = 30;
+
+/// Pre-parsed ECDSA verifying key for a trust-root CA or transparency log.
+#[derive(Debug, Clone)]
+pub(super) enum CachedEcdsaKey {
+    P256(p256::ecdsa::VerifyingKey),
+    P384(p384::ecdsa::VerifyingKey),
+}
+
+impl CachedEcdsaKey {
+    pub(super) fn from_spki_der(spki_der: &[u8]) -> Option<Self> {
+        use p256::pkcs8::DecodePublicKey;
+        if let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_der(spki_der) {
+            return Some(Self::P256(key));
+        }
+        if let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_der(spki_der) {
+            return Some(Self::P384(key));
+        }
+        None
+    }
+}
+
+/// Pre-parsed Fulcio CA certificate metadata and verifying key.
+#[derive(Debug)]
+pub(super) struct CachedCaCert {
+    pub(super) subject_dn_der: Vec<u8>,
+    pub(super) spki_der: Vec<u8>,
+    pub(super) not_before: Option<Timestamp>,
+    pub(super) not_after: Option<Timestamp>,
+    /// True iff BasicConstraints is present, critical, has `cA = TRUE`, and
+    /// any present KeyUsage includes `keyCertSign`.
+    pub(super) issuer_valid: bool,
+    pub(super) path_len_constraint: Option<u32>,
+    pub(super) verifying_key: Option<CachedEcdsaKey>,
+}
+
+impl CachedCaCert {
+    fn parse(der: &[u8]) -> Option<Self> {
+        let (_, cert) = X509Certificate::from_der(der).ok()?;
+        let validity = cert.validity();
+        let not_before = Timestamp::from_unix_seconds(validity.not_before.timestamp());
+        let not_after = Timestamp::from_unix_seconds(validity.not_after.timestamp());
+        let (issuer_valid, path_len_constraint) = match cert.basic_constraints() {
+            Ok(Some(bc)) if bc.critical && bc.value.ca => {
+                let ku_ok = match cert.key_usage() {
+                    Ok(Some(ku)) => ku.value.key_cert_sign(),
+                    Ok(None) => true,
+                    Err(_) => false,
+                };
+                (ku_ok, bc.value.path_len_constraint)
+            }
+            _ => (false, None),
+        };
+        let spki_der = cert.tbs_certificate.subject_pki.raw.to_vec();
+        let verifying_key = CachedEcdsaKey::from_spki_der(&spki_der);
+        Some(Self {
+            subject_dn_der: cert.tbs_certificate.subject.as_raw().to_vec(),
+            spki_der,
+            not_before,
+            not_after,
+            issuer_valid,
+            path_len_constraint,
+            verifying_key,
+        })
+    }
+}
+
+/// Pre-parsed transparency-log verifying key used for Rekor SETs and checkpoints.
+#[derive(Debug, Clone)]
+pub(super) enum CachedLogKey {
+    Ed25519(ed25519_dalek::VerifyingKey),
+    P256 {
+        key: p256::ecdsa::VerifyingKey,
+        spki_sha256_prefix: [u8; 4],
+    },
+    P384 {
+        key: p384::ecdsa::VerifyingKey,
+        spki_sha256_prefix: [u8; 4],
+    },
+}
+
+impl CachedLogKey {
+    fn from_spki_der(spki_der: &[u8]) -> Result<Self, String> {
+        if let Some(raw) = super::checkpoint::ed25519_spki_key(spki_der) {
+            return ed25519_dalek::VerifyingKey::from_bytes(&raw)
+                .map(Self::Ed25519)
+                .map_err(|e| format!("the log's Ed25519 key is invalid: {e}"));
+        }
+        let spki_digest = Sha256::digest(spki_der);
+        let spki_sha256_prefix = [
+            spki_digest[0],
+            spki_digest[1],
+            spki_digest[2],
+            spki_digest[3],
+        ];
+        use p256::pkcs8::DecodePublicKey;
+        if let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_der(spki_der) {
+            return Ok(Self::P256 {
+                key,
+                spki_sha256_prefix,
+            });
+        }
+        if let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_der(spki_der) {
+            return Ok(Self::P384 {
+                key,
+                spki_sha256_prefix,
+            });
+        }
+        Err("the log's key is not an Ed25519, ECDSA P-256 or ECDSA P-384 key".into())
+    }
+}
 
 /// A parsed Sigstore trust root: the Fulcio certificate authorities,
 /// Rekor logs, CT logs and timestamp authorities bundles are verified
@@ -35,6 +147,21 @@ pub struct FulcioRoot {
     /// Sigstore rotates a cross-signed root through.
     pub cert_chain_der: Vec<Vec<u8>>,
     pub valid_for: ValidityWindow,
+    pub(super) cached_certs: Vec<CachedCaCert>,
+}
+
+impl FulcioRoot {
+    pub fn new(cert_chain_der: Vec<Vec<u8>>, valid_for: ValidityWindow) -> Self {
+        let cached_certs = cert_chain_der
+            .iter()
+            .filter_map(|der| CachedCaCert::parse(der))
+            .collect();
+        Self {
+            cert_chain_der,
+            valid_for,
+            cached_certs,
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -56,6 +183,53 @@ pub struct RekorKey {
     /// The log's C2SP signed-note key ID, when the trust root gives one.
     /// For a Rekor v2 log it equals [`Self::log_id`].
     pub checkpoint_key_id: Option<Vec<u8>>,
+    pub(super) cached_log_key: Result<CachedLogKey, String>,
+    pub(super) cached_p256_key: Result<p256::ecdsa::VerifyingKey, String>,
+    pub(super) cached_log_host: Option<String>,
+}
+
+impl RekorKey {
+    pub fn new(
+        log_id: Vec<u8>,
+        spki_der: Vec<u8>,
+        valid_for: ValidityWindow,
+        base_url: String,
+        checkpoint_key_id: Option<Vec<u8>>,
+    ) -> Self {
+        use p256::pkcs8::DecodePublicKey;
+        let cached_log_key = CachedLogKey::from_spki_der(&spki_der);
+        let cached_p256_key = match &cached_log_key {
+            Ok(CachedLogKey::P256 { key, .. }) => Ok(*key),
+            _ => p256::ecdsa::VerifyingKey::from_public_key_der(&spki_der)
+                .map_err(|e| e.to_string()),
+        };
+        let cached_log_host = super::checkpoint::log_name(&base_url);
+        Self {
+            log_id,
+            spki_der,
+            valid_for,
+            base_url,
+            checkpoint_key_id,
+            cached_log_key,
+            cached_p256_key,
+            cached_log_host,
+        }
+    }
+
+    #[inline]
+    pub(super) fn p256_verifying_key(&self) -> Result<&p256::ecdsa::VerifyingKey, &str> {
+        self.cached_p256_key.as_ref().map_err(String::as_str)
+    }
+
+    #[inline]
+    pub(super) fn cached_log_key(&self) -> Result<&CachedLogKey, &str> {
+        self.cached_log_key.as_ref().map_err(String::as_str)
+    }
+
+    #[inline]
+    pub(super) fn cached_log_host(&self) -> Option<&str> {
+        self.cached_log_host.as_deref()
+    }
 }
 
 #[allow(dead_code)]
@@ -64,6 +238,26 @@ pub struct CtLogKey {
     pub log_id: Vec<u8>,
     pub spki_der: Vec<u8>,
     pub valid_for: ValidityWindow,
+    pub(super) cached_p256_key: Result<p256::ecdsa::VerifyingKey, String>,
+}
+
+impl CtLogKey {
+    pub fn new(log_id: Vec<u8>, spki_der: Vec<u8>, valid_for: ValidityWindow) -> Self {
+        use p256::pkcs8::DecodePublicKey;
+        let cached_p256_key =
+            p256::ecdsa::VerifyingKey::from_public_key_der(&spki_der).map_err(|e| e.to_string());
+        Self {
+            log_id,
+            spki_der,
+            valid_for,
+            cached_p256_key,
+        }
+    }
+
+    #[inline]
+    pub(super) fn p256_verifying_key(&self) -> Result<&p256::ecdsa::VerifyingKey, &str> {
+        self.cached_p256_key.as_ref().map_err(String::as_str)
+    }
 }
 
 /// An RFC 3161 timestamp authority bundles may carry signed timestamps
@@ -252,21 +446,17 @@ impl TrustRoot {
             })?;
         let rekor_keys = collect_entries(raw.tlogs, skipped, REKOR_ROLE, |value| {
             let log = parse_log_key(deserialize_entry(value)?)?;
-            Ok(RekorKey {
-                log_id: log.log_id,
-                spki_der: log.spki_der,
-                valid_for: log.valid_for,
-                base_url: log.base_url,
-                checkpoint_key_id: log.checkpoint_key_id,
-            })
+            Ok(RekorKey::new(
+                log.log_id,
+                log.spki_der,
+                log.valid_for,
+                log.base_url,
+                log.checkpoint_key_id,
+            ))
         })?;
         let ctlog_keys = collect_entries(raw.ctlogs, skipped, CT_LOG_ROLE, |value| {
             let log = parse_log_key(deserialize_entry(value)?)?;
-            Ok(CtLogKey {
-                log_id: log.log_id,
-                spki_der: log.spki_der,
-                valid_for: log.valid_for,
-            })
+            Ok(CtLogKey::new(log.log_id, log.spki_der, log.valid_for))
         })?;
         let timestamp_authorities = collect_entries(
             raw.timestamp_authorities,
@@ -419,10 +609,10 @@ impl TrustRoot {
 }
 
 fn parse_fulcio_root(raw: TrustedRootCa) -> Result<FulcioRoot, VerifyError> {
-    Ok(FulcioRoot {
-        cert_chain_der: parse_cert_chain(raw.cert_chain, FULCIO_ROLE)?,
-        valid_for: raw.valid_for.into(),
-    })
+    Ok(FulcioRoot::new(
+        parse_cert_chain(raw.cert_chain, FULCIO_ROLE)?,
+        raw.valid_for.into(),
+    ))
 }
 
 fn parse_timestamp_authority(raw: TrustedRootCa) -> Result<TimestampAuthority, VerifyError> {
@@ -486,6 +676,20 @@ fn parse_log_key(raw: TrustedRootLog) -> Result<ParsedLog, VerifyError> {
         base_url: raw.base_url,
         checkpoint_key_id,
     })
+}
+
+/// Process-cached parsed copy of [`EMBEDDED_TRUST_ROOT_JSON`].
+pub(super) fn built_in_trust_root() -> Result<Arc<TrustRoot>, VerifyError> {
+    static BUILT_IN: OnceLock<Result<Arc<TrustRoot>, String>> = OnceLock::new();
+    BUILT_IN
+        .get_or_init(|| {
+            TrustRoot::parse(EMBEDDED_TRUST_ROOT_JSON)
+                .map(Arc::new)
+                .map_err(|err| err.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|err| VerifyError::TrustRoot(err.clone()))
 }
 
 /// The trust root verification uses: the newest one Sigstore's TUF
