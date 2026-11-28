@@ -103,20 +103,30 @@ impl PartitionedWorkspaceCaches {
                     .or_insert_with(|| Arc::new(std::sync::Mutex::new(None))),
             )
         };
-        let mut guard = slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.as_ref() {
-            return Ok(existing.clone_with_config());
+        let build_or_reuse = || -> Result<lpm_registry::RegistryClient, LpmError> {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.as_ref() {
+                return Ok(existing.clone_with_config());
+            }
+            let mut built = client
+                .clone_with_config()
+                .with_tls_overrides_for(tls, eager_origins)?;
+            if client.has_metadata_memory_cache() {
+                built = built.clone_with_metadata_memory_cache();
+            }
+            *guard = Some(built.clone_with_config());
+            Ok(built)
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle)
+                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                tokio::task::block_in_place(build_or_reuse)
+            }
+            _ => build_or_reuse(),
         }
-        let mut built = client
-            .clone_with_config()
-            .with_tls_overrides_for(tls, eager_origins)?;
-        if client.has_metadata_memory_cache() {
-            built = built.clone_with_metadata_memory_cache();
-        }
-        *guard = Some(built.clone_with_config());
-        Ok(built)
     }
 }
 

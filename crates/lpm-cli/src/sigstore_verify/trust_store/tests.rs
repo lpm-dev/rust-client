@@ -74,9 +74,45 @@ fn store_holding(
         cache_file,
         repository,
         current: RwLock::new(None),
+        load_lock: tokio::sync::Mutex::new(()),
         last_fetch: tokio::sync::Mutex::new(None),
         last_metadata: Mutex::new(None),
+        load_count: std::sync::atomic::AtomicUsize::new(0),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cold_verifications_load_trust_root_once() {
+    let roles = RoleSet::new();
+    let server = failing_repository().await;
+    let store = Arc::new(store_holding(
+        &roles,
+        EMBEDDED_TRUST_ROOT_JSON.to_vec(),
+        1,
+        None,
+        Repository::Url(server.uri()),
+    ));
+
+    let mut handles = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let store = Arc::clone(&store);
+        handles.push(tokio::spawn(async move {
+            verify_axios(&store, TrustRefresh::WhenMissing).await
+        }));
+    }
+
+    for handle in handles {
+        handle
+            .await
+            .expect("verify task completed")
+            .expect("axios bundle verifies against embedded trust root");
+    }
+
+    assert_eq!(
+        store.load_count.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "16 concurrent cold verify callers must coalesce into a single trust-root load"
+    );
 }
 
 async fn verify_axios(

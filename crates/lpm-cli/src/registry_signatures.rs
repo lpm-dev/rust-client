@@ -492,7 +492,7 @@ async fn verify_one_package(
 
 struct AbbreviatedSuffixHint {
     modified: String,
-    known_versions: Vec<String>,
+    metadata: lpm_registry::PackageMetadata,
 }
 
 async fn hydrate_from_metadata(
@@ -534,13 +534,10 @@ async fn hydrate_from_metadata(
 
     let suffix_hint = if matches!(route, UpstreamRoute::NpmDirect)
         && input.published_at.is_none()
-        && let Some(modified) = metadata.modified.as_deref()
+        && let Some(modified) = metadata.modified.clone()
         && !metadata.versions.is_empty()
     {
-        Some(AbbreviatedSuffixHint {
-            modified: modified.to_string(),
-            known_versions: metadata.versions.keys().cloned().collect(),
-        })
+        Some(AbbreviatedSuffixHint { modified, metadata })
     } else {
         None
     };
@@ -587,13 +584,11 @@ async fn hydrate_publish_time(
                 input.published_at = Some(published_at);
                 return Ok(());
             }
-            metadata
+            let modified = metadata
                 .modified
-                .filter(|_| !metadata.versions.is_empty())
-                .map(|modified| AbbreviatedSuffixHint {
-                    modified,
-                    known_versions: metadata.versions.keys().cloned().collect(),
-                })
+                .clone()
+                .filter(|_| !metadata.versions.is_empty());
+            modified.map(|modified| AbbreviatedSuffixHint { modified, metadata })
         } else {
             None
         }
@@ -602,7 +597,12 @@ async fn hydrate_publish_time(
     };
 
     let release_times = if let Some(hint) = hint.as_ref() {
-        let known_versions: Vec<&str> = hint.known_versions.iter().map(String::as_str).collect();
+        let known_versions: Vec<&str> = hint
+            .metadata
+            .versions
+            .keys()
+            .map(String::as_str)
+            .collect();
         let suffix_hint = lpm_registry::ReleaseTimeSuffixHint {
             expected_modified: &hint.modified,
             known_versions: &known_versions,
@@ -797,7 +797,7 @@ async fn registry_signing_keys_matching_or_refresh(
                 target: "lpm_cli::registry_signatures",
                 registry = %base_url,
                 error = %error,
-                "failed to refresh disk-cached signing keys after keyid miss; keeping cached keys"
+                "failed to refresh cached signing keys after keyid miss; keeping cached keys"
             );
             Ok(keys)
         }

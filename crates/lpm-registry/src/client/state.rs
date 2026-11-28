@@ -18,12 +18,8 @@ pub(super) enum MetadataCommandCachePolicy {
 }
 pub(super) type MetadataCommandCachePolicies =
     Arc<std::sync::Mutex<HashMap<String, MetadataCommandCachePolicy>>>;
-pub(super) struct CachedRegistrySigningKeys {
-    pub(super) keys: Arc<[RegistrySigningKey]>,
-    pub(super) from_disk_cache: bool,
-}
 pub(super) type RegistrySigningKeysCache =
-    Arc<std::sync::RwLock<HashMap<String, CachedRegistrySigningKeys>>>;
+    Arc<std::sync::RwLock<HashMap<String, Arc<[RegistrySigningKey]>>>>;
 pub(super) const MAX_NPMRC_TLS_CLIENT_SETS: usize = 64;
 const HTTP_CLIENTS_PER_TLS_SET: u64 = 3;
 
@@ -676,8 +672,18 @@ pub(super) struct LazyTlsClientSet {
 
 impl LazyTlsClientSet {
     fn build(&self, pool: super::http::ClientPool) -> reqwest::Client {
-        RegistryClient::build_prepared_tls_pool_client(self, pool)
-            .expect("pre-validated TLS configuration never fails to build")
+        let build = || {
+            RegistryClient::build_prepared_tls_pool_client(self, pool)
+                .expect("pre-validated TLS configuration never fails to build")
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle)
+                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                tokio::task::block_in_place(build)
+            }
+            _ => build(),
+        }
     }
 
     pub(super) fn general(&self) -> &reqwest::Client {

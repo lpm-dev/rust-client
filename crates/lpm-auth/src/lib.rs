@@ -1879,7 +1879,7 @@ fn read_token_expiries_checked_with_stamp(
         }
         Err(error) => {
             return (
-                stat_token_expiry_stamp(path),
+                None,
                 Err(format!("token-expiry metadata read error: {error}")),
             );
         }
@@ -7242,6 +7242,34 @@ mod tests {
         // External corruption must surface as Err rather than returning stale Ok data.
         std::fs::write(&path, "{not-valid-json").unwrap();
         assert!(read_token_expiries_cached_from(&path).is_err());
+
+        // A failed bounded read (oversized file) must not cache its error under a
+        // post-error stamp so immediate repair by another process is read cleanly.
+        let oversized = vec![b' '; (lpm_common::STATE_FILE_SIZE_CAP_BYTES as usize) + 64];
+        std::fs::write(&path, &oversized).unwrap();
+        let (read_stamp, read_result) = read_token_expiries_checked_with_stamp(&path);
+        assert!(read_result.is_err());
+        assert!(
+            read_stamp.is_none(),
+            "failed file read must not attach a post-error file stamp for caching"
+        );
+        assert!(read_token_expiries_cached_from(&path).is_err());
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "https://lpm.dev": {
+                    "expires": "",
+                    "reminded_7d": false,
+                    "reminded_1d": false,
+                    "session_access_expires_at": future
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let repaired =
+            read_token_expiries_cached_from(&path).expect("repaired file after failed read");
+        assert!(session_access_token_expiry_in(&repaired, "https://lpm.dev").is_some());
 
         // Scoped HOME test for the combined `session_needs_proactive_refresh` entry point.
         let home = tempfile::tempdir().unwrap();

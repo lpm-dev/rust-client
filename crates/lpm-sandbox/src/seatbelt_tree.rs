@@ -127,8 +127,10 @@ impl ProcessTable for MarkedProcesses<'_> {
     fn list(&mut self, pids: &mut Vec<libc::pid_t>) {
         pids.clear();
         self.stopped_pids.clear();
-        if let Some(baseline) = self.baseline.filter(|b| b.uid == self.uid)
-            && list_kinfo_of_real_user(self.uid, &mut self.kinfo)
+        if let Some(baseline) = self.baseline.filter(|b| {
+            b.uid == self.uid
+                && b.clock_is_monotonic_at(std::time::SystemTime::now(), std::time::Instant::now())
+        }) && list_kinfo_of_real_user(self.uid, &mut self.kinfo)
         {
             self.have_kinfo = true;
             for proc_info in &self.kinfo {
@@ -329,14 +331,98 @@ fn list_kinfo_of_real_user(uid: libc::uid_t, procs: &mut Vec<KinfoProc>) -> bool
 /// [`ProfileMark`]. Because XNU Seatbelt profiles cannot be attached to an
 /// existing process by another process and every mark is generated strictly
 /// after this snapshot, matching `(pid, starttime_sec, starttime_usec)`
-/// proves a process predates every spawn and needs no `sandbox_check`.
+/// proves a process predates every spawn and needs no `sandbox_check` as long
+/// as the wall clock has not stepped backward relative to monotonic time.
 struct PreexistingBaseline {
     uid: libc::uid_t,
     self_pid: libc::pid_t,
+    baseline_wall: std::time::SystemTime,
+    baseline_mono: std::time::Instant,
     entries: Vec<(libc::pid_t, i64, i32)>,
 }
 
+const BASELINE_START_MARGIN_SECS: i64 = 2;
+const BASELINE_CLOCK_BACKSTEP_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl PreexistingBaseline {
+    fn build_from_snapshot(
+        uid: libc::uid_t,
+        self_pid: libc::pid_t,
+        expected_sec: i64,
+        expected_usec: i32,
+        baseline_wall: std::time::SystemTime,
+        baseline_mono: std::time::Instant,
+        procs: &[KinfoProc],
+    ) -> Option<Self> {
+        if expected_sec == 0 && expected_usec == 0 {
+            return None;
+        }
+        let baseline_wall_secs = i64::try_from(
+            baseline_wall
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs(),
+        )
+        .ok()?;
+        let max_entry_sec = baseline_wall_secs.saturating_sub(BASELINE_START_MARGIN_SECS);
+
+        // Confirm `KinfoProc` field offsets match the running kernel on our own PID.
+        let self_matches = procs.iter().any(|p| {
+            p.pid == self_pid
+                && p.starttime_sec == expected_sec
+                && p.starttime_usec == expected_usec
+        });
+        if !self_matches {
+            return None;
+        }
+
+        let mut entries: Vec<(libc::pid_t, i64, i32)> = procs
+            .iter()
+            .filter(|p| {
+                p.pid > 1
+                    && (p.starttime_sec != 0 || p.starttime_usec != 0)
+                    && p.starttime_sec <= max_entry_sec
+            })
+            .map(|p| (p.pid, p.starttime_sec, p.starttime_usec))
+            .collect();
+        entries.sort_unstable_by_key(|&(pid, _, _)| pid);
+
+        // If any PID appeared more than once, drop all occurrences so we check it conservatively.
+        let mut deduped = Vec::with_capacity(entries.len());
+        let mut i = 0;
+        while i < entries.len() {
+            let pid = entries[i].0;
+            let mut j = i + 1;
+            while j < entries.len() && entries[j].0 == pid {
+                j += 1;
+            }
+            if j == i + 1 {
+                deduped.push(entries[i]);
+            }
+            i = j;
+        }
+
+        Some(Self {
+            uid,
+            self_pid,
+            baseline_wall,
+            baseline_mono,
+            entries: deduped,
+        })
+    }
+
+    fn clock_is_monotonic_at(
+        &self,
+        now_wall: std::time::SystemTime,
+        now_mono: std::time::Instant,
+    ) -> bool {
+        let Ok(wall_elapsed) = now_wall.duration_since(self.baseline_wall) else {
+            return false;
+        };
+        let mono_elapsed = now_mono.saturating_duration_since(self.baseline_mono);
+        wall_elapsed.saturating_add(BASELINE_CLOCK_BACKSTEP_TOLERANCE) >= mono_elapsed
+    }
+
     fn contains(&self, pid: libc::pid_t, sec: i64, usec: i32) -> bool {
         if sec == 0 && usec == 0 {
             return false;
@@ -359,52 +445,23 @@ fn ensure_preexisting_baseline() -> Option<&'static PreexistingBaseline> {
         let self_bsd = process_bsdinfo(self_pid)?;
         let expected_sec = i64::try_from(self_bsd.pbi_start_tvsec).ok()?;
         let expected_usec = i32::try_from(self_bsd.pbi_start_tvusec).ok()?;
-        if expected_sec == 0 && expected_usec == 0 {
-            return None;
-        }
+        let baseline_wall = std::time::SystemTime::now();
+        let baseline_mono = std::time::Instant::now();
 
         let mut procs = Vec::new();
         if !list_kinfo_of_real_user(uid, &mut procs) {
             return None;
         }
 
-        // Confirm `KinfoProc` field offsets match the running kernel on our own PID.
-        let self_matches = procs.iter().any(|p| {
-            p.pid == self_pid
-                && p.starttime_sec == expected_sec
-                && p.starttime_usec == expected_usec
-        });
-        if !self_matches {
-            return None;
-        }
-
-        let mut entries: Vec<(libc::pid_t, i64, i32)> = procs
-            .iter()
-            .filter(|p| p.pid > 1 && (p.starttime_sec != 0 || p.starttime_usec != 0))
-            .map(|p| (p.pid, p.starttime_sec, p.starttime_usec))
-            .collect();
-        entries.sort_unstable_by_key(|&(pid, _, _)| pid);
-
-        // If any PID appeared more than once, drop all occurrences so we check it conservatively.
-        let mut deduped = Vec::with_capacity(entries.len());
-        let mut i = 0;
-        while i < entries.len() {
-            let pid = entries[i].0;
-            let mut j = i + 1;
-            while j < entries.len() && entries[j].0 == pid {
-                j += 1;
-            }
-            if j == i + 1 {
-                deduped.push(entries[i]);
-            }
-            i = j;
-        }
-
-        Some(PreexistingBaseline {
+        PreexistingBaseline::build_from_snapshot(
             uid,
             self_pid,
-            entries: deduped,
-        })
+            expected_sec,
+            expected_usec,
+            baseline_wall,
+            baseline_mono,
+            &procs,
+        )
     });
     BASELINE.as_ref()
 }
@@ -972,5 +1029,76 @@ mod tests {
             observed_stopped,
             "kinfo_proc stat field must report SIGSTOP without extra proc_pidinfo"
         );
+    }
+
+    fn synthetic_kinfo(pid: libc::pid_t, starttime_sec: i64, starttime_usec: i32) -> KinfoProc {
+        KinfoProc {
+            starttime_sec,
+            starttime_usec,
+            _pad0: [0; 24],
+            stat: 0,
+            _pad1: [0; 3],
+            pid,
+            _rest: [0; 648 - 44],
+        }
+    }
+
+    #[test]
+    fn baseline_rejects_pid_reuse_clock_backstep_and_failed_self_verification() {
+        let base_wall = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        let base_mono = Instant::now();
+        let procs = [
+            synthetic_kinfo(100, 1_700_000_050, 123),
+            synthetic_kinfo(200, 1_700_000_010, 456),
+            synthetic_kinfo(300, 1_700_000_099, 789), // inside 2s start margin -> not skipped
+        ];
+
+        // Self-verification mismatch returns None so sweep falls back to inspecting every PID.
+        assert!(
+            PreexistingBaseline::build_from_snapshot(
+                501,
+                100,
+                1_700_000_050,
+                999,
+                base_wall,
+                base_mono,
+                &procs,
+            )
+            .is_none(),
+            "layout/self-verification mismatch must disable baseline filtering"
+        );
+
+        let baseline = PreexistingBaseline::build_from_snapshot(
+            501,
+            100,
+            1_700_000_050,
+            123,
+            base_wall,
+            base_mono,
+            &procs,
+        )
+        .expect("matching self entry builds baseline");
+
+        // Exact preexisting entry is skipped; reused PID with a different start time is inspected.
+        assert!(baseline.contains(200, 1_700_000_010, 456));
+        assert!(!baseline.contains(200, 1_700_000_010, 457));
+        assert!(!baseline.contains(200, 1_700_000_120, 456));
+        // Process started within the 2s margin of baseline capture stays inspected.
+        assert!(!baseline.contains(300, 1_700_000_099, 789));
+
+        // Normal monotonic advance keeps baseline active.
+        assert!(baseline.clock_is_monotonic_at(
+            base_wall + Duration::from_secs(5),
+            base_mono + Duration::from_secs(5),
+        ));
+        // Backward wall-clock jump invalidates baseline immediately.
+        assert!(!baseline.clock_is_monotonic_at(
+            base_wall - Duration::from_secs(1),
+            base_mono + Duration::from_secs(1),
+        ));
+        assert!(!baseline.clock_is_monotonic_at(
+            base_wall + Duration::from_secs(2),
+            base_mono + Duration::from_secs(10),
+        ));
     }
 }

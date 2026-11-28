@@ -4861,10 +4861,8 @@ impl RegistryClient {
             .await
     }
 
-    /// Re-fetch signing keys from the network if the currently cached entry
-    /// came from disk (or was absent). Returns the already-fetched network
-    /// keys immediately without extra HTTP requests if this process has
-    /// already refreshed this registry's keys from the network.
+    /// Re-fetch signing keys from the network, bypassing process-memory cache.
+    /// Used after a signature `keyid` misses the cached keys.
     pub async fn refresh_registry_signing_keys_arc(
         &self,
         base_url: &str,
@@ -4878,7 +4876,7 @@ impl RegistryClient {
         &self,
         base_url: &str,
         auth: Option<&crate::npmrc::RegistryAuth>,
-        force_network_if_disk_cached: bool,
+        force_network: bool,
     ) -> Result<Arc<[RegistrySigningKey]>, LpmError> {
         #[derive(serde::Deserialize)]
         struct KeysResponse {
@@ -4895,51 +4893,30 @@ impl RegistryClient {
             "registry-signing-keys:{}:{url}",
             principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination))
         );
-        {
+        if !force_network {
             let cache = self
                 .registry_signing_keys_cache
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = cache.get(&cache_key)
-                && (!force_network_if_disk_cached || !entry.from_disk_cache)
-            {
-                return Ok(Arc::clone(&entry.keys));
+            if let Some(keys) = cache.get(&cache_key) {
+                return Ok(Arc::clone(keys));
             }
         }
 
         let _flight = metadata_fetch_flight_guard(&cache_key).await;
-        {
+        if !force_network {
             let cache = self
                 .registry_signing_keys_cache
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = cache.get(&cache_key)
-                && (!force_network_if_disk_cached || !entry.from_disk_cache)
-            {
-                return Ok(Arc::clone(&entry.keys));
+            if let Some(keys) = cache.get(&cache_key) {
+                return Ok(Arc::clone(keys));
             }
         }
 
-        if !force_network_if_disk_cached
-            && let Some(cached) = self
-                .read_metadata_cache_entry_as_async::<Vec<RegistrySigningKey>>(&cache_key)
-                .await
-        {
-            let keys: Arc<[RegistrySigningKey]> = Arc::from(cached.value);
-            let mut cache = self
-                .registry_signing_keys_cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.insert(
-                cache_key,
-                super::state::CachedRegistrySigningKeys {
-                    keys: Arc::clone(&keys),
-                    from_disk_cache: true,
-                },
-            );
-            return Ok(keys);
-        }
-
+        // Signing keys are trust anchors: never read from or persist to the
+        // unauthenticated metadata disk cache. Process-memory caching plus the
+        // per-key flight guard coalesces concurrent fetches within one run.
         let request =
             Self::build_direct_get_request(&destination, "application/json", auth, None)?;
         let response = match self
@@ -4953,43 +4930,19 @@ impl RegistryClient {
                     .registry_signing_keys_cache
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.insert(
-                    cache_key,
-                    super::state::CachedRegistrySigningKeys {
-                        keys: Arc::clone(&empty),
-                        from_disk_cache: false,
-                    },
-                );
+                cache.insert(cache_key, Arc::clone(&empty));
                 return Ok(empty);
             }
             Err(error) => return Err(error),
         };
-        let etag = Self::response_etag(&response);
-        let cache_directive = Self::metadata_cache_directive(response.headers());
         let parsed =
             parse_capped_metadata::<KeysResponse>(response, "get_registry_signing_keys").await?;
-        if !parsed.keys.is_empty()
-            || cache_directive == super::cache::MetadataCacheDirective::NoStore
-        {
-            self.write_metadata_cache_with_directive(
-                &cache_key,
-                &parsed.keys,
-                etag.as_deref(),
-                cache_directive,
-            );
-        }
         let keys: Arc<[RegistrySigningKey]> = Arc::from(parsed.keys);
         let mut cache = self
             .registry_signing_keys_cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(
-            cache_key,
-            super::state::CachedRegistrySigningKeys {
-                keys: Arc::clone(&keys),
-                from_disk_cache: false,
-            },
-        );
+        cache.insert(cache_key, Arc::clone(&keys));
         Ok(keys)
     }
 

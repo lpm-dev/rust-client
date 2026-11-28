@@ -88,11 +88,24 @@ pub(crate) struct TrustStore {
     cache_file: Option<PathBuf>,
     repository: Repository,
     current: RwLock<Option<Arc<TrustRoot>>>,
+    load_lock: tokio::sync::Mutex<()>,
     last_fetch: tokio::sync::Mutex<Option<(Instant, Result<(), String>)>>,
     /// The last metadata this process verified and its freshness, the rollback
     /// baseline when the cache can't be written or another process wrote an
     /// older one.
     last_metadata: Mutex<Option<(Freshness, TrustedMetadata)>>,
+    #[cfg(test)]
+    load_count: std::sync::atomic::AtomicUsize,
+}
+
+fn verify_cpu_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| {
+        let permits = std::thread::available_parallelism()
+            .map_or(2, std::num::NonZeroUsize::get)
+            .clamp(1, 8);
+        tokio::sync::Semaphore::new(permits)
+    })
 }
 
 /// The store every verification in this process shares.
@@ -139,8 +152,11 @@ impl TrustStore {
             cache_file,
             repository: repository_from_environment(),
             current: RwLock::new(None),
+            load_lock: tokio::sync::Mutex::new(()),
             last_fetch: tokio::sync::Mutex::new(None),
             last_metadata: Mutex::new(None),
+            #[cfg(test)]
+            load_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -177,6 +193,18 @@ impl TrustStore {
         {
             return Ok(Arc::clone(root));
         }
+        let _load_guard = self.load_lock.lock().await;
+        if let Some(root) = self
+            .current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            return Ok(Arc::clone(root));
+        }
+        #[cfg(test)]
+        self.load_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let inputs = self.load_inputs();
         let loaded = tokio::task::spawn_blocking(move || inputs.load())
             .await
@@ -205,6 +233,10 @@ impl TrustStore {
         let body_arc: Arc<[u8]> = Arc::from(body);
         let expectations_owned = expectations.clone();
         let first_attempt = {
+            let _cpu_permit = verify_cpu_semaphore()
+                .acquire()
+                .await
+                .map_err(|error| VerifyError::TrustRoot(error.to_string()))?;
             let body_arc = Arc::clone(&body_arc);
             let expectations_owned = expectations_owned.clone();
             let used = Arc::clone(&used);
@@ -221,6 +253,10 @@ impl TrustStore {
         let refreshed = self.refresh().await;
         let latest = self.current_async().await?;
         if !Arc::ptr_eq(&used, &latest) {
+            let _cpu_permit = verify_cpu_semaphore()
+                .acquire()
+                .await
+                .map_err(|error| VerifyError::TrustRoot(error.to_string()))?;
             return tokio::task::spawn_blocking(move || {
                 verify_sigstore_bundle_with(&body_arc, &expectations_owned, options, &latest)
             })

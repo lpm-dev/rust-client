@@ -1027,12 +1027,17 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                     .await;
                     blocked |= applied.blocks;
                     for key in settled_keys {
-                        if applied.blocked_coords.contains(&(key.0.clone(), key.1.clone())) {
+                        if applied
+                            .blocked_coords
+                            .get(key.0.as_str())
+                            .is_some_and(|versions| versions.contains(key.1.as_str()))
+                        {
                             seen_verdicts.insert(key, StreamVerdictState::Blocked);
                         } else {
                             let lifted = applied
                                 .lifted_by_coord
-                                .get(&(key.0.clone(), key.1.clone()))
+                                .get(key.0.as_str())
+                                .and_then(|versions| versions.get(key.1.as_str()))
                                 .cloned()
                                 .map(Box::new);
                             seen_verdicts.insert(key, StreamVerdictState::Allowed(lifted));
@@ -1149,6 +1154,10 @@ fn record_firewall_stream_event(
     let Some(verdict_package) =
         npm_firewall_package_from_selected_event(&event, route_table, client, lookup_mode)
     else {
+        if hold_for_verdict {
+            chunk.events.push(event);
+            return StreamEventAction::BufferedOrHeld;
+        }
         return StreamEventAction::ReleaseImmediate(Box::new(event));
     };
 
@@ -1368,10 +1377,10 @@ struct AppliedChunk {
     /// A version a rule lifted whose events never reached the downloader:
     /// the install can't go on to download it unreported, so the check fails.
     lifted_version_not_handed_off: bool,
-    /// Package coordinates blocked by this chunk in enforce mode.
-    blocked_coords: HashSet<(String, String)>,
-    /// Package coordinates whose block was lifted by a bypass rule.
-    lifted_by_coord: HashMap<(String, String), BypassedVerdict>,
+    /// Package coordinates blocked by this chunk in enforce mode, grouped by package name.
+    blocked_coords: HashMap<String, HashSet<String>>,
+    /// Package coordinates whose block was lifted by a bypass rule, grouped by package name.
+    lifted_by_coord: HashMap<String, HashMap<String, BypassedVerdict>>,
 }
 
 async fn apply_firewall_chunk_result(
@@ -1418,30 +1427,24 @@ async fn apply_firewall_chunk_result(
         classify_verdicts(response, &chunk_result.verdict_packages, dispatch.bypass).await;
     let chunk_has_block = classified.blocks();
     let enforce = matches!(mode, NpmFirewallMode::Enforce);
-    let blocked_coords: HashSet<(String, String)> = if enforce {
-        classified
-            .decisions
-            .iter()
-            .filter(|decision| decision.action == NpmFirewallAction::Block)
-            .map(|decision| (decision.name.clone(), decision.version.clone()))
-            .collect()
-    } else {
-        HashSet::new()
-    };
-    let lifted_by_coord: HashMap<(String, String), BypassedVerdict> = if enforce {
-        classified
-            .bypassed
-            .iter()
-            .map(|verdict| {
-                (
-                    (verdict.decision.name.clone(), verdict.decision.version.clone()),
-                    verdict.clone(),
-                )
-            })
-            .collect()
-    } else {
-        HashMap::new()
-    };
+    let mut blocked_coords: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut lifted_by_coord: HashMap<String, HashMap<String, BypassedVerdict>> = HashMap::new();
+    if enforce {
+        for decision in &classified.decisions {
+            if decision.action == NpmFirewallAction::Block {
+                blocked_coords
+                    .entry(decision.name.clone())
+                    .or_default()
+                    .insert(decision.version.clone());
+            }
+        }
+        for verdict in &classified.bypassed {
+            lifted_by_coord
+                .entry(verdict.decision.name.clone())
+                .or_default()
+                .insert(verdict.decision.version.clone(), verdict.clone());
+        }
+    }
     let release = !(enforce && (chunk_has_block || earlier_block));
     let mut lifted_version_not_handed_off = false;
     if !release {
@@ -2239,7 +2242,9 @@ enum LiveFirewallEntry {
 #[derive(Default)]
 pub(super) struct WorkspaceFirewallVerdictCache {
     next_flight_id: std::sync::atomic::AtomicU64,
-    entries: std::sync::Mutex<HashMap<(LiveFirewallNamespace, LiveFirewallPackageKey), LiveFirewallEntry>>,
+    entries: std::sync::Mutex<
+        HashMap<LiveFirewallNamespace, HashMap<LiveFirewallPackageKey, LiveFirewallEntry>>,
+    >,
 }
 
 struct LiveFirewallClaimGuard<'a> {
@@ -2253,21 +2258,22 @@ struct LiveFirewallClaimGuard<'a> {
 impl<'a> LiveFirewallClaimGuard<'a> {
     fn finish(mut self, settled: HashMap<LiveFirewallPackageKey, SettledLiveVerdict>) {
         {
-            let mut entries = self
+            let mut by_namespace = self
                 .cache
                 .entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for key in self.keys.drain(..) {
-                let full_key = (self.namespace.clone(), key);
-                if let Some(verdict) = settled.get(&full_key.1) {
-                    entries.insert(full_key, LiveFirewallEntry::Settled(verdict.clone()));
-                } else if matches!(
-                    entries.get(&full_key),
-                    Some(LiveFirewallEntry::InFlight { flight_id, .. })
-                        if *flight_id == self.flight_id
-                ) {
-                    entries.remove(&full_key);
+            if let Some(entries) = by_namespace.get_mut(&self.namespace) {
+                for key in self.keys.drain(..) {
+                    if let Some(verdict) = settled.get(&key) {
+                        entries.insert(key, LiveFirewallEntry::Settled(verdict.clone()));
+                    } else if matches!(
+                        entries.get(&key),
+                        Some(LiveFirewallEntry::InFlight { flight_id, .. })
+                            if *flight_id == self.flight_id
+                    ) {
+                        entries.remove(&key);
+                    }
                 }
             }
         }
@@ -2280,19 +2286,20 @@ impl<'a> LiveFirewallClaimGuard<'a> {
 impl Drop for LiveFirewallClaimGuard<'_> {
     fn drop(&mut self) {
         if !self.keys.is_empty() {
-            let mut entries = self
+            let mut by_namespace = self
                 .cache
                 .entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for key in self.keys.drain(..) {
-                let full_key = (self.namespace.clone(), key);
-                if matches!(
-                    entries.get(&full_key),
-                    Some(LiveFirewallEntry::InFlight { flight_id, .. })
-                        if *flight_id == self.flight_id
-                ) {
-                    entries.remove(&full_key);
+            if let Some(entries) = by_namespace.get_mut(&self.namespace) {
+                for key in self.keys.drain(..) {
+                    if matches!(
+                        entries.get(&key),
+                        Some(LiveFirewallEntry::InFlight { flight_id, .. })
+                            if *flight_id == self.flight_id
+                    ) {
+                        entries.remove(&key);
+                    }
                 }
             }
         }
@@ -2632,6 +2639,7 @@ pub(super) async fn request_npm_firewall_preflight_with_bypass_and_live_cache(
     let mut coalesced_packages: Vec<NpmFirewallBatchPackage> = Vec::new();
     let mut coalesced_verdicts: Vec<SettledLiveVerdict> = Vec::new();
 
+    let mut monitor_failed_error = None;
     loop {
         if remaining.is_empty() {
             break;
@@ -2648,14 +2656,14 @@ pub(super) async fn request_npm_firewall_preflight_with_bypass_and_live_cache(
             let (done_tx, done_rx) = tokio::sync::watch::channel(false);
             let mut claimed_keys = Vec::new();
             {
-                let mut entries = live_cache
+                let mut by_namespace = live_cache
                     .entries
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let entries = by_namespace.entry(namespace.clone()).or_default();
                 for package in std::mem::take(&mut remaining) {
                     let key = LiveFirewallPackageKey::from_package(&package);
-                    let full_key = (namespace.clone(), key.clone());
-                    match entries.get(&full_key) {
+                    match entries.get(&key) {
                         Some(LiveFirewallEntry::Settled(verdict)) => {
                             coalesced_packages.push(package);
                             coalesced_verdicts.push(verdict.clone());
@@ -2665,7 +2673,7 @@ pub(super) async fn request_npm_firewall_preflight_with_bypass_and_live_cache(
                         }
                         None => {
                             entries.insert(
-                                full_key,
+                                key.clone(),
                                 LiveFirewallEntry::InFlight {
                                     flight_id,
                                     done_rx: done_rx.clone(),
@@ -2701,14 +2709,13 @@ pub(super) async fn request_npm_firewall_preflight_with_bypass_and_live_cache(
             .await;
             let chunks: Vec<&[NpmFirewallBatchPackage]> =
                 claimed.chunks(MAX_FIREWALL_BATCH_PACKAGES).collect();
-            let mut monitor_failed_error = None;
             for (chunk_idx, outcome) in chunk_results {
                 let chunk = chunks[chunk_idx];
                 let (response, chunk_ms) = match outcome {
                     Ok(ok) => ok,
                     Err(error) if matches!(mode, NpmFirewallMode::Monitor) => {
                         monitor_failed_error.get_or_insert(error);
-                        break;
+                        continue;
                     }
                     Err(error) => {
                         first_failure.get_or_insert(error);
@@ -2743,15 +2750,8 @@ pub(super) async fn request_npm_firewall_preflight_with_bypass_and_live_cache(
             if let Some(guard) = claim_guard {
                 guard.finish(settled_for_live_cache);
             }
-            if let Some(error) = monitor_failed_error {
-                stats.batch_ms = started.elapsed().as_millis();
-                stats.rpc_failed = true;
-                return Ok(NpmFirewallPreflightResult {
-                    failure: None,
-                    stats,
-                    decisions: all_decisions,
-                    report_error: Some(npm_firewall_preflight_report_error(error)),
-                });
+            if monitor_failed_error.is_some() {
+                break;
             }
         }
 
@@ -2820,6 +2820,16 @@ pub(super) async fn request_npm_firewall_preflight_with_bypass_and_live_cache(
         };
         let classified = classify_verdicts(synthetic_response, &coalesced_packages, &bypass).await;
         all_decisions.extend(stats.record_classified(classified));
+    }
+    if let Some(error) = monitor_failed_error {
+        stats.batch_ms = started.elapsed().as_millis();
+        stats.rpc_failed = true;
+        return Ok(NpmFirewallPreflightResult {
+            failure: None,
+            stats,
+            decisions: all_decisions,
+            report_error: Some(npm_firewall_preflight_report_error(error)),
+        });
     }
     if let Some(error) = first_failure.map(npm_firewall_preflight_enforce_error) {
         if !stats_have_block(&stats, &all_decisions) {

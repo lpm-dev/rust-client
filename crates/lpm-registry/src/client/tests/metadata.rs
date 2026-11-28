@@ -3452,7 +3452,7 @@ async fn registry_signing_keys_are_singleflight_cached() {
 }
 
 #[tokio::test]
-async fn registry_signing_keys_persist_on_disk_and_refresh_on_key_rotation() {
+async fn registry_signing_keys_ignore_unauthenticated_disk_cache_and_refresh_on_rotation() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -3486,8 +3486,40 @@ async fn registry_signing_keys_persist_on_disk_and_refresh_on_key_rotation() {
         .expect("initial signing key fetch succeeds");
     assert_eq!(fetched.len(), 1);
     assert_eq!(fetched[0].keyid, "SHA256:key-v1");
+    assert!(
+        std::fs::read_dir(cache_dir.path())
+            .unwrap()
+            .next()
+            .is_none(),
+        "signing keys must never be persisted to the unauthenticated metadata disk cache"
+    );
 
-    // A fresh client sharing the disk cache hits disk without contacting the server.
+    // Plant a poisoned signing-key entry directly in the metadata disk cache; a fresh
+    // client must ignore it and fetch real keys over the network.
+    let destination = RequestDestination::parse(&format!(
+        "{}/-/npm/v1/keys",
+        server_uri.trim_end_matches('/')
+    ))
+    .unwrap();
+    let poisoned_key = format!(
+        "registry-signing-keys:{}:{}",
+        principal_fingerprint(None, first_client.http.identity_fp_for_destination(&destination)),
+        destination.as_str()
+    );
+    let poisoned_keys = vec![RegistrySigningKey {
+        keyid: "SHA256:attacker-key".to_string(),
+        keytype: "ecdsa-sha2-nistp256".to_string(),
+        scheme: "ecdsa-sha2-nistp256".to_string(),
+        key: "attacker-public-key".to_string(),
+        expires: None,
+    }];
+    first_client.write_metadata_cache_with_directive(
+        &poisoned_key,
+        &poisoned_keys,
+        None,
+        crate::client::cache::MetadataCacheDirective::Unspecified,
+    );
+
     server.reset().await;
     let rotated_body = serde_json::json!({
         "keys": [{
@@ -3501,7 +3533,7 @@ async fn registry_signing_keys_persist_on_disk_and_refresh_on_key_rotation() {
     Mock::given(method("GET"))
         .and(path("/-/npm/v1/keys"))
         .respond_with(ResponseTemplate::new(200).set_body_json(rotated_body))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
 
@@ -3510,29 +3542,26 @@ async fn registry_signing_keys_persist_on_disk_and_refresh_on_key_rotation() {
         .with_cache_dir(Some(cache_dir.path().to_path_buf()))
         .with_synchronous_cache_writes(true);
 
-    let from_disk = second_client
+    let from_network = second_client
         .get_registry_signing_keys_arc(&server_uri, None)
         .await
-        .expect("disk cache hit succeeds");
-    assert_eq!(from_disk[0].keyid, "SHA256:key-v1");
-    assert!(
-        server.received_requests().await.unwrap().is_empty(),
-        "disk cache hit must not issue an HTTP request"
-    );
+        .expect("network fetch ignores poisoned disk cache");
+    assert_eq!(from_network[0].keyid, "SHA256:key-v2");
 
-    // Refreshing after a keyid miss fetches the rotated key from the server once.
+    // Repeated read on the same client hits process memory without an extra HTTP call.
+    let cached_in_memory = second_client
+        .get_registry_signing_keys_arc(&server_uri, None)
+        .await
+        .expect("in-memory cache hit succeeds");
+    assert!(Arc::ptr_eq(&from_network, &cached_in_memory));
+
+    // Explicit refresh bypasses process memory to pick up rotated/expired key updates.
     let refreshed = second_client
         .refresh_registry_signing_keys_arc(&server_uri, None)
         .await
-        .expect("refresh after key rotation succeeds");
+        .expect("explicit refresh fetches live keys");
     assert_eq!(refreshed[0].keyid, "SHA256:key-v2");
-
-    // A subsequent refresh in the same process is a zero-HTTP no-op once fresh from network.
-    let again = second_client
-        .refresh_registry_signing_keys_arc(&server_uri, None)
-        .await
-        .expect("repeated refresh returns fresh network keys");
-    assert!(Arc::ptr_eq(&refreshed, &again));
+    server.verify().await;
 }
 
 #[tokio::test]

@@ -3564,7 +3564,7 @@ async fn a_lifted_version_the_downloader_never_took_fails_the_check() {
 }
 
 #[tokio::test]
-async fn chunked_enforce_forwards_non_public_npm_events_immediately_while_public_verdict_is_pending()
+async fn chunked_monitor_forwards_non_public_npm_events_immediately_while_public_verdict_is_pending()
 {
     use std::sync::Arc;
     use tokio::sync::mpsc;
@@ -3577,7 +3577,7 @@ async fn chunked_enforce_forwards_non_public_npm_events_immediately_while_public
     );
     let (selected_tx, selected_rx) = mpsc::channel(4);
     let (fetch_tx, mut fetch_rx) = mpsc::channel(4);
-    let mut config = chunked_config(NpmFirewallMode::Enforce);
+    let mut config = chunked_config(NpmFirewallMode::Monitor);
     config.chunk_size = 64;
     let join = spawn_chunked_npm_firewall_preflight(selected_rx, fetch_tx, client, config);
 
@@ -3586,19 +3586,22 @@ async fn chunked_enforce_forwards_non_public_npm_events_immediately_while_public
     lpm_event.is_lpm = true;
     selected_tx.send(lpm_event).await.unwrap();
 
-    // The first-party LPM package must release immediately without waiting on
+    // In monitor mode (non-holding), events forward immediately without waiting on
     // the 2-second public npm firewall verdict or a full 64-package chunk.
-    let first_released = tokio::time::timeout(std::time::Duration::from_millis(250), fetch_rx.recv())
+    let first = tokio::time::timeout(std::time::Duration::from_millis(250), fetch_rx.recv())
+        .await
+        .expect("monitor event must forward immediately")
+        .expect("fetch channel open");
+    let second = tokio::time::timeout(std::time::Duration::from_millis(250), fetch_rx.recv())
         .await
         .expect("non-public-npm event must forward immediately")
         .expect("fetch channel open");
-    assert_eq!(first_released.name, "@lpm.dev/owner.pkg");
+    assert_eq!(first.name, "left-pad");
+    assert_eq!(second.name, "@lpm.dev/owner.pkg");
 
     drop(selected_tx);
-    let (result, second_released) = tokio::join!(join.drain(), fetch_rx.recv());
-    let result = result.expect("enforce preflight succeeds");
+    let result = join.drain().await.expect("monitor preflight succeeds");
     assert_eq!(result.stats.checked_count, 1);
-    assert_eq!(second_released.expect("public package releases after verdict").name, "left-pad");
 }
 
 fn allow_batch_response(total: u64) -> serde_json::Value {
@@ -3942,4 +3945,168 @@ async fn workspace_live_firewall_cache_coalesces_concurrent_enforce_importers_an
     assert_eq!(res_a2.stats.bypassed.len(), 1);
     assert!(npm_firewall_preflight_lets_through(&res_b), "principal B must get its own isolated verdict");
     assert_eq!(res_b.stats.allow_count, 2);
+}
+
+#[tokio::test]
+async fn monitor_rpc_failure_preserves_settled_workspace_verdicts_and_later_succeeded_chunks() {
+    use std::sync::Arc;
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let settled_warn_body = serde_json::json!({
+        "requestId": "req-settled-warn",
+        "policyMode": "monitor",
+        "summary": { "total": 1, "allow": 0, "warn": 1, "block": 0, "unknown": 0, "matched": 1 },
+        "decisions": [verdict_decision("settled-warn", "warn")]
+    });
+    let later_chunk_warn_body = serde_json::json!({
+        "requestId": "req-later-warn",
+        "policyMode": "monitor",
+        "summary": { "total": 1, "allow": 0, "warn": 1, "block": 0, "unknown": 0, "matched": 1 },
+        "decisions": [verdict_decision("later-chunk-warn", "warn")]
+    });
+
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .and(body_string_contains("settled-warn"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(settled_warn_body))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .and(body_string_contains("chunk-0-fail"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .and(body_string_contains("later-chunk-warn"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(later_chunk_warn_body))
+        .mount(&server)
+        .await;
+
+    let live_cache = Arc::new(super::super::firewall::WorkspaceFirewallVerdictCache::default());
+    let client = Arc::new(
+        lpm_registry::RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("monitor-token"),
+    );
+    let make_settings = || super::super::firewall::PreflightSettings {
+        mode: NpmFirewallMode::Monitor,
+        lookup_mode: NpmFirewallLookupMode::PackageOnly,
+        policy_profile: lpm_registry::client::NpmFirewallPolicyProfile::default(),
+        offline: false,
+        force: true,
+        bypass: FirewallBypassRules::none(),
+    };
+    let make_pkg = |name: &str| lpm_registry::client::NpmFirewallBatchPackage {
+        name: name.to_string(),
+        version: "1.0.0".to_string(),
+        integrity: None,
+        published_at: None,
+    };
+
+    // First importer settles `settled-warn` in the workspace live cache.
+    let seeded = super::super::firewall::request_npm_firewall_preflight_with_bypass_and_live_cache(
+        make_settings(),
+        Arc::clone(&client),
+        vec![make_pkg("settled-warn")],
+        Some(Arc::clone(&live_cache)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(seeded.decisions.len(), 1);
+
+    // Second importer has `settled-warn` (from live cache), plus MAX_FIREWALL_BATCH_PACKAGES (512)
+    // packages in chunk 0 (failing with HTTP 500) and `later-chunk-warn` in chunk 1 (succeeding).
+    let mut second_pkgs = Vec::with_capacity(514);
+    second_pkgs.push(make_pkg("settled-warn"));
+    second_pkgs.push(make_pkg("chunk-0-fail"));
+    for idx in 1..512 {
+        second_pkgs.push(make_pkg(&format!("filler-{idx}")));
+    }
+    second_pkgs.push(make_pkg("later-chunk-warn"));
+
+    let outcome =
+        super::super::firewall::request_npm_firewall_preflight_with_bypass_and_live_cache(
+            make_settings(),
+            Arc::clone(&client),
+            second_pkgs,
+            Some(Arc::clone(&live_cache)),
+        )
+        .await
+        .unwrap();
+
+    assert!(outcome.stats.rpc_failed, "failed monitor chunk must set rpc_failed");
+    assert!(
+        outcome.report_error.is_some(),
+        "failed monitor chunk must preserve report_error"
+    );
+    let decision_names: Vec<&str> = outcome
+        .decisions
+        .iter()
+        .map(|decision| decision.name.as_str())
+        .collect();
+    assert!(
+        decision_names.contains(&"settled-warn"),
+        "settled workspace warning must not be lost on monitor RPC failure: {decision_names:?}"
+    );
+    assert!(
+        decision_names.contains(&"later-chunk-warn"),
+        "higher-index succeeded monitor chunk must not be discarded after an earlier chunk failure: {decision_names:?}"
+    );
+}
+
+#[tokio::test]
+async fn enforce_stream_holds_uncovered_packages_until_chunk_verdict_resolves() {
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    let server = verdict_server(verdict_response(
+        1,
+        vec![grouped_block("blocked-npm", "malicious", "lpm_malicious")],
+    ))
+    .await;
+    let client = Arc::new(
+        lpm_registry::RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("enforce-token"),
+    );
+
+    let npmrc = lpm_registry::NpmrcConfig::parse(
+        "@corp:registry=https://custom.example.invalid/npm\n",
+        "test-npmrc",
+        &|_| None,
+    );
+    let route_table = RouteTable::new(lpm_registry::RouteMode::Direct, npmrc).unwrap();
+
+    let (selected_tx, selected_rx) = mpsc::channel(4);
+    let (fetch_tx, mut fetch_rx) = mpsc::channel(4);
+    let mut config = chunked_config(NpmFirewallMode::Enforce);
+    config.chunk_size = 2;
+    config.route_table = route_table;
+
+    let join = spawn_chunked_npm_firewall_preflight(selected_rx, fetch_tx, client, config);
+    selected_tx
+        .send(selected_event("@corp/uncovered"))
+        .await
+        .unwrap();
+    selected_tx
+        .send(selected_event("blocked-npm"))
+        .await
+        .unwrap();
+    drop(selected_tx);
+
+    let outcome = join.drain().await.unwrap();
+    assert!(!npm_firewall_preflight_lets_through(&outcome));
+
+    let mut released = Vec::new();
+    while let Ok(event) = fetch_rx.try_recv() {
+        released.push(event.name);
+    }
+    assert!(
+        released.is_empty(),
+        "enforce mode must not release uncovered packages in a chunk that blocks: {released:?}"
+    );
 }
