@@ -30,6 +30,7 @@ pub(super) struct WorkspaceResolutionCoordinator {
         Arc<lpm_resolver::ResolveResult>,
         (),
     >,
+    firewall_live_verdicts: Arc<super::firewall::WorkspaceFirewallVerdictCache>,
     root_index: Option<usize>,
     root_provider_state: RootProviderState,
     union: Option<WorkspaceUnionState>,
@@ -62,6 +63,9 @@ impl WorkspaceResolutionCoordinator {
             resolver_fact_cache: Arc::new(dashmap::DashMap::new()),
             resolver_metadata_concurrency: OnceLock::new(),
             delta_resolve_flight: super::workspace_materialization::SingleFlight::default(),
+            firewall_live_verdicts: Arc::new(
+                super::firewall::WorkspaceFirewallVerdictCache::default(),
+            ),
             root_index: None,
             root_provider_state: RootProviderState::new(),
             union: None,
@@ -524,6 +528,13 @@ pub(super) fn release_age_reference_unix() -> Option<i64> {
 pub(super) fn fetch_overlap_hub() -> Option<Arc<super::fetch_overlap::WorkspaceFetchOverlapHub>> {
     ACTIVE_TASK
         .try_with(|task| task.coordinator.fetch_overlap_hub())
+        .ok()
+}
+
+pub(super) fn firewall_live_verdicts() -> Option<Arc<super::firewall::WorkspaceFirewallVerdictCache>>
+{
+    ACTIVE_TASK
+        .try_with(|task| Arc::clone(&task.coordinator.firewall_live_verdicts))
         .ok()
 }
 

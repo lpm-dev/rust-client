@@ -49,7 +49,7 @@ pub(crate) fn telemetry_policy_origin(policies: Option<&toml::Table>) -> Telemet
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub(crate) enum NpmFirewallMode {
     #[default]
     Off,

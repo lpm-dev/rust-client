@@ -3562,3 +3562,384 @@ async fn a_lifted_version_the_downloader_never_took_fails_the_check() {
     assert!(bypassed_names(&drained.stats).is_empty());
     assert!(!npm_firewall_preflight_lets_through(&drained));
 }
+
+#[tokio::test]
+async fn chunked_enforce_forwards_non_public_npm_events_immediately_while_public_verdict_is_pending()
+{
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    let server = delayed_warn_verdict_server(std::time::Duration::from_secs(2)).await;
+    let client = Arc::new(
+        lpm_registry::RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("firewall-token"),
+    );
+    let (selected_tx, selected_rx) = mpsc::channel(4);
+    let (fetch_tx, mut fetch_rx) = mpsc::channel(4);
+    let mut config = chunked_config(NpmFirewallMode::Enforce);
+    config.chunk_size = 64;
+    let join = spawn_chunked_npm_firewall_preflight(selected_rx, fetch_tx, client, config);
+
+    selected_tx.send(selected_event("left-pad")).await.unwrap();
+    let mut lpm_event = selected_event("@lpm.dev/owner.pkg");
+    lpm_event.is_lpm = true;
+    selected_tx.send(lpm_event).await.unwrap();
+
+    // The first-party LPM package must release immediately without waiting on
+    // the 2-second public npm firewall verdict or a full 64-package chunk.
+    let first_released = tokio::time::timeout(std::time::Duration::from_millis(250), fetch_rx.recv())
+        .await
+        .expect("non-public-npm event must forward immediately")
+        .expect("fetch channel open");
+    assert_eq!(first_released.name, "@lpm.dev/owner.pkg");
+
+    drop(selected_tx);
+    let (result, second_released) = tokio::join!(join.drain(), fetch_rx.recv());
+    let result = result.expect("enforce preflight succeeds");
+    assert_eq!(result.stats.checked_count, 1);
+    assert_eq!(second_released.expect("public package releases after verdict").name, "left-pad");
+}
+
+fn allow_batch_response(total: u64) -> serde_json::Value {
+    serde_json::json!({
+        "requestId": "req-allow",
+        "policyMode": "product_default",
+        "summary": {
+            "total": total,
+            "allow": total,
+            "warn": 0,
+            "block": 0,
+            "unknown": 0,
+            "matched": total
+        },
+        "decisions": []
+    })
+}
+
+#[tokio::test]
+async fn chunked_enforce_deduplicates_packages_across_chunks_and_releases_all_instances() {
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(allow_batch_response(1)))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let client = Arc::new(
+        lpm_registry::RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("firewall-token"),
+    );
+    let (selected_tx, selected_rx) = mpsc::channel(8);
+    let (fetch_tx, mut fetch_rx) = mpsc::channel(8);
+    let mut config = chunked_config(NpmFirewallMode::Enforce);
+    config.chunk_size = 1;
+    let join = spawn_chunked_npm_firewall_preflight(selected_rx, fetch_tx, client, config);
+
+    // Send left-pad, then a second unique package, then left-pad again in a later chunk.
+    selected_tx.send(selected_event("left-pad")).await.unwrap();
+    selected_tx.send(selected_event("is-number")).await.unwrap();
+    selected_tx.send(selected_event("left-pad")).await.unwrap();
+    drop(selected_tx);
+
+    let drain = join.drain();
+    let collect = async {
+        let mut names = Vec::new();
+        while let Some(event) = fetch_rx.recv().await {
+            names.push(event.name);
+        }
+        names
+    };
+    let (result, mut names) = tokio::join!(drain, collect);
+    let result = result.expect("deduplicated stream succeeds");
+    names.sort();
+    assert_eq!(result.stats.checked_count, 2);
+    assert_eq!(result.stats.chunk_count, 2);
+    assert_eq!(names, ["is-number", "left-pad", "left-pad"]);
+}
+
+#[tokio::test]
+async fn chunked_enforce_flushes_partial_chunk_on_idle_timer_before_stream_closes() {
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    let server = verdict_server(allow_batch_response(1)).await;
+    let client = Arc::new(
+        lpm_registry::RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("firewall-token"),
+    );
+    let (selected_tx, selected_rx) = mpsc::channel(4);
+    let (fetch_tx, mut fetch_rx) = mpsc::channel(4);
+    let mut config = chunked_config(NpmFirewallMode::Enforce);
+    config.chunk_size = 64;
+    let join = spawn_chunked_npm_firewall_preflight(selected_rx, fetch_tx, client, config);
+
+    // Send only 1 event (far below chunk_size=64) and keep selected_tx open!
+    selected_tx.send(selected_event("left-pad")).await.unwrap();
+    let released = tokio::time::timeout(std::time::Duration::from_millis(500), fetch_rx.recv())
+        .await
+        .expect("idle flush timer must dispatch partial chunk before resolver finishes")
+        .expect("fetch channel open");
+    assert_eq!(released.name, "left-pad");
+
+    drop(selected_tx);
+    let result = join.drain().await.expect("preflight settles cleanly");
+    assert_eq!(result.stats.checked_count, 1);
+    assert_eq!(result.stats.chunk_count, 1);
+}
+
+#[tokio::test]
+async fn chunked_monitor_consults_and_populates_monitor_verdict_cache() {
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(allow_batch_response(1)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cache_dir = tempfile::tempdir().unwrap();
+    let client = Arc::new(
+        lpm_registry::RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("firewall-token")
+            .with_cache_dir(Some(cache_dir.path().to_path_buf())),
+    );
+
+    // First streaming monitor run populates the monitor verdict cache.
+    let (selected_tx, selected_rx) = mpsc::channel(4);
+    let (fetch_tx, mut fetch_rx) = mpsc::channel(4);
+    let join = spawn_chunked_npm_firewall_preflight(
+        selected_rx,
+        fetch_tx,
+        Arc::clone(&client),
+        chunked_config(NpmFirewallMode::Monitor),
+    );
+    selected_tx.send(selected_event("cached-stream-pkg")).await.unwrap();
+    drop(selected_tx);
+    let (first, _) = tokio::join!(join.drain(), fetch_rx.recv());
+    let first = first.expect("first streaming monitor run succeeds");
+    assert_eq!(first.stats.chunk_count, 1);
+    assert_eq!(first.stats.cache_hit_count, 0);
+
+    // Second streaming monitor run hits the disk cache without sending an HTTP POST.
+    let (selected_tx, selected_rx) = mpsc::channel(4);
+    let (fetch_tx, mut fetch_rx) = mpsc::channel(4);
+    let join = spawn_chunked_npm_firewall_preflight(
+        selected_rx,
+        fetch_tx,
+        Arc::clone(&client),
+        chunked_config(NpmFirewallMode::Monitor),
+    );
+    selected_tx.send(selected_event("cached-stream-pkg")).await.unwrap();
+    drop(selected_tx);
+    let (second, released) = tokio::join!(join.drain(), fetch_rx.recv());
+    let second = second.expect("warm streaming monitor run succeeds");
+    assert_eq!(released.expect("event forwarded").name, "cached-stream-pkg");
+    assert_eq!(second.stats.chunk_count, 0);
+    assert_eq!(second.stats.cache_hit_count, 1);
+    assert_eq!(second.stats.allow_count, 1);
+}
+
+#[tokio::test]
+async fn batch_enforce_executes_512_package_chunks_concurrently() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct DelayedChunkResponder;
+
+    impl Respond for DelayedChunkResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let count = body["packages"].as_array().unwrap().len() as u64;
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(300))
+                .set_body_json(allow_batch_response(count))
+        }
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .respond_with(DelayedChunkResponder)
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let client = Arc::new(
+        lpm_registry::RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("firewall-token"),
+    );
+    let packages: Vec<_> = (0..1_200)
+        .map(|i| lpm_registry::client::NpmFirewallBatchPackage {
+            name: format!("pkg-{i}"),
+            version: "1.0.0".to_string(),
+            integrity: None,
+            published_at: None,
+        })
+        .collect();
+
+    let started = Instant::now();
+    let result = request_npm_firewall_preflight(
+        NpmFirewallMode::Enforce,
+        NpmFirewallLookupMode::PackageOnly,
+        lpm_registry::client::NpmFirewallPolicyProfile::default(),
+        client,
+        packages,
+        false,
+    )
+    .await
+    .expect("concurrent enforce preflight succeeds");
+    let elapsed = started.elapsed();
+
+    assert_eq!(result.stats.checked_count, 1_200);
+    assert_eq!(result.stats.allow_count, 1_200);
+    assert_eq!(result.stats.chunk_count, 3);
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "three 300ms chunks must run concurrently instead of serially (elapsed={elapsed:?})"
+    );
+}
+
+#[tokio::test]
+async fn workspace_live_firewall_cache_coalesces_concurrent_enforce_importers_and_isolates_principals()
+{
+    use std::sync::Arc;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .and(header("authorization", "Bearer token-a"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(120))
+                .set_body_json(serde_json::json!({
+                    "requestId": "req-a",
+                    "policyMode": "product_default",
+                    "summary": {
+                        "total": 2,
+                        "allow": 1,
+                        "warn": 0,
+                        "block": 1,
+                        "unknown": 0,
+                        "matched": 2
+                    },
+                    "decisions": [grouped_block("flagged-pkg", "suspicious", "lpm_ai_telemetry")]
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .and(header("authorization", "Bearer token-b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(allow_batch_response(2)))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let live_cache = Arc::new(super::super::firewall::WorkspaceFirewallVerdictCache::default());
+    let client_a = Arc::new(
+        lpm_registry::RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("token-a"),
+    );
+    let client_b = Arc::new(
+        lpm_registry::RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("token-b"),
+    );
+    let pkgs = vec![
+        lpm_registry::client::NpmFirewallBatchPackage {
+            name: "safe-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            integrity: None,
+            published_at: None,
+        },
+        lpm_registry::client::NpmFirewallBatchPackage {
+            name: "flagged-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            integrity: None,
+            published_at: None,
+        },
+    ];
+
+    // Two concurrent importers under principal A share 1 RPC while applying
+    // independent bypass rules; principal B is strictly isolated into its own RPC.
+    let settings_a1 = super::super::firewall::PreflightSettings {
+        mode: NpmFirewallMode::Enforce,
+        lookup_mode: NpmFirewallLookupMode::PackageOnly,
+        policy_profile: lpm_registry::client::NpmFirewallPolicyProfile::default(),
+        offline: false,
+        force: false,
+        bypass: FirewallBypassRules::none(),
+    };
+    let settings_a2 = super::super::firewall::PreflightSettings {
+        mode: NpmFirewallMode::Enforce,
+        lookup_mode: NpmFirewallLookupMode::PackageOnly,
+        policy_profile: lpm_registry::client::NpmFirewallPolicyProfile::default(),
+        offline: false,
+        force: false,
+        bypass: FirewallBypassRules::preloaded(
+            &[global_rule("flagged-pkg@1.0.0")],
+            Vec::new(),
+            None,
+            true,
+        ),
+    };
+    let settings_b = super::super::firewall::PreflightSettings {
+        mode: NpmFirewallMode::Enforce,
+        lookup_mode: NpmFirewallLookupMode::PackageOnly,
+        policy_profile: lpm_registry::client::NpmFirewallPolicyProfile::default(),
+        offline: false,
+        force: false,
+        bypass: FirewallBypassRules::none(),
+    };
+
+    let (res_a1, res_a2, res_b) = tokio::join!(
+        super::super::firewall::request_npm_firewall_preflight_with_bypass_and_live_cache(
+            settings_a1,
+            Arc::clone(&client_a),
+            pkgs.clone(),
+            Some(Arc::clone(&live_cache)),
+        ),
+        super::super::firewall::request_npm_firewall_preflight_with_bypass_and_live_cache(
+            settings_a2,
+            Arc::clone(&client_a),
+            pkgs.clone(),
+            Some(Arc::clone(&live_cache)),
+        ),
+        super::super::firewall::request_npm_firewall_preflight_with_bypass_and_live_cache(
+            settings_b,
+            Arc::clone(&client_b),
+            pkgs,
+            Some(Arc::clone(&live_cache)),
+        ),
+    );
+
+    let res_a1 = res_a1.unwrap();
+    let res_a2 = res_a2.unwrap();
+    let res_b = res_b.unwrap();
+
+    assert!(!npm_firewall_preflight_lets_through(&res_a1), "importer A1 without bypass must block");
+    assert!(npm_firewall_preflight_lets_through(&res_a2), "importer A2 with bypass rule must allow");
+    assert_eq!(res_a2.stats.bypassed.len(), 1);
+    assert!(npm_firewall_preflight_lets_through(&res_b), "principal B must get its own isolated verdict");
+    assert_eq!(res_b.stats.allow_count, 2);
+}
