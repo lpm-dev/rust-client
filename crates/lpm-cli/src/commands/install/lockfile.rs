@@ -2114,7 +2114,7 @@ impl<'rows, 'a> LockedRows<'rows, 'a> {
     }
 
     #[inline]
-    fn instance(
+    pub(super) fn instance(
         &self,
         instance_id: lpm_common::PackageInstanceId,
     ) -> Option<&'a lpm_lockfile::LockedPackage> {
@@ -3266,7 +3266,7 @@ fn locked_roots_satisfy_manifest(
     true
 }
 
-fn locked_registry_source_matches_active_route(
+pub(super) fn locked_registry_source_matches_active_route(
     package: &lpm_lockfile::LockedPackage,
     registry_source: RegistrySourceContext<'_>,
 ) -> bool {
@@ -3832,181 +3832,15 @@ fn try_lockfile_fast_path_from_rows(
         .iter()
         .copied()
         .map(|lp| {
-            let is_lpm = lp.name.starts_with("@lpm.dev/");
-
-            // Parse dependency strings back to (name, version) tuples
-            let dependencies: Vec<(String, String)> = lp
-                .dependencies
-                .iter()
-                .filter_map(|dep_str| {
-                    // Format: "name@version"
-                    dep_str
-                        .rfind('@')
-                        .map(|at| (dep_str[..at].to_string(), dep_str[at + 1..].to_string()))
-                })
-                .collect();
-
-            // — restore per-package alias map from the
-            // lockfile's `alias-dependencies` entries.
-            let aliases: HashMap<String, String> = lp
-                .alias_dependencies
-                .iter()
-                .map(|pair| (pair[0].clone(), pair[1].clone()))
-                .collect();
-
-            // restore per-package peer pinning from the
-            // lockfile. Same string shape as `dependencies`:
-            // `<peer_name>@<version>`. Empty for packages without
-            // peer dependencies (most of the tree). Load-bearing for
-            // v2 graph-key reproducibility — the v2 linker hashes
-            // peer pinning into the link-entry identity, so a warm
-            // install that forgets peer state computes a different
-            // graph key than the cold install and silently
-            // materializes a separate link entry (worst case: shares
-            // an entry with an unrelated project that happens to
-            // have matching dep edges + empty peers).
-            //
-            // Older lockfiles have no `peers = [...]` field; serde
-            // defaults to empty Vec. The first warm install on such
-            // a lockfile reconstructs with empty peers, which
-            // happens to match what the v2 linker would have
-            // produced under the empty-peer-context graph key — same
-            // wrong-but-self-consistent shape as before.
-            // Re-running a fresh resolve writes the peers field and
-            // upgrades the project to the correct shape.
-            let peers = if lp.peer_edges.is_empty() {
-                lp.peers
-                    .iter()
-                    .filter_map(|value| {
-                        value.rfind('@').map(|at| {
-                            lpm_common::PeerEdge::registry(
-                                &value[..at],
-                                &value[..at],
-                                &value[at + 1..],
-                            )
-                        })
-                    })
-                    .collect()
-            } else {
-                lp.peer_edges.clone()
-            };
-
-            let root_link_names = lp
-                .instance_id
-                .and_then(|instance_id| root_link_map.get(&instance_id).cloned());
-            let is_direct = root_link_names.as_deref().is_some_and(|names| {
-                names.iter().any(|name| {
-                    input.deps.contains_key(name) && !ambient_peer_installs.contains(name)
-                })
-            });
-
-            InstallPackage {
-                instance_id: lp.instance_id,
-                dependency_targets: lp
-                    .dependency_targets
-                    .iter()
-                    .map(|(local_name, target)| (local_name.clone(), *target))
-                    .collect(),
-                peer_targets: lp
-                    .peer_targets
-                    .iter()
-                    .map(|(local_name, target)| (local_name.clone(), *target))
-                    .collect(),
-                name: lp.name.clone(),
-                version: lp.version.clone(),
-                source: lp
-                    .source
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_REGISTRY_SOURCE.to_string()),
-                dependencies,
-                aliases,
-                // `root_link_names` restored from the lockfile's
-                // `root-aliases` map. `None` for transitive packages
-                // (no root symlink); `Some(vec)` for direct deps,
-                // including aliased ones.
-                root_link_names,
-                is_direct,
-                is_lpm,
-                peers,
-                integrity: lp.integrity.clone(),
-                unpacked_size: lp.unpacked_size,
-                registry_signatures: install_registry_signatures(&lp.registry_signatures),
-                registry_published_at: lp.registry_published_at.clone(),
-                platform: platform_meta_from_lockfile(lp),
-                node_engine: lp.node_engine.clone(),
-                optional: lp.optional,
-                // — gate a stored URL against scheme/shape/
-                // origin before reusing it. Any rejection downgrades
-                // to `None`, which forces on-demand lookup against
-                // the current registry.
-                tarball_url: match lp.source_kind() {
-                    Some(Ok(lpm_lockfile::Source::Git { url })) => github_archive_url(&url).ok(),
-                    _ => lp.tarball.as_deref().and_then(|url| {
-                        if !lpm_lockfile::is_recordable_tarball_hint(url) {
-                            input
-                                .gate_stats
-                                .query_string
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        match lpm_registry::evaluate_cached_url_for_package(
-                            url,
-                            &lp.name,
-                            input.client,
-                            input.route_table,
-                        ) {
-                            GateDecision::Accepted => Some(url.to_string()),
-                            GateDecision::RejectedScheme => {
-                                // Writer never emits scheme-unsafe URLs,
-                                // so this path signals a corrupt lockfile.
-                                // Counter-bumped for telemetry symmetry
-                                // with shape/origin — makes corrupt-
-                                // lockfile signals observable instead of
-                                // trace-log-only.
-                                input
-                                    .gate_stats
-                                    .scheme_mismatch
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                tracing::warn!(
-                                    "cached tarball URL for {}@{} has unsafe scheme; \
-                                 falling back to on-demand lookup",
-                                    lp.name,
-                                    lp.version,
-                                );
-                                None
-                            }
-                            GateDecision::RejectedShape => {
-                                input
-                                    .gate_stats
-                                    .shape_mismatch
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                tracing::warn!(
-                                    "cached tarball URL for {}@{} failed shape check; \
-                                 falling back to on-demand lookup",
-                                    lp.name,
-                                    lp.version,
-                                );
-                                None
-                            }
-                            GateDecision::RejectedQuery => None,
-                            GateDecision::RejectedOrigin => {
-                                // Expected after `LPM_REGISTRY_URL` switch:
-                                // stored `@lpm.dev/*` URLs mismatch the new
-                                // origin and fall through to on-demand
-                                // lookup against the mirror. The writeback
-                                // trigger ( Change 3) will persist the
-                                // rebased URLs on the next install.
-                                input
-                                    .gate_stats
-                                    .origin_mismatch
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                None
-                            }
-                        }
-                    }),
-                },
-                metadata_checked_for_tarball: false,
-                manifest_fingerprint: lp.manifest_fingerprint.clone(),
-            }
+            locked_package_to_install_package(
+                lp,
+                &root_link_map,
+                input.deps,
+                &ambient_peer_installs,
+                input.client,
+                input.route_table,
+                input.gate_stats,
+            )
         })
         .collect();
 
@@ -4016,6 +3850,140 @@ fn try_lockfile_fast_path_from_rows(
         obsolete_binary_lockfile,
         verified_local_archives,
     })
+}
+
+pub(super) fn locked_package_to_install_package(
+    lp: &lpm_lockfile::LockedPackage,
+    root_link_map: &HashMap<lpm_common::PackageInstanceId, Vec<String>>,
+    deps: &HashMap<String, String>,
+    ambient_peer_installs: &[String],
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    gate_stats: &GateStats,
+) -> InstallPackage {
+    let is_lpm = lp.name.starts_with("@lpm.dev/");
+
+    let dependencies: Vec<(String, String)> = lp
+        .dependencies
+        .iter()
+        .filter_map(|dep_str| {
+            dep_str
+                .rfind('@')
+                .map(|at| (dep_str[..at].to_string(), dep_str[at + 1..].to_string()))
+        })
+        .collect();
+
+    let aliases: HashMap<String, String> = lp
+        .alias_dependencies
+        .iter()
+        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .collect();
+
+    let peers = if lp.peer_edges.is_empty() {
+        lp.peers
+            .iter()
+            .filter_map(|value| {
+                value.rfind('@').map(|at| {
+                    lpm_common::PeerEdge::registry(&value[..at], &value[..at], &value[at + 1..])
+                })
+            })
+            .collect()
+    } else {
+        lp.peer_edges.clone()
+    };
+
+    let root_link_names = lp
+        .instance_id
+        .and_then(|instance_id| root_link_map.get(&instance_id).cloned());
+    let is_direct = root_link_names.as_deref().is_some_and(|names| {
+        names
+            .iter()
+            .any(|name| deps.contains_key(name) && !ambient_peer_installs.contains(name))
+    });
+
+    InstallPackage {
+        instance_id: lp.instance_id,
+        dependency_targets: lp
+            .dependency_targets
+            .iter()
+            .map(|(local_name, target)| (local_name.clone(), *target))
+            .collect(),
+        peer_targets: lp
+            .peer_targets
+            .iter()
+            .map(|(local_name, target)| (local_name.clone(), *target))
+            .collect(),
+        name: lp.name.clone(),
+        version: lp.version.clone(),
+        source: lp
+            .source
+            .clone()
+            .unwrap_or_else(|| DEFAULT_REGISTRY_SOURCE.to_string()),
+        dependencies,
+        aliases,
+        root_link_names,
+        is_direct,
+        is_lpm,
+        peers,
+        integrity: lp.integrity.clone(),
+        unpacked_size: lp.unpacked_size,
+        registry_signatures: install_registry_signatures(&lp.registry_signatures),
+        registry_published_at: lp.registry_published_at.clone(),
+        platform: platform_meta_from_lockfile(lp),
+        node_engine: lp.node_engine.clone(),
+        optional: lp.optional,
+        tarball_url: match lp.source_kind() {
+            Some(Ok(lpm_lockfile::Source::Git { url })) => github_archive_url(&url).ok(),
+            _ => lp.tarball.as_deref().and_then(|url| {
+                if !lpm_lockfile::is_recordable_tarball_hint(url) {
+                    gate_stats
+                        .query_string
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                match lpm_registry::evaluate_cached_url_for_package(
+                    url,
+                    &lp.name,
+                    client,
+                    route_table,
+                ) {
+                    GateDecision::Accepted => Some(url.to_string()),
+                    GateDecision::RejectedScheme => {
+                        gate_stats
+                            .scheme_mismatch
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tracing::warn!(
+                            "cached tarball URL for {}@{} has unsafe scheme; \
+                         falling back to on-demand lookup",
+                            lp.name,
+                            lp.version,
+                        );
+                        None
+                    }
+                    GateDecision::RejectedShape => {
+                        gate_stats
+                            .shape_mismatch
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tracing::warn!(
+                            "cached tarball URL for {}@{} failed shape check; \
+                         falling back to on-demand lookup",
+                            lp.name,
+                            lp.version,
+                        );
+                        None
+                    }
+                    GateDecision::RejectedQuery => None,
+                    GateDecision::RejectedOrigin => {
+                        gate_stats
+                            .origin_mismatch
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        None
+                    }
+                }
+            }),
+        },
+        metadata_checked_for_tarball: false,
+        manifest_fingerprint: lp.manifest_fingerprint.clone(),
+    }
 }
 
 /// — rebuild the root-level alias map from `packages`

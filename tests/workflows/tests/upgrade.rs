@@ -3046,3 +3046,108 @@ async fn upgrade_and_install_warn_about_strict_ssl_false_once() {
         "the upgrade must have installed: {lockfile}"
     );
 }
+
+#[tokio::test]
+async fn upgrade_single_package_reuses_unchanged_locked_subgraphs() {
+    let mock = MockRegistry::start().await;
+    for (name, version) in [("keep-one", "1.0.0"), ("keep-two", "1.0.0")] {
+        mock.with_full_package_metadata(
+            name,
+            version,
+            &[(version, serde_json::json!({}), Some(make_tarball(name, version)))],
+        )
+        .await;
+    }
+    mock.with_full_package_metadata(
+        "bump-me",
+        "1.1.0",
+        &[
+            ("1.0.0", serde_json::json!({}), Some(make_tarball("bump-me", "1.0.0"))),
+            ("1.1.0", serde_json::json!({}), Some(make_tarball("bump-me", "1.1.0"))),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "incremental-upgrade-test",
+  "version": "1.0.0",
+  "dependencies": {
+    "keep-one": "^1.0.0",
+    "keep-two": "^1.0.0",
+    "bump-me": "1.0.0"
+  }
+}"#,
+    );
+
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+
+    let metadata_cache = project.home().join(".lpm").join("cache").join("metadata");
+    if metadata_cache.exists() {
+        std::fs::remove_dir_all(&metadata_cache).expect("clear metadata cache");
+    }
+
+    let requests_before = mock
+        .server()
+        .received_requests()
+        .await
+        .expect("received requests")
+        .len();
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["upgrade", "bump-me", "-y"])
+        .output()
+        .expect("run lpm upgrade bump-me");
+    assert!(
+        output.status.success(),
+        "upgrade bump-me failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let lockfile = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock"))
+        .expect("read lockfile after upgrade");
+    assert!(
+        lockfile
+            .packages
+            .iter()
+            .any(|p| p.name == "bump-me" && p.version == "1.1.0"),
+        "bump-me must upgrade to 1.1.0"
+    );
+    assert!(
+        lockfile
+            .packages
+            .iter()
+            .any(|p| p.name == "keep-one" && p.version == "1.0.0"),
+        "keep-one must stay at 1.0.0"
+    );
+    assert!(
+        lockfile
+            .packages
+            .iter()
+            .any(|p| p.name == "keep-two" && p.version == "1.0.0"),
+        "keep-two must stay at 1.0.0"
+    );
+
+    let requests_after = mock
+        .server()
+        .received_requests()
+        .await
+        .expect("received requests");
+    for req in &requests_after[requests_before..] {
+        let path = req.url.path();
+        let body = String::from_utf8_lossy(&req.body);
+        assert!(
+            !path.contains("keep-one")
+                && !path.contains("keep-two")
+                && !body.contains("keep-one")
+                && !body.contains("keep-two"),
+            "unchanged roots must not be refetched during single-package upgrade; saw {} {}",
+            req.method,
+            path
+        );
+    }
+}

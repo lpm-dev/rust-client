@@ -7,6 +7,13 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::commands::install) install_accounting: ManagedInstallAccounting,
     pub(in crate::commands::install) route_table: RouteTable,
     pub(in crate::commands::install) project_dir: &'a Path,
+    pub(in crate::commands::install) lockfile_path: &'a Path,
+    pub(in crate::commands::install) current_importer_snapshot: &'a lpm_lockfile::ImporterSnapshot,
+    pub(in crate::commands::install) catalog_resolutions:
+        &'a [lpm_workspace::CatalogProtocolResolution],
+    pub(in crate::commands::install) dependency_catalog_resolution_count: usize,
+    pub(in crate::commands::install) overrides_changed: bool,
+    pub(in crate::commands::install) workspace_root_provider_state_changed: bool,
     pub(in crate::commands::install) deps: &'a mut HashMap<String, String>,
     pub(in crate::commands::install) pkg: &'a lpm_workspace::PackageJson,
     pub(in crate::commands::install) requested_add_count: Option<usize>,
@@ -107,6 +114,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         install_accounting,
         route_table,
         project_dir,
+        lockfile_path,
+        current_importer_snapshot,
+        catalog_resolutions,
+        dependency_catalog_resolution_count,
+        overrides_changed,
+        workspace_root_provider_state_changed,
         deps,
         pkg,
         requested_add_count,
@@ -280,11 +293,6 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                 } else {
                     HashMap::new()
                 };
-                let resolver_root_dependencies =
-                    lpm_resolver::RootDependencies::with_optional_names(
-                        constrained_deps,
-                        optional_registry_roots,
-                    );
                 let resolve_start = Instant::now();
                 let fusion_disabled = std::env::var("LPM_GREEDY_FUSION").as_deref() == Ok("0");
                 let fusion_enabled_local = !pubgrub_opt_out && !fusion_disabled;
@@ -297,10 +305,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                     "greedy-fusion"
                 };
 
-                let (resolve_res, initial_batch_ms_measured): (
-                    Result<lpm_resolver::ResolveResult, LpmError>,
-                    u128,
-                ) = if fusion_enabled_local {
+                let incremental_attempt = if fusion_enabled_local {
                     let fetch_overlap_allowed_local = fetch_overlap_enabled(
                         fusion_enabled_local,
                         force,
@@ -311,26 +316,125 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                     let fetch_overlap_downloads_during_resolve = fetch_overlap_allowed_local
                         && !resolve_ahead
                         && !preflight_disables_tarball_prefetch;
-                    if preflight_disables_tarball_prefetch && fetch_overlap_allowed_local {
-                        post_firewall_fetch_overlap_allowed = true;
-                    }
-                    if resolve_ahead && fetch_overlap_allowed_local {
-                        post_firewall_fetch_overlap_allowed = true;
-                    }
-                    let npm_fanout = positive_usize_env_or_default(
+                    let incremental_npm_fanout = positive_usize_env_or_default(
                         "LPM_NPM_FANOUT",
                         default_fusion_npm_fanout(
                             fetch_overlap_downloads_during_resolve,
                             resolver_min_age_secs,
                         ),
                     );
-                    let speculation_permits = positive_usize_env_or_default(
-                        ENV_FUSION_SPECULATION_PERMITS,
-                        DEFAULT_FUSION_SPECULATION_PERMITS,
-                    );
+                    Some(
+                        super::incremental::try_incremental_resolution(
+                            super::incremental::IncrementalResolutionInput {
+                                lockfile_path,
+                                current_importer_snapshot,
+                                catalog_resolutions,
+                                dependency_catalog_resolution_count,
+                                constrained_deps: &constrained_deps,
+                                optional_registry_roots: &optional_registry_roots,
+                                pkg,
+                                arc_client: &arc_client,
+                                route_table: &route_table,
+                                gate_stats: &gate_stats,
+                                store_v2_handle: store_v2_handle.as_ref(),
+                                override_set: &override_set,
+                                overrides_changed,
+                                workspace_root_provider_state_changed,
+                                force,
+                                auto_install_peers,
+                                strict_peer_dependencies,
+                                resolver_min_age_secs,
+                                resolver_policy: &resolver_policy,
+                                npm_fanout: incremental_npm_fanout,
+                                locked_integrities,
+                                tarball_url_install_pkgs: &tarball_url_install_pkgs,
+                                v2_workspace_root_pre_resolve,
+                                non_registry_source_deps: &non_registry_source_deps,
+                                promoted_workspace_registry_roots,
+                                workspace_member_deps,
+                            },
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
 
-                    let shared_cache: lpm_resolver::SharedCache = Arc::new(dashmap::DashMap::new());
-                    seed_workspace_resolver_cache(&shared_cache, all_workspace_members)?;
+                match incremental_attempt {
+                    Some(super::incremental::IncrementalResolutionAttempt::Hit(outcome)) => {
+                        let fetch_overlap_allowed_local = fetch_overlap_enabled(
+                            fusion_enabled_local,
+                            force,
+                            omit_policy.dev || omit_policy.optional,
+                        );
+                        if fetch_overlap_allowed_local
+                            && (npm_firewall_mode.disables_tarball_prefetch()
+                                || tarball_prefetch_held
+                                || resolve_ahead)
+                        {
+                            post_firewall_fetch_overlap_allowed = true;
+                        }
+                        let ms = resolve_start.elapsed().as_millis();
+                        resolver_stage_timing = outcome.resolver_stage_timing;
+                        ambient_peer_installs_for_lockfile = outcome.ambient_peer_installs;
+                        (
+                            outcome.packages,
+                            ms,
+                            false,
+                            outcome.platform_skipped,
+                            outcome.latest_versions,
+                        )
+                    }
+                    other => {
+                        let reused_delta_cache = match other {
+                            Some(super::incremental::IncrementalResolutionAttempt::Fallback {
+                                reused_cache,
+                            }) => reused_cache,
+                            _ => None,
+                        };
+                        let resolver_root_dependencies =
+                            lpm_resolver::RootDependencies::with_optional_names(
+                                constrained_deps,
+                                optional_registry_roots,
+                            );
+
+                        let (resolve_res, initial_batch_ms_measured): (
+                            Result<lpm_resolver::ResolveResult, LpmError>,
+                            u128,
+                        ) = if fusion_enabled_local {
+                            let fetch_overlap_allowed_local = fetch_overlap_enabled(
+                                fusion_enabled_local,
+                                force,
+                                omit_policy.dev || omit_policy.optional,
+                            );
+                            let preflight_disables_tarball_prefetch =
+                                npm_firewall_mode.disables_tarball_prefetch()
+                                    || tarball_prefetch_held;
+                            let fetch_overlap_downloads_during_resolve =
+                                fetch_overlap_allowed_local
+                                    && !resolve_ahead
+                                    && !preflight_disables_tarball_prefetch;
+                            if preflight_disables_tarball_prefetch && fetch_overlap_allowed_local {
+                                post_firewall_fetch_overlap_allowed = true;
+                            }
+                            if resolve_ahead && fetch_overlap_allowed_local {
+                                post_firewall_fetch_overlap_allowed = true;
+                            }
+                            let npm_fanout = positive_usize_env_or_default(
+                                "LPM_NPM_FANOUT",
+                                default_fusion_npm_fanout(
+                                    fetch_overlap_downloads_during_resolve,
+                                    resolver_min_age_secs,
+                                ),
+                            );
+                            let speculation_permits = positive_usize_env_or_default(
+                                ENV_FUSION_SPECULATION_PERMITS,
+                                DEFAULT_FUSION_SPECULATION_PERMITS,
+                            );
+
+                            let shared_cache: lpm_resolver::SharedCache =
+                                reused_delta_cache.unwrap_or_else(|| Arc::new(dashmap::DashMap::new()));
+                            seed_workspace_resolver_cache(&shared_cache, all_workspace_members)?;
                     let (spec_tx, spawned_speculation) = if speculation_enabled {
                         let (spec_tx, spec_rx) =
                             tokio::sync::mpsc::channel::<(String, SpeculativePackageMetadata)>(512);
@@ -691,6 +795,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                 packages.extend(tarball_url_install_pkgs.iter().cloned());
                 apply_post_resolve_directory_link_fixup(&mut packages, &non_registry_source_deps)?;
                 (packages, ms, false, platform_skipped, latest)
+                    }
+                }
             }
         };
     let wf_resolve_end_ms = start.elapsed().as_millis();

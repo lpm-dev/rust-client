@@ -312,6 +312,7 @@ pub async fn run(
             locked_integrities: None,
             firewall_bypass_root: Some(cwd),
             firewall_bypass_report: Some(std::sync::Arc::clone(&firewall_bypass_report)),
+            manifest_finalizer: None,
         }),
         lpm_common::LpmRoot::from_dir(plan.output_dir.join(".lpm")),
     )

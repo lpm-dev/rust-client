@@ -458,6 +458,9 @@ pub(crate) struct InstallCallerContext<'a> {
     pub(crate) firewall_bypass_root: Option<&'a Path>,
     /// Where the install hands what LPM Firewall bypass rules let through.
     pub(crate) firewall_bypass_report: Option<Arc<FirewallBypassReport>>,
+    /// Optional inline manifest finalizer for add-path installs so `package.json`
+    /// is finalized before `lpm.lock` and `.lpm/install-hash` are written once.
+    pub(crate) manifest_finalizer: Option<manifest::AddManifestFinalizer<'a>>,
 }
 
 impl From<RouteTable> for InstallCallerContext<'_> {
@@ -469,11 +472,12 @@ impl From<RouteTable> for InstallCallerContext<'_> {
             locked_integrities: None,
             firewall_bypass_root: None,
             firewall_bypass_report: None,
+            manifest_finalizer: None,
         }
     }
 }
 
-impl InstallCallerContext<'_> {
+impl<'a> InstallCallerContext<'a> {
     /// A context that only collects what LPM Firewall bypass rules let
     /// through, for a command that runs an install of its own.
     pub(crate) fn reporting_firewall_bypasses(report: Arc<FirewallBypassReport>) -> Self {
@@ -484,7 +488,16 @@ impl InstallCallerContext<'_> {
             locked_integrities: None,
             firewall_bypass_root: None,
             firewall_bypass_report: Some(report),
+            manifest_finalizer: None,
         }
+    }
+
+    pub(super) fn with_manifest_finalizer(
+        mut self,
+        finalizer: manifest::AddManifestFinalizer<'a>,
+    ) -> Self {
+        self.manifest_finalizer = Some(finalizer);
+        self
     }
 }
 
@@ -1093,10 +1106,11 @@ async fn run_install_pipeline(
         .as_ref()
         .and_then(|context| context.policy_project_dir)
         .unwrap_or(project_dir);
-    let (preloaded_route_table, mut expectations) = caller_context
+    let (preloaded_route_table, manifest_finalizer, mut expectations) = caller_context
         .map(|context| {
             (
                 context.route_table,
+                context.manifest_finalizer,
                 InstallExpectations {
                     root: context.expected_root,
                     locked_integrities: context.locked_integrities,
@@ -1202,6 +1216,7 @@ async fn run_install_pipeline(
             emit_install_report,
             reserve_stdout,
             preloaded_route_table,
+            manifest_finalizer,
             &lpm_root,
         )),
     );
@@ -1404,6 +1419,7 @@ async fn run_with_options_under_store_lock(
     // See `run_with_options_with_lpm_root` for the stdio contract.
     reserve_stdout: bool,
     preloaded_route_table: Option<RouteTable>,
+    manifest_finalizer: Option<manifest::AddManifestFinalizer<'_>>,
     lpm_root: &lpm_common::LpmRoot,
 ) -> Result<(), LpmError> {
     let start = Instant::now();
@@ -1633,7 +1649,7 @@ async fn run_with_options_under_store_lock(
         resolutions,
         override_catalogs,
         override_catalog_resolutions,
-        dependency_catalog_resolution_count,
+        mut dependency_catalog_resolution_count,
         override_set,
     } = prepare_override_resolution_state(OverrideResolutionInput {
         package: &pkg,
@@ -2176,6 +2192,12 @@ async fn run_with_options_under_store_lock(
         install_accounting,
         route_table: route_table.clone(),
         project_dir,
+        lockfile_path: &lockfile_path,
+        current_importer_snapshot: &current_importer_snapshot,
+        catalog_resolutions: &catalog_resolutions,
+        dependency_catalog_resolution_count,
+        overrides_changed: override_drift.changed(),
+        workspace_root_provider_state_changed,
         deps: &mut deps,
         pkg: &pkg,
         requested_add_count,
@@ -2840,6 +2862,41 @@ async fn run_with_options_under_store_lock(
         .await,
     );
 
+    let mut finalized_in_pipeline = false;
+    if let Some(finalizer) = manifest_finalizer {
+        let direct_versions = collect_direct_versions(&packages);
+        let doc_mutated = manifest::finalize_packages_in_manifest_with_catalog_policy_changed(
+            finalizer.staged,
+            &direct_versions,
+            finalizer.save_flags,
+            finalizer.save_config,
+            finalizer.catalog_policy,
+        )?;
+        let cleaned = if finalizer.cleanup_unused_catalogs {
+            cleanup_unused_catalogs_after_install(project_dir)?
+        } else {
+            false
+        };
+        if doc_mutated || cleaned {
+            manifest::refresh_finalized_manifest_lockfile_state(
+                project_dir,
+                &pkg_json_path,
+                workspace.as_deref(),
+                cleaned,
+                auto_install_peers,
+                &packages_for_lockfile,
+                &override_catalog_resolutions,
+                &mut current_importer_snapshot,
+                &mut catalog_resolutions,
+                &mut dependency_catalog_resolution_count,
+            )?;
+        }
+        finalized_in_pipeline = true;
+        finalizer
+            .finalized
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     let lockfile_write_result = run_online_lockfile_write_phase(OnlineLockfileWritePhaseInput {
         project_dir,
         lockfile_path: &lockfile_path,
@@ -3095,7 +3152,7 @@ async fn run_with_options_under_store_lock(
     // check can take the mtime fast path.
     if omit_policy.is_default() {
         let proof_context = if !catalogs_cleaned
-            && direct_versions_out.is_none()
+            && (direct_versions_out.is_none() || finalized_in_pipeline)
             && policy_project_dir == project_dir
         {
             let parsed_lockfile = if !auto_build_attempted {

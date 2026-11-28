@@ -301,6 +301,7 @@ async fn install_dlx_target(
             locked_integrities: None,
             firewall_bypass_root: None,
             firewall_bypass_report: firewall_bypass_report.clone(),
+            manifest_finalizer: None,
         }),
         lpm_common::LpmRoot::from_env()?,
     )

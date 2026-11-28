@@ -1,6 +1,7 @@
 pub(super) mod experimental;
 mod fetch_schedule;
 mod graph;
+mod incremental;
 pub(super) mod metadata;
 pub(super) mod metrics;
 pub(super) mod online;
