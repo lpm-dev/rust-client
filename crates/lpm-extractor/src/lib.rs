@@ -2273,14 +2273,18 @@ pub fn sanitize_entry_path(path: &Path) -> Result<Option<PathBuf>, LpmError> {
                 return Err(path_traversal_error(path));
             }
             #[cfg(windows)]
-            Component::Normal(name) if is_windows_reserved_device_name(name) => {
+            Component::Normal(name)
+                if lpm_common::names::is_windows_device_name(&name.to_string_lossy()) =>
+            {
                 return Err(LpmError::Registry(format!(
                     "reserved Windows device name in tarball entry: {}",
                     path.display()
                 )));
             }
             #[cfg(windows)]
-            Component::Normal(name) if has_windows_invalid_filename_chars(name) => {
+            Component::Normal(name)
+                if lpm_common::names::has_character_windows_forbids(&name.to_string_lossy()) =>
+            {
                 return Err(LpmError::Registry(format!(
                     "invalid Windows filename characters in tarball entry: {}",
                     path.display()
@@ -2502,54 +2506,6 @@ fn append_case_fold_component_key(key: &mut String, component: &OsStr) {
     for ch in trimmed.chars() {
         key.extend(ch.to_lowercase());
     }
-}
-
-#[cfg(any(windows, test))]
-fn is_windows_reserved_device_name(component: &OsStr) -> bool {
-    let component = component.to_string_lossy();
-    let trimmed = component.trim_end_matches([' ', '.']);
-    let stem = trimmed
-        .split(['.', ':'])
-        .next()
-        .unwrap_or(trimmed)
-        .trim_end_matches(' ');
-    if stem.eq_ignore_ascii_case("CON")
-        || stem.eq_ignore_ascii_case("PRN")
-        || stem.eq_ignore_ascii_case("AUX")
-        || stem.eq_ignore_ascii_case("NUL")
-        || stem.eq_ignore_ascii_case("CLOCK$")
-        || stem.eq_ignore_ascii_case("CONIN$")
-        || stem.eq_ignore_ascii_case("CONOUT$")
-    {
-        return true;
-    }
-    if let Some(prefix) = stem.as_bytes().get(..3)
-        && (prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
-    {
-        return matches!(
-            &stem[3..],
-            "1" | "2"
-                | "3"
-                | "4"
-                | "5"
-                | "6"
-                | "7"
-                | "8"
-                | "9"
-                | "\u{00B9}"
-                | "\u{00B2}"
-                | "\u{00B3}"
-        );
-    }
-    false
-}
-
-#[cfg(any(windows, test))]
-fn has_windows_invalid_filename_chars(component: &OsStr) -> bool {
-    component
-        .to_string_lossy()
-        .chars()
-        .any(|ch| matches!(ch, ':' | '<' | '>' | '"' | '|' | '?' | '*') || (ch as u32) < 0x20)
 }
 
 #[cfg(test)]
@@ -4954,78 +4910,6 @@ mod tests {
             "growth exceeding container budget must route to streaming without oversized allocation"
         );
         assert_eq!(*tiny_budget.lock_available(), 16 * 1024);
-    }
-
-    #[test]
-    fn windows_reserved_device_name_classification_covers_ports_and_case() {
-        for reserved in [
-            "CON",
-            "con",
-            "Con.txt",
-            "prn ",
-            "aux.",
-            "NUL.js",
-            "NUL .txt",
-            "NUL:",
-            "COM1:",
-            "CON:x",
-            "CLOCK$",
-            "clock$.bin",
-            "CONIN$",
-            "conout$.js",
-            "COM1",
-            "com9.ts",
-            "COM\u{00B9}",
-            "com\u{00B2}.txt",
-            "LPT1",
-            "lpt5.json",
-            "LPT\u{00B3}.json",
-        ] {
-            assert!(
-                is_windows_reserved_device_name(OsStr::new(reserved)),
-                "expected reserved: {reserved}"
-            );
-        }
-        for allowed in [
-            "COM0", "COM10", "LPT0", "LPT10", "CONSOL", "CLOCK", "CLOCK$1", "index.js", "nu",
-        ] {
-            assert!(
-                !is_windows_reserved_device_name(OsStr::new(allowed)),
-                "expected allowed: {allowed}"
-            );
-        }
-    }
-
-    #[test]
-    fn windows_invalid_filename_chars_rejects_ads_wildcards_and_controls() {
-        for invalid in [
-            "a.js:stream",
-            "sub::$INDEX_ALLOCATION",
-            "a<b.js",
-            "a>b.js",
-            "a\"b.js",
-            "a|b.js",
-            "a?b.js",
-            "a*b.js",
-            "ctrl\x01name.js",
-            "tab\tname.js",
-        ] {
-            assert!(
-                has_windows_invalid_filename_chars(OsStr::new(invalid)),
-                "expected invalid Windows filename: {invalid:?}"
-            );
-        }
-        for allowed in [
-            "index.js",
-            "file-name_1.2.3.mjs",
-            "caf\u{00e9}.ts",
-            "CLOCK$",
-        ] {
-            assert!(
-                !has_windows_invalid_filename_chars(OsStr::new(allowed)),
-                "expected allowed Windows filename: {allowed:?}"
-            );
-        }
     }
 
     #[cfg(target_os = "macos")]
