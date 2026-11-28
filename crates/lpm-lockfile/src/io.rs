@@ -59,6 +59,25 @@ impl Lockfile {
         })
     }
 
+    /// Read only the target project's lockfile view, skipping the ancestor
+    /// workspace root projection when invoked from a workspace member.
+    pub fn read_project_view(project_dir: &Path) -> Result<Self, LockfileError> {
+        let project_root = if project_dir.join(LOCKFILE_NAME).exists() {
+            project_dir
+        } else {
+            project_dir
+                .ancestors()
+                .find(|ancestor| ancestor.join("package.json").is_file())
+                .unwrap_or(project_dir)
+        };
+        let selected = read_project_document(project_root)?;
+        if selected.importer == "." {
+            selected.lockfile.0.into_root_importer()
+        } else {
+            selected.lockfile.project_importer(&selected.importer)
+        }
+    }
+
     /// Read the complete owning lockfile, including all workspace importers.
     /// A lockfile-only directory takes precedence over an unrelated ancestor
     /// manifest; an ancestor union that records this project remains authoritative.

@@ -161,7 +161,7 @@ struct EnrichedCandidate {
     patch_invalidation: Option<PatchInvalidation>,
     lookup_name: String,
     route: MetadataRoute,
-    selected_metadata: Arc<PackageMetadata>,
+    selected_metadata: Option<Arc<PackageMetadata>>,
 }
 
 // ── Entry point ─────────────────────────────────────────────────────
@@ -319,9 +319,10 @@ pub async fn run(
         install_ui::phase("Checking dependencies for newer matching versions");
     }
 
+    let upgradeable_deps_count = upgradeable_deps.len();
     let mut job_indices: HashMap<(MetadataRoute, String), usize> =
-        HashMap::with_capacity(upgradeable_deps.len());
-    let mut jobs: Vec<MetadataJob> = Vec::with_capacity(upgradeable_deps.len());
+        HashMap::with_capacity(upgradeable_deps_count);
+    let mut jobs: Vec<MetadataJob> = Vec::with_capacity(upgradeable_deps_count);
     for (dependency_index, dependency) in upgradeable_deps.iter().enumerate() {
         let key = (dependency.route, dependency.lookup_name.clone());
         if let Some(job_index) = job_indices.get(&key).copied() {
@@ -350,102 +351,133 @@ pub async fn run(
         .client
         .clone_with_config()
         .without_metadata_memory_cache();
-    let install_client = read_context.client.clone_with_metadata_memory_cache();
-    let planning_client_ref = &planning_client;
-    let release_age_policy_ref = &release_age_policy;
-    let fetches = futures::stream::iter(jobs.into_iter().map(move |job| async move {
-        let result = async {
-            let mut metadata =
-                fetch_metadata(planning_client_ref, job.route, &job.lookup_name).await?;
-            let release_time_source = match job.route {
-                MetadataRoute::PublicNpm => {
-                    crate::release_age_selection::ReleaseTimeMetadataSource::NpmDirect
-                }
-                MetadataRoute::Lpm | MetadataRoute::ConfiguredRegistry => {
-                    crate::release_age_selection::ReleaseTimeMetadataSource::WorkerOnly
-                }
-            };
-            crate::release_age_selection::hydrate_release_times_if_needed(
-                planning_client_ref,
-                &mut metadata,
-                release_age_policy_ref,
-                release_time_source,
-            )
-            .await?;
-            let allowed_versions = crate::release_age_selection::allowed_version_index(
-                &metadata,
-                release_age_policy_ref,
-            )?;
-            Ok::<_, LpmError>((Arc::new(metadata), allowed_versions))
-        }
-        .await;
-        (job, result)
-    }))
-    .buffer_unordered(METADATA_PLANNING_CONCURRENCY);
-    futures::pin_mut!(fetches);
-
     let mut candidates = Vec::with_capacity(upgradeable_deps.len());
     let mut fetch_failures: Vec<(usize, usize, String)> = Vec::new();
-    while let Some((job, metadata_result)) = fetches.next().await {
-        let (metadata, allowed_versions) = match metadata_result {
-            Ok(result) => result,
-            Err(error) => {
-                // No other lpm.dev lookup with the same credential will
-                // succeed; another registry's 401 fails only its packages.
-                if error.is_lpm_credential_failure() {
-                    return Err(error);
+    {
+        let planning_client_ref = &planning_client;
+        let release_age_policy_ref = &release_age_policy;
+        let upgradeable_deps_ref = &upgradeable_deps;
+        let fetches = futures::stream::iter(jobs.into_iter().map(move |job| async move {
+            let result = async {
+                let mut metadata =
+                    fetch_metadata(planning_client_ref, job.route, &job.lookup_name).await?;
+                let mut direct_specs: Vec<&str> = Vec::new();
+                let mut need_version_list = false;
+                for &dependency_index in &job.dependency_indices {
+                    let range = upgradeable_deps_ref[dependency_index].range.as_str();
+                    if metadata.dist_tags.contains_key(range) {
+                        direct_specs.push(range);
+                    } else if VersionReq::parse(range).is_err() {
+                        direct_specs.push(range);
+                        if !metadata.versions.contains_key(range) {
+                            need_version_list = true;
+                        }
+                    } else if mode == ResolvedMode::Interactive || !major {
+                        need_version_list = true;
+                    }
                 }
-                let Some(&first_dependency_index) = job.dependency_indices.first() else {
-                    return Err(LpmError::Registry(format!(
-                        "internal upgrade planner error: metadata job for {} has no dependencies",
-                        job.lookup_name
-                    )));
+                let release_time_source = match job.route {
+                    MetadataRoute::PublicNpm => {
+                        crate::release_age_selection::ReleaseTimeMetadataSource::NpmDirect
+                    }
+                    MetadataRoute::Lpm | MetadataRoute::ConfiguredRegistry => {
+                        crate::release_age_selection::ReleaseTimeMetadataSource::WorkerOnly
+                    }
                 };
-                let affected_count = job.dependency_indices.len();
-                let package_names =
-                    bounded_dependency_name_list(&job.dependency_indices, &upgradeable_deps);
-                let detail = truncate_metadata_failure_detail(&error.to_string());
-                tracing::warn!(
-                    "failed to fetch metadata for {} via {}: {}",
-                    package_names,
-                    job.lookup_name,
-                    detail
-                );
-                fetch_failures.push((
-                    first_dependency_index,
-                    affected_count,
-                    format!("{package_names}: {detail}"),
-                ));
-                continue;
+                crate::release_age_selection::hydrate_release_times_for_specs_if_needed(
+                    planning_client_ref,
+                    &mut metadata,
+                    release_age_policy_ref,
+                    release_time_source,
+                    &direct_specs,
+                    need_version_list,
+                )
+                .await?;
+                let allowed_versions =
+                    crate::release_age_selection::AllowedVersionLookup::for_specs(
+                        &metadata,
+                        release_age_policy_ref,
+                        need_version_list,
+                    )?;
+                if !dry_run {
+                    compact_metadata_for_install_seed(&mut metadata);
+                }
+                Ok::<_, LpmError>((Arc::new(metadata), allowed_versions))
             }
-        };
+            .await;
+            (job, result)
+        }))
+        .buffer_unordered(METADATA_PLANNING_CONCURRENCY);
+        futures::pin_mut!(fetches);
 
-        for dependency_index in job.dependency_indices {
-            let dependency = &upgradeable_deps[dependency_index];
-            match plan_upgrade_dependency(
-                dependency,
-                &metadata,
-                &allowed_versions,
-                mode,
-                major,
-                &release_age_policy,
-                &roots,
-                &patched_deps,
-                &overrides,
-            ) {
-                Ok(planned) => candidates.extend(planned),
-                Err(error) => fetch_failures.push((
-                    dependency_index,
-                    1,
-                    format!(
-                        "{}: {}",
-                        dependency.name,
-                        truncate_metadata_failure_detail(&error.to_string())
-                    ),
-                )),
+        while let Some((job, metadata_result)) = fetches.next().await {
+            let (metadata, allowed_versions) = match metadata_result {
+                Ok(result) => result,
+                Err(error) => {
+                    // No other lpm.dev lookup with the same credential will
+                    // succeed; another registry's 401 fails only its packages.
+                    if error.is_lpm_credential_failure() {
+                        return Err(error);
+                    }
+                    let Some(&first_dependency_index) = job.dependency_indices.first() else {
+                        return Err(LpmError::Registry(format!(
+                            "internal upgrade planner error: metadata job for {} has no dependencies",
+                            job.lookup_name
+                        )));
+                    };
+                    let affected_count = job.dependency_indices.len();
+                    let package_names =
+                        bounded_dependency_name_list(&job.dependency_indices, &upgradeable_deps);
+                    let detail = truncate_metadata_failure_detail(&error.to_string());
+                    tracing::warn!(
+                        "failed to fetch metadata for {} via {}: {}",
+                        package_names,
+                        job.lookup_name,
+                        detail
+                    );
+                    fetch_failures.push((
+                        first_dependency_index,
+                        affected_count,
+                        format!("{package_names}: {detail}"),
+                    ));
+                    continue;
+                }
+            };
+
+            for dependency_index in job.dependency_indices {
+                let dependency = &upgradeable_deps[dependency_index];
+                match plan_upgrade_dependency(
+                    dependency,
+                    &metadata,
+                    &allowed_versions,
+                    mode,
+                    major,
+                    !dry_run,
+                    &release_age_policy,
+                    &roots,
+                    &patched_deps,
+                    &overrides,
+                ) {
+                    Ok(planned) => candidates.extend(planned),
+                    Err(error) => fetch_failures.push((
+                        dependency_index,
+                        1,
+                        format!(
+                            "{}: {}",
+                            dependency.name,
+                            truncate_metadata_failure_detail(&error.to_string())
+                        ),
+                    )),
+                }
             }
         }
     }
+    drop(planning_client);
+    drop(job_indices);
+    drop(upgradeable_deps);
+    drop(patched_deps);
+    drop(overrides);
+    drop(release_age_policy);
 
     if !fetch_failures.is_empty() {
         fetch_failures.sort_by_key(|(dependency_index, _, _)| *dependency_index);
@@ -466,6 +498,7 @@ pub async fn run(
         a.name.cmp(&b.name).then(a.to.cmp(&b.to)) // within-major first since it's lower
     });
 
+    let checked_count = upgradeable_deps_count;
     if candidates.is_empty() {
         if json_output {
             emit_upgrade_json(
@@ -482,7 +515,7 @@ pub async fn run(
                 read_context.announce();
             }
             if let Some(message) = up_to_date_message(
-                upgradeable_deps.len(),
+                checked_count,
                 skipped_private.len() + skipped_non_registry.len(),
                 !requested_packages.is_empty(),
             ) {
@@ -499,7 +532,7 @@ pub async fn run(
     let selected = match mode {
         ResolvedMode::NonInteractive => candidates,
         ResolvedMode::Interactive => {
-            let selection = select_candidates_interactively(&candidates)?;
+            let selection = select_candidates_interactively(candidates)?;
             if selection.is_empty() {
                 if !dry_run {
                     read_context.announce();
@@ -513,7 +546,7 @@ pub async fn run(
 
     // Deduplicate: if both within-major and absolute-latest rows were
     // selected for the same package, take the highest target version.
-    let deduped = deduplicate_by_highest_target(selected);
+    let mut deduped = deduplicate_by_highest_target(selected);
 
     // ── Display + dry-run gate ──────────────────────────────────────
 
@@ -566,7 +599,8 @@ pub async fn run(
         }
     }
 
-    seed_selected_metadata_for_install(&install_client, &deduped)?;
+    let install_client = read_context.client.clone_with_metadata_memory_cache();
+    seed_selected_metadata_for_install(&install_client, &mut deduped)?;
     let mut root_versions = HashMap::new();
     for (name, value, kind) in extract_deps_from_value(&doc) {
         let (spec, range) = ManifestDependencySpec::from_manifest_value(&name, &value)?;
@@ -629,6 +663,7 @@ pub async fn run(
             },
         );
     }
+    drop(roots);
 
     // ── Mutate package.json ─────────────────────────────────────────
 
@@ -795,23 +830,38 @@ pub async fn run(
     Ok(())
 }
 
+fn compact_metadata_for_install_seed(metadata: &mut PackageMetadata) {
+    metadata.description = None;
+    for version in metadata.versions.values_mut() {
+        version.readme = None;
+        version.description = None;
+    }
+}
+
 fn seed_selected_metadata_for_install(
     client: &RegistryClient,
-    candidates: &[EnrichedCandidate],
+    candidates: &mut [EnrichedCandidate],
 ) -> Result<(), LpmError> {
     let mut seeded = std::collections::HashSet::with_capacity(candidates.len());
-    for candidate in candidates {
-        if seeded.insert((candidate.route, candidate.lookup_name.as_str()))
-            && !client.seed_metadata_for_command(
+    for candidate in candidates.iter_mut() {
+        let metadata = candidate.selected_metadata.take();
+        if seeded.insert((candidate.route, candidate.lookup_name.clone())) {
+            let Some(metadata) = metadata else {
+                return Err(LpmError::Registry(format!(
+                    "failed to retain validated upgrade metadata for '{}'",
+                    candidate.lookup_name
+                )));
+            };
+            if !client.seed_metadata_for_command(
                 &candidate.lookup_name,
                 &candidate.route.upstream_route(),
-                Arc::clone(&candidate.selected_metadata),
-            )
-        {
-            return Err(LpmError::Registry(format!(
-                "failed to retain validated upgrade metadata for '{}'",
-                candidate.lookup_name
-            )));
+                metadata,
+            ) {
+                return Err(LpmError::Registry(format!(
+                    "failed to retain validated upgrade metadata for '{}'",
+                    candidate.lookup_name
+                )));
+            }
         }
     }
     Ok(())
@@ -903,9 +953,10 @@ fn join_bounded_metadata_failures(failures: &[(usize, usize, String)]) -> String
 fn plan_upgrade_dependency(
     dependency: &UpgradeDependency,
     metadata: &Arc<PackageMetadata>,
-    allowed_versions: &crate::release_age_selection::AllowedVersionIndex,
+    allowed_versions: &crate::release_age_selection::AllowedVersionLookup,
     mode: ResolvedMode,
     major: bool,
+    retain_metadata: bool,
     release_age_policy: &lpm_resolver::ResolverPolicy,
     roots: &LockfileRootIndex<'_>,
     patched_dependencies: &HashMap<String, lpm_workspace::PatchedDependencyEntry>,
@@ -964,7 +1015,7 @@ fn plan_upgrade_dependency(
             installed_version.unwrap_or("0.0.0"),
             &target_version,
         );
-        let selected_metadata = Arc::clone(metadata);
+        let selected_metadata = retain_metadata.then(|| Arc::clone(metadata));
         Ok(Some(EnrichedCandidate {
             name: dependency.name.clone(),
             from: from.clone(),
@@ -1012,13 +1063,14 @@ fn plan_upgrade_dependency(
         }
         return Ok(planned);
     }
+    let available_versions = allowed_versions.versions();
     match mode {
         ResolvedMode::NonInteractive => {
             let (target, new_range) = compute_upgrade(
                 &dependency.range,
                 installed_version,
                 latest,
-                &allowed_versions.versions,
+                available_versions,
                 major,
             );
             if let Some(target) = target
@@ -1043,14 +1095,14 @@ fn plan_upgrade_dependency(
                 &dependency.range,
                 installed_version,
                 latest,
-                &allowed_versions.versions,
+                available_versions,
                 false,
             );
             let (absolute_target, absolute_range) = compute_upgrade(
                 &dependency.range,
                 installed_version,
                 latest,
-                &allowed_versions.versions,
+                available_versions,
                 true,
             );
             if let Some(target) = within_target.as_ref()
@@ -1168,7 +1220,7 @@ fn warn_skipped_non_registry(skipped_non_registry: &[String]) {
 // ── Interactive multiselect ─────────────────────────────────────────
 
 fn select_candidates_interactively(
-    candidates: &[EnrichedCandidate],
+    candidates: Vec<EnrichedCandidate>,
 ) -> Result<Vec<EnrichedCandidate>, LpmError> {
     let pkg_count = {
         let mut names: Vec<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
@@ -1201,7 +1253,7 @@ fn select_candidates_interactively(
         .map(|(i, _)| i)
         .collect();
 
-    let widths = CandidateRowWidths::of(candidates);
+    let widths = CandidateRowWidths::of(&candidates);
     for (i, c) in candidates.iter().enumerate() {
         let label = format_candidate_row_for_tui(c, widths);
         let hint = format_candidate_hint(c);
@@ -1211,10 +1263,13 @@ fn select_candidates_interactively(
 
     let chosen_indices: Vec<usize> = ms.interact().map_err(prompt_err)?;
 
-    let selected: Vec<EnrichedCandidate> = chosen_indices
-        .into_iter()
-        .filter_map(|i| candidates.get(i).cloned())
-        .collect();
+    let mut slots: Vec<Option<EnrichedCandidate>> = candidates.into_iter().map(Some).collect();
+    let mut selected = Vec::with_capacity(chosen_indices.len());
+    for i in chosen_indices {
+        if let Some(candidate) = slots.get_mut(i).and_then(Option::take) {
+            selected.push(candidate);
+        }
+    }
     Ok(selected)
 }
 
@@ -1959,7 +2014,7 @@ mod tests {
             patch_invalidation,
             lookup_name: "@lpm.dev/test.pkg".into(),
             route: MetadataRoute::Lpm,
-            selected_metadata,
+            selected_metadata: Some(selected_metadata),
         }
     }
 
@@ -2072,20 +2127,7 @@ mod tests {
             patch_invalidation: None,
             lookup_name: "pkg".into(),
             route: MetadataRoute::PublicNpm,
-            selected_metadata: Arc::new(PackageMetadata {
-                name: "pkg".into(),
-                description: None,
-                modified: None,
-                dist_tags: HashMap::new(),
-                versions: HashMap::new(),
-                time: HashMap::new(),
-                downloads: None,
-                distribution_mode: None,
-                package_type: None,
-                latest_version: None,
-                latest_hint: Default::default(),
-                ecosystem: None,
-            }),
+            selected_metadata: None,
         };
         let major = EnrichedCandidate {
             to: "4.0.0".into(),
@@ -2120,20 +2162,7 @@ mod tests {
             patch_invalidation: None,
             lookup_name: "pkg".into(),
             route: MetadataRoute::PublicNpm,
-            selected_metadata: Arc::new(PackageMetadata {
-                name: "pkg".into(),
-                description: None,
-                modified: None,
-                dist_tags: HashMap::new(),
-                versions: HashMap::new(),
-                time: HashMap::new(),
-                downloads: None,
-                distribution_mode: None,
-                package_type: None,
-                latest_version: None,
-                latest_hint: Default::default(),
-                ecosystem: None,
-            }),
+            selected_metadata: None,
         };
         let deduped = deduplicate_by_highest_target(vec![minor]);
         assert_eq!(deduped.len(), 1);
@@ -2274,5 +2303,55 @@ mod tests {
         let class = upgrade_engine::classify_semver_change(&from, "2.0.0");
         assert_eq!(class, SemverClass::Major);
         assert!(!class.default_checked());
+    }
+
+    #[test]
+    fn seed_selected_metadata_drains_candidate_packuments_and_strips_bulk_text() {
+        let mut metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "@lpm.dev/test.pkg",
+            "description": "huge top-level description",
+            "dist-tags": { "latest": "1.2.4" },
+            "versions": {
+                "1.2.4": {
+                    "name": "@lpm.dev/test.pkg",
+                    "version": "1.2.4",
+                    "description": "version description",
+                    "readme": "very large readme text",
+                    "dependencies": { "ms": "^2.1.3" }
+                }
+            }
+        }))
+        .unwrap();
+        compact_metadata_for_install_seed(&mut metadata);
+        assert!(metadata.description.is_none());
+        let version = metadata.version("1.2.4").unwrap();
+        assert!(version.readme.is_none());
+        assert!(version.description.is_none());
+        assert_eq!(
+            version.dependencies.get("ms").map(String::as_str),
+            Some("^2.1.3")
+        );
+
+        let shared = Arc::new(metadata);
+        let mut first = make_candidate(SemverClass::Patch, false, true, false);
+        first.selected_metadata = Some(Arc::clone(&shared));
+        let duplicate = EnrichedCandidate {
+            dependency_kind: DependencyKind::Development,
+            selected_metadata: Some(Arc::clone(&shared)),
+            ..first.clone()
+        };
+        drop(shared);
+
+        let client = RegistryClient::new()
+            .with_base_url("http://127.0.0.1:9")
+            .clone_with_metadata_memory_cache();
+        let mut candidates = vec![first, duplicate];
+        seed_selected_metadata_for_install(&client, &mut candidates).unwrap();
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.selected_metadata.is_none()),
+            "candidates must release packument references before install runs"
+        );
     }
 }

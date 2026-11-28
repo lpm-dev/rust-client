@@ -1315,7 +1315,7 @@ pub(crate) fn read_project(
     }) {
         return result;
     }
-    lpm_lockfile::Lockfile::read_for_project(project_dir).map(|project| project.lockfile)
+    lpm_lockfile::Lockfile::read_project_view(project_dir)
 }
 
 pub(crate) fn read_project_metadata_shared(
@@ -1337,7 +1337,58 @@ pub(crate) fn read_project_metadata_shared(
     }) {
         return result;
     }
-    lpm_lockfile::Lockfile::read_for_project(project_dir).map(|project| Arc::new(project.lockfile))
+    lpm_lockfile::Lockfile::read_project_view(project_dir).map(Arc::new)
+}
+
+fn lockfiles_equal_ignoring_version(
+    left: &lpm_lockfile::Lockfile,
+    right: &lpm_lockfile::Lockfile,
+) -> bool {
+    let lpm_lockfile::Lockfile {
+        metadata:
+            lpm_lockfile::LockfileMetadata {
+                lockfile_version: _,
+                resolved_with: left_resolved_with,
+                auto_isolated_peer_conflicts: left_auto_isolated,
+            },
+        importers: left_importers,
+        patches: left_patches,
+        catalogs: left_catalogs,
+        provenance: left_provenance,
+        packages: left_packages,
+        workspace_packages: left_workspace_packages,
+        root_aliases: left_root_aliases,
+        root_resolutions: left_root_resolutions,
+        ambient_peer_installs: left_ambient_peer_installs,
+    } = left;
+    let lpm_lockfile::Lockfile {
+        metadata:
+            lpm_lockfile::LockfileMetadata {
+                lockfile_version: _,
+                resolved_with: right_resolved_with,
+                auto_isolated_peer_conflicts: right_auto_isolated,
+            },
+        importers: right_importers,
+        patches: right_patches,
+        catalogs: right_catalogs,
+        provenance: right_provenance,
+        packages: right_packages,
+        workspace_packages: right_workspace_packages,
+        root_aliases: right_root_aliases,
+        root_resolutions: right_root_resolutions,
+        ambient_peer_installs: right_ambient_peer_installs,
+    } = right;
+    left_resolved_with == right_resolved_with
+        && left_auto_isolated == right_auto_isolated
+        && left_importers == right_importers
+        && left_patches == right_patches
+        && left_catalogs == right_catalogs
+        && left_provenance == right_provenance
+        && left_packages == right_packages
+        && left_workspace_packages == right_workspace_packages
+        && left_root_aliases == right_root_aliases
+        && left_root_resolutions == right_root_resolutions
+        && left_ambient_peer_installs == right_ambient_peer_installs
 }
 
 pub(crate) fn project_lockfile_unchanged(
@@ -1349,12 +1400,8 @@ pub(crate) fn project_lockfile_unchanged(
         Err(lpm_lockfile::LockfileError::NotFound(_)) => None,
         Err(error) => return Err(error),
     };
-    match (current, expected.cloned()) {
-        (Some(mut current), Some(mut expected)) => {
-            current.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
-            expected.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
-            Ok(current == expected)
-        }
+    match (current.as_ref(), expected) {
+        (Some(current), Some(expected)) => Ok(lockfiles_equal_ignoring_version(current, expected)),
         (None, None) => Ok(true),
         _ => Ok(false),
     }
