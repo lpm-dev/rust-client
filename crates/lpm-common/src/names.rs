@@ -1,4 +1,5 @@
-//! File names as the filesystems that fold them compare them.
+//! File names as the filesystems that fold them compare them, and the names
+//! Windows can't create.
 
 use std::borrow::Cow;
 
@@ -127,6 +128,66 @@ pub fn is_git_dir_name(name: &str) -> bool {
     })
 }
 
+/// Whether Windows reads `name`, one path component, as a device rather
+/// than a file: `CON`, `PRN`, `AUX`, `NUL`, `CLOCK$`, `CONIN$`, `CONOUT$`,
+/// or `COM` or `LPT` with a digit from 1 to 9 or a superscript 1 to 3, in
+/// any case, with or without an extension, a `:` stream suffix, or spaces
+/// and dots after it.
+pub fn is_windows_device_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches([' ', '.']);
+    let stem = trimmed
+        .split(['.', ':'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches(' ');
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || stem.eq_ignore_ascii_case("CLOCK$")
+        || stem.eq_ignore_ascii_case("CONIN$")
+        || stem.eq_ignore_ascii_case("CONOUT$")
+    {
+        return true;
+    }
+    if let Some(prefix) = stem.as_bytes().get(..3)
+        && (prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
+    {
+        return matches!(
+            &stem[3..],
+            "1" | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "\u{00B9}"
+                | "\u{00B2}"
+                | "\u{00B3}"
+        );
+    }
+    false
+}
+
+/// Whether `name` holds a character Windows forbids in a file name: `:`,
+/// `<`, `>`, `"`, `|`, `?`, `*`, or one below U+0020.
+pub fn has_character_windows_forbids(name: &str) -> bool {
+    name.chars()
+        .any(|ch| matches!(ch, ':' | '<' | '>' | '"' | '|' | '?' | '*') || (ch as u32) < 0x20)
+}
+
+/// Whether a file or folder named `name`, a component other than `.` or
+/// `..`, gets that name on every OS: not a Windows device name, no
+/// character Windows forbids, and no trailing dot or space, which Windows
+/// drops.
+pub fn is_portable_file_name(name: &str) -> bool {
+    !is_windows_device_name(name)
+        && !has_character_windows_forbids(name)
+        && !name.ends_with(['.', ' '])
+}
+
 /// `name` in Unicode's composed form (NFC), as git on macOS reads the names
 /// a directory lists (`core.precomposeunicode`), and HFS+, and APFS for a
 /// name made decomposed, list them decomposed.
@@ -194,6 +255,106 @@ mod tests {
             "a\\b",
         ] {
             assert!(!is_git_dir_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn windows_device_names_cover_ports_suffixes_and_case() {
+        for reserved in [
+            "CON",
+            "con",
+            "Con.txt",
+            "prn ",
+            "aux.",
+            "NUL.js",
+            "NUL .txt",
+            "NUL:",
+            "COM1:",
+            "CON:x",
+            "CLOCK$",
+            "clock$.bin",
+            "CONIN$",
+            "conout$.js",
+            "COM1",
+            "com9.ts",
+            "COM\u{00B9}",
+            "com\u{00B2}.txt",
+            "LPT1",
+            "lpt5.json",
+            "LPT\u{00B3}.json",
+        ] {
+            assert!(
+                is_windows_device_name(reserved),
+                "expected reserved: {reserved}"
+            );
+        }
+        for allowed in [
+            "COM0", "COM10", "LPT0", "LPT10", "CONSOL", "CLOCK", "CLOCK$1", "index.js", "nu",
+        ] {
+            assert!(
+                !is_windows_device_name(allowed),
+                "expected allowed: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn characters_windows_forbids_cover_streams_wildcards_and_controls() {
+        for invalid in [
+            "a.js:stream",
+            "sub::$INDEX_ALLOCATION",
+            "a<b.js",
+            "a>b.js",
+            "a\"b.js",
+            "a|b.js",
+            "a?b.js",
+            "a*b.js",
+            "ctrl\x01name.js",
+            "tab\tname.js",
+        ] {
+            assert!(
+                has_character_windows_forbids(invalid),
+                "expected invalid Windows filename: {invalid:?}"
+            );
+        }
+        for allowed in [
+            "index.js",
+            "file-name_1.2.3.mjs",
+            "caf\u{00e9}.ts",
+            "CLOCK$",
+        ] {
+            assert!(
+                !has_character_windows_forbids(allowed),
+                "expected allowed Windows filename: {allowed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_portable_file_name_is_one_every_os_creates_under_that_name() {
+        for name in [
+            "index.ts",
+            "auxiliary.js",
+            "con-fig.json",
+            "COM10",
+            ".env",
+            "caf\u{00e9}.ts",
+        ] {
+            assert!(is_portable_file_name(name), "expected portable: {name:?}");
+        }
+        for name in [
+            "aux.ts",
+            "CON",
+            "a:b.ts",
+            "what?.md",
+            "notes.",
+            "notes ",
+            "tab\tname.js",
+        ] {
+            assert!(
+                !is_portable_file_name(name),
+                "expected not portable: {name:?}"
+            );
         }
     }
 

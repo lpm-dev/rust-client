@@ -154,6 +154,25 @@ fn ensure_unique_destinations(files: &[(String, String)]) -> Result<(), LpmError
     Ok(())
 }
 
+/// A file `lpm add` writes into the project is committed with it, so each
+/// name the package gives it must be one a Windows checkout creates too,
+/// whichever OS runs the add. Windows reads `\` as a separator.
+fn ensure_portable_destinations(files: &[(String, String)]) -> Result<(), LpmError> {
+    for (_, destination) in files {
+        if let Some(name) = destination
+            .split(['/', '\\'])
+            .filter(|name| !matches!(*name, "" | "." | ".."))
+            .find(|name| !lpm_common::names::is_portable_file_name(name))
+        {
+            return Err(LpmError::Registry(format!(
+                "source package destination '{destination}' names '{name}', which Windows can't create; \
+                 a file lpm add writes into the project must check out on every OS"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_destination_plan(
     project_root_canonical: &Path,
     target_root_canonical: &Path,
@@ -991,6 +1010,7 @@ async fn run_locked(
         return Err(LpmError::Registry("no files to install".into()));
     }
     ensure_unique_destinations(&files)?;
+    ensure_portable_destinations(&files)?;
     let project_root_canonical = project_dir.canonicalize().map_err(LpmError::Io)?;
     let planned_destinations = validate_destination_plan(
         &project_root_canonical,

@@ -2249,6 +2249,11 @@ fn strip_first_component(path: &Path) -> Option<PathBuf> {
 /// one git would read as its own, running what its config names, where the
 /// dependency is committed, as a deploy output's are, and git refuses to
 /// commit a path under any other spelling of it.
+///
+/// On Windows it also rejects a component Windows reads as a device (`aux.js`,
+/// `CON`, `COM1`) or one holding a character Windows forbids in a name (`:`,
+/// `?`, `*` and others): Windows can't create that file. Elsewhere these are
+/// ordinary names, and npm unpacks them.
 pub fn sanitize_entry_path(path: &Path) -> Result<Option<PathBuf>, LpmError> {
     let Some(relative_path) = strip_first_component(path) else {
         return Ok(None);
@@ -2267,14 +2272,19 @@ pub fn sanitize_entry_path(path: &Path) -> Result<Option<PathBuf>, LpmError> {
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(path_traversal_error(path));
             }
-            Component::Normal(name) if is_windows_reserved_device_name(name) => {
+            #[cfg(windows)]
+            Component::Normal(name)
+                if lpm_common::names::is_windows_device_name(&name.to_string_lossy()) =>
+            {
                 return Err(LpmError::Registry(format!(
                     "reserved Windows device name in tarball entry: {}",
                     path.display()
                 )));
             }
             #[cfg(windows)]
-            Component::Normal(name) if has_windows_invalid_filename_chars(name) => {
+            Component::Normal(name)
+                if lpm_common::names::has_character_windows_forbids(&name.to_string_lossy()) =>
+            {
                 return Err(LpmError::Registry(format!(
                     "invalid Windows filename characters in tarball entry: {}",
                     path.display()
@@ -2292,8 +2302,9 @@ pub fn sanitize_entry_path(path: &Path) -> Result<Option<PathBuf>, LpmError> {
 ///
 /// The first component, conventionally `package/`, is stripped, and `None`
 /// is that component itself. A remaining traversal, root, or platform-prefix
-/// component is an error. Unlike [`sanitize_entry_path`], `.git` paths and
-/// reserved Windows device names are kept: npm unpacks them.
+/// component is an error. Unlike [`sanitize_entry_path`], it keeps `.git`
+/// paths, and on every host the names Windows can't create, as npm unpacks
+/// them on macOS and Linux.
 pub fn package_relative_entry_path(path: &Path) -> Result<Option<PathBuf>, LpmError> {
     let Some(relative_path) = strip_first_component(path) else {
         return Ok(None);
@@ -2495,53 +2506,6 @@ fn append_case_fold_component_key(key: &mut String, component: &OsStr) {
     for ch in trimmed.chars() {
         key.extend(ch.to_lowercase());
     }
-}
-
-fn is_windows_reserved_device_name(component: &OsStr) -> bool {
-    let component = component.to_string_lossy();
-    let trimmed = component.trim_end_matches([' ', '.']);
-    let stem = trimmed
-        .split(['.', ':'])
-        .next()
-        .unwrap_or(trimmed)
-        .trim_end_matches(' ');
-    if stem.eq_ignore_ascii_case("CON")
-        || stem.eq_ignore_ascii_case("PRN")
-        || stem.eq_ignore_ascii_case("AUX")
-        || stem.eq_ignore_ascii_case("NUL")
-        || stem.eq_ignore_ascii_case("CLOCK$")
-        || stem.eq_ignore_ascii_case("CONIN$")
-        || stem.eq_ignore_ascii_case("CONOUT$")
-    {
-        return true;
-    }
-    if let Some(prefix) = stem.as_bytes().get(..3)
-        && (prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
-    {
-        return matches!(
-            &stem[3..],
-            "1" | "2"
-                | "3"
-                | "4"
-                | "5"
-                | "6"
-                | "7"
-                | "8"
-                | "9"
-                | "\u{00B9}"
-                | "\u{00B2}"
-                | "\u{00B3}"
-        );
-    }
-    false
-}
-
-#[cfg(any(windows, test))]
-fn has_windows_invalid_filename_chars(component: &OsStr) -> bool {
-    component
-        .to_string_lossy()
-        .chars()
-        .any(|ch| matches!(ch, ':' | '<' | '>' | '"' | '|' | '?' | '*') || (ch as u32) < 0x20)
 }
 
 #[cfg(test)]
@@ -3455,7 +3419,10 @@ mod tests {
             sanitize_entry_path(Path::new("package/.git/hooks/run.js")).unwrap(),
             None
         );
-        assert!(sanitize_entry_path(Path::new("package/lib/aux.js")).is_err());
+        assert_eq!(
+            sanitize_entry_path(Path::new("package/lib/aux.js")).is_err(),
+            cfg!(windows)
+        );
     }
 
     #[test]
@@ -3926,6 +3893,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn sanitize_entry_path_rejects_windows_reserved_device_names() {
         for path in [
@@ -3943,6 +3911,127 @@ mod tests {
                 "expected reserved-device diagnostic for {path}, got: {error}"
             );
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn sanitize_entry_path_keeps_windows_device_names_off_windows() {
+        for (entry, relative) in [
+            ("package/CON", "CON"),
+            ("package/lib/nul.txt", "lib/nul.txt"),
+            ("package/AUX.", "AUX."),
+            ("package/COM1/readme.md", "COM1/readme.md"),
+            (
+                "package/dist/chunks/aux.d.ts.map",
+                "dist/chunks/aux.d.ts.map",
+            ),
+            ("package/lib/conout$.js", "lib/conout$.js"),
+            ("package/lib/COM\u{00B9}.js", "lib/COM\u{00B9}.js"),
+            ("package/lib/CON:x", "lib/CON:x"),
+            ("package/NUL:", "NUL:"),
+            ("package/CLOCK$", "CLOCK$"),
+            ("package/lib/prn ", "lib/prn "),
+            ("package/lib/a:b.js", "lib/a:b.js"),
+            ("package/docs/what?.md", "docs/what?.md"),
+        ] {
+            assert_eq!(
+                sanitize_entry_path(Path::new(entry)).unwrap(),
+                Some(PathBuf::from(relative)),
+                "{entry}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitize_entry_path_rejects_characters_windows_forbids() {
+        for path in [
+            "package/lib/name:stream.js",
+            "package/docs/what?.md",
+            "package/lib/tab\tname.js",
+        ] {
+            let error = sanitize_entry_path(Path::new(path))
+                .expect_err("a forbidden character must be rejected")
+                .to_string();
+
+            assert!(
+                error.contains("invalid Windows filename characters"),
+                "expected forbidden-character diagnostic for {path:?}, got: {error}"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn extraction_routes_write_files_named_for_windows_devices_off_windows() {
+        let entries: [(&str, &[u8]); 3] = [
+            (
+                "dist/render/static/runtime/chunks/aux.d.ts.map",
+                b"{\"version\":3}",
+            ),
+            ("lib/con.js", b"module.exports = 1;\n"),
+            ("COM1/readme.md", b"# port\n"),
+        ];
+        let tarball = create_test_tarball_with_entries(&entries);
+        let mut tar = Vec::new();
+        std::io::Read::read_to_end(&mut GzDecoder::new(tarball.as_slice()), &mut tar).unwrap();
+        let archive = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(archive.path(), &tarball).unwrap();
+        let mut expected: Vec<PathBuf> = entries.iter().map(|(path, _)| path.into()).collect();
+        expected.sort();
+        let digest_paths = |files: Vec<ExtractedFileDigest>| -> Vec<PathBuf> {
+            files.into_iter().map(|file| file.relative_path).collect()
+        };
+
+        type Route<'a> = Box<dyn Fn(&Path) -> Result<Vec<PathBuf>, LpmError> + 'a>;
+        let routes: [(&str, Route<'_>); 6] = [
+            ("buffered", Box::new(|dir| extract_tarball(&tarball, dir))),
+            (
+                "file",
+                Box::new(|dir| extract_tarball_from_file(archive.path(), dir)),
+            ),
+            (
+                "streaming",
+                Box::new(|dir| {
+                    extract_tarball_from_reader_streaming_digests(tarball.as_slice(), dir)
+                        .map(digest_paths)
+                }),
+            ),
+            (
+                "hybrid",
+                Box::new(|dir| {
+                    extract_tarball_from_reader_hybrid_digests(tarball.as_slice(), dir)
+                        .map(digest_paths)
+                }),
+            ),
+            (
+                "pipelined gzip",
+                Box::new(|dir| {
+                    extract_tarball_from_reader_pipelined_digests(tarball.as_slice(), dir, || {})
+                        .map(digest_paths)
+                }),
+            ),
+            (
+                "pipelined tar",
+                Box::new(|dir| extract_tar_from_reader_pipelined(tar.as_slice(), dir, || {})),
+            ),
+        ];
+        for (route, extract) in routes {
+            let dir = tempfile::tempdir().unwrap();
+            let mut files = extract(dir.path()).unwrap();
+            files.sort();
+            assert_eq!(files, expected, "{route}");
+            for (path, content) in entries {
+                assert_eq!(
+                    std::fs::read(dir.path().join(path)).unwrap(),
+                    content,
+                    "{route}: {path}"
+                );
+            }
+        }
+        let mut listed = list_tarball_contents(&tarball).unwrap();
+        listed.sort();
+        assert_eq!(listed, expected);
     }
 
     #[test]
@@ -4821,78 +4910,6 @@ mod tests {
             "growth exceeding container budget must route to streaming without oversized allocation"
         );
         assert_eq!(*tiny_budget.lock_available(), 16 * 1024);
-    }
-
-    #[test]
-    fn windows_reserved_device_name_classification_covers_ports_and_case() {
-        for reserved in [
-            "CON",
-            "con",
-            "Con.txt",
-            "prn ",
-            "aux.",
-            "NUL.js",
-            "NUL .txt",
-            "NUL:",
-            "COM1:",
-            "CON:x",
-            "CLOCK$",
-            "clock$.bin",
-            "CONIN$",
-            "conout$.js",
-            "COM1",
-            "com9.ts",
-            "COM\u{00B9}",
-            "com\u{00B2}.txt",
-            "LPT1",
-            "lpt5.json",
-            "LPT\u{00B3}.json",
-        ] {
-            assert!(
-                is_windows_reserved_device_name(OsStr::new(reserved)),
-                "expected reserved: {reserved}"
-            );
-        }
-        for allowed in [
-            "COM0", "COM10", "LPT0", "LPT10", "CONSOL", "CLOCK", "CLOCK$1", "index.js", "nu",
-        ] {
-            assert!(
-                !is_windows_reserved_device_name(OsStr::new(allowed)),
-                "expected allowed: {allowed}"
-            );
-        }
-    }
-
-    #[test]
-    fn windows_invalid_filename_chars_rejects_ads_wildcards_and_controls() {
-        for invalid in [
-            "a.js:stream",
-            "sub::$INDEX_ALLOCATION",
-            "a<b.js",
-            "a>b.js",
-            "a\"b.js",
-            "a|b.js",
-            "a?b.js",
-            "a*b.js",
-            "ctrl\x01name.js",
-            "tab\tname.js",
-        ] {
-            assert!(
-                has_windows_invalid_filename_chars(OsStr::new(invalid)),
-                "expected invalid Windows filename: {invalid:?}"
-            );
-        }
-        for allowed in [
-            "index.js",
-            "file-name_1.2.3.mjs",
-            "caf\u{00e9}.ts",
-            "CLOCK$",
-        ] {
-            assert!(
-                !has_windows_invalid_filename_chars(OsStr::new(allowed)),
-                "expected allowed Windows filename: {allowed:?}"
-            );
-        }
     }
 
     #[cfg(target_os = "macos")]

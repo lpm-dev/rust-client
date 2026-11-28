@@ -2055,6 +2055,64 @@ async fn add_rejects_absolute_dest_and_creates_no_external_directory() {
     let _ = std::fs::remove_dir_all(&elsewhere); // paranoia cleanup
 }
 
+/// A file `lpm add` writes into the project is committed with it, so a
+/// name a Windows checkout can't create is refused on every OS, before
+/// anything is written.
+#[tokio::test]
+async fn add_refuses_a_destination_name_windows_cannot_create_on_every_os() {
+    let mock = MockRegistry::start().await;
+    for (index, dest) in [
+        "lib/aux.ts",
+        "CON/index.ts",
+        "lib/CLOCK$.ts",
+        "lib/a:b.ts",
+        "lib/what?.ts",
+        "lib/notes.",
+        "lib/notes ",
+        "lib\\nul.ts",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pkg = format!("add-unportable-dest-{index}");
+        mock.with_package(&pkg, "1.0.0", &make_traversal_tarball(&pkg, "1.0.0", dest))
+            .await;
+        let project =
+            TempProject::empty(r#"{"name":"add-unportable","version":"1.0.0","dependencies":{}}"#);
+
+        let out = lpm_with_registry(&project, &mock.url())
+            .args([
+                "add",
+                &pkg,
+                "--yes",
+                "--path",
+                "src/copied",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .output()
+            .expect("spawn lpm add");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        assert!(
+            !out.status.success(),
+            "[{dest:?}] expected lpm add to refuse; got:\n{combined}"
+        );
+        assert!(
+            combined.contains("Windows can't create"),
+            "[{dest:?}] expected the portable-name diagnostic; got:\n{combined}"
+        );
+        assert!(
+            snapshot_dir_entries(&project.path().join("src/copied")).is_empty(),
+            "[{dest:?}] lpm add wrote into the project before refusing"
+        );
+    }
+}
+
 // ─── Non-interactive `--path` guard ─────────────────────────────────────
 
 /// `--yes` without `--path` against a no-`lpm.config.json` package must
