@@ -3594,6 +3594,7 @@ dependencies = [
  "lpm-tunnel",
  "lpm-vault",
  "lpm-workspace",
+ "memchr",
  "miette",
  "mimalloc",
  "objc2",

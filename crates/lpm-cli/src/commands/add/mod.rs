@@ -111,7 +111,7 @@ fn classify_external_imports(specifiers: &HashSet<String>) -> (Vec<String>, Vec<
     let mut unresolved = BTreeSet::new();
     for specifier in specifiers {
         if specifier.is_empty()
-            || crate::intelligence::is_node_builtin_specifier(specifier, &builtins)
+            || crate::intelligence::is_node_builtin_specifier(specifier, builtins)
         {
             continue;
         }

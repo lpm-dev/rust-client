@@ -34,6 +34,7 @@ lpm-skill = { workspace = true }
 lpm-triage-advisor = { path = "../lpm-triage-advisor" }
 async-trait = "0.1"
 aho-corasick = "1"
+memchr = "2"
 lpm-sandbox = { workspace = true }
 lpm-runner = { workspace = true }
 lpm-runtime = { workspace = true }

@@ -43,7 +43,7 @@ pub(super) fn check(project_dir: &Path, package: &PackageJson) -> Result<(), Lpm
     for import in &imports {
         if let Some(name) = import.package_name.as_deref()
             && !declared.contains(name)
-            && !crate::intelligence::is_node_builtin_specifier(&import.specifier, &builtins)
+            && !crate::intelligence::is_node_builtin_specifier(&import.specifier, builtins)
         {
             missing.entry(name).or_insert(import);
         }
@@ -61,7 +61,7 @@ pub(super) fn check(project_dir: &Path, package: &PackageJson) -> Result<(), Lpm
         let file = import
             .file
             .strip_prefix(project_dir)
-            .unwrap_or(&import.file);
+            .unwrap_or(import.file.as_ref());
         let _ = write!(message, "\n  {name} ({}:{})", file.display(), import.line);
     }
     if missing.len() > 10 {

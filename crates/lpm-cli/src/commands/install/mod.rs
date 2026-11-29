@@ -2697,10 +2697,14 @@ async fn run_with_options_under_store_lock(
     if strict_deps != "loose" && !json_output {
         let installed_names: std::collections::HashSet<String> =
             packages.iter().map(|p| p.name.clone()).collect();
+        let scanned_imports = crate::intelligence::scan_source_imports(project_dir);
 
         // Phantom dependency detection
-        let phantom_result =
-            crate::intelligence::detect_phantom_deps(project_dir, &declared_deps, &installed_names);
+        let phantom_result = crate::intelligence::detect_phantom_deps_from_imports(
+            &scanned_imports,
+            &declared_deps,
+            &installed_names,
+        );
 
         if !phantom_result.phantom_imports.is_empty() {
             eprintln!();
@@ -2746,8 +2750,11 @@ async fn run_with_options_under_store_lock(
 
         // Import verification (only in strict mode)
         if strict_deps == "strict" {
-            let verification =
-                crate::intelligence::verify_imports(project_dir, &installed_names, &deps);
+            let verification = crate::intelligence::verify_imports_from_imports(
+                &scanned_imports,
+                &installed_names,
+                &deps,
+            );
             if !verification.unresolved.is_empty() {
                 eprintln!();
                 install_ui::warn_untrusted(&format!(

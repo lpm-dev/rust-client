@@ -1,18 +1,21 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use aho_corasick::AhoCorasick;
 use glob::Pattern;
 use lpm_common::{LpmError, write_file_atomic};
 use lpm_registry::RegistryClient;
-use serde::Serialize;
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::commands::install::{FrozenLockfileMode, InstallOmitPolicy};
 use crate::install_ui;
 use crate::intelligence::{
-    SourceImport, node_builtin_package_names, scan_dependency_imports_checked,
+    SourceImport, SourcePathFilter, node_builtin_package_names, scan_dependency_imports_checked,
 };
 
 const DEPENDENCY_SECTIONS: [DependencySection; 4] = [
@@ -160,19 +163,19 @@ pub async fn run(
         }
         Err(error) => return Err(error.into()),
     };
-    let manifest_text = String::from_utf8(manifest_bytes.clone()).map_err(|error| {
+    let manifest_text = std::str::from_utf8(&manifest_bytes).map_err(|error| {
         LpmError::Registry(format!(
             "package.json at {} is not valid UTF-8: {error}",
             manifest_path.display()
         ))
     })?;
-    let mut manifest: Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&manifest_text))
+    let mut manifest: Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(manifest_text))
         .map_err(|error| {
-            LpmError::Registry(format!(
-                "failed to parse package.json at {}: {error}",
-                manifest_path.display()
-            ))
-        })?;
+        LpmError::Registry(format!(
+            "failed to parse package.json at {}: {error}",
+            manifest_path.display()
+        ))
+    })?;
     let config = TidyConfig::load(project_dir)?;
 
     let mut analysis = analyze_project(project_dir, &manifest, &config)?;
@@ -284,7 +287,7 @@ fn analyze_project(
 ) -> Result<Analysis, LpmError> {
     let declared = collect_declared_dependencies(manifest);
     let workspace_names = collect_workspace_member_names(project_dir, manifest)?;
-    let imports = filtered_imports(project_dir, manifest, config)?;
+    let (imports, tsconfig_content) = filtered_imports(project_dir, manifest, config)?;
     let import_usage = ImportUsage::from_imports(imports, &declared);
     let mut script_tokens = collect_script_tokens(manifest);
     if let Some(config) = read_tidy_lpm_json(project_dir)? {
@@ -308,15 +311,19 @@ fn analyze_project(
     }
     let script_bins =
         collect_installed_bin_names(project_dir, declared.iter().map(|entry| &entry.name))?;
-    let config_text = read_known_config_text(project_dir)?;
+    let config_text = read_known_config_text(project_dir, Some(tsconfig_content.as_deref()))?;
+    drop(tsconfig_content);
     let has_config_text = !config_text.is_empty();
     let config_usage = config_dependency_usage(&declared, &config_text)?;
     drop(config_text);
     let installed = collect_installed_packages(project_dir)?;
     let mut ignored = Vec::new();
 
-    let mut used = import_usage.used_packages.clone();
-    absorb_type_package_usage(&mut used, &import_usage);
+    let imported_count = import_usage.used_packages.len();
+    let uses_node_builtin = import_usage.uses_node_builtin;
+    let imports_by_package = import_usage.imports_by_package;
+    let mut used = import_usage.used_packages;
+    absorb_type_package_usage(&mut used, uses_node_builtin);
 
     let mut unused = Vec::new();
     for (index, entry) in declared.iter().enumerate() {
@@ -355,7 +362,7 @@ fn analyze_project(
     let declared_names: HashSet<&str> = declared.iter().map(|entry| entry.name.as_str()).collect();
     let workspace_names: HashSet<&str> = workspace_names.iter().map(String::as_str).collect();
     let mut phantoms = Vec::new();
-    for (name, occurrences) in &import_usage.imports_by_package {
+    for (name, summary) in &imports_by_package {
         if declared_names.contains(name.as_str()) || workspace_names.contains(name.as_str()) {
             continue;
         }
@@ -368,12 +375,12 @@ fn analyze_project(
             continue;
         }
 
-        let first = &occurrences[0];
+        let first = &summary.first;
         phantoms.push(PhantomDependency {
             name: name.clone(),
             file: relative_display(project_dir, &first.file),
             line: first.line,
-            import_count: occurrences.len(),
+            import_count: summary.count,
             available_via: installed
                 .contains(name)
                 .then(|| "available as a transitive dependency".to_string()),
@@ -393,7 +400,7 @@ fn analyze_project(
         phantoms,
         ignored,
         declared_count: declared.len(),
-        imported_count: import_usage.used_packages.len(),
+        imported_count,
     })
 }
 
@@ -430,9 +437,14 @@ fn collect_declared_dependencies(manifest: &Value) -> Vec<DeclaredDependency> {
     declared
 }
 
+struct PackageImportSummary {
+    first: SourceImport,
+    count: usize,
+}
+
 struct ImportUsage {
     used_packages: BTreeSet<String>,
-    imports_by_package: BTreeMap<String, Vec<SourceImport>>,
+    imports_by_package: BTreeMap<String, PackageImportSummary>,
     uses_node_builtin: bool,
 }
 
@@ -441,33 +453,56 @@ impl ImportUsage {
         let declared_names: HashSet<&str> =
             declared.iter().map(|entry| entry.name.as_str()).collect();
         let node_builtins = node_builtin_package_names();
-        let mut used_packages = BTreeSet::new();
-        let mut imports_by_package: BTreeMap<String, Vec<SourceImport>> = BTreeMap::new();
-        let mut seen = HashSet::new();
+        let mut pkg_ids: HashMap<String, u32> = HashMap::new();
+        let mut summaries: Vec<(String, PackageImportSummary)> = Vec::new();
+        let mut seen: HashSet<(u32, Arc<Path>, usize)> = HashSet::new();
         let mut uses_node_builtin = false;
 
         for import in imports {
             // A type reference names a types package, not a module to load.
             if !import.type_reference
-                && crate::intelligence::is_node_builtin_specifier(&import.specifier, &node_builtins)
+                && crate::intelligence::is_node_builtin_specifier(&import.specifier, node_builtins)
             {
                 uses_node_builtin = true;
                 continue;
             }
-            let Some(mut package_name) = import.package_name.clone() else {
+            let Some(raw_pkg) = import.package_name.as_deref() else {
                 continue;
             };
-            if import.type_reference && !declared_names.contains(package_name.as_str()) {
-                package_name = runtime_to_types_package(&package_name).unwrap_or(package_name);
+            let resolved_pkg: Cow<'_, str> =
+                if import.type_reference && !declared_names.contains(raw_pkg) {
+                    runtime_to_types_package(raw_pkg)
+                        .map(Cow::Owned)
+                        .unwrap_or(Cow::Borrowed(raw_pkg))
+                } else {
+                    Cow::Borrowed(raw_pkg)
+                };
+
+            if let Some(&pkg_id) = pkg_ids.get(resolved_pkg.as_ref()) {
+                if !seen.insert((pkg_id, Arc::clone(&import.file), import.line)) {
+                    continue;
+                }
+                summaries[pkg_id as usize].1.count += 1;
+            } else {
+                let pkg_name = resolved_pkg.into_owned();
+                let pkg_id = u32::try_from(summaries.len()).unwrap_or(u32::MAX);
+                seen.insert((pkg_id, Arc::clone(&import.file), import.line));
+                pkg_ids.insert(pkg_name.clone(), pkg_id);
+                summaries.push((
+                    pkg_name,
+                    PackageImportSummary {
+                        first: import,
+                        count: 1,
+                    },
+                ));
             }
-            if !seen.insert((package_name.clone(), import.file.clone(), import.line)) {
-                continue;
-            }
-            used_packages.insert(package_name.clone());
-            imports_by_package
-                .entry(package_name)
-                .or_default()
-                .push(import);
+        }
+
+        let mut used_packages = BTreeSet::new();
+        let mut imports_by_package = BTreeMap::new();
+        for (pkg_name, summary) in summaries {
+            used_packages.insert(pkg_name.clone());
+            imports_by_package.insert(pkg_name, summary);
         }
 
         Self {
@@ -482,23 +517,35 @@ fn filtered_imports(
     project_dir: &Path,
     manifest: &Value,
     config: &TidyConfig,
-) -> Result<Vec<SourceImport>, LpmError> {
+) -> Result<(Vec<SourceImport>, Option<String>), LpmError> {
     let mut entrypoints = Vec::new();
     for field in ["main", "module", "types", "typings", "exports", "bin"] {
         if let Some(value) = manifest.get(field) {
             collect_entrypoints(value, &mut entrypoints);
         }
     }
-    scan_dependency_imports_checked(
-        project_dir,
-        &|path, is_directory| {
-            let rel = path.to_string_lossy().replace('\\', "/");
-            config.match_path(&rel).is_some()
-                || (is_directory && config.match_path(&format!("{rel}/")).is_some())
-        },
-        &entrypoints,
-    )
-    .map_err(LpmError::Io)
+    let skip_closure = |path: &Path, is_directory: bool| {
+        let raw = path.to_string_lossy();
+        let rel: Cow<'_, str> = if raw.contains('\\') {
+            Cow::Owned(raw.replace('\\', "/"))
+        } else {
+            raw
+        };
+        if config.match_path(&rel).is_some() {
+            return true;
+        }
+        if is_directory {
+            let mut dir_rel = String::with_capacity(rel.len() + 1);
+            dir_rel.push_str(&rel);
+            dir_rel.push('/');
+            return config.match_path(&dir_rel).is_some();
+        }
+        false
+    };
+    let skip_filter: Option<SourcePathFilter<'_>> =
+        (!config.ignore_paths.is_empty()).then_some(&skip_closure as SourcePathFilter<'_>);
+
+    scan_dependency_imports_checked(project_dir, skip_filter, &entrypoints).map_err(LpmError::Io)
 }
 
 fn collect_entrypoints(value: &Value, paths: &mut Vec<String>) {
@@ -518,14 +565,14 @@ fn collect_entrypoints(value: &Value, paths: &mut Vec<String>) {
     }
 }
 
-fn absorb_type_package_usage(used: &mut BTreeSet<String>, import_usage: &ImportUsage) {
+fn absorb_type_package_usage(used: &mut BTreeSet<String>, uses_node_builtin: bool) {
     let imported: Vec<String> = used.iter().cloned().collect();
     for package in imported {
         if let Some(types_package) = runtime_to_types_package(&package) {
             used.insert(types_package);
         }
     }
-    if import_usage.uses_node_builtin {
+    if uses_node_builtin {
         used.insert("@types/node".to_string());
     }
 }
@@ -800,11 +847,18 @@ fn collect_installed_bin_names<'a>(
     package_names: impl Iterator<Item = &'a String>,
 ) -> Result<HashMap<String, BTreeSet<String>>, LpmError> {
     let mut bins = HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let node_modules = project_dir.join("node_modules");
+    let mut manifest = PathBuf::with_capacity(node_modules.as_os_str().len() + 64);
+
     for name in package_names {
-        let manifest = project_dir
-            .join("node_modules")
-            .join(name)
-            .join("package.json");
+        if !seen.insert(name.as_str()) {
+            continue;
+        }
+        manifest.clear();
+        manifest.push(&node_modules);
+        manifest.push(name);
+        manifest.push("package.json");
         let content = match lpm_common::read_text_regular_file_capped_with_metadata(
             &manifest,
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
@@ -813,13 +867,13 @@ fn collect_installed_bin_names<'a>(
             Err(lpm_common::BoundedReadError::NotFound { .. }) => continue,
             Err(error) => return Err(error.into()),
         };
-        let value = serde_json::from_str::<Value>(lpm_common::strip_utf8_bom_str(&content)).map_err(|error| {
+        let Some(package_bins) = parse_installed_bin_names(&content, name).map_err(|error| {
             LpmError::Registry(format!(
                 "failed to parse installed package manifest {} while analyzing scripts: {error}",
                 manifest.display()
             ))
-        })?;
-        let Some(package_bins) = bin_names_from_manifest(&value, name) else {
+        })?
+        else {
             continue;
         };
         bins.insert(name.clone(), package_bins);
@@ -827,18 +881,236 @@ fn collect_installed_bin_names<'a>(
     Ok(bins)
 }
 
-fn bin_names_from_manifest(value: &Value, package_name: &str) -> Option<BTreeSet<String>> {
-    match value.get("bin")? {
-        Value::String(_) => Some(fallback_bin_names(package_name)),
-        Value::Object(map) => {
-            let bins: BTreeSet<String> = map.keys().cloned().collect();
-            (!bins.is_empty()).then_some(bins)
-        }
+fn parse_installed_bin_names(
+    content: &str,
+    package_name: &str,
+) -> Result<Option<BTreeSet<String>>, serde_json::Error> {
+    let stripped = lpm_common::strip_utf8_bom_str(content);
+    let parsed: InstalledBinManifest = serde_json::from_str(stripped)?;
+    Ok(match parsed.bin {
+        Some(BinManifestField::String) => Some(fallback_bin_names(package_name)),
+        Some(BinManifestField::Object(bins)) if !bins.is_empty() => Some(bins),
         _ => None,
+    })
+}
+
+enum BinManifestField {
+    String,
+    Object(BTreeSet<String>),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for BinManifestField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BinFieldVisitor;
+
+        impl<'de> Visitor<'de> for BinFieldVisitor {
+            type Value = BinManifestField;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value for package.json bin field")
+            }
+
+            fn visit_str<E: de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(BinManifestField::String)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut keys = BTreeSet::new();
+                while let Some((key, _value)) = map.next_entry::<String, IgnoredAny>()? {
+                    keys.insert(key);
+                }
+                Ok(BinManifestField::Object(keys))
+            }
+
+            fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(BinManifestField::Other)
+            }
+            fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(BinManifestField::Other)
+            }
+            fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(BinManifestField::Other)
+            }
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(BinManifestField::Other)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(BinManifestField::Other)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(BinManifestField::Other)
+            }
+        }
+
+        deserializer.deserialize_any(BinFieldVisitor)
     }
 }
 
-fn read_known_config_text(project_dir: &Path) -> Result<String, LpmError> {
+struct InstalledBinManifest {
+    bin: Option<BinManifestField>,
+}
+
+impl<'de> Deserialize<'de> for InstalledBinManifest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ManifestVisitor;
+
+        impl<'de> Visitor<'de> for ManifestVisitor {
+            type Value = InstalledBinManifest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a package.json document")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut bin = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "bin" {
+                        bin = Some(map.next_value::<BinManifestField>()?);
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(InstalledBinManifest { bin })
+            }
+
+            fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(InstalledBinManifest { bin: None })
+            }
+            fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(InstalledBinManifest { bin: None })
+            }
+            fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(InstalledBinManifest { bin: None })
+            }
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(InstalledBinManifest { bin: None })
+            }
+            fn visit_str<E: de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(InstalledBinManifest { bin: None })
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(InstalledBinManifest { bin: None })
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(InstalledBinManifest { bin: None })
+            }
+        }
+
+        deserializer.deserialize_any(ManifestVisitor)
+    }
+}
+
+struct WorkspaceNameManifest {
+    name: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for WorkspaceNameManifest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NameField(Option<String>);
+
+        impl<'de> Deserialize<'de> for NameField {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct NameVisitor;
+                impl<'de> Visitor<'de> for NameVisitor {
+                    type Value = NameField;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value for package.json name field")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(NameField(Some(v.to_owned())))
+                    }
+                    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                        Ok(NameField(Some(v)))
+                    }
+                    fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                        Ok(NameField(None))
+                    }
+                    fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                        Ok(NameField(None))
+                    }
+                    fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+                        Ok(NameField(None))
+                    }
+                    fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                        Ok(NameField(None))
+                    }
+                    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(NameField(None))
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(NameField(None))
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                        Ok(NameField(None))
+                    }
+                }
+                deserializer.deserialize_any(NameVisitor)
+            }
+        }
+
+        struct ManifestVisitor;
+        impl<'de> Visitor<'de> for ManifestVisitor {
+            type Value = WorkspaceNameManifest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a workspace package.json document")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut name = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "name" {
+                        name = map.next_value::<NameField>()?.0;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(WorkspaceNameManifest { name })
+            }
+
+            fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(WorkspaceNameManifest { name: None })
+            }
+            fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(WorkspaceNameManifest { name: None })
+            }
+            fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(WorkspaceNameManifest { name: None })
+            }
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(WorkspaceNameManifest { name: None })
+            }
+            fn visit_str<E: de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(WorkspaceNameManifest { name: None })
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(WorkspaceNameManifest { name: None })
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(WorkspaceNameManifest { name: None })
+            }
+        }
+
+        deserializer.deserialize_any(ManifestVisitor)
+    }
+}
+
+fn read_known_config_text(
+    project_dir: &Path,
+    preloaded_tsconfig: Option<Option<&str>>,
+) -> Result<String, LpmError> {
     static CONFIG_FILES: &[&str] = &[
         ".babelrc",
         ".eslintrc",
@@ -875,12 +1147,24 @@ fn read_known_config_text(project_dir: &Path) -> Result<String, LpmError> {
     const MAX_TOTAL_CONFIG_BYTES: usize = 64 * 1024 * 1024;
 
     let mut text = String::with_capacity(8192);
+    let mut path = PathBuf::with_capacity(project_dir.as_os_str().len() + 32);
     for file in CONFIG_FILES {
-        let path = project_dir.join(file);
-        let content = match read_tidy_text(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
-            Ok(content) => content,
-            Err(lpm_common::BoundedReadError::NotFound { .. }) => continue,
-            Err(error) => return Err(error.into()),
+        path.clear();
+        path.push(project_dir);
+        path.push(file);
+        let content: Cow<'_, str> = if *file == "tsconfig.json"
+            && let Some(preloaded) = preloaded_tsconfig
+        {
+            match preloaded {
+                Some(content) => Cow::Borrowed(content),
+                None => continue,
+            }
+        } else {
+            match read_tidy_text(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
+                Ok(content) => Cow::Owned(content),
+                Err(lpm_common::BoundedReadError::NotFound { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            }
         };
         let next_len = text
             .len()
@@ -985,6 +1269,7 @@ fn collect_workspace_member_names(
         _ => {}
     }
 
+    let root_manifest = project_dir.join("package.json");
     for pattern in patterns {
         let absolute = project_dir.join(pattern).join("package.json");
         let glob_pattern = absolute.to_string_lossy().to_string();
@@ -997,18 +1282,21 @@ fn collect_workspace_member_names(
                     "failed to enumerate workspace glob `{glob_pattern}`: {error}"
                 ))
             })?;
-            if path == project_dir.join("package.json") {
+            if path == root_manifest {
                 continue;
             }
             let content = read_tidy_text(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)?;
-            let value = serde_json::from_str::<Value>(lpm_common::strip_utf8_bom_str(&content)).map_err(|error| {
+            let parsed = serde_json::from_str::<WorkspaceNameManifest>(
+                lpm_common::strip_utf8_bom_str(&content),
+            )
+            .map_err(|error| {
                 LpmError::Registry(format!(
                     "failed to parse workspace package manifest {} during tidy analysis: {error}",
                     path.display()
                 ))
             })?;
-            if let Some(name) = value.get("name").and_then(Value::as_str) {
-                names.insert(name.to_string());
+            if let Some(name) = parsed.name {
+                names.insert(name);
             }
         }
     }
@@ -1419,7 +1707,7 @@ mod tests {
     fn source_import(specifier: &str, line: usize, type_reference: bool) -> SourceImport {
         SourceImport {
             specifier: specifier.to_string(),
-            file: std::path::PathBuf::from("src/app.ts"),
+            file: Arc::from(Path::new("src/app.ts")),
             line,
             package_name: crate::intelligence::extract_package_name(specifier),
             type_reference,
@@ -1438,12 +1726,54 @@ mod tests {
         assert!(usage.uses_node_builtin);
         assert!(usage.used_packages.contains("process"));
         assert_eq!(
-            usage.imports_by_package["process"]
-                .iter()
-                .map(|import| import.specifier.as_str())
-                .collect::<Vec<_>>(),
-            ["process/browser"]
+            usage.imports_by_package["process"].first.specifier,
+            "process/browser"
         );
+        assert_eq!(usage.imports_by_package["process"].count, 1);
+    }
+
+    #[test]
+    fn import_usage_counts_distinct_lines_and_preserves_first_occurrence() {
+        let file_a: Arc<Path> = Arc::from(Path::new("src/a.ts"));
+        let file_b: Arc<Path> = Arc::from(Path::new("src/b.ts"));
+        let usage = ImportUsage::from_imports(
+            vec![
+                SourceImport {
+                    specifier: "lodash/map".to_string(),
+                    file: Arc::clone(&file_a),
+                    line: 3,
+                    package_name: Some("lodash".to_string()),
+                    type_reference: false,
+                },
+                SourceImport {
+                    specifier: "lodash/filter".to_string(),
+                    file: Arc::clone(&file_a),
+                    line: 3,
+                    package_name: Some("lodash".to_string()),
+                    type_reference: false,
+                },
+                SourceImport {
+                    specifier: "lodash/reduce".to_string(),
+                    file: Arc::clone(&file_a),
+                    line: 8,
+                    package_name: Some("lodash".to_string()),
+                    type_reference: false,
+                },
+                SourceImport {
+                    specifier: "lodash".to_string(),
+                    file: Arc::clone(&file_b),
+                    line: 1,
+                    package_name: Some("lodash".to_string()),
+                    type_reference: false,
+                },
+            ],
+            &[],
+        );
+        let summary = &usage.imports_by_package["lodash"];
+        assert_eq!(summary.first.file.as_ref(), Path::new("src/a.ts"));
+        assert_eq!(summary.first.line, 3);
+        assert_eq!(summary.first.specifier, "lodash/map");
+        assert_eq!(summary.count, 3);
     }
 
     #[test]
@@ -1533,11 +1863,35 @@ mod tests {
 
     #[test]
     fn string_bin_manifest_uses_package_name_as_command() {
-        let bins = bin_names_from_manifest(&json!({ "bin": "cli.js" }), "@scope/tool")
+        let bins = parse_installed_bin_names(r#"{ "bin": "cli.js" }"#, "@scope/tool")
+            .expect("valid manifest JSON should parse")
             .expect("string bin should produce command names");
 
         assert!(bins.contains("tool"));
         assert!(!bins.contains("cli.js"));
+    }
+
+    #[test]
+    fn object_bin_manifest_extracts_all_keys_and_rejects_malformed_json() {
+        let bins = parse_installed_bin_names(
+            "\u{feff}{\"name\":\"ts\",\"bin\":{\"tsc\":\"./bin/tsc\",\"tsserver\":\"./bin/tsserver\"},\"dependencies\":{\"a\":\"1.0.0\"}}",
+            "typescript",
+        )
+        .expect("valid manifest JSON should parse")
+        .expect("object bin should extract command names");
+        assert_eq!(
+            bins,
+            BTreeSet::from(["tsc".to_string(), "tsserver".to_string()])
+        );
+
+        let no_bin = parse_installed_bin_names(r#"{"name":"plain","version":"1.0.0"}"#, "plain")
+            .expect("valid manifest without bin should parse");
+        assert!(no_bin.is_none());
+
+        assert!(
+            parse_installed_bin_names(r#"{"name":"broken""#, "broken").is_err(),
+            "malformed installed package.json must still fail closed"
+        );
     }
 
     #[test]
