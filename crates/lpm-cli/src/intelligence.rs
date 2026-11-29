@@ -187,10 +187,20 @@ fn scan_source_imports_with_options(
     limits: SourceScanLimits,
     options: SourceScanOptions<'_>,
 ) -> io::Result<(Vec<SourceImport>, Option<String>)> {
+    scan_source_imports_with_options_and_hook(project_dir, limits, options, || {})
+}
+
+fn scan_source_imports_with_options_and_hook(
+    project_dir: &Path,
+    limits: SourceScanLimits,
+    options: SourceScanOptions<'_>,
+    after_project_open: impl FnOnce(),
+) -> io::Result<(Vec<SourceImport>, Option<String>)> {
     let project = Arc::new(
         Dir::open_ambient_dir(project_dir, cap_std::ambient_authority())
             .map_err(|source| scan_io_error("open project directory", project_dir, source))?,
     );
+    after_project_open();
     let (aliases, tsconfig_text) = if options.include_declarations {
         ProjectAliases::load_checked_with_tsconfig_in_dir(&project, project_dir)?
     } else {
@@ -1165,6 +1175,11 @@ fn is_valid_npm_segment(s: &str) -> bool {
 #[derive(Debug)]
 struct BaseUrlRoot {
     path: PathBuf,
+    /// Opened handle to the in-project `baseUrl` directory pinned to the
+    /// scanner's project handle so lazy probes stay bound to the same tree as
+    /// source discovery and top-level enumeration. `None` only when `baseUrl`
+    /// points outside `project_dir` or traverses a symlink.
+    base_dir: Option<Dir>,
     /// ASCII-lowercased top-level directory entry names and file stems directly
     /// under `path`. When `Some`, any pure-ASCII specifier whose first path
     /// segment (or stem, for single-segment specifiers) is absent from this set
@@ -1180,10 +1195,11 @@ const BASE_URL_TOP_LEVEL_ENTRY_CAP: usize = 2048;
 impl BaseUrlRoot {
     fn new(project_handle: Option<&Dir>, project_dir: &Path, base_url_raw: &str) -> Self {
         let path = project_dir.join(base_url_raw);
-        let top_level_names =
-            read_base_url_top_level_names_from_handle(project_handle, project_dir, base_url_raw);
+        let (base_dir, top_level_names) =
+            open_base_url_dir_and_names_with_hook(project_handle, project_dir, base_url_raw, || {});
         Self {
             path,
+            base_dir,
             top_level_names,
             cache: DashMap::new(),
         }
@@ -1201,35 +1217,55 @@ impl BaseUrlRoot {
         if let Some(cached) = self.cache.get(specifier) {
             return *cached;
         }
-        let resolved = specifier_resolves_under_base_url_uncached(&self.path, specifier);
+        let resolved = match &self.base_dir {
+            Some(dir) => specifier_resolves_under_base_url_dir(dir, specifier),
+            None => specifier_resolves_under_base_url_uncached(&self.path, specifier),
+        };
         self.cache.insert(specifier.to_owned(), resolved);
         resolved
     }
 }
 
+#[cfg(test)]
 fn read_base_url_top_level_names_from_handle(
     project_handle: Option<&Dir>,
     project_dir: &Path,
     base_url_raw: &str,
 ) -> Option<HashSet<String>> {
-    read_base_url_top_level_names_with_hook(project_handle, project_dir, base_url_raw, || {})
+    open_base_url_dir_and_names_with_hook(project_handle, project_dir, base_url_raw, || {}).1
 }
 
+#[cfg(all(test, unix))]
 fn read_base_url_top_level_names_with_hook(
     project_handle: Option<&Dir>,
     project_dir: &Path,
     base_url_raw: &str,
     after_root_open: impl FnOnce(),
 ) -> Option<HashSet<String>> {
-    // Only eagerly enumerate `baseUrl` when it stays lexically inside the
-    // project directory (no `..` escapes) and within the entry cap; otherwise
-    // fall back to lazy per-specifier stat probing. Share the caller's opened
-    // project `Dir` handle so source discovery and alias discovery never drift
-    // across a concurrent root-directory swap, and traverse components without
-    // following symlinks.
+    open_base_url_dir_and_names_with_hook(
+        project_handle,
+        project_dir,
+        base_url_raw,
+        after_root_open,
+    )
+    .1
+}
+
+fn open_base_url_dir_and_names_with_hook(
+    project_handle: Option<&Dir>,
+    project_dir: &Path,
+    base_url_raw: &str,
+    after_root_open: impl FnOnce(),
+) -> (Option<Dir>, Option<HashSet<String>>) {
+    // Only open and enumerate `baseUrl` via the project handle when it stays
+    // lexically inside the project directory (no `..` escapes) and traverses no
+    // symlinks; otherwise fall back to lazy per-specifier path probing.
     let raw_path = Path::new(base_url_raw);
     let rel = if raw_path.is_absolute() {
-        raw_path.strip_prefix(project_dir).ok()?
+        let Ok(stripped) = raw_path.strip_prefix(project_dir) else {
+            return (None, None);
+        };
+        stripped
     } else {
         raw_path
     };
@@ -1240,31 +1276,45 @@ fn read_base_url_top_level_names_with_hook(
             std::path::Component::Normal(segment) => segments.push(segment),
             std::path::Component::ParentDir
             | std::path::Component::RootDir
-            | std::path::Component::Prefix(_) => return None,
+            | std::path::Component::Prefix(_) => return (None, None),
         }
     }
     let mut dir = match project_handle {
-        Some(handle) => handle.try_clone().ok()?,
-        None => Dir::open_ambient_dir(project_dir, cap_std::ambient_authority()).ok()?,
+        Some(handle) => match handle.try_clone() {
+            Ok(cloned) => cloned,
+            Err(_) => return (None, None),
+        },
+        None => match Dir::open_ambient_dir(project_dir, cap_std::ambient_authority()) {
+            Ok(opened) => opened,
+            Err(_) => return (None, None),
+        },
     };
     after_root_open();
     for segment in segments {
-        dir = dir.open_dir_nofollow(segment).ok()?;
+        dir = match dir.open_dir_nofollow(segment) {
+            Ok(next) => next,
+            Err(_) => return (None, None),
+        };
     }
-    let entries = dir.entries().ok()?;
+    let entries = match dir.entries() {
+        Ok(entries) => entries,
+        Err(_) => return (Some(dir), None),
+    };
     let mut names = HashSet::new();
     let mut entry_count = 0usize;
     for entry in entries {
         entry_count += 1;
         if entry_count > BASE_URL_TOP_LEVEL_ENTRY_CAP {
-            return None;
+            return (Some(dir), None);
         }
-        let entry = entry.ok()?;
+        let Ok(entry) = entry else {
+            return (Some(dir), None);
+        };
         let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else {
             // Non-UTF-8 entry under baseUrl: disable negative filter so we never
             // falsely reject a matching import.
-            return None;
+            return (Some(dir), None);
         };
         names.insert(name_str.to_ascii_lowercase());
         if let Some(stem) = Path::new(name_str).file_stem().and_then(|s| s.to_str())
@@ -1273,7 +1323,7 @@ fn read_base_url_top_level_names_with_hook(
             names.insert(stem.to_ascii_lowercase());
         }
     }
-    Some(names)
+    (Some(dir), Some(names))
 }
 
 #[inline]
@@ -1334,6 +1384,40 @@ pub struct ProjectAliases {
     base_url_roots: Vec<BaseUrlRoot>,
 }
 
+fn read_regular_config_in_dir(
+    project: &Dir,
+    project_dir: &Path,
+    name: &str,
+) -> io::Result<Option<String>> {
+    let display_path = project_dir.join(name);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK);
+    let opened = match project.open_with(name, &options) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+    };
+    let metadata = opened
+        .metadata()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not a regular file at {}", display_path.display()),
+        ));
+    }
+    lpm_common::read_text_file_capped_from_open_file_with_known_size(
+        opened.into_std(),
+        &display_path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        metadata.len(),
+    )
+    .map(Some)
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 impl ProjectAliases {
     /// Load aliases from the project's TS/JS config files. Missing or
     /// malformed files are silently ignored — the scanner still works,
@@ -1349,21 +1433,28 @@ impl ProjectAliases {
 
     fn load_with_handle(project_handle: Option<&Dir>, project_dir: &Path) -> Self {
         let mut aliases = ProjectAliases::default();
+        let read = |cfg: &str| -> Option<String> {
+            match project_handle {
+                Some(project) => read_regular_config_in_dir(project, project_dir, cfg)
+                    .ok()
+                    .flatten(),
+                None => lpm_common::read_text_file_capped(
+                    &project_dir.join(cfg),
+                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                )
+                .ok(),
+            }
+        };
 
         for cfg in ["tsconfig.json", "jsconfig.json"] {
-            let path = project_dir.join(cfg);
-            if let Ok(content) =
-                lpm_common::read_text_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            if let Some(content) = read(cfg)
                 && absorb_ts_config(&content, project_handle, project_dir, &mut aliases)
             {
                 break;
             }
         }
 
-        if let Ok(content) = lpm_common::read_text_file_capped(
-            &project_dir.join("lpm.config.json"),
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-        ) {
+        if let Some(content) = read("lpm.config.json") {
             absorb_lpm_import_alias(&content, &mut aliases);
         }
 
@@ -1376,20 +1467,9 @@ impl ProjectAliases {
         project_dir: &Path,
     ) -> io::Result<(Self, Option<String>)> {
         let mut aliases = Self::default();
-        let read = |name: &str| {
-            let path = project_dir.join(name);
-            match lpm_common::read_text_regular_file_capped_with_metadata(
-                &path,
-                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-            ) {
-                Ok((content, _)) => Ok(Some(content)),
-                Err(lpm_common::BoundedReadError::NotFound { .. }) => Ok(None),
-                Err(error) => Err(io::Error::new(io::ErrorKind::InvalidData, error)),
-            }
-        };
         let mut tsconfig_content = None;
         for name in ["tsconfig.json", "jsconfig.json"] {
-            if let Some(content) = read(name)? {
+            if let Some(content) = read_regular_config_in_dir(project, project_dir, name)? {
                 let absorbed = absorb_ts_config(
                     lpm_common::strip_utf8_bom_str(&content),
                     Some(project),
@@ -1404,7 +1484,8 @@ impl ProjectAliases {
                 }
             }
         }
-        if let Some(content) = read("lpm.config.json")? {
+        if let Some(content) = read_regular_config_in_dir(project, project_dir, "lpm.config.json")?
+        {
             absorb_lpm_import_alias(lpm_common::strip_utf8_bom_str(&content), &mut aliases);
         }
         aliases
@@ -1501,6 +1582,37 @@ fn absorb_alias_key(key: &str, aliases: &mut ProjectAliases) {
     }
 }
 
+static LOCAL_IMPORT_EXTENSIONS: &[&str] = &[
+    "js", "jsx", "ts", "tsx", "mjs", "cjs", "json", "css", "scss", "sass", "less", "md", "mdx",
+];
+
+fn specifier_resolves_under_base_url_dir(base_dir: &Dir, specifier: &str) -> bool {
+    if specifier.is_empty() {
+        return false;
+    }
+
+    if let Ok(metadata) = base_dir.metadata(specifier)
+        && (metadata.is_file() || metadata.is_dir())
+    {
+        return true;
+    }
+
+    let mut probe = PathBuf::from(specifier);
+    for extension in LOCAL_IMPORT_EXTENSIONS {
+        if !probe.set_extension(extension) {
+            break;
+        }
+        if base_dir
+            .metadata(&probe)
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn specifier_resolves_under_base_url_uncached(base_url_root: &Path, specifier: &str) -> bool {
     if specifier.is_empty() {
         return false;
@@ -1514,10 +1626,6 @@ fn specifier_resolves_under_base_url_uncached(base_url_root: &Path, specifier: &
     {
         return true;
     }
-
-    static LOCAL_IMPORT_EXTENSIONS: &[&str] = &[
-        "js", "jsx", "ts", "tsx", "mjs", "cjs", "json", "css", "scss", "sass", "less", "md", "mdx",
-    ];
 
     for extension in LOCAL_IMPORT_EXTENSIONS {
         if !probe.set_extension(extension) {
@@ -3100,11 +3208,17 @@ mod tests {
         let block_comment_input = format!("{}*/", "require/*".repeat(60_000));
         let import_comment_input = "import//".repeat(60_000);
         let start = std::time::Instant::now();
-        let _ = needs_runtime_import_ast_walk(line_comment_input.as_bytes());
-        let _ = needs_runtime_import_ast_walk(block_comment_input.as_bytes());
-        let _ = needs_runtime_import_ast_walk(import_comment_input.as_bytes());
+        assert!(needs_runtime_import_ast_walk(line_comment_input.as_bytes()));
+        assert!(needs_runtime_import_ast_walk(
+            block_comment_input.as_bytes()
+        ));
+        assert!(needs_runtime_import_ast_walk(
+            import_comment_input.as_bytes()
+        ));
+        // Quadratic re-scanning took >70s on 60k repeats; linear O(1)-exit takes <1ms.
+        // Use a generous 2s ceiling so loaded debug CI runners do not flake.
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(200),
+            start.elapsed() < std::time::Duration::from_secs(2),
             "prescan should complete in linear time on repeated comment openers, took {:?}",
             start.elapsed()
         );
@@ -3157,5 +3271,61 @@ mod tests {
             !names.contains("attacker_mod"),
             "alias discovery must stay pinned to the scanner's opened project handle"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_scan_base_url_stays_pinned_to_opened_project_handle_when_root_is_swapped() {
+        for include_declarations in [false, true] {
+            let outer = tempfile::tempdir().unwrap();
+            let project = outer.path().join("project");
+            let displaced = outer.path().join("project_displaced");
+            let swapped = outer.path().join("project_swapped");
+            std::fs::create_dir_all(project.join("src")).unwrap();
+            std::fs::write(
+                project.join("tsconfig.json"),
+                r#"{"compilerOptions":{"baseUrl":"src"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("src").join("original_mod.ts"),
+                "export const value = 1;\n",
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("src").join("index.ts"),
+                "import { value } from 'original_mod';\nimport pkg from 'external-pkg';\nconsole.log(value, pkg);\n",
+            )
+            .unwrap();
+
+            // Replacement directory has no `original_mod.ts` and no `tsconfig.json`.
+            std::fs::create_dir_all(swapped.join("src")).unwrap();
+            std::fs::write(swapped.join("src").join("attacker_mod.ts"), "").unwrap();
+
+            let project_for_hook = project.clone();
+            let (imports, _) = scan_source_imports_with_options_and_hook(
+                &project,
+                SourceScanLimits::default(),
+                SourceScanOptions {
+                    include_declarations,
+                    ..SourceScanOptions::default()
+                },
+                move || {
+                    std::fs::rename(&project_for_hook, &displaced).unwrap();
+                    std::fs::rename(&swapped, &project_for_hook).unwrap();
+                },
+            )
+            .unwrap();
+
+            let names: Vec<&str> = imports
+                .iter()
+                .filter_map(|imp| imp.package_name.as_deref())
+                .collect();
+            assert_eq!(
+                names,
+                vec!["external-pkg"],
+                "full source scan must resolve tsconfig and baseUrl modules through the opened project handle (include_declarations={include_declarations})"
+            );
+        }
     }
 }

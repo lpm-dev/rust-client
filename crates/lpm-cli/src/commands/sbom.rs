@@ -401,9 +401,6 @@ async fn fetch_registry_and_provenance(
     let mut seen_keys: std::collections::HashSet<(&str, &str, &str, &str)> =
         std::collections::HashSet::with_capacity(packages.len());
     for package in packages {
-        let Some(source_url) = locked_registry_source(package) else {
-            continue;
-        };
         let dedup_key = (
             package.name.as_str(),
             package.version.as_str(),
@@ -413,6 +410,9 @@ async fn fetch_registry_and_provenance(
         if !seen_keys.insert(dedup_key) {
             continue;
         }
+        let Some(source_url) = locked_registry_source(package) else {
+            continue;
+        };
         let key = package_artifact_key(package);
         let url = if package.name.starts_with("@lpm.dev/") {
             client.base_url().to_string()
