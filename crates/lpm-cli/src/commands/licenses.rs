@@ -271,7 +271,10 @@ impl Serialize for LicensesPackagesJson<'_> {
             seq.serialize_element(&LicensesPackageJson {
                 name: &package.name,
                 version: &package.version,
-                source: package.source.as_deref(),
+                source: package
+                    .source
+                    .as_deref()
+                    .map(super::sbom::sanitize_sbom_source),
                 scope: package.scope,
                 licenses: &package.licenses,
                 license_expression: &package.license_expression,
@@ -299,7 +302,7 @@ struct LicensesRootJson<'a> {
 struct LicensesPackageJson<'a> {
     name: &'a str,
     version: &'a str,
-    source: Option<&'a str>,
+    source: Option<std::borrow::Cow<'a, str>>,
     scope: &'static str,
     licenses: &'a [String],
     license_expression: &'a str,
@@ -501,5 +504,43 @@ mod tests {
         assert_eq!(parsed["summary"]["denied"], 1);
         assert_eq!(parsed["packages"][0]["denied"], true);
         assert_eq!(parsed["packages"][0]["name"], "dep");
+    }
+
+    #[test]
+    fn licenses_json_sanitizes_credentials_and_query_from_package_source() {
+        let inventory = LicenseInventory {
+            root: RootLicense {
+                name: "app".to_string(),
+                version: "1.0.0".to_string(),
+                licenses: vec!["MIT".to_string()],
+                license_expression: "MIT".to_string(),
+                missing: false,
+                copyleft: false,
+            },
+            packages: vec![PackageLicense {
+                name: "private-tarball".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(
+                    "tarball+https://user:secret@cdn.example/pkg.tgz?sig=secret-token#frag"
+                        .to_string(),
+                ),
+                scope: "required",
+                licenses: vec!["MIT".to_string()],
+                license_expression: "MIT".to_string(),
+                missing: false,
+                copyleft: false,
+                denied_licenses: Vec::new(),
+            }],
+            denied_policy: Vec::new(),
+            fail_on_policy: BTreeSet::new(),
+        };
+        let summary = policy_summary(&inventory);
+        let mut buf = Vec::new();
+        write_json(&mut buf, &inventory, &summary).unwrap();
+        let parsed: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(
+            parsed["packages"][0]["source"],
+            "tarball+https://cdn.example/pkg.tgz"
+        );
     }
 }

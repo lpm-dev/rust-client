@@ -532,7 +532,8 @@ impl<'graph> WhyPlan<'graph> {
                         remaining -= 1;
                         summary.shown += 1;
                         if let Some(buf) = collected.as_mut() {
-                            if buf.nodes.len().saturating_add(1) <= max_collected_nodes {
+                            // 1 node word + 1 end offset word = 2 u32 words.
+                            if buf.word_count().saturating_add(2) <= max_collected_nodes {
                                 buf.push(&[root]);
                             } else {
                                 collected = None;
@@ -545,7 +546,11 @@ impl<'graph> WhyPlan<'graph> {
                     continue;
                 };
                 match pair {
-                    PairCount::Exact { paths, saturated } => {
+                    PairCount::Exact {
+                        paths,
+                        total_nodes,
+                        saturated,
+                    } => {
                         summary.add(paths, !saturated);
                         let shown = usize::try_from(paths).unwrap_or(usize::MAX).min(remaining);
                         if shown == 0 {
@@ -554,17 +559,28 @@ impl<'graph> WhyPlan<'graph> {
                         remaining -= shown;
                         summary.shown += shown as u64;
                         if let Some(buf) = collected.as_mut() {
-                            // Every non-trivial root != target path has at least 2 nodes.
-                            if buf.nodes.len().saturating_add(shown.saturating_mul(2))
-                                > max_collected_nodes
-                            {
+                            // When all paths for this pair will be emitted, `total_nodes + paths`
+                            // is the exact `u32` word cost (nodes + end offsets), so overflow
+                            // skips enumeration immediately with zero wasted work. Otherwise each
+                            // non-trivial path costs at least 2 node IDs + 1 end offset = 3 words.
+                            let needed_words = if !saturated && shown as u64 == paths {
+                                usize::try_from(total_nodes.saturating_add(paths))
+                                    .unwrap_or(usize::MAX)
+                            } else {
+                                shown.saturating_mul(3)
+                            };
+                            if buf.word_count().saturating_add(needed_words) > max_collected_nodes {
                                 collected = None;
                                 continue;
                             }
                             let mut left = shown;
                             let mut overflowed = false;
                             let _ = scratch.search(&self.index, root, target, None, |path| {
-                                if buf.nodes.len().saturating_add(path.len()) > max_collected_nodes
+                                if buf
+                                    .word_count()
+                                    .saturating_add(path.len())
+                                    .saturating_add(1)
+                                    > max_collected_nodes
                                 {
                                     overflowed = true;
                                     return Ok::<_, std::convert::Infallible>(
@@ -608,7 +624,10 @@ impl<'graph> WhyPlan<'graph> {
                                     remaining -= 1;
                                     summary.shown += 1;
                                     if let Some(buf) = collected.as_mut() {
-                                        if buf.nodes.len().saturating_add(path.len())
+                                        if buf
+                                            .word_count()
+                                            .saturating_add(path.len())
+                                            .saturating_add(1)
                                             <= max_collected_nodes
                                         {
                                             buf.push(path);
@@ -682,7 +701,9 @@ impl<'graph> WhyPlan<'graph> {
                     continue;
                 };
                 match pair {
-                    PairCount::Exact { paths, saturated } => {
+                    PairCount::Exact {
+                        paths, saturated, ..
+                    } => {
                         summary.add(paths, !saturated);
                         let shown = usize::try_from(paths).unwrap_or(usize::MAX).min(remaining);
                         if shown == 0 {
@@ -802,7 +823,11 @@ impl<'graph> GraphIndex<'graph> {
 /// How the paths from one root to one target count.
 enum PairCount {
     /// The nodes on those paths form no cycle, so this is every path.
-    Exact { paths: u64, saturated: bool },
+    Exact {
+        paths: u64,
+        total_nodes: u64,
+        saturated: bool,
+    },
     /// The nodes on those paths form a cycle: the paths must be tried.
     ThroughCycle,
 }
@@ -859,6 +884,7 @@ struct WalkScratch {
     previous: Vec<usize>,
     parents_left: Vec<usize>,
     counts: Vec<u64>,
+    node_sums: Vec<u64>,
     queue: VecDeque<usize>,
     on_path: Vec<bool>,
     /// Each node on the path, with the next of its dependencies to follow.
@@ -881,6 +907,7 @@ impl WalkScratch {
             previous: vec![usize::MAX; len],
             parents_left: vec![0; len],
             counts: vec![0; len],
+            node_sums: vec![0; len],
             queue: VecDeque::new(),
             on_path: vec![false; len],
             stack: Vec::new(),
@@ -960,6 +987,7 @@ impl WalkScratch {
         for &node in &self.relevant_nodes {
             self.parents_left[node] = 0;
             self.counts[node] = 0;
+            self.node_sums[node] = 0;
         }
         for &node in &self.relevant_nodes {
             if node == target {
@@ -972,6 +1000,7 @@ impl WalkScratch {
             }
         }
         self.counts[root] = 1;
+        self.node_sums[root] = 1;
         let mut ready: Vec<usize> = Vec::new();
         if self.parents_left[root] == 0 {
             ready.push(root);
@@ -984,6 +1013,7 @@ impl WalkScratch {
                 continue;
             }
             let count = self.counts[node];
+            let node_sum = self.node_sums[node];
             for &child in &index.children[node] {
                 if self.relevant[child] != epoch {
                     continue;
@@ -992,6 +1022,9 @@ impl WalkScratch {
                     saturated = true;
                     u64::MAX
                 });
+                self.node_sums[child] = self.node_sums[child]
+                    .saturating_add(node_sum)
+                    .saturating_add(count);
                 self.parents_left[child] -= 1;
                 if self.parents_left[child] == 0 {
                     ready.push(child);
@@ -1001,6 +1034,7 @@ impl WalkScratch {
         Some(if counted == self.relevant_nodes.len() {
             PairCount::Exact {
                 paths: self.counts[target],
+                total_nodes: self.node_sums[target],
                 saturated,
             }
         } else {
@@ -1315,72 +1349,115 @@ pub fn filter_graph(graph: &mut DepGraph, filter: &str) {
 /// would otherwise survive a `--depth 1` even though they are not in the
 /// reachable dependency tree.
 pub fn prune_to_depth(graph: &mut DepGraph, max_depth: usize) {
-    let keep: HashSet<String> = {
-        let mut kept: HashSet<&str> = HashSet::with_capacity(graph.nodes.len());
-        let mut queue: VecDeque<(&str, usize)> = VecDeque::with_capacity(graph.roots.len());
+    let old_nodes = std::mem::take(&mut graph.nodes);
+    let mut keys = Vec::with_capacity(old_nodes.len());
+    let mut vals = Vec::with_capacity(old_nodes.len());
+    for (k, v) in old_nodes {
+        keys.push(k);
+        vals.push(v);
+    }
+
+    let keep = {
+        let idx_by_key: HashMap<&str, usize> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        let mut keep = vec![false; keys.len()];
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(graph.roots.len());
 
         if max_depth > 0 {
             for root_key in &graph.roots {
-                if kept.insert(root_key.as_str()) {
-                    queue.push_back((root_key.as_str(), 0));
+                if let Some(&root_idx) = idx_by_key.get(root_key.as_str())
+                    && !keep[root_idx]
+                {
+                    keep[root_idx] = true;
+                    queue.push_back((root_idx, 0));
                 }
             }
         }
 
-        while let Some((key, bfs_depth)) = queue.pop_front() {
+        while let Some((idx, bfs_depth)) = queue.pop_front() {
             let next_depth = bfs_depth + 1;
             if next_depth >= max_depth {
                 continue;
             }
-            if let Some(node) = graph.nodes.get(key) {
-                for dep_key in &node.dependencies {
-                    if kept.insert(dep_key.as_str()) {
-                        queue.push_back((dep_key.as_str(), next_depth));
-                    }
+            for dep_key in &vals[idx].dependencies {
+                if let Some(&dep_idx) = idx_by_key.get(dep_key.as_str())
+                    && !keep[dep_idx]
+                {
+                    keep[dep_idx] = true;
+                    queue.push_back((dep_idx, next_depth));
                 }
             }
         }
 
-        kept.into_iter().map(str::to_owned).collect()
+        for (idx, node) in vals.iter_mut().enumerate() {
+            if keep[idx] {
+                node.dependencies
+                    .retain(|dep_key| idx_by_key.get(dep_key.as_str()).is_some_and(|&j| keep[j]));
+            }
+        }
+        keep
     };
 
-    graph.nodes.retain(|k, _| keep.contains(k));
-
-    for node in graph.nodes.values_mut() {
-        node.dependencies.retain(|dep_key| keep.contains(dep_key));
+    let kept_count = keep.iter().filter(|&&k| k).count();
+    let mut next_nodes = HashMap::with_capacity(kept_count);
+    for ((k, v), keep_node) in keys.into_iter().zip(vals).zip(keep) {
+        if keep_node {
+            next_nodes.insert(k, v);
+        }
     }
+    graph.nodes = next_nodes;
 }
 
 fn recompute_depths(nodes: &mut HashMap<String, DepNode>, roots: &[String]) {
-    let computed: HashMap<String, usize> = {
-        let mut depths: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
-        let mut queue: VecDeque<(&str, usize)> = VecDeque::with_capacity(roots.len());
+    let old_nodes = std::mem::take(nodes);
+    let mut keys = Vec::with_capacity(old_nodes.len());
+    let mut vals = Vec::with_capacity(old_nodes.len());
+    for (k, v) in old_nodes {
+        keys.push(k);
+        vals.push(v);
+    }
+
+    {
+        let idx_by_key: HashMap<&str, usize> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        let mut visited = vec![false; keys.len()];
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(roots.len());
+        for node in &mut vals {
+            node.depth = 0;
+        }
         for root in roots {
-            if let Some((key, _)) = nodes.get_key_value(root.as_str())
-                && depths.insert(key.as_str(), 0).is_none()
+            if let Some(&root_idx) = idx_by_key.get(root.as_str())
+                && !visited[root_idx]
             {
-                queue.push_back((key.as_str(), 0));
+                visited[root_idx] = true;
+                queue.push_back((root_idx, 0));
             }
         }
-        while let Some((key, depth)) = queue.pop_front() {
-            let Some(node) = nodes.get(key) else {
-                continue;
-            };
+        while let Some((idx, depth)) = queue.pop_front() {
+            vals[idx].depth = depth;
             let next_depth = depth + 1;
-            for target in &node.dependencies {
-                if let Some((target_key, _)) = nodes.get_key_value(target.as_str())
-                    && !depths.contains_key(target_key.as_str())
+            for target in &vals[idx].dependencies {
+                if let Some(&target_idx) = idx_by_key.get(target.as_str())
+                    && !visited[target_idx]
                 {
-                    depths.insert(target_key.as_str(), next_depth);
-                    queue.push_back((target_key.as_str(), next_depth));
+                    visited[target_idx] = true;
+                    queue.push_back((target_idx, next_depth));
                 }
             }
         }
-        depths.into_iter().map(|(k, d)| (k.to_owned(), d)).collect()
-    };
-    for (key, node) in nodes.iter_mut() {
-        node.depth = computed.get(key).copied().unwrap_or(0);
     }
+
+    let mut next_nodes = HashMap::with_capacity(keys.len());
+    for (k, v) in keys.into_iter().zip(vals) {
+        next_nodes.insert(k, v);
+    }
+    *nodes = next_nodes;
 }
 
 /// Recompute graph stats after a mutation (filter, depth-prune,
@@ -2065,21 +2142,28 @@ fn write_why_json_with_cap<W: Write>(
 struct CollectedNodePaths {
     nodes: Vec<u32>,
     /// Where each path ends in `nodes`.
-    ends: Vec<usize>,
+    ends: Vec<u32>,
 }
 
 impl CollectedNodePaths {
+    #[inline]
+    fn word_count(&self) -> usize {
+        self.nodes.len() + self.ends.len()
+    }
+
     fn push(&mut self, path: &[usize]) {
         self.nodes.extend(
             path.iter()
                 .map(|&id| u32::try_from(id).expect("node id fits u32")),
         );
-        self.ends.push(self.nodes.len());
+        self.ends
+            .push(u32::try_from(self.nodes.len()).expect("collected path length fits u32"));
     }
 
     fn iter_usize(&self) -> impl Iterator<Item = &[u32]> + '_ {
-        let mut start = 0;
+        let mut start = 0usize;
         self.ends.iter().map(move |&end| {
+            let end = end as usize;
             let path = &self.nodes[start..end];
             start = end;
             path
@@ -5510,5 +5594,46 @@ mod tests {
             "&lt;script&gt;&amp;&quot;&#39;&lt;/script&gt;"
         );
         assert_eq!(html_escape("plain-text-1.2.3"), "plain-text-1.2.3");
+    }
+
+    #[test]
+    fn why_plan_skips_enumeration_upfront_when_exact_word_cost_exceeds_cap() {
+        // Diamond lattice: 8 layers of 2 branches -> 2^8 = 256 paths, each 11 nodes
+        // (app + layer_0..layer_7 + target + 1 end offset = 12 words/path = 3072 words).
+        let mut packages = Vec::new();
+        for layer in 0..8 {
+            let next_a = if layer == 7 {
+                "target@1.0.0".to_string()
+            } else {
+                format!("l{}-a@1.0.0", layer + 1)
+            };
+            let next_b = if layer == 7 {
+                "target@1.0.0".to_string()
+            } else {
+                format!("l{}-b@1.0.0", layer + 1)
+            };
+            let deps: Vec<&str> = if layer == 7 {
+                vec![next_a.as_str()]
+            } else {
+                vec![next_a.as_str(), next_b.as_str()]
+            };
+            packages.push(package(&format!("l{layer}-a"), &deps));
+            packages.push(package(&format!("l{layer}-b"), &deps));
+        }
+        packages.push(package("target", &[]));
+        let direct = HashSet::from(["l0-a".to_string(), "l0-b".to_string()]);
+        let graph = DepGraph::from_lockfile(&packages, &direct, "app@1.0.0");
+
+        let plan = graph.why_plan("target");
+        let mut scratch = WalkScratch::new(plan.node_count(), plan.targets.len());
+        // Cap below exact word count (3072) but above naive 256 * 3 = 768 lower bound.
+        let (summary, collected) =
+            plan.collect_summary_and_paths_with_scratch(None, 2000, &mut scratch);
+        assert_eq!(summary.count, 256);
+        assert!(collected.is_none());
+        assert_eq!(
+            scratch.expanded_edges, 0,
+            "exact DP word budget must abort before expanding any DFS edges"
+        );
     }
 }

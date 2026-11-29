@@ -207,6 +207,7 @@ fn scan_source_imports_with_options(
         pending: Vec::with_capacity(64),
         pending_dirs: 0,
         pending_bytes: 0,
+        batch_generation: 1,
         parser_allocator: Allocator::default(),
         options,
     };
@@ -276,6 +277,7 @@ struct SourceScanState<'a> {
     pending: Vec<PendingSourceFile>,
     pending_dirs: usize,
     pending_bytes: u64,
+    batch_generation: u64,
     parser_allocator: Allocator,
     options: SourceScanOptions<'a>,
 }
@@ -358,7 +360,7 @@ fn scan_dir(
     }
     entry_names.sort_unstable();
 
-    let mut dir_in_current_batch = false;
+    let mut dir_batch_gen: Option<u64> = None;
     for name in entry_names {
         let path = relative_dir.join(&name);
         let display_path = state.project_dir.join(&path);
@@ -397,9 +399,6 @@ fn scan_dir(
                 )
             })?);
             scan_dir(child, &path, false, depth + 1, state)?;
-            if state.pending.is_empty() {
-                dir_in_current_batch = false;
-            }
         } else if metadata.is_file() && is_source_file(&path, state.options.include_declarations) {
             queue_source_file(
                 &directory,
@@ -407,7 +406,7 @@ fn scan_dir(
                 path,
                 display_path,
                 metadata.len(),
-                &mut dir_in_current_batch,
+                &mut dir_batch_gen,
                 state,
             )?;
         }
@@ -440,7 +439,7 @@ fn queue_source_file(
     relative_path: PathBuf,
     display_path: PathBuf,
     expected_bytes: u64,
-    dir_in_current_batch: &mut bool,
+    dir_batch_gen: &mut Option<u64>,
     state: &mut SourceScanState<'_>,
 ) -> io::Result<()> {
     if expected_bytes > state.limits.max_file_bytes {
@@ -462,6 +461,7 @@ fn queue_source_file(
         ));
     }
 
+    let dir_in_current_batch = *dir_batch_gen == Some(state.batch_generation);
     let exceeds_aggregate_with_pending = state
         .total_bytes
         .saturating_add(state.pending_bytes)
@@ -469,11 +469,10 @@ fn queue_source_file(
         > state.limits.max_total_bytes;
     let batch_full = state.pending.len() >= SOURCE_SCAN_BATCH_MAX_FILES
         || state.pending_bytes.saturating_add(expected_bytes) > SOURCE_SCAN_BATCH_MAX_BYTES
-        || (!*dir_in_current_batch && state.pending_dirs >= SOURCE_SCAN_BATCH_MAX_DIRS);
+        || (!dir_in_current_batch && state.pending_dirs >= SOURCE_SCAN_BATCH_MAX_DIRS);
 
     if !state.pending.is_empty() && (batch_full || exceeds_aggregate_with_pending) {
         flush_pending_files(state)?;
-        *dir_in_current_batch = false;
     }
 
     let pending_file = PendingSourceFile {
@@ -499,14 +498,21 @@ fn queue_source_file(
         return Ok(());
     }
 
-    if !*dir_in_current_batch {
+    if *dir_batch_gen != Some(state.batch_generation) {
         state.pending_dirs += 1;
-        *dir_in_current_batch = true;
+        *dir_batch_gen = Some(state.batch_generation);
     }
     state.pending_bytes = state.pending_bytes.saturating_add(expected_bytes);
     state.pending.push(pending_file);
     Ok(())
 }
+
+thread_local! {
+    static WORKER_PARSER_ALLOCATOR: std::cell::RefCell<Allocator> =
+        std::cell::RefCell::new(Allocator::default());
+}
+
+const MAX_RETAINED_WORKER_ALLOCATOR_BYTES: usize = 4 * 1024 * 1024;
 
 fn flush_pending_files(state: &mut SourceScanState<'_>) -> io::Result<()> {
     if state.pending.is_empty() {
@@ -515,6 +521,7 @@ fn flush_pending_files(state: &mut SourceScanState<'_>) -> io::Result<()> {
     let batch = std::mem::take(&mut state.pending);
     state.pending_dirs = 0;
     state.pending_bytes = 0;
+    state.batch_generation = state.batch_generation.wrapping_add(1);
 
     let include_declarations = state.options.include_declarations;
     let limits = state.limits;
@@ -527,8 +534,21 @@ fn flush_pending_files(state: &mut SourceScanState<'_>) -> io::Result<()> {
         let results: Vec<io::Result<ParsedSourceFile>> = pool.install(|| {
             batch
                 .into_par_iter()
-                .map_init(Allocator::default, |allocator, file| {
-                    parse_pending_file(file, aliases, limits, include_declarations, allocator)
+                .map(|file| {
+                    WORKER_PARSER_ALLOCATOR.with(|cell| {
+                        let mut allocator = cell.borrow_mut();
+                        let res = parse_pending_file(
+                            file,
+                            aliases,
+                            limits,
+                            include_declarations,
+                            &mut allocator,
+                        );
+                        if allocator.capacity() > MAX_RETAINED_WORKER_ALLOCATOR_BYTES {
+                            *allocator = Allocator::default();
+                        }
+                        res
+                    })
                 })
                 .collect()
         });
@@ -715,7 +735,9 @@ fn parse_imports_from_source(
 
     // Tuple: (byte_offset, specifier, package_name_prefix_len, is_type_reference).
     // `extract_package_name_str(spec)` always returns a prefix `&spec[..len]`.
-    let mut found: Vec<(u32, Cow<'_, str>, Option<usize>, bool)> = Vec::new();
+    let mut found: Vec<(u32, Cow<'_, str>, Option<usize>, bool)> = Vec::with_capacity(
+        parsed.module_record.requested_modules.len() + parsed.module_record.dynamic_imports.len(),
+    );
     for (specifier, occurrences) in &parsed.module_record.requested_modules {
         let spec = specifier.as_str();
         if let Some(pkg) = filter_external_specifier(spec, include_declarations, aliases) {
@@ -823,12 +845,45 @@ fn filter_external_specifier<'a>(
 
 /// Fast byte-level pre-scan before walking the full OXC AST for `require(...)`,
 /// `import(...)`, `import x = require(...)`, or TS `import("...").T`.
-/// Conservatively returns `true` whenever a keyword could be followed by call /
-/// import-type punctuation or when a `\u` identifier escape appears in source.
+/// Conservatively returns `true` whenever `require` appears as an identifier
+/// token (covering TS casts/non-null assertions such as `require!(...)` or
+/// `(require as any)(...)`), when `import` could be followed by `(` or an
+/// Annex B HTML comment, or when a `\u` identifier escape appears in source.
 fn needs_runtime_import_ast_walk(bytes: &[u8]) -> bool {
-    contains_keyword_before_any(bytes, b"require", b"(<?)")
-        || contains_keyword_before_any(bytes, b"import", b"(")
+    contains_identifier_token(bytes, b"require")
+        || contains_keyword_before_any(bytes, b"import", b"(<-")
         || memchr::memmem::find(bytes, b"\\u").is_some()
+}
+
+#[inline]
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn contains_identifier_token(bytes: &[u8], keyword: &[u8]) -> bool {
+    for pos in memchr::memmem::find_iter(bytes, keyword) {
+        if pos > 0 {
+            let prev = bytes[pos - 1];
+            if prev >= 0x80 {
+                return true;
+            }
+            if is_ascii_ident_byte(prev) {
+                continue;
+            }
+        }
+        let end = pos + keyword.len();
+        if end < bytes.len() {
+            let next = bytes[end];
+            if next >= 0x80 {
+                return true;
+            }
+            if is_ascii_ident_byte(next) {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 fn contains_keyword_before_any(bytes: &[u8], keyword: &[u8], targets: &[u8]) -> bool {
@@ -1089,9 +1144,11 @@ struct BaseUrlRoot {
     cache: DashMap<String, bool>,
 }
 
+const BASE_URL_TOP_LEVEL_ENTRY_CAP: usize = 2048;
+
 impl BaseUrlRoot {
-    fn new(path: PathBuf) -> Self {
-        let top_level_names = read_base_url_top_level_names(&path);
+    fn new(project_dir: &Path, path: PathBuf) -> Self {
+        let top_level_names = read_base_url_top_level_names(project_dir, &path);
         Self {
             path,
             top_level_names,
@@ -1117,10 +1174,26 @@ impl BaseUrlRoot {
     }
 }
 
-fn read_base_url_top_level_names(base_url_root: &Path) -> Option<HashSet<String>> {
-    let entries = std::fs::read_dir(base_url_root).ok()?;
+fn read_base_url_top_level_names(
+    project_dir: &Path,
+    base_url_root: &Path,
+) -> Option<HashSet<String>> {
+    // Only eagerly enumerate `baseUrl` when it resolves inside the project
+    // directory and stays within the entry cap; otherwise fall back to lazy
+    // per-specifier stat probing.
+    let canonical_project = project_dir.canonicalize().ok()?;
+    let canonical_base = base_url_root.canonicalize().ok()?;
+    if !canonical_base.starts_with(&canonical_project) {
+        return None;
+    }
+    let entries = std::fs::read_dir(&canonical_base).ok()?;
     let mut names = HashSet::new();
+    let mut entry_count = 0usize;
     for entry in entries {
+        entry_count += 1;
+        if entry_count > BASE_URL_TOP_LEVEL_ENTRY_CAP {
+            return None;
+        }
         let entry = entry.ok()?;
         let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else {
@@ -1307,7 +1380,7 @@ fn absorb_ts_config(content: &str, project_dir: &Path, aliases: &mut ProjectAlia
         if !trimmed.is_empty() {
             aliases
                 .base_url_roots
-                .push(BaseUrlRoot::new(project_dir.join(trimmed)));
+                .push(BaseUrlRoot::new(project_dir, project_dir.join(trimmed)));
             found = true;
         }
     }
@@ -2741,5 +2814,161 @@ mod tests {
         assert!(matches!(warnings[0].severity, WarningSeverity::Critical));
         assert_eq!(warnings[1].package_name, "@lpm.dev/owner.beta");
         assert!(matches!(warnings[1].severity, WarningSeverity::Warning));
+    }
+
+    #[test]
+    fn nested_scan_keeps_pending_dir_accounting_exact_across_child_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Build a nested chain of directories where each ancestor has `a.js` before
+        // its child directory and `z.js` after, plus a fan-out subtree deep enough to
+        // trigger a batch flush mid-descent while leaving a file queued.
+        let mut cursor = root.to_path_buf();
+        for level in 0..8 {
+            std::fs::write(cursor.join("a.js"), "import 'pkg-a';\n").unwrap();
+            std::fs::write(cursor.join("z.js"), "import 'pkg-z';\n").unwrap();
+            cursor = cursor.join(format!("m_level_{level}"));
+            std::fs::create_dir_all(&cursor).unwrap();
+        }
+        for i in 0..=SOURCE_SCAN_BATCH_MAX_DIRS {
+            let leaf = cursor.join(format!("leaf_{i:03}"));
+            std::fs::create_dir_all(&leaf).unwrap();
+            std::fs::write(leaf.join("index.js"), "import 'leaf-pkg';\n").unwrap();
+        }
+
+        let aliases = ProjectAliases::default();
+        let mut state = SourceScanState {
+            project_dir: root,
+            aliases: &aliases,
+            limits: SourceScanLimits::default(),
+            files: 0,
+            total_bytes: 0,
+            entries: 0,
+            imports: Vec::new(),
+            pending: Vec::new(),
+            pending_dirs: 0,
+            pending_bytes: 0,
+            batch_generation: 1,
+            parser_allocator: Allocator::default(),
+            options: SourceScanOptions {
+                include_declarations: false,
+                entrypoints: &[],
+                skip_path: None,
+                all_sources: false,
+                allow_parallel: false,
+            },
+        };
+
+        let root_dir = Arc::new(Dir::open_ambient_dir(root, cap_std::ambient_authority()).unwrap());
+        scan_dir(root_dir, Path::new(""), true, 0, &mut state).unwrap();
+
+        let distinct_dirs: HashSet<usize> = state
+            .pending
+            .iter()
+            .map(|f| Arc::as_ptr(&f.dir) as usize)
+            .collect();
+        assert_eq!(
+            state.pending_dirs,
+            distinct_dirs.len(),
+            "pending_dirs must equal the distinct queued directory handles after child flushes"
+        );
+        assert!(
+            distinct_dirs.len() <= SOURCE_SCAN_BATCH_MAX_DIRS,
+            "pending batch must never exceed SOURCE_SCAN_BATCH_MAX_DIRS distinct handles"
+        );
+    }
+
+    #[test]
+    fn base_url_top_level_cache_refuses_roots_outside_project() {
+        let outer = tempfile::tempdir().unwrap();
+        let project = outer.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            outer.path().join("outside-file.ts"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":".."}}"#,
+        )
+        .unwrap();
+
+        let aliases = ProjectAliases::load(&project);
+        assert_eq!(aliases.base_url_roots.len(), 1);
+        assert!(
+            aliases.base_url_roots[0].top_level_names.is_none(),
+            "baseUrl escaping project directory must not eagerly enumerate parent directories"
+        );
+    }
+
+    #[test]
+    fn base_url_top_level_cache_falls_back_when_directory_exceeds_entry_cap() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().join("many");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..=BASE_URL_TOP_LEVEL_ENTRY_CAP {
+            std::fs::write(root.join(format!("f_{i:04}.ts")), "").unwrap();
+        }
+        assert!(
+            read_base_url_top_level_names(project.path(), &root).is_none(),
+            "directory exceeding BASE_URL_TOP_LEVEL_ENTRY_CAP must disable eager enumeration"
+        );
+    }
+
+    #[test]
+    fn runtime_import_prescan_matches_always_walk_across_require_and_import_forms() {
+        let cases = [
+            ("simple require", "const a = require('pkg-a');", "pkg-a"),
+            ("non-null require", "const a = require!('pkg-b');", "pkg-b"),
+            (
+                "ts cast require",
+                "const a = (require as any)('pkg-c');",
+                "pkg-c",
+            ),
+            (
+                "html close comment require",
+                "const a = require\n--> comment\n('pkg-d');",
+                "pkg-d",
+            ),
+            (
+                "html open comment import",
+                "const a = import\n<!-- comment\n('pkg-e');",
+                "pkg-e",
+            ),
+            (
+                "unicode escape require",
+                "const a = requir\\u0065('pkg-f');",
+                "pkg-f",
+            ),
+        ];
+        let aliases = ProjectAliases::default();
+        let mut allocator = Allocator::default();
+        for (label, source, _expected) in cases {
+            let ext = if label.contains("html") { "cjs" } else { "ts" };
+            let path = PathBuf::from(format!("test.{ext}"));
+            let source_type = SourceType::from_path(&path).unwrap();
+            allocator.reset();
+            let parsed = Parser::new(&allocator, source, source_type).parse();
+            if parsed.diagnostics.errors().next().is_some() {
+                continue;
+            }
+            let mut always_walk = Vec::new();
+            let mut collector = RuntimeImportCollector {
+                imports: &mut always_walk,
+                include_types: true,
+                aliases: &aliases,
+            };
+            collector.visit_program(&parsed.program);
+
+            if !always_walk.is_empty() {
+                assert!(
+                    !parsed.module_record.dynamic_imports.is_empty()
+                        || needs_runtime_import_ast_walk(source.as_bytes()),
+                    "pre-scan missed runtime import in case `{label}`: {source}"
+                );
+            }
+        }
     }
 }

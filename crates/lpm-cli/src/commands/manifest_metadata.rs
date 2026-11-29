@@ -1,11 +1,11 @@
 pub(crate) mod graph;
 
+use crate::json_stream::{BorrowedJsonKey, StrictIgnoredJson};
 use lpm_common::{BoundedReadError, LpmError, LpmRoot, PackageInstanceId, with_shared_lock};
 use lpm_lockfile::{LockedPackage, Lockfile};
-use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -41,21 +41,21 @@ pub(crate) struct ManifestMetadata {
 }
 
 impl ManifestMetadata {
-    pub(crate) fn merge_missing(&mut self, other: ManifestMetadata) {
+    pub(crate) fn merge_missing_from(&mut self, other: &ManifestMetadata) {
         if self.description.is_none() {
-            self.description = other.description;
+            self.description = other.description.clone();
         }
         if self.homepage.is_none() {
-            self.homepage = other.homepage;
+            self.homepage = other.homepage.clone();
         }
         if self.repository.is_none() {
-            self.repository = other.repository;
+            self.repository = other.repository.clone();
         }
         if self.author.is_none() {
-            self.author = other.author;
+            self.author = other.author.clone();
         }
         if self.licenses.is_empty() {
-            self.licenses = other.licenses;
+            self.licenses = other.licenses.clone();
         }
     }
 }
@@ -438,11 +438,14 @@ impl<'de> Deserialize<'de> for OptionalJsonString {
                 Ok(OptionalJsonString(None))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
                 Ok(OptionalJsonString(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map
+                    .next_entry::<BorrowedJsonKey<'de>, StrictIgnoredJson>()?
+                    .is_some()
+                {}
                 Ok(OptionalJsonString(None))
             }
         }
@@ -469,14 +472,14 @@ impl<'de, const FIELD: char> Deserialize<'de> for StringOrFieldObject<FIELD> {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut found: Option<String> = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    if key == self.0 {
+                while let Some(key) = map.next_key::<BorrowedJsonKey<'de>>()? {
+                    if key.as_ref() == self.0 {
                         found = map
                             .next_value::<OptionalJsonString>()?
                             .0
                             .filter(|s| !s.is_empty());
                     } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
+                        let _ = map.next_value::<StrictIgnoredJson>()?;
                     }
                 }
                 Ok(found)
@@ -497,7 +500,7 @@ impl<'de, const FIELD: char> Deserialize<'de> for StringOrFieldObject<FIELD> {
                 Ok(None)
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
                 Ok(None)
             }
         }
@@ -531,13 +534,13 @@ impl<'de> Deserialize<'de> for LicenseField {
                 let mut type_val: Option<Option<String>> = None;
                 let mut name_val: Option<Option<String>> = None;
                 let mut url_val: Option<Option<String>> = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<BorrowedJsonKey<'de>>()? {
                     match key.as_ref() {
                         "type" => type_val = Some(map.next_value::<OptionalJsonString>()?.0),
                         "name" => name_val = Some(map.next_value::<OptionalJsonString>()?.0),
                         "url" => url_val = Some(map.next_value::<OptionalJsonString>()?.0),
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnoredJson>()?;
                         }
                     }
                 }
@@ -609,12 +612,12 @@ impl<'de> Deserialize<'de> for RawManifestFields {
                 Ok(RawManifestFields::default())
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
                 Ok(RawManifestFields::default())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut fields = RawManifestFields::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<BorrowedJsonKey<'de>>()? {
                     match key.as_ref() {
                         "name" => fields.name = map.next_value::<OptionalJsonString>()?.0,
                         "version" => fields.version = map.next_value::<OptionalJsonString>()?.0,
@@ -629,7 +632,7 @@ impl<'de> Deserialize<'de> for RawManifestFields {
                         "license" => fields.license = map.next_value::<LicenseField>()?.0,
                         "licenses" => fields.licenses = map.next_value::<LicenseField>()?.0,
                         _ => {
-                            let _: IgnoredAny = map.next_value()?;
+                            let _: StrictIgnoredJson = map.next_value()?;
                         }
                     }
                 }
@@ -1050,10 +1053,10 @@ struct SlotResolver<'a> {
     store_links_roots: &'a [StoreLinksRoot],
     /// Memoized `(directory -> (local_name -> canonical_slot))` including misses.
     slot_cache: HashMap<PathBuf, HashMap<String, Option<PathBuf>>>,
-    /// Memoized check whether `<directory>/node_modules` is a real directory
-    /// (not a symlink), allowing fast-path canonical resolution when `directory`
-    /// is already canonical.
-    real_node_modules_cache: HashMap<PathBuf, bool>,
+    /// Memoized check whether a directory path is a real directory (not a
+    /// symlink/junction), allowing fast-path canonical resolution only when
+    /// every intermediate component under a canonical root is a real directory.
+    real_dir_cache: HashMap<PathBuf, bool>,
     validated_locals: HashSet<String>,
     scratch_path: PathBuf,
     probe_counter: Option<&'a mut usize>,
@@ -1064,11 +1067,20 @@ impl<'a> SlotResolver<'a> {
         Self {
             store_links_roots,
             slot_cache: HashMap::new(),
-            real_node_modules_cache: HashMap::new(),
+            real_dir_cache: HashMap::new(),
             validated_locals: HashSet::new(),
             scratch_path: PathBuf::with_capacity(256),
             probe_counter,
         }
+    }
+
+    fn is_real_directory(&mut self, path: &Path) -> bool {
+        if let Some(&cached) = self.real_dir_cache.get(path) {
+            return cached;
+        }
+        let is_real = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.is_symlink());
+        self.real_dir_cache.insert(path.to_path_buf(), is_real);
+        is_real
     }
 
     fn resolve_slot(&mut self, directory: &Path, local: &str) -> Result<Option<PathBuf>, LpmError> {
@@ -1133,7 +1145,7 @@ impl<'a> SlotResolver<'a> {
         }
     }
 
-    fn try_canonicalize_vstore_target(&self, target: &Path) -> Option<PathBuf> {
+    fn try_canonicalize_vstore_target(&mut self, target: &Path) -> Option<PathBuf> {
         if !target.is_absolute()
             || target
                 .components()
@@ -1141,45 +1153,44 @@ impl<'a> SlotResolver<'a> {
         {
             return None;
         }
-        let rewritten = self.store_links_roots.iter().find_map(|root| {
+        let (canonical_root, rel) = self.store_links_roots.iter().find_map(|root| {
             let canonical_root = root.canonical.as_deref()?;
-            if target.starts_with(canonical_root) {
-                return Some(target.to_path_buf());
+            if let Ok(rel) = target.strip_prefix(canonical_root) {
+                return Some((canonical_root, rel));
             }
             let rel = target.strip_prefix(&root.raw).ok()?;
-            let mut out = PathBuf::with_capacity(
-                canonical_root.as_os_str().len() + rel.as_os_str().len() + 1,
-            );
-            out.push(canonical_root);
-            out.push(rel);
-            Some(out)
+            Some((canonical_root, rel))
         })?;
-        let meta = std::fs::symlink_metadata(&rewritten).ok()?;
-        (meta.is_dir() && !meta.is_symlink()).then_some(rewritten)
+        // Verify every intermediate and final component under `canonical_root`
+        // is a real directory (not a symlink or junction); otherwise fall back
+        // to `canonicalize()` so ancestor walks inspect the real target tree.
+        let mut probe =
+            PathBuf::with_capacity(canonical_root.as_os_str().len() + rel.as_os_str().len() + 1);
+        probe.push(canonical_root);
+        let mut saw_component = false;
+        for component in rel.components() {
+            let Component::Normal(segment) = component else {
+                return None;
+            };
+            probe.push(segment);
+            saw_component = true;
+            if !self.is_real_directory(&probe) {
+                return None;
+            }
+        }
+        saw_component.then_some(probe)
     }
 
     fn is_canonical_real_slot(&mut self, directory: &Path, local: &str) -> bool {
-        let nm_is_real_dir = if let Some(&cached) = self.real_node_modules_cache.get(directory) {
-            cached
-        } else {
-            let nm_path = directory.join("node_modules");
-            let is_real =
-                std::fs::symlink_metadata(&nm_path).is_ok_and(|m| m.is_dir() && !m.is_symlink());
-            self.real_node_modules_cache
-                .insert(directory.to_path_buf(), is_real);
-            is_real
-        };
-        if !nm_is_real_dir {
+        let mut nm_path = PathBuf::with_capacity(directory.as_os_str().len() + local.len() + 16);
+        nm_path.push(directory);
+        nm_path.push("node_modules");
+        if !self.is_real_directory(&nm_path) {
             return false;
         }
         if let Some((scope, _)) = local.split_once('/') {
-            let mut scope_path =
-                PathBuf::with_capacity(directory.as_os_str().len() + scope.len() + 16);
-            scope_path.push(directory);
-            scope_path.push("node_modules");
-            scope_path.push(scope);
-            return std::fs::symlink_metadata(&scope_path)
-                .is_ok_and(|m| m.is_dir() && !m.is_symlink());
+            nm_path.push(scope);
+            return self.is_real_directory(&nm_path);
         }
         true
     }
@@ -1662,6 +1673,119 @@ mod tests {
                 "MIT".to_string(),
                 "https://custom.example/LICENSE".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn installed_package_paths_resolves_intermediate_symlink_under_store_links() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let temp = tempfile::tempdir().unwrap();
+            let store_links = temp.path().join("store").join("v2").join("links");
+            let entry_dir = store_links.join("abc123").join("node_modules");
+            std::fs::create_dir_all(&entry_dir).unwrap();
+
+            // Real target lives outside `store/v2/links/abc123` with a sibling dependency.
+            let external_root = temp.path().join("external");
+            let real_pkg = external_root
+                .join("node_modules")
+                .join("@scope")
+                .join("pkg");
+            let sibling_dep = external_root.join("node_modules").join("sibling");
+            std::fs::create_dir_all(&real_pkg).unwrap();
+            std::fs::create_dir_all(&sibling_dep).unwrap();
+            std::fs::write(
+                real_pkg.join("package.json"),
+                r#"{"name":"@scope/pkg","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                sibling_dep.join("package.json"),
+                r#"{"name":"sibling","version":"1.0.0"}"#,
+            )
+            .unwrap();
+
+            // Intermediate `@scope` directory under the store link entry is a symlink!
+            symlink(
+                external_root.join("node_modules").join("@scope"),
+                entry_dir.join("@scope"),
+            )
+            .unwrap();
+
+            let project = temp.path().join("project");
+            std::fs::create_dir_all(project.join("node_modules").join("@scope")).unwrap();
+            symlink(
+                entry_dir.join("@scope").join("pkg"),
+                project.join("node_modules").join("@scope").join("pkg"),
+            )
+            .unwrap();
+
+            let scoped = LockedPackage {
+                name: "@scope/pkg".to_string(),
+                version: "1.0.0".to_string(),
+                instance_id: Some(instance(1)),
+                dependency_targets: BTreeMap::from([("sibling".to_string(), instance(2))]),
+                ..LockedPackage::default()
+            };
+            let sibling = LockedPackage {
+                name: "sibling".to_string(),
+                version: "1.0.0".to_string(),
+                instance_id: Some(instance(2)),
+                ..LockedPackage::default()
+            };
+            let lockfile = Lockfile {
+                packages: vec![scoped, sibling.clone()],
+                root_resolutions: BTreeMap::from([(
+                    "@scope/pkg".to_string(),
+                    lpm_lockfile::LockedRootResolution {
+                        instance_id: Some(instance(1)),
+                        ..Default::default()
+                    },
+                )]),
+                ..Lockfile::new()
+            };
+            let root_json = serde_json::json!({
+                "name": "intermediate-link",
+                "dependencies": { "@scope/pkg": "1.0.0" }
+            });
+            let indexes = graph::PackageIndexes::new(&lockfile.packages);
+            let roots = graph::selected_roots(&root_json, &lockfile, &indexes);
+            let store_roots = vec![StoreLinksRoot {
+                canonical: store_links.canonicalize().ok(),
+                raw: store_links,
+            }];
+
+            let paths = installed_package_paths_with_roots(
+                &project,
+                &lockfile,
+                &indexes,
+                &roots,
+                &store_roots,
+                None,
+            )
+            .unwrap();
+            assert!(
+                paths.contains_key(&PackageInventoryKey::from_package(&sibling)),
+                "inventory must resolve intermediate symlinks and discover sibling dependencies"
+            );
+        }
+    }
+
+    #[test]
+    fn read_parsed_manifest_entry_rejects_lone_surrogates_in_ignored_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("package.json");
+        std::fs::write(
+            &manifest,
+            r#"{"name":"bad-surrogate","version":"1.0.0","license":{"type":"MIT","comment":"\uD800"},"extra":"\uD800"}"#,
+        )
+        .unwrap();
+
+        assert!(
+            read_parsed_manifest_entry(&manifest).is_err(),
+            "projected manifest reader must reject lone UTF-16 surrogates in ignored fields"
         );
     }
 }

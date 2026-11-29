@@ -2,7 +2,7 @@ use crate::graph_render::{self, DepGraph};
 use crate::install_ui;
 use crate::overrides_state;
 use lpm_common::{LpmError, sanitize_terminal_inline};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -432,26 +432,46 @@ fn find_package_key(graph: &DepGraph, query: &str) -> Result<Option<String>, Vec
 /// Restrict the graph to only the subtree rooted at the given key without
 /// recomputing summary stats yet.
 fn restrict_to_subtree_nodes(graph: &mut DepGraph, subtree_root: &str) {
-    let keep: HashSet<String> = {
-        let mut reachable: HashSet<&str> = HashSet::with_capacity(graph.nodes.len());
-        let mut queue: VecDeque<&str> = VecDeque::new();
-        if graph.nodes.contains_key(subtree_root) {
-            reachable.insert(subtree_root);
-            queue.push_back(subtree_root);
+    let old_nodes = std::mem::take(&mut graph.nodes);
+    let mut keys = Vec::with_capacity(old_nodes.len());
+    let mut vals = Vec::with_capacity(old_nodes.len());
+    for (k, v) in old_nodes {
+        keys.push(k);
+        vals.push(v);
+    }
+    let keep = {
+        let idx_by_key: HashMap<&str, usize> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        let mut keep = vec![false; keys.len()];
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        if let Some(&root_idx) = idx_by_key.get(subtree_root) {
+            keep[root_idx] = true;
+            queue.push_back(root_idx);
         }
-        while let Some(key) = queue.pop_front() {
-            if let Some(node) = graph.nodes.get(key) {
-                for dep_key in &node.dependencies {
-                    if reachable.insert(dep_key.as_str()) {
-                        queue.push_back(dep_key.as_str());
-                    }
+        while let Some(idx) = queue.pop_front() {
+            for dep_key in &vals[idx].dependencies {
+                if let Some(&dep_idx) = idx_by_key.get(dep_key.as_str())
+                    && !keep[dep_idx]
+                {
+                    keep[dep_idx] = true;
+                    queue.push_back(dep_idx);
                 }
             }
         }
-        reachable.into_iter().map(str::to_owned).collect()
+        keep
     };
 
-    graph.nodes.retain(|k, _| keep.contains(k));
+    let kept_count = keep.iter().filter(|&&k| k).count();
+    let mut next_nodes = HashMap::with_capacity(kept_count);
+    for ((k, v), keep_node) in keys.into_iter().zip(vals).zip(keep) {
+        if keep_node {
+            next_nodes.insert(k, v);
+        }
+    }
+    graph.nodes = next_nodes;
 
     // Make the subtree root act as the new root
     if let Some(node) = graph.nodes.get_mut(subtree_root) {
@@ -470,27 +490,50 @@ fn restrict_to_subtree(graph: &mut DepGraph, subtree_root: &str) {
 
 /// Remove nodes not reachable from the root without recomputing summary stats yet.
 fn prune_unreachable_nodes(graph: &mut DepGraph) {
-    let keep: HashSet<String> = {
-        let mut reachable: HashSet<&str> = HashSet::with_capacity(graph.nodes.len());
-        let mut queue: VecDeque<&str> = VecDeque::with_capacity(graph.roots.len());
+    let old_nodes = std::mem::take(&mut graph.nodes);
+    let mut keys = Vec::with_capacity(old_nodes.len());
+    let mut vals = Vec::with_capacity(old_nodes.len());
+    for (k, v) in old_nodes {
+        keys.push(k);
+        vals.push(v);
+    }
+    let keep = {
+        let idx_by_key: HashMap<&str, usize> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        let mut keep = vec![false; keys.len()];
+        let mut queue: VecDeque<usize> = VecDeque::with_capacity(graph.roots.len());
         for root_key in &graph.roots {
-            if reachable.insert(root_key.as_str()) {
-                queue.push_back(root_key.as_str());
+            if let Some(&root_idx) = idx_by_key.get(root_key.as_str())
+                && !keep[root_idx]
+            {
+                keep[root_idx] = true;
+                queue.push_back(root_idx);
             }
         }
-        while let Some(key) = queue.pop_front() {
-            if let Some(node) = graph.nodes.get(key) {
-                for dep_key in &node.dependencies {
-                    if reachable.insert(dep_key.as_str()) {
-                        queue.push_back(dep_key.as_str());
-                    }
+        while let Some(idx) = queue.pop_front() {
+            for dep_key in &vals[idx].dependencies {
+                if let Some(&dep_idx) = idx_by_key.get(dep_key.as_str())
+                    && !keep[dep_idx]
+                {
+                    keep[dep_idx] = true;
+                    queue.push_back(dep_idx);
                 }
             }
         }
-        reachable.into_iter().map(str::to_owned).collect()
+        keep
     };
 
-    graph.nodes.retain(|k, _| keep.contains(k));
+    let kept_count = keep.iter().filter(|&&k| k).count();
+    let mut next_nodes = HashMap::with_capacity(kept_count);
+    for ((k, v), keep_node) in keys.into_iter().zip(vals).zip(keep) {
+        if keep_node {
+            next_nodes.insert(k, v);
+        }
+    }
+    graph.nodes = next_nodes;
 }
 
 /// Remove nodes not reachable from the root.

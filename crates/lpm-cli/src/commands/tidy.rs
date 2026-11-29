@@ -8,7 +8,7 @@ use aho_corasick::AhoCorasick;
 use glob::Pattern;
 use lpm_common::{LpmError, write_file_atomic};
 use lpm_registry::RegistryClient;
-use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
@@ -17,6 +17,7 @@ use crate::install_ui;
 use crate::intelligence::{
     SourceImport, SourcePathFilter, node_builtin_package_names, scan_dependency_imports_checked,
 };
+use crate::json_stream::{BorrowedJsonKey, StrictIgnoredJson};
 
 const DEPENDENCY_SECTIONS: [DependencySection; 4] = [
     DependencySection {
@@ -455,7 +456,10 @@ impl ImportUsage {
         let node_builtins = node_builtin_package_names();
         let mut pkg_ids: HashMap<String, u32> = HashMap::new();
         let mut summaries: Vec<(String, PackageImportSummary)> = Vec::new();
-        let mut seen: HashSet<(u32, Arc<Path>, usize)> = HashSet::new();
+        let mut file_ids: HashMap<Arc<Path>, u32> = HashMap::new();
+        let mut last_file_ptr: usize = 0;
+        let mut last_file_id: u32 = 0;
+        let mut seen: HashSet<(u32, u32, usize)> = HashSet::new();
         let mut uses_node_builtin = false;
 
         for import in imports {
@@ -478,15 +482,26 @@ impl ImportUsage {
                     Cow::Borrowed(raw_pkg)
                 };
 
+            let file_ptr = Arc::as_ptr(&import.file) as *const () as usize;
+            let file_id = if file_ptr == last_file_ptr && last_file_ptr != 0 {
+                last_file_id
+            } else {
+                let next_id = u32::try_from(file_ids.len()).unwrap_or(u32::MAX);
+                let id = *file_ids.entry(Arc::clone(&import.file)).or_insert(next_id);
+                last_file_ptr = file_ptr;
+                last_file_id = id;
+                id
+            };
+
             if let Some(&pkg_id) = pkg_ids.get(resolved_pkg.as_ref()) {
-                if !seen.insert((pkg_id, Arc::clone(&import.file), import.line)) {
+                if !seen.insert((pkg_id, file_id, import.line)) {
                     continue;
                 }
                 summaries[pkg_id as usize].1.count += 1;
             } else {
                 let pkg_name = resolved_pkg.into_owned();
                 let pkg_id = u32::try_from(summaries.len()).unwrap_or(u32::MAX);
-                seen.insert((pkg_id, Arc::clone(&import.file), import.line));
+                seen.insert((pkg_id, file_id, import.line));
                 pkg_ids.insert(pkg_name.clone(), pkg_id);
                 summaries.push((
                     pkg_name,
@@ -498,12 +513,9 @@ impl ImportUsage {
             }
         }
 
-        let mut used_packages = BTreeSet::new();
-        let mut imports_by_package = BTreeMap::new();
-        for (pkg_name, summary) in summaries {
-            used_packages.insert(pkg_name.clone());
-            imports_by_package.insert(pkg_name, summary);
-        }
+        let used_packages: BTreeSet<String> = pkg_ids.into_keys().collect();
+        let imports_by_package: BTreeMap<String, PackageImportSummary> =
+            summaries.into_iter().collect();
 
         Self {
             used_packages,
@@ -917,7 +929,7 @@ impl<'de> Deserialize<'de> for BinManifestField {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut keys = BTreeSet::new();
-                while let Some((key, _value)) = map.next_entry::<String, IgnoredAny>()? {
+                while let Some((key, _value)) = map.next_entry::<String, StrictIgnoredJson>()? {
                     keys.insert(key);
                 }
                 Ok(BinManifestField::Object(keys))
@@ -939,7 +951,7 @@ impl<'de> Deserialize<'de> for BinManifestField {
                 Ok(BinManifestField::Other)
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
                 Ok(BinManifestField::Other)
             }
         }
@@ -965,11 +977,11 @@ impl<'de> Deserialize<'de> for InstalledBinManifest {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut bin = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<BorrowedJsonKey<'de>>()? {
                     if key == "bin" {
                         bin = Some(map.next_value::<BinManifestField>()?);
                     } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
+                        let _ = map.next_value::<StrictIgnoredJson>()?;
                     }
                 }
                 Ok(InstalledBinManifest { bin })
@@ -994,7 +1006,7 @@ impl<'de> Deserialize<'de> for InstalledBinManifest {
                 Ok(InstalledBinManifest { bin: None })
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
                 Ok(InstalledBinManifest { bin: None })
             }
         }
@@ -1044,14 +1056,17 @@ impl<'de> Deserialize<'de> for WorkspaceNameManifest {
                         self,
                         mut seq: A,
                     ) -> Result<Self::Value, A::Error> {
-                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
                         Ok(NameField(None))
                     }
                     fn visit_map<A: MapAccess<'de>>(
                         self,
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
-                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                        while map
+                            .next_entry::<BorrowedJsonKey<'de>, StrictIgnoredJson>()?
+                            .is_some()
+                        {}
                         Ok(NameField(None))
                     }
                 }
@@ -1069,11 +1084,11 @@ impl<'de> Deserialize<'de> for WorkspaceNameManifest {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut name = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<BorrowedJsonKey<'de>>()? {
                     if key == "name" {
                         name = map.next_value::<NameField>()?.0;
                     } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
+                        let _ = map.next_value::<StrictIgnoredJson>()?;
                     }
                 }
                 Ok(WorkspaceNameManifest { name })
@@ -1098,7 +1113,7 @@ impl<'de> Deserialize<'de> for WorkspaceNameManifest {
                 Ok(WorkspaceNameManifest { name: None })
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
                 Ok(WorkspaceNameManifest { name: None })
             }
         }
@@ -1913,5 +1928,20 @@ mod tests {
         assert_eq!(removed.len(), 1);
         assert!(manifest.get("dependencies").is_none());
         assert!(manifest.get("peerDependencies").is_some());
+    }
+
+    #[test]
+    fn projected_tidy_manifest_parsers_reject_lone_surrogates_in_ignored_fields() {
+        assert!(
+            parse_installed_bin_names(r#"{"bin":"cli.js","description":"\uD800"}"#, "pkg").is_err(),
+            "installed bin parser must reject lone surrogates in ignored fields"
+        );
+        assert!(
+            serde_json::from_str::<WorkspaceNameManifest>(
+                r#"{"name":"ws-pkg","description":"\uD800"}"#
+            )
+            .is_err(),
+            "workspace name parser must reject lone surrogates in ignored fields"
+        );
     }
 }
