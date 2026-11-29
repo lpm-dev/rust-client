@@ -330,6 +330,7 @@ struct WatchNotifications {
     state: WatchState,
     filter: WatchFilterHandle,
     wake: mpsc::SyncSender<()>,
+    recursive_root: Option<PathBuf>,
 }
 
 impl WatchNotifications {
@@ -340,15 +341,40 @@ impl WatchNotifications {
                 state: WatchState::default(),
                 filter,
                 wake,
+                recursive_root: None,
             },
             receiver,
         )
+    }
+
+    fn below_recursive_root(mut self, root: PathBuf) -> Self {
+        self.recursive_root = Some(root);
+        self
+    }
+
+    /// Recursive inotify and kqueue watches report each directory below the
+    /// root that they can't watch, such as an unreadable one, and keep watching
+    /// the rest of the tree. Only the watch limit, which stops every later
+    /// watch, and failures of the root itself end the watch.
+    fn skips_directory_below_root(&self, error: &notify::Error) -> bool {
+        self.recursive_root.as_ref().is_some_and(|root| {
+            !matches!(error.kind, notify::ErrorKind::MaxFilesWatch)
+                && !error.paths.is_empty()
+                && error
+                    .paths
+                    .iter()
+                    .all(|path| path != root && path.starts_with(root))
+        })
     }
 
     fn submit(&self, event: notify::Result<notify::Event>) {
         let error = match event {
             Ok(event) if self.filter.matches(&event) => None,
             Ok(_) => return,
+            Err(error) if self.skips_directory_below_root(&error) => {
+                tracing::debug!("file watcher skipped a directory: {error}");
+                return;
+            }
             Err(error) => {
                 let mut message = error.to_string();
                 message.truncate(message.floor_char_boundary(4096));
@@ -406,10 +432,9 @@ pub fn watch_and_run_until(
 ) -> Result<(), String> {
     let watch_dir = std::fs::canonicalize(watch_dir).map_err(|error| error.to_string())?;
     let (notifications, receiver) = WatchNotifications::new(filter.clone());
+    let notifications = notifications.below_recursive_root(watch_dir.clone());
     let state = notifications.state.clone();
-    let mut watcher: RecommendedWatcher =
-        notify::recommended_watcher(move |event| notifications.submit(event))
-            .map_err(|error| format!("failed to create file watcher: {error}"))?;
+    let mut watcher = file_watcher(move |event| notifications.submit(event))?;
     watcher
         .watch(&watch_dir, RecursiveMode::Recursive)
         .map_err(|error| format!("failed to watch directory: {error}"))?;
@@ -468,9 +493,7 @@ fn watch_file_and_run_inner(
     let state = notifications.state.clone();
     let errors = state.clone();
     let recovery_filter = filter.clone();
-    let mut watcher: RecommendedWatcher =
-        notify::recommended_watcher(move |event| notifications.submit(event))
-            .map_err(|error| format!("failed to create file watcher: {error}"))?;
+    let mut watcher = file_watcher(move |event| notifications.submit(event))?;
     let mut roots = HashMap::new();
     let dependencies = file_config_dependencies(&mut config);
     refresh_file_watch(
@@ -506,6 +529,25 @@ fn watch_file_and_run_inner(
         cfg!(target_os = "macos").then_some(recovery_filter),
         should_stop,
     )
+}
+
+/// Only creations, removals and modifications can start a run, so access events
+/// are never requested: on inotify, a task reading its inputs would otherwise
+/// queue an event for every file it opens and could overflow the queue, which
+/// reports a rescan and reruns the task.
+///
+/// Recursive watches don't follow directory symlinks, as FSEvents and Windows
+/// never do. inotify reports a directory reached by two paths under only one of
+/// them, so following `node_modules/<package>` links to workspace packages hid
+/// their edits behind an ignored `node_modules` path.
+fn file_watcher(handler: impl notify::EventHandler) -> Result<RecommendedWatcher, String> {
+    RecommendedWatcher::new(
+        handler,
+        notify::Config::default()
+            .with_event_kinds(notify::EventKindMask::CORE)
+            .with_follow_symlinks(false),
+    )
+    .map_err(|error| format!("failed to create file watcher: {error}"))
 }
 
 fn refresh_file_watch(
@@ -1288,6 +1330,224 @@ mod tests {
                 .unwrap_err()
                 .contains("fixture watcher failed")
         );
+    }
+
+    /// Restores a directory's permissions so the temporary tree can be removed.
+    #[cfg(target_os = "linux")]
+    struct Unreadable(PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl Unreadable {
+        /// `None` when permissions don't apply to this process, as for root.
+        fn new(directory: PathBuf) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
+            Self(directory).denied()
+        }
+
+        /// Creates the directory unreadable in one step, so a watcher never
+        /// sees it readable.
+        fn create(directory: PathBuf) -> Option<Self> {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .mode(0o000)
+                .create(&directory)
+                .unwrap();
+            Self(directory).denied()
+        }
+
+        fn denied(self) -> Option<Self> {
+            std::fs::read_dir(&self.0).is_err().then_some(self)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Unreadable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    /// Watches `root` for all inputs and expects the initial run, then a rerun
+    /// after each step.
+    #[cfg(target_os = "linux")]
+    fn assert_each_step_reruns(root: &Path, steps: Vec<Box<dyn FnOnce() + '_>>) {
+        let (ran_tx, ran_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let watch_root = root.to_path_buf();
+        let filter = WatchFilterHandle::new(WatchFilter::new(root, &[], &[]).unwrap());
+        let watcher = std::thread::spawn(move || {
+            watch_and_run_until(
+                &watch_root,
+                Box::new(move || {
+                    let _ = ran_tx.send(());
+                }),
+                filter,
+                move || stop_rx.try_recv().is_ok(),
+            )
+        });
+        let mut runs = Vec::with_capacity(steps.len() + 1);
+        runs.push(ran_rx.recv_timeout(Duration::from_secs(5)));
+        for step in steps {
+            if runs.last().is_some_and(Result::is_err) {
+                break;
+            }
+            step();
+            runs.push(ran_rx.recv_timeout(Duration::from_secs(5)));
+        }
+        let _ = stop_tx.send(());
+        assert_eq!(watcher.join().unwrap(), Ok(()));
+        assert!(
+            runs.iter().all(Result::is_ok),
+            "the watch stopped rerunning: {runs:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recursive_watch_reruns_for_workspace_packages_linked_from_node_modules() {
+        let project = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        for package in ["a", "b"] {
+            std::fs::create_dir_all(root.join("packages").join(package).join("node_modules"))
+                .unwrap();
+        }
+        std::os::unix::fs::symlink("../../b", root.join("packages/a/node_modules/b")).unwrap();
+        std::os::unix::fs::symlink("../../a", root.join("packages/b/node_modules/a")).unwrap();
+        assert_each_step_reruns(
+            &root,
+            vec![
+                Box::new(|| std::fs::write(root.join("packages/a/index.js"), "").unwrap()),
+                Box::new(|| std::fs::write(root.join("packages/b/index.js"), "").unwrap()),
+            ],
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recursive_watch_keeps_running_past_an_unreadable_input_directory() {
+        let project = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        std::fs::create_dir_all(root.join("src/locked")).unwrap();
+        let input = root.join("src/input.txt");
+        std::fs::write(&input, "initial").unwrap();
+        let Some(_locked) = Unreadable::new(root.join("src/locked")) else {
+            return;
+        };
+        assert_each_step_reruns(
+            &root,
+            vec![Box::new(|| std::fs::write(&input, "changed").unwrap())],
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recursive_watch_keeps_running_after_an_unreadable_directory_appears() {
+        let project = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let input = root.join("src/input.txt");
+        std::fs::write(&input, "initial").unwrap();
+        let mut _locked = None;
+        assert_each_step_reruns(
+            &root,
+            vec![
+                Box::new(|| _locked = Unreadable::create(root.join("src/locked"))),
+                Box::new(|| std::fs::write(&input, "changed").unwrap()),
+            ],
+        );
+    }
+
+    #[test]
+    fn directory_failures_below_a_recursive_root_keep_the_watch_running() {
+        let root = PathBuf::from("/project");
+        let filter = WatchFilterHandle::new(WatchFilter::new(&root, &[], &[]).unwrap());
+        let (notifications, receiver) = WatchNotifications::new(filter);
+        let notifications = notifications.below_recursive_root(root.clone());
+        for directory in ["src/locked", "node_modules/.cache/locked"] {
+            notifications.submit(Err(notify::Error::io(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            ))
+            .add_path(root.join(directory))));
+        }
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            notifications
+                .state
+                .take_ready(Instant::now() + Duration::from_secs(1)),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn watch_limits_and_root_failures_still_end_a_recursive_watch() {
+        let root = PathBuf::from("/project");
+        let denied =
+            || notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        for error in [
+            notify::Error::new(notify::ErrorKind::MaxFilesWatch).add_path(root.join("src/deep")),
+            denied().add_path(root.clone()),
+            denied().add_path(PathBuf::from("/elsewhere/src")),
+            denied()
+                .add_path(root.join("src/locked"))
+                .add_path(PathBuf::from("/elsewhere/src")),
+            notify::Error::generic("inotify read failed"),
+        ] {
+            let description = error.to_string();
+            let filter = WatchFilterHandle::new(WatchFilter::new(&root, &[], &[]).unwrap());
+            let (notifications, receiver) = WatchNotifications::new(filter);
+            let notifications = notifications.below_recursive_root(root.clone());
+            notifications.submit(Err(error));
+            assert!(receiver.try_recv().is_ok(), "{description}");
+            assert!(
+                notifications.state.take_ready(Instant::now()).is_err(),
+                "{description}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_recursive_watch_failures_end_the_watch() {
+        let filter =
+            WatchFilterHandle::new(WatchFilter::new(Path::new("/project"), &[], &[]).unwrap());
+        let (notifications, _) = WatchNotifications::new(filter);
+        notifications.submit(Err(notify::Error::io(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        ))
+        .add_path(PathBuf::from("/project/src"))));
+        assert!(notifications.state.take_ready(Instant::now()).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reading_watched_files_queues_no_access_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        let input = root.join("input.txt");
+        std::fs::write(&input, "input").unwrap();
+        let (events_tx, events_rx) = mpsc::channel();
+        let mut watcher = file_watcher(move |event: notify::Result<notify::Event>| {
+            let _ = events_tx.send(event.map(|event| event.kind));
+        })
+        .unwrap();
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+        for _ in 0..16 {
+            std::fs::read(&input).unwrap();
+        }
+        std::fs::write(root.join("sentinel"), "").unwrap();
+        let mut before_sentinel = Vec::new();
+        loop {
+            let kind = events_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            if matches!(kind, EventKind::Create(_)) {
+                break;
+            }
+            before_sentinel.push(kind);
+        }
+        assert!(before_sentinel.is_empty(), "{before_sentinel:?}");
     }
 
     #[test]
