@@ -1059,7 +1059,6 @@ fn finalize_parsed_lpm_json(
     project_dir: Option<&Path>,
     root: Option<std::sync::Arc<cap_std::fs::Dir>>,
 ) -> Result<LpmJsonConfig, ConfigReadError> {
-
     validate_task_cache_globs(&config)?;
 
     if let Some(vault_id) = config.vault.as_deref()

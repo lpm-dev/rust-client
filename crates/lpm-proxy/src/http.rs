@@ -730,7 +730,12 @@ fn request_host_str(request: &axum::extract::Request) -> Option<&str> {
         .headers()
         .get(axum::http::header::HOST)
         .and_then(|value| value.to_str().ok())
-        .or_else(|| request.uri().authority().map(|authority| authority.as_str()))
+        .or_else(|| {
+            request
+                .uri()
+                .authority()
+                .map(|authority| authority.as_str())
+        })
 }
 
 /// One `Cookie` header for the dev server. HTTP/2 lets a client send each

@@ -293,7 +293,9 @@ fn clear_directory_with_test_hook(
     clear_directory_counting_freed_bytes_inner(&dir, &mut hook)
 }
 
-pub(crate) fn clear_directory_counting_freed_bytes(directory: &cap_std::fs::Dir) -> std::io::Result<u64> {
+pub(crate) fn clear_directory_counting_freed_bytes(
+    directory: &cap_std::fs::Dir,
+) -> std::io::Result<u64> {
     #[cfg(test)]
     {
         clear_directory_counting_freed_bytes_inner(directory, &mut |_| {})

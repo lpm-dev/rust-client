@@ -58,21 +58,23 @@ pub fn to_lockfile_with_registries(
     let mut locked_packages: Vec<LockedPackage> = Vec::with_capacity(packages.len());
     let mut locked_at: HashMap<(String, String, Option<String>), usize> =
         HashMap::with_capacity(packages.len());
-    let alias_targets: HashMap<(String, String), String> =
-        if packages.iter().any(|package| package.published_as.is_some()) {
-            packages
-                .iter()
-                .filter_map(|package| {
-                    let target = package.published_as.as_ref()?;
-                    Some((
-                        (package.name.clone(), package.version.clone()),
-                        target.clone(),
-                    ))
-                })
-                .collect()
-        } else {
-            HashMap::new()
-        };
+    let alias_targets: HashMap<(String, String), String> = if packages
+        .iter()
+        .any(|package| package.published_as.is_some())
+    {
+        packages
+            .iter()
+            .filter_map(|package| {
+                let target = package.published_as.as_ref()?;
+                Some((
+                    (package.name.clone(), package.version.clone()),
+                    target.clone(),
+                ))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
 
     for pkg in packages {
         // Skip packages with empty names

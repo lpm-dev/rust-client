@@ -224,7 +224,8 @@ async fn migrate_and_install(
     }
 
     let workspace_member_count = workspace.as_ref().map_or(0, |ws| ws.members.len());
-    let mut result = lpm_migrate::migrate_with_workspace_members(cwd, Some(workspace_member_count))?;
+    let mut result =
+        lpm_migrate::migrate_with_workspace_members(cwd, Some(workspace_member_count))?;
 
     if !json {
         render_detected_source(&result, dry_run);
@@ -1126,8 +1127,8 @@ fn apply_package_json_translations(
 ) -> Result<(), LpmError> {
     let raw = lpm_common::read_text_file_capped(pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
         .map_err(|e| {
-            LpmError::Script(format!("package.json at {pkg_path:?} unreadable: {e}"))
-        })?;
+        LpmError::Script(format!("package.json at {pkg_path:?} unreadable: {e}"))
+    })?;
     let mut value: serde_json::Value =
         serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
             .map_err(|e| LpmError::Script(format!("package.json malformed: {e}")))?;

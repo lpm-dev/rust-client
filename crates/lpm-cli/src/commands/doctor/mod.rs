@@ -808,10 +808,9 @@ async fn run_inner(
                 &doctor_catalog::AUTH_INVALID,
                 &format!("token from {source} was rejected — {recovery}"),
             ),
-            Ok(AuthProbe::Missing) => Check::fail(
-                &doctor_catalog::AUTH_MISSING,
-                "no token — run: lpm login",
-            ),
+            Ok(AuthProbe::Missing) => {
+                Check::fail(&doctor_catalog::AUTH_MISSING, "no token — run: lpm login")
+            }
             Ok(AuthProbe::Unverified(error)) => {
                 Check::warn(&doctor_catalog::AUTH_UNVERIFIED, &error)
             }

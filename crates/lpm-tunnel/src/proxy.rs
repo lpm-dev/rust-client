@@ -35,10 +35,7 @@ impl ForwardedPayload {
                 status: raw.status,
                 headers: raw.headers,
                 set_cookie: raw.set_cookie,
-                body: base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    raw.body,
-                ),
+                body: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, raw.body),
             },
             Self::Message(message) => message,
         }

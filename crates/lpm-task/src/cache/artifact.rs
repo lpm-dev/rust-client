@@ -94,21 +94,17 @@ pub(super) fn write_remote_artifact_from_local_entry_with_root<W: Write>(
                     archive,
                 )),
             );
-            lpm_extractor::visit_tar_archive(
-                reader,
-                archive_limits(),
-                |mut entry| {
-                    let path = entry.path().to_path_buf();
-                    validate_output_entry(&entry, &path, &mut total_bytes, "task cache archive")?;
-                    copy_entry(
-                        &mut builder,
-                        &mut entry,
-                        &Path::new(REMOTE_OUTPUTS_DIR).join(&path),
-                    )?;
-                    copied += 1;
-                    Ok(std::ops::ControlFlow::<()>::Continue(()))
-                },
-            )?;
+            lpm_extractor::visit_tar_archive(reader, archive_limits(), |mut entry| {
+                let path = entry.path().to_path_buf();
+                validate_output_entry(&entry, &path, &mut total_bytes, "task cache archive")?;
+                copy_entry(
+                    &mut builder,
+                    &mut entry,
+                    &Path::new(REMOTE_OUTPUTS_DIR).join(&path),
+                )?;
+                copied += 1;
+                Ok(std::ops::ControlFlow::<()>::Continue(()))
+            })?;
         }
         if copied != meta.output_file_count {
             return Err(LpmError::Task(format!(
@@ -185,57 +181,53 @@ fn write_local_entry_from_remote_artifact(
             artifact,
         )),
     );
-    lpm_extractor::visit_tar_archive(
-        reader,
-        archive_limits(),
-        |mut entry| {
-            let path = entry.path().to_path_buf();
-            let log = match path.to_str() {
-                Some(REMOTE_META) => Some((&mut meta_json, lpm_common::STATE_FILE_SIZE_CAP_BYTES)),
-                Some(REMOTE_STDOUT) => Some((&mut stdout, MAX_CACHE_LOG_BYTES)),
-                Some(REMOTE_STDERR) => Some((&mut stderr, MAX_CACHE_LOG_BYTES)),
-                _ => None,
-            };
-            if let Some((slot, cap)) = log {
-                validate_archive_entry_type(entry.header().entry_type(), &path, label)?;
-                let size = entry.header().size().unwrap_or(0);
-                check_archive_size_limits(size, &mut total_bytes, &path, label)?;
-                validate_text_entry_size(size, cap, &path)?;
-                if slot.is_some() {
-                    return Err(LpmError::Task(format!(
-                        "{label} contains a duplicate {}",
-                        path.display()
-                    )));
-                }
-                *slot = Some(read_entry_to_string(&mut entry, &path)?);
-                return Ok(std::ops::ControlFlow::<()>::Continue(()));
+    lpm_extractor::visit_tar_archive(reader, archive_limits(), |mut entry| {
+        let path = entry.path().to_path_buf();
+        let log = match path.to_str() {
+            Some(REMOTE_META) => Some((&mut meta_json, lpm_common::STATE_FILE_SIZE_CAP_BYTES)),
+            Some(REMOTE_STDOUT) => Some((&mut stdout, MAX_CACHE_LOG_BYTES)),
+            Some(REMOTE_STDERR) => Some((&mut stderr, MAX_CACHE_LOG_BYTES)),
+            _ => None,
+        };
+        if let Some((slot, cap)) = log {
+            validate_archive_entry_type(entry.header().entry_type(), &path, label)?;
+            let size = entry.header().size().unwrap_or(0);
+            check_archive_size_limits(size, &mut total_bytes, &path, label)?;
+            validate_text_entry_size(size, cap, &path)?;
+            if slot.is_some() {
+                return Err(LpmError::Task(format!(
+                    "{label} contains a duplicate {}",
+                    path.display()
+                )));
             }
+            *slot = Some(read_entry_to_string(&mut entry, &path)?);
+            return Ok(std::ops::ControlFlow::<()>::Continue(()));
+        }
 
-            let relative = match path.strip_prefix(REMOTE_OUTPUTS_DIR) {
-                Ok(relative) if !relative.as_os_str().is_empty() => relative.to_path_buf(),
-                _ => {
-                    return Err(LpmError::Task(format!(
-                        "{label} contains unexpected entry: {}",
-                        path.display()
-                    )));
-                }
-            };
-            validate_output_entry(&entry, &path, &mut total_bytes, label)?;
-            let builder = match &mut outputs {
-                Some(builder) => builder,
-                empty => empty.insert(tar::Builder::new(flate2::write::GzEncoder::new(
-                    std::io::BufWriter::with_capacity(
-                        super::ARCHIVE_IO_BUFFER_BYTES,
-                        create_private_cache_file(staging, "outputs.tar.gz")?,
-                    ),
-                    flate2::Compression::fast(),
-                ))),
-            };
-            copy_entry(builder, &mut entry, &relative)?;
-            output_file_count += 1;
-            Ok(std::ops::ControlFlow::<()>::Continue(()))
-        },
-    )?;
+        let relative = match path.strip_prefix(REMOTE_OUTPUTS_DIR) {
+            Ok(relative) if !relative.as_os_str().is_empty() => relative.to_path_buf(),
+            _ => {
+                return Err(LpmError::Task(format!(
+                    "{label} contains unexpected entry: {}",
+                    path.display()
+                )));
+            }
+        };
+        validate_output_entry(&entry, &path, &mut total_bytes, label)?;
+        let builder = match &mut outputs {
+            Some(builder) => builder,
+            empty => empty.insert(tar::Builder::new(flate2::write::GzEncoder::new(
+                std::io::BufWriter::with_capacity(
+                    super::ARCHIVE_IO_BUFFER_BYTES,
+                    create_private_cache_file(staging, "outputs.tar.gz")?,
+                ),
+                flate2::Compression::fast(),
+            ))),
+        };
+        copy_entry(builder, &mut entry, &relative)?;
+        output_file_count += 1;
+        Ok(std::ops::ControlFlow::<()>::Continue(()))
+    })?;
 
     let meta_json =
         meta_json.ok_or_else(|| LpmError::Task(format!("{label} is missing {REMOTE_META}")))?;

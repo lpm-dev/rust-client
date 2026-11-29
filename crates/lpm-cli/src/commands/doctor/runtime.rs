@@ -26,7 +26,11 @@ impl TrustedRuntimeEnv {
         let project = canonical_or_absolute(project_dir)?;
         let workspace = crate::workspace_discovery_cache::active_workspace(project_dir)
             .map(|ws| ws.root.clone())
-            .or_else(|| lpm_workspace::find_workspace_root(project_dir).ok().flatten())
+            .or_else(|| {
+                lpm_workspace::find_workspace_root(project_dir)
+                    .ok()
+                    .flatten()
+            })
             .and_then(|root| canonical_or_absolute(&root));
 
         let mut trusted_dirs = Vec::new();
@@ -122,7 +126,7 @@ impl TrustedRuntimeEnv {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn get_system_node_version(project_dir: &Path) -> Option<String> {
     TrustedRuntimeEnv::new(project_dir)?.probe_node(project_dir)
 }

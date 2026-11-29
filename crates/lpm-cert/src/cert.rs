@@ -287,8 +287,8 @@ pub(crate) fn assess_existing_project_cert(
     let validity = leaf.validity();
     let needs_renewal = validity.not_before.to_datetime() > now
         || validity.not_after.to_datetime() <= now + Duration::days(30);
-    let covers_requested = certificate_covers_requested_hostnames(&leaf, extra_hostnames)
-        .unwrap_or(false);
+    let covers_requested =
+        certificate_covers_requested_hostnames(&leaf, extra_hostnames).unwrap_or(false);
 
     let key_mismatch = key_pem.is_none_or(|key| {
         std::str::from_utf8(key)

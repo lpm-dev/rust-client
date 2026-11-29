@@ -745,15 +745,17 @@ fn check_install_root_consistency(
         let workers = entries.len().min(4);
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                scope.spawn(|| loop {
-                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                    let Some(&(name, entry)) = entries.get(idx) else {
-                        break;
-                    };
-                    let outcome = validate_one_global_package(&global_root, name, entry);
-                    *slots[idx]
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+                scope.spawn(|| {
+                    loop {
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(name, entry)) = entries.get(idx) else {
+                            break;
+                        };
+                        let outcome = validate_one_global_package(&global_root, name, entry);
+                        *slots[idx]
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+                    }
                 });
             }
         });
@@ -952,10 +954,9 @@ mod tests {
             manifest.packages.insert(name.into(), pkg_entry(&rel));
         }
         // Missing root
-        manifest.packages.insert(
-            "delta".into(),
-            pkg_entry("installs/delta@1.0.0"),
-        );
+        manifest
+            .packages
+            .insert("delta".into(), pkg_entry("installs/delta@1.0.0"));
         // Existing root without ready marker
         let epsilon_rel = "installs/epsilon@1.0.0";
         std::fs::create_dir_all(root.global_root().join(epsilon_rel)).unwrap();
@@ -965,7 +966,11 @@ mod tests {
 
         let check = check_install_root_consistency(&root, &manifest);
         assert!(matches!(check.severity, Severity::Fail));
-        assert!(check.detail.contains("1 missing: delta"), "{}", check.detail);
+        assert!(
+            check.detail.contains("1 missing: delta"),
+            "{}",
+            check.detail
+        );
         assert!(
             check.detail.contains("1 not ready: epsilon"),
             "{}",

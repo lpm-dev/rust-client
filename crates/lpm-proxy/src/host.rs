@@ -5,7 +5,9 @@ pub fn canonical_host_from_header(host_header: &str) -> Result<String, ProxyErro
     canonical_host_from_header_cow(host_header).map(Cow::into_owned)
 }
 
-pub(crate) fn canonical_host_from_header_cow(host_header: &str) -> Result<Cow<'_, str>, ProxyError> {
+pub(crate) fn canonical_host_from_header_cow(
+    host_header: &str,
+) -> Result<Cow<'_, str>, ProxyError> {
     let trimmed = host_header.trim();
     if trimmed.is_empty() {
         return Err(ProxyError::InvalidHost {

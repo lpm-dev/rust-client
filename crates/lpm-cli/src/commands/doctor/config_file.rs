@@ -261,17 +261,14 @@ pub(super) fn load_lpm_json(project_dir: &Path) -> DiagnosticLpmJson {
 
     // Use the actual semantic parser on the already-parsed JSON document so
     // Doctor agrees with command execution without parsing the file twice.
-    let config = match lpm_runner::lpm_json::parse_lpm_json_from_value_in(
-        project_dir,
-        &content,
-        &doc,
-    ) {
-        Ok(config) => Some(config),
-        Err(error) => {
-            warnings.push(format!("schema error: {error}"));
-            None
-        }
-    };
+    let config =
+        match lpm_runner::lpm_json::parse_lpm_json_from_value_in(project_dir, &content, &doc) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                warnings.push(format!("schema error: {error}"));
+                None
+            }
+        };
 
     let check = if warnings.is_empty() {
         Check::pass(&doctor_catalog::LPM_JSON_VALID, "valid")

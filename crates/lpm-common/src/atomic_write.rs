@@ -2221,7 +2221,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(written, 12);
-        assert_eq!(fs::read(dir.path().join("deadbeef")).unwrap(), b"derived-blob");
+        assert_eq!(
+            fs::read(dir.path().join("deadbeef")).unwrap(),
+            b"derived-blob"
+        );
 
         let invalid = super::write_file_atomic_in_dir_with_derived_name(
             &cap_dir,

@@ -13,9 +13,7 @@ use lpm_security::quality::{
 pub(crate) fn run_publish_quality_gate(
     input: PublishQualityGateInput<'_>,
 ) -> Result<QualityReport, LpmError> {
-    let report = input
-        .collector
-        .finish(input.manifest, input.swift_manifest);
+    let report = input.collector.finish(input.manifest, input.swift_manifest);
     if !input.json_output {
         if input.check_only {
             print_quality_checks(&report);

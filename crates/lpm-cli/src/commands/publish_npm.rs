@@ -2127,7 +2127,7 @@ mod tests {
 
     #[test]
     fn packument_preflight_parser_handles_non_requested_deprecations_without_losing_requested_summary()
-    {
+     {
         let packument = serde_json::json!({
             "name": "sample-pkg",
             "versions": {

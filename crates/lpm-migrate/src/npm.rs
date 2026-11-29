@@ -868,7 +868,10 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
             type Value = V2PackagesDecoded;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(formatter, "a package map with at most {MAX_PACKAGES} entries")
+                write!(
+                    formatter,
+                    "a package map with at most {MAX_PACKAGES} entries"
+                )
             }
 
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
@@ -895,11 +898,7 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
                     entry_count += 1;
 
                     let maybe_entry = match decoded {
-                        Some(mut pkg)
-                            if may_keep
-                                && !pkg.link
-                                && pkg.resolved.is_some() =>
-                        {
+                        Some(mut pkg) if may_keep && !pkg.link && pkg.resolved.is_some() => {
                             validate_package_path(&key).map_err(de::Error::custom)?;
                             let name = extract_name_from_key(&key).ok_or_else(|| {
                                 de::Error::custom(format!(

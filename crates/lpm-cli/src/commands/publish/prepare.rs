@@ -953,7 +953,8 @@ fn dump_swift_manifest_from_publish_artifact_with_command(
     let snapshot = tempfile::tempdir().map_err(LpmError::Io)?;
     let package_root = snapshot.path().join("package");
     std::fs::create_dir(&package_root).map_err(LpmError::Io)?;
-    let decoder = std::io::BufReader::with_capacity(64 * 1024, flate2::read::GzDecoder::new(tarball_data));
+    let decoder =
+        std::io::BufReader::with_capacity(64 * 1024, flate2::read::GzDecoder::new(tarball_data));
     let archive_limits = lpm_extractor::TarArchiveLimits {
         max_entry_bytes: publish_common::MAX_UNCOMPRESSED_TARBALL_BYTES,
         max_path_depth: publish_common::MAX_PUBLISH_ARCHIVE_PATH_DEPTH,

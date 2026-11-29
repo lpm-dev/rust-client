@@ -517,13 +517,15 @@ pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
                 }
             };
             let (metadata, integrity) = match (arr.get(2), arr.get(3)) {
-                (Some(BunTupleElement::Object(metadata)), Some(BunTupleElement::String(integrity))) => {
-                    (metadata, integrity.as_str())
-                }
+                (
+                    Some(BunTupleElement::Object(metadata)),
+                    Some(BunTupleElement::String(integrity)),
+                ) => (metadata, integrity.as_str()),
                 // Retain compatibility with files accepted by older CLI releases.
-                (Some(BunTupleElement::String(integrity)), Some(BunTupleElement::Object(metadata))) => {
-                    (metadata, integrity.as_str())
-                }
+                (
+                    Some(BunTupleElement::String(integrity)),
+                    Some(BunTupleElement::Object(metadata)),
+                ) => (metadata, integrity.as_str()),
                 _ => {
                     return Err(LpmError::Script(format!(
                         "bun.lock: invalid package metadata or integrity: {key}"

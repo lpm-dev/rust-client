@@ -1609,8 +1609,9 @@ impl<T: Clone> RedirectHopClientPool<T> {
     }
 }
 
-static REDIRECT_HOP_CLIENTS: Mutex<RedirectHopClientPool<Client>> =
-    Mutex::new(RedirectHopClientPool::new(REDIRECT_HOP_CLIENT_POOL_CAPACITY));
+static REDIRECT_HOP_CLIENTS: Mutex<RedirectHopClientPool<Client>> = Mutex::new(
+    RedirectHopClientPool::new(REDIRECT_HOP_CLIENT_POOL_CAPACITY),
+);
 
 fn redirect_hop_client(
     domain: &str,
@@ -4096,12 +4097,18 @@ mod tests {
         // Different resolved IP set must miss rather than reuse the old pinned client.
         let key_rebound = RedirectHopClientKey::new("cdn.example", 443, &[addr_c]);
         assert_eq!(pool.get(&key_rebound), None);
-        assert_eq!(pool.insert_or_get(key_rebound.clone(), "client-2"), "client-2");
+        assert_eq!(
+            pool.insert_or_get(key_rebound.clone(), "client-2"),
+            "client-2"
+        );
 
         // Touching key_order_2 makes key_rebound the least-recently-used entry.
         assert_eq!(pool.get(&key_order_2), Some("client-1"));
         let key_third = RedirectHopClientKey::new("other.example", 443, &[addr_a]);
-        assert_eq!(pool.insert_or_get(key_third.clone(), "client-3"), "client-3");
+        assert_eq!(
+            pool.insert_or_get(key_third.clone(), "client-3"),
+            "client-3"
+        );
         assert_eq!(pool.get(&key_rebound), None);
         assert_eq!(pool.get(&key_order_2), Some("client-1"));
         assert_eq!(pool.get(&key_third), Some("client-3"));

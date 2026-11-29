@@ -1822,8 +1822,12 @@ fn append_collected_output_files<W: Write>(
             archive_prefix.map_or_else(|| relative.clone(), |prefix| prefix.join(relative));
         #[cfg(test)]
         wait_for_cache_race_barrier(&SNAPSHOT_RACE_BARRIER, &project_dir.join(relative));
-        let mut source =
-            open_project_file_nofollow_cached(project, &mut cached_parent, relative, "task output")?;
+        let mut source = open_project_file_nofollow_cached(
+            project,
+            &mut cached_parent,
+            relative,
+            "task output",
+        )?;
         let metadata = source.metadata()?;
         let size = metadata.len();
         let identity = crate::hasher::archive_metadata_identity_bytes(&source, &metadata);
@@ -1882,9 +1886,8 @@ pub(crate) fn collect_output_files(
         })?;
         let expanded = expand_glob_pattern(pattern);
         let rooted = lpm_common::rooted_project_glob(&glob_root, &expanded);
-        let entries = glob::glob(&rooted).map_err(|error| {
-            LpmError::Task(format!("invalid output glob {pattern:?}: {error}"))
-        })?;
+        let entries = glob::glob(&rooted)
+            .map_err(|error| LpmError::Task(format!("invalid output glob {pattern:?}: {error}")))?;
         for matched in entries {
             let entry = matched.map_err(|error| {
                 LpmError::Task(format!("failed to expand output glob {pattern:?}: {error}"))

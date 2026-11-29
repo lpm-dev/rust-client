@@ -19,7 +19,9 @@ pub(crate) struct ControlStreamContext {
 }
 
 #[inline]
-fn read_registry(registry: &RwLock<RouteRegistry>) -> std::sync::RwLockReadGuard<'_, RouteRegistry> {
+fn read_registry(
+    registry: &RwLock<RouteRegistry>,
+) -> std::sync::RwLockReadGuard<'_, RouteRegistry> {
     registry
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1416,7 +1418,11 @@ mod connection_cleanup_tests {
             send_request_on_stream_ref(&mut client, ProxyRequest::Release { lease_id }).await;
 
         assert!(matches!(response, Ok(ProxyResponse::Error { .. })));
-        assert!(read_registry(&registry).lookup_host("app.localhost").is_some());
+        assert!(
+            read_registry(&registry)
+                .lookup_host("app.localhost")
+                .is_some()
+        );
         handler.abort();
     }
 

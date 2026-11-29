@@ -1649,9 +1649,8 @@ async fn forward_http_request(
                     let captured = webhook_tx
                         .is_some()
                         .then(|| extract_response_data(&message));
-                    let wire = ForwardedWireMessage::Message(
-                        forwarded.stream_end.unwrap_or(message),
-                    );
+                    let wire =
+                        ForwardedWireMessage::Message(forwarded.stream_end.unwrap_or(message));
                     (wire, captured, memory_permit)
                 }
             }
@@ -6066,8 +6065,7 @@ mod tests {
             body,
         } in cases
         {
-            let direct =
-                serialize_http_response(id, status, &headers, &set_cookie, &body).unwrap();
+            let direct = serialize_http_response(id, status, &headers, &set_cookie, &body).unwrap();
             let expected = serde_json::to_string(&ClientMessage::HttpResponse {
                 id: id.to_string(),
                 status,

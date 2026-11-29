@@ -86,7 +86,12 @@ pub struct SweepFailure {
 /// want an error either. `lpm cache prune --apply` should use
 /// [`sweep_tombstones`] instead, which blocks until it gets the lock.
 const SWEEP_STAGING_PREFIX: &str = ".lpm-sweep-";
+const SWEEP_LEGACY_LOCK_PREFIX: &str = ".lpm-sweep-legacy-";
 const SWEEP_LOCK_SUFFIX: &str = ".lock";
+const MAX_STAGING_LOCK_NAME_BYTES: usize = 255;
+/// Bound per-pass staged directories so each pass holds at most this many
+/// per-entry lock file descriptors even on macOS's 256-FD soft limit.
+const MAX_STAGED_ENTRIES_PER_PASS: usize = 32;
 static SWEEP_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct StagedTombstone {
@@ -105,6 +110,7 @@ struct LockedSweepPlan {
     swept: Vec<String>,
     retained: Vec<SweepFailure>,
     staged: Vec<StagedTombstone>,
+    has_more: bool,
 }
 
 pub fn try_sweep_tombstones(root: &LpmRoot) -> Result<SweepReport, LpmError> {
@@ -125,10 +131,21 @@ pub fn try_sweep_tombstones(root: &LpmRoot) -> Result<SweepReport, LpmError> {
 /// and tests. Callers that may run during another user-facing global command
 /// should prefer [`try_sweep_tombstones`].
 pub fn sweep_tombstones(root: &LpmRoot) -> Result<SweepReport, LpmError> {
-    let plan = lpm_common::with_exclusive_lock(root.global_tx_lock(), || {
-        plan_sweep_under_lock(root)
-    })?;
-    Ok(finish_staged_deletes(plan))
+    let mut aggregate = SweepReport::default();
+    loop {
+        let plan =
+            lpm_common::with_exclusive_lock(root.global_tx_lock(), || plan_sweep_under_lock(root))?;
+        let has_more = plan.has_more;
+        let batch = finish_staged_deletes(plan);
+        let made_progress = !batch.swept.is_empty();
+        aggregate.swept.extend(batch.swept);
+        aggregate.retained.extend(batch.retained);
+        aggregate.freed_bytes = aggregate.freed_bytes.saturating_add(batch.freed_bytes);
+        if !has_more || !made_progress {
+            break;
+        }
+    }
+    Ok(aggregate)
 }
 
 /// Count pending tombstones without acquiring the tx lock. Used for
@@ -150,16 +167,65 @@ pub fn count_pending_tombstones(root: &LpmRoot) -> usize {
 /// be read or parsed — e.g. corrupted TOML, future-schema variant, permission
 /// denied.
 pub fn try_count_pending_tombstones(root: &LpmRoot) -> Result<usize, LpmError> {
-    let manifest_count = if root.global_manifest().exists() {
-        read_for(root)?.tombstones.len()
+    let manifest = if root.global_manifest().exists() {
+        Some(read_for(root)?)
     } else {
-        0
+        None
     };
-    let staged_count = count_staged_sweep_dirs(root);
+    let manifest_count = manifest.as_ref().map_or(0, |m| m.tombstones.len());
+    let staged_count = count_staged_sweep_dirs(root, manifest.as_ref());
     Ok(manifest_count.saturating_add(staged_count))
 }
 
-fn count_staged_sweep_dirs(root: &LpmRoot) -> usize {
+/// Recognizes only sweep staging directories created by LPM:
+/// - Current bounded shape: `.lpm-sweep-<pid>-<seq>`
+/// - Legacy shape: `.lpm-sweep-<pid>-<seq>-<leaf>` where `<leaf>` contains `@`
+fn is_sweep_staging_dir_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(SWEEP_STAGING_PREFIX) else {
+        return false;
+    };
+    let Some((pid_part, after_pid)) = rest.split_once('-') else {
+        return false;
+    };
+    if pid_part.is_empty() || !pid_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match after_pid.split_once('-') {
+        None => !after_pid.is_empty() && after_pid.bytes().all(|b| b.is_ascii_digit()),
+        Some((seq_part, legacy_leaf)) => {
+            !seq_part.is_empty()
+                && seq_part.bytes().all(|b| b.is_ascii_digit())
+                && legacy_leaf.contains('@')
+        }
+    }
+}
+
+fn staging_lock_name_for(staging_name: &str) -> String {
+    if staging_name.len() + SWEEP_LOCK_SUFFIX.len() <= MAX_STAGING_LOCK_NAME_BYTES {
+        format!("{staging_name}{SWEEP_LOCK_SUFFIX}")
+    } else {
+        format!(
+            "{SWEEP_LEGACY_LOCK_PREFIX}{:08x}{SWEEP_LOCK_SUFFIX}",
+            crc32fast::hash(staging_name.as_bytes())
+        )
+    }
+}
+
+fn is_sweep_lock_file_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(SWEEP_LOCK_SUFFIX) else {
+        return false;
+    };
+    if is_sweep_staging_dir_name(stem) {
+        return true;
+    }
+    stem.strip_prefix(SWEEP_LEGACY_LOCK_PREFIX)
+        .is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn count_staged_sweep_dirs(
+    root: &LpmRoot,
+    manifest: Option<&crate::manifest::GlobalManifest>,
+) -> usize {
     let Ok(Some(installs)) = GlobalInstallsDirectory::open_if_exists(root) else {
         return 0;
     };
@@ -168,38 +234,62 @@ fn count_staged_sweep_dirs(root: &LpmRoot) -> usize {
     };
     entries
         .into_iter()
-        .filter(|(name, is_real_dir)| *is_real_dir && !name.ends_with(SWEEP_LOCK_SUFFIX))
+        .filter(|(name, is_real_dir)| {
+            *is_real_dir
+                && is_sweep_staging_dir_name(name)
+                && manifest.is_none_or(|m| {
+                    m.installs_leaf_reference_status(name)
+                        == InstallRootReferenceStatus::Unreferenced
+                })
+        })
         .count()
 }
 
 fn allocate_staging_names(pid: u32) -> (String, String) {
     let seq = SWEEP_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging_name = format!("{SWEEP_STAGING_PREFIX}{pid}-{seq}");
-    let lock_name = format!("{staging_name}{SWEEP_LOCK_SUFFIX}");
+    let lock_name = staging_lock_name_for(&staging_name);
     (staging_name, lock_name)
 }
 
 fn claim_orphaned_staged_entries(
     installs: &GlobalInstallsDirectory,
+    manifest: &crate::manifest::GlobalManifest,
     staged: &mut Vec<StagedTombstone>,
-) {
+    max_entries: usize,
+) -> bool {
     let Ok(entries) = installs.list_entries_with_prefix(SWEEP_STAGING_PREFIX) else {
-        return;
+        return false;
     };
     let mut existing_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut lock_files: Vec<String> = Vec::new();
     for (name, is_real_dir) in entries {
-        if name.ends_with(SWEEP_LOCK_SUFFIX) {
+        if is_real_dir {
+            if is_sweep_staging_dir_name(&name)
+                && manifest.installs_leaf_reference_status(&name)
+                    == InstallRootReferenceStatus::Unreferenced
+            {
+                existing_dirs.insert(name);
+            }
+        } else if is_sweep_lock_file_name(&name) {
             lock_files.push(name);
-        } else if is_real_dir {
-            existing_dirs.insert(name);
         }
     }
 
+    let active_lock_names: std::collections::HashSet<String> = existing_dirs
+        .iter()
+        .map(|dir_name| staging_lock_name_for(dir_name))
+        .collect();
+
     let mut sorted_dirs: Vec<String> = existing_dirs.iter().cloned().collect();
     sorted_dirs.sort_unstable();
+    let mut truncated = false;
     for staging_name in sorted_dirs {
-        let lock_name = format!("{staging_name}{SWEEP_LOCK_SUFFIX}");
+        if staged.len() >= max_entries {
+            truncated = true;
+            break;
+        }
+        let lock_name = staging_lock_name_for(&staging_name);
         if let Ok(Some(lock)) = installs.try_lock_entry(OsStr::new(&lock_name)) {
             staged.push(StagedTombstone {
                 relative_path: None,
@@ -212,32 +302,39 @@ fn claim_orphaned_staged_entries(
     }
 
     for lock_name in lock_files {
-        let Some(dir_name) = lock_name.strip_suffix(SWEEP_LOCK_SUFFIX) else {
-            continue;
-        };
-        if !existing_dirs.contains(dir_name)
+        if !active_lock_names.contains(&lock_name)
             && let Ok(Some(lock)) = installs.try_lock_entry(OsStr::new(&lock_name))
         {
             drop(lock);
             let _ = installs.remove_file_entry_if_exists(OsStr::new(&lock_name));
         }
     }
+
+    truncated
 }
 
 fn plan_sweep_under_lock(root: &LpmRoot) -> Result<LockedSweepPlan, LpmError> {
     let installs = GlobalInstallsDirectory::open_if_exists(root)?;
-    let mut staged = Vec::new();
-    if let Some(ref installs_dir) = installs {
-        claim_orphaned_staged_entries(installs_dir, &mut staged);
-    }
-
     let mut manifest = read_for(root)?;
+    let mut staged = Vec::new();
+    let orphans_truncated = if let Some(ref installs_dir) = installs {
+        claim_orphaned_staged_entries(
+            installs_dir,
+            &manifest,
+            &mut staged,
+            MAX_STAGED_ENTRIES_PER_PASS,
+        )
+    } else {
+        false
+    };
+
     if manifest.tombstones.is_empty() {
         return Ok(LockedSweepPlan {
             installs,
             swept: Vec::new(),
             retained: Vec::new(),
             staged,
+            has_more: orphans_truncated,
         });
     }
 
@@ -247,8 +344,16 @@ fn plan_sweep_under_lock(root: &LpmRoot) -> Result<LockedSweepPlan, LpmError> {
     let pending: Vec<String> = std::mem::take(&mut manifest.tombstones);
     let pid = std::process::id();
     let newly_staged_start = staged.len();
+    let mut tombstones_truncated = false;
+    let mut pending_iter = pending.into_iter();
 
-    for relative_path in pending {
+    for relative_path in pending_iter.by_ref() {
+        if staged.len() >= MAX_STAGED_ENTRIES_PER_PASS {
+            manifest.tombstones.push(relative_path);
+            manifest.tombstones.extend(pending_iter);
+            tombstones_truncated = true;
+            break;
+        }
         let abs = match validated_tombstone_path(&global_root, &relative_path) {
             Ok(abs) => abs,
             Err(reason) => {
@@ -367,25 +472,38 @@ fn plan_sweep_under_lock(root: &LpmRoot) -> Result<LockedSweepPlan, LpmError> {
     }
 
     let staged_from_manifest = staged.len() > newly_staged_start;
-    if (!swept.is_empty() || staged_from_manifest)
-        && let Err(error) = write_for(root, &manifest)
-    {
-        // Best-effort rollback of directories staged in this pass so disk matches
-        // the uncommitted manifest; any directory whose restore fails still stays
-        // discoverable under `.lpm-sweep-*` on the next sweep once its lock drops.
-        if let Some(ref installs_dir) = installs {
-            for entry in staged.drain(newly_staged_start..) {
-                if let Some(original_leaf) = entry.original_leaf
-                    && installs_dir
-                        .rename_entry(OsStr::new(&entry.staging_name), OsStr::new(&original_leaf))
-                        .is_ok()
-                {
-                    drop(entry._lock);
-                    let _ = installs_dir.remove_file_entry_if_exists(OsStr::new(&entry.lock_name));
+    if !swept.is_empty() || staged_from_manifest {
+        let persist_result: Result<(), LpmError> = (|| {
+            // Persist staging renames in `installs/` before removing their
+            // tombstones from `manifest.toml` so power loss cannot leave an
+            // unreferenced directory at its original name with no tombstone.
+            if staged_from_manifest && let Some(ref installs_dir) = installs {
+                installs_dir.sync_dir()?;
+            }
+            write_for(root, &manifest)
+        })();
+        if let Err(error) = persist_result {
+            // Best-effort rollback of directories staged in this pass so disk matches
+            // the uncommitted manifest; any directory whose restore fails still stays
+            // discoverable under `.lpm-sweep-*` on the next sweep once its lock drops.
+            if let Some(ref installs_dir) = installs {
+                for entry in staged.drain(newly_staged_start..) {
+                    if let Some(original_leaf) = entry.original_leaf
+                        && installs_dir
+                            .rename_entry(
+                                OsStr::new(&entry.staging_name),
+                                OsStr::new(&original_leaf),
+                            )
+                            .is_ok()
+                    {
+                        drop(entry._lock);
+                        let _ =
+                            installs_dir.remove_file_entry_if_exists(OsStr::new(&entry.lock_name));
+                    }
                 }
             }
+            return Err(error);
         }
-        return Err(error);
     }
 
     Ok(LockedSweepPlan {
@@ -393,6 +511,7 @@ fn plan_sweep_under_lock(root: &LpmRoot) -> Result<LockedSweepPlan, LpmError> {
         swept,
         retained,
         staged,
+        has_more: orphans_truncated || tombstones_truncated,
     })
 }
 
@@ -404,7 +523,8 @@ fn finish_staged_deletes(mut plan: LockedSweepPlan) -> SweepReport {
             let label = entry
                 .relative_path
                 .unwrap_or_else(|| format!("installs/{}", entry.staging_name));
-            match installs_dir.remove_dir_entry_counting_freed_bytes(OsStr::new(&entry.staging_name))
+            match installs_dir
+                .remove_dir_entry_counting_freed_bytes(OsStr::new(&entry.staging_name))
             {
                 Ok(bytes) => {
                     freed_bytes = freed_bytes.saturating_add(bytes);
@@ -1261,7 +1381,11 @@ mod tests {
 
         let report = sweep_tombstones(&root).unwrap();
         assert_eq!(report.swept, vec!["installs/linked@1.0.0".to_string()]);
-        assert!(report.retained.is_empty(), "retained: {:?}", report.retained);
+        assert!(
+            report.retained.is_empty(),
+            "retained: {:?}",
+            report.retained
+        );
         assert_eq!(report.freed_bytes, expected_bytes);
         assert!(!root.global_root().join("installs/linked@1.0.0").exists());
         assert_eq!(fs::read(&outside_file).unwrap(), b"must survive");
@@ -1301,7 +1425,11 @@ mod tests {
 
         let report = sweep_tombstones(&root).unwrap();
         assert_eq!(report.swept, vec![relative.clone()]);
-        assert!(report.retained.is_empty(), "retained: {:?}", report.retained);
+        assert!(
+            report.retained.is_empty(),
+            "retained: {:?}",
+            report.retained
+        );
         assert_eq!(report.freed_bytes, expected_bytes);
         assert!(!root.global_root().join(&relative).exists());
         assert!(read_for(&root).unwrap().tombstones.is_empty());
@@ -1316,11 +1444,7 @@ mod tests {
         // Simulate a process that renamed a tombstone to `.lpm-sweep-*` and
         // committed the manifest before crashing prior to Phase 2 deletion.
         let expected_bytes = seed_install_root(&root, "installs/.lpm-sweep-99999-0");
-        fs::write(
-            root.global_installs().join(".lpm-sweep-99999-0.lock"),
-            b"",
-        )
-        .unwrap();
+        fs::write(root.global_installs().join(".lpm-sweep-99999-0.lock"), b"").unwrap();
 
         assert_eq!(try_count_pending_tombstones(&root).unwrap(), 1);
 
@@ -1409,7 +1533,10 @@ mod tests {
         let first = try_sweep_tombstones(&root).unwrap();
         assert!(first.swept.is_empty());
         assert_eq!(first.retained.len(), 1);
-        assert_eq!(first.retained[0].relative_path, "installs/locked-tree@1.0.0");
+        assert_eq!(
+            first.retained[0].relative_path,
+            "installs/locked-tree@1.0.0"
+        );
         assert_eq!(
             try_count_pending_tombstones(&root).unwrap(),
             1,
@@ -1422,13 +1549,16 @@ mod tests {
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
             .find(|path| {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(SWEEP_STAGING_PREFIX) && !n.ends_with(SWEEP_LOCK_SUFFIX))
+                path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with(SWEEP_STAGING_PREFIX) && !n.ends_with(SWEEP_LOCK_SUFFIX)
+                })
             })
             .expect("staged directory must stay on disk");
-        fs::set_permissions(staged_path.join("nested"), fs::Permissions::from_mode(0o755))
-            .unwrap();
+        fs::set_permissions(
+            staged_path.join("nested"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
 
         let second = sweep_tombstones(&root).unwrap();
         assert_eq!(second.swept.len(), 1);
@@ -1439,6 +1569,95 @@ mod tests {
             second.freed_bytes
         );
         assert!(!staged_path.exists());
+        assert_eq!(try_count_pending_tombstones(&root).unwrap(), 0);
+    }
+
+    #[test]
+    fn sweep_ignores_unrelated_and_referenced_prefix_colliding_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(tmp.path());
+
+        // An arbitrary directory starting with `.lpm-sweep-` (missing `<pid>-<seq>`)
+        // AND a manifest-referenced directory that even matches `.lpm-sweep-<pid>-<seq>-<leaf>`
+        // must both be ignored by count and sweep.
+        let unreferenced_non_staging = "installs/.lpm-sweep-evil@1.0.0";
+        let referenced_staging_shape = "installs/.lpm-sweep-1234-0-active@1.0.0";
+        seed_install_root(&root, unreferenced_non_staging);
+        seed_install_root(&root, referenced_staging_shape);
+
+        let mut manifest = GlobalManifest::default();
+        manifest
+            .packages
+            .insert("active".to_string(), active_entry(referenced_staging_shape));
+        write_for(&root, &manifest).unwrap();
+
+        assert_eq!(try_count_pending_tombstones(&root).unwrap(), 0);
+        let report = sweep_tombstones(&root).unwrap();
+        assert!(report.swept.is_empty());
+        assert!(report.retained.is_empty());
+        assert!(root.global_root().join(unreferenced_non_staging).is_dir());
+        assert!(root.global_root().join(referenced_staging_shape).is_dir());
+    }
+
+    #[test]
+    fn sweep_reclaims_legacy_staging_dirs_with_lock_suffix_and_long_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(tmp.path());
+        write_for(&root, &GlobalManifest::default()).unwrap();
+
+        let lock_suffixed_legacy = ".lpm-sweep-4242-0-pkg@1.0.0-alpha.lock";
+        let long_legacy_leaf = format!("{}@1.0.0", "a".repeat(228));
+        let long_legacy = format!(".lpm-sweep-4242-1-{long_legacy_leaf}");
+        assert!(
+            long_legacy.len() + SWEEP_LOCK_SUFFIX.len() > MAX_STAGING_LOCK_NAME_BYTES,
+            "test fixture must exceed 255 bytes when .lock is appended directly"
+        );
+
+        let bytes_a = seed_install_root(&root, &format!("installs/{lock_suffixed_legacy}"));
+        let bytes_b = seed_install_root(&root, &format!("installs/{long_legacy}"));
+
+        assert_eq!(try_count_pending_tombstones(&root).unwrap(), 2);
+        let report = sweep_tombstones(&root).unwrap();
+        assert_eq!(report.swept.len(), 2);
+        assert!(report.retained.is_empty());
+        assert_eq!(report.freed_bytes, bytes_a + bytes_b);
+        assert!(!root.global_installs().join(lock_suffixed_legacy).exists());
+        assert!(!root.global_installs().join(&long_legacy).exists());
+        assert_eq!(try_count_pending_tombstones(&root).unwrap(), 0);
+    }
+
+    #[test]
+    fn blocking_sweep_drains_backlog_larger_than_per_pass_fd_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(tmp.path());
+
+        let total = MAX_STAGED_ENTRIES_PER_PASS + 12;
+        let mut tombstones = Vec::with_capacity(total);
+        let mut expected_bytes = 0u64;
+        for idx in 0..total {
+            let rel = format!("installs/backlog-{idx}@1.0.0");
+            expected_bytes += seed_install_root(&root, &rel);
+            tombstones.push(rel);
+        }
+        let refs: Vec<&str> = tombstones.iter().map(String::as_str).collect();
+        seed_manifest_with_tombstones(&root, &refs);
+
+        // Opportunistic sweep processes one bounded batch per call.
+        let opportunistic = try_sweep_tombstones(&root).unwrap();
+        assert_eq!(opportunistic.swept.len(), MAX_STAGED_ENTRIES_PER_PASS);
+        assert_eq!(
+            try_count_pending_tombstones(&root).unwrap(),
+            total - MAX_STAGED_ENTRIES_PER_PASS
+        );
+
+        // Blocking sweep drains the remainder cleanly across bounded batches.
+        let blocking = sweep_tombstones(&root).unwrap();
+        assert_eq!(blocking.swept.len(), total - MAX_STAGED_ENTRIES_PER_PASS);
+        assert!(blocking.retained.is_empty());
+        assert_eq!(
+            opportunistic.freed_bytes + blocking.freed_bytes,
+            expected_bytes
+        );
         assert_eq!(try_count_pending_tombstones(&root).unwrap(), 0);
     }
 }

@@ -369,7 +369,11 @@ impl QualityCollector {
     /// rewrite changes its byte length, keeping archive totals identical to
     /// scanning the rewritten tarball.
     pub fn replace_manifest_size(&mut self, new_size: u64) {
-        if let Some(old_size) = self.archive.files.insert("package.json".to_string(), new_size) {
+        if let Some(old_size) = self
+            .archive
+            .files
+            .insert("package.json".to_string(), new_size)
+        {
             self.archive.total_bytes = self
                 .archive
                 .total_bytes

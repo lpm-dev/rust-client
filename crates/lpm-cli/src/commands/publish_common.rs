@@ -3657,67 +3657,64 @@ pub(crate) fn rewrite_tarball_name_for_publish(
         MAX_COMPRESSED_TARBALL_BYTES,
         |builder| {
             let reader = std::io::BufReader::with_capacity(64 * 1024, GzDecoder::new(tarball_data));
-            lpm_extractor::visit_tar_archive(
-                reader,
-                publish_tar_read_limits(),
-                |mut entry| {
-                    let path = entry.path().to_string_lossy().to_string();
-                    let scan_path = path.strip_prefix("package/").unwrap_or(&path);
+            lpm_extractor::visit_tar_archive(reader, publish_tar_read_limits(), |mut entry| {
+                let path = entry.path().to_string_lossy().to_string();
+                let scan_path = path.strip_prefix("package/").unwrap_or(&path);
 
-                    if path != "package/package.json" {
-                        let size = entry.header().size().map_err(LpmError::Io)?;
-                        let mut header = tar::Header::new_gnu();
-                        header.set_size(size);
-                        header.set_mode(entry.header().mode().unwrap_or(0o644));
-                        header.set_cksum();
-                        builder
-                            .append_data(&mut header, &path, &mut entry)
-                            .map_err(LpmError::Io)?;
-                        return Ok(std::ops::ControlFlow::<()>::Continue(()));
-                    }
+                if path != "package/package.json" {
+                    let size = entry.header().size().map_err(LpmError::Io)?;
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(size);
+                    header.set_mode(entry.header().mode().unwrap_or(0o644));
+                    header.set_cksum();
+                    builder
+                        .append_data(&mut header, &path, &mut entry)
+                        .map_err(LpmError::Io)?;
+                    return Ok(std::ops::ControlFlow::<()>::Continue(()));
+                }
 
-                    let mut content = Vec::new();
-                    entry.read_to_end(&mut content).map_err(LpmError::Io)?;
+                let mut content = Vec::new();
+                entry.read_to_end(&mut content).map_err(LpmError::Io)?;
 
-                    if path == "package/package.json" {
-                        let mut pkg =
-                    serde_json::from_slice::<serde_json::Value>(lpm_common::strip_utf8_bom_bytes(&content)).map_err(|error| {
+                if path == "package/package.json" {
+                    let mut pkg = serde_json::from_slice::<serde_json::Value>(
+                        lpm_common::strip_utf8_bom_bytes(&content),
+                    )
+                    .map_err(|error| {
                         LpmError::Registry(format!(
                             "failed to parse package.json while preparing target tarball: {error}"
                         ))
                     })?;
-                        pkg["name"] = serde_json::json!(target_name);
-                        content = serde_json::to_vec_pretty(&pkg).map_err(|error| {
-                            LpmError::Registry(format!(
-                                "failed to serialize package.json for target {target_name}: {error}"
-                            ))
-                        })?;
-                        package_json_size = Some(content.len() as u64);
-                    }
+                    pkg["name"] = serde_json::json!(target_name);
+                    content = serde_json::to_vec_pretty(&pkg).map_err(|error| {
+                        LpmError::Registry(format!(
+                            "failed to serialize package.json for target {target_name}: {error}"
+                        ))
+                    })?;
+                    package_json_size = Some(content.len() as u64);
+                }
 
-                    let mut header = tar::Header::new_gnu();
-                    header.set_size(content.len() as u64);
-                    header.set_mode(entry.header().mode().unwrap_or(0o644));
-                    header.set_cksum();
-                    builder
-                        .append_data(&mut header, &path, content.as_slice())
-                        .map_err(LpmError::Io)?;
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(entry.header().mode().unwrap_or(0o644));
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, &path, content.as_slice())
+                    .map_err(LpmError::Io)?;
 
-                    if let Some((scan, budget)) =
-                        secret_scan.as_mut().zip(secret_scan_budget.as_mut())
-                    {
-                        let mut file_scan =
-                            lpm_security::behavioral::secrets::scan_file_content_with_budget(
-                                &content, scan_path, budget,
-                            );
-                        ensure_publish_secret_scan_complete(&file_scan)?;
-                        scan.matches.append(&mut file_scan.matches);
-                        scan.files_scanned += file_scan.files_scanned;
-                    }
-                    package_json_content = Some(content);
-                    Ok(std::ops::ControlFlow::<()>::Continue(()))
-                },
-            )?;
+                if let Some((scan, budget)) = secret_scan.as_mut().zip(secret_scan_budget.as_mut())
+                {
+                    let mut file_scan =
+                        lpm_security::behavioral::secrets::scan_file_content_with_budget(
+                            &content, scan_path, budget,
+                        );
+                    ensure_publish_secret_scan_complete(&file_scan)?;
+                    scan.matches.append(&mut file_scan.matches);
+                    scan.files_scanned += file_scan.files_scanned;
+                }
+                package_json_content = Some(content);
+                Ok(std::ops::ControlFlow::<()>::Continue(()))
+            })?;
             Ok(())
         },
     )?;

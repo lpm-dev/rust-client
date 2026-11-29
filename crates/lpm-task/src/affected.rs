@@ -100,7 +100,8 @@ pub fn find_affected_direct_sets_with_options(
     let test_matcher = compile_changed_files_test_patterns(options.test_patterns)?;
 
     // Index non-empty member relative paths for O(F * depth) ancestor lookup.
-    let mut members_by_rel: HashMap<&Path, Vec<usize>> = HashMap::with_capacity(graph.members.len());
+    let mut members_by_rel: HashMap<&Path, Vec<usize>> =
+        HashMap::with_capacity(graph.members.len());
     for (idx, member) in graph.members.iter().enumerate() {
         let member_rel = member
             .path

@@ -553,7 +553,8 @@ fn compute_uninstall_trust_prune_with_filter(
     ));
     if let Some(trust) = trust_filter {
         let trusted_coords = trust.trusted_coordinates();
-        this_tree.retain(|(name, version)| trusted_coords.contains(&(name.as_str(), version.as_str())));
+        this_tree
+            .retain(|(name, version)| trusted_coords.contains(&(name.as_str(), version.as_str())));
         if this_tree.is_empty() {
             return Vec::new();
         }

@@ -165,6 +165,13 @@ impl GlobalInstallsDirectory {
             .rename(Path::new(from), &self.directory, Path::new(to))
     }
 
+    pub fn sync_dir(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        // Reopen through the capability: Linux O_PATH descriptors cannot be synced.
+        self.directory.open(".")?.sync_all()?;
+        Ok(())
+    }
+
     pub fn try_lock_entry(
         &self,
         leaf: &OsStr,
