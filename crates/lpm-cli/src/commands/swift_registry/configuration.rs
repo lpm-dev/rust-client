@@ -347,12 +347,42 @@ pub(super) fn exclusive_lock_within(
         })
 }
 
+/// Holds the lock file at `lock_path`, waking promptly if `cancel` is signalled
+/// while another process holds the lock.
+fn exclusive_lock_cancelable(
+    lock_path: &Path,
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
+) -> Result<lpm_common::paths::SingleFileExclusiveLockHandle, LpmError> {
+    let Some(cancel) = cancel else {
+        return exclusive_lock(lock_path);
+    };
+    const LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
+    loop {
+        if cancel.is_cancelled() {
+            return Err(LpmError::Registry(
+                "SwiftPM registry configuration update was cancelled".into(),
+            ));
+        }
+        let lock_file = open_lock_file(lock_path)?;
+        if let Some(guard) =
+            lpm_common::paths::try_acquire_single_file_exclusive_lock_from_file(lock_file)?
+        {
+            return Ok(guard);
+        }
+        if cancel.wait_cancelled_for(LOCK_POLL_INTERVAL) {
+            return Err(LpmError::Registry(
+                "SwiftPM registry configuration update was cancelled".into(),
+            ));
+        }
+    }
+}
+
 pub(super) fn update(
     path: &Path,
     host: &str,
     mutate: impl FnOnce(&mut Value) -> Result<(), LpmError>,
 ) -> Result<bool, LpmError> {
-    update_with_post_commit_cancelable(path, host, None, mutate, |(), _, _| Ok(()))
+    update_with_post_commit_cancelable_hook(path, host, None, mutate, || {}, |(), _, _| Ok(()))
 }
 
 pub(super) fn update_cancelable(
@@ -361,7 +391,25 @@ pub(super) fn update_cancelable(
     cancel: Option<&crate::swift_manifest::ProcessCancellation>,
     mutate: impl FnOnce(&mut Value) -> Result<(), LpmError>,
 ) -> Result<bool, LpmError> {
-    update_with_post_commit_cancelable(path, host, cancel, mutate, |(), _, _| Ok(()))
+    update_with_post_commit_cancelable_hook(path, host, cancel, mutate, || {}, |(), _, _| Ok(()))
+}
+
+#[cfg(test)]
+pub(super) fn update_cancelable_with_before_commit_hook(
+    path: &Path,
+    host: &str,
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
+    mutate: impl FnOnce(&mut Value) -> Result<(), LpmError>,
+    before_commit: impl FnOnce(),
+) -> Result<bool, LpmError> {
+    update_with_post_commit_cancelable_hook(
+        path,
+        host,
+        cancel,
+        mutate,
+        before_commit,
+        |(), _, _| Ok(()),
+    )
 }
 
 pub(super) fn update_with_post_commit<T>(
@@ -370,28 +418,60 @@ pub(super) fn update_with_post_commit<T>(
     mutate: impl FnOnce(&mut Value) -> Result<T, LpmError>,
     post_commit: impl FnOnce(T, bool, Option<(u128, u64)>) -> Result<(), LpmError>,
 ) -> Result<bool, LpmError> {
-    update_with_post_commit_cancelable(path, host, None, mutate, post_commit)
+    update_with_post_commit_cancelable_hook(path, host, None, mutate, || {}, post_commit)
 }
 
-fn update_with_post_commit_cancelable<T>(
+fn verify_unchanged_before_commit(
+    path: &Path,
+    original: Option<&str>,
+    original_stamp: Option<FileStamp>,
+) -> Result<(), LpmError> {
+    let Some((mut file, metadata)) = open_regular_nofollow(path)? else {
+        return if original.is_none() && original_stamp.is_none() {
+            Ok(())
+        } else {
+            Err(invalid(path, "file changed during setup"))
+        };
+    };
+    let current_stamp = metadata_stamp(&metadata);
+    // Short-circuit on `fstat` stamp mismatch without reading up to 16 MiB.
+    if current_stamp != original_stamp {
+        return Err(invalid(path, "file changed during setup"));
+    }
+    let bytes = lpm_common::read_opened_file_capped(
+        &mut file,
+        path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        metadata.len(),
+    )
+    .map_err(|error| invalid(path, error))?;
+    let current = String::from_utf8(bytes).map_err(|error| invalid(path, error))?;
+    if original != Some(current.as_str()) {
+        return Err(invalid(path, "file changed during setup"));
+    }
+    Ok(())
+}
+
+fn update_with_post_commit_cancelable_hook<T>(
     path: &Path,
     host: &str,
     cancel: Option<&crate::swift_manifest::ProcessCancellation>,
     mutate: impl FnOnce(&mut Value) -> Result<T, LpmError>,
+    before_commit: impl FnOnce(),
     post_commit: impl FnOnce(T, bool, Option<(u128, u64)>) -> Result<(), LpmError>,
 ) -> Result<bool, LpmError> {
-    if cancel.is_some_and(crate::swift_manifest::ProcessCancellation::is_cancelled) {
-        return Err(LpmError::Registry(
-            "SwiftPM registry configuration update was cancelled".into(),
-        ));
-    }
+    let check_cancel = || -> Result<(), LpmError> {
+        if cancel.is_some_and(crate::swift_manifest::ProcessCancellation::is_cancelled) {
+            return Err(LpmError::Registry(
+                "SwiftPM registry configuration update was cancelled".into(),
+            ));
+        }
+        Ok(())
+    };
+    check_cancel()?;
     directories(path, true)?;
-    let _guard = exclusive_lock(&path.with_file_name(".lpm-registries.lock"))?;
-    if cancel.is_some_and(crate::swift_manifest::ProcessCancellation::is_cancelled) {
-        return Err(LpmError::Registry(
-            "SwiftPM registry configuration update was cancelled".into(),
-        ));
-    }
+    let _guard = exclusive_lock_cancelable(&path.with_file_name(".lpm-registries.lock"), cancel)?;
+    check_cancel()?;
     let (original, original_stamp) = read_checked_with_stamp(path)?;
     let mut config = parse(path, original.as_deref(), host)?;
     let before = config.clone();
@@ -408,18 +488,13 @@ fn update_with_post_commit_cancelable<T>(
             "updated configuration exceeds the size limit",
         ));
     }
-    if cancel.is_some_and(crate::swift_manifest::ProcessCancellation::is_cancelled) {
-        return Err(LpmError::Registry(
-            "SwiftPM registry configuration update was cancelled".into(),
-        ));
-    }
+    check_cancel()?;
     // Re-validate parent directories after `mutate` (which may run an external
     // `swift` subprocess) so a symlink swap cannot redirect the atomic write.
     directories(path, false)?;
-    let (current, current_stamp) = read_checked_with_stamp(path)?;
-    if current != original || current_stamp != original_stamp {
-        return Err(invalid(path, "file changed during setup"));
-    }
+    verify_unchanged_before_commit(path, original.as_deref(), original_stamp)?;
+    before_commit();
+    check_cancel()?;
     lpm_common::write_file_atomic(path, rendered).map_err(|error| invalid(path, error))?;
     post_commit(state, true, original_stamp)?;
     Ok(true)

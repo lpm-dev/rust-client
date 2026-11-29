@@ -27,6 +27,11 @@ const FLUSH_INTERVAL_MS: u64 = 100;
 const FLUSH_BATCH_SIZE: usize = 50;
 const WRITE_QUEUE_CAPACITY: usize = 256;
 const WRITE_QUEUE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+/// Durable pending-purge bitmask stored in SQLite's `PRAGMA user_version`
+/// header (outside `sqlite_master`, preserving rollback schema allowlists).
+const PURGE_FLAG_FTS_MERGE: i64 = 1 << 0;
+const PURGE_FLAG_WAL_CHECKPOINT: i64 = 1 << 1;
+const FTS_MERGE_PAGES_PER_STEP: i64 = 128;
 
 /// Handle to the inspector database.
 ///
@@ -48,6 +53,9 @@ pub struct InspectorDb {
     /// Session lifecycle and maintenance writes bypass the lossy capture queue.
     control_conn: Arc<SyncMutex<Connection>>,
     control_gate: Arc<tokio::sync::Semaphore>,
+    /// Serializes post-commit FTS merge and WAL checkpoint loops outside the
+    /// per-chunk `control_gate` so live durable writes interleave between chunks.
+    purge_gate: Arc<tokio::sync::Mutex<()>>,
     /// Channel for sending writes to the background flush task.
     write_tx: mpsc::Sender<DbWrite>,
     queued_capture_bytes: Arc<AtomicUsize>,
@@ -135,6 +143,11 @@ impl InspectorDb {
         let write_conn = open_capture_connection(&db_path, "NORMAL").map_err(damaged(&db_path))?;
         refuse_unknown_schema(&write_conn, &db_path, damaged(&db_path))?;
         init_schema(&write_conn).map_err(damaged(&db_path))?;
+        if access == Access::Capture {
+            // Complete any FTS purge / WAL truncation left pending by an earlier
+            // interrupted or SQLITE_BUSY-failed deletion.
+            let _ = complete_pending_purge_sync(&write_conn);
+        }
 
         // Two WAL reader connections (primary pinned for `PRAGMA data_version`,
         // auxiliary preferred for general concurrent API reads).
@@ -186,6 +199,7 @@ impl InspectorDb {
             read_conn_aux_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             control_conn: Arc::new(SyncMutex::new(control_conn)),
             control_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            purge_gate: Arc::new(tokio::sync::Mutex::new(())),
             write_tx,
             queued_capture_bytes,
             db_path,
@@ -535,15 +549,31 @@ impl InspectorDb {
         })?
     }
 
+    pub(crate) async fn acquire_control_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.control_gate)
+            .acquire_owned()
+            .await
+            .expect("control semaphore never closed")
+    }
+
     async fn with_control_conn<T, F>(&self, op: F) -> Result<T, rusqlite::Error>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, rusqlite::Error> + Send + 'static,
     {
-        let permit = Arc::clone(&self.control_gate)
-            .acquire_owned()
-            .await
-            .expect("control semaphore never closed");
+        let permit = self.acquire_control_permit().await;
+        self.with_control_conn_permit(permit, op).await
+    }
+
+    async fn with_control_conn_permit<T, F>(
+        &self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        op: F,
+    ) -> Result<T, rusqlite::Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, rusqlite::Error> + Send + 'static,
+    {
         let conn = Arc::clone(&self.control_conn);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -556,6 +586,16 @@ impl InspectorDb {
                 "inspector database control task failed: {error}"
             ))))
         })?
+    }
+
+    pub(crate) async fn request_exists(&self, id: &str) -> Result<bool, rusqlite::Error> {
+        let id = id.to_owned();
+        self.with_read_conn(move |conn| {
+            let mut stmt =
+                conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM requests WHERE id = ?1)")?;
+            stmt.query_row(params![id], |row| row.get::<_, bool>(0))
+        })
+        .await
     }
 
     /// Query recent requests, newest first.
@@ -1121,9 +1161,10 @@ impl InspectorDb {
         &self,
         flush_timeout: std::time::Duration,
     ) -> Result<(), rusqlite::Error> {
+        let permit = self.acquire_control_permit().await;
         self.ensure_flushed_for_deletion(flush_timeout).await?;
         let session_owners = self.session_owners.clone();
-        self.with_control_conn(move |conn| {
+        self.with_control_conn_permit(permit, move |conn| {
             if let Some(ownership) = &session_owners
                 && let Err(error) = end_abandoned_sessions(conn, ownership)
             {
@@ -1140,8 +1181,18 @@ impl InspectorDb {
             )?;
             tx.execute("DELETE FROM requests", [])?;
             tx.execute("DELETE FROM sessions WHERE ended_at IS NOT NULL", [])?;
+            // `'rebuild'` above cleared all deleted FTS terms; clear any pending
+            // FTS merge bit atomically with the row clear.
+            let flags: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if flags != 0 {
+                tx.pragma_update(None, "user_version", 0i64)?;
+            }
             tx.commit()?;
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            if let Err(error) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+                let _ = set_purge_flags_on_conn(conn, PURGE_FLAG_WAL_CHECKPOINT);
+                return Err(error);
+            }
+            Ok(())
         })
         .await
     }
@@ -1157,25 +1208,38 @@ impl InspectorDb {
     /// drops their terms, `secure_delete` zeroes the freed pages, and the WAL
     /// is truncated unless another connection is reading.
     pub async fn delete_session(&self, id: &str) -> Result<SessionDeletion, rusqlite::Error> {
-        let deletion = self
-            .delete_session_rows_committed(id, std::time::Duration::from_secs(5))
+        let permit = self.acquire_control_permit().await;
+        let (deletion, need_purge) = self
+            .delete_session_rows_with_permit(permit, id, std::time::Duration::from_secs(5))
             .await?;
-        if let SessionDeletion::Deleted(request_ids) = &deletion {
-            self.purge_deleted_fts_and_checkpoint(!request_ids.is_empty())
-                .await?;
+        if need_purge {
+            self.purge_pending_with_hook(|| {}).await?;
         }
         Ok(deletion)
     }
 
+    #[cfg(test)]
     pub(crate) async fn delete_session_rows_committed(
         &self,
         id: &str,
         flush_timeout: std::time::Duration,
     ) -> Result<SessionDeletion, rusqlite::Error> {
+        let permit = self.acquire_control_permit().await;
+        self.delete_session_rows_with_permit(permit, id, flush_timeout)
+            .await
+            .map(|(deletion, _)| deletion)
+    }
+
+    pub(crate) async fn delete_session_rows_with_permit(
+        &self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        id: &str,
+        flush_timeout: std::time::Duration,
+    ) -> Result<(SessionDeletion, bool), rusqlite::Error> {
         self.ensure_flushed_for_deletion(flush_timeout).await?;
         let id = id.to_owned();
         let session_owners = self.session_owners.clone();
-        self.with_control_conn(move |conn| {
+        self.with_control_conn_permit(permit, move |conn| {
             if let Some(ownership) = &session_owners
                 && let Err(error) = end_abandoned_sessions(conn, ownership)
             {
@@ -1189,8 +1253,16 @@ impl InspectorDb {
             );
             match ended {
                 Ok(true) => {}
-                Ok(false) => return Ok(SessionDeletion::Open),
-                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(SessionDeletion::NotFound),
+                Ok(false) => {
+                    let pending: i64 =
+                        tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                    return Ok((SessionDeletion::Open, pending != 0));
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    let pending: i64 =
+                        tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                    return Ok((SessionDeletion::NotFound, pending != 0));
+                }
                 Err(error) => return Err(error),
             }
             let request_ids = delete_session_requests(
@@ -1199,8 +1271,19 @@ impl InspectorDb {
                 params![&id],
             )?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", params![&id])?;
+            let added = if request_ids.is_empty() {
+                PURGE_FLAG_WAL_CHECKPOINT
+            } else {
+                PURGE_FLAG_FTS_MERGE | PURGE_FLAG_WAL_CHECKPOINT
+            };
+            let current_flags: i64 =
+                tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let next_flags = current_flags | added;
+            if next_flags != current_flags {
+                tx.pragma_update(None, "user_version", next_flags)?;
+            }
             tx.commit()?;
-            Ok(SessionDeletion::Deleted(request_ids))
+            Ok((SessionDeletion::Deleted(request_ids), true))
         })
         .await
     }
@@ -1208,23 +1291,35 @@ impl InspectorDb {
     /// Delete every ended session and the requests they captured, leaving no
     /// trace of them as [`delete_session`](Self::delete_session) does.
     pub async fn delete_ended_sessions(&self) -> Result<DeletedSessions, rusqlite::Error> {
-        let deleted = self
-            .delete_ended_sessions_rows_committed(std::time::Duration::from_secs(5))
+        let permit = self.acquire_control_permit().await;
+        let (deleted, need_purge) = self
+            .delete_ended_sessions_rows_with_permit(permit, std::time::Duration::from_secs(5))
             .await?;
-        if deleted.sessions > 0 || !deleted.request_ids.is_empty() {
-            self.purge_deleted_fts_and_checkpoint(!deleted.request_ids.is_empty())
-                .await?;
+        if need_purge {
+            self.purge_pending_with_hook(|| {}).await?;
         }
         Ok(deleted)
     }
 
+    #[cfg(test)]
     pub(crate) async fn delete_ended_sessions_rows_committed(
         &self,
         flush_timeout: std::time::Duration,
     ) -> Result<DeletedSessions, rusqlite::Error> {
+        let permit = self.acquire_control_permit().await;
+        self.delete_ended_sessions_rows_with_permit(permit, flush_timeout)
+            .await
+            .map(|(deleted, _)| deleted)
+    }
+
+    pub(crate) async fn delete_ended_sessions_rows_with_permit(
+        &self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        flush_timeout: std::time::Duration,
+    ) -> Result<(DeletedSessions, bool), rusqlite::Error> {
         self.ensure_flushed_for_deletion(flush_timeout).await?;
         let session_owners = self.session_owners.clone();
-        self.with_control_conn(move |conn| {
+        self.with_control_conn_permit(permit, move |conn| {
             if let Some(ownership) = &session_owners
                 && let Err(error) = end_abandoned_sessions(conn, ownership)
             {
@@ -1239,37 +1334,112 @@ impl InspectorDb {
                 [],
             )?;
             let sessions = tx.execute("DELETE FROM sessions WHERE ended_at IS NOT NULL", [])?;
+            let current_flags: i64 =
+                tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let mut next_flags = current_flags;
+            if sessions > 0 || !request_ids.is_empty() {
+                next_flags |= PURGE_FLAG_WAL_CHECKPOINT;
+                if !request_ids.is_empty() {
+                    next_flags |= PURGE_FLAG_FTS_MERGE;
+                }
+                if next_flags != current_flags {
+                    tx.pragma_update(None, "user_version", next_flags)?;
+                }
+            }
             tx.commit()?;
-            Ok(DeletedSessions {
-                sessions,
-                request_ids,
-            })
+            Ok((
+                DeletedSessions {
+                    sessions,
+                    request_ids,
+                },
+                next_flags != 0,
+            ))
         })
         .await
     }
 
-    /// Merge deleted full-text terms out of `requests_fts` and truncate the WAL
-    /// after session rows have been committed as deleted. Separated from the
-    /// row-deletion transaction so callers can release live-capture gates before
-    /// full-history index maintenance runs.
-    pub(crate) async fn purge_deleted_fts_and_checkpoint(
+    /// Incrementally merge deleted full-text terms out of `requests_fts` and
+    /// truncate the WAL for any committed deletions marked pending in
+    /// `PRAGMA user_version`. Releases `control_gate` between bounded merge
+    /// chunks so durable inserts and writer-task batches interleave without
+    /// hitting `SQLITE_BUSY` or stalling live captures.
+    pub(crate) async fn purge_pending_with_hook(
         &self,
-        optimize_fts: bool,
+        inside_control_conn: impl FnOnce() + Send + 'static,
     ) -> Result<(), rusqlite::Error> {
-        self.with_control_conn(move |conn| {
-            if optimize_fts {
-                let tx =
-                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                // A deleted entry's terms stay in its index segment until segments merge.
-                tx.execute(
-                    "INSERT INTO requests_fts(requests_fts) VALUES ('optimize')",
-                    [],
-                )?;
-                tx.commit()?;
+        let _purge_guard = self.purge_gate.lock().await;
+        let mut hook = Some(inside_control_conn);
+
+        loop {
+            // Phase 1: check pending flags and start incremental FTS merge if needed.
+            let step_hook = hook.take();
+            let mut fts_more = self
+                .with_control_conn(move |conn| {
+                    if let Some(cb) = step_hook {
+                        cb();
+                    }
+                    let flags: i64 =
+                        conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                    if flags & PURGE_FLAG_FTS_MERGE == 0 {
+                        return Ok(false);
+                    }
+                    run_fts_merge_step(conn, -FTS_MERGE_PAGES_PER_STEP)
+                })
+                .await?;
+
+            // Phase 2: continue incremental merge in bounded chunks, yielding
+            // `control_gate` and SQLite's write lock between every chunk.
+            while fts_more {
+                tokio::task::yield_now().await;
+                fts_more = self
+                    .with_control_conn(move |conn| {
+                        run_fts_merge_step(conn, FTS_MERGE_PAGES_PER_STEP)
+                    })
+                    .await?;
             }
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-        })
-        .await
+
+            // Phase 3: checkpoint and truncate the WAL, then clear the checkpoint
+            // flag unless another concurrent deletion re-armed FTS merge.
+            let repeat = self
+                .with_control_conn(move |conn| {
+                    let flags: i64 =
+                        conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                    if flags & PURGE_FLAG_FTS_MERGE != 0 {
+                        return Ok(true);
+                    }
+                    if flags & PURGE_FLAG_WAL_CHECKPOINT == 0 {
+                        return Ok(false);
+                    }
+                    let busy: i64 =
+                        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+                    if busy != 0 {
+                        // A concurrent reader held a snapshot so truncation was
+                        // incomplete; leave `PURGE_FLAG_WAL_CHECKPOINT` set so the
+                        // next maintenance or open retries once the reader finishes.
+                        return Ok(false);
+                    }
+                    let tx =
+                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let latest: i64 =
+                        tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                    if latest & PURGE_FLAG_FTS_MERGE != 0 {
+                        return Ok(true);
+                    }
+                    let next = latest & !PURGE_FLAG_WAL_CHECKPOINT;
+                    if next != latest {
+                        tx.pragma_update(None, "user_version", next)?;
+                    }
+                    tx.commit()?;
+                    // Truncate the single page-1 header update on a best-effort basis.
+                    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+                    Ok(false)
+                })
+                .await?;
+
+            if !repeat {
+                return Ok(());
+            }
+        }
     }
 
     /// Return SQLite's connection-local external-write revision.
@@ -1391,6 +1561,84 @@ fn end_abandoned_sessions(
     }
     tx.commit()?;
     Ok(ended)
+}
+
+/// Performs one bounded FTS5 incremental merge step (`pages` pages). Returns
+/// `Ok(true)` if additional merge steps remain, or `Ok(false)` once all
+/// deleted segments have been merged and `PURGE_FLAG_FTS_MERGE` cleared.
+fn run_fts_merge_step(conn: &mut Connection, pages: i64) -> Result<bool, rusqlite::Error> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO requests_fts(requests_fts, rank) VALUES ('merge', ?1)",
+        params![pages],
+    )?;
+    // Probe whether any merge work remains in a single extra page.
+    let probe_before = tx.total_changes();
+    tx.execute(
+        "INSERT INTO requests_fts(requests_fts, rank) VALUES ('merge', 1)",
+        [],
+    )?;
+    let probe_delta = tx.total_changes().saturating_sub(probe_before);
+    if probe_delta >= 2 {
+        tx.commit()?;
+        return Ok(true);
+    }
+    // All segments are merged; run `'optimize'` (O(1) once merged) to guarantee
+    // zero residual tombstone segments before clearing the FTS merge bit.
+    tx.execute(
+        "INSERT INTO requests_fts(requests_fts) VALUES ('optimize')",
+        [],
+    )?;
+    let flags: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let next = flags & !PURGE_FLAG_FTS_MERGE;
+    if next != flags {
+        tx.pragma_update(None, "user_version", next)?;
+    }
+    tx.commit()?;
+    Ok(false)
+}
+
+fn set_purge_flags_on_conn(conn: &mut Connection, added: i64) -> Result<(), rusqlite::Error> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let next = current | added;
+    if next != current {
+        tx.pragma_update(None, "user_version", next)?;
+    }
+    tx.commit()
+}
+
+fn complete_pending_purge_sync(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let flags: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if flags == 0 {
+        return Ok(());
+    }
+    if flags & PURGE_FLAG_FTS_MERGE != 0 {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO requests_fts(requests_fts) VALUES ('optimize')",
+            [],
+        )?;
+        let latest: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let next = latest & !PURGE_FLAG_FTS_MERGE;
+        if next != latest {
+            tx.pragma_update(None, "user_version", next)?;
+        }
+        tx.commit()?;
+    }
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    if busy == 0 {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let latest: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if latest & PURGE_FLAG_FTS_MERGE == 0 && latest != 0 {
+            tx.pragma_update(None, "user_version", 0i64)?;
+        }
+        tx.commit()?;
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    }
+    Ok(())
 }
 
 /// Outcome of [`InspectorDb::delete_session`].
@@ -6112,6 +6360,7 @@ mod tests {
             read_conn_aux_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             control_conn: Arc::new(SyncMutex::new(control_conn)),
             control_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            purge_gate: Arc::new(tokio::sync::Mutex::new(())),
             write_tx,
             queued_capture_bytes: Arc::clone(&queued_capture_bytes),
             db_path,

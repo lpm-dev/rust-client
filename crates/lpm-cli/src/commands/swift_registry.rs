@@ -3618,4 +3618,135 @@ printf '%s' '{"version":1,"registries":{},"authentication":{"lpm.dev":{"type":"t
             "error should explain why cache invalidation was skipped: {err}"
         );
     }
+
+    #[test]
+    fn update_cancelable_aborts_promptly_when_cancelled_while_registry_lock_is_held() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new().unwrap();
+        let config_dir = dir.path().join(".swiftpm").join("configuration");
+        fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("registries.json");
+        let lock_path = config_path.with_file_name(".lpm-registries.lock");
+        let _held_lock = configuration::exclusive_lock(&lock_path).unwrap();
+
+        let cancel = crate::swift_manifest::ProcessCancellation::new();
+        let cancel_worker = Arc::clone(&cancel);
+        let worker_path = config_path.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            assert!(cancel_worker.try_start());
+            let _ = entered_tx.send(());
+            let res = configuration::update_cancelable(
+                &worker_path,
+                "lpm.dev",
+                Some(&cancel_worker),
+                |config| {
+                    config["registries"] = serde_json::json!({
+                        "lpmdev": { "url": "https://lpm.dev/api/swift-registry" }
+                    });
+                    Ok(())
+                },
+            );
+            cancel_worker.mark_finished();
+            res
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+
+        let started = Instant::now();
+        let finished = cancel.cancel_and_wait_within(Duration::from_millis(500));
+        assert!(
+            finished,
+            "cancelled configuration update must exit while another holder retains .lpm-registries.lock"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cancellation while lock held took {:?}",
+            started.elapsed()
+        );
+        let err = worker
+            .join()
+            .unwrap()
+            .expect_err("cancelled update must return Err");
+        assert!(
+            err.to_string().contains("cancelled"),
+            "expected cancellation error, got: {err}"
+        );
+        assert!(
+            !config_path.exists(),
+            "cancelled update must not write registries.json"
+        );
+    }
+
+    #[test]
+    fn update_cancelable_aborts_before_commit_when_cancelled_after_mutate() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let config_dir = dir.path().join(".swiftpm").join("configuration");
+        fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("registries.json");
+
+        let cancel = crate::swift_manifest::ProcessCancellation::new();
+        let cancel_worker = Arc::clone(&cancel);
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_w = Arc::clone(&entered);
+        let release_w = Arc::clone(&release);
+        let worker_path = config_path.clone();
+
+        let worker = std::thread::spawn(move || {
+            assert!(cancel_worker.try_start());
+            let res = configuration::update_cancelable_with_before_commit_hook(
+                &worker_path,
+                "lpm.dev",
+                Some(&cancel_worker),
+                |config| {
+                    config["registries"] = serde_json::json!({
+                        "lpmdev": { "url": "https://lpm.dev/api/swift-registry" }
+                    });
+                    Ok(())
+                },
+                move || {
+                    let (lock, cv) = &*entered_w;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                    let (rlock, rcv) = &*release_w;
+                    let mut ready = rlock.lock().unwrap();
+                    while !*ready {
+                        ready = rcv.wait(ready).unwrap();
+                    }
+                },
+            );
+            cancel_worker.mark_finished();
+            res
+        });
+
+        {
+            let (lock, cv) = &*entered;
+            let mut is_entered = lock.lock().unwrap();
+            while !*is_entered {
+                is_entered = cv.wait(is_entered).unwrap();
+            }
+        }
+        assert!(!cancel.cancel_and_wait_within(Duration::from_millis(50)));
+        {
+            let (rlock, rcv) = &*release;
+            *rlock.lock().unwrap() = true;
+            rcv.notify_all();
+        }
+        let err = worker
+            .join()
+            .unwrap()
+            .expect_err("cancellation right before commit must abort without writing");
+        assert!(err.to_string().contains("cancelled"));
+        assert!(
+            !config_path.exists(),
+            "registries.json must not be written after pre-commit cancellation"
+        );
+    }
 }

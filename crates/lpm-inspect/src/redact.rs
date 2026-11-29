@@ -501,13 +501,40 @@ fn next_separated_digit_group(bytes: &[u8], token_end: usize) -> Option<usize> {
     (sep_run > 0 && j < bytes.len() && bytes[j].is_ascii_digit()).then_some(j)
 }
 
+/// Checks interior suffixes of a standalone 14..=19-digit token directly on its
+/// bounded digit slice without re-scanning separators.
+fn find_standalone_card_suffix(
+    bytes: &[u8],
+    token_start: usize,
+    token_end: usize,
+) -> Option<usize> {
+    let token_len = token_end - token_start;
+    if token_len <= MIN_CARD_DIGITS {
+        return None;
+    }
+    let mut digits = [0u8; MAX_CARD_DIGITS];
+    for (dst, &src) in digits[..token_len]
+        .iter_mut()
+        .zip(&bytes[token_start..token_end])
+    {
+        *dst = src - b'0';
+    }
+    for offset in 1..=(token_len - MIN_CARD_DIGITS) {
+        if luhn_check_digits(&digits[offset..token_len]) {
+            return Some(token_start + offset);
+        }
+    }
+    None
+}
+
 /// Redact sequences of 13-19 digits that pass the Luhn check.
 ///
 /// Handles continuous digits, repeated space/dash separators, trailing CVV or
 /// expiry groups, and joined numeric prefixes before contiguous or formatted
 /// card groups while staying strictly O(n). Prefers group-boundary alignments
-/// over interior prefix splits when the next group itself begins a valid card.
-/// Contiguous digit runs longer than 19 digits, separators other than
+/// over interior prefix splits when the next group itself begins a valid card,
+/// and extends overlapping shifted group matches so trailing card digits never
+/// survive. Contiguous digit runs longer than 19 digits, separators other than
 /// space/dash, and cards glued directly to trailing digits without a separator
 /// are intentionally left unredacted to avoid corrupting long numeric
 /// identifiers and hashes.
@@ -516,6 +543,18 @@ fn redact_card_numbers(input: &str) -> Cow<'_, str> {
     let mut out: Option<String> = None;
     let mut last_emitted = 0usize;
     let mut i = 0usize;
+    let mut cached_match: Option<(usize, Option<usize>)> = None;
+
+    let mut match_card_cached = |start: usize| -> Option<usize> {
+        if let Some((cached_start, cached_end)) = cached_match
+            && cached_start == start
+        {
+            return cached_end;
+        }
+        let end = match_card_at(bytes, start);
+        cached_match = Some((start, end));
+        end
+    };
 
     while i < bytes.len() {
         if !bytes[i].is_ascii_digit() {
@@ -535,14 +574,20 @@ fn redact_card_numbers(input: &str) -> Cow<'_, str> {
         }
 
         let mut matched: Option<(usize, usize)> =
-            match_card_at(bytes, token_start).map(|end| (token_start, end));
+            match_card_cached(token_start).map(|end| (token_start, end));
 
         if matched.is_none() {
-            if let Some(next_group) = next_separated_digit_group(bytes, token_end) {
-                if let Some(next_end) = match_card_at(bytes, next_group) {
+            // Check whether this token already ends in a standalone card before
+            // looking ahead to the next group (e.g. `ref994111111111111111 4111 ...`).
+            if let Some(suffix_start) = find_standalone_card_suffix(bytes, token_start, token_end) {
+                matched = Some((suffix_start, token_end));
+            } else if let Some(next_group) = next_separated_digit_group(bytes, token_end) {
+                if match_card_cached(next_group).is_some() {
                     // Prefer the group-aligned card over an accidental interior
-                    // prefix alignment (e.g. `10345 4111 1111 1111 1111`).
-                    matched = Some((next_group, next_end));
+                    // prefix alignment, and advance to `next_group` so it runs
+                    // full overlap extension on the next iteration (using the cache).
+                    i = next_group;
+                    continue;
                 } else if token_len > MIN_PREFIXED_FIRST_GROUP_DIGITS {
                     let max_offset = token_len - MIN_PREFIXED_FIRST_GROUP_DIGITS;
                     for offset in 1..=max_offset {
@@ -552,26 +597,30 @@ fn redact_card_numbers(input: &str) -> Cow<'_, str> {
                         }
                     }
                 }
-            } else if token_len > MIN_CARD_DIGITS {
-                // Standalone 14..=19-digit token: test interior suffixes directly
-                // on the already-bounded digit slice without re-scanning separators.
-                let mut digits = [0u8; MAX_CARD_DIGITS];
-                for (dst, &src) in digits[..token_len]
-                    .iter_mut()
-                    .zip(&bytes[token_start..token_end])
-                {
-                    *dst = src - b'0';
-                }
-                for offset in 1..=(token_len - MIN_CARD_DIGITS) {
-                    if luhn_check_digits(&digits[offset..token_len]) {
-                        matched = Some((token_start + offset, token_end));
-                        break;
-                    }
-                }
             }
         }
 
-        if let Some((match_start, match_end)) = matched {
+        if let Some((match_start, mut match_end)) = matched {
+            if match_end > token_end {
+                // If an interior group inside a multi-group match starts another
+                // valid card extending further (e.g. `1004 4111 1111 1111 1111`),
+                // extend the redacted span over the union so no tail digits leak.
+                let mut probe_end = token_end;
+                while let Some(next_g) = next_separated_digit_group(bytes, probe_end) {
+                    if next_g >= match_end {
+                        break;
+                    }
+                    if let Some(next_e) = match_card_cached(next_g)
+                        && next_e > match_end
+                    {
+                        match_end = next_e;
+                    }
+                    probe_end = next_g;
+                    while probe_end < bytes.len() && bytes[probe_end].is_ascii_digit() {
+                        probe_end += 1;
+                    }
+                }
+            }
             let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
             buf.push_str(&input[last_emitted..match_start]);
             buf.push_str("[REDACTED:card_number]");
@@ -1107,6 +1156,21 @@ mod tests {
                 r#"{"raw":"10345 4111 1111 1111 1111"}"#,
                 "1111",
             ),
+            (
+                "preceding 4-digit group forming shifted Luhn window must not leak trailing card digits",
+                r#"{"raw":"1004 4111 1111 1111 1111"}"#,
+                "1111",
+            ),
+            (
+                "preceding 5-digit group forming 13-digit shifted Luhn window must not leak last 8 digits",
+                r#"{"raw":"10001 4111 1111 1111 1111"}"#,
+                "1111",
+            ),
+            (
+                "multi-group prefix before shifted Luhn window must not leak trailing card digits",
+                r#"{"raw":"9999 1004 4111 1111 1111 1111"}"#,
+                "1111",
+            ),
         ] {
             let redacted = redact_card_numbers(input);
             assert!(
@@ -1114,6 +1178,13 @@ mod tests {
                 "card number leaked in case `{label}`: {redacted}"
             );
         }
+
+        // Prefix-embedded card immediately followed by a second formatted card:
+        // both cards must be redacted while preserving `ref99`.
+        assert_eq!(
+            redact_card_numbers("ref994111111111111111 4111 1111 1111 1111"),
+            "ref99[REDACTED:card_number] [REDACTED:card_number]"
+        );
     }
 
     #[test]
@@ -1163,6 +1234,21 @@ mod tests {
                 "ordinary prose mentioning bearer is not over-redacted",
                 r#"{"note":"the bearer of this note holds no token"}"#,
                 r#"{"note":"the bearer of this note holds no token"}"#,
+            ),
+            (
+                "lowercase bearer short all-letter prose boundary kept",
+                r#"{"note":"bearer abcdefg"}"#,
+                r#"{"note":"bearer abcdefg"}"#,
+            ),
+            (
+                "lowercase bearer 8-letter token boundary redacted",
+                r#"{"auth":"bearer abcdefgh"}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+            (
+                "lowercase bearer short alphanumeric token with digit redacted",
+                r#"{"auth":"bearer abc1"}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
             ),
         ] {
             let mut export = make_export();

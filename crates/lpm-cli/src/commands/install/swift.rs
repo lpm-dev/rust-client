@@ -364,9 +364,9 @@ impl Drop for CancelOnDrop {
                 self.cancel.cancel_and_wait()
             };
             if !finished {
-                tracing::warn!(
-                    "timed out waiting for cancelled Swift/Xcode background worker to exit before rollback"
-                );
+                let message = "Timed out waiting for cancelled Swift/Xcode background worker to exit; project may contain partial Swift scaffolding until it finishes";
+                tracing::warn!("{message}");
+                eprintln!("warning: {message}");
             }
         }
     }
