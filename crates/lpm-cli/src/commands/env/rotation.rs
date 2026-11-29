@@ -1308,7 +1308,7 @@ mod tests {
     #[test]
     fn retried_org_pull_must_preserve_the_captured_organization_identity() {
         let pulled = lpm_vault::sync::PulledOrgVault {
-            raw_json: "{}".to_owned(),
+            raw_json: zeroize::Zeroizing::new("{}".to_owned()),
             version: 1,
             content_key_version: 1,
             principal_id: "00000000-0000-4000-8000-000000000002".to_owned(),

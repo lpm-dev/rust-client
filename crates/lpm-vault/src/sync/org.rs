@@ -26,8 +26,8 @@ const fn is_false(value: &bool) -> bool {
 /// Decrypted organization env payload and its remote concurrency epochs.
 #[derive(Debug)]
 pub struct PulledOrgVault {
-    /// Complete decrypted JSON payload.
-    pub raw_json: String,
+    /// Complete decrypted JSON payload (zeroized on drop).
+    pub raw_json: zeroize::Zeroizing<String>,
     /// Ciphertext version used for compare-and-swap writes.
     pub version: i32,
     /// Version of the organization content key that encrypted the payload.
@@ -43,7 +43,7 @@ struct AuthenticatedOrgVaultKey {
     content_key_version: i32,
     principal_id: String,
     caller_user_id: String,
-    content_key: [u8; 32],
+    content_key: zeroize::Zeroizing<[u8; 32]>,
 }
 
 /// Inputs for one organization env project write.
@@ -250,7 +250,7 @@ async fn pull_org_with_content_key(
         current.version,
         current.crypto_version,
     )?;
-    let json = String::from_utf8(plaintext).map_err(|e| format!("utf8 error: {e}"))?;
+    let json = crate::zeroizing_text(plaintext).map_err(|e| format!("utf8 error: {e}"))?;
 
     Ok(PulledOrgVault {
         raw_json: json,
@@ -269,8 +269,8 @@ pub async fn prepare_org_ci_escrow(
     vault_id: &str,
     expected_principal_id: &str,
 ) -> Result<super::ci::OrganizationCiEscrow, SyncError> {
-    use elliptic_curve::zeroize::{Zeroize, Zeroizing};
-    let mut current = fetch_org_with_content_key(
+    use elliptic_curve::zeroize::Zeroizing;
+    let current = fetch_org_with_content_key(
         sync_http_client()?,
         registry_url,
         auth_token,
@@ -299,10 +299,9 @@ pub async fn prepare_org_ci_escrow(
             caller_user_id: current.caller_user_id,
             version: current.version,
             content_key_version: current.content_key_version,
-            content_key_hex: Zeroizing::new(hex::encode(current.content_key)),
+            content_key_hex: Zeroizing::new(hex::encode(*current.content_key)),
         }
     });
-    current.content_key.zeroize();
     result.map_err(SyncError::from)
 }
 
@@ -422,7 +421,7 @@ async fn fetch_org_with_content_key(
         content_key_version,
         principal_id,
         caller_user_id,
-        content_key,
+        content_key: zeroize::Zeroizing::new(content_key),
     })
 }
 
@@ -618,7 +617,7 @@ async fn push_org_with_member_access(
     } else {
         1
     };
-    let aes_key = crypto::generate_aes_key();
+    let aes_key = zeroize::Zeroizing::new(crypto::generate_aes_key());
     let wrapped_keys = wrap_keys_for_members(&aes_key, &recipients)?;
 
     for attempt in 0..attempt_limit {
@@ -782,11 +781,18 @@ async fn post_org_update(
     })
 }
 
+const PARALLEL_RECIPIENT_WRAP_THRESHOLD: usize = 64;
+
 fn wrap_keys_for_members<'recipient>(
     aes_key: &[u8; 32],
     recipients: &'recipient [PreparedRecipient],
 ) -> Result<Vec<WrappedMemberKey<'recipient>>, String> {
-    let mut wrapped_keys = Vec::with_capacity(recipients.len());
+    if recipients.is_empty() {
+        return Err(format!(
+            "no org members have valid public keys. {}",
+            super::recipient_set::REGISTER_MEMBER_KEY_HINT
+        ));
+    }
 
     tracing::warn!(
         target: "lpm_vault::sync",
@@ -795,23 +801,46 @@ fn wrap_keys_for_members<'recipient>(
         recipients.len()
     );
 
-    for recipient in recipients {
-        let wrapped = crypto::wrap_key_for_recipient(aes_key, &recipient.public_key)?;
-        wrapped_keys.push(WrappedMemberKey {
-            user_id: &recipient.binding.user_id,
-            wrapped_key: wrapped,
-            public_key_version: recipient.binding.public_key_version,
-            public_key_fingerprint: &recipient.binding.public_key_fingerprint,
+    let wrap_slice = |slice: &'recipient [PreparedRecipient]| -> Result<Vec<WrappedMemberKey<'recipient>>, String> {
+        let mut out = Vec::with_capacity(slice.len());
+        for recipient in slice {
+            let wrapped = crypto::wrap_key_for_recipient(aes_key, &recipient.public_key)?;
+            out.push(WrappedMemberKey {
+                user_id: &recipient.binding.user_id,
+                wrapped_key: wrapped,
+                public_key_version: recipient.binding.public_key_version,
+                public_key_fingerprint: &recipient.binding.public_key_fingerprint,
+            });
+        }
+        Ok(out)
+    };
+
+    let worker_count = lpm_common::resources::effective_cpu_count().clamp(1, 8);
+    if recipients.len() < PARALLEL_RECIPIENT_WRAP_THRESHOLD || worker_count <= 1 {
+        return wrap_slice(recipients);
+    }
+
+    let chunk_size = recipients.len().div_ceil(worker_count);
+    let chunk_results: Vec<Result<Vec<WrappedMemberKey<'recipient>>, String>> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for chunk in recipients.chunks(chunk_size) {
+                handles.push(scope.spawn(move || wrap_slice(chunk)));
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("org member key wrapping worker panicked".into()))
+                })
+                .collect()
         });
-    }
 
-    if wrapped_keys.is_empty() {
-        return Err(format!(
-            "no org members have valid public keys. {}",
-            super::recipient_set::REGISTER_MEMBER_KEY_HINT
-        ));
+    let mut wrapped_keys = Vec::with_capacity(recipients.len());
+    for chunk in chunk_results {
+        wrapped_keys.extend(chunk?);
     }
-
     Ok(wrapped_keys)
 }
 #[cfg(test)]
@@ -1028,7 +1057,7 @@ mod tests {
         assert_eq!(pulled.version, 8);
         assert_eq!(pulled.content_key_version, 3);
         assert_eq!(
-            pulled.raw_json,
+            pulled.raw_json.as_str(),
             r#"{"environments":{"default":{"TOKEN":"secret"}}}"#
         );
     }
@@ -1076,7 +1105,7 @@ mod tests {
         .await
         .expect("signed caller identity must select its scoped sharing key");
 
-        assert_eq!(pulled.raw_json, r#"{"TOKEN":"secret"}"#);
+        assert_eq!(pulled.raw_json.as_str(), r#"{"TOKEN":"secret"}"#);
         assert_eq!(pulled.caller_user_id, "organization-test-caller");
     }
 
@@ -2409,5 +2438,38 @@ mod tests {
             !second_ids.contains("user-a"),
             "stale recipients from prior shares must not remain in a new wrapped-key set"
         );
+    }
+
+    #[test]
+    fn wrap_keys_for_members_parallel_fanout_preserves_order_and_decrypts_for_every_recipient() {
+        let aes_key = crypto::generate_aes_key();
+        let count = 72usize;
+        let mut private_keys = Vec::with_capacity(count);
+        let mut members = Vec::with_capacity(count);
+        for index in 0..count {
+            let (private_key, public_key) = crypto::generate_x25519_keypair();
+            private_keys.push(private_key);
+            members.push(registered_member(
+                &format!("member-{index:03}"),
+                "developer",
+                public_key,
+                (index as i32) + 1,
+            ));
+        }
+
+        let member_refs: Vec<&MemberPublicKey> = members.iter().collect();
+        let recipients =
+            prepare_recipients(&member_refs).expect("72 recipients should prepare cleanly");
+        let wrapped = wrap_keys_for_members(&aes_key, &recipients)
+            .expect("parallel wrap_keys_for_members should succeed");
+
+        assert_eq!(wrapped.len(), count);
+        for (index, item) in wrapped.iter().enumerate() {
+            assert_eq!(item.user_id, format!("member-{index:03}"));
+            assert_eq!(item.public_key_version, (index as i32) + 1);
+            let unwrapped = crypto::unwrap_key_from_sender(&item.wrapped_key, &private_keys[index])
+                .expect("every recipient must unwrap the exact AES content key");
+            assert_eq!(unwrapped, aes_key);
+        }
     }
 }

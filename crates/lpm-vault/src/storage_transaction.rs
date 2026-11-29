@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
 use cap_std::ambient_authority;
@@ -9,6 +10,14 @@ use cap_std::fs::{Dir, OpenOptions};
 use lpm_common::macos_acl;
 
 const TRANSACTION_LOCK_NAME: &str = ".vault-keychain.lock";
+
+#[cfg(target_os = "macos")]
+fn clear_extended_acl_if_present(handle: impl std::os::fd::AsFd) -> std::io::Result<()> {
+    if macos_acl::has_extended_acl(&handle)? {
+        macos_acl::clear_extended_acl(handle)?;
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 thread_local! {
@@ -41,14 +50,21 @@ thread_local! {
     pub(crate) static FAIL_DIRECTORY_SYNC_OF: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
+struct HomePrivacyCheck {
+    directory: Arc<Dir>,
+    display: PathBuf,
+    /// Lazily evaluated on write paths (`refuse_if_exposed`) so read-only vault
+    /// transactions skip volume privacy (`fstatfs`) syscalls.
+    unprotected: OnceLock<Option<Arc<str>>>,
+}
+
 pub(crate) struct VaultStorageDirectory {
-    directory: Dir,
+    directory: Arc<Dir>,
     display: PathBuf,
     /// Why git could commit what is written here, which refuses writes.
-    exposed: Option<std::sync::Arc<str>>,
-    /// Why anyone using the computer could read what is written here, which
-    /// refuses writes.
-    unprotected: Option<std::sync::Arc<str>>,
+    exposed: Option<Arc<str>>,
+    /// Lazy privacy check against the LPM home directory, shared with child dirs.
+    home_privacy: Arc<HomePrivacyCheck>,
 }
 
 impl VaultStorageDirectory {
@@ -76,23 +92,34 @@ impl VaultStorageDirectory {
                 parent_path.display()
             )
         })?;
-        let mut home = Self::open_or_create_child(&parent, parent_path, name)?;
-        home.exposed = lpm_common::keep_lpm_home_ignored_in(&home.directory, &home.display)
+        let (directory, display) = Self::open_or_create_dir_handle(&parent, parent_path, name)?;
+        let directory = Arc::new(directory);
+        let exposed = lpm_common::keep_lpm_home_ignored_in(&directory, &display)
             .err()
-            .map(std::sync::Arc::from);
-        home.unprotected = lpm_common::keep_lpm_home_private_in(&home.directory, &home.display)
-            .err()
-            .map(std::sync::Arc::from);
-        Ok(home)
+            .map(Arc::from);
+        let home_privacy = Arc::new(HomePrivacyCheck {
+            directory: Arc::clone(&directory),
+            display: display.clone(),
+            unprotected: OnceLock::new(),
+        });
+        Ok(Self {
+            directory,
+            display,
+            exposed,
+            home_privacy,
+        })
     }
 
     pub(crate) fn open_or_create_directory(&self, name: &str) -> Result<Self, String> {
         validate_name(OsStr::new(name))?;
-        let mut child =
-            Self::open_or_create_child(&self.directory, &self.display, OsStr::new(name))?;
-        child.exposed.clone_from(&self.exposed);
-        child.unprotected.clone_from(&self.unprotected);
-        Ok(child)
+        let (directory, display) =
+            Self::open_or_create_dir_handle(&self.directory, &self.display, OsStr::new(name))?;
+        Ok(Self {
+            directory: Arc::new(directory),
+            display,
+            exposed: self.exposed.clone(),
+            home_privacy: Arc::clone(&self.home_privacy),
+        })
     }
 
     fn refuse_if_exposed(&self) -> Result<(), String> {
@@ -101,7 +128,15 @@ impl VaultStorageDirectory {
                 "{reason}, so git could commit the local env secrets saved there; point LPM_HOME at a directory of its own"
             ));
         }
-        match &self.unprotected {
+        let unprotected = self.home_privacy.unprotected.get_or_init(|| {
+            lpm_common::keep_lpm_home_private_in(
+                &self.home_privacy.directory,
+                &self.home_privacy.display,
+            )
+            .err()
+            .map(Arc::from)
+        });
+        match unprotected {
             Some(reason) => Err(format!(
                 "{reason}, so LPM won't save local env secrets there; point LPM_HOME at a folder on an NTFS drive"
             )),
@@ -109,11 +144,11 @@ impl VaultStorageDirectory {
         }
     }
 
-    fn open_or_create_child(
+    fn open_or_create_dir_handle(
         parent: &Dir,
         parent_display: &Path,
         name: &OsStr,
-    ) -> Result<Self, String> {
+    ) -> Result<(Dir, PathBuf), String> {
         validate_name(name)?;
         let display = parent_display.join(name);
         let directory = match parent.open_dir_nofollow(name) {
@@ -173,26 +208,23 @@ impl VaultStorageDirectory {
                 ));
             }
             #[cfg(target_os = "macos")]
-            macos_acl::clear_extended_acl(&directory).map_err(|error| {
+            clear_extended_acl_if_present(&directory).map_err(|error| {
                 format!(
                     "failed to remove extended access control from {}: {error}",
                     display.display()
                 )
             })?;
-            directory
-                .set_permissions(".", Permissions::from_mode(0o700))
-                .map_err(|error| format!("failed to secure {}: {error}", display.display()))?;
+            if metadata.permissions().mode() & 0o7777 != 0o700 {
+                directory
+                    .set_permissions(".", Permissions::from_mode(0o700))
+                    .map_err(|error| format!("failed to secure {}: {error}", display.display()))?;
+            }
         }
         #[cfg(windows)]
         windows_security::protect_directory(&directory)
             .map_err(|error| format!("failed to secure {}: {error}", display.display()))?;
 
-        Ok(Self {
-            directory,
-            display,
-            exposed: None,
-            unprotected: None,
-        })
+        Ok((directory, display))
     }
 
     fn open_lock(&self, name: &str, label: &str) -> Result<std::fs::File, String> {
@@ -239,13 +271,17 @@ impl VaultStorageDirectory {
                 }
             }
         };
-        self.validate_regular_file(&file, name, true)?;
+        let metadata = self.validate_regular_file(&file, name, true)?;
         #[cfg(unix)]
         {
             use cap_std::fs::{Permissions, PermissionsExt as _};
-            file.set_permissions(Permissions::from_mode(0o600))
-                .map_err(|error| format!("failed to secure {label}: {error}"))?;
+            if metadata.permissions().mode() & 0o7777 != 0o600 {
+                file.set_permissions(Permissions::from_mode(0o600))
+                    .map_err(|error| format!("failed to secure {label}: {error}"))?;
+            }
         }
+        #[cfg(not(unix))]
+        let _ = metadata;
         let file = file.into_std();
         self.validate_lock_path(&file, name, label)?;
         Ok(file)
@@ -458,7 +494,7 @@ impl VaultStorageDirectory {
                 {
                     use cap_std::fs::{Permissions, PermissionsExt as _};
                     #[cfg(target_os = "macos")]
-                    macos_acl::clear_extended_acl(&*file)?;
+                    clear_extended_acl_if_present(&*file)?;
                     file.set_permissions(Permissions::from_mode(0o600))?;
                 }
                 file.write_all(contents)?;
@@ -499,7 +535,7 @@ impl VaultStorageDirectory {
                 {
                     use cap_std::fs::{Permissions, PermissionsExt as _};
                     #[cfg(target_os = "macos")]
-                    macos_acl::clear_extended_acl(&*file)?;
+                    clear_extended_acl_if_present(&*file)?;
                     file.set_permissions(Permissions::from_mode(0o600))?;
                 }
                 file.write_all(contents)?;
@@ -730,9 +766,9 @@ impl VaultStorageDirectory {
             Err(error) => return Err(format!("failed to create {label}: {error}")),
         };
         #[cfg(target_os = "macos")]
-        macos_acl::clear_extended_acl(&file)
+        clear_extended_acl_if_present(&file)
             .map_err(|error| format!("failed to secure {label}: {error}"))?;
-        self.validate_regular_file(&file, OsStr::new(name), true)?;
+        let _ = self.validate_regular_file(&file, OsStr::new(name), true)?;
         if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
             let _ = self.directory.remove_file(name);
             return Err(format!("failed to initialize {label}: {error}"));
@@ -819,7 +855,7 @@ impl VaultStorageDirectory {
         file: &cap_std::fs::File,
         name: &OsStr,
         owner_only: bool,
-    ) -> Result<(), String> {
+    ) -> Result<cap_std::fs::Metadata, String> {
         let metadata = file.metadata().map_err(|error| {
             format!(
                 "failed to inspect protected file {}: {error}",
@@ -868,14 +904,18 @@ impl VaultStorageDirectory {
                 )
             })?;
         }
-        Ok(())
+        Ok(metadata)
     }
 }
 
 pub(crate) fn with_vault_transaction<T>(
     operation: impl FnOnce(&VaultStorageDirectory) -> Result<T, String>,
 ) -> Result<T, String> {
-    with_vault_transaction_before_lock(|| Ok(()), operation)
+    with_directory_transaction(
+        VaultStorageDirectory::open_lpm()?,
+        None::<fn() -> Result<(), String>>,
+        operation,
+    )
 }
 
 /// [`with_vault_transaction`] for the LPM home at `root`, for acceptance
@@ -887,40 +927,43 @@ pub(crate) fn with_vault_transaction_at<T>(
 ) -> Result<T, String> {
     with_directory_transaction(
         VaultStorageDirectory::open_root(root)?,
-        || Ok(()),
+        None::<fn() -> Result<(), String>>,
         operation,
     )
 }
 
+#[cfg(test)]
 fn with_vault_transaction_before_lock<T>(
     before_lock: impl FnOnce() -> Result<(), String>,
     operation: impl FnOnce(&VaultStorageDirectory) -> Result<T, String>,
 ) -> Result<T, String> {
-    with_directory_transaction(VaultStorageDirectory::open_lpm()?, before_lock, operation)
+    with_directory_transaction(
+        VaultStorageDirectory::open_lpm()?,
+        Some(before_lock),
+        operation,
+    )
 }
 
 fn with_directory_transaction<T>(
     directory: VaultStorageDirectory,
-    before_lock: impl FnOnce() -> Result<(), String>,
+    before_lock: Option<impl FnOnce() -> Result<(), String>>,
     operation: impl FnOnce(&VaultStorageDirectory) -> Result<T, String>,
 ) -> Result<T, String> {
+    // `open_lock` already validates the lock path once before locking.
     let lock_file = directory.open_lock(TRANSACTION_LOCK_NAME, "vault transaction lock")?;
     let verification_file = lock_file
         .try_clone()
         .map_err(|error| format!("failed to duplicate vault transaction lock: {error}"))?;
     directory.validate_directory_path()?;
-    directory.validate_lock_path(
-        &verification_file,
-        OsStr::new(TRANSACTION_LOCK_NAME),
-        "vault transaction lock",
-    )?;
-    before_lock()?;
-    directory.validate_directory_path()?;
-    directory.validate_lock_path(
-        &verification_file,
-        OsStr::new(TRANSACTION_LOCK_NAME),
-        "vault transaction lock",
-    )?;
+    if let Some(before_lock) = before_lock {
+        before_lock()?;
+        directory.validate_directory_path()?;
+        directory.validate_lock_path(
+            &verification_file,
+            OsStr::new(TRANSACTION_LOCK_NAME),
+            "vault transaction lock",
+        )?;
+    }
     let _lock = lpm_common::acquire_single_file_exclusive_lock_from_file(lock_file)
         .map_err(|error| format!("failed to acquire vault transaction lock: {error}"))?;
     directory.validate_directory_path()?;

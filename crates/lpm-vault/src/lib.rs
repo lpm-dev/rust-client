@@ -398,6 +398,35 @@ fn with_project_vault_transaction<T>(
     })
 }
 
+fn with_linked_project_vault_transaction<T>(
+    project_dir: &Path,
+    vault_id: &str,
+    operation: impl FnOnce(&storage_transaction::VaultStorageDirectory) -> Result<T, String>,
+) -> Result<T, String> {
+    let needs_link_check = !is_listed(vault_id, &links::link_folder_path(project_dir));
+    #[cfg(debug_assertions)]
+    if needs_link_check {
+        record_transaction_for_test("link check");
+    }
+    let mut newly_listed = None;
+    let result = storage_transaction::with_vault_transaction(|directory| {
+        if needs_link_check {
+            newly_listed = links::require(directory, project_dir, vault_id)?;
+        }
+        #[cfg(debug_assertions)]
+        record_vault_transaction_for_test();
+        #[cfg(target_os = "macos")]
+        if !force_file_vault_backend() {
+            keychain::recover_project_transaction_unlocked()?;
+        }
+        operation(directory)
+    });
+    if let Some(folder) = newly_listed {
+        remember_listed(vault_id, folder);
+    }
+    result
+}
+
 pub use links::{FolderLink, UnlinkedFolder};
 
 /// Folders this process found named in a vault's link list. A command's
@@ -743,12 +772,13 @@ pub fn try_get_all(project_dir: &Path) -> Result<HashMap<String, String>, String
 pub fn try_get_all_environments(
     project_dir: &Path,
 ) -> Result<HashMap<String, HashMap<String, String>>, String> {
-    let vault_id = match linked_vault_id(project_dir)? {
-        Some(id) => id,
-        None => return Ok(HashMap::new()),
+    let Some(vault_id) = vault_id::read_vault_id(project_dir) else {
+        return Ok(HashMap::new());
     };
-
-    try_get_all_environments_for_vault_id(&vault_id)
+    validate_explicit_vault_id(&vault_id)?;
+    with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
+        Ok(read_all_environments_unlocked(directory, &vault_id)?.unwrap_or_default())
+    })
 }
 
 pub fn try_get_all_environments_for_vault_id(
@@ -768,11 +798,50 @@ pub fn try_get_run_environment(
     project_dir: &Path,
     env: Option<&str>,
 ) -> Result<RunEnvironment, String> {
-    let Some(vault_id) = linked_vault_id(project_dir)? else {
+    let vault_id = vault_id::read_vault_id(project_dir);
+    try_get_run_environment_for_project_vault(project_dir, vault_id.as_deref(), env)
+}
+
+/// [`try_get_run_environment`] when the caller already read `vault_id` from
+/// `project_dir`'s `lpm.json`, avoiding a duplicate manifest read while still
+/// enforcing the folder link check in the same vault transaction.
+pub fn try_get_run_environment_for_project_vault(
+    project_dir: &Path,
+    vault_id: Option<&str>,
+    env: Option<&str>,
+) -> Result<RunEnvironment, String> {
+    let Some(vault_id) = vault_id else {
         override_marker::report_no_project(project_dir)?;
         return Ok(RunEnvironment::default());
     };
-    try_get_run_environment_for_vault_id(&vault_id, env)
+    if !vault_id::is_safe_vault_id(vault_id) {
+        tracing::warn!(
+            vault_id = %vault_id,
+            "lpm.json vault id contains path-traversal or non-portable characters; ignoring",
+        );
+        override_marker::report_no_project(project_dir)?;
+        return Ok(RunEnvironment::default());
+    }
+    let (environment, default_fallback) = match env {
+        Some(env) => (env, true),
+        None => (lpm_env::DEFAULT_ENVIRONMENT, false),
+    };
+    let read = with_linked_project_vault_transaction(project_dir, vault_id, |directory| {
+        let (values, overrides, overrides_identity) =
+            read_run_environment_unlocked(directory, vault_id, environment, default_fallback)?;
+        Ok(RunEnvironment {
+            values: values.unwrap_or_default(),
+            overrides,
+            overrides_identity,
+        })
+    })?;
+    override_marker::report_access_with(|| override_marker::Access::Environment {
+        vault_id,
+        environment,
+        values: (!read.values.is_empty()).then(|| ValuesIdentity::of(&read.values)),
+        overrides: read.overrides_identity,
+    })?;
+    Ok(read)
 }
 
 /// [`try_get_run_environment`] for an explicit vault ID.
@@ -859,11 +928,24 @@ pub fn run_environment_names<'a>(
 
 /// [`AllRunEnvironments`] for the project's vault; empty when it has none.
 pub fn try_get_all_run_environments(project_dir: &Path) -> Result<AllRunEnvironments, String> {
-    let Some(vault_id) = linked_vault_id(project_dir)? else {
+    let Some(vault_id) = vault_id::read_vault_id(project_dir) else {
         override_marker::report_no_project(project_dir)?;
         return Ok(AllRunEnvironments::default());
     };
-    try_get_all_run_environments_for_vault_id(&vault_id)
+    validate_explicit_vault_id(&vault_id)?;
+    let (values, overrides, overrides_identity) =
+        with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
+            read_all_run_environments_unlocked(directory, &vault_id)
+        })?;
+    override_marker::report_access(override_marker::Access::Environments {
+        vault_id: &vault_id,
+        overrides: overrides_identity.is_some(),
+    })?;
+    Ok(AllRunEnvironments {
+        values: values.unwrap_or_default(),
+        overrides: overrides.into_iter().collect(),
+        overrides_identity,
+    })
 }
 
 /// Every environment's values and personal overrides, read together in one
@@ -4740,5 +4822,39 @@ KEY3=no-quotes"#;
         };
         println!("{case}:{checksum}");
         std::hint::black_box(checksum);
+    }
+
+    #[test]
+    fn try_get_run_environment_for_project_vault_matches_manifest_lookup_and_rejects_unsafe_ids() {
+        with_forced_file_vault_backend(|| {
+            let project = tempfile::tempdir().expect("create project tempdir");
+            set_env(project.path(), "default", &[("API_KEY", "secret-123")])
+                .expect("seed project vault");
+            let vault_id = vault_id::read_vault_id(project.path()).expect("manifest vault id");
+
+            // Drop the process-local link cache so the fused transaction exercises link verification.
+            forget_listed(&vault_id);
+            let via_direct =
+                try_get_run_environment_for_project_vault(project.path(), Some(&vault_id), None)
+                    .expect("direct project vault read should succeed");
+            assert_eq!(
+                via_direct.values.get("API_KEY").map(String::as_str),
+                Some("secret-123")
+            );
+
+            let via_manifest =
+                try_get_run_environment(project.path(), None).expect("manifest lookup");
+            assert_eq!(via_direct, via_manifest);
+
+            let unsafe_result =
+                try_get_run_environment_for_project_vault(project.path(), Some("../escape"), None)
+                    .expect("unsafe vault ids should be ignored like read_vault_id");
+            assert!(unsafe_result.values.is_empty());
+
+            let empty_result =
+                try_get_run_environment_for_project_vault(project.path(), None, None)
+                    .expect("missing vault id should return default environment");
+            assert!(empty_result.values.is_empty());
+        });
     }
 }

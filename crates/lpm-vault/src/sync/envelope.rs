@@ -5,7 +5,8 @@ use crate::crypto::personal::PersonalKeyEnvelope;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::TryRng;
 use serde::de::{MapAccess, SeqAccess, Visitor};
-use serde_json::map::Entry;
+use std::borrow::Cow;
+use std::collections::HashSet;
 
 pub(super) const REQUEST_NONCE_HEADER: &str = "X-LPM-Vault-Request-Nonce";
 
@@ -84,7 +85,7 @@ impl AuthenticatedSyncResponse {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WireEnvelope {
+struct WireEnvelope<'a> {
     #[serde(default)]
     warnings: Vec<SyncWarning>,
     envelope_version: i32,
@@ -92,7 +93,8 @@ struct WireEnvelope {
     outcome: String,
     request_nonce: String,
     binding: WireBinding,
-    data: StrictValue,
+    #[serde(borrow)]
+    data: &'a serde_json::value::RawValue,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -127,105 +129,132 @@ enum WireBinding {
     },
 }
 
-#[derive(Debug)]
-struct StrictValue(serde_json::Value);
+/// Zero-DOM streaming JSON validator that rejects duplicate object keys at
+/// every nesting depth without allocating a `serde_json::Value` tree or
+/// cloning multi-megabyte string fields.
+struct RejectDuplicateKeys;
 
-impl<'de> serde::Deserialize<'de> for StrictValue {
+struct BorrowedJsonKey<'de>(Cow<'de, str>);
+
+impl<'de> serde::Deserialize<'de> for BorrowedJsonKey<'de> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_any(StrictValueVisitor)
+        struct KeyVisitor;
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = BorrowedJsonKey<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+
+            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+                Ok(BorrowedJsonKey(Cow::Borrowed(value)))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedJsonKey(Cow::Owned(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(BorrowedJsonKey(Cow::Owned(value)))
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
     }
 }
 
-struct StrictValueVisitor;
+impl<'de> serde::Deserialize<'de> for RejectDuplicateKeys {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(RejectDuplicateKeysVisitor)
+    }
+}
 
-impl<'de> Visitor<'de> for StrictValueVisitor {
-    type Value = StrictValue;
+struct RejectDuplicateKeysVisitor;
+
+impl<'de> Visitor<'de> for RejectDuplicateKeysVisitor {
+    type Value = RejectDuplicateKeys;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("a JSON value without duplicate object keys")
     }
 
-    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-        Ok(StrictValue(value.into()))
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(RejectDuplicateKeys)
     }
 
-    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-        Ok(StrictValue(value.into()))
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(RejectDuplicateKeys)
     }
 
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-        Ok(StrictValue(value.into()))
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(RejectDuplicateKeys)
     }
 
     fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
     where
         E: serde::de::Error,
     {
-        serde_json::Number::from_f64(value)
-            .map(serde_json::Value::Number)
-            .map(StrictValue)
-            .ok_or_else(|| E::custom("non-finite JSON number"))
+        if value.is_finite() {
+            Ok(RejectDuplicateKeys)
+        } else {
+            Err(E::custom("non-finite JSON number"))
+        }
     }
 
-    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        Ok(StrictValue(value.to_owned().into()))
+    fn visit_borrowed_str<E>(self, _: &'de str) -> Result<Self::Value, E> {
+        Ok(RejectDuplicateKeys)
     }
 
-    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-        Ok(StrictValue(value.into()))
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(RejectDuplicateKeys)
+    }
+
+    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+        Ok(RejectDuplicateKeys)
     }
 
     fn visit_none<E>(self) -> Result<Self::Value, E> {
-        Ok(StrictValue(serde_json::Value::Null))
+        Ok(RejectDuplicateKeys)
     }
 
     fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(StrictValue(serde_json::Value::Null))
+        Ok(RejectDuplicateKeys)
     }
 
     fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        <StrictValue as serde::Deserialize>::deserialize(deserializer)
+        <RejectDuplicateKeys as serde::Deserialize<'de>>::deserialize(deserializer)
     }
 
     fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
     where
         A: SeqAccess<'de>,
     {
-        let mut values = Vec::with_capacity(sequence.size_hint().unwrap_or(0));
-        while let Some(value) = sequence.next_element::<StrictValue>()? {
-            values.push(value.0);
-        }
-        Ok(StrictValue(values.into()))
+        while sequence.next_element::<RejectDuplicateKeys>()?.is_some() {}
+        Ok(RejectDuplicateKeys)
     }
 
     fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
     where
         A: MapAccess<'de>,
     {
-        let mut values = serde_json::Map::with_capacity(map.size_hint().unwrap_or(0));
-        while let Some(key) = map.next_key::<String>()? {
-            match values.entry(key) {
-                Entry::Vacant(entry) => {
-                    entry.insert(map.next_value::<StrictValue>()?.0);
-                }
-                Entry::Occupied(entry) => {
-                    return Err(serde::de::Error::custom(format!(
-                        "duplicate JSON object key {}",
-                        entry.key()
-                    )));
-                }
+        let mut seen: HashSet<Cow<'de, str>> = HashSet::with_capacity(map.size_hint().unwrap_or(0));
+        while let Some(BorrowedJsonKey(key)) = map.next_key::<BorrowedJsonKey<'de>>()? {
+            if let Some(existing) = seen.replace(key) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON object key {existing}"
+                )));
             }
+            let _ = map.next_value::<RejectDuplicateKeys>()?;
         }
-        Ok(StrictValue(values.into()))
+        Ok(RejectDuplicateKeys)
     }
 }
 
@@ -418,6 +447,7 @@ struct MemberInventoryData {
 struct WireMemberKey {
     user_id: String,
     role: String,
+    #[serde(default)]
     sharing_key: OptionalField<WireSharingKey>,
 }
 
@@ -555,8 +585,14 @@ pub(super) fn parse_member_inventory_response(
         return Err("organization member-key envelope is bound to a different organization".into());
     }
 
-    validate_member_inventory_field_presence(&envelope.data)?;
     let data: MemberInventoryData = parse_data(envelope.data)?;
+    if data
+        .members
+        .iter()
+        .any(|member| matches!(member.sharing_key, OptionalField::Absent))
+    {
+        return Err("organization member-key inventory omitted sharingKey".into());
+    }
     if data.members.len() > MAX_ORGANIZATION_MEMBERS {
         return Err(
             "organization member-key inventory contains too many members; member limit is 10000"
@@ -644,12 +680,14 @@ fn validate_rejected_member_inventory_binding(
     Ok(())
 }
 
-fn parse_wire_envelope(
-    body: &[u8],
+fn parse_wire_envelope<'a>(
+    body: &'a [u8],
     expected_operation: &str,
     expected_request_nonce: &str,
-) -> Result<WireEnvelope, String> {
-    let envelope: WireEnvelope =
+) -> Result<WireEnvelope<'a>, String> {
+    let _: RejectDuplicateKeys =
+        serde_json::from_slice(body).map_err(|error| format!("response parse error: {error}"))?;
+    let envelope: WireEnvelope<'a> =
         serde_json::from_slice(body).map_err(|error| format!("response parse error: {error}"))?;
     if envelope.envelope_version != ENVELOPE_VERSION {
         return Err("authenticated response envelope version is missing or unsupported".into());
@@ -1127,29 +1165,15 @@ fn validate_vault_payload(
     }
 }
 
-fn parse_data<T>(data: StrictValue) -> Result<T, String>
+fn parse_data<T>(data: &serde_json::value::RawValue) -> Result<T, String>
 where
     T: serde::de::DeserializeOwned,
 {
-    serde_json::from_value(data.0)
+    serde_json::from_str(data.get())
         .map_err(|error| format!("authenticated sync envelope data is invalid: {error}"))
 }
 
-fn validate_member_inventory_field_presence(data: &StrictValue) -> Result<(), String> {
-    let Some(members) = data.0.get("members").and_then(serde_json::Value::as_array) else {
-        return Ok(());
-    };
-    if members.iter().any(|member| {
-        member
-            .as_object()
-            .is_some_and(|fields| !fields.contains_key("sharingKey"))
-    }) {
-        return Err("organization member-key inventory omitted sharingKey".into());
-    }
-    Ok(())
-}
-
-fn parse_empty_data(data: StrictValue) -> Result<(), String> {
+fn parse_empty_data(data: &serde_json::value::RawValue) -> Result<(), String> {
     let _: EmptyData = parse_data(data)?;
     Ok(())
 }
@@ -1755,5 +1779,29 @@ mod tests {
 
             assert!(error.contains(expected_error), "{error}");
         }
+    }
+
+    #[test]
+    fn reject_duplicate_keys_catches_top_level_nested_array_and_escaped_duplicates() {
+        for raw in [
+            r#"{"a":1,"a":2}"#,
+            r#"{"outer":{"inner":1,"inner":2}}"#,
+            r#"{"items":[{"k":1,"k":2}]}"#,
+            r#"{"ab":1,"a\u0062":2}"#,
+        ] {
+            let error = serde_json::from_slice::<RejectDuplicateKeys>(raw.as_bytes())
+                .err()
+                .expect("duplicate object keys must be rejected without DOM parsing");
+            let message = error.to_string();
+            assert!(
+                message.contains("duplicate JSON object key"),
+                "expected duplicate key error for {raw}, got: {message}"
+            );
+        }
+
+        // Valid JSON with repeated keys in distinct sibling objects is accepted.
+        let valid = r#"{"items":[{"k":1},{"k":2}],"nested":{"k":3}}"#;
+        serde_json::from_slice::<RejectDuplicateKeys>(valid.as_bytes())
+            .expect("distinct sibling objects may reuse the same key name");
     }
 }
