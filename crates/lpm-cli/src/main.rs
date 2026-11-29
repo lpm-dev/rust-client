@@ -32,6 +32,7 @@ pub mod install_state;
 pub mod install_ui;
 pub mod intelligence;
 mod json_contract;
+mod json_stream;
 mod linker_config;
 mod live_region;
 mod lpm_config;

@@ -6,14 +6,19 @@
 //!   code resolve to installed packages. Catch missing deps before runtime.
 //! - **Quality/security warnings**: Surface registry-side analysis during install.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 #[cfg(unix)]
 use cap_fs_ext::OpenOptionsExt as _;
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
 use cap_std::fs::{Dir, OpenOptions};
+use dashmap::DashMap;
+use futures::stream::{self, StreamExt};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     CallExpression, Expression, ImportExpression, TSImportEqualsDeclaration, TSImportType,
@@ -26,6 +31,7 @@ use oxc_ast_visit::walk::{
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
+use rayon::prelude::*;
 
 // ─── Source Scanner ────────────────────────────────────────────────
 
@@ -35,7 +41,7 @@ pub struct SourceImport {
     /// The import specifier (e.g., "react", "@types/node", "./utils")
     pub specifier: String,
     /// The file that contains this import
-    pub file: PathBuf,
+    pub file: Arc<Path>,
     /// Line number (1-based)
     pub line: usize,
     /// The package name extracted from the specifier (bare specifier only)
@@ -72,6 +78,30 @@ const SOURCE_SCAN_MAX_DEPTH: usize = 64;
 const SOURCE_SCAN_MAX_IMPORTS: usize = 100_000;
 const SOURCE_SCAN_MAX_ENTRIES: usize = 100_000;
 
+const SOURCE_SCAN_PARALLEL_THRESHOLD: usize = 8;
+const SOURCE_SCAN_BATCH_MAX_FILES: usize = 256;
+const SOURCE_SCAN_BATCH_MAX_DIRS: usize = 32;
+const SOURCE_SCAN_BATCH_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const SOURCE_SCAN_MAX_WORKERS: usize = 8;
+const INSTALL_QUALITY_CONCURRENCY: usize = 8;
+
+fn source_scan_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads =
+            lpm_common::resources::effective_cpu_count().clamp(1, SOURCE_SCAN_MAX_WORKERS);
+        if threads <= 1 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("lpm-src-scan-{index}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 #[derive(Clone, Copy)]
 struct SourceScanLimits {
     max_files: usize,
@@ -102,31 +132,46 @@ pub fn scan_source_imports_checked(project_dir: &Path) -> io::Result<Vec<SourceI
 }
 
 /// Scan dependency usage throughout one package, including type declarations.
+/// Returns both the discovered imports and the raw `tsconfig.json` content if
+/// present so callers avoid re-reading `tsconfig.json` from disk.
 pub(crate) fn scan_dependency_imports_checked(
     project_dir: &Path,
-    skip_path: &dyn Fn(&Path, bool) -> bool,
+    skip_path: Option<SourcePathFilter<'_>>,
     entrypoints: &[String],
-) -> io::Result<Vec<SourceImport>> {
+) -> io::Result<(Vec<SourceImport>, Option<String>)> {
     scan_source_imports_with_options(
         project_dir,
         SourceScanLimits::default(),
         SourceScanOptions {
             all_sources: true,
             include_declarations: true,
-            skip_path: Some(skip_path),
+            skip_path,
             entrypoints,
+            allow_parallel: true,
         },
     )
 }
 
-type SourcePathFilter<'a> = &'a dyn Fn(&Path, bool) -> bool;
+pub(crate) type SourcePathFilter<'a> = &'a dyn Fn(&Path, bool) -> bool;
 
-#[derive(Default)]
 struct SourceScanOptions<'a> {
     all_sources: bool,
     include_declarations: bool,
     skip_path: Option<SourcePathFilter<'a>>,
     entrypoints: &'a [String],
+    allow_parallel: bool,
+}
+
+impl Default for SourceScanOptions<'_> {
+    fn default() -> Self {
+        Self {
+            all_sources: false,
+            include_declarations: false,
+            skip_path: None,
+            entrypoints: &[],
+            allow_parallel: true,
+        }
+    }
 }
 
 fn scan_source_imports_with_limits(
@@ -134,19 +179,32 @@ fn scan_source_imports_with_limits(
     limits: SourceScanLimits,
 ) -> io::Result<Vec<SourceImport>> {
     scan_source_imports_with_options(project_dir, limits, SourceScanOptions::default())
+        .map(|(imports, _)| imports)
 }
 
 fn scan_source_imports_with_options(
     project_dir: &Path,
     limits: SourceScanLimits,
     options: SourceScanOptions<'_>,
-) -> io::Result<Vec<SourceImport>> {
-    let project = Dir::open_ambient_dir(project_dir, cap_std::ambient_authority())
-        .map_err(|source| scan_io_error("open project directory", project_dir, source))?;
-    let aliases = if options.include_declarations {
-        ProjectAliases::load_checked(project_dir)?
+) -> io::Result<(Vec<SourceImport>, Option<String>)> {
+    scan_source_imports_with_options_and_hook(project_dir, limits, options, || {})
+}
+
+fn scan_source_imports_with_options_and_hook(
+    project_dir: &Path,
+    limits: SourceScanLimits,
+    options: SourceScanOptions<'_>,
+    after_project_open: impl FnOnce(),
+) -> io::Result<(Vec<SourceImport>, Option<String>)> {
+    let project = Arc::new(
+        Dir::open_ambient_dir(project_dir, cap_std::ambient_authority())
+            .map_err(|source| scan_io_error("open project directory", project_dir, source))?,
+    );
+    after_project_open();
+    let (aliases, tsconfig_text) = if options.include_declarations {
+        ProjectAliases::load_checked_with_tsconfig_in_dir(&project, project_dir)?
     } else {
-        ProjectAliases::load(project_dir)
+        (ProjectAliases::load_in_dir(&project, project_dir), None)
     };
     let mut state = SourceScanState {
         project_dir,
@@ -156,12 +214,17 @@ fn scan_source_imports_with_options(
         total_bytes: 0,
         entries: 0,
         imports: Vec::with_capacity(128),
+        pending: Vec::with_capacity(64),
+        pending_dirs: 0,
+        pending_bytes: 0,
+        batch_generation: 1,
         parser_allocator: Allocator::default(),
         options,
     };
     if state.options.all_sources {
-        scan_dir(&project, Path::new(""), true, 0, &mut state)?;
-        return Ok(state.imports);
+        scan_dir(Arc::clone(&project), Path::new(""), true, 0, &mut state)?;
+        flush_pending_files(&mut state)?;
+        return Ok((state.imports, tsconfig_text));
     }
     let mut found_source_root = false;
 
@@ -180,22 +243,37 @@ fn scan_source_imports_with_options(
         if metadata.is_symlink() || !metadata.is_dir() {
             continue;
         }
-        let directory = project.open_dir_nofollow(candidate).map_err(|source| {
+        let directory = Arc::new(project.open_dir_nofollow(candidate).map_err(|source| {
             scan_io_error(
                 "open source directory without following links",
                 &project_dir.join(candidate),
                 source,
             )
-        })?;
+        })?);
         found_source_root = true;
-        scan_dir(&directory, Path::new(candidate), false, 0, &mut state)?;
+        scan_dir(directory, Path::new(candidate), false, 0, &mut state)?;
     }
 
     if !found_source_root {
-        scan_dir(&project, Path::new(""), true, 0, &mut state)?;
+        scan_dir(project, Path::new(""), true, 0, &mut state)?;
     }
 
-    Ok(state.imports)
+    flush_pending_files(&mut state)?;
+    Ok((state.imports, tsconfig_text))
+}
+
+struct PendingSourceFile {
+    dir: Arc<Dir>,
+    file_name: OsString,
+    relative_path: PathBuf,
+    display_path: PathBuf,
+}
+
+struct ParsedSourceFile {
+    display_path: PathBuf,
+    opened_bytes: u64,
+    content_bytes: u64,
+    imports: Vec<SourceImport>,
 }
 
 struct SourceScanState<'a> {
@@ -206,6 +284,10 @@ struct SourceScanState<'a> {
     total_bytes: u64,
     entries: usize,
     imports: Vec<SourceImport>,
+    pending: Vec<PendingSourceFile>,
+    pending_dirs: usize,
+    pending_bytes: u64,
+    batch_generation: u64,
     parser_allocator: Allocator,
     options: SourceScanOptions<'a>,
 }
@@ -216,7 +298,7 @@ struct SourceScanState<'a> {
 /// not a boundary. Nested packages are opaque unless a published entrypoint
 /// explicitly points into them during dependency analysis.
 fn scan_dir(
-    directory: &Dir,
+    directory: Arc<Dir>,
     relative_dir: &Path,
     is_project_root: bool,
     depth: usize,
@@ -266,6 +348,7 @@ fn scan_dir(
     let entries = directory
         .entries()
         .map_err(|source| scan_io_error("read source directory", &display_dir, source))?;
+    let mut entry_names = Vec::new();
     for entry in entries {
         let entry = entry
             .map_err(|source| scan_io_error("read source directory entry", &display_dir, source))?;
@@ -283,11 +366,14 @@ fn scan_dir(
                 &display_dir,
             ));
         }
+        entry_names.push(entry.file_name());
+    }
+    entry_names.sort_unstable();
 
-        let name = entry.file_name();
+    let mut dir_batch_gen: Option<u64> = None;
+    for name in entry_names {
         let path = relative_dir.join(&name);
         let display_path = state.project_dir.join(&path);
-        let name_str = name.to_string_lossy();
         let metadata = directory
             .symlink_metadata(&name)
             .map_err(|source| scan_io_error("inspect source entry", &display_path, source))?;
@@ -303,6 +389,7 @@ fn scan_dir(
             continue;
         }
         if metadata.is_dir() {
+            let name_str = name.to_string_lossy();
             let published_output = matches!(name_str.as_ref(), "dist" | "build")
                 && state
                     .options
@@ -314,16 +401,24 @@ fn scan_dir(
             {
                 continue;
             }
-            let child = directory.open_dir_nofollow(&name).map_err(|source| {
+            let child = Arc::new(directory.open_dir_nofollow(&name).map_err(|source| {
                 scan_io_error(
                     "open source directory without following links",
                     &display_path,
                     source,
                 )
-            })?;
-            scan_dir(&child, &path, false, depth + 1, state)?;
+            })?);
+            scan_dir(child, &path, false, depth + 1, state)?;
         } else if metadata.is_file() && is_source_file(&path, state.options.include_declarations) {
-            scan_file(directory, &name, &path, metadata.len(), state)?;
+            queue_source_file(
+                &directory,
+                name,
+                path,
+                display_path,
+                metadata.len(),
+                &mut dir_batch_gen,
+                state,
+            )?;
         }
     }
 
@@ -348,21 +443,15 @@ fn is_source_file(path: &Path, include_declarations: bool) -> bool {
     )
 }
 
-/// Extract import specifiers from a single source file.
-///
-/// Handles:
-/// - `import ... from "specifier"`
-/// - `import "specifier"` (side-effect imports)
-/// - `require("specifier")`
-/// - `import("specifier")` (dynamic imports)
-fn scan_file(
-    directory: &Dir,
-    file_name: &std::ffi::OsStr,
-    relative_path: &Path,
+fn queue_source_file(
+    directory: &Arc<Dir>,
+    file_name: OsString,
+    relative_path: PathBuf,
+    display_path: PathBuf,
     expected_bytes: u64,
+    dir_batch_gen: &mut Option<u64>,
     state: &mut SourceScanState<'_>,
 ) -> io::Result<()> {
-    let display_path = state.project_dir.join(relative_path);
     if expected_bytes > state.limits.max_file_bytes {
         return Err(scan_limit_error(
             "per-file byte",
@@ -382,18 +471,211 @@ fn scan_file(
         ));
     }
 
+    let dir_in_current_batch = *dir_batch_gen == Some(state.batch_generation);
+    let exceeds_aggregate_with_pending = state
+        .total_bytes
+        .saturating_add(state.pending_bytes)
+        .saturating_add(expected_bytes)
+        > state.limits.max_total_bytes;
+    let batch_full = state.pending.len() >= SOURCE_SCAN_BATCH_MAX_FILES
+        || state.pending_bytes.saturating_add(expected_bytes) > SOURCE_SCAN_BATCH_MAX_BYTES
+        || (!dir_in_current_batch && state.pending_dirs >= SOURCE_SCAN_BATCH_MAX_DIRS);
+
+    if !state.pending.is_empty() && (batch_full || exceeds_aggregate_with_pending) {
+        flush_pending_files(state)?;
+    }
+
+    let pending_file = PendingSourceFile {
+        dir: Arc::clone(directory),
+        file_name,
+        relative_path,
+        display_path,
+    };
+
+    if state
+        .total_bytes
+        .checked_add(expected_bytes)
+        .is_none_or(|bytes| bytes > state.limits.max_total_bytes)
+    {
+        let parsed = parse_pending_file(
+            pending_file,
+            state.aliases,
+            state.limits,
+            state.options.include_declarations,
+            &mut state.parser_allocator,
+        )?;
+        absorb_parsed_file(parsed, state)?;
+        return Ok(());
+    }
+
+    if *dir_batch_gen != Some(state.batch_generation) {
+        state.pending_dirs += 1;
+        *dir_batch_gen = Some(state.batch_generation);
+    }
+    state.pending_bytes = state.pending_bytes.saturating_add(expected_bytes);
+    state.pending.push(pending_file);
+    Ok(())
+}
+
+thread_local! {
+    static WORKER_PARSER_ALLOCATOR: std::cell::RefCell<Allocator> =
+        std::cell::RefCell::new(Allocator::default());
+}
+
+const MAX_RETAINED_WORKER_ALLOCATOR_BYTES: usize = 4 * 1024 * 1024;
+
+fn flush_pending_files(state: &mut SourceScanState<'_>) -> io::Result<()> {
+    if state.pending.is_empty() {
+        return Ok(());
+    }
+    let batch = std::mem::take(&mut state.pending);
+    state.pending_dirs = 0;
+    state.pending_bytes = 0;
+    state.batch_generation = state.batch_generation.wrapping_add(1);
+
+    let include_declarations = state.options.include_declarations;
+    let limits = state.limits;
+    let aliases = state.aliases;
+
+    if state.options.allow_parallel
+        && batch.len() >= SOURCE_SCAN_PARALLEL_THRESHOLD
+        && let Some(pool) = source_scan_pool()
+    {
+        let any_oversized = std::sync::atomic::AtomicBool::new(false);
+        let results: Vec<io::Result<ParsedSourceFile>> = pool.install(|| {
+            batch
+                .into_par_iter()
+                .map(|file| {
+                    WORKER_PARSER_ALLOCATOR.with(|cell| {
+                        let mut allocator = cell.borrow_mut();
+                        let res = parse_pending_file(
+                            file,
+                            aliases,
+                            limits,
+                            include_declarations,
+                            &mut allocator,
+                        );
+                        if allocator.capacity() > MAX_RETAINED_WORKER_ALLOCATOR_BYTES {
+                            any_oversized.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        res
+                    })
+                })
+                .collect()
+        });
+        if any_oversized.load(std::sync::atomic::Ordering::Relaxed) {
+            pool.broadcast(|_| {
+                WORKER_PARSER_ALLOCATOR.with(|cell| {
+                    let mut allocator = cell.borrow_mut();
+                    if allocator.capacity() > MAX_RETAINED_WORKER_ALLOCATOR_BYTES {
+                        *allocator = Allocator::default();
+                    }
+                });
+            });
+        }
+        for result in results {
+            absorb_parsed_file(result?, state)?;
+        }
+        return Ok(());
+    }
+
+    for file in batch {
+        let parsed = parse_pending_file(
+            file,
+            aliases,
+            limits,
+            include_declarations,
+            &mut state.parser_allocator,
+        )?;
+        absorb_parsed_file(parsed, state)?;
+    }
+    Ok(())
+}
+
+fn absorb_parsed_file(parsed: ParsedSourceFile, state: &mut SourceScanState<'_>) -> io::Result<()> {
+    if state
+        .total_bytes
+        .checked_add(parsed.opened_bytes)
+        .is_none_or(|bytes| bytes > state.limits.max_total_bytes)
+    {
+        return Err(scan_limit_error(
+            "aggregate byte",
+            state.limits.max_total_bytes,
+            &parsed.display_path,
+        ));
+    }
+    state.total_bytes = state
+        .total_bytes
+        .checked_add(parsed.content_bytes)
+        .ok_or_else(|| {
+            scan_limit_error(
+                "aggregate byte",
+                state.limits.max_total_bytes,
+                &parsed.display_path,
+            )
+        })?;
+    if state.total_bytes > state.limits.max_total_bytes {
+        return Err(scan_limit_error(
+            "aggregate byte",
+            state.limits.max_total_bytes,
+            &parsed.display_path,
+        ));
+    }
+    let next_imports = state
+        .imports
+        .len()
+        .checked_add(parsed.imports.len())
+        .ok_or_else(|| {
+            scan_limit_error(
+                "import finding",
+                state.limits.max_imports,
+                &parsed.display_path,
+            )
+        })?;
+    if next_imports > state.limits.max_imports {
+        return Err(scan_limit_error(
+            "import finding",
+            state.limits.max_imports,
+            &parsed.display_path,
+        ));
+    }
+    state.imports.extend(parsed.imports);
+    Ok(())
+}
+
+/// Extract import specifiers from a single source file.
+///
+/// Handles:
+/// - `import ... from "specifier"`
+/// - `import "specifier"` (side-effect imports)
+/// - `require("specifier")`
+/// - `import("specifier")` (dynamic imports)
+fn parse_pending_file(
+    file: PendingSourceFile,
+    aliases: &ProjectAliases,
+    limits: SourceScanLimits,
+    include_declarations: bool,
+    allocator: &mut Allocator,
+) -> io::Result<ParsedSourceFile> {
+    let PendingSourceFile {
+        dir,
+        file_name,
+        relative_path,
+        display_path,
+    } = file;
+
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
     options.custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK);
-    let file = directory.open_with(file_name, &options).map_err(|source| {
+    let opened = dir.open_with(&file_name, &options).map_err(|source| {
         scan_io_error(
             "open source file without following links",
             &display_path,
             source,
         )
     })?;
-    let metadata = file
+    let metadata = opened
         .metadata()
         .map_err(|source| scan_io_error("inspect opened source file", &display_path, source))?;
     if !metadata.is_file() {
@@ -406,51 +688,23 @@ fn scan_file(
         ));
     }
     let opened_bytes = metadata.len();
-    if opened_bytes > state.limits.max_file_bytes {
+    if opened_bytes > limits.max_file_bytes {
         return Err(scan_limit_error(
             "per-file byte",
-            state.limits.max_file_bytes,
-            &display_path,
-        ));
-    }
-    if state
-        .total_bytes
-        .checked_add(opened_bytes)
-        .is_none_or(|bytes| bytes > state.limits.max_total_bytes)
-    {
-        return Err(scan_limit_error(
-            "aggregate byte",
-            state.limits.max_total_bytes,
+            limits.max_file_bytes,
             &display_path,
         ));
     }
     let content = lpm_common::read_text_file_capped_from_open_file_with_known_size(
-        file.into_std(),
+        opened.into_std(),
         &display_path,
-        state.limits.max_file_bytes,
+        limits.max_file_bytes,
         opened_bytes,
     )
     .map_err(|source| io::Error::new(io::ErrorKind::InvalidData, source))?;
     let content_bytes = u64::try_from(content.len()).unwrap_or(u64::MAX);
-    state.total_bytes = state
-        .total_bytes
-        .checked_add(content_bytes)
-        .ok_or_else(|| {
-            scan_limit_error(
-                "aggregate byte",
-                state.limits.max_total_bytes,
-                &display_path,
-            )
-        })?;
-    if state.total_bytes > state.limits.max_total_bytes {
-        return Err(scan_limit_error(
-            "aggregate byte",
-            state.limits.max_total_bytes,
-            &display_path,
-        ));
-    }
 
-    let source_type = SourceType::from_path(relative_path).map_err(|source| {
+    let source_type = SourceType::from_path(&relative_path).map_err(|source| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -459,82 +713,299 @@ fn scan_file(
             ),
         )
     })?;
-    let parsed = Parser::new(&state.parser_allocator, &content, source_type).parse();
-    if let Some(error) = parsed.diagnostics.errors().next() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "failed to parse source file {}: {error}",
-                display_path.display()
-            ),
-        ));
+    let imports = parse_imports_from_source(
+        &content,
+        source_type,
+        &display_path,
+        aliases,
+        limits.max_imports,
+        include_declarations,
+        allocator,
+    )?;
+
+    Ok(ParsedSourceFile {
+        display_path,
+        opened_bytes,
+        content_bytes,
+        imports,
+    })
+}
+
+fn parse_imports_from_source(
+    content: &str,
+    source_type: SourceType,
+    display_path: &Path,
+    aliases: &ProjectAliases,
+    max_imports: usize,
+    include_declarations: bool,
+    allocator: &mut Allocator,
+) -> io::Result<Vec<SourceImport>> {
+    allocator.reset();
+    let parsed = Parser::new(allocator, content, source_type).parse();
+    let parse_error = parsed.diagnostics.errors().next().map(|error| {
+        format!(
+            "failed to parse source file {}: {error}",
+            display_path.display()
+        )
+    });
+    if let Some(message) = parse_error {
+        drop(parsed);
+        allocator.reset();
+        return Err(io::Error::new(io::ErrorKind::InvalidData, message));
     }
 
-    let mut found = Vec::with_capacity(
+    // Tuple: (byte_offset, specifier, package_name_prefix_len, is_type_reference).
+    // `extract_package_name_str(spec)` always returns a prefix `&spec[..len]`.
+    let mut found: Vec<(u32, Cow<'_, str>, Option<usize>, bool)> = Vec::with_capacity(
         parsed.module_record.requested_modules.len() + parsed.module_record.dynamic_imports.len(),
     );
     for (specifier, occurrences) in &parsed.module_record.requested_modules {
-        for occurrence in occurrences {
-            found.push((
-                occurrence.statement_span.start,
-                specifier.to_string(),
-                false,
-            ));
+        let spec = specifier.as_str();
+        if let Some(pkg) = filter_external_specifier(spec, include_declarations, aliases) {
+            let pkg_len = pkg.map(str::len);
+            for occurrence in occurrences {
+                found.push((
+                    occurrence.statement_span.start,
+                    Cow::Borrowed(spec),
+                    pkg_len,
+                    false,
+                ));
+            }
         }
     }
-    let mut runtime_imports = RuntimeImportCollector {
-        imports: Vec::with_capacity(parsed.module_record.dynamic_imports.len()),
-        include_types: state.options.include_declarations,
-    };
-    runtime_imports.visit_program(&parsed.program);
-    found.extend(runtime_imports.imports);
-    if state.options.include_declarations {
+
+    let content_bytes = content.as_bytes();
+    if !parsed.module_record.dynamic_imports.is_empty()
+        || needs_runtime_import_ast_walk(content_bytes)
+    {
+        let mut runtime_imports = RuntimeImportCollector {
+            imports: &mut found,
+            include_types: include_declarations,
+            aliases,
+        };
+        runtime_imports.visit_program(&parsed.program);
+    }
+
+    if include_declarations && memchr::memmem::find(content_bytes, b"<reference").is_some() {
         for comment in &parsed.program.comments {
             if comment.is_line() {
                 let span = comment.content_span();
                 if let Some(specifier) =
                     type_reference_directive(&content[span.start as usize..span.end as usize])
+                    && let Some(pkg) = filter_external_specifier(specifier, true, aliases)
                 {
-                    found.push((span.start, specifier.to_owned(), true));
+                    found.push((
+                        span.start,
+                        Cow::Borrowed(specifier),
+                        pkg.map(str::len),
+                        true,
+                    ));
                 }
             }
         }
     }
-    found.sort_unstable_by_key(|(offset, _, _)| *offset);
-    drop(parsed);
-    state.parser_allocator.reset();
 
     if found.is_empty() {
-        return Ok(());
+        drop(parsed);
+        allocator.reset();
+        return Ok(Vec::new());
     }
 
-    let line_index = LineIndex::new(&content);
-    for (offset, specifier, type_reference) in found {
-        record_source_import(
-            specifier,
+    if found.len() > max_imports {
+        drop(parsed);
+        allocator.reset();
+        return Err(scan_limit_error(
+            "import finding",
+            max_imports,
+            display_path,
+        ));
+    }
+
+    found.sort_unstable_by_key(|(offset, _, _, _)| *offset);
+
+    let mut line = 1usize;
+    let mut cursor = 0usize;
+    let shared_file: Arc<Path> = Arc::from(display_path);
+    let mut file_imports = Vec::with_capacity(found.len());
+    for (offset, specifier, pkg_len, type_reference) in found {
+        let end = (offset as usize).min(content_bytes.len());
+        if end > cursor {
+            line += memchr::memchr_iter(b'\n', &content_bytes[cursor..end]).count();
+            cursor = end;
+        }
+        let package_name = pkg_len.map(|len| specifier[..len].to_owned());
+        file_imports.push(SourceImport {
+            specifier: specifier.into_owned(),
+            file: Arc::clone(&shared_file),
+            line,
+            package_name,
             type_reference,
-            &display_path,
-            line_index.line_number(offset),
-            state,
-        )?;
+        });
     }
 
-    Ok(())
+    drop(parsed);
+    allocator.reset();
+    Ok(file_imports)
 }
 
-struct RuntimeImportCollector {
-    imports: Vec<(u32, String, bool)>,
+#[inline]
+fn filter_external_specifier<'a>(
+    specifier: &'a str,
+    include_declarations: bool,
+    aliases: &ProjectAliases,
+) -> Option<Option<&'a str>> {
+    if specifier.starts_with('.') || specifier.starts_with('/') || aliases.matches(specifier) {
+        return None;
+    }
+    let package_name = extract_package_name_str(specifier);
+    if package_name.is_none() && !(include_declarations && specifier.starts_with("node:")) {
+        return None;
+    }
+    Some(package_name)
+}
+
+/// Fast byte-level pre-scan before walking the full OXC AST for `require(...)`,
+/// `import(...)`, `import x = require(...)`, or TS `import("...").T`.
+/// Conservatively returns `true` whenever a non-member `require` identifier is
+/// followed by call/TS/comment syntax (`(`, `!`, `<`, `?`, `)`, `-`, `as`,
+/// `satisfies`), when `import` could be followed by `(` or an Annex B HTML
+/// comment, or when a `\u` identifier escape appears in source.
+fn needs_runtime_import_ast_walk(bytes: &[u8]) -> bool {
+    contains_require_call_candidate(bytes)
+        || contains_keyword_before_any(bytes, b"import", b"(<-")
+        || memchr::memmem::find(bytes, b"\\u").is_some()
+}
+
+#[inline]
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+#[inline]
+fn is_ascii_js_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+}
+
+#[inline]
+fn starts_with_keyword(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
+    let end = pos + kw.len();
+    bytes.get(pos..end) == Some(kw)
+        && bytes
+            .get(end)
+            .is_none_or(|&next| next < 0x80 && !is_ascii_ident_byte(next))
+}
+
+fn contains_require_call_candidate(bytes: &[u8]) -> bool {
+    const KEYWORD: &[u8] = b"require";
+    for pos in memchr::memmem::find_iter(bytes, KEYWORD) {
+        if pos > 0 {
+            let prev = bytes[pos - 1];
+            if prev >= 0x80 {
+                return true;
+            }
+            if is_ascii_ident_byte(prev) {
+                continue;
+            }
+            // Skip same-line member accesses (`obj.require(...)`), without
+            // crossing line terminators (which could hit a comment's trailing
+            // `.`) and without misclassifying spread (`...require(...)`).
+            let mut back = pos;
+            while back > 0 && matches!(bytes[back - 1], b' ' | b'\t') {
+                back -= 1;
+            }
+            if back > 0 {
+                if bytes[back - 1] >= 0x80 {
+                    return true;
+                }
+                if bytes[back - 1] == b'.' && !(back >= 2 && bytes[back - 2] == b'.') {
+                    continue;
+                }
+            }
+        }
+        let end = pos + KEYWORD.len();
+        if end < bytes.len() {
+            let next = bytes[end];
+            if next >= 0x80 {
+                return true;
+            }
+            if is_ascii_ident_byte(next) {
+                continue;
+            }
+        }
+        let mut i = end;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b >= 0x80 {
+                return true;
+            }
+            if is_ascii_js_whitespace(b) {
+                i += 1;
+                continue;
+            }
+            if (b == b'/' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'/' | b'*'))
+                || matches!(b, b'(' | b'!' | b'<' | b'?' | b')' | b'-')
+                || starts_with_keyword(bytes, i, b"as")
+                || starts_with_keyword(bytes, i, b"satisfies")
+            {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+fn contains_keyword_before_any(bytes: &[u8], keyword: &[u8], targets: &[u8]) -> bool {
+    for pos in memchr::memmem::find_iter(bytes, keyword) {
+        let mut i = pos + keyword.len();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b >= 0x80 {
+                // Non-ASCII whitespace or line terminators — fall back to AST walk.
+                return true;
+            }
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
+                i += 1;
+                continue;
+            }
+            if (b == b'/' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'/' | b'*'))
+                || targets.contains(&b)
+            {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+struct RuntimeImportCollector<'a, 'b> {
+    imports: &'b mut Vec<(u32, Cow<'a, str>, Option<usize>, bool)>,
     include_types: bool,
+    aliases: &'b ProjectAliases,
 }
 
-impl<'a> Visit<'a> for RuntimeImportCollector {
+impl RuntimeImportCollector<'_, '_> {
+    #[inline]
+    fn record(&mut self, offset: u32, source: &str) {
+        if let Some(pkg) = filter_external_specifier(source, self.include_types, self.aliases) {
+            self.imports.push((
+                offset,
+                Cow::Owned(source.to_owned()),
+                pkg.map(str::len),
+                false,
+            ));
+        }
+    }
+}
+
+impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
     fn visit_ts_import_type(&mut self, import: &TSImportType<'a>) {
         // A specifier with lone surrogates names no file or package.
         if self.include_types
             && let Some(source) = import.source.value.as_str()
         {
-            self.imports
-                .push((import.span.start, source.to_owned(), false));
+            self.record(import.span.start, source);
         }
         walk_ts_import_type(self, import);
     }
@@ -544,8 +1015,7 @@ impl<'a> Visit<'a> for RuntimeImportCollector {
             && let TSModuleReference::ExternalModuleReference(reference) = &import.module_reference
             && let Some(source) = reference.expression.value.as_str()
         {
-            self.imports
-                .push((import.span.start, source.to_owned(), false));
+            self.record(import.span.start, source);
         }
         walk_ts_import_equals_declaration(self, import);
     }
@@ -554,8 +1024,7 @@ impl<'a> Visit<'a> for RuntimeImportCollector {
         if let Some(specifier) = expression.common_js_require()
             && let Some(source) = specifier.value.as_str()
         {
-            self.imports
-                .push((expression.span.start, source.to_owned(), false));
+            self.record(expression.span.start, source);
         }
         walk_call_expression(self, expression);
     }
@@ -564,8 +1033,7 @@ impl<'a> Visit<'a> for RuntimeImportCollector {
         if let Expression::StringLiteral(specifier) = &expression.source
             && let Some(source) = specifier.value.as_str()
         {
-            self.imports
-                .push((expression.span.start, source.to_owned(), false));
+            self.record(expression.span.start, source);
         }
         walk_import_expression(self, expression);
     }
@@ -602,60 +1070,6 @@ fn type_reference_directive(comment: &str) -> Option<&str> {
     None
 }
 
-struct LineIndex {
-    newlines: Vec<u32>,
-}
-
-impl LineIndex {
-    fn new(content: &str) -> Self {
-        let mut newlines = Vec::with_capacity(content.len() / 40);
-        for (offset, byte) in content.bytes().enumerate() {
-            if byte == b'\n' {
-                newlines.push(u32::try_from(offset).unwrap_or(u32::MAX));
-            }
-        }
-        Self { newlines }
-    }
-
-    fn line_number(&self, offset: u32) -> usize {
-        self.newlines.partition_point(|newline| *newline < offset) + 1
-    }
-}
-
-fn record_source_import(
-    specifier: String,
-    type_reference: bool,
-    path: &Path,
-    line: usize,
-    state: &mut SourceScanState<'_>,
-) -> io::Result<()> {
-    if specifier.starts_with('.') || specifier.starts_with('/') || state.aliases.matches(&specifier)
-    {
-        return Ok(());
-    }
-    let package_name = extract_package_name(&specifier);
-    if package_name.is_none()
-        && !(state.options.include_declarations && specifier.starts_with("node:"))
-    {
-        return Ok(());
-    }
-    if state.imports.len() >= state.limits.max_imports {
-        return Err(scan_limit_error(
-            "import finding",
-            state.limits.max_imports,
-            path,
-        ));
-    }
-    state.imports.push(SourceImport {
-        specifier,
-        file: path.to_path_buf(),
-        line,
-        package_name,
-        type_reference,
-    });
-    Ok(())
-}
-
 fn scan_io_error(action: &str, path: &Path, source: io::Error) -> io::Error {
     io::Error::new(
         source.kind(),
@@ -673,8 +1087,7 @@ fn scan_limit_error(kind: &str, limit: impl std::fmt::Display, path: &Path) -> i
     )
 }
 
-/// Extract the package name from an import specifier, returning `None`
-/// when the specifier cannot possibly be a valid npm package name.
+/// Zero-allocation package name extractor returning a slice into `specifier`.
 ///
 /// Rejects (returns `None`):
 /// - URL schemes / protocols (`bun:test`, `node:fs`, `npm:lodash`, `data:...`)
@@ -688,41 +1101,51 @@ fn scan_limit_error(kind: &str, limit: impl std::fmt::Display, path: &Path) -> i
 /// - `react/jsx-runtime` → `react`
 /// - `@types/node` → `@types/node`
 /// - `@scope/pkg/sub/path` → `@scope/pkg`
-pub(crate) fn extract_package_name(specifier: &str) -> Option<String> {
-    // Reject protocol schemes — `bun:test`, `node:fs`, `npm:lodash`,
-    // `data:...`, etc. Detected as a `:` before any `/`.
-    if let Some(colon) = specifier.find(':') {
-        let slash = specifier.find('/').unwrap_or(usize::MAX);
-        if colon < slash {
-            return None;
-        }
-    }
-
-    let first = specifier.chars().next()?;
+#[inline]
+pub(crate) fn extract_package_name_str(specifier: &str) -> Option<&str> {
+    let bytes = specifier.as_bytes();
+    let &first = bytes.first()?;
     // Path-relative, subpath-import, and tilde-alias prefixes.
-    if matches!(first, '~' | '#' | '.' | '/') {
+    if matches!(first, b'~' | b'#' | b'.' | b'/') {
         return None;
     }
 
-    if first == '@' {
+    // Reject protocol schemes — `bun:test`, `node:fs`, `npm:lodash`,
+    // `data:...`, etc. Detected as a `:` before any `/`.
+    let first_slash = memchr::memchr(b'/', bytes);
+    if let Some(colon) = memchr::memchr(b':', bytes)
+        && colon < first_slash.unwrap_or(usize::MAX)
+    {
+        return None;
+    }
+
+    if first == b'@' {
         // Scoped: `@<scope>/<name>` (with optional `/subpath`).
-        let parts: Vec<&str> = specifier.splitn(3, '/').collect();
-        if parts.len() < 2 {
-            return None;
-        }
-        let scope = parts[0].strip_prefix('@')?;
-        let name = parts[1];
+        let slash1 = first_slash?;
+        let scope = &specifier[1..slash1];
+        let after_slash1 = &bytes[slash1 + 1..];
+        let name_end =
+            slash1 + 1 + memchr::memchr(b'/', after_slash1).unwrap_or(after_slash1.len());
+        let name = &specifier[slash1 + 1..name_end];
         if !is_valid_npm_segment(scope) || !is_valid_npm_segment(name) {
             return None;
         }
-        Some(format!("@{scope}/{name}"))
+        Some(&specifier[..name_end])
     } else {
-        let name = specifier.split('/').next()?;
+        let end = first_slash.unwrap_or(bytes.len());
+        let name = &specifier[..end];
         if !is_valid_npm_segment(name) {
             return None;
         }
-        Some(name.to_string())
+        Some(name)
     }
+}
+
+/// Extract the package name from an import specifier, returning `None`
+/// when the specifier cannot possibly be a valid npm package name.
+#[inline]
+pub(crate) fn extract_package_name(specifier: &str) -> Option<String> {
+    extract_package_name_str(specifier).map(str::to_owned)
 }
 
 /// Conservative npm-name segment validator. Rejects shapes that
@@ -733,20 +1156,215 @@ pub(crate) fn extract_package_name(specifier: &str) -> Option<String> {
 /// - Non-empty
 /// - First character isn't `.` or `_` (npm forbids both)
 /// - Every character is ASCII-alphanumeric, `-`, `_`, or `.`
+#[inline]
 fn is_valid_npm_segment(s: &str) -> bool {
-    if s.is_empty() {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if first == b'.' || first == b'_' {
         return false;
     }
-    let mut chars = s.chars();
-    let first = chars.next().unwrap();
-    if first == '.' || first == '_' {
-        return false;
-    }
-    s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 // ─── Project-Local Import Aliases ──────────────────────────────────
+
+#[derive(Debug)]
+struct BaseUrlRoot {
+    path: PathBuf,
+    /// Opened handle to the in-project `baseUrl` directory pinned to the
+    /// scanner's project handle so lazy probes stay bound to the same tree as
+    /// source discovery and top-level enumeration. `None` only when `baseUrl`
+    /// points outside `project_dir` or traverses a symlink.
+    base_dir: Option<Dir>,
+    /// ASCII-lowercased top-level directory entry names and file stems directly
+    /// under `path`. When `Some`, any pure-ASCII specifier whose first path
+    /// segment (or stem, for single-segment specifiers) is absent from this set
+    /// cannot resolve under `path` and short-circuits with zero syscalls.
+    top_level_names: Option<HashSet<String>>,
+    /// Memoized resolution cache for specifiers that pass the top-level filter
+    /// (or when `read_dir` was unavailable).
+    cache: DashMap<String, bool>,
+}
+
+const BASE_URL_TOP_LEVEL_ENTRY_CAP: usize = 2048;
+
+impl BaseUrlRoot {
+    fn new(project_handle: Option<&Dir>, project_dir: &Path, base_url_raw: &str) -> Self {
+        let path = project_dir.join(base_url_raw);
+        let (base_dir, top_level_names) =
+            open_base_url_dir_and_names_with_hook(project_handle, project_dir, base_url_raw, || {});
+        Self {
+            path,
+            base_dir,
+            top_level_names,
+            cache: DashMap::new(),
+        }
+    }
+
+    fn resolves(&self, specifier: &str) -> bool {
+        if specifier.is_empty() {
+            return false;
+        }
+        if let Some(top_level) = &self.top_level_names
+            && can_short_circuit_base_url(top_level, specifier)
+        {
+            return false;
+        }
+        if let Some(cached) = self.cache.get(specifier) {
+            return *cached;
+        }
+        let resolved = match &self.base_dir {
+            Some(dir) => specifier_resolves_under_base_url_dir(dir, specifier),
+            None => specifier_resolves_under_base_url_uncached(&self.path, specifier),
+        };
+        self.cache.insert(specifier.to_owned(), resolved);
+        resolved
+    }
+}
+
+#[cfg(test)]
+fn read_base_url_top_level_names_from_handle(
+    project_handle: Option<&Dir>,
+    project_dir: &Path,
+    base_url_raw: &str,
+) -> Option<HashSet<String>> {
+    open_base_url_dir_and_names_with_hook(project_handle, project_dir, base_url_raw, || {}).1
+}
+
+#[cfg(all(test, unix))]
+fn read_base_url_top_level_names_with_hook(
+    project_handle: Option<&Dir>,
+    project_dir: &Path,
+    base_url_raw: &str,
+    after_root_open: impl FnOnce(),
+) -> Option<HashSet<String>> {
+    open_base_url_dir_and_names_with_hook(
+        project_handle,
+        project_dir,
+        base_url_raw,
+        after_root_open,
+    )
+    .1
+}
+
+fn open_base_url_dir_and_names_with_hook(
+    project_handle: Option<&Dir>,
+    project_dir: &Path,
+    base_url_raw: &str,
+    after_root_open: impl FnOnce(),
+) -> (Option<Dir>, Option<HashSet<String>>) {
+    // Only open and enumerate `baseUrl` via the project handle when it stays
+    // lexically inside the project directory (no `..` escapes) and traverses no
+    // symlinks; otherwise fall back to lazy per-specifier path probing.
+    let raw_path = Path::new(base_url_raw);
+    let rel = if raw_path.is_absolute() {
+        let Ok(stripped) = raw_path.strip_prefix(project_dir) else {
+            return (None, None);
+        };
+        stripped
+    } else {
+        raw_path
+    };
+    let mut segments = Vec::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(segment) => segments.push(segment),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return (None, None),
+        }
+    }
+    let mut dir = match project_handle {
+        Some(handle) => match handle.try_clone() {
+            Ok(cloned) => cloned,
+            Err(_) => return (None, None),
+        },
+        None => match Dir::open_ambient_dir(project_dir, cap_std::ambient_authority()) {
+            Ok(opened) => opened,
+            Err(_) => return (None, None),
+        },
+    };
+    after_root_open();
+    for segment in segments {
+        dir = match dir.open_dir_nofollow(segment) {
+            Ok(next) => next,
+            Err(_) => return (None, None),
+        };
+    }
+    let entries = match dir.entries() {
+        Ok(entries) => entries,
+        Err(_) => return (Some(dir), None),
+    };
+    let mut names = HashSet::new();
+    let mut entry_count = 0usize;
+    for entry in entries {
+        entry_count += 1;
+        if entry_count > BASE_URL_TOP_LEVEL_ENTRY_CAP {
+            return (Some(dir), None);
+        }
+        let Ok(entry) = entry else {
+            return (Some(dir), None);
+        };
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            // Non-UTF-8 entry under baseUrl: disable negative filter so we never
+            // falsely reject a matching import.
+            return (Some(dir), None);
+        };
+        names.insert(name_str.to_ascii_lowercase());
+        if let Some(stem) = Path::new(name_str).file_stem().and_then(|s| s.to_str())
+            && stem != name_str
+        {
+            names.insert(stem.to_ascii_lowercase());
+        }
+    }
+    (Some(dir), Some(names))
+}
+
+#[inline]
+fn top_level_contains_ascii_ci(top_level: &HashSet<String>, segment: &str) -> bool {
+    if segment.bytes().all(|b| !b.is_ascii_uppercase()) {
+        top_level.contains(segment)
+    } else {
+        top_level.contains(&segment.to_ascii_lowercase())
+    }
+}
+
+/// Returns `true` ONLY when `specifier` is provably absent under `base_url_root`
+/// given the directory's top-level entries, on both case-sensitive and
+/// case-insensitive filesystems.
+fn can_short_circuit_base_url(top_level: &HashSet<String>, specifier: &str) -> bool {
+    let bytes = specifier.as_bytes();
+    if memchr::memchr(b'\\', bytes).is_some() {
+        return false;
+    }
+    if let Some(slash) = memchr::memchr(b'/', bytes) {
+        let first = &specifier[..slash];
+        if first.is_empty() || first == "." || first == ".." || !first.is_ascii() {
+            return false;
+        }
+        !top_level_contains_ascii_ci(top_level, first)
+    } else {
+        if specifier == "." || specifier == ".." || !specifier.is_ascii() {
+            return false;
+        }
+        if top_level_contains_ascii_ci(top_level, specifier) {
+            return false;
+        }
+        if let Some(stem) = Path::new(specifier).file_stem().and_then(|s| s.to_str())
+            && stem != specifier
+            && top_level_contains_ascii_ci(top_level, stem)
+        {
+            return false;
+        }
+        true
+    }
+}
 
 /// User-declared import alias prefixes that resolve to local source
 /// files, not packages.
@@ -763,7 +1381,41 @@ fn is_valid_npm_segment(s: &str) -> bool {
 pub struct ProjectAliases {
     prefixes: Vec<String>,
     exact: HashSet<String>,
-    base_url_roots: Vec<PathBuf>,
+    base_url_roots: Vec<BaseUrlRoot>,
+}
+
+fn read_regular_config_in_dir(
+    project: &Dir,
+    project_dir: &Path,
+    name: &str,
+) -> io::Result<Option<String>> {
+    let display_path = project_dir.join(name);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK);
+    let opened = match project.open_with(name, &options) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+    };
+    let metadata = opened
+        .metadata()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not a regular file at {}", display_path.display()),
+        ));
+    }
+    lpm_common::read_text_file_capped_from_open_file_with_known_size(
+        opened.into_std(),
+        &display_path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        metadata.len(),
+    )
+    .map(Some)
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 impl ProjectAliases {
@@ -771,22 +1423,38 @@ impl ProjectAliases {
     /// malformed files are silently ignored — the scanner still works,
     /// it just won't filter aliases.
     pub fn load(project_dir: &Path) -> Self {
+        let handle = Dir::open_ambient_dir(project_dir, cap_std::ambient_authority()).ok();
+        Self::load_with_handle(handle.as_ref(), project_dir)
+    }
+
+    fn load_in_dir(project: &Dir, project_dir: &Path) -> Self {
+        Self::load_with_handle(Some(project), project_dir)
+    }
+
+    fn load_with_handle(project_handle: Option<&Dir>, project_dir: &Path) -> Self {
         let mut aliases = ProjectAliases::default();
+        let read = |cfg: &str| -> Option<String> {
+            match project_handle {
+                Some(project) => read_regular_config_in_dir(project, project_dir, cfg)
+                    .ok()
+                    .flatten(),
+                None => lpm_common::read_text_file_capped(
+                    &project_dir.join(cfg),
+                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                )
+                .ok(),
+            }
+        };
 
         for cfg in ["tsconfig.json", "jsconfig.json"] {
-            let path = project_dir.join(cfg);
-            if let Ok(content) =
-                lpm_common::read_text_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-                && absorb_ts_config(&content, project_dir, &mut aliases)
+            if let Some(content) = read(cfg)
+                && absorb_ts_config(&content, project_handle, project_dir, &mut aliases)
             {
                 break;
             }
         }
 
-        if let Ok(content) = lpm_common::read_text_file_capped(
-            &project_dir.join("lpm.config.json"),
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-        ) {
+        if let Some(content) = read("lpm.config.json") {
             absorb_lpm_import_alias(&content, &mut aliases);
         }
 
@@ -794,37 +1462,36 @@ impl ProjectAliases {
         aliases
     }
 
-    fn load_checked(project_dir: &Path) -> io::Result<Self> {
+    fn load_checked_with_tsconfig_in_dir(
+        project: &Dir,
+        project_dir: &Path,
+    ) -> io::Result<(Self, Option<String>)> {
         let mut aliases = Self::default();
-        let read = |name: &str| {
-            let path = project_dir.join(name);
-            match lpm_common::read_text_regular_file_capped_with_metadata(
-                &path,
-                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-            ) {
-                Ok((content, _)) => Ok(Some(content)),
-                Err(lpm_common::BoundedReadError::NotFound { .. }) => Ok(None),
-                Err(error) => Err(io::Error::new(io::ErrorKind::InvalidData, error)),
-            }
-        };
+        let mut tsconfig_content = None;
         for name in ["tsconfig.json", "jsconfig.json"] {
-            if let Some(content) = read(name)?
-                && absorb_ts_config(
+            if let Some(content) = read_regular_config_in_dir(project, project_dir, name)? {
+                let absorbed = absorb_ts_config(
                     lpm_common::strip_utf8_bom_str(&content),
+                    Some(project),
                     project_dir,
                     &mut aliases,
-                )
-            {
-                break;
+                );
+                if name == "tsconfig.json" {
+                    tsconfig_content = Some(content);
+                }
+                if absorbed {
+                    break;
+                }
             }
         }
-        if let Some(content) = read("lpm.config.json")? {
+        if let Some(content) = read_regular_config_in_dir(project, project_dir, "lpm.config.json")?
+        {
             absorb_lpm_import_alias(lpm_common::strip_utf8_bom_str(&content), &mut aliases);
         }
         aliases
             .prefixes
             .sort_by_key(|prefix| std::cmp::Reverse(prefix.len()));
-        Ok(aliases)
+        Ok((aliases, tsconfig_content))
     }
 
     /// Does this specifier match a user-declared alias?
@@ -838,7 +1505,7 @@ impl ProjectAliases {
             || self
                 .base_url_roots
                 .iter()
-                .any(|root| specifier_resolves_under_base_url(root, specifier))
+                .any(|root| root.resolves(specifier))
     }
 }
 
@@ -846,7 +1513,12 @@ impl ProjectAliases {
 /// commas) and absorb `compilerOptions.paths` aliases plus a `baseUrl`
 /// root when present. Returns true when the config contributed at least
 /// one aliasing rule.
-fn absorb_ts_config(content: &str, project_dir: &Path, aliases: &mut ProjectAliases) -> bool {
+fn absorb_ts_config(
+    content: &str,
+    project_handle: Option<&Dir>,
+    project_dir: &Path,
+    aliases: &mut ProjectAliases,
+) -> bool {
     let stripped = strip_trailing_commas(&strip_jsonc_comments(content));
     let value: serde_json::Value = match serde_json::from_str(&stripped) {
         Ok(v) => v,
@@ -870,7 +1542,9 @@ fn absorb_ts_config(content: &str, project_dir: &Path, aliases: &mut ProjectAlia
     if let Some(base_url) = compiler_options.get("baseUrl").and_then(|v| v.as_str()) {
         let trimmed = base_url.trim();
         if !trimmed.is_empty() {
-            aliases.base_url_roots.push(project_dir.join(trimmed));
+            aliases
+                .base_url_roots
+                .push(BaseUrlRoot::new(project_handle, project_dir, trimmed));
             found = true;
         }
     }
@@ -908,25 +1582,56 @@ fn absorb_alias_key(key: &str, aliases: &mut ProjectAliases) {
     }
 }
 
-fn specifier_resolves_under_base_url(base_url_root: &Path, specifier: &str) -> bool {
+static LOCAL_IMPORT_EXTENSIONS: &[&str] = &[
+    "js", "jsx", "ts", "tsx", "mjs", "cjs", "json", "css", "scss", "sass", "less", "md", "mdx",
+];
+
+fn specifier_resolves_under_base_url_dir(base_dir: &Dir, specifier: &str) -> bool {
     if specifier.is_empty() {
         return false;
     }
 
-    let candidate = base_url_root.join(specifier);
-    if candidate.is_file() || candidate.is_dir() {
+    if let Ok(metadata) = base_dir.metadata(specifier)
+        && (metadata.is_file() || metadata.is_dir())
+    {
         return true;
     }
 
-    static LOCAL_IMPORT_EXTENSIONS: &[&str] = &[
-        "js", "jsx", "ts", "tsx", "mjs", "cjs", "json", "css", "scss", "sass", "less", "md", "mdx",
-    ];
-
+    let mut probe = PathBuf::from(specifier);
     for extension in LOCAL_IMPORT_EXTENSIONS {
-        if candidate.with_extension(extension).is_file() {
+        if !probe.set_extension(extension) {
+            break;
+        }
+        if base_dir
+            .metadata(&probe)
+            .is_ok_and(|metadata| metadata.is_file())
+        {
             return true;
         }
-        if candidate.join(format!("index.{extension}")).is_file() {
+    }
+
+    false
+}
+
+fn specifier_resolves_under_base_url_uncached(base_url_root: &Path, specifier: &str) -> bool {
+    if specifier.is_empty() {
+        return false;
+    }
+
+    let mut probe = PathBuf::with_capacity(base_url_root.as_os_str().len() + specifier.len() + 8);
+    probe.push(base_url_root);
+    probe.push(specifier);
+    if let Ok(metadata) = std::fs::metadata(&probe)
+        && (metadata.is_file() || metadata.is_dir())
+    {
+        return true;
+    }
+
+    for extension in LOCAL_IMPORT_EXTENSIONS {
+        if !probe.set_extension(extension) {
+            break;
+        }
+        if probe.is_file() {
             return true;
         }
     }
@@ -1086,24 +1791,33 @@ pub fn detect_phantom_deps(
     installed_packages: &HashSet<String>,
 ) -> PhantomDepResult {
     let imports = scan_source_imports(project_dir);
+    detect_phantom_deps_from_imports(&imports, declared_deps, installed_packages)
+}
 
+/// Detect phantom dependencies from a pre-scanned list of source imports.
+pub fn detect_phantom_deps_from_imports(
+    imports: &[SourceImport],
+    declared_deps: &HashMap<String, String>,
+    installed_packages: &HashSet<String>,
+) -> PhantomDepResult {
     let builtins = node_builtins();
-    let mut package_imports: HashMap<String, Vec<&SourceImport>> = HashMap::new();
-    for import in &imports {
-        if is_node_builtin_specifier(&import.specifier, &builtins) {
+    let mut package_imports: HashMap<&str, (&SourceImport, usize)> = HashMap::new();
+    for import in imports {
+        if is_node_builtin_specifier(&import.specifier, builtins) {
             continue;
         }
-        if let Some(ref pkg) = import.package_name {
-            package_imports.entry(pkg.clone()).or_default().push(import);
+        if let Some(pkg) = import.package_name.as_deref() {
+            package_imports
+                .entry(pkg)
+                .and_modify(|(_, count)| *count += 1)
+                .or_insert((import, 1));
         }
     }
 
-    let declared_set: HashSet<&str> = declared_deps.keys().map(|k| k.as_str()).collect();
-
     let mut phantoms = Vec::new();
 
-    for (pkg_name, occurrences) in &package_imports {
-        if declared_set.contains(pkg_name.as_str()) {
+    for (&pkg_name, &(first, count)) in &package_imports {
+        if declared_deps.contains_key(pkg_name) {
             continue;
         }
 
@@ -1112,15 +1826,19 @@ pub fn detect_phantom_deps(
             is_installed.then(|| "available as a transitive dependency".to_string());
 
         phantoms.push(PhantomImport {
-            package_name: pkg_name.clone(),
-            file: occurrences[0].file.clone(),
-            line: occurrences[0].line,
-            import_count: occurrences.len(),
+            package_name: pkg_name.to_owned(),
+            file: first.file.to_path_buf(),
+            line: first.line,
+            import_count: count,
             available_via,
         });
     }
 
-    phantoms.sort_by_key(|phantom| std::cmp::Reverse(phantom.import_count));
+    phantoms.sort_by(|a, b| {
+        b.import_count
+            .cmp(&a.import_count)
+            .then_with(|| a.package_name.cmp(&b.package_name))
+    });
 
     PhantomDepResult {
         phantom_imports: phantoms,
@@ -1158,24 +1876,30 @@ pub fn verify_imports(
     declared_deps: &HashMap<String, String>,
 ) -> ImportVerification {
     let imports = scan_source_imports(project_dir);
+    verify_imports_from_imports(&imports, installed_packages, declared_deps)
+}
+
+/// Verify that all external imports in a pre-scanned list resolve to installed packages.
+pub fn verify_imports_from_imports(
+    imports: &[SourceImport],
+    installed_packages: &HashSet<String>,
+    declared_deps: &HashMap<String, String>,
+) -> ImportVerification {
     let builtins = node_builtins();
 
     let mut unresolved = Vec::new();
-    let mut seen_packages = HashSet::new();
+    let mut seen_packages: HashSet<&str> = HashSet::new();
 
-    for import in &imports {
-        let pkg_name = match &import.package_name {
-            Some(n) => n,
-            None => continue,
+    for import in imports {
+        let Some(pkg_name) = import.package_name.as_deref() else {
+            continue;
         };
 
-        if is_node_builtin_specifier(&import.specifier, &builtins) {
+        if is_node_builtin_specifier(&import.specifier, builtins) {
             continue;
         }
 
-        if !installed_packages.contains(pkg_name) && !seen_packages.contains(pkg_name) {
-            seen_packages.insert(pkg_name.clone());
-
+        if !installed_packages.contains(pkg_name) && seen_packages.insert(pkg_name) {
             let suggestion = if declared_deps.contains_key(pkg_name) {
                 "Declared but not installed. Run: lpm install".to_string()
             } else {
@@ -1184,8 +1908,8 @@ pub fn verify_imports(
 
             unresolved.push(UnresolvedImport {
                 specifier: import.specifier.clone(),
-                package_name: pkg_name.clone(),
-                file: import.file.clone(),
+                package_name: pkg_name.to_owned(),
+                file: import.file.to_path_buf(),
                 line: import.line,
                 suggestion,
             });
@@ -1200,108 +1924,113 @@ pub fn verify_imports(
 
 /// Node.js built-in module names — both bare and `node:`-prefixed.
 /// Shared by phantom detection and import verification.
-fn node_builtins() -> HashSet<&'static str> {
-    [
-        // Bare
-        "fs",
-        "path",
-        "os",
-        "url",
-        "http",
-        "https",
-        "crypto",
-        "stream",
-        "util",
-        "events",
-        "buffer",
-        "child_process",
-        "cluster",
-        "dgram",
-        "dns",
-        "domain",
-        "net",
-        "querystring",
-        "readline",
-        "repl",
-        "string_decoder",
-        "tls",
-        "tty",
-        "v8",
-        "vm",
-        "zlib",
-        "assert",
-        "console",
-        "constants",
-        "module",
-        "process",
-        "punycode",
-        "timers",
-        "worker_threads",
-        "perf_hooks",
-        "async_hooks",
-        "diagnostics_channel",
-        "http2",
-        "inspector",
-        "sys",
-        "trace_events",
-        "wasi",
-        "_http_agent",
-        "_http_client",
-        "_http_common",
-        "_http_incoming",
-        "_http_outgoing",
-        "_http_server",
-        "_stream_duplex",
-        "_stream_passthrough",
-        "_stream_readable",
-        "_stream_transform",
-        "_stream_wrap",
-        "_stream_writable",
-        "_tls_common",
-        "_tls_wrap",
-        // Built-in subpaths
-        "assert/strict",
-        "dns/promises",
-        "fs/promises",
-        "inspector/promises",
-        "path/posix",
-        "path/win32",
-        "readline/promises",
-        "stream/consumers",
-        "stream/promises",
-        "stream/web",
-        "timers/promises",
-        "util/types",
-        // node:-prefixed
-        "node:fs",
-        "node:path",
-        "node:os",
-        "node:url",
-        "node:http",
-        "node:https",
-        "node:crypto",
-        "node:stream",
-        "node:util",
-        "node:events",
-        "node:buffer",
-        "node:child_process",
-        "node:net",
-        "node:test",
-        "node:assert",
-    ]
-    .into_iter()
-    .collect()
+fn node_builtins() -> &'static HashSet<&'static str> {
+    static BUILTINS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    BUILTINS.get_or_init(|| {
+        [
+            // Bare
+            "fs",
+            "path",
+            "os",
+            "url",
+            "http",
+            "https",
+            "crypto",
+            "stream",
+            "util",
+            "events",
+            "buffer",
+            "child_process",
+            "cluster",
+            "dgram",
+            "dns",
+            "domain",
+            "net",
+            "querystring",
+            "readline",
+            "repl",
+            "string_decoder",
+            "tls",
+            "tty",
+            "v8",
+            "vm",
+            "zlib",
+            "assert",
+            "console",
+            "constants",
+            "module",
+            "process",
+            "punycode",
+            "timers",
+            "worker_threads",
+            "perf_hooks",
+            "async_hooks",
+            "diagnostics_channel",
+            "http2",
+            "inspector",
+            "sys",
+            "trace_events",
+            "wasi",
+            "_http_agent",
+            "_http_client",
+            "_http_common",
+            "_http_incoming",
+            "_http_outgoing",
+            "_http_server",
+            "_stream_duplex",
+            "_stream_passthrough",
+            "_stream_readable",
+            "_stream_transform",
+            "_stream_wrap",
+            "_stream_writable",
+            "_tls_common",
+            "_tls_wrap",
+            // Built-in subpaths
+            "assert/strict",
+            "dns/promises",
+            "fs/promises",
+            "inspector/promises",
+            "path/posix",
+            "path/win32",
+            "readline/promises",
+            "stream/consumers",
+            "stream/promises",
+            "stream/web",
+            "timers/promises",
+            "util/types",
+            // node:-prefixed
+            "node:fs",
+            "node:path",
+            "node:os",
+            "node:url",
+            "node:http",
+            "node:https",
+            "node:crypto",
+            "node:stream",
+            "node:util",
+            "node:events",
+            "node:buffer",
+            "node:child_process",
+            "node:net",
+            "node:test",
+            "node:assert",
+        ]
+        .into_iter()
+        .collect()
+    })
 }
 
 /// Whether `specifier` loads a Node built-in: `node:<name>`, or exactly a
 /// built-in name or one of Node's built-in subpaths such as `fs/promises`.
 /// Anything else, such as `punycode/` or `process/browser`, loads an npm
 /// package.
+#[inline]
 pub(crate) fn is_node_builtin_specifier(specifier: &str, builtins: &HashSet<&str>) -> bool {
     specifier.starts_with("node:") || builtins.contains(specifier)
 }
 
-pub(crate) fn node_builtin_package_names() -> HashSet<&'static str> {
+#[inline]
+pub(crate) fn node_builtin_package_names() -> &'static HashSet<&'static str> {
     node_builtins()
 }
 
@@ -1323,6 +2052,37 @@ pub enum WarningSeverity {
     Critical,
 }
 
+async fn fetch_install_quality_warning(
+    client: &lpm_registry::RegistryClient,
+    name: &str,
+    version: &str,
+    short: &str,
+    quality_threshold: u32,
+) -> Option<InstallWarning> {
+    let quality = client.get_quality_for_install(short).await.ok()?;
+    if quality.available == Some(false) {
+        return None;
+    }
+    let score = quality.score?;
+    if score >= quality_threshold {
+        return None;
+    }
+    let severity = if score < 25 {
+        WarningSeverity::Critical
+    } else if score < 50 {
+        WarningSeverity::Warning
+    } else {
+        WarningSeverity::Info
+    };
+
+    Some(InstallWarning {
+        package_name: name.to_owned(),
+        version: version.to_owned(),
+        severity,
+        message: format!("Quality score: {score}/100"),
+    })
+}
+
 /// Generate quality/security warnings for installed packages.
 ///
 /// Queries the registry for quality scores and surfaces any issues.
@@ -1331,41 +2091,26 @@ pub async fn check_install_quality(
     packages: &[(String, String)],
     quality_threshold: u32,
 ) -> Vec<InstallWarning> {
-    let mut warnings = Vec::new();
+    let futs: Vec<_> = packages
+        .iter()
+        .filter_map(|(name, version)| {
+            let short = name.strip_prefix("@lpm.dev/")?;
+            Some(fetch_install_quality_warning(
+                client,
+                name.as_str(),
+                version.as_str(),
+                short,
+                quality_threshold,
+            ))
+        })
+        .collect();
 
-    for (name, version) in packages {
-        if !name.starts_with("@lpm.dev/") {
-            continue;
-        }
+    let results: Vec<Option<InstallWarning>> = stream::iter(futs)
+        .buffered(INSTALL_QUALITY_CONCURRENCY)
+        .collect()
+        .await;
 
-        let short = name.trim_start_matches("@lpm.dev/");
-        if let Ok(quality) = client.get_quality_for_install(short).await {
-            if quality.available == Some(false) {
-                continue;
-            }
-            let Some(score) = quality.score else {
-                continue;
-            };
-            if score < quality_threshold {
-                let severity = if score < 25 {
-                    WarningSeverity::Critical
-                } else if score < 50 {
-                    WarningSeverity::Warning
-                } else {
-                    WarningSeverity::Info
-                };
-
-                warnings.push(InstallWarning {
-                    package_name: name.clone(),
-                    version: version.clone(),
-                    severity,
-                    message: format!("Quality score: {score}/100"),
-                });
-            }
-        }
-    }
-
-    warnings
+    results.into_iter().flatten().collect()
 }
 
 // ─── Tests ─────────────────────────────────────────────────────────
@@ -2003,5 +2748,584 @@ mod tests {
         assert!(names.contains("@pandacss/dev")); // real phantom
         assert!(!names.contains("@/components")); // alias — skipped
         assert!(!names.contains("child-only-dep")); // child boundary
+    }
+
+    #[test]
+    fn base_url_resolution_short_circuits_external_packages_and_caches_local_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/utils")).unwrap();
+        std::fs::create_dir_all(root.join("src/components")).unwrap();
+        std::fs::write(root.join("src/utils/math.ts"), "export const add = 1;").unwrap();
+        std::fs::write(root.join("src/components/index.tsx"), "export default 1;").unwrap();
+        std::fs::write(root.join("src/SingleFile.ts"), "export const x = 1;").unwrap();
+        std::fs::write(root.join("src/foo.ts"), "export const y = 1;").unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "baseUrl": "src" } }"#,
+        )
+        .unwrap();
+
+        let aliases = ProjectAliases::load(root);
+        assert_eq!(aliases.base_url_roots.len(), 1);
+        let base_root = &aliases.base_url_roots[0];
+
+        // External packages whose first segment is absent under `src/` short-circuit
+        // via the top-level directory set without touching the filesystem or cache.
+        assert!(!aliases.matches("react"));
+        assert!(!aliases.matches("@types/node"));
+        assert!(!aliases.matches("lodash/debounce"));
+        assert!(base_root.cache.is_empty());
+
+        // Local modules resolve and populate the memoization cache.
+        assert!(aliases.matches("utils/math"));
+        assert!(aliases.matches("components"));
+        assert!(aliases.matches("SingleFile"));
+        assert!(aliases.matches("foo.bar"));
+        assert!(!aliases.matches("utils/does-not-exist"));
+        assert_eq!(base_root.cache.get("utils/math").map(|v| *v), Some(true));
+        assert_eq!(
+            base_root.cache.get("utils/does-not-exist").map(|v| *v),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn parallel_source_scan_matches_sequential_order_and_import_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("package.json"), r#"{"name":"parallel-scan"}"#).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "baseUrl": "src", "paths": { "@/*": ["src/*"] } } }"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src/local")).unwrap();
+        std::fs::write(root.join("src/local/helper.ts"), "export const ok = true;").unwrap();
+
+        for i in 0..20 {
+            let subdir = root.join(format!("src/mod_{:02}", i % 4));
+            std::fs::create_dir_all(&subdir).unwrap();
+            let content = format!(
+                "/// <reference types=\"ref-pkg-{i}\" />\r\n\
+                 // café UTF-8 comment before imports\r\n\
+                 import \"./relative\";\r\n\
+                 import \"@/ignored\";\r\n\
+                 import \"local/helper\";\r\n\
+                 import a from \"pkg-{i}/sub\";\r\n\
+                 export type T = import /* comment */ (\"type-pkg-{i}\").Thing;\r\n\
+                 const x = require(\"cjs-pkg-{i}\");\r\n\
+                 const dyn = () => import(\"dyn-pkg-{i}\");\r\n\
+                 export {{ a, x, dyn }};\r\n"
+            );
+            std::fs::write(subdir.join(format!("file_{i:02}.ts")), content).unwrap();
+        }
+
+        let (sequential, seq_ts) = scan_source_imports_with_options(
+            root,
+            SourceScanLimits::default(),
+            SourceScanOptions {
+                all_sources: true,
+                include_declarations: true,
+                skip_path: None,
+                entrypoints: &[],
+                allow_parallel: false,
+            },
+        )
+        .unwrap();
+        let (parallel, par_ts) = scan_source_imports_with_options(
+            root,
+            SourceScanLimits::default(),
+            SourceScanOptions {
+                all_sources: true,
+                include_declarations: true,
+                skip_path: None,
+                entrypoints: &[],
+                allow_parallel: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(seq_ts, par_ts);
+        assert!(seq_ts.is_some());
+        let project_key = |imp: &SourceImport| {
+            (
+                imp.file.to_path_buf(),
+                imp.line,
+                imp.specifier.clone(),
+                imp.package_name.clone(),
+                imp.type_reference,
+            )
+        };
+        let seq_items: Vec<_> = sequential.iter().map(project_key).collect();
+        let par_items: Vec<_> = parallel.iter().map(project_key).collect();
+        assert_eq!(seq_items, par_items);
+        // 20 files * 5 retained external imports (ref, static, import-type, cjs, dyn)
+        assert_eq!(par_items.len(), 100);
+        // Verify exact CRLF + UTF-8 1-based line numbers on file 00.
+        let file0_lines: Vec<(usize, &str)> = parallel
+            .iter()
+            .filter(|imp| imp.file.ends_with("file_00.ts"))
+            .map(|imp| (imp.line, imp.specifier.as_str()))
+            .collect();
+        assert_eq!(
+            file0_lines,
+            vec![
+                (1, "ref-pkg-0"),
+                (6, "pkg-0/sub"),
+                (7, "type-pkg-0"),
+                (8, "cjs-pkg-0"),
+                (9, "dyn-pkg-0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn needs_runtime_import_ast_walk_skips_plain_esm_and_catches_commented_calls() {
+        let plain_esm = br#"
+            import React from "react";
+            import type { FC } from "react";
+            export const Input: FC<{ required?: boolean }> = ({ required }) => null;
+        "#;
+        assert!(!needs_runtime_import_ast_walk(plain_esm));
+
+        assert!(needs_runtime_import_ast_walk(
+            br#"const x = require("pkg");"#
+        ));
+        assert!(needs_runtime_import_ast_walk(
+            br#"const x = require /* note */ ("pkg");"#
+        ));
+        assert!(needs_runtime_import_ast_walk(
+            br#"type T = import /* c */ ("pkg").Foo;"#
+        ));
+        assert!(needs_runtime_import_ast_walk(
+            br#"const p = import
+                ("pkg");"#
+        ));
+        assert!(needs_runtime_import_ast_walk(
+            br#"const x = requ\u{69}re("pkg");"#
+        ));
+    }
+
+    #[test]
+    fn shared_scan_matches_standalone_phantom_and_verify_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("package.json"), r#"{"name":"shared-scan"}"#).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/index.ts"),
+            r#"
+            import "declared-installed";
+            import "phantom-installed";
+            import "missing-pkg";
+            import "missing-pkg/sub";
+            "#,
+        )
+        .unwrap();
+
+        let declared = HashMap::from([("declared-installed".to_string(), "1.0.0".to_string())]);
+        let installed = HashSet::from([
+            "declared-installed".to_string(),
+            "phantom-installed".to_string(),
+        ]);
+
+        let scanned = scan_source_imports(root);
+        let shared_phantoms = detect_phantom_deps_from_imports(&scanned, &declared, &installed);
+        let direct_phantoms = detect_phantom_deps(root, &declared, &installed);
+        assert_eq!(
+            shared_phantoms
+                .phantom_imports
+                .iter()
+                .map(|p| (&p.package_name, p.import_count, p.line))
+                .collect::<Vec<_>>(),
+            direct_phantoms
+                .phantom_imports
+                .iter()
+                .map(|p| (&p.package_name, p.import_count, p.line))
+                .collect::<Vec<_>>()
+        );
+
+        let shared_verify = verify_imports_from_imports(&scanned, &installed, &declared);
+        let direct_verify = verify_imports(root, &installed, &declared);
+        assert_eq!(shared_verify.total_checked, direct_verify.total_checked);
+        assert_eq!(
+            shared_verify
+                .unresolved
+                .iter()
+                .map(|u| (&u.package_name, &u.specifier, u.line))
+                .collect::<Vec<_>>(),
+            direct_verify
+                .unresolved
+                .iter()
+                .map(|u| (&u.package_name, &u.specifier, u.line))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn check_install_quality_fetches_concurrently_in_input_order() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for (short, score, delay_ms) in [
+            ("owner.alpha", 15, 60u64),
+            ("owner.beta", 40, 0),
+            ("owner.gamma", 80, 0),
+        ] {
+            let mut response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": short,
+                "available": true,
+                "score": score,
+            }));
+            if delay_ms > 0 {
+                response = response.set_delay(std::time::Duration::from_millis(delay_ms));
+            }
+            Mock::given(method("GET"))
+                .and(path("/api/registry/quality"))
+                .and(query_param("name", short))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = lpm_registry::RegistryClient::new().with_base_url(server.uri());
+        let packages = vec![
+            ("react".to_string(), "18.0.0".to_string()),
+            ("@lpm.dev/owner.alpha".to_string(), "1.0.0".to_string()),
+            ("@lpm.dev/owner.beta".to_string(), "2.0.0".to_string()),
+            ("@lpm.dev/owner.gamma".to_string(), "3.0.0".to_string()),
+        ];
+
+        let warnings = check_install_quality(&client, &packages, 50).await;
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings[0].package_name, "@lpm.dev/owner.alpha");
+        assert!(matches!(warnings[0].severity, WarningSeverity::Critical));
+        assert_eq!(warnings[1].package_name, "@lpm.dev/owner.beta");
+        assert!(matches!(warnings[1].severity, WarningSeverity::Warning));
+    }
+
+    #[test]
+    fn nested_scan_keeps_pending_dir_accounting_exact_across_child_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Build a nested chain of directories where each ancestor has `a.js` before
+        // its child directory and `z.js` after, plus a fan-out subtree deep enough to
+        // trigger a batch flush mid-descent while leaving a file queued.
+        let mut cursor = root.to_path_buf();
+        for level in 0..8 {
+            std::fs::write(cursor.join("a.js"), "import 'pkg-a';\n").unwrap();
+            std::fs::write(cursor.join("z.js"), "import 'pkg-z';\n").unwrap();
+            cursor = cursor.join(format!("m_level_{level}"));
+            std::fs::create_dir_all(&cursor).unwrap();
+        }
+        for i in 0..=SOURCE_SCAN_BATCH_MAX_DIRS {
+            let leaf = cursor.join(format!("leaf_{i:03}"));
+            std::fs::create_dir_all(&leaf).unwrap();
+            std::fs::write(leaf.join("index.js"), "import 'leaf-pkg';\n").unwrap();
+        }
+
+        let aliases = ProjectAliases::default();
+        let mut state = SourceScanState {
+            project_dir: root,
+            aliases: &aliases,
+            limits: SourceScanLimits::default(),
+            files: 0,
+            total_bytes: 0,
+            entries: 0,
+            imports: Vec::new(),
+            pending: Vec::new(),
+            pending_dirs: 0,
+            pending_bytes: 0,
+            batch_generation: 1,
+            parser_allocator: Allocator::default(),
+            options: SourceScanOptions {
+                include_declarations: false,
+                entrypoints: &[],
+                skip_path: None,
+                all_sources: false,
+                allow_parallel: false,
+            },
+        };
+
+        let root_dir = Arc::new(Dir::open_ambient_dir(root, cap_std::ambient_authority()).unwrap());
+        scan_dir(root_dir, Path::new(""), true, 0, &mut state).unwrap();
+
+        let distinct_dirs: HashSet<usize> = state
+            .pending
+            .iter()
+            .map(|f| Arc::as_ptr(&f.dir) as usize)
+            .collect();
+        assert_eq!(
+            state.pending_dirs,
+            distinct_dirs.len(),
+            "pending_dirs must equal the distinct queued directory handles after child flushes"
+        );
+        assert!(
+            distinct_dirs.len() <= SOURCE_SCAN_BATCH_MAX_DIRS,
+            "pending batch must never exceed SOURCE_SCAN_BATCH_MAX_DIRS distinct handles"
+        );
+    }
+
+    #[test]
+    fn base_url_top_level_cache_refuses_roots_outside_project() {
+        let outer = tempfile::tempdir().unwrap();
+        let project = outer.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            outer.path().join("outside-file.ts"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":".."}}"#,
+        )
+        .unwrap();
+
+        let aliases = ProjectAliases::load(&project);
+        assert_eq!(aliases.base_url_roots.len(), 1);
+        assert!(
+            aliases.base_url_roots[0].top_level_names.is_none(),
+            "baseUrl escaping project directory must not eagerly enumerate parent directories"
+        );
+    }
+
+    #[test]
+    fn base_url_top_level_cache_falls_back_when_directory_exceeds_entry_cap() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().join("many");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..=BASE_URL_TOP_LEVEL_ENTRY_CAP {
+            std::fs::write(root.join(format!("f_{i:04}.ts")), "").unwrap();
+        }
+        assert!(
+            read_base_url_top_level_names_from_handle(None, project.path(), "many").is_none(),
+            "directory exceeding BASE_URL_TOP_LEVEL_ENTRY_CAP must disable eager enumeration"
+        );
+    }
+
+    #[test]
+    fn runtime_import_prescan_matches_always_walk_across_require_and_import_forms() {
+        let cases = [
+            ("simple require", "const a = require('pkg-a');", "pkg-a"),
+            ("non-null require", "const a = require!('pkg-b');", "pkg-b"),
+            (
+                "ts cast require",
+                "const a = (require as any)('pkg-c');",
+                "pkg-c",
+            ),
+            (
+                "html close comment require",
+                "const a = require\n--> comment\n('pkg-d');",
+                "pkg-d",
+            ),
+            (
+                "html open comment import",
+                "const a = import\n<!-- comment\n('pkg-e');",
+                "pkg-e",
+            ),
+            (
+                "unicode escape require",
+                "const a = requir\\u0065('pkg-f');",
+                "pkg-f",
+            ),
+            (
+                "array spread require",
+                "const items = [...require('pkg-g')];",
+                "pkg-g",
+            ),
+            (
+                "object spread require",
+                "module.exports = { ...require('pkg-h') };",
+                "pkg-h",
+            ),
+            (
+                "call argument spread require",
+                "foo(...require('pkg-i'));",
+                "pkg-i",
+            ),
+            (
+                "comment ending in period before require",
+                "// Load env vars.\nrequire('pkg-j').config();",
+                "pkg-j",
+            ),
+        ];
+        let aliases = ProjectAliases::default();
+        let mut allocator = Allocator::default();
+        for (label, source, _expected) in cases {
+            let ext = if label.contains("html") { "cjs" } else { "ts" };
+            let path = PathBuf::from(format!("test.{ext}"));
+            let source_type = SourceType::from_path(&path).unwrap();
+            allocator.reset();
+            let parsed = Parser::new(&allocator, source, source_type).parse();
+            if parsed.diagnostics.errors().next().is_some() {
+                continue;
+            }
+            let mut always_walk = Vec::new();
+            let mut collector = RuntimeImportCollector {
+                imports: &mut always_walk,
+                include_types: true,
+                aliases: &aliases,
+            };
+            collector.visit_program(&parsed.program);
+
+            if !always_walk.is_empty() {
+                assert!(
+                    !parsed.module_record.dynamic_imports.is_empty()
+                        || needs_runtime_import_ast_walk(source.as_bytes()),
+                    "pre-scan missed runtime import in case `{label}`: {source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_import_prescan_skips_prose_and_member_access_require() {
+        assert!(
+            !needs_runtime_import_ast_walk(
+                b"// We require a valid config here\nexport const x = obj.require('foo');\n"
+            ),
+            "prose comments and member-property `obj.require` should not trigger full AST walks"
+        );
+        assert!(needs_runtime_import_ast_walk(
+            b"const x = (require satisfies Loader)('foo');\n"
+        ));
+        assert!(needs_runtime_import_ast_walk(
+            b"const x = require?.('foo');\n"
+        ));
+        assert!(needs_runtime_import_ast_walk(
+            b"const x = require<any>('foo');\n"
+        ));
+    }
+
+    #[test]
+    fn runtime_import_prescan_stays_linear_on_repeated_comment_openers() {
+        let line_comment_input = "require//".repeat(60_000);
+        let block_comment_input = format!("{}*/", "require/*".repeat(60_000));
+        let import_comment_input = "import//".repeat(60_000);
+        let start = std::time::Instant::now();
+        assert!(needs_runtime_import_ast_walk(line_comment_input.as_bytes()));
+        assert!(needs_runtime_import_ast_walk(
+            block_comment_input.as_bytes()
+        ));
+        assert!(needs_runtime_import_ast_walk(
+            import_comment_input.as_bytes()
+        ));
+        // Quadratic re-scanning took >70s on 60k repeats; linear O(1)-exit takes <1ms.
+        // Use a generous 2s ceiling so loaded debug CI runners do not flake.
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "prescan should complete in linear time on repeated comment openers, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn base_url_top_level_cache_refuses_symlink_swap_between_validation_and_enumeration() {
+        use std::os::unix::fs::symlink;
+
+        let outer = tempfile::tempdir().unwrap();
+        let project = outer.path().join("project");
+        let base_dir = project.join("src");
+        let outside = outer.path().join("outside");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(base_dir.join("inside.ts"), "").unwrap();
+        std::fs::write(outside.join("leaked_secret.ts"), "").unwrap();
+
+        let names = read_base_url_top_level_names_with_hook(None, &project, "src", || {
+            std::fs::remove_dir_all(&base_dir).unwrap();
+            symlink(&outside, &base_dir).unwrap();
+        });
+        assert!(
+            names.is_none(),
+            "directory replaced by an external symlink after validation must not be enumerated, got {names:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn base_url_top_level_cache_stays_pinned_to_opened_project_handle_when_root_path_is_swapped() {
+        let outer = tempfile::tempdir().unwrap();
+        let project = outer.path().join("project");
+        let displaced = outer.path().join("project_displaced");
+        let swapped = outer.path().join("project_swapped");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src").join("original_mod.ts"), "").unwrap();
+        std::fs::create_dir_all(swapped.join("src")).unwrap();
+        std::fs::write(swapped.join("src").join("attacker_mod.ts"), "").unwrap();
+
+        let opened_root = Dir::open_ambient_dir(&project, cap_std::ambient_authority()).unwrap();
+        std::fs::rename(&project, &displaced).unwrap();
+        std::fs::rename(&swapped, &project).unwrap();
+
+        let names = read_base_url_top_level_names_from_handle(Some(&opened_root), &project, "src")
+            .expect("opened project handle should enumerate original baseUrl");
+        assert!(names.contains("original_mod"));
+        assert!(
+            !names.contains("attacker_mod"),
+            "alias discovery must stay pinned to the scanner's opened project handle"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_scan_base_url_stays_pinned_to_opened_project_handle_when_root_is_swapped() {
+        for include_declarations in [false, true] {
+            let outer = tempfile::tempdir().unwrap();
+            let project = outer.path().join("project");
+            let displaced = outer.path().join("project_displaced");
+            let swapped = outer.path().join("project_swapped");
+            std::fs::create_dir_all(project.join("src")).unwrap();
+            std::fs::write(
+                project.join("tsconfig.json"),
+                r#"{"compilerOptions":{"baseUrl":"src"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("src").join("original_mod.ts"),
+                "export const value = 1;\n",
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("src").join("index.ts"),
+                "import { value } from 'original_mod';\nimport pkg from 'external-pkg';\nconsole.log(value, pkg);\n",
+            )
+            .unwrap();
+
+            // Replacement directory has no `original_mod.ts` and no `tsconfig.json`.
+            std::fs::create_dir_all(swapped.join("src")).unwrap();
+            std::fs::write(swapped.join("src").join("attacker_mod.ts"), "").unwrap();
+
+            let project_for_hook = project.clone();
+            let (imports, _) = scan_source_imports_with_options_and_hook(
+                &project,
+                SourceScanLimits::default(),
+                SourceScanOptions {
+                    include_declarations,
+                    ..SourceScanOptions::default()
+                },
+                move || {
+                    std::fs::rename(&project_for_hook, &displaced).unwrap();
+                    std::fs::rename(&swapped, &project_for_hook).unwrap();
+                },
+            )
+            .unwrap();
+
+            let names: Vec<&str> = imports
+                .iter()
+                .filter_map(|imp| imp.package_name.as_deref())
+                .collect();
+            assert_eq!(
+                names,
+                vec!["external-pkg"],
+                "full source scan must resolve tsconfig and baseUrl modules through the opened project handle (include_declarations={include_declarations})"
+            );
+        }
     }
 }

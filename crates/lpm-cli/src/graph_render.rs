@@ -181,20 +181,7 @@ impl DepGraph {
         }
 
         for (index, pkg) in packages.iter().enumerate() {
-            let registry = pkg
-                .source
-                .as_deref()
-                .and_then(|source| source.strip_prefix("registry+"))
-                .and_then(|source| reqwest::Url::parse(source).ok())
-                .map_or(Registry::Unknown, |url| {
-                    match (url.scheme(), url.host_str()) {
-                        ("http" | "https", Some("lpm.dev")) => Registry::Lpm,
-                        ("http" | "https", Some("npmjs.org" | "registry.npmjs.org")) => {
-                            Registry::Npm
-                        }
-                        _ => Registry::Unknown,
-                    }
-                });
+            let registry = classify_registry(pkg.source.as_deref());
 
             let mut dependencies: Vec<_> = adjacency[index]
                 .iter()
@@ -297,6 +284,40 @@ impl DepGraph {
     }
 }
 
+/// Maximum number of `u32` words (node IDs plus path-end offsets, ~4 MiB)
+/// retained in memory for single-pass `lpm why` output. Graphs whose
+/// `--all-paths` output exceeds this cap fall back to streaming so peak RSS
+/// stays O(depth).
+const MAX_COLLECTED_PATH_NODES: usize = 1_000_000;
+
+#[inline]
+fn classify_registry(source: Option<&str>) -> Registry {
+    let Some(url) = source.and_then(|source| source.strip_prefix("registry+")) else {
+        return Registry::Unknown;
+    };
+    if url.bytes().all(|b| b.is_ascii_graphic()) {
+        if url == "https://registry.npmjs.org"
+            || url.starts_with("https://registry.npmjs.org/")
+            || url == "https://npmjs.org"
+            || url.starts_with("https://npmjs.org/")
+        {
+            return Registry::Npm;
+        }
+        if url == "https://lpm.dev" || url.starts_with("https://lpm.dev/") {
+            return Registry::Lpm;
+        }
+    }
+    reqwest::Url::parse(url)
+        .ok()
+        .map_or(Registry::Unknown, |parsed| {
+            match (parsed.scheme(), parsed.host_str()) {
+                ("http" | "https", Some("lpm.dev")) => Registry::Lpm,
+                ("http" | "https", Some("npmjs.org" | "registry.npmjs.org")) => Registry::Npm,
+                _ => Registry::Unknown,
+            }
+        })
+}
+
 /// How many paths a why command shows unless told otherwise.
 pub const DEFAULT_WHY_PATH_LIMIT: usize = 1_000;
 
@@ -365,6 +386,7 @@ pub(crate) struct WhyPlan<'graph> {
 /// without a cycle, which it can count without trying them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WalkMode {
+    #[cfg(test)]
     Count,
     Show,
 }
@@ -421,11 +443,16 @@ impl<'graph> WhyPlan<'graph> {
         self
     }
 
+    #[inline]
+    fn node_count(&self) -> usize {
+        self.index.keys.len()
+    }
+
     /// How many dependency edges a showing walk follows.
     #[cfg(test)]
     fn expanded_edges_to_show(&self, limit: Option<usize>) -> u64 {
-        let mut scratch = WalkScratch::new(self.index.keys.len());
-        let _ = self.walk(limit, WalkMode::Show, &mut scratch, |_| {
+        let mut scratch = WalkScratch::new(self.index.keys.len(), self.targets.len());
+        let _ = self.walk_nodes(limit, WalkMode::Show, &mut scratch, |_| {
             Ok::<(), std::convert::Infallible>(())
         });
         scratch.expanded_edges
@@ -433,9 +460,10 @@ impl<'graph> WhyPlan<'graph> {
 
     /// What a walk showing at most `limit` paths (all when `None`) finds,
     /// without enumerating the parts of the graph it can count.
+    #[cfg(test)]
     pub(crate) fn summary(&self, limit: Option<usize>) -> WhySummary {
-        let mut scratch = WalkScratch::new(self.index.keys.len());
-        match self.walk(limit, WalkMode::Count, &mut scratch, |_| {
+        let mut scratch = WalkScratch::new(self.index.keys.len(), self.targets.len());
+        match self.walk_nodes(limit, WalkMode::Count, &mut scratch, |_| {
             Ok::<(), std::convert::Infallible>(())
         }) {
             Ok(summary) => summary,
@@ -445,21 +473,213 @@ impl<'graph> WhyPlan<'graph> {
 
     /// Hands `show` each path a walk showing at most `limit` paths (all when
     /// `None`) shows, in order, and stops at its first error.
+    #[cfg(test)]
     pub(crate) fn show<E>(
         &self,
         limit: Option<usize>,
-        show: impl FnMut(&[&'graph str]) -> Result<(), E>,
+        mut show: impl FnMut(&[&'graph str]) -> Result<(), E>,
     ) -> Result<WhySummary, E> {
-        let mut scratch = WalkScratch::new(self.index.keys.len());
-        self.walk(limit, WalkMode::Show, &mut scratch, show)
+        let mut keys: Vec<&'graph str> = Vec::new();
+        self.show_nodes(limit, |path| {
+            keys.clear();
+            keys.extend(path.iter().map(|&node| self.index.keys[node]));
+            show(&keys)
+        })
     }
 
-    fn walk<E>(
+    fn show_nodes<E>(
+        &self,
+        limit: Option<usize>,
+        show: impl FnMut(&[usize]) -> Result<(), E>,
+    ) -> Result<WhySummary, E> {
+        let mut scratch = WalkScratch::new(self.index.keys.len(), self.targets.len());
+        self.walk_nodes(limit, WalkMode::Show, &mut scratch, show)
+    }
+
+    /// Computes `WhySummary` and collects shown paths as compact `u32` words
+    /// (node IDs plus path-end offsets) in a single traversal whenever total
+    /// collected words stay within `max_collected_nodes`. If the cap is
+    /// exceeded (e.g. massive acyclic `--all-paths`), drops the buffer and
+    /// finishes counting in O(1) per acyclic pair so peak memory remains
+    /// O(depth).
+    fn collect_summary_and_paths(
+        &self,
+        limit: Option<usize>,
+        max_collected_nodes: usize,
+    ) -> (WhySummary, Option<CollectedNodePaths>) {
+        let mut scratch = WalkScratch::new(self.index.keys.len(), self.targets.len());
+        self.collect_summary_and_paths_with_scratch(limit, max_collected_nodes, &mut scratch)
+    }
+
+    fn collect_summary_and_paths_with_scratch(
+        &self,
+        limit: Option<usize>,
+        max_collected_nodes: usize,
+        scratch: &mut WalkScratch,
+    ) -> (WhySummary, Option<CollectedNodePaths>) {
+        let mut summary = WhySummary {
+            count_exact: true,
+            version_count: self.version_count,
+            ..WhySummary::default()
+        };
+        let mut remaining = limit.unwrap_or(usize::MAX);
+        let mut budget = self.cyclic_search_budget;
+        let mut collected = Some(CollectedNodePaths::default());
+
+        for &root in &self.roots {
+            for (target_slot, &target) in self.targets.iter().enumerate() {
+                if root == target {
+                    summary.add(1, true);
+                    if remaining > 0 {
+                        remaining -= 1;
+                        summary.shown += 1;
+                        if let Some(buf) = collected.as_mut() {
+                            // 1 node word + 1 end offset word = 2 u32 words.
+                            if buf.word_count().saturating_add(2) <= max_collected_nodes {
+                                buf.push(&[root]);
+                            } else {
+                                collected = None;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let Some(pair) = scratch.plan_pair(&self.index, root, target_slot, target) else {
+                    continue;
+                };
+                match pair {
+                    PairCount::Exact {
+                        paths,
+                        total_nodes,
+                        saturated,
+                    } => {
+                        summary.add(paths, !saturated);
+                        let shown = usize::try_from(paths).unwrap_or(usize::MAX).min(remaining);
+                        if shown == 0 {
+                            continue;
+                        }
+                        remaining -= shown;
+                        summary.shown += shown as u64;
+                        if let Some(buf) = collected.as_mut() {
+                            // When all paths for this pair will be emitted, `total_nodes + paths`
+                            // is the exact `u32` word cost (nodes + end offsets), so overflow
+                            // skips enumeration immediately with zero wasted work. Otherwise each
+                            // non-trivial path costs at least 2 node IDs + 1 end offset = 3 words.
+                            let needed_words = if !saturated && shown as u64 == paths {
+                                usize::try_from(total_nodes.saturating_add(paths))
+                                    .unwrap_or(usize::MAX)
+                            } else {
+                                shown.saturating_mul(3)
+                            };
+                            if buf.word_count().saturating_add(needed_words) > max_collected_nodes {
+                                collected = None;
+                                continue;
+                            }
+                            let mut left = shown;
+                            let mut overflowed = false;
+                            let _ = scratch.search(&self.index, root, target, None, |path| {
+                                if buf
+                                    .word_count()
+                                    .saturating_add(path.len())
+                                    .saturating_add(1)
+                                    > max_collected_nodes
+                                {
+                                    overflowed = true;
+                                    return Ok::<_, std::convert::Infallible>(
+                                        std::ops::ControlFlow::Break(()),
+                                    );
+                                }
+                                buf.push(path);
+                                left -= 1;
+                                Ok(if left == 0 {
+                                    std::ops::ControlFlow::Break(())
+                                } else {
+                                    std::ops::ControlFlow::Continue(())
+                                })
+                            });
+                            if overflowed {
+                                collected = None;
+                            }
+                        }
+                    }
+                    PairCount::ThroughCycle => {
+                        if remaining == 0 {
+                            summary.add(1, false);
+                            continue;
+                        }
+                        let mut found = 0_u64;
+                        let outcome = if budget == 0 {
+                            SearchOutcome::OutOfBudget
+                        } else {
+                            match scratch.search(
+                                &self.index,
+                                root,
+                                target,
+                                Some(&mut budget),
+                                |path| {
+                                    found += 1;
+                                    if remaining == 0 {
+                                        return Ok::<_, std::convert::Infallible>(
+                                            std::ops::ControlFlow::Break(()),
+                                        );
+                                    }
+                                    remaining -= 1;
+                                    summary.shown += 1;
+                                    if let Some(buf) = collected.as_mut() {
+                                        if buf
+                                            .word_count()
+                                            .saturating_add(path.len())
+                                            .saturating_add(1)
+                                            <= max_collected_nodes
+                                        {
+                                            buf.push(path);
+                                        } else {
+                                            collected = None;
+                                        }
+                                    }
+                                    Ok(std::ops::ControlFlow::Continue(()))
+                                },
+                            ) {
+                                Ok(outcome) => outcome,
+                                Err(never) => match never {},
+                            }
+                        };
+                        if outcome == SearchOutcome::OutOfBudget {
+                            summary.search_stopped = true;
+                            if found == 0 && remaining > 0 {
+                                remaining -= 1;
+                                summary.shown += 1;
+                                found = 1;
+                                if let Some(buf) = collected.as_mut() {
+                                    let path = scratch.shortest_path(root, target);
+                                    if buf
+                                        .word_count()
+                                        .saturating_add(path.len())
+                                        .saturating_add(1)
+                                        <= max_collected_nodes
+                                    {
+                                        buf.push(&path);
+                                    } else {
+                                        collected = None;
+                                    }
+                                }
+                            }
+                        }
+                        summary.add(found.max(1), outcome == SearchOutcome::Finished);
+                    }
+                }
+            }
+        }
+        summary.limit_reached = limit.is_some() && remaining == 0;
+        (summary, collected)
+    }
+
+    fn walk_nodes<E>(
         &self,
         limit: Option<usize>,
         mode: WalkMode,
         scratch: &mut WalkScratch,
-        mut show: impl FnMut(&[&'graph str]) -> Result<(), E>,
+        mut show: impl FnMut(&[usize]) -> Result<(), E>,
     ) -> Result<WhySummary, E> {
         let mut summary = WhySummary {
             count_exact: true,
@@ -468,26 +688,27 @@ impl<'graph> WhyPlan<'graph> {
         };
         let mut remaining = limit.unwrap_or(usize::MAX);
         let mut budget = self.cyclic_search_budget;
-        let mut keys: Vec<&'graph str> = Vec::new();
 
         for &root in &self.roots {
-            for &target in &self.targets {
+            for (target_slot, &target) in self.targets.iter().enumerate() {
                 if root == target {
                     summary.add(1, true);
                     if remaining > 0 {
                         remaining -= 1;
                         summary.shown += 1;
                         if mode == WalkMode::Show {
-                            show(&[self.index.keys[root]])?;
+                            show(&[root])?;
                         }
                     }
                     continue;
                 }
-                let Some(pair) = scratch.plan_pair(&self.index, root, target) else {
+                let Some(pair) = scratch.plan_pair(&self.index, root, target_slot, target) else {
                     continue;
                 };
                 match pair {
-                    PairCount::Exact { paths, saturated } => {
+                    PairCount::Exact {
+                        paths, saturated, ..
+                    } => {
                         summary.add(paths, !saturated);
                         let shown = usize::try_from(paths).unwrap_or(usize::MAX).min(remaining);
                         if shown == 0 {
@@ -498,9 +719,7 @@ impl<'graph> WhyPlan<'graph> {
                         if mode == WalkMode::Show {
                             let mut left = shown;
                             scratch.search(&self.index, root, target, None, |path| {
-                                keys.clear();
-                                keys.extend(path.iter().map(|&node| self.index.keys[node]));
-                                show(&keys)?;
+                                show(path)?;
                                 left -= 1;
                                 Ok(if left == 0 {
                                     std::ops::ControlFlow::Break(())
@@ -531,9 +750,9 @@ impl<'graph> WhyPlan<'graph> {
                                     }
                                     remaining -= 1;
                                     summary.shown += 1;
-                                    keys.clear();
-                                    keys.extend(path.iter().map(|&node| self.index.keys[node]));
-                                    show(&keys)?;
+                                    if mode == WalkMode::Show {
+                                        show(path)?;
+                                    }
                                     Ok(std::ops::ControlFlow::Continue(()))
                                 },
                             )?
@@ -544,10 +763,10 @@ impl<'graph> WhyPlan<'graph> {
                                 remaining -= 1;
                                 summary.shown += 1;
                                 found = 1;
-                                let path = scratch.shortest_path(root, target);
-                                keys.clear();
-                                keys.extend(path.iter().map(|&node| self.index.keys[node]));
-                                show(&keys)?;
+                                if mode == WalkMode::Show {
+                                    let path = scratch.shortest_path(root, target);
+                                    show(&path)?;
+                                }
                             }
                         }
                         summary.add(found.max(1), outcome == SearchOutcome::Finished);
@@ -560,9 +779,10 @@ impl<'graph> WhyPlan<'graph> {
     }
 }
 
-/// A graph's nodes by position, in key order, with their edges.
+/// A graph's nodes by position, in key order, with their edges and direct node refs.
 struct GraphIndex<'graph> {
     keys: Vec<&'graph str>,
+    nodes: Vec<&'graph DepNode>,
     children: Vec<Vec<usize>>,
     parents: Vec<Vec<usize>>,
 }
@@ -576,10 +796,13 @@ impl<'graph> GraphIndex<'graph> {
             .enumerate()
             .map(|(position, key)| (*key, position))
             .collect();
+        let mut nodes = Vec::with_capacity(keys.len());
         let mut children = Vec::with_capacity(keys.len());
         let mut parents = vec![Vec::new(); keys.len()];
         for (parent, key) in keys.iter().enumerate() {
-            let node_children: Vec<usize> = graph.nodes[*key]
+            let dep_node = &graph.nodes[*key];
+            nodes.push(dep_node);
+            let node_children: Vec<usize> = dep_node
                 .dependencies
                 .iter()
                 .filter_map(|dependency| positions.get(dependency.as_str()).copied())
@@ -591,6 +814,7 @@ impl<'graph> GraphIndex<'graph> {
         }
         Self {
             keys,
+            nodes,
             children,
             parents,
         }
@@ -604,7 +828,11 @@ impl<'graph> GraphIndex<'graph> {
 /// How the paths from one root to one target count.
 enum PairCount {
     /// The nodes on those paths form no cycle, so this is every path.
-    Exact { paths: u64, saturated: bool },
+    Exact {
+        paths: u64,
+        total_nodes: u64,
+        saturated: bool,
+    },
     /// The nodes on those paths form a cycle: the paths must be tried.
     ThroughCycle,
 }
@@ -618,12 +846,42 @@ enum SearchOutcome {
     OutOfBudget,
 }
 
+/// Compact bitset cache of nodes that can reach each target (`O(T)` reverse BFS
+/// passes instead of `O(R * T)` when a graph has multiple roots).
+struct TargetReachBitset {
+    words: Vec<u64>,
+}
+
+impl TargetReachBitset {
+    #[inline]
+    fn new(node_count: usize) -> Self {
+        Self {
+            words: vec![0; node_count.div_ceil(64)],
+        }
+    }
+
+    #[inline]
+    fn contains(&self, node: usize) -> bool {
+        (self.words[node >> 6] & (1u64 << (node & 63))) != 0
+    }
+
+    #[inline]
+    fn insert(&mut self, node: usize) -> bool {
+        let mask = 1u64 << (node & 63);
+        let word = &mut self.words[node >> 6];
+        let fresh = (*word & mask) == 0;
+        *word |= mask;
+        fresh
+    }
+}
+
 /// Buffers a walk reuses for every root and target. Marks carry the epoch
 /// of the pair that set them, so a pair clears nothing it didn't touch.
 struct WalkScratch {
     epoch: u32,
-    /// Nodes that can reach the current target.
-    reaches_target: Vec<u32>,
+    node_count: usize,
+    /// Cached per-target backward-reachability bitsets.
+    target_reach: Vec<Option<TargetReachBitset>>,
     /// Nodes on some path from the current root to the current target.
     relevant: Vec<u32>,
     relevant_nodes: Vec<usize>,
@@ -631,6 +889,7 @@ struct WalkScratch {
     previous: Vec<usize>,
     parents_left: Vec<usize>,
     counts: Vec<u64>,
+    node_sums: Vec<u64>,
     queue: VecDeque<usize>,
     on_path: Vec<bool>,
     /// Each node on the path, with the next of its dependencies to follow.
@@ -638,25 +897,53 @@ struct WalkScratch {
     path: Vec<usize>,
     #[cfg(test)]
     expanded_edges: u64,
+    #[cfg(test)]
+    reverse_bfs_runs: usize,
 }
 
 impl WalkScratch {
-    fn new(len: usize) -> Self {
+    fn new(len: usize, target_count: usize) -> Self {
         Self {
             epoch: 0,
-            reaches_target: vec![0; len],
+            node_count: len,
+            target_reach: (0..target_count).map(|_| None).collect(),
             relevant: vec![0; len],
             relevant_nodes: Vec::new(),
             previous: vec![usize::MAX; len],
             parents_left: vec![0; len],
             counts: vec![0; len],
+            node_sums: vec![0; len],
             queue: VecDeque::new(),
             on_path: vec![false; len],
             stack: Vec::new(),
             path: Vec::new(),
             #[cfg(test)]
             expanded_edges: 0,
+            #[cfg(test)]
+            reverse_bfs_runs: 0,
         }
+    }
+
+    fn ensure_target_reach(&mut self, index: &GraphIndex<'_>, target_slot: usize, target: usize) {
+        if self.target_reach[target_slot].is_some() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.reverse_bfs_runs += 1;
+        }
+        let mut bitset = TargetReachBitset::new(self.node_count);
+        bitset.insert(target);
+        self.queue.clear();
+        self.queue.push_back(target);
+        while let Some(node) = self.queue.pop_front() {
+            for &parent in &index.parents[node] {
+                if bitset.insert(parent) {
+                    self.queue.push_back(parent);
+                }
+            }
+        }
+        self.target_reach[target_slot] = Some(bitset);
     }
 
     /// Marks the nodes on some path from `root` to `target` that doesn't
@@ -667,40 +954,33 @@ impl WalkScratch {
         &mut self,
         index: &GraphIndex<'_>,
         root: usize,
+        target_slot: usize,
         target: usize,
     ) -> Option<PairCount> {
+        self.ensure_target_reach(index, target_slot, target);
+        let reach = self.target_reach[target_slot].as_ref().unwrap();
+        if !reach.contains(root) {
+            return None;
+        }
+
         self.epoch = self.epoch.checked_add(1).unwrap_or_else(|| {
-            self.reaches_target.fill(0);
             self.relevant.fill(0);
             1
         });
         let epoch = self.epoch;
 
-        self.reaches_target[target] = epoch;
-        self.queue.push_back(target);
-        while let Some(node) = self.queue.pop_front() {
-            for &parent in &index.parents[node] {
-                if self.reaches_target[parent] != epoch {
-                    self.reaches_target[parent] = epoch;
-                    self.queue.push_back(parent);
-                }
-            }
-        }
-        if self.reaches_target[root] != epoch {
-            return None;
-        }
-
         self.relevant_nodes.clear();
         self.relevant[root] = epoch;
         self.previous[root] = usize::MAX;
         self.relevant_nodes.push(root);
+        self.queue.clear();
         self.queue.push_back(root);
         while let Some(node) = self.queue.pop_front() {
             if node == target {
                 continue;
             }
             for &child in &index.children[node] {
-                if self.reaches_target[child] == epoch && self.relevant[child] != epoch {
+                if reach.contains(child) && self.relevant[child] != epoch {
                     self.relevant[child] = epoch;
                     self.previous[child] = node;
                     self.relevant_nodes.push(child);
@@ -712,6 +992,7 @@ impl WalkScratch {
         for &node in &self.relevant_nodes {
             self.parents_left[node] = 0;
             self.counts[node] = 0;
+            self.node_sums[node] = 0;
         }
         for &node in &self.relevant_nodes {
             if node == target {
@@ -724,6 +1005,7 @@ impl WalkScratch {
             }
         }
         self.counts[root] = 1;
+        self.node_sums[root] = 1;
         let mut ready: Vec<usize> = Vec::new();
         if self.parents_left[root] == 0 {
             ready.push(root);
@@ -736,6 +1018,7 @@ impl WalkScratch {
                 continue;
             }
             let count = self.counts[node];
+            let node_sum = self.node_sums[node];
             for &child in &index.children[node] {
                 if self.relevant[child] != epoch {
                     continue;
@@ -744,6 +1027,9 @@ impl WalkScratch {
                     saturated = true;
                     u64::MAX
                 });
+                self.node_sums[child] = self.node_sums[child]
+                    .saturating_add(node_sum)
+                    .saturating_add(count);
                 self.parents_left[child] -= 1;
                 if self.parents_left[child] == 0 {
                     ready.push(child);
@@ -753,6 +1039,7 @@ impl WalkScratch {
         Some(if counted == self.relevant_nodes.len() {
             PairCount::Exact {
                 paths: self.counts[target],
+                total_nodes: self.node_sums[target],
                 saturated,
             }
         } else {
@@ -937,8 +1224,7 @@ impl<'graph, W: Write> TreeWalk<'graph, W> {
         let shared = !circular && self.expanded.contains(key.as_str());
         write_tree_meta(&mut self.writer, &self.prefix, self.use_color)?;
         write_tree_meta(&mut self.writer, connector, self.use_color)?;
-        self.writer
-            .write_all(render_tree_label(node, self.use_color).as_bytes())?;
+        write_tree_label(&mut self.writer, node, self.use_color)?;
         if circular {
             write_tree_meta(&mut self.writer, " (circular)", self.use_color)?;
         } else if shared {
@@ -966,36 +1252,25 @@ impl<'graph, W: Write> TreeWalk<'graph, W> {
 
 fn write_tree_meta<W: Write>(writer: &mut W, text: &str, use_color: bool) -> io::Result<()> {
     if use_color && !text.is_empty() {
-        write!(writer, "\x1b[2m{text}\x1b[22m")
+        writer.write_all(b"\x1b[2m")?;
+        writer.write_all(text.as_bytes())?;
+        writer.write_all(b"\x1b[22m")
     } else {
         writer.write_all(text.as_bytes())
     }
 }
 
-fn render_tree_label(node: &DepNode, use_color: bool) -> String {
+fn write_tree_label<W: Write>(writer: &mut W, node: &DepNode, use_color: bool) -> io::Result<()> {
     let name = sanitize_terminal_inline(&node.name);
     let version = sanitize_terminal_inline(&node.version);
-    format!(
-        "{}{}{}",
-        name,
-        color_tree_meta("@", use_color),
-        color_tree_version(&version, use_color)
-    )
-}
-
-fn color_tree_meta(text: &str, use_color: bool) -> String {
-    if use_color && !text.is_empty() {
-        format!("\x1b[2m{text}\x1b[22m")
-    } else {
-        text.to_string()
-    }
-}
-
-fn color_tree_version(text: &str, use_color: bool) -> String {
+    writer.write_all(name.as_bytes())?;
     if use_color {
-        format!("\x1b[33m{text}\x1b[39m")
+        writer.write_all(b"\x1b[2m@\x1b[22m\x1b[33m")?;
+        writer.write_all(version.as_bytes())?;
+        writer.write_all(b"\x1b[39m")
     } else {
-        text.to_string()
+        writer.write_all(b"@")?;
+        writer.write_all(version.as_bytes())
     }
 }
 
@@ -1079,58 +1354,116 @@ pub fn filter_graph(graph: &mut DepGraph, filter: &str) {
 /// would otherwise survive a `--depth 1` even though they are not in the
 /// reachable dependency tree.
 pub fn prune_to_depth(graph: &mut DepGraph, max_depth: usize) {
-    let mut keep: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-
-    for root_key in &graph.roots {
-        queue.push_back((root_key.clone(), 0));
+    let old_nodes = std::mem::take(&mut graph.nodes);
+    let mut keys = Vec::with_capacity(old_nodes.len());
+    let mut vals = Vec::with_capacity(old_nodes.len());
+    for (k, v) in old_nodes {
+        keys.push(k);
+        vals.push(v);
     }
 
-    while let Some((key, bfs_depth)) = queue.pop_front() {
-        if bfs_depth >= max_depth {
-            continue;
+    let keep = {
+        let idx_by_key: HashMap<&str, usize> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        let mut keep = vec![false; keys.len()];
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(graph.roots.len());
+
+        if max_depth > 0 {
+            for root_key in &graph.roots {
+                if let Some(&root_idx) = idx_by_key.get(root_key.as_str())
+                    && !keep[root_idx]
+                {
+                    keep[root_idx] = true;
+                    queue.push_back((root_idx, 0));
+                }
+            }
         }
-        if !keep.insert(key.clone()) {
-            continue;
+
+        while let Some((idx, bfs_depth)) = queue.pop_front() {
+            vals[idx].depth = bfs_depth;
+            let next_depth = bfs_depth + 1;
+            if next_depth >= max_depth {
+                continue;
+            }
+            for dep_key in &vals[idx].dependencies {
+                if let Some(&dep_idx) = idx_by_key.get(dep_key.as_str())
+                    && !keep[dep_idx]
+                {
+                    keep[dep_idx] = true;
+                    queue.push_back((dep_idx, next_depth));
+                }
+            }
         }
-        if let Some(node) = graph.nodes.get(&key) {
-            for dep_key in &node.dependencies {
-                queue.push_back((dep_key.clone(), bfs_depth + 1));
+
+        for (idx, node) in vals.iter_mut().enumerate() {
+            if keep[idx] {
+                node.dependencies
+                    .retain(|dep_key| idx_by_key.get(dep_key.as_str()).is_some_and(|&j| keep[j]));
+            }
+        }
+        keep
+    };
+
+    let kept_count = keep.iter().filter(|&&k| k).count();
+    let mut next_nodes = HashMap::with_capacity(kept_count);
+    for ((k, v), keep_node) in keys.into_iter().zip(vals).zip(keep) {
+        if keep_node {
+            next_nodes.insert(k, v);
+        }
+    }
+    graph.nodes = next_nodes;
+}
+
+fn recompute_depths(nodes: &mut HashMap<String, DepNode>, roots: &[String]) {
+    let old_nodes = std::mem::take(nodes);
+    let mut keys = Vec::with_capacity(old_nodes.len());
+    let mut vals = Vec::with_capacity(old_nodes.len());
+    for (k, v) in old_nodes {
+        keys.push(k);
+        vals.push(v);
+    }
+
+    {
+        let idx_by_key: HashMap<&str, usize> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        let mut visited = vec![false; keys.len()];
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(roots.len());
+        for node in &mut vals {
+            node.depth = 0;
+        }
+        for root in roots {
+            if let Some(&root_idx) = idx_by_key.get(root.as_str())
+                && !visited[root_idx]
+            {
+                visited[root_idx] = true;
+                queue.push_back((root_idx, 0));
+            }
+        }
+        while let Some((idx, depth)) = queue.pop_front() {
+            vals[idx].depth = depth;
+            let next_depth = depth + 1;
+            for target in &vals[idx].dependencies {
+                if let Some(&target_idx) = idx_by_key.get(target.as_str())
+                    && !visited[target_idx]
+                {
+                    visited[target_idx] = true;
+                    queue.push_back((target_idx, next_depth));
+                }
             }
         }
     }
 
-    graph.nodes.retain(|k, _| keep.contains(k));
-
-    for node in graph.nodes.values_mut() {
-        node.dependencies.retain(|dep_key| keep.contains(dep_key));
+    let mut next_nodes = HashMap::with_capacity(keys.len());
+    for (k, v) in keys.into_iter().zip(vals) {
+        next_nodes.insert(k, v);
     }
-}
-
-fn recompute_depths(nodes: &mut HashMap<String, DepNode>, roots: &[String]) {
-    for node in nodes.values_mut() {
-        node.depth = usize::MAX;
-    }
-    let mut queue = VecDeque::from_iter(roots.iter().map(|key| (key.clone(), 0)));
-    while let Some((key, depth)) = queue.pop_front() {
-        let Some(node) = nodes.get_mut(&key) else {
-            continue;
-        };
-        if node.depth != usize::MAX {
-            continue;
-        }
-        node.depth = depth;
-        queue.extend(
-            node.dependencies
-                .iter()
-                .map(|target| (target.clone(), depth + 1)),
-        );
-    }
-    for node in nodes.values_mut() {
-        if node.depth == usize::MAX {
-            node.depth = 0;
-        }
-    }
+    *nodes = next_nodes;
 }
 
 /// Recompute graph stats after a mutation (filter, depth-prune,
@@ -1138,6 +1471,12 @@ fn recompute_depths(nodes: &mut HashMap<String, DepNode>, roots: &[String]) {
 /// root nodes so `total_packages` is the user-meaningful count.
 pub fn recompute_stats(graph: &mut DepGraph) {
     recompute_depths(&mut graph.nodes, &graph.roots);
+    recompute_stats_with_fresh_depths(graph);
+}
+
+/// Recompute graph stats when node depths have already been computed by an
+/// immediately preceding BFS pass, avoiding a redundant `HashMap` rebuild.
+pub(crate) fn recompute_stats_with_fresh_depths(graph: &mut DepGraph) {
     let lpm_count = graph
         .nodes
         .values()
@@ -1166,116 +1505,187 @@ pub fn recompute_stats(graph: &mut DepGraph) {
 
 // ── Escape Helpers ─────────────────────────────────────────────────
 
-/// Escape a string for safe embedding in HTML content.
+/// Escape a string for safe embedding in HTML content in a single pass.
 fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut start = 0usize;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let replacement = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        out.push_str(&s[start..index]);
+        out.push_str(replacement);
+        start = index + 1;
+    }
+    out.push_str(&s[start..]);
+    out
 }
 
-/// Escape a string for safe use in DOT quoted strings.
+/// Write a string escaped for DOT quoted strings without intermediate allocations.
+fn write_dot_escaped<W: Write>(writer: &mut W, s: &str) -> io::Result<()> {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for pos in memchr::memchr2_iter(b'\\', b'"', bytes) {
+        if pos > start {
+            writer.write_all(&bytes[start..pos])?;
+        }
+        writer.write_all(if bytes[pos] == b'\\' {
+            b"\\\\"
+        } else {
+            b"\\\""
+        })?;
+        start = pos + 1;
+    }
+    if start < bytes.len() {
+        writer.write_all(&bytes[start..])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn dot_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = Vec::with_capacity(s.len());
+    write_dot_escaped(&mut out, s).expect("escape DOT string");
+    String::from_utf8(out).expect("escaped DOT string must be UTF-8")
 }
 
-/// Escape a string for safe use in Mermaid label text.
-/// Mermaid uses `["label"]` syntax, so we must escape `"` and `]` which would
-/// break out of the label. Also escape `<`, `>`, `{`, `}`, `(`, `)` which are
-/// Mermaid node-shape delimiters.
+/// Write a string escaped for Mermaid `["label"]` syntax in a single pass.
+fn write_mermaid_escaped<W: Write>(writer: &mut W, s: &str) -> io::Result<()> {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let replacement: &[u8] = match byte {
+            b'&' => b"&amp;",
+            b'"' => b"&quot;",
+            b']' => b"&#93;",
+            b'[' => b"&#91;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            b'{' => b"&#123;",
+            b'}' => b"&#125;",
+            b'(' => b"&#40;",
+            b')' => b"&#41;",
+            _ => continue,
+        };
+        if index > start {
+            writer.write_all(&bytes[start..index])?;
+        }
+        writer.write_all(replacement)?;
+        start = index + 1;
+    }
+    if start < bytes.len() {
+        writer.write_all(&bytes[start..])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn mermaid_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace(']', "&#93;")
-        .replace('[', "&#91;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('{', "&#123;")
-        .replace('}', "&#125;")
-        .replace('(', "&#40;")
-        .replace(')', "&#41;")
+    let mut out = Vec::with_capacity(s.len());
+    write_mermaid_escaped(&mut out, s).expect("escape Mermaid string");
+    String::from_utf8(out).expect("escaped Mermaid string must be UTF-8")
 }
 
 // ── DOT Renderer ───────────────────────────────────────────────────
 
-pub fn render_dot(graph: &DepGraph) -> String {
-    let mut output = String::from(
-        "digraph deps {\n  rankdir=LR;\n  node [shape=box, fontname=\"monospace\", fontsize=10];\n\n",
-    );
+pub fn write_dot<W: Write>(mut writer: W, graph: &DepGraph) -> io::Result<()> {
+    writer.write_all(
+        b"digraph deps {\n  rankdir=LR;\n  node [shape=box, fontname=\"monospace\", fontsize=10];\n\n",
+    )?;
 
     // Sort keys for deterministic output (HashMap iteration order varies between runs)
-    let mut sorted_keys: Vec<&String> = graph.nodes.keys().collect();
-    sorted_keys.sort();
+    let mut sorted_keys: Vec<&str> = graph.nodes.keys().map(String::as_str).collect();
+    sorted_keys.sort_unstable();
 
     // Nodes with colors
-    for key in &sorted_keys {
-        let node = &graph.nodes[*key];
+    for &key in &sorted_keys {
+        let node = &graph.nodes[key];
         let color = match (&node.registry, node.is_duplicate) {
             (_, true) => "#f59e0b",
             (Registry::Lpm, _) => "#10b981",
             _ => "#6b7280",
         };
-        output.push_str(&format!(
-            "  \"{}\" [color=\"{}\"];\n",
-            dot_escape(key),
-            color
-        ));
+        writer.write_all(b"  \"")?;
+        write_dot_escaped(&mut writer, key)?;
+        writer.write_all(b"\" [color=\"")?;
+        writer.write_all(color.as_bytes())?;
+        writer.write_all(b"\"];\n")?;
     }
 
-    output.push('\n');
+    writer.write_all(b"\n")?;
 
     // Edges (sorted for deterministic output)
-    for key in &sorted_keys {
-        let node = &graph.nodes[*key];
+    for &key in &sorted_keys {
+        let node = &graph.nodes[key];
         for dep_key in &node.dependencies {
-            output.push_str(&format!(
-                "  \"{}\" -> \"{}\";\n",
-                dot_escape(key),
-                dot_escape(dep_key)
-            ));
+            writer.write_all(b"  \"")?;
+            write_dot_escaped(&mut writer, key)?;
+            writer.write_all(b"\" -> \"")?;
+            write_dot_escaped(&mut writer, dep_key)?;
+            writer.write_all(b"\";\n")?;
         }
     }
 
-    output.push_str("}\n");
-    output
+    writer.write_all(b"}\n")
+}
+
+#[cfg(test)]
+pub fn render_dot(graph: &DepGraph) -> String {
+    let mut output = Vec::with_capacity(graph.nodes.len() * 96 + 128);
+    write_dot(&mut output, graph).expect("write graph DOT");
+    String::from_utf8(output).expect("graph DOT must be UTF-8")
 }
 
 // ── Mermaid Renderer ───────────────────────────────────────────────
 
-pub fn render_mermaid(graph: &DepGraph) -> String {
-    let mut output = String::from("graph LR\n");
-    let mut sorted_keys: Vec<&String> = graph.nodes.keys().collect();
+pub fn write_mermaid<W: Write>(mut writer: W, graph: &DepGraph) -> io::Result<()> {
+    writer.write_all(b"graph LR\n")?;
+    let mut sorted_keys: Vec<&str> = graph.nodes.keys().map(String::as_str).collect();
     sorted_keys.sort_unstable();
     let node_ids: HashMap<&str, usize> = sorted_keys
         .iter()
         .enumerate()
-        .map(|(index, key)| (key.as_str(), index))
+        .map(|(index, &key)| (key, index))
         .collect();
 
-    for (index, key) in sorted_keys.iter().enumerate() {
-        output.push_str(&format!("  n{index}[\"{}\"]\n", mermaid_escape(key)));
+    for (index, &key) in sorted_keys.iter().enumerate() {
+        write!(writer, "  n{index}[\"")?;
+        write_mermaid_escaped(&mut writer, key)?;
+        writer.write_all(b"\"]\n")?;
     }
-    output.push('\n');
+    writer.write_all(b"\n")?;
 
-    for (index, key) in sorted_keys.iter().enumerate() {
-        let node = &graph.nodes[*key];
+    for (index, &key) in sorted_keys.iter().enumerate() {
+        let node = &graph.nodes[key];
         for dep_key in &node.dependencies {
-            if let Some(target) = node_ids.get(dep_key.as_str()) {
-                output.push_str(&format!("  n{index} --> n{target}\n"));
+            if let Some(&target) = node_ids.get(dep_key.as_str()) {
+                writeln!(writer, "  n{index} --> n{target}")?;
             }
         }
     }
 
-    for (index, key) in sorted_keys.iter().enumerate() {
-        let node = &graph.nodes[*key];
+    for (index, &key) in sorted_keys.iter().enumerate() {
+        let node = &graph.nodes[key];
         if node.registry == Registry::Lpm {
-            output.push_str(&format!("  style n{index} fill:#10b981,color:#fff\n"));
+            writeln!(writer, "  style n{index} fill:#10b981,color:#fff")?;
         } else if node.is_duplicate {
-            output.push_str(&format!("  style n{index} fill:#f59e0b,color:#fff\n"));
+            writeln!(writer, "  style n{index} fill:#f59e0b,color:#fff")?;
         }
     }
-    output
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn render_mermaid(graph: &DepGraph) -> String {
+    let mut output = Vec::with_capacity(graph.nodes.len() * 64 + 32);
+    write_mermaid(&mut output, graph).expect("write graph Mermaid");
+    String::from_utf8(output).expect("graph Mermaid must be UTF-8")
 }
 
 // ── JSON Renderer ──────────────────────────────────────────────────
@@ -1505,7 +1915,7 @@ pub fn write_why<W: Write>(
         .values()
         .any(|n| n.name == target_name && n.is_direct);
     let plan = graph.why_plan(target_name);
-    let summary = plan.summary(path_limit);
+    let (summary, collected) = plan.collect_summary_and_paths(path_limit, MAX_COLLECTED_PATH_NODES);
 
     if summary.count == 0 {
         writeln!(writer, "{target_display} is not in your dependency tree.")?;
@@ -1523,26 +1933,50 @@ pub fn write_why<W: Write>(
         summary.count
     )?;
 
-    let shown = plan.show(path_limit, |path| {
+    let mut terminal_labels: Vec<Option<String>> = vec![None; plan.node_count()];
+    let mut write_node_path = |path: &[usize]| -> io::Result<()> {
         writer.write_all(b"  ")?;
-        for (index, key) in path.iter().enumerate() {
+        for (index, &node_id) in path.iter().enumerate() {
             if index > 0 {
                 writer.write_all(" → ".as_bytes())?;
             }
-            if let Some(node) = graph.nodes.get(*key) {
-                write!(
-                    writer,
+            let label = terminal_labels[node_id].get_or_insert_with(|| {
+                let node = plan.index.nodes[node_id];
+                format!(
                     "{}@{}",
                     sanitize_terminal_inline(&node.name),
                     sanitize_terminal_inline(&node.version)
-                )?;
-            } else {
-                writer.write_all(sanitize_terminal_inline(key).as_bytes())?;
-            }
+                )
+            });
+            writer.write_all(label.as_bytes())?;
         }
         writeln!(writer)
-    })?;
-    debug_assert_eq!(shown, summary);
+    };
+
+    if let Some(collected) = collected {
+        for path in collected.iter_usize() {
+            writer.write_all(b"  ")?;
+            for (index, &node_id) in path.iter().enumerate() {
+                if index > 0 {
+                    writer.write_all(" → ".as_bytes())?;
+                }
+                let idx = node_id as usize;
+                let label = terminal_labels[idx].get_or_insert_with(|| {
+                    let node = plan.index.nodes[idx];
+                    format!(
+                        "{}@{}",
+                        sanitize_terminal_inline(&node.name),
+                        sanitize_terminal_inline(&node.version)
+                    )
+                });
+                writer.write_all(label.as_bytes())?;
+            }
+            writeln!(writer)?;
+        }
+    } else {
+        let shown = plan.show_nodes(path_limit, &mut write_node_path)?;
+        debug_assert_eq!(shown, summary);
+    }
 
     write_why_trailer(&mut writer, &summary)?;
 
@@ -1658,37 +2092,56 @@ fn truncate_integrity(integrity: &str) -> String {
 // ── Why JSON ───────────────────────────────────────────────────────
 
 /// Writes [`write_why`]'s report as JSON. `paths` and `path_keys` hold the
-/// same shown paths, by display name and by graph key. With a limit, one
-/// walk collects them; without one, each array walks them again rather
-/// than holding every path in memory.
+/// same shown paths, by display name and by graph key. A single walk collects
+/// compact `u32` node IDs up to [`MAX_COLLECTED_PATH_NODES`]; only graphs
+/// exceeding that cap under `--all-paths` fall back to streaming each array.
 pub fn write_why_json<W: Write>(
-    mut writer: W,
+    writer: W,
     graph: &DepGraph,
     target_name: &str,
     path_limit: Option<usize>,
     overrides_state: Option<&crate::overrides_state::OverridesState>,
     patch_state: Option<&crate::patch_state::PatchState>,
 ) -> Result<(), serde_json::Error> {
-    let plan = graph.why_plan(target_name);
-    let (summary, collected) = if path_limit.is_some() {
-        let mut collected = CollectedPaths::default();
-        let summary = match plan.show(path_limit, |path| {
-            collected.push(path);
-            Ok::<(), std::convert::Infallible>(())
-        }) {
-            Ok(summary) => summary,
-            Err(never) => match never {},
-        };
-        (summary, Some(collected))
-    } else {
-        (plan.summary(None), None)
-    };
-    let output = WhyJson {
+    write_why_json_with_cap(
+        writer,
         graph,
         target_name,
+        path_limit,
+        MAX_COLLECTED_PATH_NODES,
+        overrides_state,
+        patch_state,
+    )
+}
+
+fn write_why_json_with_cap<W: Write>(
+    mut writer: W,
+    graph: &DepGraph,
+    target_name: &str,
+    path_limit: Option<usize>,
+    max_collected_nodes: usize,
+    overrides_state: Option<&crate::overrides_state::OverridesState>,
+    patch_state: Option<&crate::patch_state::PatchState>,
+) -> Result<(), serde_json::Error> {
+    let plan = graph.why_plan(target_name);
+    let (summary, collected) = plan.collect_summary_and_paths(path_limit, max_collected_nodes);
+    let mut display_labels: Vec<Option<String>> = vec![None; plan.node_count()];
+    if let Some(ref collected) = collected {
+        for &node_id in &collected.nodes {
+            let idx = node_id as usize;
+            if display_labels[idx].is_none() {
+                let node = plan.index.nodes[idx];
+                display_labels[idx] = Some(format!("{}@{}", node.name, node.version));
+            }
+        }
+    }
+    let output = WhyJson {
+        target_name,
         plan: &plan,
+        path_limit,
         summary,
         collected: collected.as_ref(),
+        display_labels: &display_labels,
         overrides_state,
         patch_state,
     };
@@ -1696,23 +2149,33 @@ pub fn write_why_json<W: Write>(
     writer.write_all(b"\n").map_err(serde_json::Error::io)
 }
 
-/// Shown paths, one after another.
+/// Shown paths stored as compact `u32` node IDs into `WhyPlan::index`.
 #[derive(Default)]
-struct CollectedPaths<'graph> {
-    nodes: Vec<&'graph str>,
+struct CollectedNodePaths {
+    nodes: Vec<u32>,
     /// Where each path ends in `nodes`.
-    ends: Vec<usize>,
+    ends: Vec<u32>,
 }
 
-impl<'graph> CollectedPaths<'graph> {
-    fn push(&mut self, path: &[&'graph str]) {
-        self.nodes.extend_from_slice(path);
-        self.ends.push(self.nodes.len());
+impl CollectedNodePaths {
+    #[inline]
+    fn word_count(&self) -> usize {
+        self.nodes.len() + self.ends.len()
     }
 
-    fn iter(&self) -> impl Iterator<Item = &[&'graph str]> + '_ {
-        let mut start = 0;
+    fn push(&mut self, path: &[usize]) {
+        self.nodes.extend(
+            path.iter()
+                .map(|&id| u32::try_from(id).expect("node id fits u32")),
+        );
+        self.ends
+            .push(u32::try_from(self.nodes.len()).expect("collected path length fits u32"));
+    }
+
+    fn iter_usize(&self) -> impl Iterator<Item = &[u32]> + '_ {
+        let mut start = 0usize;
         self.ends.iter().map(move |&end| {
+            let end = end as usize;
             let path = &self.nodes[start..end];
             start = end;
             path
@@ -1721,11 +2184,12 @@ impl<'graph> CollectedPaths<'graph> {
 }
 
 struct WhyJson<'graph, 'value> {
-    graph: &'graph DepGraph,
     target_name: &'value str,
     plan: &'value WhyPlan<'graph>,
+    path_limit: Option<usize>,
     summary: WhySummary,
-    collected: Option<&'value CollectedPaths<'graph>>,
+    collected: Option<&'value CollectedNodePaths>,
+    display_labels: &'value [Option<String>],
     overrides_state: Option<&'value crate::overrides_state::OverridesState>,
     patch_state: Option<&'value crate::patch_state::PatchState>,
 }
@@ -1746,10 +2210,11 @@ impl Serialize for WhyJson<'_, '_> {
             output.serialize_field(
                 field,
                 &WhyJsonPaths {
-                    graph: self.graph,
                     plan: self.plan,
+                    path_limit: self.path_limit,
                     summary: &self.summary,
                     collected: self.collected,
+                    display_labels: self.display_labels,
                     keys,
                 },
             )?;
@@ -1836,29 +2301,13 @@ impl Serialize for WhyJsonPatchHits<'_> {
 }
 
 struct WhyJsonPaths<'graph, 'value> {
-    graph: &'graph DepGraph,
     plan: &'value WhyPlan<'graph>,
+    path_limit: Option<usize>,
     summary: &'value WhySummary,
-    collected: Option<&'value CollectedPaths<'graph>>,
+    collected: Option<&'value CollectedNodePaths>,
+    display_labels: &'value [Option<String>],
     /// Write each path's graph keys rather than its display names.
     keys: bool,
-}
-
-impl<'graph> WhyJsonPaths<'graph, '_> {
-    fn element<S: SerializeSeq>(
-        &self,
-        paths: &mut S,
-        path: &[&'graph str],
-    ) -> Result<(), S::Error> {
-        if self.keys {
-            paths.serialize_element(path)
-        } else {
-            paths.serialize_element(&WhyJsonPath {
-                graph: self.graph,
-                path,
-            })
-        }
-    }
 }
 
 impl Serialize for WhyJsonPaths<'_, '_> {
@@ -1870,38 +2319,123 @@ impl Serialize for WhyJsonPaths<'_, '_> {
         let mut paths = serializer.serialize_seq(len)?;
         match self.collected {
             Some(collected) => {
-                for path in collected.iter() {
-                    self.element(&mut paths, path)?;
+                for path in collected.iter_usize() {
+                    if self.keys {
+                        paths.serialize_element(&WhyJsonKeyPathU32 {
+                            keys: &self.plan.index.keys,
+                            path,
+                        })?;
+                    } else {
+                        paths.serialize_element(&WhyJsonDisplayPathU32 {
+                            display_labels: self.display_labels,
+                            path,
+                        })?;
+                    }
                 }
             }
             None => {
-                self.plan
-                    .show(None, |path| self.element(&mut paths, path))?;
+                self.plan.show_nodes(self.path_limit, |path| {
+                    if self.keys {
+                        paths.serialize_element(&WhyJsonKeyPathUsize {
+                            keys: &self.plan.index.keys,
+                            path,
+                        })
+                    } else {
+                        paths.serialize_element(&WhyJsonDisplayPathUsize {
+                            nodes: &self.plan.index.nodes,
+                            path,
+                        })
+                    }
+                })?;
             }
         }
         paths.end()
     }
 }
 
-struct WhyJsonPath<'graph, 'path> {
-    graph: &'graph DepGraph,
-    path: &'path [&'graph str],
+struct WhyJsonKeyPathU32<'graph, 'path> {
+    keys: &'path [&'graph str],
+    path: &'path [u32],
 }
 
-impl Serialize for WhyJsonPath<'_, '_> {
+impl Serialize for WhyJsonKeyPathU32<'_, '_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        let mut path = serializer.serialize_seq(Some(self.path.len()))?;
-        for key in self.path {
-            if let Some(node) = self.graph.nodes.get(*key) {
-                path.serialize_element(&format!("{}@{}", node.name, node.version))?;
-            } else {
-                path.serialize_element(key)?;
-            }
+        let mut seq = serializer.serialize_seq(Some(self.path.len()))?;
+        for &node_id in self.path {
+            seq.serialize_element(self.keys[node_id as usize])?;
         }
-        path.end()
+        seq.end()
+    }
+}
+
+struct WhyJsonDisplayPathU32<'path> {
+    display_labels: &'path [Option<String>],
+    path: &'path [u32],
+}
+
+impl Serialize for WhyJsonDisplayPathU32<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.path.len()))?;
+        for &node_id in self.path {
+            let label = self.display_labels[node_id as usize]
+                .as_deref()
+                .expect("collected node label pre-populated");
+            seq.serialize_element(label)?;
+        }
+        seq.end()
+    }
+}
+
+struct WhyJsonKeyPathUsize<'graph, 'path> {
+    keys: &'path [&'graph str],
+    path: &'path [usize],
+}
+
+impl Serialize for WhyJsonKeyPathUsize<'_, '_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.path.len()))?;
+        for &node_id in self.path {
+            seq.serialize_element(self.keys[node_id])?;
+        }
+        seq.end()
+    }
+}
+
+struct WhyJsonDisplayPathUsize<'graph, 'path> {
+    nodes: &'path [&'graph DepNode],
+    path: &'path [usize],
+}
+
+struct WhyJsonDisplayNode<'a>(&'a DepNode);
+
+impl Serialize for WhyJsonDisplayNode<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.collect_str(&format_args!("{}@{}", self.0.name, self.0.version))
+    }
+}
+
+impl Serialize for WhyJsonDisplayPathUsize<'_, '_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.path.len()))?;
+        for &node_id in self.path {
+            seq.serialize_element(&WhyJsonDisplayNode(self.nodes[node_id]))?;
+        }
+        seq.end()
     }
 }
 
@@ -4917,6 +5451,226 @@ mod tests {
         assert!(
             !dot.contains("neo.highlight"),
             "DOT should not contain unrelated: {dot}"
+        );
+    }
+
+    #[test]
+    fn collect_summary_and_paths_evaluates_cyclic_dfs_once_for_bounded_and_all_paths() {
+        let graph = cyclic_and_acyclic_versions();
+        let budget = 25;
+        let plan = graph.why_plan("target").with_cyclic_search_budget(budget);
+
+        for limit in [Some(10), None] {
+            let mut scratch = WalkScratch::new(plan.node_count(), plan.targets.len());
+            let (summary, collected) = plan.collect_summary_and_paths_with_scratch(
+                limit,
+                MAX_COLLECTED_PATH_NODES,
+                &mut scratch,
+            );
+            let collected = collected.expect("small cyclic graph fits collection budget");
+            assert!(
+                scratch.expanded_edges <= budget + 16,
+                "single-pass collect should not repeat cyclic DFS (expanded={}, budget={})",
+                scratch.expanded_edges,
+                budget
+            );
+            let (expected_summary, expected_paths) = walk(&plan, limit);
+            assert_eq!(summary, expected_summary);
+            let actual_paths: Vec<Vec<String>> = collected
+                .iter_usize()
+                .map(|path| {
+                    path.iter()
+                        .map(|&id| plan.index.keys[id as usize].to_string())
+                        .collect()
+                })
+                .collect();
+            assert_eq!(actual_paths, expected_paths);
+        }
+    }
+
+    #[test]
+    fn why_json_streaming_fallback_honors_finite_path_limit() {
+        let graph = cyclic_and_acyclic_versions();
+        let mut collected_out = Vec::new();
+        write_why_json_with_cap(
+            &mut collected_out,
+            &graph,
+            "target",
+            Some(1),
+            MAX_COLLECTED_PATH_NODES,
+            None,
+            None,
+        )
+        .expect("collected why JSON");
+        let mut streaming_out = Vec::new();
+        write_why_json_with_cap(&mut streaming_out, &graph, "target", Some(1), 1, None, None)
+            .expect("streaming fallback why JSON");
+
+        assert_eq!(
+            String::from_utf8(streaming_out).unwrap(),
+            String::from_utf8(collected_out).unwrap(),
+            "streaming fallback must emit byte-identical JSON and honor finite path_limit"
+        );
+    }
+
+    #[test]
+    fn why_plan_caches_reverse_bfs_once_per_target_across_multiple_roots() {
+        let mut target_v2 = package("target", &[]);
+        target_v2.version = "2.0.0".into();
+        let packages = vec![
+            package("root-a", &["target@1.0.0"]),
+            package("root-b", &["target@1.0.0", "target@2.0.0"]),
+            package("root-c", &["target@2.0.0"]),
+            package("root-d", &["target@1.0.0"]),
+            package("target", &[]),
+            target_v2,
+        ];
+        let direct = HashSet::from([
+            "root-a".to_string(),
+            "root-b".to_string(),
+            "root-c".to_string(),
+            "root-d".to_string(),
+        ]);
+        let mut graph = DepGraph::from_lockfile(&packages, &direct, "app@1.0.0");
+        // Promote the four workspace roots so R = 4 and T = 2.
+        graph.roots = vec![
+            "root-a@1.0.0".to_string(),
+            "root-b@1.0.0".to_string(),
+            "root-c@1.0.0".to_string(),
+            "root-d@1.0.0".to_string(),
+        ];
+
+        let plan = graph.why_plan("target");
+        let mut scratch = WalkScratch::new(plan.node_count(), plan.targets.len());
+        let (summary, _) = plan.collect_summary_and_paths_with_scratch(
+            None,
+            MAX_COLLECTED_PATH_NODES,
+            &mut scratch,
+        );
+        assert_eq!(summary.count, 5);
+        assert_eq!(
+            scratch.reverse_bfs_runs, 2,
+            "reverse BFS must execute once per target (T=2), not once per root*target (R*T=8)"
+        );
+    }
+
+    #[test]
+    fn classify_registry_fast_path_matches_url_parser() {
+        let cases = [
+            (None, Registry::Unknown),
+            (
+                Some("git+https://github.com/org/repo.git"),
+                Registry::Unknown,
+            ),
+            (Some("registry+https://registry.npmjs.org"), Registry::Npm),
+            (
+                Some("registry+https://registry.npmjs.org/express/-/express-4.21.0.tgz"),
+                Registry::Npm,
+            ),
+            (Some("registry+https://npmjs.org/pkg"), Registry::Npm),
+            (Some("registry+https://lpm.dev"), Registry::Lpm),
+            (
+                Some("registry+https://lpm.dev/api/v1/tarball"),
+                Registry::Lpm,
+            ),
+            (
+                Some("registry+http://lpm.dev/api/v1/tarball"),
+                Registry::Lpm,
+            ),
+            (Some("registry+https://lpm.dev:443/tarball"), Registry::Lpm),
+            (
+                Some("registry+https://lpm.dev.evil.example/tarball"),
+                Registry::Unknown,
+            ),
+            (
+                Some("registry+https://lpm.dev@evil.example/tarball"),
+                Registry::Unknown,
+            ),
+            (
+                Some("registry+https://registry.npmjs.org@evil.example/tarball"),
+                Registry::Unknown,
+            ),
+            (Some("registry+https://lpm.dev/has space"), Registry::Lpm),
+            (Some("registry+not a valid url"), Registry::Unknown),
+        ];
+
+        for (source, expected) in cases {
+            assert_eq!(classify_registry(source), expected, "source={source:?}");
+        }
+    }
+
+    #[test]
+    fn html_escape_single_pass_escapes_all_reserved_characters() {
+        assert_eq!(
+            html_escape(r#"<script>&"'</script>"#),
+            "&lt;script&gt;&amp;&quot;&#39;&lt;/script&gt;"
+        );
+        assert_eq!(html_escape("plain-text-1.2.3"), "plain-text-1.2.3");
+    }
+
+    #[test]
+    fn why_plan_skips_enumeration_upfront_when_exact_word_cost_exceeds_cap() {
+        // Diamond lattice: 8 layers of 2 branches -> 2^8 = 256 paths, each 11 nodes
+        // (app + layer_0..layer_7 + target + 1 end offset = 12 words/path = 3072 words).
+        let mut packages = Vec::new();
+        for layer in 0..8 {
+            let next_a = if layer == 7 {
+                "target@1.0.0".to_string()
+            } else {
+                format!("l{}-a@1.0.0", layer + 1)
+            };
+            let next_b = if layer == 7 {
+                "target@1.0.0".to_string()
+            } else {
+                format!("l{}-b@1.0.0", layer + 1)
+            };
+            let deps: Vec<&str> = if layer == 7 {
+                vec![next_a.as_str()]
+            } else {
+                vec![next_a.as_str(), next_b.as_str()]
+            };
+            packages.push(package(&format!("l{layer}-a"), &deps));
+            packages.push(package(&format!("l{layer}-b"), &deps));
+        }
+        packages.push(package("target", &[]));
+        let direct = HashSet::from(["l0-a".to_string(), "l0-b".to_string()]);
+        let graph = DepGraph::from_lockfile(&packages, &direct, "app@1.0.0");
+
+        let plan = graph.why_plan("target");
+        let mut scratch = WalkScratch::new(plan.node_count(), plan.targets.len());
+        // Cap below exact word count (3072) but above naive 256 * 3 = 768 lower bound.
+        let (summary, collected) =
+            plan.collect_summary_and_paths_with_scratch(None, 2000, &mut scratch);
+        assert_eq!(summary.count, 256);
+        assert!(collected.is_none());
+        assert_eq!(
+            scratch.expanded_edges, 0,
+            "exact DP word budget must abort before expanding any DFS edges"
+        );
+    }
+
+    #[test]
+    fn why_plan_out_of_budget_shortest_path_enforces_exact_word_count_cap() {
+        // Cycle a <-> b -> target with zero cyclic search budget forces the
+        // out-of-budget shortest-path fallback (app -> a -> b -> target = 4 nodes + 1 end word = 5 words).
+        let packages = vec![
+            package("a", &["b@1.0.0"]),
+            package("b", &["a@1.0.0", "target@1.0.0"]),
+            package("target", &[]),
+        ];
+        let direct = HashSet::from(["a".to_string()]);
+        let graph = DepGraph::from_lockfile(&packages, &direct, "app@1.0.0");
+
+        let plan = graph.why_plan("target").with_cyclic_search_budget(0);
+        let mut scratch = WalkScratch::new(plan.node_count(), plan.targets.len());
+        // Cap = 4 fits 4 nodes alone, but NOT 4 nodes + 1 end offset word (= 5 words).
+        let (summary, collected) =
+            plan.collect_summary_and_paths_with_scratch(None, 4, &mut scratch);
+        assert!(summary.search_stopped);
+        assert_eq!(summary.shown, 1);
+        assert!(
+            collected.is_none(),
+            "out-of-budget shortest-path fallback must account for both node IDs and path-end word"
         );
     }
 }

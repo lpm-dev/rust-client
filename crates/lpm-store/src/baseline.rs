@@ -244,17 +244,21 @@ impl V2BaselineIndex {
         // compatibility roots point at project-local copies instead;
         // those copies use the same `<key>` directory name, so they
         // map back to the owning link entry before the sidecar walk.
+        let canonical_links_root = links_root.canonicalize().ok();
         let mut to_visit: VecDeque<PathBuf> = VecDeque::new();
         let mut visited: HashSet<PathBuf> = HashSet::new();
         let nm_root = project_dir.join("node_modules");
         let compatibility_root = nm_root.join(".lpm").join("compat");
+        let canonical_compatibility_root = compatibility_root.canonicalize().ok();
         if let Ok(read_dir) = std::fs::read_dir(&nm_root) {
             for entry in read_dir.flatten() {
                 let symlink_path = entry.path();
                 seed_project_link_dir(
                     &symlink_path,
                     &links_root,
+                    canonical_links_root.as_deref(),
                     &compatibility_root,
+                    canonical_compatibility_root.as_deref(),
                     &mut visited,
                     &mut to_visit,
                 );
@@ -281,7 +285,9 @@ impl V2BaselineIndex {
                         seed_project_link_dir(
                             &scope_entry.path(),
                             &links_root,
+                            canonical_links_root.as_deref(),
                             &compatibility_root,
+                            canonical_compatibility_root.as_deref(),
                             &mut visited,
                             &mut to_visit,
                         );
@@ -350,10 +356,11 @@ impl V2BaselineIndex {
             } else {
                 by_integrity.insert(meta_sri, Arc::clone(&baseline));
             }
-            let canonical_pkg_dir = baseline
-                .package_dir
-                .canonicalize()
-                .unwrap_or_else(|_| baseline.package_dir.clone());
+            let canonical_pkg_dir = canonicalize_under_links_root(
+                &baseline.package_dir,
+                &links_root,
+                canonical_links_root.as_deref(),
+            );
             if canonical_pkg_dir != baseline.package_dir {
                 graph_digest_by_package_dir.insert(
                     baseline.package_dir.clone(),
@@ -437,6 +444,8 @@ impl V2BaselineIndex {
         for version in [crate::StoreVersion::V2, crate::StoreVersion::V3] {
             let store_v2 = crate::v2::Store::from_lpm_root_for_version(lpm_root, version);
             keep_tiers_private(&store_v2).map_err(|error| LpmError::Store(error.to_string()))?;
+            let links_root = store_v2.paths().links_root();
+            let canonical_links_root = links_root.canonicalize().ok();
             for (link_dir, meta) in store_v2.iter_link_entries()? {
                 let key = (meta.name.clone(), meta.version.clone());
                 let package_dir = link_dir.join("node_modules").join(&meta.name);
@@ -462,10 +471,11 @@ impl V2BaselineIndex {
                 } else {
                     by_integrity.insert(meta.source_sri.clone(), Arc::clone(&baseline));
                 }
-                let canonical_pkg_dir = baseline
-                    .package_dir
-                    .canonicalize()
-                    .unwrap_or_else(|_| baseline.package_dir.clone());
+                let canonical_pkg_dir = canonicalize_under_links_root(
+                    &baseline.package_dir,
+                    &links_root,
+                    canonical_links_root.as_deref(),
+                );
                 if canonical_pkg_dir != baseline.package_dir {
                     graph_digest_by_package_dir.insert(
                         baseline.package_dir.clone(),
@@ -572,10 +582,35 @@ impl V2BaselineIndex {
     }
 }
 
+fn canonicalize_under_links_root(
+    package_dir: &Path,
+    links_root: &Path,
+    canonical_links_root: Option<&Path>,
+) -> PathBuf {
+    if let Some(canonical_root) = canonical_links_root {
+        if package_dir.starts_with(canonical_root) {
+            return package_dir.to_path_buf();
+        }
+        if let Ok(rel) = package_dir.strip_prefix(links_root) {
+            let mut canonical = PathBuf::with_capacity(
+                canonical_root.as_os_str().len() + rel.as_os_str().len() + 1,
+            );
+            canonical.push(canonical_root);
+            canonical.push(rel);
+            return canonical;
+        }
+    }
+    package_dir
+        .canonicalize()
+        .unwrap_or_else(|_| package_dir.to_path_buf())
+}
+
 fn seed_project_link_dir(
     symlink_path: &Path,
     links_root: &Path,
+    canonical_links_root: Option<&Path>,
     compatibility_root: &Path,
+    canonical_compatibility_root: Option<&Path>,
     visited: &mut HashSet<PathBuf>,
     to_visit: &mut VecDeque<PathBuf>,
 ) {
@@ -595,8 +630,23 @@ fn seed_project_link_dir(
             .unwrap_or_else(|| Path::new("."))
             .join(target)
     };
-    let link_dir = link_dir_from_target(&target, links_root)
-        .or_else(|| link_dir_from_compatibility_target(&target, compatibility_root, links_root));
+    let link_dir = link_dir_under_root(&target, links_root)
+        .or_else(|| canonical_links_root.and_then(|root| link_dir_under_root(&target, root)))
+        .or_else(|| link_dir_from_compatibility_root(&target, compatibility_root, links_root))
+        .or_else(|| {
+            canonical_compatibility_root
+                .and_then(|root| link_dir_from_compatibility_root(&target, root, links_root))
+        })
+        .or_else(|| {
+            let canonical_target = target.canonicalize().ok()?;
+            canonical_links_root
+                .and_then(|root| link_dir_under_root(&canonical_target, root))
+                .or_else(|| {
+                    canonical_compatibility_root.and_then(|root| {
+                        link_dir_from_compatibility_root(&canonical_target, root, links_root)
+                    })
+                })
+        });
     if let Some(link_dir) = link_dir
         && visited.insert(link_dir.clone())
     {
@@ -604,72 +654,34 @@ fn seed_project_link_dir(
     }
 }
 
-/// Given a path that a project-side symlink resolves to, reconstruct
-/// the v2 link entry directory that owns it.
-///
-/// v2 plants the project's `<project>/node_modules/<dep>` symlink to
-/// point at `<links_root>/<key_dir>/node_modules/<dep>/`. Scoped deps
-/// add one more segment (`node_modules/@scope/<pkg>/`). Rather than
-/// trying to strip a fixed suffix width, walk ancestors until the
-/// first path whose parent is exactly `<links_root>` — that ancestor
-/// is the owning `<key_dir>` for both unscoped and scoped targets.
-/// Returns `None` when the target lives outside `links_root` (e.g. a
-/// project-local file:/link: dep, a v1-installed package with a
-/// custom symlink shape, or a legitimately-broken symlink).
-///
-/// Uses ancestor walking + path-prefix matching rather than canonical-
-/// izing both paths, so a non-canonical `links_root` (test fixture
-/// with `/private/var/.../links/...` vs `/var/.../links/...` on macOS)
-/// still matches when the input target is canonical.
-fn link_dir_from_target(target: &Path, links_root: &Path) -> Option<PathBuf> {
+fn link_dir_under_root(target: &Path, root: &Path) -> Option<PathBuf> {
     for ancestor in target.ancestors() {
-        if ancestor.parent() == Some(links_root) {
-            return Some(ancestor.to_path_buf());
-        }
-    }
-    // macOS canonicalization mismatch fallback: if direct parent
-    // comparison missed, check via `starts_with` against the
-    // canonicalized links_root. Symmetric with `iter_link_entries`'
-    // tolerance for paths.
-    let canonical_links_root = match links_root.canonicalize() {
-        Ok(p) => p,
-        Err(_) => return None,
-    };
-    let canonical_target = match target.canonicalize() {
-        Ok(p) => p,
-        Err(_) => return None,
-    };
-    for ancestor in canonical_target.ancestors() {
-        if ancestor.parent() == Some(canonical_links_root.as_path()) {
+        if ancestor.parent() == Some(root) {
             return Some(ancestor.to_path_buf());
         }
     }
     None
 }
 
-fn link_dir_from_compatibility_target(
+fn link_dir_from_target(target: &Path, links_root: &Path) -> Option<PathBuf> {
+    if let Some(dir) = link_dir_under_root(target, links_root) {
+        return Some(dir);
+    }
+    let canonical_links_root = links_root.canonicalize().ok()?;
+    if let Some(dir) = link_dir_under_root(target, &canonical_links_root) {
+        return Some(dir);
+    }
+    let canonical_target = target.canonicalize().ok()?;
+    link_dir_under_root(&canonical_target, &canonical_links_root)
+}
+
+fn link_dir_from_compatibility_root(
     target: &Path,
     compatibility_root: &Path,
     links_root: &Path,
 ) -> Option<PathBuf> {
     for ancestor in target.ancestors() {
         if ancestor.parent() == Some(compatibility_root) {
-            return ancestor
-                .file_name()
-                .map(|entry_name| links_root.join(entry_name));
-        }
-    }
-
-    let canonical_compatibility_root = match compatibility_root.canonicalize() {
-        Ok(p) => p,
-        Err(_) => return None,
-    };
-    let canonical_target = match target.canonicalize() {
-        Ok(p) => p,
-        Err(_) => return None,
-    };
-    for ancestor in canonical_target.ancestors() {
-        if ancestor.parent() == Some(canonical_compatibility_root.as_path()) {
             return ancestor
                 .file_name()
                 .map(|entry_name| links_root.join(entry_name));

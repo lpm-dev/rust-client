@@ -2,7 +2,7 @@ use crate::graph_render::{self, DepGraph};
 use crate::install_ui;
 use crate::overrides_state;
 use lpm_common::{LpmError, sanitize_terminal_inline};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -35,11 +35,12 @@ pub async fn run(
     }
 
     let format = if json_output { "json" } else { format };
-    let selected = lpm_lockfile::Lockfile::read_for_project(project_dir).map_err(|e| {
-        LpmError::Script(format!(
-            "no usable lpm.lock found. Run `lpm install` first: {e}"
-        ))
-    })?;
+    let selected =
+        lpm_lockfile::Lockfile::read_project_view_with_path(project_dir).map_err(|e| {
+            LpmError::Script(format!(
+                "no usable lpm.lock found. Run `lpm install` first: {e}"
+            ))
+        })?;
     let mut selected_project_dir = selected.path.parent().unwrap_or(project_dir).to_path_buf();
     if selected.importer != "." {
         selected_project_dir.push(&selected.importer);
@@ -105,13 +106,16 @@ pub async fn run(
     };
 
     let mut graph = build_graph(&lockfile, &direct_deps, &root_name, pkg_json.is_some())?;
+    let mut mutated = false;
+    let mut depths_dirty = false;
 
     // When filtering by --prod or --dev, prune transitive deps that are no longer reachable
     if prod_only || dev_only {
-        prune_unreachable(&mut graph);
+        prune_unreachable_nodes(&mut graph);
+        mutated = true;
 
-        // Check for empty result after pruning
-        if graph.stats.total_packages == 0 {
+        // Check for empty result after pruning without recomputing full stats yet.
+        if graph.nodes.values().all(|node| node.is_root) {
             let dep_type = if prod_only { "production" } else { "dev" };
             install_ui::warn_untrusted(&format!("No {dep_type} dependencies found"));
         }
@@ -121,7 +125,9 @@ pub async fn run(
     if let Some(pkg_name) = package {
         match find_package_key(&graph, pkg_name) {
             Ok(Some(key)) => {
-                restrict_to_subtree(&mut graph, &key);
+                restrict_to_subtree_nodes(&mut graph, &key);
+                mutated = true;
+                depths_dirty = false;
             }
             Ok(None) => {
                 return Err(LpmError::Script(format!(
@@ -140,7 +146,8 @@ pub async fn run(
     // Apply --filter at the graph level so ALL renderers see the filtered graph
     if let Some(f) = filter {
         graph_render::filter_graph(&mut graph, f);
-        graph_render::recompute_stats(&mut graph);
+        mutated = true;
+        depths_dirty = true;
     }
 
     // Apply --depth at the graph level so every renderer (tree, dot,
@@ -149,7 +156,18 @@ pub async fn run(
     // whatever ended up rooted at depth 0.
     if let Some(max) = max_depth {
         graph_render::prune_to_depth(&mut graph, max);
-        graph_render::recompute_stats(&mut graph);
+        mutated = true;
+        depths_dirty = false;
+    }
+
+    // Recompute depths, duplicates, and summary stats at most once after all
+    // graph mutations (`--why` never reads `graph.stats`).
+    if mutated && why.is_none() {
+        if depths_dirty {
+            graph_render::recompute_stats(&mut graph);
+        } else {
+            graph_render::recompute_stats_with_fresh_depths(&mut graph);
+        }
     }
 
     // load the persisted override apply trace
@@ -167,7 +185,7 @@ pub async fn run(
     // Handle --why
     if let Some(target) = why {
         let stdout = std::io::stdout();
-        let mut output = BufWriter::new(stdout.lock());
+        let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
         if format == "json" {
             graph_render::write_why_json(
                 &mut output,
@@ -203,7 +221,7 @@ pub async fn run(
             let use_color = std::io::IsTerminal::is_terminal(&std::io::stdout())
                 && lpm_common::color::enabled();
             let stdout = std::io::stdout();
-            let mut output = BufWriter::new(stdout.lock());
+            let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
             graph_render::write_tree(&mut output, &graph, use_color)
                 .and_then(|()| output.flush())
                 .map_err(|e| LpmError::Script(format!("failed to write graph tree: {e}")))?;
@@ -220,14 +238,22 @@ pub async fn run(
             }
         }
         "dot" => {
-            print!("{}", graph_render::render_dot(&graph));
+            let stdout = std::io::stdout();
+            let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
+            graph_render::write_dot(&mut output, &graph)
+                .and_then(|()| output.flush())
+                .map_err(|e| LpmError::Script(format!("failed to write graph DOT: {e}")))?;
         }
         "mermaid" => {
-            print!("{}", graph_render::render_mermaid(&graph));
+            let stdout = std::io::stdout();
+            let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
+            graph_render::write_mermaid(&mut output, &graph)
+                .and_then(|()| output.flush())
+                .map_err(|e| LpmError::Script(format!("failed to write graph Mermaid: {e}")))?;
         }
         "json" => {
             let stdout = std::io::stdout();
-            let mut output = BufWriter::new(stdout.lock());
+            let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
             graph_render::write_json(&mut output, &graph)
                 .map_err(|e| LpmError::Script(format!("failed to serialize graph JSON: {e}")))?;
             output
@@ -411,26 +437,51 @@ fn find_package_key(graph: &DepGraph, query: &str) -> Result<Option<String>, Vec
     Ok(matches.first().map(|(key, _)| (*key).clone()))
 }
 
-/// Restrict the graph to only the subtree rooted at the given key.
-fn restrict_to_subtree(graph: &mut DepGraph, subtree_root: &str) {
-    let mut reachable = HashSet::new();
-    let mut queue = VecDeque::new();
-    queue.push_back(subtree_root.to_string());
-
-    while let Some(key) = queue.pop_front() {
-        if !reachable.insert(key.clone()) {
-            continue;
+/// Restrict the graph to only the subtree rooted at the given key without
+/// recomputing summary stats yet.
+fn restrict_to_subtree_nodes(graph: &mut DepGraph, subtree_root: &str) {
+    let old_nodes = std::mem::take(&mut graph.nodes);
+    let mut keys = Vec::with_capacity(old_nodes.len());
+    let mut vals = Vec::with_capacity(old_nodes.len());
+    for (k, v) in old_nodes {
+        keys.push(k);
+        vals.push(v);
+    }
+    let keep = {
+        let idx_by_key: HashMap<&str, usize> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        let mut keep = vec![false; keys.len()];
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+        if let Some(&root_idx) = idx_by_key.get(subtree_root) {
+            keep[root_idx] = true;
+            queue.push_back((root_idx, 0));
         }
-        if let Some(node) = graph.nodes.get(&key) {
-            for dep_key in &node.dependencies {
-                if !reachable.contains(dep_key) {
-                    queue.push_back(dep_key.clone());
+        while let Some((idx, depth)) = queue.pop_front() {
+            vals[idx].depth = depth;
+            let next_depth = depth + 1;
+            for dep_key in &vals[idx].dependencies {
+                if let Some(&dep_idx) = idx_by_key.get(dep_key.as_str())
+                    && !keep[dep_idx]
+                {
+                    keep[dep_idx] = true;
+                    queue.push_back((dep_idx, next_depth));
                 }
             }
         }
-    }
+        keep
+    };
 
-    graph.nodes.retain(|k, _| reachable.contains(k));
+    let kept_count = keep.iter().filter(|&&k| k).count();
+    let mut next_nodes = HashMap::with_capacity(kept_count);
+    for ((k, v), keep_node) in keys.into_iter().zip(vals).zip(keep) {
+        if keep_node {
+            next_nodes.insert(k, v);
+        }
+    }
+    graph.nodes = next_nodes;
 
     // Make the subtree root act as the new root
     if let Some(node) = graph.nodes.get_mut(subtree_root) {
@@ -438,37 +489,71 @@ fn restrict_to_subtree(graph: &mut DepGraph, subtree_root: &str) {
         node.depth = 0;
     }
     graph.roots = vec![subtree_root.to_string()];
+}
 
-    // Recompute stats
+/// Restrict the graph to only the subtree rooted at the given key.
+#[cfg(test)]
+fn restrict_to_subtree(graph: &mut DepGraph, subtree_root: &str) {
+    restrict_to_subtree_nodes(graph, subtree_root);
     graph_render::recompute_stats(graph);
+}
+
+/// Remove nodes not reachable from the root without recomputing summary stats yet.
+fn prune_unreachable_nodes(graph: &mut DepGraph) {
+    let old_nodes = std::mem::take(&mut graph.nodes);
+    let mut keys = Vec::with_capacity(old_nodes.len());
+    let mut vals = Vec::with_capacity(old_nodes.len());
+    for (k, v) in old_nodes {
+        keys.push(k);
+        vals.push(v);
+    }
+    let keep = {
+        let idx_by_key: HashMap<&str, usize> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        let mut keep = vec![false; keys.len()];
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(graph.roots.len());
+        for root_key in &graph.roots {
+            if let Some(&root_idx) = idx_by_key.get(root_key.as_str())
+                && !keep[root_idx]
+            {
+                keep[root_idx] = true;
+                queue.push_back((root_idx, 0));
+            }
+        }
+        while let Some((idx, depth)) = queue.pop_front() {
+            vals[idx].depth = depth;
+            let next_depth = depth + 1;
+            for dep_key in &vals[idx].dependencies {
+                if let Some(&dep_idx) = idx_by_key.get(dep_key.as_str())
+                    && !keep[dep_idx]
+                {
+                    keep[dep_idx] = true;
+                    queue.push_back((dep_idx, next_depth));
+                }
+            }
+        }
+        keep
+    };
+
+    let kept_count = keep.iter().filter(|&&k| k).count();
+    let mut next_nodes = HashMap::with_capacity(kept_count);
+    for ((k, v), keep_node) in keys.into_iter().zip(vals).zip(keep) {
+        if keep_node {
+            next_nodes.insert(k, v);
+        }
+    }
+    graph.nodes = next_nodes;
 }
 
 /// Remove nodes not reachable from the root.
 /// This ensures that when --prod or --dev filters direct deps,
 /// transitive dependencies of excluded packages are also removed.
+#[cfg(test)]
 fn prune_unreachable(graph: &mut DepGraph) {
-    let mut reachable = HashSet::new();
-    let mut queue = VecDeque::new();
-
-    // Start BFS from all root nodes
-    for root_key in &graph.roots {
-        queue.push_back(root_key.clone());
-    }
-
-    while let Some(key) = queue.pop_front() {
-        if !reachable.insert(key.clone()) {
-            continue;
-        }
-        if let Some(node) = graph.nodes.get(&key) {
-            for dep_key in &node.dependencies {
-                if !reachable.contains(dep_key) {
-                    queue.push_back(dep_key.clone());
-                }
-            }
-        }
-    }
-
-    graph.nodes.retain(|k, _| reachable.contains(k));
+    prune_unreachable_nodes(graph);
     graph_render::recompute_stats(graph);
 }
 

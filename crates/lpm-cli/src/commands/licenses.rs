@@ -1,17 +1,20 @@
 use crate::commands::manifest_metadata::graph::{
-    PackageScope as LicenseScope, package_scopes_by_lockfile_index,
+    PackageIndexes, PackageScope as LicenseScope, package_adjacency, package_scopes_from_graph,
+    selected_roots,
 };
 use crate::commands::manifest_metadata::{
     ManifestMetadata, extract_manifest_metadata, license_expression_from_list,
-    read_installed_manifest_metadata, read_json_file,
+    read_installed_manifest_metadata_with_graph, read_json_file,
 };
 use crate::install_ui;
 use clap::ValueEnum;
 use lpm_common::LpmError;
 use lpm_lockfile::{LockedPackage, Lockfile};
 use lpm_security::behavioral::manifest::license_expression_is_copyleft;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::collections::BTreeSet;
+use std::io::BufWriter;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, ValueEnum)]
@@ -74,7 +77,7 @@ pub fn run(
     deny: &[String],
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let selected = Lockfile::read_for_project(project_dir).map_err(|e| {
+    let selected = Lockfile::read_project_view_with_path(project_dir).map_err(|e| {
         LpmError::NotFound(format!(
             "no usable lpm.lock found. Run `lpm install` before listing licenses: {e}"
         ))
@@ -122,8 +125,17 @@ fn build_inventory(
         copyleft: licenses_are_copyleft(&root_metadata.licenses),
     };
 
-    let local_metadata = read_installed_manifest_metadata(project_dir, lockfile, &root_json)?;
-    let scopes = package_scopes_by_lockfile_index(&root_json, lockfile);
+    let indexes = PackageIndexes::new(&lockfile.packages);
+    let roots = selected_roots(&root_json, lockfile, &indexes);
+    let adjacency = package_adjacency(&lockfile.packages, &indexes);
+    let local_metadata = read_installed_manifest_metadata_with_graph(
+        project_dir,
+        lockfile,
+        &indexes,
+        &roots,
+        &adjacency,
+    )?;
+    let scopes = package_scopes_from_graph(lockfile, &roots, &adjacency);
     let denied_policy = normalize_policy_values(deny);
     let denied_lookup: BTreeSet<String> = denied_policy
         .iter()
@@ -239,38 +251,126 @@ fn policy_summary(inventory: &LicenseInventory) -> PolicySummary {
     }
 }
 
-fn emit_json(inventory: &LicenseInventory, summary: &PolicySummary) -> Result<(), LpmError> {
-    let packages = inventory
-        .packages
-        .iter()
-        .map(package_to_json)
-        .collect::<Vec<_>>();
-    let json = json!({
-        "success": !summary.failed,
-        "root": root_to_json(&inventory.root),
-        "packages": packages,
-        "count": inventory.packages.len(),
-        "summary": {
-            "copyleft": summary.copyleft_count,
-            "missing": summary.missing_count,
-            "denied": summary.denied_count,
-        },
-        "policy": {
-            "fail_on": inventory
+#[derive(Serialize)]
+struct LicensesJsonOutput<'a> {
+    success: bool,
+    root: LicensesRootJson<'a>,
+    packages: LicensesPackagesJson<'a>,
+    count: usize,
+    summary: LicensesSummaryJson,
+    policy: LicensesPolicyJson<'a>,
+}
+
+struct LicensesPackagesJson<'a>(&'a [PackageLicense]);
+
+impl Serialize for LicensesPackagesJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for package in self.0 {
+            seq.serialize_element(&LicensesPackageJson {
+                name: &package.name,
+                version: &package.version,
+                source: package
+                    .source
+                    .as_deref()
+                    .map(super::sbom::sanitize_sbom_source),
+                scope: package.scope,
+                licenses: &package.licenses,
+                license_expression: &package.license_expression,
+                missing: package.missing,
+                copyleft: package.copyleft,
+                denied: !package.denied_licenses.is_empty(),
+                denied_licenses: &package.denied_licenses,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct LicensesRootJson<'a> {
+    name: &'a str,
+    version: &'a str,
+    licenses: &'a [String],
+    license_expression: &'a str,
+    missing: bool,
+    copyleft: bool,
+}
+
+#[derive(Serialize)]
+struct LicensesPackageJson<'a> {
+    name: &'a str,
+    version: &'a str,
+    source: Option<std::borrow::Cow<'a, str>>,
+    scope: &'static str,
+    licenses: &'a [String],
+    license_expression: &'a str,
+    missing: bool,
+    copyleft: bool,
+    denied: bool,
+    denied_licenses: &'a [String],
+}
+
+#[derive(Serialize)]
+struct LicensesSummaryJson {
+    copyleft: usize,
+    missing: usize,
+    denied: usize,
+}
+
+#[derive(Serialize)]
+struct LicensesPolicyJson<'a> {
+    fail_on: Vec<&'static str>,
+    deny: &'a [String],
+    failed: bool,
+}
+
+fn write_json(
+    mut writer: impl std::io::Write,
+    inventory: &LicenseInventory,
+    summary: &PolicySummary,
+) -> Result<(), LpmError> {
+    let payload = LicensesJsonOutput {
+        count: inventory.packages.len(),
+        packages: LicensesPackagesJson(&inventory.packages),
+        policy: LicensesPolicyJson {
+            deny: &inventory.denied_policy,
+            fail_on: inventory
                 .fail_on_policy
                 .iter()
                 .map(|policy| policy.as_str())
-                .collect::<Vec<_>>(),
-            "deny": inventory.denied_policy,
-            "failed": summary.failed,
+                .collect(),
+            failed: summary.failed,
         },
-    });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json)
-            .map_err(|e| LpmError::Registry(format!("failed to serialize licenses JSON: {e}")))?
-    );
-    Ok(())
+        root: LicensesRootJson {
+            copyleft: inventory.root.copyleft,
+            license_expression: &inventory.root.license_expression,
+            licenses: &inventory.root.licenses,
+            missing: inventory.root.missing,
+            name: &inventory.root.name,
+            version: &inventory.root.version,
+        },
+        success: !summary.failed,
+        summary: LicensesSummaryJson {
+            copyleft: summary.copyleft_count,
+            denied: summary.denied_count,
+            missing: summary.missing_count,
+        },
+    };
+    serde_json::to_writer_pretty(&mut writer, &payload)
+        .map_err(|e| LpmError::Registry(format!("failed to serialize licenses JSON: {e}")))?;
+    writer.write_all(b"\n").map_err(LpmError::Io)?;
+    writer.flush().map_err(LpmError::Io)
+}
+
+fn emit_json(inventory: &LicenseInventory, summary: &PolicySummary) -> Result<(), LpmError> {
+    let stdout = std::io::stdout();
+    write_json(
+        BufWriter::with_capacity(64 * 1024, stdout.lock()),
+        inventory,
+        summary,
+    )
 }
 
 fn emit_human(inventory: &LicenseInventory, summary: &PolicySummary) {
@@ -297,32 +397,6 @@ fn emit_human(inventory: &LicenseInventory, summary: &PolicySummary) {
             inventory.packages.len()
         ));
     }
-}
-
-fn root_to_json(root: &RootLicense) -> Value {
-    json!({
-        "name": root.name,
-        "version": root.version,
-        "licenses": root.licenses,
-        "license_expression": root.license_expression,
-        "missing": root.missing,
-        "copyleft": root.copyleft,
-    })
-}
-
-fn package_to_json(package: &PackageLicense) -> Value {
-    json!({
-        "name": package.name,
-        "version": package.version,
-        "source": package.source,
-        "scope": package.scope,
-        "licenses": package.licenses,
-        "license_expression": package.license_expression,
-        "missing": package.missing,
-        "copyleft": package.copyleft,
-        "denied": !package.denied_licenses.is_empty(),
-        "denied_licenses": package.denied_licenses,
-    })
 }
 
 fn normalize_policy_values(values: &[String]) -> Vec<String> {
@@ -420,5 +494,53 @@ mod tests {
 
         assert!(summary.failed);
         assert_eq!(summary.denied_count, 1);
+
+        let mut buf = Vec::new();
+        write_json(&mut buf, &inventory, &summary).unwrap();
+        let parsed: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(parsed["success"], false);
+        assert_eq!(parsed["count"], 1);
+        assert_eq!(parsed["summary"]["copyleft"], 1);
+        assert_eq!(parsed["summary"]["denied"], 1);
+        assert_eq!(parsed["packages"][0]["denied"], true);
+        assert_eq!(parsed["packages"][0]["name"], "dep");
+    }
+
+    #[test]
+    fn licenses_json_sanitizes_credentials_and_query_from_package_source() {
+        let inventory = LicenseInventory {
+            root: RootLicense {
+                name: "app".to_string(),
+                version: "1.0.0".to_string(),
+                licenses: vec!["MIT".to_string()],
+                license_expression: "MIT".to_string(),
+                missing: false,
+                copyleft: false,
+            },
+            packages: vec![PackageLicense {
+                name: "private-tarball".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(
+                    "tarball+https://user:secret@cdn.example/pkg.tgz?sig=secret-token#frag"
+                        .to_string(),
+                ),
+                scope: "required",
+                licenses: vec!["MIT".to_string()],
+                license_expression: "MIT".to_string(),
+                missing: false,
+                copyleft: false,
+                denied_licenses: Vec::new(),
+            }],
+            denied_policy: Vec::new(),
+            fail_on_policy: BTreeSet::new(),
+        };
+        let summary = policy_summary(&inventory);
+        let mut buf = Vec::new();
+        write_json(&mut buf, &inventory, &summary).unwrap();
+        let parsed: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(
+            parsed["packages"][0]["source"],
+            "tarball+https://cdn.example/pkg.tgz"
+        );
     }
 }

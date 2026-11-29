@@ -74,9 +74,12 @@ impl Lockfile {
         })
     }
 
-    /// Read only the target project's lockfile view, skipping the ancestor
-    /// workspace root projection when invoked from a workspace member.
-    pub fn read_project_view(project_dir: &Path) -> Result<Self, LockfileError> {
+    /// Read only the target project's lockfile view along with its owning
+    /// lockfile path and importer key, skipping the ancestor workspace root
+    /// projection and dropping raw TOML text.
+    pub fn read_project_view_with_path(
+        project_dir: &Path,
+    ) -> Result<ProjectLockfileView, LockfileError> {
         let project_root = if project_dir.join(LOCKFILE_NAME).exists() {
             project_dir
         } else {
@@ -86,11 +89,22 @@ impl Lockfile {
                 .unwrap_or(project_dir)
         };
         let selected = read_project_document(project_root)?;
-        if selected.importer == "." {
-            selected.lockfile.0.into_root_importer()
+        let lockfile = if selected.importer == "." {
+            selected.lockfile.0.into_root_importer()?
         } else {
-            selected.lockfile.project_importer(&selected.importer)
-        }
+            selected.lockfile.project_importer(&selected.importer)?
+        };
+        Ok(ProjectLockfileView {
+            path: selected.path,
+            importer: selected.importer,
+            lockfile,
+        })
+    }
+
+    /// Read only the target project's lockfile view, skipping the ancestor
+    /// workspace root projection when invoked from a workspace member.
+    pub fn read_project_view(project_dir: &Path) -> Result<Self, LockfileError> {
+        Self::read_project_view_with_path(project_dir).map(|view| view.lockfile)
     }
 
     /// Read the complete owning lockfile, including all workspace importers.
@@ -452,6 +466,14 @@ fn read_project_document(project_root: &Path) -> Result<ProjectDocument, Lockfil
             project_root.display()
         )))
     })
+}
+
+/// A project-local lockfile view and its owning path/importer without
+/// workspace-root re-projection or retained raw TOML bytes.
+pub struct ProjectLockfileView {
+    pub path: PathBuf,
+    pub importer: String,
+    pub lockfile: Lockfile,
 }
 
 /// A project-local view and the physical lockfile that owns it.

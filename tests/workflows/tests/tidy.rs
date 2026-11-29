@@ -436,3 +436,41 @@ ignore-phantom = ["left-pad"]
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn tidy_retains_dependencies_imported_via_spread_and_post_comment_require() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "tidy-spread-require",
+  "version": "1.0.0",
+  "dependencies": {
+    "arr-dep": "^1.0.0",
+    "obj-dep": "^1.0.0",
+    "arg-dep": "^1.0.0",
+    "env-dep": "^1.0.0"
+  }
+}"#,
+    );
+    project.write_file("src/arr.cjs", "const items = [...require(\"arr-dep\")];\n");
+    project.write_file(
+        "src/obj.cjs",
+        "module.exports = { ...require(\"obj-dep\") };\n",
+    );
+    project.write_file("src/arg.cjs", "console.log(...require(\"arg-dep\"));\n");
+    project.write_file(
+        "src/env.cjs",
+        "// Load environment variables.\nrequire(\"env-dep\").config();\n",
+    );
+
+    let output = lpm(&project)
+        .args(["tidy", "--json"])
+        .output()
+        .expect("failed to run lpm tidy --json");
+
+    assert!(
+        output.status.success(),
+        "tidy must retain dependencies imported through spread or after a comment ending in a period\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
