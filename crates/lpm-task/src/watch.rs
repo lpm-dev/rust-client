@@ -326,6 +326,10 @@ impl WatchState {
     }
 }
 
+/// The user data of the recursive project watch, which notify attaches to the
+/// events and errors of every directory below it.
+const RECURSIVE_ROOT_WATCH: u64 = 1;
+
 struct WatchNotifications {
     state: WatchState,
     filter: WatchFilterHandle,
@@ -357,14 +361,23 @@ impl WatchNotifications {
     /// the rest of the tree. Only the watch limit, which stops every later
     /// watch, and failures of the root itself end the watch.
     fn skips_directory_below_root(&self, error: &notify::Error) -> bool {
-        self.recursive_root.as_ref().is_some_and(|root| {
-            !matches!(error.kind, notify::ErrorKind::MaxFilesWatch)
-                && !error.paths.is_empty()
-                && error
-                    .paths
-                    .iter()
-                    .all(|path| path != root && path.starts_with(root))
-        })
+        let Some(root) = &self.recursive_root else {
+            return false;
+        };
+        if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) {
+            return false;
+        }
+        if error.paths.is_empty() {
+            // inotify reports a failed stat of a new directory without its
+            // path, but with the tag of the watch it belongs to. Failures of
+            // the watcher itself carry no tag.
+            return matches!(error.kind, notify::ErrorKind::Io(_))
+                && error.user_data() == Some(RECURSIVE_ROOT_WATCH);
+        }
+        error
+            .paths
+            .iter()
+            .all(|path| path != root && path.starts_with(root))
     }
 
     fn submit(&self, event: notify::Result<notify::Event>) {
@@ -436,7 +449,11 @@ pub fn watch_and_run_until(
     let state = notifications.state.clone();
     let mut watcher = file_watcher(move |event| notifications.submit(event))?;
     watcher
-        .watch(&watch_dir, RecursiveMode::Recursive)
+        .watch_with(
+            &watch_dir,
+            notify::WatchPathConfig::new(RecursiveMode::Recursive)
+                .with_user_data(RECURSIVE_ROOT_WATCH),
+        )
         .map_err(|error| format!("failed to watch directory: {error}"))?;
     run_watch_loop(
         receiver,
@@ -1539,6 +1556,38 @@ mod tests {
         );
     }
 
+    /// inotify stats each new directory before it watches it. When the
+    /// directory's parent turns unreadable first, notify reports the failure
+    /// without a path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recursive_watch_keeps_running_when_new_directories_race_a_permission_change() {
+        let project = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        std::fs::create_dir(root.join("node_modules")).unwrap();
+        let input = root.join("input.txt");
+        std::fs::write(&input, "initial").unwrap();
+        let probe = tempfile::tempdir().unwrap();
+        if Unreadable::create(probe.path().join("probe")).is_none() {
+            return;
+        }
+        let mut locked = Vec::with_capacity(64);
+        assert_each_step_reruns(
+            &root,
+            vec![Box::new(|| {
+                for attempt in 0..64 {
+                    let parent = root.join(format!("node_modules/race-{attempt}"));
+                    std::fs::create_dir(&parent).unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                    std::fs::create_dir(parent.join("child")).unwrap();
+                    locked.push(Unreadable::new(parent).expect("permissions apply"));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                std::fs::write(&input, "changed").unwrap();
+            })],
+        );
+    }
+
     #[test]
     fn directory_failures_below_a_recursive_root_keep_the_watch_running() {
         let root = PathBuf::from("/project");
@@ -1551,6 +1600,10 @@ mod tests {
             ))
             .add_path(root.join(directory))));
         }
+        notifications.submit(Err(notify::Error::io(std::io::Error::from(
+            std::io::ErrorKind::NotADirectory,
+        ))
+        .set_user_data(RECURSIVE_ROOT_WATCH)));
         assert!(receiver.try_recv().is_err());
         assert_eq!(
             notifications
@@ -1573,6 +1626,10 @@ mod tests {
                 .add_path(root.join("src/locked"))
                 .add_path(PathBuf::from("/elsewhere/src")),
             notify::Error::generic("inotify read failed"),
+            denied(),
+            notify::Error::generic("inotify read failed").set_user_data(RECURSIVE_ROOT_WATCH),
+            notify::Error::new(notify::ErrorKind::MaxFilesWatch)
+                .set_user_data(RECURSIVE_ROOT_WATCH),
         ] {
             let description = error.to_string();
             let filter = WatchFilterHandle::new(WatchFilter::new(&root, &[], &[]).unwrap());
