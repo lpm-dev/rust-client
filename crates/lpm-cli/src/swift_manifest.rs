@@ -398,7 +398,7 @@ impl CancelWakeupPipe {
             // SAFETY: Both descriptors were just created by `pipe2` and are uniquely owned.
             let read = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
             let write = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
-            return Some(Self { read, write });
+            Some(Self { read, write })
         }
         #[cfg(not(target_os = "linux"))]
         {
