@@ -13,7 +13,7 @@ mod parse_cache;
 pub mod source;
 
 pub use error::LockfileError;
-pub use io::{ProjectLockfile, remove_obsolete_binary_lockfile};
+pub use io::{ProjectLockfile, ProjectLockfileView, remove_obsolete_binary_lockfile};
 pub use model::{
     CatalogSnapshotEntry, CatalogSnapshots, DEFAULT_RESOLVED_WITH, ImporterSnapshot,
     ImporterSnapshots, LOCKFILE_NAME, LOCKFILE_VERSION, LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES,

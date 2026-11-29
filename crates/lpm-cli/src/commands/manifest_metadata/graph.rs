@@ -3,7 +3,7 @@ use lpm_common::PackageInstanceId;
 use lpm_lockfile::{LockedPackage, Lockfile};
 use lpm_resolver::specifier::Specifier;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::OnceLock;
 
 #[cfg(test)]
@@ -97,15 +97,14 @@ impl PackageScope {
     }
 }
 
-pub(crate) fn package_scopes_by_lockfile_index(
-    root_json: &Value,
+pub(crate) fn package_scopes_from_graph(
     lockfile: &Lockfile,
+    roots: &[(String, usize, PackageScope)],
+    adjacency: &[Vec<usize>],
 ) -> Vec<Option<PackageScope>> {
-    let indexes = PackageIndexes::new(&lockfile.packages);
-    let adjacency = package_adjacency(&lockfile.packages, &indexes);
     let mut scopes = vec![None; lockfile.packages.len()];
-    let mut queue = VecDeque::new();
-    for (_, package_index, scope) in selected_roots(root_json, lockfile, &indexes) {
+    let mut queue = VecDeque::with_capacity(roots.len());
+    for &(_, package_index, scope) in roots {
         if set_package_scope(&mut scopes, package_index, scope) {
             queue.push_back((package_index, scope));
         }
@@ -251,12 +250,20 @@ pub(crate) fn package_adjacency(
     packages
         .iter()
         .map(|package| {
-            package_targets(package, indexes)
-                .into_iter()
-                .map(|(_, index)| index)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
+            let cap = package.dependency_targets.len()
+                + package.peer_targets.len()
+                + package.dependencies.len()
+                + package.peers.len();
+            let mut edges = Vec::with_capacity(cap);
+            for peers in [false, true] {
+                let _ = visit_package_targets(package, indexes, peers, |_, index| {
+                    edges.push(index);
+                    std::ops::ControlFlow::<std::convert::Infallible>::Continue(())
+                });
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            edges
         })
         .collect()
 }
