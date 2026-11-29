@@ -11,6 +11,8 @@ mod repair;
 
 use lpm_common::LpmError;
 use rand::RngExt;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Result of linking a local package to an Xcode project.
@@ -286,7 +288,7 @@ pub fn link_local_package(
 
     match (existing_ref, existing_product) {
         (Some(package), Some(product)) => {
-            let content = repair::target_link(
+            let repaired = repair::target_link(
                 &content,
                 &target_id,
                 &package,
@@ -294,9 +296,9 @@ pub fn link_local_package(
                 product_name,
                 local_pkg_rel_path,
             )?;
-            let changed = content != original;
+            let changed = repaired.as_ref() != original.as_str();
             if changed {
-                write_pbxproj_with_backup(xcodeproj_path, &original, &content)?;
+                write_pbxproj_with_backup(xcodeproj_path, &original, &repaired)?;
             }
             return Ok(XcodeLinkResult {
                 package_ref_added: false,
@@ -313,10 +315,11 @@ pub fn link_local_package(
         (None, None) => {}
     }
 
-    let (link_content, frameworks_phase_id) = if let Some(id) =
-        find_frameworks_phase(&content, &target_id)
+    let initial_index = PbxObjectIndex::build(&content);
+    let (link_content, frameworks_phase_id): (Cow<'_, str>, String) = if let Some(id) =
+        find_frameworks_phase_indexed(&content, &initial_index, &target_id)
     {
-        (content.clone(), id)
+        (Cow::Borrowed(content.as_ref()), id)
     } else {
         let id = generate_object_id();
         let entry = format!(
@@ -330,7 +333,7 @@ pub fn link_local_package(
             &format!("\t\t\t\t{id} /* Frameworks */,"),
             "isa",
         )?;
-        (edited, id)
+        (Cow::Owned(edited), id)
     };
 
     // Generate object IDs
@@ -338,7 +341,7 @@ pub fn link_local_package(
     let product_dep_id = generate_object_id();
     let build_file_id = generate_object_id();
 
-    // Apply all edits
+    // Apply all edits in a single pass
     let edited = insert_full_package_link(
         &link_content,
         local_pkg_rel_path,
@@ -468,21 +471,234 @@ fn find_main_app_target_for_project(content: &str, project_name: &str) -> Option
         .find(|(_, target_name)| target_name == project_name)
 }
 
-/// Find the PBXFrameworksBuildPhase ID referenced by the given target.
-fn find_frameworks_phase(content: &str, target_id: &str) -> Option<String> {
-    let target = object_block(content, target_id)?;
+/// Single-pass index from 24-char pbxproj object ID to its definition byte offset.
+pub(super) struct PbxObjectIndex<'a> {
+    offsets: HashMap<&'a str, usize>,
+}
+
+impl<'a> PbxObjectIndex<'a> {
+    pub(super) fn build(content: &'a str) -> Self {
+        let mut offsets = HashMap::new();
+        let mut offset = 0usize;
+        for line in content.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            let bytes = trimmed.as_bytes();
+            if bytes.len() >= 27 && bytes[..24].iter().all(u8::is_ascii_hexdigit) {
+                let id = &trimmed[..24];
+                let mut rest = trimmed[24..].trim_start();
+                if rest.starts_with("/*") {
+                    if let Some((_, after)) = rest.split_once("*/") {
+                        rest = after.trim_start();
+                    } else {
+                        offset += line.len();
+                        continue;
+                    }
+                }
+                if rest.starts_with("= {") {
+                    offsets
+                        .entry(id)
+                        .or_insert(offset + line.len() - trimmed.len());
+                }
+            }
+            offset += line.len();
+        }
+        Self { offsets }
+    }
+
+    pub(super) fn start(&self, id: &str) -> Option<usize> {
+        self.offsets.get(id).copied()
+    }
+
+    pub(super) fn block(&self, content: &'a str, id: &str) -> Option<&'a str> {
+        let start = self.start(id)?;
+        let end = start + find_block_end(&content[start..])?;
+        Some(&content[start..end])
+    }
+}
+
+/// Find the PBXFrameworksBuildPhase ID referenced by the given target using a prebuilt index.
+fn find_frameworks_phase_indexed(
+    content: &str,
+    index: &PbxObjectIndex<'_>,
+    target_id: &str,
+) -> Option<String> {
+    let target = index.block(content, target_id)?;
     let phases = property_value(target, "buildPhases")?;
     phases
         .split(|ch: char| !ch.is_ascii_hexdigit())
         .filter(|value| value.len() == 24)
         .find(|id| {
-            object_block(content, id).and_then(|phase| property_value(phase, "isa"))
+            index
+                .block(content, id)
+                .and_then(|phase| property_value(phase, "isa"))
                 == Some("PBXFrameworksBuildPhase")
         })
         .map(str::to_owned)
 }
 
-/// Insert all 6 pbxproj entries for a new local package link.
+#[cfg(test)]
+fn find_frameworks_phase(content: &str, target_id: &str) -> Option<String> {
+    let index = PbxObjectIndex::build(content);
+    find_frameworks_phase_indexed(content, &index, target_id)
+}
+
+fn objects_insertion_line_start(content: &str) -> Result<usize, LpmError> {
+    let (_, objects_end) = objects_range(content)?;
+    Ok(
+        if content[..objects_end]
+            .rsplit_once('\n')
+            .is_some_and(|(_, line)| line.trim().is_empty())
+        {
+            content[..objects_end]
+                .rfind('\n')
+                .map_or(objects_end, |index| index + 1)
+        } else {
+            objects_end
+        },
+    )
+}
+
+fn plan_section_insert(
+    content: &str,
+    objects_line_start: &mut Option<usize>,
+    section_name: &str,
+    entry: &str,
+) -> Result<(usize, String), LpmError> {
+    let begin_marker = format!("/* Begin {section_name} section */");
+    if content.contains(&begin_marker) {
+        let end_marker = format!("/* End {section_name} section */");
+        let end_pos = content.find(&end_marker).ok_or_else(|| {
+            LpmError::Registry(format!("Could not find {section_name} section in pbxproj"))
+        })?;
+        let mut insert = String::with_capacity(entry.len() + 1);
+        insert.push_str(entry);
+        insert.push('\n');
+        return Ok((end_pos, insert));
+    }
+
+    let line_start = match *objects_line_start {
+        Some(pos) => pos,
+        None => {
+            let pos = objects_insertion_line_start(content)?;
+            *objects_line_start = Some(pos);
+            pos
+        }
+    };
+    let section_block = format!(
+        "\n/* Begin {section_name} section */\n\
+		 {entry}\n\
+		 /* End {section_name} section */\n"
+    );
+    Ok((line_start, section_block))
+}
+
+fn plan_array_property_insert(
+    content: &str,
+    index: &PbxObjectIndex<'_>,
+    object_id: &str,
+    property_name: &str,
+    value: &str,
+) -> Result<(usize, String), LpmError> {
+    let obj_start = index.start(object_id).ok_or_else(|| {
+        LpmError::Registry(format!("Could not find object {object_id} in pbxproj"))
+    })?;
+    let obj_block_end =
+        find_block_end(&content[obj_start..]).map_or(content.len(), |i| obj_start + i);
+
+    let prop_pattern = format!("{property_name} = (");
+    let prop_pos = content[obj_start..obj_block_end]
+        .find(&prop_pattern)
+        .map(|i| obj_start + i)
+        .ok_or_else(|| {
+            LpmError::Registry(format!(
+                "Could not find '{property_name}' in object {object_id}"
+            ))
+        })?;
+
+    let array_start = prop_pos + prop_pattern.len();
+    let close_paren = content[array_start..]
+        .find(')')
+        .map(|i| array_start + i)
+        .ok_or_else(|| {
+            LpmError::Registry(format!("Could not find closing ')' for '{property_name}'"))
+        })?;
+
+    let close_line_start = content[..close_paren]
+        .rfind('\n')
+        .map_or(close_paren, |i| i + 1);
+
+    let mut insert = String::with_capacity(value.len() + 1);
+    insert.push_str(value);
+    insert.push('\n');
+    Ok((close_line_start, insert))
+}
+
+fn plan_or_create_array_property_insert(
+    content: &str,
+    index: &PbxObjectIndex<'_>,
+    object_id: &str,
+    property_name: &str,
+    value: &str,
+    insert_after_property: &str,
+) -> Result<(usize, String), LpmError> {
+    let obj_start = index.start(object_id).ok_or_else(|| {
+        LpmError::Registry(format!("Could not find object {object_id} in pbxproj"))
+    })?;
+    let obj_block_end =
+        find_block_end(&content[obj_start..]).map_or(content.len(), |i| obj_start + i);
+
+    let prop_pattern = format!("{property_name} = (");
+    if content[obj_start..obj_block_end].contains(&prop_pattern) {
+        return plan_array_property_insert(content, index, object_id, property_name, value);
+    }
+
+    let after_pattern = format!("{insert_after_property} = ");
+    let after_pos = content[obj_start..obj_block_end]
+        .find(&after_pattern)
+        .map(|i| obj_start + i);
+
+    let insert_pos = if let Some(pos) = after_pos {
+        let from_prop = &content[pos..obj_block_end];
+        if let Some(array_end) = from_prop.find(");") {
+            pos + array_end + 2
+        } else if let Some(semi) = from_prop.find(';') {
+            pos + semi + 1
+        } else {
+            pos
+        }
+    } else {
+        content[obj_start..obj_block_end]
+            .rfind("};")
+            .map_or(obj_block_end, |i| obj_start + i)
+    };
+
+    let line_end = content[insert_pos..]
+        .find('\n')
+        .map_or(insert_pos, |i| insert_pos + i + 1);
+
+    let new_property = format!(
+        "\t\t\t{property_name} = (\n\
+		 {value}\n\
+		 \t\t\t);\n"
+    );
+    Ok((line_end, new_property))
+}
+
+fn apply_insertions(content: &str, mut edits: Vec<(usize, String)>) -> String {
+    edits.sort_by_key(|(pos, _)| *pos);
+    let extra: usize = edits.iter().map(|(_, text)| text.len()).sum();
+    let mut result = String::with_capacity(content.len() + extra);
+    let mut cursor = 0usize;
+    for (pos, text) in edits {
+        result.push_str(&content[cursor..pos]);
+        result.push_str(&text);
+        cursor = pos;
+    }
+    result.push_str(&content[cursor..]);
+    result
+}
+
+/// Insert all 6 pbxproj entries for a new local package link in a single pass.
 #[allow(clippy::too_many_arguments)]
 fn insert_full_package_link(
     content: &str,
@@ -494,44 +710,54 @@ fn insert_full_package_link(
     product_dep_id: &str,
     build_file_id: &str,
 ) -> Result<String, LpmError> {
-    let mut result = content.to_string();
+    let index = PbxObjectIndex::build(content);
+    let mut objects_line_start = None;
+    let mut edits = Vec::with_capacity(6);
 
     // 1. PBXBuildFile — add entry
     let build_file_entry = format!(
         "\t\t{build_file_id} /* {product_name} in Frameworks */ = \
 		 {{isa = PBXBuildFile; productRef = {product_dep_id} /* {product_name} */; }};"
     );
-    result = insert_in_section_or_create(&result, "PBXBuildFile", &build_file_entry)?;
+    edits.push(plan_section_insert(
+        content,
+        &mut objects_line_start,
+        "PBXBuildFile",
+        &build_file_entry,
+    )?);
 
     // 2. PBXFrameworksBuildPhase — add build file to the Frameworks phase's files list
-    result = insert_in_array_property(
-        &result,
+    edits.push(plan_array_property_insert(
+        content,
+        &index,
         frameworks_phase_id,
         "files",
         &format!("\t\t\t\t{build_file_id} /* {product_name} in Frameworks */,"),
-    )?;
+    )?);
 
     // 3. PBXProject.packageReferences — add package ref
-    let project_id = find_project_object_id(&result)
+    let project_id = find_project_object_id(content)
         .ok_or_else(|| LpmError::Registry("Could not find PBXProject object in pbxproj".into()))?;
-    result = insert_or_create_array_property(
-        &result,
+    edits.push(plan_or_create_array_property_insert(
+        content,
+        &index,
         &project_id,
         "packageReferences",
         &format!(
             "\t\t\t\t{pkg_ref_id} /* XCLocalSwiftPackageReference \"{local_pkg_rel_path}\" */,"
         ),
         "mainGroup",
-    )?;
+    )?);
 
     // 4. PBXNativeTarget.packageProductDependencies — add product dep
-    result = insert_or_create_array_property(
-        &result,
+    edits.push(plan_or_create_array_property_insert(
+        content,
+        &index,
         target_id,
         "packageProductDependencies",
         &format!("\t\t\t\t{product_dep_id} /* {product_name} */,"),
         "dependencies",
-    )?;
+    )?);
 
     // 5. XCLocalSwiftPackageReference — add section entry
     let pkg_ref_entry = format!(
@@ -540,7 +766,12 @@ fn insert_full_package_link(
 		 \t\t\trelativePath = {local_pkg_rel_path};\n\
 		 \t\t}};"
     );
-    result = insert_in_section_or_create(&result, "XCLocalSwiftPackageReference", &pkg_ref_entry)?;
+    edits.push(plan_section_insert(
+        content,
+        &mut objects_line_start,
+        "XCLocalSwiftPackageReference",
+        &pkg_ref_entry,
+    )?);
 
     // 6. XCSwiftPackageProductDependency — add section entry
     let product_dep_entry = format!(
@@ -549,13 +780,14 @@ fn insert_full_package_link(
 		 \t\t\tproductName = {product_name};\n\
 		 \t\t}};"
     );
-    result = insert_in_section_or_create(
-        &result,
+    edits.push(plan_section_insert(
+        content,
+        &mut objects_line_start,
         "XCSwiftPackageProductDependency",
         &product_dep_entry,
-    )?;
+    )?);
 
-    Ok(result)
+    Ok(apply_insertions(content, edits))
 }
 
 /// Insert an entry into an existing pbxproj section (between Begin/End comments).
@@ -777,27 +1009,52 @@ fn object_definition_start(content: &str, object_id: &str) -> Option<usize> {
     None
 }
 
-fn repair_legacy_package_sections(
-    content: &str,
+fn repair_legacy_package_sections<'a>(
+    content: &'a str,
     product_name: &str,
     relative_path: &str,
-) -> Result<String, LpmError> {
+) -> Result<Cow<'a, str>, LpmError> {
+    const LEGACY_SECTIONS: [(&str, &str, &str); 2] = [
+        (
+            "XCLocalSwiftPackageReference",
+            "/* Begin XCLocalSwiftPackageReference section */",
+            "/* End XCLocalSwiftPackageReference section */",
+        ),
+        (
+            "XCSwiftPackageProductDependency",
+            "/* Begin XCSwiftPackageProductDependency section */",
+            "/* End XCSwiftPackageProductDependency section */",
+        ),
+    ];
+
+    if !LEGACY_SECTIONS
+        .iter()
+        .any(|(_, begin_marker, _)| content.contains(begin_marker))
+    {
+        return Ok(Cow::Borrowed(content));
+    }
+
+    let (_, initial_objects_end) = objects_range(content)?;
+    let needs_repair = LEGACY_SECTIONS.iter().any(|(_, begin_marker, _)| {
+        content
+            .find(begin_marker)
+            .is_some_and(|begin| begin >= initial_objects_end)
+    });
+    if !needs_repair {
+        return Ok(Cow::Borrowed(content));
+    }
+
     let mut repaired = content.to_owned();
-    for section in [
-        "XCLocalSwiftPackageReference",
-        "XCSwiftPackageProductDependency",
-    ] {
-        let (_, objects_end) = objects_range(&repaired)?;
-        let begin_marker = format!("/* Begin {section} section */");
-        let end_marker = format!("/* End {section} section */");
-        let Some(begin) = repaired.find(&begin_marker) else {
+    let mut objects_end = initial_objects_end;
+    for (section, begin_marker, end_marker) in LEGACY_SECTIONS {
+        let Some(begin) = repaired.find(begin_marker) else {
             continue;
         };
         if begin < objects_end {
             continue;
         }
         let end = repaired[begin..]
-            .find(&end_marker)
+            .find(end_marker)
             .map(|offset| begin + offset + end_marker.len())
             .ok_or_else(|| LpmError::Registry("Unclosed legacy Swift package section".into()))?;
         let block = &repaired[begin..end];
@@ -812,20 +1069,22 @@ fn repair_legacy_package_sections(
         let block = format!("\n{block}\n");
         repaired.replace_range(begin..end, "");
         repaired.insert_str(objects_end, &block);
+        objects_end += block.len();
     }
-    Ok(repaired)
-}
-
-fn object_block<'a>(content: &'a str, id: &str) -> Option<&'a str> {
-    let start = object_definition_start(content, id)?;
-    let end = start + find_block_end(&content[start..])?;
-    Some(&content[start..end])
+    Ok(Cow::Owned(repaired))
 }
 
 fn property_value<'a>(block: &'a str, name: &str) -> Option<&'a str> {
-    let label = format!("{name} = ");
-    let value = block.split_once(&label)?.1.split(';').next()?.trim();
-    Some(value.trim_matches('"'))
+    let mut search = block;
+    while let Some(pos) = search.find(name) {
+        let after = &search[pos + name.len()..];
+        if let Some(rest) = after.strip_prefix(" = ") {
+            let value = rest.split(';').next()?.trim();
+            return Some(value.trim_matches('"'));
+        }
+        search = &search[pos + 1..];
+    }
+    None
 }
 
 const DEPLOYMENT_PLATFORMS: &[(&str, &str)] = &[
@@ -838,13 +1097,15 @@ const DEPLOYMENT_PLATFORMS: &[(&str, &str)] = &[
 
 fn deployment_configurations(
     content: &str,
+    index: &PbxObjectIndex<'_>,
     object: &str,
 ) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
     let mut result = std::collections::BTreeMap::new();
-    let Some(list) = object_block(content, object)
+    let Some(list) = index
+        .block(content, object)
         .and_then(|block| property_value(block, "buildConfigurationList"))
         .and_then(|value| value.split_whitespace().next())
-        .and_then(|id| object_block(content, id))
+        .and_then(|id| index.block(content, id))
     else {
         return result;
     };
@@ -855,7 +1116,7 @@ fn deployment_configurations(
         .split(|ch: char| !ch.is_ascii_hexdigit())
         .filter(|value| value.len() == 24)
     {
-        let Some(config) = object_block(content, id) else {
+        let Some(config) = index.block(content, id) else {
             continue;
         };
         let Some(name) = property_value(config, "name") else {
@@ -891,23 +1152,23 @@ pub(crate) fn deployment_targets(
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or("");
-    let (target, _) = find_main_app_target_for_project(&content, project_name)
+    let (target, name) = find_main_app_target_for_project(&content, project_name)
         .ok_or_else(|| LpmError::Registry("No unambiguous Xcode application target".into()))?;
-    if content.contains("baseConfigurationReference")
-        || DEPLOYMENT_PLATFORMS.iter().any(|(key, _)| {
-            content
-                .lines()
-                .any(|line| line.contains(key) && (line.contains("$(") || line.contains("${")))
-        })
-    {
-        let (_, name) = find_main_app_target_for_project(&content, project_name)
-            .ok_or_else(|| LpmError::Registry("No unambiguous Xcode application target".into()))?;
+    let needs_native_settings = content.contains("baseConfigurationReference")
+        || content.lines().any(|line| {
+            (line.contains("$(") || line.contains("${"))
+                && DEPLOYMENT_PLATFORMS
+                    .iter()
+                    .any(|(key, _)| line.contains(key))
+        });
+    if needs_native_settings {
         return native::deployment_targets(project, &name);
     }
+    let index = PbxObjectIndex::build(&content);
     let project_settings = find_project_object_id(&content)
-        .map(|id| deployment_configurations(&content, &id))
+        .map(|id| deployment_configurations(&content, &index, &id))
         .unwrap_or_default();
-    let mut settings = deployment_configurations(&content, &target);
+    let mut settings = deployment_configurations(&content, &index, &target);
     if settings.is_empty() {
         settings = project_settings.clone();
     }
@@ -1712,6 +1973,53 @@ mod tests {
         assert_eq!(
             extract_comment_name("284E0D1F2F5F71880018579D /* MyApp */ = {"),
             Some("MyApp".to_string())
+        );
+    }
+
+    #[test]
+    fn pbx_object_index_and_single_pass_link_handle_many_frameworks_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        // Inject 200 synthetic PBXBuildFile entries to verify indexed lookup & single-pass linking.
+        let mut extra_build_files = String::new();
+        let mut extra_phase_files = String::new();
+        for idx in 0..200u32 {
+            let id = format!("{idx:024X}");
+            extra_build_files.push_str(&format!(
+                "\t\t{id} /* Framework{idx} in Frameworks */ = {{isa = PBXBuildFile; fileRef = {idx:024X}; }};\n"
+            ));
+            extra_phase_files.push_str(&format!(
+                "\t\t\t\t{id} /* Framework{idx} in Frameworks */,\n"
+            ));
+        }
+        let large_pbx = SAMPLE_PBXPROJ
+            .replace(
+                "/* End PBXBuildFile section */",
+                &format!("{extra_build_files}/* End PBXBuildFile section */"),
+            )
+            .replace(
+                "\t\t\tfiles = (\n\t\t\t);",
+                &format!("\t\t\tfiles = (\n{extra_phase_files}\t\t\t);"),
+            );
+        let xcodeproj = write_xcodeproj(dir.path(), "MyApp", &large_pbx);
+
+        let first =
+            link_local_package(&xcodeproj, "LPMDependencies", "Packages/LPMDependencies").unwrap();
+        assert!(first.package_ref_added);
+        assert_eq!(first.target_name, "MyApp");
+
+        let linked = std::fs::read_to_string(xcodeproj.join("project.pbxproj")).unwrap();
+        let index = PbxObjectIndex::build(&linked);
+        assert!(index.start("284E0D1F2F5F71880018579D").is_some());
+        assert!(index.start("284E0D1D2F5F71880018579D").is_some());
+
+        // Second call hits the zero-copy fast path in repair::target_link.
+        let second =
+            link_local_package(&xcodeproj, "LPMDependencies", "Packages/LPMDependencies").unwrap();
+        assert!(!second.package_ref_added);
+        assert!(second._already_linked);
+        assert_eq!(
+            std::fs::read_to_string(xcodeproj.join("project.pbxproj")).unwrap(),
+            linked
         );
     }
 }

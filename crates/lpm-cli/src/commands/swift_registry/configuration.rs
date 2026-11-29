@@ -218,8 +218,7 @@ fn regular_file(path: &Path, metadata: &std::fs::Metadata) -> Result<(), LpmErro
     Ok(())
 }
 
-fn read(path: &Path) -> Result<Option<String>, LpmError> {
-    directories(path, false)?;
+fn read_checked(path: &Path) -> Result<Option<String>, LpmError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => regular_file(path, &metadata)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -228,6 +227,11 @@ fn read(path: &Path) -> Result<Option<String>, LpmError> {
     lpm_common::read_text_file_capped_nofollow(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
         .map(Some)
         .map_err(|error| invalid(path, error))
+}
+
+fn read(path: &Path) -> Result<Option<String>, LpmError> {
+    directories(path, false)?;
+    read_checked(path)
 }
 
 pub(super) fn load(path: &Path, host: &str) -> Result<Value, LpmError> {
@@ -274,10 +278,9 @@ pub(super) fn update(
     host: &str,
     mutate: impl FnOnce(&mut Value) -> Result<(), LpmError>,
 ) -> Result<bool, LpmError> {
-    load(path, host)?;
     directories(path, true)?;
     let _guard = exclusive_lock(&path.with_file_name(".lpm-registries.lock"))?;
-    let original = read(path)?;
+    let original = read_checked(path)?;
     let mut config = parse(path, original.as_deref(), host)?;
     let before = config.clone();
     mutate(&mut config)?;
@@ -292,7 +295,7 @@ pub(super) fn update(
             "updated configuration exceeds the size limit",
         ));
     }
-    if read(path)? != original {
+    if read_checked(path)? != original {
         return Err(invalid(path, "file changed during setup"));
     }
     lpm_common::write_file_atomic(path, rendered).map_err(|error| invalid(path, error))?;

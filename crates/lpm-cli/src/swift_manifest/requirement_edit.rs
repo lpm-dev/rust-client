@@ -28,11 +28,11 @@ fn argument_tokens(content: &str, call: CallSpan) -> Option<Vec<Range<usize>>> {
     Some(tokens)
 }
 
-pub(super) fn update_requirement(
+pub(super) fn requirement_replacements(
     content: &str,
     call: CallSpan,
     desired: &SwiftRequirement,
-) -> Result<String, LpmError> {
+) -> Result<Vec<(Range<usize>, String)>, LpmError> {
     let unsupported = || {
         LpmError::Registry(
         "Cannot safely update this Package.swift registry requirement. Use a literal `from:`, `exact:`, or half-open version range before installation.".into(),
@@ -62,7 +62,7 @@ pub(super) fn update_requirement(
         _ => return Err(unsupported()),
     };
     if current == *desired {
-        return Ok(content.to_owned());
+        return Ok(Vec::new());
     }
     let replacements = match desired {
         SwiftRequirement::UpToNextMajor(version) => {
@@ -75,11 +75,28 @@ pub(super) fn update_requirement(
             format!("\"{upper}\""),
         ],
     };
-    let mut updated = content.to_owned();
-    for index in (0..3).rev() {
-        if text(index + 4) != replacements[index].trim() {
-            updated.replace_range(tokens[index + 4].clone(), &replacements[index]);
+    let mut edits = Vec::with_capacity(3);
+    for (index, replacement) in replacements.into_iter().enumerate() {
+        if text(index + 4) != replacement.trim() {
+            edits.push((tokens[index + 4].clone(), replacement));
         }
+    }
+    Ok(edits)
+}
+
+#[cfg(test)]
+pub(super) fn update_requirement(
+    content: &str,
+    call: CallSpan,
+    desired: &SwiftRequirement,
+) -> Result<String, LpmError> {
+    let edits = requirement_replacements(content, call, desired)?;
+    if edits.is_empty() {
+        return Ok(content.to_owned());
+    }
+    let mut updated = content.to_owned();
+    for (range, replacement) in edits.into_iter().rev() {
+        updated.replace_range(range, &replacement);
     }
     Ok(updated)
 }

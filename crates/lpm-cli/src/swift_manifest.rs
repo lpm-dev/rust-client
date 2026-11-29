@@ -607,6 +607,7 @@ fn find_direct_argument_label(
     None
 }
 
+#[cfg(test)]
 fn find_package_argument_array(content: &str, label: &str) -> Option<ArgumentArray> {
     let (open, close) = find_package_call(content)?;
     find_direct_argument_array(content, open, close, label)
@@ -740,6 +741,7 @@ fn direct_calls_in_array(content: &str, array: ArgumentArray) -> Vec<CallSpan> {
     calls
 }
 
+#[cfg(test)]
 fn target_call(content: &str, target_name: &str) -> Option<CallSpan> {
     let targets = find_package_argument_array(content, "targets")?;
     direct_calls_in_array(content, targets)
@@ -748,14 +750,6 @@ fn target_call(content: &str, target_name: &str) -> Option<CallSpan> {
             find_direct_string_argument(content, call.open, call.close, "name").as_deref()
                 == Some(target_name)
         })
-}
-
-fn replacement(content: &str, start: usize, end: usize, value: &str) -> String {
-    let mut updated = String::with_capacity(content.len() - (end - start) + value.len());
-    updated.push_str(&content[..start]);
-    updated.push_str(value);
-    updated.push_str(&content[end..]);
-    updated
 }
 
 fn call_removal_span(content: &str, array: ArgumentArray, call: CallSpan) -> (usize, usize) {
@@ -818,11 +812,85 @@ fn add_registry_dependency(
     .map(|mut edits| edits.remove(0))
 }
 
+fn apply_byte_edits(content: &str, mut edits: Vec<(std::ops::Range<usize>, String)>) -> String {
+    edits.sort_by_key(|(range, _)| (range.start, range.end));
+    let mut result = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    for (range, replacement) in edits {
+        debug_assert!(range.start >= cursor, "overlapping manifest edits");
+        result.push_str(&content[cursor..range.start]);
+        result.push_str(&replacement);
+        cursor = range.end;
+    }
+    result.push_str(&content[cursor..]);
+    result
+}
+
+fn plan_array_entries_insert(
+    content: &str,
+    bracket_start: usize,
+    close_pos: usize,
+    entries: &[String],
+) -> (std::ops::Range<usize>, String) {
+    let indent = detect_indent(content, bracket_start, close_pos);
+    let inner = content[bracket_start + 1..close_pos].trim();
+    if inner.is_empty() {
+        let close_indent = get_line_indent(content, bracket_start);
+        let mut insert = String::new();
+        insert.push('\n');
+        for entry in entries {
+            insert.push_str(&indent);
+            insert.push_str(entry);
+            insert.push_str(",\n");
+        }
+        insert.push_str(&close_indent);
+        return (bracket_start + 1..close_pos, insert);
+    }
+
+    let before_close = content[bracket_start + 1..close_pos].trim_end();
+    let needs_comma = !before_close.ends_with(',');
+
+    let close_line_start = content[..close_pos].rfind('\n').map_or(0, |i| i + 1);
+    let close_on_own_line = content[close_line_start..close_pos].trim().is_empty();
+    let close_line_start = if close_on_own_line {
+        close_line_start
+    } else {
+        close_pos
+    };
+
+    if needs_comma {
+        let last_char_pos = content[..close_pos]
+            .rfind(|c: char| !c.is_whitespace())
+            .unwrap_or(close_pos - 1);
+        let mut insert = String::new();
+        insert.push_str(",\n");
+        for entry in entries {
+            insert.push_str(&indent);
+            insert.push_str(entry);
+            insert.push_str(",\n");
+        }
+        (last_char_pos + 1..close_line_start, insert)
+    } else {
+        let mut insert = String::new();
+        if !close_on_own_line {
+            insert.push('\n');
+        }
+        for entry in entries {
+            insert.push_str(&indent);
+            insert.push_str(entry);
+            insert.push_str(",\n");
+        }
+        (close_line_start..close_line_start, insert)
+    }
+}
+
 pub fn reconcile_registry_dependencies(
     manifest_path: &Path,
     target_name: &str,
     dependencies: &[RegistryDependency<'_>],
 ) -> Result<Vec<ManifestEdit>, LpmError> {
+    use std::collections::{HashMap, HashSet};
+
     for dependency in dependencies {
         validate_registry_identity(dependency.se0292_id)?;
         validate_manifest_value(dependency.requirement.version(), "version")?;
@@ -831,66 +899,181 @@ pub fn reconcile_registry_dependencies(
         }
         validate_manifest_value(dependency.product_name, "product_name")?;
     }
-    let mut content = read_managed_text(manifest_path, "Package.swift")?;
-    let original_content = content.clone();
-    let mut edits = Vec::with_capacity(dependencies.len());
+    let content = read_managed_text(manifest_path, "Package.swift")?;
+    if dependencies.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    for dependency in dependencies {
-        let before_dependency = content.clone();
-        let desired_dependency = dependency.requirement.render(dependency.se0292_id);
-        let existing_dependency =
-            find_package_argument_array(&content, "dependencies").and_then(|array| {
-                direct_calls_in_array(&content, array)
-                    .into_iter()
-                    .find(|call| {
-                        find_direct_string_argument(&content, call.open, call.close, "id")
-                            .as_deref()
-                            == Some(dependency.se0292_id)
-                    })
-            });
-        if let Some(call) = existing_dependency {
-            content =
-                requirement_edit::update_requirement(&content, call, &dependency.requirement)?;
-        } else {
-            content =
-                insert_into_dependencies_array(&content, &desired_dependency, Some("targets:"))?;
+    let (package_open, package_close) = find_package_call(&content)
+        .ok_or_else(|| LpmError::Registry("Could not find Package(...) in Package.swift".into()))?;
+    let deps_array =
+        find_direct_argument_array(&content, package_open, package_close, "dependencies");
+    let mut existing_pkg_calls: HashMap<String, CallSpan> = HashMap::new();
+    if let Some(array) = deps_array {
+        for call in direct_calls_in_array(&content, array) {
+            if let Some(id) = find_direct_string_argument(&content, call.open, call.close, "id") {
+                existing_pkg_calls.entry(id).or_insert(call);
+            }
         }
+    }
 
-        let desired_product = format!(
-            ".product(name: \"{}\", package: \"{}\")",
-            dependency.product_name, dependency.se0292_id
-        );
-        let target = target_call(&content, target_name).ok_or_else(|| {
+    let target = find_direct_argument_array(&content, package_open, package_close, "targets")
+        .and_then(|targets| {
+            direct_calls_in_array(&content, targets)
+                .into_iter()
+                .find(|call| {
+                    find_direct_string_argument(&content, call.open, call.close, "name").as_deref()
+                        == Some(target_name)
+                })
+        })
+        .ok_or_else(|| {
             LpmError::Registry(format!(
                 "Could not find target '{target_name}' in Package.swift"
             ))
         })?;
-        let existing_product =
-            find_direct_argument_array(&content, target.open, target.close, "dependencies")
-                .and_then(|array| {
-                    direct_calls_in_array(&content, array)
-                        .into_iter()
-                        .find(|call| {
-                            find_direct_string_argument(&content, call.open, call.close, "package")
-                                .as_deref()
-                                == Some(dependency.se0292_id)
-                                && find_direct_string_argument(
-                                    &content, call.open, call.close, "name",
-                                )
-                                .as_deref()
-                                    == Some(dependency.product_name)
-                        })
-                });
-        if existing_product.is_none() {
-            content = insert_into_target_deps(&content, target_name, &desired_product)?;
+    let target_deps_array =
+        find_direct_argument_array(&content, target.open, target.close, "dependencies");
+    let mut existing_target_products: HashSet<(String, String)> = HashSet::new();
+    if let Some(array) = target_deps_array {
+        for call in direct_calls_in_array(&content, array) {
+            if let (Some(pkg), Some(name)) = (
+                find_direct_string_argument(&content, call.open, call.close, "package"),
+                find_direct_string_argument(&content, call.open, call.close, "name"),
+            ) {
+                existing_target_products.insert((pkg, name));
+            }
         }
+    }
+
+    // Track last requested requirement per existing package ID if repeated in one batch.
+    let mut planned_existing_reqs: HashMap<&str, &SwiftRequirement> = HashMap::new();
+    let mut new_pkg_entries: Vec<String> = Vec::new();
+    let mut new_pkg_ids: HashSet<&str> = HashSet::new();
+    let mut new_target_entries: Vec<String> = Vec::new();
+    let mut new_target_products: HashSet<(&str, &str)> = HashSet::new();
+    let mut edits = Vec::with_capacity(dependencies.len());
+
+    // Pre-pass: check if any dependency repeats an existing se0292_id with a different requirement;
+    // when distinct (the common case), single pass computes exact edits.
+    let mut byte_edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for dependency in dependencies {
+        let mut dep_changed = false;
+
+        if let Some(&call) = existing_pkg_calls.get(dependency.se0292_id) {
+            let prev = planned_existing_reqs.insert(dependency.se0292_id, &dependency.requirement);
+            if prev.is_none() {
+                let repls = requirement_edit::requirement_replacements(
+                    &content,
+                    call,
+                    &dependency.requirement,
+                )?;
+                if !repls.is_empty() {
+                    dep_changed = true;
+                    byte_edits.extend(repls);
+                }
+            } else if prev != Some(&dependency.requirement) {
+                // Rare duplicate ID with differing requirements in one batch: fall back to last-wins replacement.
+                let repls = requirement_edit::requirement_replacements(
+                    &content,
+                    call,
+                    &dependency.requirement,
+                )?;
+                byte_edits.retain(|(r, _)| !(r.start >= call.open && r.end <= call.close));
+                if !repls.is_empty() {
+                    dep_changed = true;
+                    byte_edits.extend(repls);
+                }
+            }
+        } else if new_pkg_ids.insert(dependency.se0292_id) {
+            new_pkg_entries.push(dependency.requirement.render(dependency.se0292_id));
+            dep_changed = true;
+        }
+
+        let product_key = (dependency.se0292_id, dependency.product_name);
+        let already_in_target = existing_target_products
+            .iter()
+            .any(|(pkg, name)| pkg == dependency.se0292_id && name == dependency.product_name);
+        if !already_in_target && new_target_products.insert(product_key) {
+            new_target_entries.push(format!(
+                ".product(name: \"{}\", package: \"{}\")",
+                dependency.product_name, dependency.se0292_id
+            ));
+            dep_changed = true;
+        }
+
         edits.push(ManifestEdit {
-            already_exists: content == before_dependency,
+            already_exists: !dep_changed,
         });
     }
 
-    if edits.iter().any(|edit| !edit.already_exists) {
-        replace_managed_text(manifest_path, "Package.swift", &original_content, &content)?;
+    if !new_pkg_entries.is_empty() {
+        let pkg_edit = if let Some(array) = deps_array {
+            plan_array_entries_insert(&content, array.open, array.close, &new_pkg_entries)
+        } else if let Some(kw_pos) =
+            find_direct_argument_label(&content, package_open, package_close, "targets")
+        {
+            let kw_indent = get_line_indent(&content, kw_pos);
+            let entry_indent = indent_one_level(&kw_indent);
+            let line_start = content[..kw_pos].rfind('\n').map_or(0, |i| i + 1);
+            let on_own_line = content[line_start..kw_pos].trim().is_empty();
+            let insertion = if on_own_line { line_start } else { kw_pos };
+            let leading_indent = if on_own_line { kw_indent.as_str() } else { "" };
+            let trailing_indent = if on_own_line { "" } else { kw_indent.as_str() };
+            let mut new_deps = format!("{leading_indent}dependencies: [\n");
+            for entry in &new_pkg_entries {
+                new_deps.push_str(&entry_indent);
+                new_deps.push_str(entry);
+                new_deps.push_str(",\n");
+            }
+            new_deps.push_str(&kw_indent);
+            new_deps.push_str("],\n");
+            new_deps.push_str(trailing_indent);
+            (insertion..insertion, new_deps)
+        } else {
+            return Err(LpmError::Registry(
+                "Could not find 'dependencies:' in Package.swift".into(),
+            ));
+        };
+        byte_edits.push(pkg_edit);
+    }
+
+    if !new_target_entries.is_empty() {
+        let target_edit = if let Some(array) = target_deps_array {
+            plan_array_entries_insert(&content, array.open, array.close, &new_target_entries)
+        } else {
+            let target_indent =
+                indent_one_level_from_context(&content, &get_line_indent(&content, target.open));
+            let entry_indent = indent_one_level_from_context(&content, &target_indent);
+            let arguments = content[target.open + 1..target.close].trim_end();
+            let leading_comma = if arguments.is_empty() || arguments.ends_with(',') {
+                ""
+            } else {
+                ","
+            };
+            let mut new_deps = format!("{leading_comma}\n{target_indent}dependencies: [\n");
+            for entry in &new_target_entries {
+                new_deps.push_str(&entry_indent);
+                new_deps.push_str(entry);
+                new_deps.push_str(",\n");
+            }
+            new_deps.push_str(&target_indent);
+            new_deps.push(']');
+            let trailing_whitespace_start = content[..target.close]
+                .rfind(|character: char| !character.is_whitespace())
+                .map_or(target.open + 1, |position| position + 1);
+            (
+                trailing_whitespace_start..trailing_whitespace_start,
+                new_deps,
+            )
+        };
+        byte_edits.push(target_edit);
+    }
+
+    if !byte_edits.is_empty() {
+        let updated = apply_byte_edits(&content, byte_edits);
+        if updated != content {
+            replace_managed_text(manifest_path, "Package.swift", &content, &updated)?;
+        }
     }
     Ok(edits)
 }
@@ -899,73 +1082,107 @@ pub fn remove_registry_dependencies(
     manifest_path: &Path,
     se0292_ids: &[String],
 ) -> Result<Vec<ManifestRemoval>, LpmError> {
-    let mut content = read_managed_text(manifest_path, "Package.swift")?;
-    let original = content.clone();
-    let mut removals = Vec::with_capacity(se0292_ids.len());
+    use std::collections::HashMap;
 
     for se0292_id in se0292_ids {
         validate_registry_identity(se0292_id)?;
-        let mut removal = ManifestRemoval::default();
-        while let Some(array) = find_package_argument_array(&content, "dependencies") {
-            let Some(call) = direct_calls_in_array(&content, array)
-                .into_iter()
-                .find(|call| {
-                    find_direct_string_argument(&content, call.open, call.close, "id").as_deref()
-                        == Some(se0292_id)
-                })
-            else {
-                break;
-            };
-            let (start, end) = call_removal_span(&content, array, call);
-            content = replacement(&content, start, end, "");
-            removal.removed = true;
-        }
+    }
+    let content = read_managed_text(manifest_path, "Package.swift")?;
+    let mut removals: Vec<ManifestRemoval> = (0..se0292_ids.len())
+        .map(|_| ManifestRemoval::default())
+        .collect();
+    if se0292_ids.is_empty() {
+        return Ok(removals);
+    }
 
-        while let Some(targets) = find_package_argument_array(&content, "targets") {
-            let mut matching = None;
-            for target in direct_calls_in_array(&content, targets) {
-                let Some(dependencies) =
-                    find_direct_argument_array(&content, target.open, target.close, "dependencies")
-                else {
-                    continue;
-                };
-                if let Some(product) = direct_calls_in_array(&content, dependencies)
-                    .into_iter()
-                    .find(|call| {
-                        find_direct_string_argument(&content, call.open, call.close, "package")
-                            .as_deref()
-                            == Some(se0292_id)
-                    })
-                {
-                    matching = Some((dependencies, product));
-                    break;
+    let mut id_indices: HashMap<&str, Vec<usize>> = HashMap::with_capacity(se0292_ids.len());
+    for (idx, id) in se0292_ids.iter().enumerate() {
+        id_indices.entry(id.as_str()).or_default().push(idx);
+    }
+
+    let Some((package_open, package_close)) = find_package_call(&content) else {
+        return Ok(removals);
+    };
+
+    let mut removal_spans: Vec<(usize, usize)> = Vec::new();
+    if let Some(array) =
+        find_direct_argument_array(&content, package_open, package_close, "dependencies")
+    {
+        for call in direct_calls_in_array(&content, array) {
+            if let Some(id) = find_direct_string_argument(&content, call.open, call.close, "id")
+                && let Some(indices) = id_indices.get(id.as_str())
+            {
+                removal_spans.push(call_removal_span(&content, array, call));
+                for &idx in indices {
+                    removals[idx].removed = true;
                 }
             }
-            let Some((dependencies, product)) = matching else {
-                break;
-            };
-            if let Some(name) =
-                find_direct_string_argument(&content, product.open, product.close, "name")
-            {
-                removal.product_names.push(name);
-            }
-            let (start, end) = call_removal_span(&content, dependencies, product);
-            content = replacement(&content, start, end, "");
-            removal.removed = true;
         }
-        removal.product_names.sort();
-        removal.product_names.dedup();
-        removals.push(removal);
     }
 
-    if content != original {
-        replace_managed_text(manifest_path, "Package.swift", &original, &content)?;
+    if let Some(targets) =
+        find_direct_argument_array(&content, package_open, package_close, "targets")
+    {
+        for target in direct_calls_in_array(&content, targets) {
+            let Some(dependencies) =
+                find_direct_argument_array(&content, target.open, target.close, "dependencies")
+            else {
+                continue;
+            };
+            for product in direct_calls_in_array(&content, dependencies) {
+                if let Some(pkg) =
+                    find_direct_string_argument(&content, product.open, product.close, "package")
+                    && let Some(indices) = id_indices.get(pkg.as_str())
+                {
+                    let product_name =
+                        find_direct_string_argument(&content, product.open, product.close, "name");
+                    removal_spans.push(call_removal_span(&content, dependencies, product));
+                    for &idx in indices {
+                        removals[idx].removed = true;
+                        if let Some(ref name) = product_name {
+                            removals[idx].product_names.push(name.clone());
+                        }
+                    }
+                }
+            }
+        }
     }
+
+    for removal in &mut removals {
+        removal.product_names.sort();
+        removal.product_names.dedup();
+    }
+
+    if !removal_spans.is_empty() {
+        removal_spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(removal_spans.len());
+        for (start, end) in removal_spans {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        let mut updated = String::with_capacity(content.len());
+        let mut cursor = 0usize;
+        for (start, end) in merged {
+            updated.push_str(&content[cursor..start]);
+            cursor = end;
+        }
+        updated.push_str(&content[cursor..]);
+        if updated != content {
+            replace_managed_text(manifest_path, "Package.swift", &content, &updated)?;
+        }
+    }
+
     Ok(removals)
 }
 
 /// Insert an entry into the top-level `dependencies: [...]` array.
 /// If `before_keyword` is Some, only consider arrays that appear before that keyword.
+#[cfg(test)]
 fn insert_into_dependencies_array(
     content: &str,
     entry: &str,
@@ -1071,6 +1288,7 @@ fn insert_into_dependencies_array(
 }
 
 /// Insert a product entry into a specific target's `dependencies: [...]` array.
+#[cfg(test)]
 fn insert_into_target_deps(
     content: &str,
     target_name: &str,
@@ -1696,14 +1914,15 @@ pub fn reconcile_wrapper_dependencies(
     let original_exports = exports.clone();
     let mut edits =
         reconcile_registry_dependencies(manifest_path, LPM_DEPS_PACKAGE_NAME, dependencies)?;
+    let mut existing_lines: std::collections::HashSet<String> =
+        exports.lines().map(|line| line.trim().to_owned()).collect();
     for (dependency, edit) in dependencies.iter().zip(&mut edits) {
         for module_name in dependency.module_names {
             let import_line = format!(
                 "@_exported import {module_name} // lpm:{}",
                 dependency.se0292_id
             );
-            let already_present = exports.lines().any(|line| line.trim() == import_line);
-            if !already_present {
+            if existing_lines.insert(import_line.clone()) {
                 exports.reserve(import_line.len() + 1);
                 exports.push_str(&import_line);
                 exports.push('\n');
@@ -1726,6 +1945,8 @@ pub fn remove_wrapper_dependencies(
     manifest_path: &Path,
     se0292_ids: &[String],
 ) -> Result<Vec<ManifestRemoval>, LpmError> {
+    use std::collections::HashSet;
+
     let exports_path = manifest_path
         .parent()
         .ok_or_else(|| LpmError::Registry("wrapper manifest has no parent directory".into()))?
@@ -1746,17 +1967,22 @@ pub fn remove_wrapper_dependencies(
     };
     let removals = remove_registry_dependencies(manifest_path, se0292_ids)?;
     if let Some(exports) = exports {
+        let removed_ids: HashSet<&str> = se0292_ids.iter().map(String::as_str).collect();
+        let legacy_products: HashSet<&str> = removals
+            .iter()
+            .flat_map(|removal| removal.product_names.iter().map(String::as_str))
+            .collect();
         let mut updated = String::with_capacity(exports.len());
         for line in exports.lines() {
-            let tagged = se0292_ids
-                .iter()
-                .any(|identity| line.trim_end().ends_with(&format!("// lpm:{identity}")));
-            let legacy = removals.iter().any(|removal| {
-                removal
-                    .product_names
-                    .iter()
-                    .any(|product| line.trim() == format!("@_exported import {product}"))
-            });
+            let tagged = line
+                .trim_end()
+                .rsplit_once("// lpm:")
+                .is_some_and(|(_, id)| removed_ids.contains(id));
+            let legacy = !legacy_products.is_empty()
+                && line
+                    .trim()
+                    .strip_prefix("@_exported import ")
+                    .is_some_and(|product| legacy_products.contains(product));
             if !tagged && !legacy {
                 updated.push_str(line);
                 updated.push('\n');
@@ -3045,5 +3271,102 @@ let package = Package(name: "App", dependencies: [], targets: [.target(name: "Ap
             .expect("oversized child output must be rejected");
 
         assert!(error.to_string().contains("output exceeded"));
+    }
+
+    #[test]
+    fn batch_reconcile_and_remove_handle_multiple_dependencies_and_inline_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("Package.swift");
+        std::fs::write(
+            &manifest_path,
+            r#"// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_alpha", from: "1.0.0"),
+    ],
+    targets: [
+        .executableTarget(
+            name: "App",
+            dependencies: [.product(name: "Alpha", package: "lpmdev.acme_alpha")]
+        ),
+    ]
+)
+"#,
+        )
+        .unwrap();
+
+        let edits = reconcile_registry_dependencies(
+            &manifest_path,
+            "App",
+            &[
+                RegistryDependency {
+                    se0292_id: "lpmdev.acme_alpha",
+                    requirement: SwiftRequirement::UpToNextMajor("2.0.0".into()),
+                    product_name: "Alpha",
+                    module_names: &[],
+                },
+                RegistryDependency {
+                    se0292_id: "lpmdev.acme_beta",
+                    requirement: SwiftRequirement::Exact("1.2.3".into()),
+                    product_name: "Beta",
+                    module_names: &[],
+                },
+                RegistryDependency {
+                    se0292_id: "lpmdev.acme_gamma",
+                    requirement: SwiftRequirement::UpToNextMinor {
+                        lower: "3.1.0".into(),
+                        upper: "3.2.0".into(),
+                    },
+                    product_name: "Gamma",
+                    module_names: &[],
+                },
+            ],
+        )
+        .unwrap();
+        assert!(edits.iter().all(|edit| !edit.already_exists));
+        let content = std::fs::read_to_string(&manifest_path).unwrap();
+        assert!(content.contains(r#".package(id: "lpmdev.acme_alpha", from: "2.0.0")"#));
+        assert!(content.contains(r#".package(id: "lpmdev.acme_beta", exact: "1.2.3")"#));
+        assert!(content.contains(r#".package(id: "lpmdev.acme_gamma", "3.1.0"..<"3.2.0")"#));
+        assert!(content.contains(r#".product(name: "Beta", package: "lpmdev.acme_beta")"#));
+        assert!(content.contains(r#".product(name: "Gamma", package: "lpmdev.acme_gamma")"#));
+
+        let idempotent = reconcile_registry_dependencies(
+            &manifest_path,
+            "App",
+            &[
+                RegistryDependency {
+                    se0292_id: "lpmdev.acme_alpha",
+                    requirement: SwiftRequirement::UpToNextMajor("2.0.0".into()),
+                    product_name: "Alpha",
+                    module_names: &[],
+                },
+                RegistryDependency {
+                    se0292_id: "lpmdev.acme_beta",
+                    requirement: SwiftRequirement::Exact("1.2.3".into()),
+                    product_name: "Beta",
+                    module_names: &[],
+                },
+            ],
+        )
+        .unwrap();
+        assert!(idempotent.iter().all(|edit| edit.already_exists));
+
+        let removals = remove_registry_dependencies(
+            &manifest_path,
+            &["lpmdev.acme_alpha".into(), "lpmdev.acme_gamma".into()],
+        )
+        .unwrap();
+        assert!(removals[0].removed);
+        assert_eq!(removals[0].product_names, vec!["Alpha"]);
+        assert!(removals[1].removed);
+        assert_eq!(removals[1].product_names, vec!["Gamma"]);
+        let after = std::fs::read_to_string(&manifest_path).unwrap();
+        assert!(!after.contains("lpmdev.acme_alpha"));
+        assert!(!after.contains("lpmdev.acme_gamma"));
+        assert!(after.contains("lpmdev.acme_beta"));
     }
 }

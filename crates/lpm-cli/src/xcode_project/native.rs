@@ -2,6 +2,9 @@ use super::*;
 use std::collections::BTreeMap;
 use std::process::Command;
 
+const MAX_BUILD_SETTINGS_CONCURRENCY: usize = 4;
+
+#[derive(Clone)]
 pub(crate) struct Container {
     path: PathBuf,
     workspace: bool,
@@ -105,7 +108,7 @@ fn json(command: Command, operation: &str) -> Result<serde_json::Value, LpmError
 
 pub(crate) fn resolve(containers: &[Container]) -> Result<(), LpmError> {
     for container in containers {
-        let schemes = if container.workspace {
+        let primary_scheme = if container.workspace {
             let mut command = container.command();
             command.args(["-list", "-json", "-skipPackageUpdates"]);
             let listing = json(command, "Xcode scheme discovery")?;
@@ -123,18 +126,23 @@ pub(crate) fn resolve(containers: &[Container]) -> Result<(), LpmError> {
                         .into(),
                 ));
             }
-            schemes
+            // Package resolution is workspace-wide (one shared Package.resolved);
+            // prefer a scheme matching the workspace name if present, else the first sorted scheme.
+            let workspace_stem = container.path.file_stem().and_then(|s| s.to_str());
+            let chosen = workspace_stem
+                .and_then(|stem| schemes.iter().find(|scheme| scheme.as_str() == stem))
+                .cloned()
+                .unwrap_or_else(|| schemes.swap_remove(0));
+            Some(chosen)
         } else {
-            vec![String::new()]
+            None
         };
-        for scheme in schemes {
-            let mut command = container.command();
-            command.args(["-resolvePackageDependencies", "-skipPackageUpdates"]);
-            if !scheme.is_empty() {
-                command.arg("-scheme").arg(scheme);
-            }
-            output(command, "Xcode package resolution")?;
+        let mut command = container.command();
+        command.args(["-resolvePackageDependencies", "-skipPackageUpdates"]);
+        if let Some(scheme) = primary_scheme {
+            command.arg("-scheme").arg(scheme);
         }
+        output(command, "Xcode package resolution")?;
     }
     Ok(())
 }
@@ -160,22 +168,53 @@ pub(super) fn deployment_targets(
             "Xcode project must expose between 1 and 128 build configurations".into(),
         ));
     }
+    let config_names: Vec<&str> = configurations
+        .iter()
+        .map(|configuration| {
+            configuration
+                .as_str()
+                .ok_or_else(|| LpmError::Registry("Invalid Xcode build configuration".into()))
+        })
+        .collect::<Result<_, _>>()?;
+
+    let mut per_config_settings: Vec<Result<serde_json::Value, LpmError>> =
+        Vec::with_capacity(config_names.len());
+    for chunk in config_names.chunks(MAX_BUILD_SETTINGS_CONCURRENCY) {
+        let chunk_results: Vec<Result<serde_json::Value, LpmError>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for &name in chunk {
+                let container = &container;
+                handles.push(scope.spawn(move || {
+                    let mut command = container.command();
+                    command.args([
+                        "-showBuildSettings",
+                        "-json",
+                        "-target",
+                        target,
+                        "-configuration",
+                        name,
+                        "-skipPackageUpdates",
+                    ]);
+                    json(command, "Xcode build settings")
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(LpmError::Registry(
+                            "Xcode build settings worker panicked".into(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+        per_config_settings.extend(chunk_results);
+    }
+
     let mut platforms = BTreeMap::<String, String>::new();
-    for configuration in configurations {
-        let name = configuration
-            .as_str()
-            .ok_or_else(|| LpmError::Registry("Invalid Xcode build configuration".into()))?;
-        let mut command = container.command();
-        command.args([
-            "-showBuildSettings",
-            "-json",
-            "-target",
-            target,
-            "-configuration",
-            name,
-            "-skipPackageUpdates",
-        ]);
-        let settings = json(command, "Xcode build settings")?;
+    for (&name, settings_result) in config_names.iter().zip(per_config_settings) {
+        let settings = settings_result?;
         let settings = settings
             .as_array()
             .and_then(|rows| {

@@ -52,7 +52,178 @@ enum SwiftLoginOutput {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SwiftAuthenticationOutcome {
     Configured,
+    Cached,
     NoCredential,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct SwiftAuthCache {
+    entries: std::collections::BTreeMap<String, SwiftAuthCacheEntry>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SwiftAuthCacheEntry {
+    login_api_path: String,
+    salt_hex: String,
+    digest_hex: String,
+}
+
+fn swiftpm_registry_authority(endpoint: &reqwest::Url) -> String {
+    let host = swiftpm_registry_host(endpoint);
+    match endpoint.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    }
+}
+
+fn swift_auth_cache_path() -> Result<std::path::PathBuf, LpmError> {
+    Ok(lpm_common::LpmRoot::from_env()?
+        .root()
+        .join("swift-registry-auth.json"))
+}
+
+fn compute_swift_auth_digest(
+    salt: &[u8],
+    swift_registry_url: &str,
+    security_dir: &Path,
+    token: &str,
+) -> Option<[u8; 32]> {
+    use hmac::{Hmac, KeyInit as _, Mac as _};
+    use sha2::Sha256;
+
+    let mut mac = Hmac::<Sha256>::new_from_slice(salt).ok()?;
+    mac.update(b"lpm-swift-auth-v1\0");
+    mac.update(swift_registry_url.as_bytes());
+    mac.update(b"\0");
+    mac.update(security_dir.to_string_lossy().as_bytes());
+    mac.update(b"\0");
+    mac.update(token.as_bytes());
+    Some(mac.finalize().into_bytes().into())
+}
+
+fn read_swift_auth_cache(path: &Path) -> Option<SwiftAuthCache> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || lpm_common::is_symlink_or_junction(&metadata) {
+        return None;
+    }
+    let text =
+        lpm_common::read_text_file_capped_nofollow(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            .ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_swift_auth_cache(path: &Path, cache: &SwiftAuthCache) -> Result<(), LpmError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let rendered = serde_json::to_vec(cache)?;
+    lpm_common::write_file_atomic_with(
+        path,
+        lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+        |file| std::io::Write::write_all(file, &rendered),
+    )?;
+    Ok(())
+}
+
+fn swift_auth_matches_cache(
+    global_config: &serde_json::Value,
+    endpoint: &reqwest::Url,
+    security_dir: &Path,
+    token: &str,
+) -> bool {
+    use subtle::ConstantTimeEq as _;
+
+    let authority = swiftpm_registry_authority(endpoint);
+    let expected_path = endpoint.path();
+    let Some(auth_entry) = global_config
+        .get("authentication")
+        .and_then(|value| value.get(&authority))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    if auth_entry.get("type").and_then(serde_json::Value::as_str) != Some("token") {
+        return false;
+    }
+    if let Some(configured_path) = auth_entry
+        .get("loginAPIPath")
+        .and_then(serde_json::Value::as_str)
+        && configured_path != expected_path
+    {
+        return false;
+    }
+    let Ok(cache_path) = swift_auth_cache_path() else {
+        return false;
+    };
+    let Some(cache) = read_swift_auth_cache(&cache_path) else {
+        return false;
+    };
+    let Some(entry) = cache.entries.get(&authority) else {
+        return false;
+    };
+    if entry.login_api_path != expected_path {
+        return false;
+    }
+    let Ok(salt) = hex::decode(&entry.salt_hex) else {
+        return false;
+    };
+    let Ok(stored_digest) = hex::decode(&entry.digest_hex) else {
+        return false;
+    };
+    if salt.len() != 32 || stored_digest.len() != 32 {
+        return false;
+    }
+    let Some(computed) = compute_swift_auth_digest(&salt, endpoint.as_str(), security_dir, token)
+    else {
+        return false;
+    };
+    bool::from(computed.ct_eq(stored_digest.as_slice()))
+}
+
+fn record_swift_auth_cache(endpoint: &reqwest::Url, security_dir: &Path, token: &str) {
+    use rand::Rng as _;
+
+    let Ok(cache_path) = swift_auth_cache_path() else {
+        return;
+    };
+    let mut salt = [0u8; 32];
+    rand::rng().fill_bytes(&mut salt);
+    let Some(digest) = compute_swift_auth_digest(&salt, endpoint.as_str(), security_dir, token)
+    else {
+        return;
+    };
+    let mut cache = read_swift_auth_cache(&cache_path).unwrap_or_default();
+    cache.entries.insert(
+        swiftpm_registry_authority(endpoint),
+        SwiftAuthCacheEntry {
+            login_api_path: endpoint.path().to_owned(),
+            salt_hex: hex::encode(salt),
+            digest_hex: hex::encode(digest),
+        },
+    );
+    if let Err(error) = write_swift_auth_cache(&cache_path, &cache) {
+        tracing::debug!("could not save SwiftPM authentication cache: {error}");
+    }
+}
+
+pub(crate) fn invalidate_cached_auth(registry_url: &str) {
+    let Ok(endpoint) = swift_registry_endpoint(registry_url) else {
+        return;
+    };
+    let Ok(cache_path) = swift_auth_cache_path() else {
+        return;
+    };
+    let Some(mut cache) = read_swift_auth_cache(&cache_path) else {
+        return;
+    };
+    if cache
+        .entries
+        .remove(&swiftpm_registry_authority(&endpoint))
+        .is_some()
+        && let Err(error) = write_swift_auth_cache(&cache_path, &cache)
+    {
+        tracing::debug!("could not invalidate SwiftPM authentication cache: {error}");
+    }
 }
 
 async fn run_swift_login(
@@ -120,19 +291,16 @@ async fn run_swift_login(
                 .stderr(std::process::Stdio::null());
         }
     }
-    command
-        .arg("--security-path")
-        .arg(crate::swift_manifest::paths::security_dir()?);
+    let security_dir = crate::swift_manifest::paths::security_dir()?;
+    command.arg("--security-path").arg(&security_dir);
     let endpoint = reqwest::Url::parse(swift_registry_url)
         .map_err(|error| LpmError::Registry(error.to_string()))?;
+    let token_for_cache = token.to_owned();
     tokio::task::spawn_blocking(move || {
         let mut command = command.into_std();
         let mut status = None;
         let host = swiftpm_registry_host(&endpoint);
-        let authority = match endpoint.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_owned(),
-        };
+        let authority = swiftpm_registry_authority(&endpoint);
         let result = configuration::update(&configuration::global_path()?, host, |config| {
             let staged = tempfile::tempdir()?;
             let mut native_config = config.clone();
@@ -192,7 +360,12 @@ async fn run_swift_login(
                 "failed to remove the temporary SwiftPM token file: {error}"
             ))),
             (Ok(_), Ok(())) => {
-                status.ok_or_else(|| LpmError::Registry("Swift login did not run".into()))
+                let login_status =
+                    status.ok_or_else(|| LpmError::Registry("Swift login did not run".into()))?;
+                if login_status.success() {
+                    record_swift_auth_cache(&endpoint, &security_dir, &token_for_cache);
+                }
+                Ok(login_status)
             }
         }
     })
@@ -207,9 +380,34 @@ async fn configure_swift_authentication(
     output: SwiftLoginOutput,
     show_progress: bool,
 ) -> Result<SwiftAuthenticationOutcome, LpmError> {
+    configure_swift_authentication_with_cache(
+        session,
+        swift_registry_url,
+        package_dir,
+        output,
+        show_progress,
+        None,
+    )
+    .await
+}
+
+async fn configure_swift_authentication_with_cache(
+    session: &lpm_auth::SessionManager,
+    swift_registry_url: &str,
+    package_dir: Option<&Path>,
+    output: SwiftLoginOutput,
+    show_progress: bool,
+    cached_global: Option<(&serde_json::Value, &reqwest::Url, &Path)>,
+) -> Result<SwiftAuthenticationOutcome, LpmError> {
     let Some(token) = resolve_lpm_bearer_optional(session).await? else {
         return Ok(SwiftAuthenticationOutcome::NoCredential);
     };
+
+    if let Some((global_config, endpoint, security_dir)) = cached_global
+        && swift_auth_matches_cache(global_config, endpoint, security_dir, &token)
+    {
+        return Ok(SwiftAuthenticationOutcome::Cached);
+    }
 
     if show_progress {
         install_ui::phase("Configuring authentication");
@@ -271,11 +469,17 @@ pub(crate) struct SwiftRegistrySetupOutcome {
     scope_repaired: bool,
     certificate_repaired: bool,
     trust_repaired: bool,
+    auth_skipped_from_cache: bool,
 }
 
 impl SwiftRegistrySetupOutcome {
     pub(crate) fn include_scope_repair(&mut self, repaired: bool) {
         self.scope_repaired |= repaired;
+    }
+
+    #[inline]
+    pub(crate) fn auth_skipped_from_cache(&self) -> bool {
+        self.auth_skipped_from_cache
     }
 
     pub(crate) fn to_json(self) -> serde_json::Value {
@@ -371,7 +575,7 @@ async fn run_in_directory(
         )
         .await?
         {
-            SwiftAuthenticationOutcome::Configured => {
+            SwiftAuthenticationOutcome::Configured | SwiftAuthenticationOutcome::Cached => {
                 if !json_output {
                     install_ui::done("Authentication configured");
                 }
@@ -468,6 +672,7 @@ fn swiftpm_registry_host(endpoint: &reqwest::Url) -> &str {
         .unwrap_or(host)
 }
 
+#[cfg(test)]
 fn evaluate_existing_lpmdev_scope(
     config_path: &std::path::Path,
     expected_url: &str,
@@ -475,28 +680,40 @@ fn evaluate_existing_lpmdev_scope(
     let endpoint =
         reqwest::Url::parse(expected_url).map_err(|error| LpmError::Registry(error.to_string()))?;
     let json = configuration::load(config_path, swiftpm_registry_host(&endpoint))?;
+    Ok(evaluate_lpmdev_scope_from_value(&json, expected_url))
+}
+
+fn evaluate_lpmdev_scope_from_value(json: &serde_json::Value, expected_url: &str) -> ExistingScope {
     let Some(scope) = json.get("registries").and_then(|r| r.get("lpmdev")) else {
-        return Ok(ExistingScope::Absent);
+        return ExistingScope::Absent;
     };
     let existing_url = scope.get("url").and_then(|u| u.as_str()).unwrap_or("");
     if existing_url == expected_url {
-        Ok(ExistingScope::Matches)
+        ExistingScope::Matches
     } else {
-        Ok(ExistingScope::Mismatch {
+        ExistingScope::Mismatch {
             existing: existing_url.to_string(),
-        })
+        }
     }
 }
 
 /// Called automatically during `lpm install` so the user never has to run `lpm swift-registry`
-/// as a separate step.
+/// as a separate step. Always runs fresh SwiftPM authentication when credentials exist.
 pub async fn ensure_configured(
     session: Option<&lpm_auth::SessionManager>,
     registry_url: &str,
     package_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<SwiftRegistrySetupOutcome, LpmError> {
-    ensure_configured_for_install(session, registry_url, package_dir, json_output, false).await
+    ensure_configured_inner(
+        session,
+        registry_url,
+        package_dir,
+        json_output,
+        false,
+        false,
+    )
+    .await
 }
 
 pub(crate) async fn ensure_configured_for_install(
@@ -506,13 +723,44 @@ pub(crate) async fn ensure_configured_for_install(
     json_output: bool,
     anonymous: bool,
 ) -> Result<SwiftRegistrySetupOutcome, LpmError> {
+    ensure_configured_inner(
+        session,
+        registry_url,
+        package_dir,
+        json_output,
+        anonymous,
+        true,
+    )
+    .await
+}
+
+async fn ensure_configured_inner(
+    session: Option<&lpm_auth::SessionManager>,
+    registry_url: &str,
+    package_dir: &std::path::Path,
+    json_output: bool,
+    anonymous: bool,
+    allow_cached_auth: bool,
+) -> Result<SwiftRegistrySetupOutcome, LpmError> {
     let endpoint = swift_registry_endpoint(registry_url)?;
     let is_https = endpoint.scheme() == "https";
     let swift_registry_url = endpoint.to_string();
+    let host = swiftpm_registry_host(&endpoint);
+    let global_path = configuration::global_path()?;
+    let config_path = project_configuration(package_dir);
 
-    preflight_configuration(registry_url, package_dir)?;
-    let config_path = package_dir.join(".swiftpm/configuration/registries.json");
-    let scope_matches = match evaluate_existing_lpmdev_scope(&config_path, &swift_registry_url)? {
+    let global_config = configuration::load(&global_path, host)?;
+    let trust = SignerTrust::for_host(host)?;
+    let project_config = configuration::load(&config_path, host)?;
+    if signing::project_sets_aside(&project_config, host, &trust) {
+        return Err(LpmError::Registry(project_sets_aside_pin_message(
+            &config_path,
+            host,
+        )));
+    }
+
+    let scope_matches = match evaluate_lpmdev_scope_from_value(&project_config, &swift_registry_url)
+    {
         ExistingScope::Matches => true,
         ExistingScope::Mismatch { existing } => {
             tracing::warn!(
@@ -541,6 +789,8 @@ pub(crate) async fn ensure_configured_for_install(
         }
     }
 
+    let mut auth_mutated_global = false;
+    let mut auth_skipped_from_cache = false;
     if is_https && !anonymous {
         let discovered_session;
         let session = match session {
@@ -553,20 +803,45 @@ pub(crate) async fn ensure_configured_for_install(
                 &discovered_session
             }
         };
-        configure_swift_authentication(
+        let security_dir = allow_cached_auth
+            .then(crate::swift_manifest::paths::security_dir)
+            .transpose()?;
+        let cached_ctx = security_dir
+            .as_deref()
+            .map(|dir| (&global_config, &endpoint, dir));
+        match configure_swift_authentication_with_cache(
             session,
             &swift_registry_url,
             Some(package_dir),
             SwiftLoginOutput::Suppress,
             false,
+            cached_ctx,
         )
-        .await?;
+        .await?
+        {
+            SwiftAuthenticationOutcome::Configured => {
+                auth_mutated_global = true;
+            }
+            SwiftAuthenticationOutcome::Cached => {
+                auth_skipped_from_cache = true;
+            }
+            SwiftAuthenticationOutcome::NoCredential => {}
+        }
     }
 
-    let host = swiftpm_registry_host(&endpoint);
-    let trust = SignerTrust::for_host(host)?;
     let roots = install_signing_roots(&trust, json_output, false)?;
-    let configured = configure_signing_trust(host, &trust, json_output)?;
+    let configured = if !auth_mutated_global && signing::is_applied(&global_config, host, &trust) {
+        if !json_output {
+            install_ui::done_line(signing_trust_already_configured_message(&global_path));
+        }
+        TrustConfiguration {
+            outcome: TrustOutcome::AlreadyConfigured,
+            accepts_any_signer: signing::accepts_any_signer(&global_config, host),
+            restored_after_earlier_release: false,
+        }
+    } else {
+        configure_signing_trust(host, &trust, json_output)?
+    };
     if configured.outcome == TrustOutcome::Configured
         && configured.accepts_any_signer
         && !json_output
@@ -578,6 +853,7 @@ pub(crate) async fn ensure_configured_for_install(
         scope_repaired: !scope_matches,
         certificate_repaired: matches!(roots, RootsOutcome::Installed | RootsOutcome::Repaired),
         trust_repaired: configured.outcome == TrustOutcome::Configured,
+        auth_skipped_from_cache,
     })
 }
 
@@ -2520,6 +2796,93 @@ printf '%s' '{"version":1,"registries":{},"authentication":{"lpm.dev":{"type":"t
                 "signing_certificate": "retained",
                 "signing_trust": "retained"
             })
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_install_skips_swift_login_when_auth_cache_matches_and_reauthenticates_on_change()
+    {
+        let server = MockServer::start().await;
+        let registry_url = server.uri().replacen("http://", "https://", 1);
+        let home = TempDir::new().expect("create isolated home");
+        let package = TempDir::new().expect("create Swift package directory");
+        write_matching_package_scope(package.path(), &registry_url);
+        let login_tokens = home.path().join("swift-login-tokens");
+        let path = fake_swift_path(home.path());
+        let _environment = crate::test_env::ScopedEnv::update([
+            ("HOME", Some(home.path().as_os_str().to_owned())),
+            ("LPM_HOME", Some(home.path().join(".lpm").into_os_string())),
+            ("PATH", Some(path)),
+            ("XDG_CONFIG_HOME", None),
+            (
+                "LPM_TEST_SWIFT_LOGIN_TOKENS",
+                Some(login_tokens.as_os_str().to_owned()),
+            ),
+            ("LPM_TEST_SWIFT_REJECT_TOKEN", Some(String::new().into())),
+            ("LPM_TOKEN", None),
+        ]);
+
+        let session1 =
+            lpm_auth::SessionManager::new(&registry_url, Some("warm-token-1".to_string()));
+        let first = ensure_configured_for_install(
+            Some(&session1),
+            &registry_url,
+            package.path(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!first.auth_skipped_from_cache());
+        assert_eq!(fs::read_to_string(&login_tokens).unwrap(), "warm-token-1\n");
+
+        // Second call with the same token skips spawning `swift package-registry login`.
+        let second = ensure_configured_for_install(
+            Some(&session1),
+            &registry_url,
+            package.path(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(second.auth_skipped_from_cache());
+        assert_eq!(fs::read_to_string(&login_tokens).unwrap(), "warm-token-1\n");
+
+        // Explicit invalidation forces a fresh login on the next call.
+        invalidate_cached_auth(&registry_url);
+        let third = ensure_configured_for_install(
+            Some(&session1),
+            &registry_url,
+            package.path(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!third.auth_skipped_from_cache());
+        assert_eq!(
+            fs::read_to_string(&login_tokens).unwrap(),
+            "warm-token-1\nwarm-token-1\n"
+        );
+
+        // A rotated token also misses the cache and re-authenticates.
+        let session2 =
+            lpm_auth::SessionManager::new(&registry_url, Some("warm-token-2".to_string()));
+        let fourth = ensure_configured_for_install(
+            Some(&session2),
+            &registry_url,
+            package.path(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!fourth.auth_skipped_from_cache());
+        assert_eq!(
+            fs::read_to_string(&login_tokens).unwrap(),
+            "warm-token-1\nwarm-token-1\nwarm-token-2\n"
         );
     }
 }

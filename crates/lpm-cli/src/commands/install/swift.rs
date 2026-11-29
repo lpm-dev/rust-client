@@ -21,6 +21,7 @@ struct XcodeInstallContext<'a> {
     link: &'a crate::xcode_project::XcodeLinkResult,
     containers: &'a [crate::xcode_project::native::Container],
     setup: crate::commands::swift_registry::SwiftRegistrySetupOutcome,
+    anonymous: bool,
 }
 
 struct PreparedSwiftInstall<'a> {
@@ -30,7 +31,21 @@ struct PreparedSwiftInstall<'a> {
     platforms: &'a [lpm_registry::SwiftPlatform],
 }
 
-fn prepare_swift_installs<'a>(
+async fn resolve_swift_tools_version(
+    xcode: bool,
+) -> Result<lpm_registry::SwiftToolsVersion, LpmError> {
+    tokio::task::spawn_blocking(move || {
+        let tools = swift_tools_version(false)?;
+        if xcode && tools != swift_tools_version(true)? {
+            return Err(LpmError::Registry("SwiftPM and Xcode use different tools versions. Select the same Swift toolchain before installing this package.".into()));
+        }
+        Ok(tools)
+    })
+    .await
+    .map_err(|error| LpmError::Registry(format!("Swift tools version check failed: {error}")))?
+}
+
+async fn prepare_swift_installs<'a>(
     requests: &'a [SwiftInstallRequest<'a>],
     xcode: bool,
 ) -> Result<Vec<PreparedSwiftInstall<'a>>, LpmError> {
@@ -42,11 +57,7 @@ fn prepare_swift_installs<'a>(
             .is_some_and(|meta| meta.manifest_set.is_some())
     });
     let current = if needs_tools {
-        let tools = swift_tools_version(false)?;
-        if xcode && tools != swift_tools_version(true)? {
-            return Err(LpmError::Registry("SwiftPM and Xcode use different tools versions. Select the same Swift toolchain before installing this package.".into()));
-        }
-        Some(tools)
+        Some(resolve_swift_tools_version(xcode).await?)
     } else {
         None
     };
@@ -153,8 +164,15 @@ pub(super) async fn run_swift_install_spm_batch(
         options.client.base_url(),
         manifest_dir,
     )?;
-    let prepared = prepare_swift_installs(requests, false)?;
-    let targets = crate::swift_manifest::get_spm_targets(manifest_dir)?;
+    let prepared = prepare_swift_installs(requests, false).await?;
+    let targets = {
+        let dir = manifest_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::swift_manifest::get_spm_targets(&dir))
+            .await
+            .map_err(|error| {
+                LpmError::Registry(format!("Swift target discovery failed: {error}"))
+            })?
+    }?;
     let target_name = select_spm_target(&targets, options.yes)?;
     let dependencies = prepared
         .iter()
@@ -212,7 +230,7 @@ pub(super) async fn run_swift_install_xcode_batch(
         &project_root.join(crate::swift_manifest::LPM_DEPS_REL_PATH),
         &containers,
     )?;
-    let prepared = prepare_swift_installs(requests, true)?;
+    let prepared = prepare_swift_installs(requests, true).await?;
     let wrapper = crate::swift_manifest::ensure_wrapper_package(project_root)?;
     let wrapper_dir = wrapper.manifest_path.parent().unwrap_or(project_root);
     let coordinates = requests
@@ -233,7 +251,14 @@ pub(super) async fn run_swift_install_xcode_batch(
     setup.include_scope_repair(
         crate::commands::swift_registry::ensure_xcode_registry_scope(options.client.base_url())?,
     );
-    let mut platforms = crate::xcode_project::deployment_targets(xcodeproj_path)?;
+    let mut platforms = {
+        let project = xcodeproj_path.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::xcode_project::deployment_targets(&project))
+            .await
+            .map_err(|error| {
+                LpmError::Registry(format!("Xcode deployment target discovery failed: {error}"))
+            })?
+    }?;
     for package in &prepared {
         for platform in package.platforms {
             let name = match platform.platform_name.as_deref() {
@@ -290,6 +315,7 @@ pub(super) async fn run_swift_install_xcode_batch(
             link: &link_result,
             containers: &containers,
             setup,
+            anonymous,
         }),
         options,
     )
@@ -298,6 +324,15 @@ pub(super) async fn run_swift_install_xcode_batch(
         output::warn("If Xcode is open, close and reopen the project to pick up changes.");
     }
     Ok(report)
+}
+
+async fn run_swift_resolve_blocking(resolve_dir: &Path, force: bool) -> Result<(), LpmError> {
+    let dir = resolve_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::swift_manifest::run_swift_resolve_with_force(&dir, force)
+    })
+    .await
+    .map_err(|error| LpmError::Registry(format!("Swift resolve task failed: {error}")))?
 }
 
 async fn finish_swift_batch(
@@ -317,7 +352,10 @@ async fn finish_swift_batch(
             )
         })
         .collect::<Vec<_>>();
-    let anonymous = options.client.can_install_anonymously(&coordinates).await?;
+    let anonymous = match &xcode {
+        Some(context) => context.anonymous,
+        None => options.client.can_install_anonymously(&coordinates).await?,
+    };
     let warnings = options.client.check_install_access(&coordinates).await?;
     if !options.json_output {
         for warning in warnings {
@@ -342,9 +380,7 @@ async fn finish_swift_batch(
     if !options.json_output {
         output::info("Resolving Swift packages...");
     }
-    if let Err(error) =
-        crate::swift_manifest::run_swift_resolve_with_force(resolve_dir, options.force)
-    {
+    if let Err(error) = run_swift_resolve_blocking(resolve_dir, options.force).await {
         let has_credential = options
             .client
             .session()
@@ -352,8 +388,13 @@ async fn finish_swift_batch(
             .transpose()?
             .flatten()
             .is_some();
-        if !anonymous || !has_credential {
+        let should_retry_auth =
+            (anonymous && has_credential) || registry_setup.auth_skipped_from_cache();
+        if !should_retry_auth {
             return Err(error);
+        }
+        if registry_setup.auth_skipped_from_cache() {
+            crate::commands::swift_registry::invalidate_cached_auth(options.client.base_url());
         }
         crate::commands::swift_registry::ensure_configured(
             options.client.session().map(|session| session.as_ref()),
@@ -362,10 +403,26 @@ async fn finish_swift_batch(
             options.json_output,
         )
         .await?;
-        crate::swift_manifest::run_swift_resolve_with_force(resolve_dir, options.force)?;
+        run_swift_resolve_blocking(resolve_dir, options.force).await?;
     }
-    crate::xcode_project::native::resolve(containers)?;
-    let resolved = crate::swift_manifest::validate_swift_dependency_graph(resolve_dir)?;
+    if !containers.is_empty() {
+        let owned_containers = containers.to_vec();
+        tokio::task::spawn_blocking(move || {
+            crate::xcode_project::native::resolve(&owned_containers)
+        })
+        .await
+        .map_err(|error| LpmError::Registry(format!("Xcode resolve task failed: {error}")))??;
+    }
+    let resolved = {
+        let dir = resolve_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::swift_manifest::validate_swift_dependency_graph(&dir)
+        })
+        .await
+        .map_err(|error| {
+            LpmError::Registry(format!("Swift dependency graph validation failed: {error}"))
+        })??
+    };
     let coordinates = resolved
         .nodes
         .iter()
