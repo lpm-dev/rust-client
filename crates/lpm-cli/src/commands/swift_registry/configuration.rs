@@ -218,15 +218,68 @@ fn regular_file(path: &Path, metadata: &std::fs::Metadata) -> Result<(), LpmErro
     Ok(())
 }
 
-fn read_checked(path: &Path) -> Result<Option<String>, LpmError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => regular_file(path, &metadata)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(invalid(path, error)),
+pub(super) type FileStamp = (u128, u64);
+type CheckedRead = (Option<String>, Option<FileStamp>);
+
+fn metadata_stamp(metadata: &std::fs::Metadata) -> Option<FileStamp> {
+    let modified = metadata.modified().ok()?;
+    let nanos = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    Some((nanos, metadata.len()))
+}
+
+fn open_regular_nofollow(
+    path: &Path,
+) -> Result<Option<(std::fs::File, std::fs::Metadata)>, LpmError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
-    lpm_common::read_text_file_capped_nofollow(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-        .map(Some)
-        .map_err(|error| invalid(path, error))
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(invalid(
+                path,
+                "expected a regular file, not a link or special file",
+            ));
+        }
+        Err(error) => return Err(invalid(path, error)),
+    };
+    let metadata = file.metadata().map_err(|error| invalid(path, error))?;
+    regular_file(path, &metadata)?;
+    Ok(Some((file, metadata)))
+}
+
+fn read_checked_with_stamp(path: &Path) -> Result<CheckedRead, LpmError> {
+    let Some((mut file, metadata)) = open_regular_nofollow(path)? else {
+        return Ok((None, None));
+    };
+    let stamp = metadata_stamp(&metadata);
+    let bytes = lpm_common::read_opened_file_capped(
+        &mut file,
+        path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        metadata.len(),
+    )
+    .map_err(|error| invalid(path, error))?;
+    let text = String::from_utf8(bytes).map_err(|error| invalid(path, error))?;
+    Ok((Some(text), stamp))
+}
+
+fn read_checked(path: &Path) -> Result<Option<String>, LpmError> {
+    read_checked_with_stamp(path).map(|(text, _)| text)
 }
 
 fn read(path: &Path) -> Result<Option<String>, LpmError> {
@@ -299,23 +352,52 @@ pub(super) fn update(
     host: &str,
     mutate: impl FnOnce(&mut Value) -> Result<(), LpmError>,
 ) -> Result<bool, LpmError> {
-    update_with_post_commit(path, host, mutate, |(), _| Ok(()))
+    update_with_post_commit_cancelable(path, host, None, mutate, |(), _, _| Ok(()))
+}
+
+pub(super) fn update_cancelable(
+    path: &Path,
+    host: &str,
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
+    mutate: impl FnOnce(&mut Value) -> Result<(), LpmError>,
+) -> Result<bool, LpmError> {
+    update_with_post_commit_cancelable(path, host, cancel, mutate, |(), _, _| Ok(()))
 }
 
 pub(super) fn update_with_post_commit<T>(
     path: &Path,
     host: &str,
     mutate: impl FnOnce(&mut Value) -> Result<T, LpmError>,
-    post_commit: impl FnOnce(T, bool) -> Result<(), LpmError>,
+    post_commit: impl FnOnce(T, bool, Option<(u128, u64)>) -> Result<(), LpmError>,
 ) -> Result<bool, LpmError> {
+    update_with_post_commit_cancelable(path, host, None, mutate, post_commit)
+}
+
+fn update_with_post_commit_cancelable<T>(
+    path: &Path,
+    host: &str,
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
+    mutate: impl FnOnce(&mut Value) -> Result<T, LpmError>,
+    post_commit: impl FnOnce(T, bool, Option<(u128, u64)>) -> Result<(), LpmError>,
+) -> Result<bool, LpmError> {
+    if cancel.is_some_and(crate::swift_manifest::ProcessCancellation::is_cancelled) {
+        return Err(LpmError::Registry(
+            "SwiftPM registry configuration update was cancelled".into(),
+        ));
+    }
     directories(path, true)?;
     let _guard = exclusive_lock(&path.with_file_name(".lpm-registries.lock"))?;
-    let original = read_checked(path)?;
+    if cancel.is_some_and(crate::swift_manifest::ProcessCancellation::is_cancelled) {
+        return Err(LpmError::Registry(
+            "SwiftPM registry configuration update was cancelled".into(),
+        ));
+    }
+    let (original, original_stamp) = read_checked_with_stamp(path)?;
     let mut config = parse(path, original.as_deref(), host)?;
     let before = config.clone();
     let state = mutate(&mut config)?;
     if config == before {
-        post_commit(state, false)?;
+        post_commit(state, false, original_stamp)?;
         return Ok(false);
     }
     validate(path, &config, host)?;
@@ -326,13 +408,19 @@ pub(super) fn update_with_post_commit<T>(
             "updated configuration exceeds the size limit",
         ));
     }
+    if cancel.is_some_and(crate::swift_manifest::ProcessCancellation::is_cancelled) {
+        return Err(LpmError::Registry(
+            "SwiftPM registry configuration update was cancelled".into(),
+        ));
+    }
     // Re-validate parent directories after `mutate` (which may run an external
     // `swift` subprocess) so a symlink swap cannot redirect the atomic write.
     directories(path, false)?;
-    if read_checked(path)? != original {
+    let (current, current_stamp) = read_checked_with_stamp(path)?;
+    if current != original || current_stamp != original_stamp {
         return Err(invalid(path, "file changed during setup"));
     }
     lpm_common::write_file_atomic(path, rendered).map_err(|error| invalid(path, error))?;
-    post_commit(state, true)?;
+    post_commit(state, true, original_stamp)?;
     Ok(true)
 }

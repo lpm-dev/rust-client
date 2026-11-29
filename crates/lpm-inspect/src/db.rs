@@ -467,17 +467,38 @@ impl InspectorDb {
 
     /// Wait until all writes queued before this call have committed.
     pub async fn flush_pending_writes(&self) -> Result<(), String> {
+        self.flush_pending_writes_within(std::time::Duration::from_secs(5))
+            .await
+    }
+
+    async fn flush_pending_writes_within(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
         let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
         self.write_tx
             .send(DbWrite::Flush(flushed_tx))
             .await
             .map_err(|_| "inspector database writer stopped unexpectedly".to_string())?;
-        tokio::time::timeout(std::time::Duration::from_secs(5), flushed_rx)
+        tokio::time::timeout(timeout, flushed_rx)
             .await
             .map_err(|_| "inspector database flush timed out".to_string())?
             .map_err(|_| {
                 "inspector database writer stopped before committing queued captures".to_string()
             })?
+    }
+
+    async fn ensure_flushed_for_deletion(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), rusqlite::Error> {
+        self.flush_pending_writes_within(timeout)
+            .await
+            .map_err(|error| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+                    "failed to flush pending inspector writes before deletion: {error}"
+                ))))
+            })
     }
 
     async fn with_read_conn<T, F>(&self, op: F) -> Result<T, rusqlite::Error>
@@ -1092,7 +1113,15 @@ impl InspectorDb {
     /// which still holds the captures' earlier pages, is checkpointed and
     /// truncated, unless another connection is reading at that moment.
     pub async fn clear_history(&self) -> Result<(), rusqlite::Error> {
-        let _ = self.flush_pending_writes().await;
+        self.clear_history_within(std::time::Duration::from_secs(5))
+            .await
+    }
+
+    async fn clear_history_within(
+        &self,
+        flush_timeout: std::time::Duration,
+    ) -> Result<(), rusqlite::Error> {
+        self.ensure_flushed_for_deletion(flush_timeout).await?;
         let session_owners = self.session_owners.clone();
         self.with_control_conn(move |conn| {
             if let Some(ownership) = &session_owners
@@ -1128,7 +1157,22 @@ impl InspectorDb {
     /// drops their terms, `secure_delete` zeroes the freed pages, and the WAL
     /// is truncated unless another connection is reading.
     pub async fn delete_session(&self, id: &str) -> Result<SessionDeletion, rusqlite::Error> {
-        let _ = self.flush_pending_writes().await;
+        let deletion = self
+            .delete_session_rows_committed(id, std::time::Duration::from_secs(5))
+            .await?;
+        if let SessionDeletion::Deleted(request_ids) = &deletion {
+            self.purge_deleted_fts_and_checkpoint(!request_ids.is_empty())
+                .await?;
+        }
+        Ok(deletion)
+    }
+
+    pub(crate) async fn delete_session_rows_committed(
+        &self,
+        id: &str,
+        flush_timeout: std::time::Duration,
+    ) -> Result<SessionDeletion, rusqlite::Error> {
+        self.ensure_flushed_for_deletion(flush_timeout).await?;
         let id = id.to_owned();
         let session_owners = self.session_owners.clone();
         self.with_control_conn(move |conn| {
@@ -1156,7 +1200,6 @@ impl InspectorDb {
             )?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", params![&id])?;
             tx.commit()?;
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
             Ok(SessionDeletion::Deleted(request_ids))
         })
         .await
@@ -1165,7 +1208,21 @@ impl InspectorDb {
     /// Delete every ended session and the requests they captured, leaving no
     /// trace of them as [`delete_session`](Self::delete_session) does.
     pub async fn delete_ended_sessions(&self) -> Result<DeletedSessions, rusqlite::Error> {
-        let _ = self.flush_pending_writes().await;
+        let deleted = self
+            .delete_ended_sessions_rows_committed(std::time::Duration::from_secs(5))
+            .await?;
+        if deleted.sessions > 0 || !deleted.request_ids.is_empty() {
+            self.purge_deleted_fts_and_checkpoint(!deleted.request_ids.is_empty())
+                .await?;
+        }
+        Ok(deleted)
+    }
+
+    pub(crate) async fn delete_ended_sessions_rows_committed(
+        &self,
+        flush_timeout: std::time::Duration,
+    ) -> Result<DeletedSessions, rusqlite::Error> {
+        self.ensure_flushed_for_deletion(flush_timeout).await?;
         let session_owners = self.session_owners.clone();
         self.with_control_conn(move |conn| {
             if let Some(ownership) = &session_owners
@@ -1183,11 +1240,34 @@ impl InspectorDb {
             )?;
             let sessions = tx.execute("DELETE FROM sessions WHERE ended_at IS NOT NULL", [])?;
             tx.commit()?;
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
             Ok(DeletedSessions {
                 sessions,
                 request_ids,
             })
+        })
+        .await
+    }
+
+    /// Merge deleted full-text terms out of `requests_fts` and truncate the WAL
+    /// after session rows have been committed as deleted. Separated from the
+    /// row-deletion transaction so callers can release live-capture gates before
+    /// full-history index maintenance runs.
+    pub(crate) async fn purge_deleted_fts_and_checkpoint(
+        &self,
+        optimize_fts: bool,
+    ) -> Result<(), rusqlite::Error> {
+        self.with_control_conn(move |conn| {
+            if optimize_fts {
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                // A deleted entry's terms stay in its index segment until segments merge.
+                tx.execute(
+                    "INSERT INTO requests_fts(requests_fts) VALUES ('optimize')",
+                    [],
+                )?;
+                tx.commit()?;
+            }
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
         })
         .await
     }
@@ -1359,11 +1439,6 @@ fn delete_session_requests(
             delete_request.execute(params![rowid])?;
         }
     }
-    // A deleted entry's terms stay in its index segment until segments merge.
-    tx.execute(
-        "INSERT INTO requests_fts(requests_fts) VALUES ('optimize')",
-        [],
-    )?;
     Ok(request_ids)
 }
 
@@ -6978,6 +7053,56 @@ mod tests {
                 "unexpected persistent index {added} breaks schema allowlist of previous LPM releases"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn delete_session_and_clear_history_fail_when_pre_delete_flush_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = InspectorDb::open(dir.path()).unwrap();
+        let db_path = dir.path().join(".lpm").join("inspector.db");
+        db.start_session("s-old".to_string(), None, 3000).unwrap();
+        db.end_session("s-old".to_string()).unwrap();
+
+        // Hold an exclusive transaction on a separate connection so the writer
+        // cannot commit queued inserts before the short flush timeout expires.
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        db.insert_request(
+            make_webhook("queued-during-lock", 200),
+            Some("s-old".to_string()),
+        );
+
+        let short = std::time::Duration::from_millis(80);
+        assert!(
+            db.delete_session_rows_committed("s-old", short)
+                .await
+                .is_err(),
+            "delete_session must fail instead of proceeding past a timed-out flush barrier"
+        );
+        assert!(
+            db.delete_ended_sessions_rows_committed(short)
+                .await
+                .is_err(),
+            "delete_ended_sessions must fail instead of proceeding past a timed-out flush barrier"
+        );
+        assert!(
+            db.clear_history_within(short).await.is_err(),
+            "clear_history must fail instead of proceeding past a timed-out flush barrier"
+        );
+
+        blocker.execute_batch("ROLLBACK").unwrap();
+        drop(blocker);
+
+        db.flush_pending_writes()
+            .await
+            .expect("queued capture should commit cleanly once writer unblocks");
+        assert!(
+            db.get_webhook("queued-during-lock")
+                .await
+                .unwrap()
+                .is_some(),
+            "failed pre-delete flush must leave session intact so queued capture commits without FK error"
+        );
     }
 }
 

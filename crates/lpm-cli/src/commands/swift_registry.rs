@@ -92,7 +92,20 @@ fn swift_auth_cache_key_path() -> Result<std::path::PathBuf, LpmError> {
 }
 
 fn read_swift_auth_cache_key(path: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || lpm_common::is_symlink_or_junction(&metadata) {
         return None;
     }
@@ -107,7 +120,10 @@ fn read_swift_auth_cache_key(path: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>
             return None;
         }
     }
-    let text = zeroize::Zeroizing::new(lpm_common::read_text_file_capped_nofollow(path, 256).ok()?);
+    let raw = zeroize::Zeroizing::new(
+        lpm_common::read_opened_file_capped(&mut file, path, 256, metadata.len()).ok()?,
+    );
+    let text = std::str::from_utf8(&raw).ok()?;
     let bytes = zeroize::Zeroizing::new(hex::decode(text.trim()).ok()?);
     let array: [u8; 32] = bytes.as_slice().try_into().ok()?;
     Some(zeroize::Zeroizing::new(array))
@@ -124,7 +140,7 @@ fn load_or_create_swift_auth_cache_key(path: &Path) -> Option<zeroize::Zeroizing
     }
     let mut key = zeroize::Zeroizing::new([0u8; 32]);
     rand::rng().fill_bytes(&mut *key);
-    let encoded = zeroize::Zeroizing::new(hex::encode(*key));
+    let encoded = zeroize::Zeroizing::new(hex::encode(key.as_slice()));
     lpm_common::write_file_atomic_with(
         path,
         lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
@@ -514,7 +530,7 @@ async fn run_swift_login(
                 }
                 Ok(login_status)
             },
-            |login_status, _changed| {
+            |login_status, _changed, _pre_write_stamp| {
                 status = Some(login_status);
                 if login_status.success() {
                     record_swift_auth_cache_locked(
@@ -745,7 +761,7 @@ async fn run_in_directory(
 
     configure_project_scope(package_dir, &endpoint).await?;
     if xcode_project.is_some() {
-        ensure_xcode_registry_scope(registry_url)?;
+        ensure_xcode_registry_scope_cancelable(registry_url, None)?;
     }
     if !json_output {
         install_ui::done_line(scope_set_message(&swift_registry_url));
@@ -1171,10 +1187,13 @@ fn apply_registry_scope(
     Ok(())
 }
 
-pub(crate) fn ensure_xcode_registry_scope(registry_url: &str) -> Result<bool, LpmError> {
+pub(crate) fn ensure_xcode_registry_scope_cancelable(
+    registry_url: &str,
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
+) -> Result<bool, LpmError> {
     let endpoint = swift_registry_endpoint(registry_url)?;
     let host = swiftpm_registry_host(&endpoint);
-    configuration::update(&configuration::global_path()?, host, |config| {
+    configuration::update_cancelable(&configuration::global_path()?, host, cancel, |config| {
         apply_registry_scope(config, &endpoint)
     })
 }
@@ -1274,20 +1293,19 @@ fn configure_signing_trust_with_cache(
         &config_path,
         host,
         |config| {
-            let pre_write_stamp = registries_file_stamp(&config_path);
             if !signing::is_applied(config, host, trust) {
                 restored_after_earlier_release =
                     signing::set_aside_by_earlier_release(config, host, trust);
                 signing::apply(config, host, trust)?;
             }
             accepts_any_signer = signing::accepts_any_signer(config, host);
-            Ok(pre_write_stamp)
+            Ok(())
         },
-        |pre_write_stamp, changed| {
+        |(), changed, pre_write_stamp| {
             // Re-stamp the auth cache only when the entry under `.lpm-registries.lock`
-            // still matched this caller's token and the exact pre-write `registries.json`
-            // stamp, preventing a stale signing repair from overwriting a concurrent
-            // login or re-validating an externally edited configuration.
+            // still matched this caller's token and the exact handle-bound pre-write
+            // `registries.json` stamp read before `mutate`, preventing a stale signing
+            // repair from overwriting a concurrent login or external edit.
             if changed
                 && let Some((endpoint, security_dir, token)) = auth_refresh
                 && let Some(expected_stamp) = pre_write_stamp

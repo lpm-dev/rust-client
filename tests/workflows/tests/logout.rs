@@ -144,6 +144,60 @@ async fn logout_json_fails_when_lpm_token_remains_in_the_process_environment() {
 }
 
 #[tokio::test]
+async fn logout_json_reports_local_cleared_false_when_swift_registry_lock_is_held() {
+    let project = TempProject::empty(r#"{"name":"logout-swift-lock","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+
+    let xdg_config_home = project.home().join(".config");
+    let swift_config_dir = if cfg!(target_os = "macos") {
+        project
+            .home()
+            .join("Library")
+            .join("org.swift.swiftpm")
+            .join("configuration")
+    } else {
+        xdg_config_home.join("swiftpm").join("configuration")
+    };
+    std::fs::create_dir_all(&swift_config_dir).expect("create swiftpm config dir");
+    let lock_path = swift_config_dir.join(".lpm-registries.lock");
+    let _lock_guard = lpm_common::paths::acquire_single_file_exclusive_lock(&lock_path)
+        .expect("hold swift registry lock before logout");
+
+    // Seed a cached Swift auth entry so logout attempts lock-guarded invalidation.
+    let cache_path = project.home().join(".lpm").join("swift-registry-auth.json");
+    std::fs::create_dir_all(cache_path.parent().unwrap()).expect("create lpm home");
+    std::fs::write(&cache_path, r#"{"entries":{}}"#).expect("seed swift auth cache");
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("XDG_CONFIG_HOME", &xdg_config_home)
+        .args(["--json", "logout"])
+        .output()
+        .expect("run logout while SwiftPM registry lock is held");
+
+    assert!(
+        !output.status.success(),
+        "logout must fail when SwiftPM cache invalidation cannot acquire lock"
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("logout must emit one JSON document");
+    assert_eq!(json["success"], false);
+    assert_eq!(
+        json["local_cleared"], false,
+        "local_cleared must be false when SwiftPM cache invalidation fails: {json}"
+    );
+    assert!(
+        json["errors"]
+            .as_array()
+            .is_some_and(|errors| errors.iter().any(|error| {
+                error
+                    .as_str()
+                    .is_some_and(|message| message.contains("SwiftPM authentication cache"))
+            })),
+        "logout must surface bounded SwiftPM cache invalidation error: {json}"
+    );
+}
+
+#[tokio::test]
 async fn logout_revoke_uses_the_stored_session_when_lpm_token_is_active() {
     let project = TempProject::empty(r#"{"name":"logout-mixed-auth","version":"1.0.0"}"#);
     let mock = MockRegistry::start().await;

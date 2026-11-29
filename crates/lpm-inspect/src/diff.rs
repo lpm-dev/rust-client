@@ -68,20 +68,26 @@ pub enum DiffKind {
 pub fn diff_json(old: &Value, new: &Value) -> Vec<DiffEntry> {
     let mut entries = Vec::new();
     let mut path = String::new();
-    diff_recursive(old, new, &mut path, &mut entries);
+    let mut scratch = Vec::new();
+    diff_recursive(old, new, &mut path, &mut scratch, &mut entries);
     entries
 }
 
-fn diff_recursive(old: &Value, new: &Value, path: &mut String, entries: &mut Vec<DiffEntry>) {
+fn diff_recursive<'a>(
+    old: &'a Value,
+    new: &'a Value,
+    path: &mut String,
+    scratch: &mut Vec<(&'a str, &'a Value, &'a Value)>,
+    entries: &mut Vec<DiffEntry>,
+) {
     match (old, new) {
         (Value::Object(old_map), Value::Object(new_map)) => {
             let base_len = path.len();
-            let mut shared: Vec<(&str, &Value, &Value)> =
-                Vec::with_capacity(old_map.len().min(new_map.len()));
+            let scratch_start = scratch.len();
 
             for (key, old_val) in old_map {
                 match new_map.get(key) {
-                    Some(new_val) => shared.push((key.as_str(), old_val, new_val)),
+                    Some(new_val) => scratch.push((key.as_str(), old_val, new_val)),
                     None => {
                         path.push('/');
                         push_escaped_json_pointer(path, key);
@@ -110,12 +116,15 @@ fn diff_recursive(old: &Value, new: &Value, path: &mut String, entries: &mut Vec
                 }
             }
 
-            for (key, old_val, new_val) in shared {
+            let scratch_end = scratch.len();
+            for idx in scratch_start..scratch_end {
+                let (key, old_val, new_val) = scratch[idx];
                 path.push('/');
                 push_escaped_json_pointer(path, key);
-                diff_recursive(old_val, new_val, path, entries);
+                diff_recursive(old_val, new_val, path, scratch, entries);
                 path.truncate(base_len);
             }
+            scratch.truncate(scratch_start);
         }
 
         (Value::Array(old_arr), Value::Array(new_arr)) => {
@@ -126,7 +135,7 @@ fn diff_recursive(old: &Value, new: &Value, path: &mut String, entries: &mut Vec
                 let _ = write!(path, "{i}");
                 match (old_arr.get(i), new_arr.get(i)) {
                     (Some(old_elem), Some(new_elem)) => {
-                        diff_recursive(old_elem, new_elem, path, entries);
+                        diff_recursive(old_elem, new_elem, path, scratch, entries);
                     }
                     (Some(old_elem), None) => {
                         entries.push(DiffEntry {

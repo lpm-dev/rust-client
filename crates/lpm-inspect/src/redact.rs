@@ -292,23 +292,33 @@ fn is_secret_token_char(c: char) -> bool {
 /// (`\/` and `\uXXXX`) whose decoded character belongs to the token alphabet
 /// (e.g. PHP's `\/` or .NET's `\u002B`/`\u003D` inside base64 bearer tokens),
 /// stopping before quotes, whitespace, or structural JSON escapes like `\"`.
-fn find_secret_token_end(input: &str, start: usize) -> usize {
+/// Returns `(end_byte_offset, decoded_char_count, has_non_ascii_letter)`.
+fn scan_secret_token(input: &str, start: usize) -> (usize, usize, bool) {
     let bytes = input.as_bytes();
     let mut idx = start;
+    let mut decoded_len = 0usize;
+    let mut has_non_ascii_letter = false;
     while idx < bytes.len() {
         let b = bytes[idx];
         if b == b'\\' {
             if idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
                 idx += 2;
+                decoded_len += 1;
+                has_non_ascii_letter = true;
                 continue;
             }
             if idx + 6 <= bytes.len()
                 && bytes[idx + 1] == b'u'
                 && let Ok(hex) = std::str::from_utf8(&bytes[idx + 2..idx + 6])
                 && let Ok(code) = u32::from_str_radix(hex, 16)
-                && char::from_u32(code).is_some_and(is_secret_token_char)
+                && let Some(ch) = char::from_u32(code)
+                && is_secret_token_char(ch)
             {
                 idx += 6;
+                decoded_len += 1;
+                if !ch.is_ascii_alphabetic() {
+                    has_non_ascii_letter = true;
+                }
                 continue;
             }
             break;
@@ -320,13 +330,25 @@ fn find_secret_token_end(input: &str, start: usize) -> usize {
             break;
         }
         idx += ch.len_utf8();
+        decoded_len += 1;
+        if !ch.is_ascii_alphabetic() {
+            has_non_ascii_letter = true;
+        }
     }
-    idx
+    (idx, decoded_len, has_non_ascii_letter)
+}
+
+fn find_secret_token_end(input: &str, start: usize) -> usize {
+    scan_secret_token(input, start).0
 }
 
 /// Match `"Bearer"` case-insensitively on a word boundary followed by one or
-/// more horizontal ASCII spaces/tabs and a non-empty token start.
-fn match_bearer_prefix(input: &str, pos: usize) -> Option<usize> {
+/// more horizontal spaces/tabs (including JSON `\t`, `\u0020`, `\u0009`) and
+/// a bearer token, returning the end byte offset of the matched credential in
+/// one pass. For non-title-case `"bearer"`, requires a plausible token shape
+/// (at least 8 decoded characters or a non-letter token character) so ordinary
+/// prose like `"the bearer of this note"` is not over-redacted.
+fn match_bearer_token_end(input: &str, pos: usize) -> Option<usize> {
     let bytes = input.as_bytes();
     if pos > 0 && bytes[pos - 1].is_ascii_alphanumeric() {
         return None;
@@ -335,18 +357,36 @@ fn match_bearer_prefix(input: &str, pos: usize) -> Option<usize> {
     if rest.len() < 7 || !rest[..6].eq_ignore_ascii_case(b"bearer") {
         return None;
     }
+    let canonical_case = &rest[..6] == b"Bearer";
     let mut ws_end = 6usize;
-    while ws_end < rest.len() && matches!(rest[ws_end], b' ' | b'\t') {
-        ws_end += 1;
+    while ws_end < rest.len() {
+        if matches!(rest[ws_end], b' ' | b'\t') {
+            ws_end += 1;
+        } else if rest[ws_end] == b'\\' && ws_end + 1 < rest.len() && rest[ws_end + 1] == b't' {
+            ws_end += 2;
+        } else if rest[ws_end] == b'\\'
+            && ws_end + 6 <= rest.len()
+            && rest[ws_end + 1] == b'u'
+            && (rest[ws_end + 2..ws_end + 6].eq_ignore_ascii_case(b"0020")
+                || rest[ws_end + 2..ws_end + 6].eq_ignore_ascii_case(b"0009"))
+        {
+            ws_end += 6;
+        } else {
+            break;
+        }
     }
     if ws_end == 6 {
         return None;
     }
     let after = pos + ws_end;
-    if find_secret_token_end(input, after) == after {
+    let (key_end, decoded_len, has_non_ascii_letter) = scan_secret_token(input, after);
+    if decoded_len == 0 {
         return None;
     }
-    Some(ws_end)
+    if !canonical_case && decoded_len < 8 && !has_non_ascii_letter {
+        return None;
+    }
+    Some(key_end)
 }
 
 fn redact_secret_prefixes<'a>(input: &'a str, report: &mut RedactionReport) -> Cow<'a, str> {
@@ -365,18 +405,17 @@ fn redact_secret_prefixes<'a>(input: &'a str, report: &mut RedactionReport) -> C
                 mask &= mask - 1;
                 let (prefix, key_type) = SECRET_PREFIX_ENTRIES[idx];
                 if key_type == "bearer_token" {
-                    if let Some(prefix_len) = match_bearer_prefix(input, i) {
-                        matched = Some((prefix_len, key_type));
+                    if let Some(key_end) = match_bearer_token_end(input, i) {
+                        matched = Some((key_end, key_type));
                         break;
                     }
                 } else if rest.starts_with(prefix.as_bytes()) {
-                    matched = Some((prefix.len(), key_type));
+                    let key_end = find_secret_token_end(input, i + prefix.len());
+                    matched = Some((key_end, key_type));
                     break;
                 }
             }
-            if let Some((prefix_len, key_type)) = matched {
-                let after_prefix = i + prefix_len;
-                let key_end = find_secret_token_end(input, after_prefix);
+            if let Some((key_end, key_type)) = matched {
                 let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
                 buf.push_str(&input[cursor..i]);
                 buf.push_str("[REDACTED:");
@@ -408,20 +447,75 @@ const MAX_CARD_DIGITS: usize = 19;
 const MIN_PREFIXED_FIRST_GROUP_DIGITS: usize = 4;
 const MAX_CONSECUTIVE_CARD_SEPARATORS: usize = 4;
 
+fn match_card_at(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut digits = [0u8; MAX_CARD_DIGITS];
+    let mut ends = [0usize; MAX_CARD_DIGITS];
+    let mut count = 0usize;
+    let mut j = start;
+    let mut sep_run = 0usize;
+
+    while j < bytes.len() && count < MAX_CARD_DIGITS {
+        let b = bytes[j];
+        if b.is_ascii_digit() {
+            digits[count] = b - b'0';
+            ends[count] = j + 1;
+            count += 1;
+            sep_run = 0;
+            j += 1;
+        } else if b == b' ' || b == b'-' {
+            sep_run += 1;
+            if sep_run > MAX_CONSECUTIVE_CARD_SEPARATORS {
+                break;
+            }
+            j += 1;
+        } else {
+            break;
+        }
+    }
+
+    if count < MIN_CARD_DIGITS {
+        return None;
+    }
+    for len in (MIN_CARD_DIGITS..=count).rev() {
+        let end = ends[len - 1];
+        let at_non_digit_boundary = end == bytes.len() || !bytes[end].is_ascii_digit();
+        if at_non_digit_boundary && luhn_check_digits(&digits[..len]) {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// If `token_end` is followed by `1..=MAX_CONSECUTIVE_CARD_SEPARATORS` space/dash
+/// separators and another ASCII digit, returns the byte offset of that next group.
+fn next_separated_digit_group(bytes: &[u8], token_end: usize) -> Option<usize> {
+    let mut j = token_end;
+    let mut sep_run = 0usize;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'-') {
+        sep_run += 1;
+        if sep_run > MAX_CONSECUTIVE_CARD_SEPARATORS {
+            return None;
+        }
+        j += 1;
+    }
+    (sep_run > 0 && j < bytes.len() && bytes[j].is_ascii_digit()).then_some(j)
+}
+
 /// Redact sequences of 13-19 digits that pass the Luhn check.
 ///
 /// Handles continuous digits, repeated space/dash separators, trailing CVV or
 /// expiry groups, and joined numeric prefixes before contiguous or formatted
-/// card groups while staying strictly O(n). Contiguous digit runs longer than
-/// 19 digits, separators other than space/dash, and cards glued directly to
-/// trailing digits without a separator are intentionally left unredacted to
-/// avoid corrupting long numeric identifiers and hashes.
+/// card groups while staying strictly O(n). Prefers group-boundary alignments
+/// over interior prefix splits when the next group itself begins a valid card.
+/// Contiguous digit runs longer than 19 digits, separators other than
+/// space/dash, and cards glued directly to trailing digits without a separator
+/// are intentionally left unredacted to avoid corrupting long numeric
+/// identifiers and hashes.
 fn redact_card_numbers(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
     let mut out: Option<String> = None;
     let mut last_emitted = 0usize;
     let mut i = 0usize;
-    let mut current_token_end = 0usize;
 
     while i < bytes.len() {
         if !bytes[i].is_ascii_digit() {
@@ -429,60 +523,50 @@ fn redact_card_numbers(input: &str) -> Cow<'_, str> {
             continue;
         }
 
-        let at_start_boundary = i == 0 || !bytes[i - 1].is_ascii_digit();
-        if at_start_boundary {
-            let mut end = i;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
-            if end - i > MAX_CARD_DIGITS {
-                i = end;
-                continue;
-            }
-            current_token_end = end;
-        } else if current_token_end.saturating_sub(i) < MIN_PREFIXED_FIRST_GROUP_DIGITS {
-            // Avoid matching arbitrary 1-3 digit suffixes of a preceding short
-            // number (e.g. `order 1234 4111 1111 1111 1111`), while still
-            // matching a joined prefix before a 4+ digit BIN group or full PAN
-            // (`994111 1111 1111 1111`, `ref994111111111111111`).
-            i = current_token_end;
+        let token_start = i;
+        let mut token_end = token_start;
+        while token_end < bytes.len() && bytes[token_end].is_ascii_digit() {
+            token_end += 1;
+        }
+        let token_len = token_end - token_start;
+        if token_len > MAX_CARD_DIGITS {
+            i = token_end;
             continue;
         }
 
-        let start = i;
-        let mut digits = [0u8; MAX_CARD_DIGITS];
-        let mut ends = [0usize; MAX_CARD_DIGITS];
-        let mut count = 0usize;
-        let mut j = start;
-        let mut sep_run = 0usize;
+        let mut matched: Option<(usize, usize)> =
+            match_card_at(bytes, token_start).map(|end| (token_start, end));
 
-        while j < bytes.len() && count < MAX_CARD_DIGITS {
-            let b = bytes[j];
-            if b.is_ascii_digit() {
-                digits[count] = b - b'0';
-                ends[count] = j + 1;
-                count += 1;
-                sep_run = 0;
-                j += 1;
-            } else if b == b' ' || b == b'-' {
-                sep_run += 1;
-                if sep_run > MAX_CONSECUTIVE_CARD_SEPARATORS {
-                    break;
+        if matched.is_none() {
+            if let Some(next_group) = next_separated_digit_group(bytes, token_end) {
+                if let Some(next_end) = match_card_at(bytes, next_group) {
+                    // Prefer the group-aligned card over an accidental interior
+                    // prefix alignment (e.g. `10345 4111 1111 1111 1111`).
+                    matched = Some((next_group, next_end));
+                } else if token_len > MIN_PREFIXED_FIRST_GROUP_DIGITS {
+                    let max_offset = token_len - MIN_PREFIXED_FIRST_GROUP_DIGITS;
+                    for offset in 1..=max_offset {
+                        if let Some(end) = match_card_at(bytes, token_start + offset) {
+                            matched = Some((token_start + offset, end));
+                            break;
+                        }
+                    }
                 }
-                j += 1;
-            } else {
-                break;
-            }
-        }
-
-        let mut matched: Option<(usize, usize)> = None;
-        if count >= MIN_CARD_DIGITS {
-            for len in (MIN_CARD_DIGITS..=count).rev() {
-                let end = ends[len - 1];
-                let at_non_digit_boundary = end == bytes.len() || !bytes[end].is_ascii_digit();
-                if at_non_digit_boundary && luhn_check_digits(&digits[..len]) {
-                    matched = Some((start, end));
-                    break;
+            } else if token_len > MIN_CARD_DIGITS {
+                // Standalone 14..=19-digit token: test interior suffixes directly
+                // on the already-bounded digit slice without re-scanning separators.
+                let mut digits = [0u8; MAX_CARD_DIGITS];
+                for (dst, &src) in digits[..token_len]
+                    .iter_mut()
+                    .zip(&bytes[token_start..token_end])
+                {
+                    *dst = src - b'0';
+                }
+                for offset in 1..=(token_len - MIN_CARD_DIGITS) {
+                    if luhn_check_digits(&digits[offset..token_len]) {
+                        matched = Some((token_start + offset, token_end));
+                        break;
+                    }
                 }
             }
         }
@@ -494,7 +578,7 @@ fn redact_card_numbers(input: &str) -> Cow<'_, str> {
             last_emitted = match_end;
             i = match_end;
         } else {
-            i += 1;
+            i = token_end;
         }
     }
 
@@ -1018,6 +1102,11 @@ mod tests {
                 r#"{"raw":"994111 1111 1111 1111"}"#,
                 "4111 1111 1111 1111",
             ),
+            (
+                "preceding 5-digit group must not misalign into card and leave tail digits",
+                r#"{"raw":"10345 4111 1111 1111 1111"}"#,
+                "1111",
+            ),
         ] {
             let redacted = redact_card_numbers(input);
             assert!(
@@ -1054,6 +1143,26 @@ mod tests {
                 "lowercase bearer scheme",
                 r#"{"auth":"bearer abc+def/ghi=="}"#,
                 r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+            (
+                "json unicode escaped space separator",
+                r#"{"auth":"Bearer\u0020abc+def\/ghi=="}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+            (
+                "json escaped tab separator",
+                r#"{"auth":"Bearer\tabc+def/ghi=="}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+            (
+                "json unicode escaped tab separator",
+                r#"{"auth":"Bearer\u0009abc+def/ghi=="}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+            (
+                "ordinary prose mentioning bearer is not over-redacted",
+                r#"{"note":"the bearer of this note holds no token"}"#,
+                r#"{"note":"the bearer of this note holds no token"}"#,
             ),
         ] {
             let mut export = make_export();

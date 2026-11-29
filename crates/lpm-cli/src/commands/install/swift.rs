@@ -248,8 +248,11 @@ pub(super) async fn run_swift_install_xcode_batch(
     let anonymous = options.client.can_install_anonymously(&coordinates).await?;
     let xcode_scope_repaired = {
         let base_url = options.client.base_url().to_owned();
-        run_cancelable_blocking("Xcode scope setup", move |_cancel| {
-            crate::commands::swift_registry::ensure_xcode_registry_scope(&base_url)
+        run_cancelable_blocking("Xcode scope setup", move |cancel| {
+            crate::commands::swift_registry::ensure_xcode_registry_scope_cancelable(
+                &base_url,
+                Some(cancel),
+            )
         })
         .await?
     };
@@ -352,13 +355,18 @@ struct CancelOnDrop {
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            if matches!(
+            let finished = if matches!(
                 tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()),
                 Ok(tokio::runtime::RuntimeFlavor::MultiThread)
             ) {
-                tokio::task::block_in_place(|| self.cancel.cancel_and_wait());
+                tokio::task::block_in_place(|| self.cancel.cancel_and_wait())
             } else {
-                self.cancel.cancel_and_wait();
+                self.cancel.cancel_and_wait()
+            };
+            if !finished {
+                tracing::warn!(
+                    "timed out waiting for cancelled Swift/Xcode background worker to exit before rollback"
+                );
             }
         }
     }
@@ -410,16 +418,22 @@ async fn run_xcode_preflight_and_wrapper_blocking(
     let base_url = base_url.to_owned();
     run_cancelable_blocking("Xcode preflight", move |cancel| {
         let containers = crate::xcode_project::native::containers(&project_dir, &xcodeproj_path)?;
+        if cancel.is_cancelled() {
+            return Err(LpmError::Registry("Xcode preflight was cancelled".into()));
+        }
         crate::commands::swift_registry::preflight_xcode_configuration(
             &base_url,
             &project_root.join(crate::swift_manifest::LPM_DEPS_REL_PATH),
             &containers,
         )?;
-        before_scaffold();
         if cancel.is_cancelled() {
             return Err(LpmError::Registry("Xcode preflight was cancelled".into()));
         }
-        let wrapper = crate::swift_manifest::ensure_wrapper_package(&project_root)?;
+        let wrapper = crate::swift_manifest::ensure_wrapper_package_with_hook(
+            &project_root,
+            Some(cancel),
+            before_scaffold,
+        )?;
         Ok((containers, wrapper))
     })
     .await

@@ -12,9 +12,11 @@
 //! - **Failure timeline**: track when failures started and how many occurred
 
 use lpm_tunnel::webhook::{CapturedWebhook, WebhookProvider};
-use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use memchr::memmem::Finder;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 /// Static display name matching [`WebhookProvider::Display`] without allocating.
 #[inline]
@@ -253,8 +255,14 @@ fn classify_failure(webhook: &CapturedWebhook) -> FailureCategory {
 }
 
 #[inline]
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+fn finder_contains(
+    cell: &OnceLock<Finder<'static>>,
+    needle: &'static [u8],
+    haystack: &[u8],
+) -> bool {
+    cell.get_or_init(|| Finder::new(needle))
+        .find(haystack)
+        .is_some()
 }
 
 fn classify_failure_fields(
@@ -263,6 +271,13 @@ fn classify_failure_fields(
     response_status: u16,
     response_body: &[u8],
 ) -> FailureCategory {
+    static NOT_RUNNING: OnceLock<Finder<'static>> = OnceLock::new();
+    static BAD_GATEWAY: OnceLock<Finder<'static>> = OnceLock::new();
+    static TIMED_OUT: OnceLock<Finder<'static>> = OnceLock::new();
+    static ERROR_UPPER: OnceLock<Finder<'static>> = OnceLock::new();
+    static ERROR_LOWER: OnceLock<Finder<'static>> = OnceLock::new();
+    static STACK: OnceLock<Finder<'static>> = OnceLock::new();
+
     if auto_acked {
         return FailureCategory::AutoAcked;
     }
@@ -272,12 +287,15 @@ fn classify_failure_fields(
     }
 
     if response_status == 502 {
-        if contains_bytes(response_body, b"local dev server is not running")
-            || contains_bytes(response_body, b"502 Bad Gateway")
+        if finder_contains(
+            &NOT_RUNNING,
+            b"local dev server is not running",
+            response_body,
+        ) || finder_contains(&BAD_GATEWAY, b"502 Bad Gateway", response_body)
         {
             return FailureCategory::ServerDown;
         }
-        if contains_bytes(response_body, b"timed out") {
+        if finder_contains(&TIMED_OUT, b"timed out", response_body) {
             return FailureCategory::Timeout;
         }
     }
@@ -287,9 +305,9 @@ fn classify_failure_fields(
     }
 
     if response_status >= 500 {
-        if contains_bytes(response_body, b"Error")
-            || contains_bytes(response_body, b"error")
-            || contains_bytes(response_body, b"stack")
+        if finder_contains(&ERROR_UPPER, b"Error", response_body)
+            || finder_contains(&ERROR_LOWER, b"error", response_body)
+            || finder_contains(&STACK, b"stack", response_body)
         {
             return FailureCategory::ServerError;
         }
@@ -330,8 +348,58 @@ fn extract_from_json(json: &serde_json::Value) -> Option<ErrorExtract> {
         .into_error_extract()
 }
 
-/// Captures an optional JSON string value while skipping any non-string value
-/// (number, bool, null, array, or object) in O(1) memory.
+/// Strictly validates and discards any JSON value via `deserialize_any`,
+/// matching `serde_json::Value`'s rejection of lone UTF-16 surrogates,
+/// out-of-range numbers, and nesting depth limits without retaining a DOM tree.
+struct StrictIgnoredJson;
+
+impl<'de> Deserialize<'de> for StrictIgnoredJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StrictIgnoredJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<StrictIgnoredJson, StrictIgnoredJson>()?
+                    .is_some()
+                {}
+                Ok(StrictIgnoredJson)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Captures an optional JSON string value while strictly validating and
+/// skipping any non-string value in O(1) memory.
 struct OptionalJsonString(Option<String>);
 
 impl<'de> Deserialize<'de> for OptionalJsonString {
@@ -367,15 +435,109 @@ impl<'de> Deserialize<'de> for OptionalJsonString {
                 Ok(OptionalJsonString(None))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
                 Ok(OptionalJsonString(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map
+                    .next_entry::<StrictIgnoredJson, StrictIgnoredJson>()?
+                    .is_some()
+                {}
                 Ok(OptionalJsonString(None))
             }
         }
         deserializer.deserialize_any(V)
+    }
+}
+
+enum ErrorObjKey {
+    Message,
+    Type,
+    Name,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for ErrorObjKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = ErrorObjKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "message" => ErrorObjKey::Message,
+                    "type" => ErrorObjKey::Type,
+                    "name" => ErrorObjKey::Name,
+                    _ => ErrorObjKey::Other,
+                })
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+enum EntryKey {
+    Message,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for EntryKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = EntryKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(if v == "message" {
+                    EntryKey::Message
+                } else {
+                    EntryKey::Other
+                })
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+enum TopKey {
+    Error,
+    Message,
+    Errors,
+    Name,
+    Type,
+    Code,
+    ErrorType,
+    Stack,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for TopKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = TopKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "error" => TopKey::Error,
+                    "message" => TopKey::Message,
+                    "errors" => TopKey::Errors,
+                    "name" => TopKey::Name,
+                    "type" => TopKey::Type,
+                    "code" => TopKey::Code,
+                    "errorType" => TopKey::ErrorType,
+                    "stack" => TopKey::Stack,
+                    _ => TopKey::Other,
+                })
+            }
+        }
+        deserializer.deserialize_str(V)
     }
 }
 
@@ -407,13 +569,13 @@ impl<'de> Deserialize<'de> for ProjectedErrorField {
                 let mut message = None;
                 let mut error_type = None;
                 let mut name = None;
-                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "message" => message = map.next_value::<OptionalJsonString>()?.0,
-                        "type" => error_type = map.next_value::<OptionalJsonString>()?.0,
-                        "name" => name = map.next_value::<OptionalJsonString>()?.0,
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                while let Some(key) = map.next_key::<ErrorObjKey>()? {
+                    match key {
+                        ErrorObjKey::Message => message = map.next_value::<OptionalJsonString>()?.0,
+                        ErrorObjKey::Type => error_type = map.next_value::<OptionalJsonString>()?.0,
+                        ErrorObjKey::Name => name = map.next_value::<OptionalJsonString>()?.0,
+                        ErrorObjKey::Other => {
+                            let _ = map.next_value::<StrictIgnoredJson>()?;
                         }
                     }
                 }
@@ -442,7 +604,7 @@ impl<'de> Deserialize<'de> for ProjectedErrorField {
                 Ok(ProjectedErrorField::Other)
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
                 Ok(ProjectedErrorField::Other)
             }
         }
@@ -470,11 +632,14 @@ impl<'de> Deserialize<'de> for FirstArrayErrorMessage {
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
                         let mut message = None;
-                        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                            if key.as_ref() == "message" {
-                                message = map.next_value::<OptionalJsonString>()?.0;
-                            } else {
-                                let _ = map.next_value::<IgnoredAny>()?;
+                        while let Some(key) = map.next_key::<EntryKey>()? {
+                            match key {
+                                EntryKey::Message => {
+                                    message = map.next_value::<OptionalJsonString>()?.0;
+                                }
+                                EntryKey::Other => {
+                                    let _ = map.next_value::<StrictIgnoredJson>()?;
+                                }
                             }
                         }
                         Ok(FirstEntry(message))
@@ -504,7 +669,7 @@ impl<'de> Deserialize<'de> for FirstArrayErrorMessage {
                         self,
                         mut seq: A,
                     ) -> Result<Self::Value, A::Error> {
-                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
                         Ok(FirstEntry(None))
                     }
                 }
@@ -520,7 +685,7 @@ impl<'de> Deserialize<'de> for FirstArrayErrorMessage {
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let first = seq.next_element::<FirstEntry>()?.and_then(|entry| entry.0);
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
                 Ok(FirstArrayErrorMessage(first))
             }
             fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
@@ -545,7 +710,10 @@ impl<'de> Deserialize<'de> for FirstArrayErrorMessage {
                 Ok(FirstArrayErrorMessage(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map
+                    .next_entry::<StrictIgnoredJson, StrictIgnoredJson>()?
+                    .is_some()
+                {}
                 Ok(FirstArrayErrorMessage(None))
             }
         }
@@ -623,20 +791,22 @@ impl<'de> Deserialize<'de> for ProjectedJsonDocument {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut doc = ProjectedJsonDocument::default();
-                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "error" => doc.error = Some(map.next_value::<ProjectedErrorField>()?),
-                        "message" => doc.message = map.next_value::<OptionalJsonString>()?.0,
-                        "errors" => {
+                while let Some(key) = map.next_key::<TopKey>()? {
+                    match key {
+                        TopKey::Error => doc.error = Some(map.next_value::<ProjectedErrorField>()?),
+                        TopKey::Message => doc.message = map.next_value::<OptionalJsonString>()?.0,
+                        TopKey::Errors => {
                             doc.first_array_message = map.next_value::<FirstArrayErrorMessage>()?.0;
                         }
-                        "name" => doc.name = map.next_value::<OptionalJsonString>()?.0,
-                        "type" => doc.kind = map.next_value::<OptionalJsonString>()?.0,
-                        "code" => doc.code = map.next_value::<OptionalJsonString>()?.0,
-                        "errorType" => doc.error_type = map.next_value::<OptionalJsonString>()?.0,
-                        "stack" => doc.stack = map.next_value::<OptionalJsonString>()?.0,
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                        TopKey::Name => doc.name = map.next_value::<OptionalJsonString>()?.0,
+                        TopKey::Type => doc.kind = map.next_value::<OptionalJsonString>()?.0,
+                        TopKey::Code => doc.code = map.next_value::<OptionalJsonString>()?.0,
+                        TopKey::ErrorType => {
+                            doc.error_type = map.next_value::<OptionalJsonString>()?.0;
+                        }
+                        TopKey::Stack => doc.stack = map.next_value::<OptionalJsonString>()?.0,
+                        TopKey::Other => {
+                            let _ = map.next_value::<StrictIgnoredJson>()?;
                         }
                     }
                 }
@@ -664,7 +834,7 @@ impl<'de> Deserialize<'de> for ProjectedJsonDocument {
                 Ok(ProjectedJsonDocument::default())
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
                 Ok(ProjectedJsonDocument::default())
             }
         }
@@ -1125,5 +1295,20 @@ mod tests {
         let fp = compute_fingerprint(&wh);
         assert!(fp.starts_with("500:/api/webhook:"));
         assert!(fp.len() <= "500:/api/webhook:".len() + 80);
+    }
+
+    #[test]
+    fn projected_json_rejects_lone_surrogate_in_ignored_field_and_falls_back_to_text() {
+        let body = br#"{"message":"structured","ignored":"\uD800"}"#;
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(body).is_err(),
+            "serde_json::Value must reject lone surrogate in ignored field"
+        );
+        let extract = extract_error_from_body(body, 500);
+        assert_ne!(
+            extract.as_ref().map(|e| e.message.as_str()),
+            Some("structured"),
+            "projected JSON must reject lone surrogate in ignored field and fall back to text"
+        );
     }
 }

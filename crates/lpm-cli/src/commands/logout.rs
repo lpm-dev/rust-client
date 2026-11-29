@@ -129,12 +129,12 @@ pub async fn run(
         .await
         .map_err(|error| format!("SwiftPM authentication cache task failed: {error}"))
         .and_then(|inner| inner);
-        if let Err(error) = swift_cache_result {
-            errors.push(bounded_error(
-                "SwiftPM authentication cache invalidation",
-                &error,
-            ));
-        }
+        record_local_clear(
+            swift_cache_result,
+            "SwiftPM authentication cache invalidation",
+            &mut local_cleared,
+            &mut errors,
+        );
         if environment_credential_active {
             local_cleared = false;
             errors.push(
