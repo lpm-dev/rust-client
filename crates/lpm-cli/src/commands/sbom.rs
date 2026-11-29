@@ -398,15 +398,22 @@ async fn fetch_registry_and_provenance(
     LpmError,
 > {
     let mut grouped: BTreeMap<(String, String), Vec<NeededRegistryEntry>> = BTreeMap::new();
-    let mut seen_keys = std::collections::HashSet::with_capacity(packages.len());
+    let mut seen_keys: std::collections::HashSet<(&str, &str, &str, &str)> =
+        std::collections::HashSet::with_capacity(packages.len());
     for package in packages {
         let Some(source_url) = locked_registry_source(package) else {
             continue;
         };
-        let key = package_artifact_key(package);
-        if !seen_keys.insert(key.clone()) {
+        let dedup_key = (
+            package.name.as_str(),
+            package.version.as_str(),
+            package.source.as_deref().unwrap_or(""),
+            package.integrity.as_deref().unwrap_or(""),
+        );
+        if !seen_keys.insert(dedup_key) {
             continue;
         }
+        let key = package_artifact_key(package);
         let url = if package.name.starts_with("@lpm.dev/") {
             client.base_url().to_string()
         } else {
@@ -1988,8 +1995,10 @@ mod tests {
 
         let packument_in_flight = Arc::new(AtomicUsize::new(0));
         let packument_peak = Arc::new(AtomicUsize::new(0));
+        let packument_gate = Arc::new(tokio::sync::Notify::new());
         let attestation_in_flight = Arc::new(AtomicUsize::new(0));
         let attestation_peak = Arc::new(AtomicUsize::new(0));
+        let attestation_gate = Arc::new(tokio::sync::Notify::new());
 
         let mut packages = Vec::new();
         let mut packument_bodies = HashMap::new();
@@ -2032,15 +2041,19 @@ mod tests {
 
         let srv_pack_in_flight = Arc::clone(&packument_in_flight);
         let srv_pack_peak = Arc::clone(&packument_peak);
+        let srv_pack_gate = Arc::clone(&packument_gate);
         let srv_att_in_flight = Arc::clone(&attestation_in_flight);
         let srv_att_peak = Arc::clone(&attestation_peak);
+        let srv_att_gate = Arc::clone(&attestation_gate);
         let srv_bodies = Arc::clone(&packument_bodies);
         let server_task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let pack_in_flight = Arc::clone(&srv_pack_in_flight);
                 let pack_peak = Arc::clone(&srv_pack_peak);
+                let pack_gate = Arc::clone(&srv_pack_gate);
                 let att_in_flight = Arc::clone(&srv_att_in_flight);
                 let att_peak = Arc::clone(&srv_att_peak);
+                let att_gate = Arc::clone(&srv_att_gate);
                 let bodies = Arc::clone(&srv_bodies);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 2048];
@@ -2055,8 +2068,16 @@ mod tests {
                         .unwrap_or("/");
                     if let Some(body) = bodies.get(path) {
                         let current = pack_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                        pack_peak.fetch_max(current, Ordering::SeqCst);
-                        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        let prev_peak = pack_peak.fetch_max(current, Ordering::SeqCst);
+                        if current >= PACKUMENT_ENRICHMENT_CONCURRENCY {
+                            pack_gate.notify_waiters();
+                        } else if prev_peak < PACKUMENT_ENRICHMENT_CONCURRENCY {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(250),
+                                pack_gate.notified(),
+                            )
+                            .await;
+                        }
                         pack_in_flight.fetch_sub(1, Ordering::SeqCst);
                         let header = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2066,8 +2087,16 @@ mod tests {
                         let _ = stream.write_all(body).await;
                     } else {
                         let current = att_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                        att_peak.fetch_max(current, Ordering::SeqCst);
-                        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                        let prev_peak = att_peak.fetch_max(current, Ordering::SeqCst);
+                        if current >= PROVENANCE_ENRICHMENT_CONCURRENCY {
+                            att_gate.notify_waiters();
+                        } else if prev_peak < PROVENANCE_ENRICHMENT_CONCURRENCY {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(250),
+                                att_gate.notified(),
+                            )
+                            .await;
+                        }
                         att_in_flight.fetch_sub(1, Ordering::SeqCst);
                         let _ = stream
                             .write_all(

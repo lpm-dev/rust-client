@@ -192,9 +192,9 @@ fn scan_source_imports_with_options(
             .map_err(|source| scan_io_error("open project directory", project_dir, source))?,
     );
     let (aliases, tsconfig_text) = if options.include_declarations {
-        ProjectAliases::load_checked_with_tsconfig(project_dir)?
+        ProjectAliases::load_checked_with_tsconfig_in_dir(&project, project_dir)?
     } else {
-        (ProjectAliases::load(project_dir), None)
+        (ProjectAliases::load_in_dir(&project, project_dir), None)
     };
     let mut state = SourceScanState {
         project_dir,
@@ -896,17 +896,18 @@ fn contains_require_call_candidate(bytes: &[u8]) -> bool {
             if is_ascii_ident_byte(prev) {
                 continue;
             }
-            // Skip member accesses (`obj.require(...)`), falling back
-            // conservatively on non-ASCII bytes before whitespace.
+            // Skip same-line member accesses (`obj.require(...)`), without
+            // crossing line terminators (which could hit a comment's trailing
+            // `.`) and without misclassifying spread (`...require(...)`).
             let mut back = pos;
-            while back > 0 && is_ascii_js_whitespace(bytes[back - 1]) {
+            while back > 0 && matches!(bytes[back - 1], b' ' | b'\t') {
                 back -= 1;
             }
             if back > 0 {
                 if bytes[back - 1] >= 0x80 {
                     return true;
                 }
-                if bytes[back - 1] == b'.' {
+                if bytes[back - 1] == b'.' && !(back >= 2 && bytes[back - 2] == b'.') {
                     continue;
                 }
             }
@@ -922,10 +923,7 @@ fn contains_require_call_candidate(bytes: &[u8]) -> bool {
             }
         }
         let mut i = end;
-        loop {
-            if i >= bytes.len() {
-                break;
-            }
+        while i < bytes.len() {
             let b = bytes[i];
             if b >= 0x80 {
                 return true;
@@ -934,34 +932,8 @@ fn contains_require_call_candidate(bytes: &[u8]) -> bool {
                 i += 1;
                 continue;
             }
-            if b == b'/' && i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b'/' => {
-                        i += 2;
-                        while i < bytes.len() {
-                            let c = bytes[i];
-                            if c >= 0x80 {
-                                return true;
-                            }
-                            i += 1;
-                            if c == b'\n' || c == b'\r' {
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    b'*' => {
-                        i += 2;
-                        let Some(close) = memchr::memmem::find(&bytes[i..], b"*/") else {
-                            return true;
-                        };
-                        i += close + 2;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            if matches!(b, b'(' | b'!' | b'<' | b'?' | b')' | b'-')
+            if (b == b'/' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'/' | b'*'))
+                || matches!(b, b'(' | b'!' | b'<' | b'?' | b')' | b'-')
                 || starts_with_keyword(bytes, i, b"as")
                 || starts_with_keyword(bytes, i, b"satisfies")
             {
@@ -976,10 +948,7 @@ fn contains_require_call_candidate(bytes: &[u8]) -> bool {
 fn contains_keyword_before_any(bytes: &[u8], keyword: &[u8], targets: &[u8]) -> bool {
     for pos in memchr::memmem::find_iter(bytes, keyword) {
         let mut i = pos + keyword.len();
-        loop {
-            if i >= bytes.len() {
-                break;
-            }
+        while i < bytes.len() {
             let b = bytes[i];
             if b >= 0x80 {
                 // Non-ASCII whitespace or line terminators — fall back to AST walk.
@@ -989,34 +958,9 @@ fn contains_keyword_before_any(bytes: &[u8], keyword: &[u8], targets: &[u8]) -> 
                 i += 1;
                 continue;
             }
-            if b == b'/' && i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b'/' => {
-                        i += 2;
-                        while i < bytes.len() {
-                            let c = bytes[i];
-                            if c >= 0x80 {
-                                return true;
-                            }
-                            i += 1;
-                            if c == b'\n' || c == b'\r' {
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    b'*' => {
-                        i += 2;
-                        let Some(end) = memchr::memmem::find(&bytes[i..], b"*/") else {
-                            return true;
-                        };
-                        i += end + 2;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            if targets.contains(&b) {
+            if (b == b'/' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'/' | b'*'))
+                || targets.contains(&b)
+            {
                 return true;
             }
             break;
@@ -1234,8 +1178,10 @@ struct BaseUrlRoot {
 const BASE_URL_TOP_LEVEL_ENTRY_CAP: usize = 2048;
 
 impl BaseUrlRoot {
-    fn new(project_dir: &Path, path: PathBuf) -> Self {
-        let top_level_names = read_base_url_top_level_names(project_dir, &path);
+    fn new(project_handle: Option<&Dir>, project_dir: &Path, base_url_raw: &str) -> Self {
+        let path = project_dir.join(base_url_raw);
+        let top_level_names =
+            read_base_url_top_level_names_from_handle(project_handle, project_dir, base_url_raw);
         Self {
             path,
             top_level_names,
@@ -1261,31 +1207,48 @@ impl BaseUrlRoot {
     }
 }
 
-fn read_base_url_top_level_names(
+fn read_base_url_top_level_names_from_handle(
+    project_handle: Option<&Dir>,
     project_dir: &Path,
-    base_url_root: &Path,
+    base_url_raw: &str,
 ) -> Option<HashSet<String>> {
-    read_base_url_top_level_names_with_hook(project_dir, base_url_root, || {})
+    read_base_url_top_level_names_with_hook(project_handle, project_dir, base_url_raw, || {})
 }
 
 fn read_base_url_top_level_names_with_hook(
+    project_handle: Option<&Dir>,
     project_dir: &Path,
-    base_url_root: &Path,
-    after_validation: impl FnOnce(),
+    base_url_raw: &str,
+    after_root_open: impl FnOnce(),
 ) -> Option<HashSet<String>> {
-    // Only eagerly enumerate `baseUrl` when it resolves inside the project
-    // directory and stays within the entry cap; otherwise fall back to lazy
-    // per-specifier stat probing. Traverse from an open project directory handle
-    // without following symlinks so a concurrent directory swap cannot escape.
-    let canonical_project = project_dir.canonicalize().ok()?;
-    let canonical_base = base_url_root.canonicalize().ok()?;
-    let rel = canonical_base.strip_prefix(&canonical_project).ok()?;
-    let mut dir = Dir::open_ambient_dir(&canonical_project, cap_std::ambient_authority()).ok()?;
-    after_validation();
+    // Only eagerly enumerate `baseUrl` when it stays lexically inside the
+    // project directory (no `..` escapes) and within the entry cap; otherwise
+    // fall back to lazy per-specifier stat probing. Share the caller's opened
+    // project `Dir` handle so source discovery and alias discovery never drift
+    // across a concurrent root-directory swap, and traverse components without
+    // following symlinks.
+    let raw_path = Path::new(base_url_raw);
+    let rel = if raw_path.is_absolute() {
+        raw_path.strip_prefix(project_dir).ok()?
+    } else {
+        raw_path
+    };
+    let mut segments = Vec::new();
     for component in rel.components() {
-        let std::path::Component::Normal(segment) = component else {
-            return None;
-        };
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(segment) => segments.push(segment),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    let mut dir = match project_handle {
+        Some(handle) => handle.try_clone().ok()?,
+        None => Dir::open_ambient_dir(project_dir, cap_std::ambient_authority()).ok()?,
+    };
+    after_root_open();
+    for segment in segments {
         dir = dir.open_dir_nofollow(segment).ok()?;
     }
     let entries = dir.entries().ok()?;
@@ -1376,13 +1339,22 @@ impl ProjectAliases {
     /// malformed files are silently ignored — the scanner still works,
     /// it just won't filter aliases.
     pub fn load(project_dir: &Path) -> Self {
+        let handle = Dir::open_ambient_dir(project_dir, cap_std::ambient_authority()).ok();
+        Self::load_with_handle(handle.as_ref(), project_dir)
+    }
+
+    fn load_in_dir(project: &Dir, project_dir: &Path) -> Self {
+        Self::load_with_handle(Some(project), project_dir)
+    }
+
+    fn load_with_handle(project_handle: Option<&Dir>, project_dir: &Path) -> Self {
         let mut aliases = ProjectAliases::default();
 
         for cfg in ["tsconfig.json", "jsconfig.json"] {
             let path = project_dir.join(cfg);
             if let Ok(content) =
                 lpm_common::read_text_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-                && absorb_ts_config(&content, project_dir, &mut aliases)
+                && absorb_ts_config(&content, project_handle, project_dir, &mut aliases)
             {
                 break;
             }
@@ -1399,7 +1371,10 @@ impl ProjectAliases {
         aliases
     }
 
-    fn load_checked_with_tsconfig(project_dir: &Path) -> io::Result<(Self, Option<String>)> {
+    fn load_checked_with_tsconfig_in_dir(
+        project: &Dir,
+        project_dir: &Path,
+    ) -> io::Result<(Self, Option<String>)> {
         let mut aliases = Self::default();
         let read = |name: &str| {
             let path = project_dir.join(name);
@@ -1417,6 +1392,7 @@ impl ProjectAliases {
             if let Some(content) = read(name)? {
                 let absorbed = absorb_ts_config(
                     lpm_common::strip_utf8_bom_str(&content),
+                    Some(project),
                     project_dir,
                     &mut aliases,
                 );
@@ -1456,7 +1432,12 @@ impl ProjectAliases {
 /// commas) and absorb `compilerOptions.paths` aliases plus a `baseUrl`
 /// root when present. Returns true when the config contributed at least
 /// one aliasing rule.
-fn absorb_ts_config(content: &str, project_dir: &Path, aliases: &mut ProjectAliases) -> bool {
+fn absorb_ts_config(
+    content: &str,
+    project_handle: Option<&Dir>,
+    project_dir: &Path,
+    aliases: &mut ProjectAliases,
+) -> bool {
     let stripped = strip_trailing_commas(&strip_jsonc_comments(content));
     let value: serde_json::Value = match serde_json::from_str(&stripped) {
         Ok(v) => v,
@@ -1482,7 +1463,7 @@ fn absorb_ts_config(content: &str, project_dir: &Path, aliases: &mut ProjectAlia
         if !trimmed.is_empty() {
             aliases
                 .base_url_roots
-                .push(BaseUrlRoot::new(project_dir, project_dir.join(trimmed)));
+                .push(BaseUrlRoot::new(project_handle, project_dir, trimmed));
             found = true;
         }
     }
@@ -3014,7 +2995,7 @@ mod tests {
             std::fs::write(root.join(format!("f_{i:04}.ts")), "").unwrap();
         }
         assert!(
-            read_base_url_top_level_names(project.path(), &root).is_none(),
+            read_base_url_top_level_names_from_handle(None, project.path(), "many").is_none(),
             "directory exceeding BASE_URL_TOP_LEVEL_ENTRY_CAP must disable eager enumeration"
         );
     }
@@ -3043,6 +3024,26 @@ mod tests {
                 "unicode escape require",
                 "const a = requir\\u0065('pkg-f');",
                 "pkg-f",
+            ),
+            (
+                "array spread require",
+                "const items = [...require('pkg-g')];",
+                "pkg-g",
+            ),
+            (
+                "object spread require",
+                "module.exports = { ...require('pkg-h') };",
+                "pkg-h",
+            ),
+            (
+                "call argument spread require",
+                "foo(...require('pkg-i'));",
+                "pkg-i",
+            ),
+            (
+                "comment ending in period before require",
+                "// Load env vars.\nrequire('pkg-j').config();",
+                "pkg-j",
             ),
         ];
         let aliases = ProjectAliases::default();
@@ -3093,6 +3094,22 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn runtime_import_prescan_stays_linear_on_repeated_comment_openers() {
+        let line_comment_input = "require//".repeat(60_000);
+        let block_comment_input = format!("{}*/", "require/*".repeat(60_000));
+        let import_comment_input = "import//".repeat(60_000);
+        let start = std::time::Instant::now();
+        let _ = needs_runtime_import_ast_walk(line_comment_input.as_bytes());
+        let _ = needs_runtime_import_ast_walk(block_comment_input.as_bytes());
+        let _ = needs_runtime_import_ast_walk(import_comment_input.as_bytes());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "prescan should complete in linear time on repeated comment openers, took {:?}",
+            start.elapsed()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn base_url_top_level_cache_refuses_symlink_swap_between_validation_and_enumeration() {
@@ -3107,13 +3124,38 @@ mod tests {
         std::fs::write(base_dir.join("inside.ts"), "").unwrap();
         std::fs::write(outside.join("leaked_secret.ts"), "").unwrap();
 
-        let names = read_base_url_top_level_names_with_hook(&project, &base_dir, || {
+        let names = read_base_url_top_level_names_with_hook(None, &project, "src", || {
             std::fs::remove_dir_all(&base_dir).unwrap();
             symlink(&outside, &base_dir).unwrap();
         });
         assert!(
             names.is_none(),
             "directory replaced by an external symlink after validation must not be enumerated, got {names:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn base_url_top_level_cache_stays_pinned_to_opened_project_handle_when_root_path_is_swapped() {
+        let outer = tempfile::tempdir().unwrap();
+        let project = outer.path().join("project");
+        let displaced = outer.path().join("project_displaced");
+        let swapped = outer.path().join("project_swapped");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src").join("original_mod.ts"), "").unwrap();
+        std::fs::create_dir_all(swapped.join("src")).unwrap();
+        std::fs::write(swapped.join("src").join("attacker_mod.ts"), "").unwrap();
+
+        let opened_root = Dir::open_ambient_dir(&project, cap_std::ambient_authority()).unwrap();
+        std::fs::rename(&project, &displaced).unwrap();
+        std::fs::rename(&swapped, &project).unwrap();
+
+        let names = read_base_url_top_level_names_from_handle(Some(&opened_root), &project, "src")
+            .expect("opened project handle should enumerate original baseUrl");
+        assert!(names.contains("original_mod"));
+        assert!(
+            !names.contains("attacker_mod"),
+            "alias discovery must stay pinned to the scanner's opened project handle"
         );
     }
 }
