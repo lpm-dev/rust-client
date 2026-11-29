@@ -284,9 +284,10 @@ impl DepGraph {
     }
 }
 
-/// Maximum number of node entries retained in memory for single-pass `lpm why`
-/// output (~4 MiB of `u32` IDs). Graphs whose `--all-paths` output exceeds this
-/// cap fall back to streaming so peak RSS stays O(depth).
+/// Maximum number of `u32` words (node IDs plus path-end offsets, ~4 MiB)
+/// retained in memory for single-pass `lpm why` output. Graphs whose
+/// `--all-paths` output exceeds this cap fall back to streaming so peak RSS
+/// stays O(depth).
 const MAX_COLLECTED_PATH_NODES: usize = 1_000_000;
 
 #[inline]
@@ -495,11 +496,12 @@ impl<'graph> WhyPlan<'graph> {
         self.walk_nodes(limit, WalkMode::Show, &mut scratch, show)
     }
 
-    /// Computes `WhySummary` and collects shown paths as compact `u32` node IDs
-    /// in a single traversal whenever total collected node entries stay within
-    /// `max_collected_nodes`. If the cap is exceeded (e.g. massive acyclic
-    /// `--all-paths`), drops the buffer and finishes counting in O(1) per
-    /// acyclic pair so peak memory remains O(depth).
+    /// Computes `WhySummary` and collects shown paths as compact `u32` words
+    /// (node IDs plus path-end offsets) in a single traversal whenever total
+    /// collected words stay within `max_collected_nodes`. If the cap is
+    /// exceeded (e.g. massive acyclic `--all-paths`), drops the buffer and
+    /// finishes counting in O(1) per acyclic pair so peak memory remains
+    /// O(depth).
     fn collect_summary_and_paths(
         &self,
         limit: Option<usize>,
@@ -650,7 +652,10 @@ impl<'graph> WhyPlan<'graph> {
                                 found = 1;
                                 if let Some(buf) = collected.as_mut() {
                                     let path = scratch.shortest_path(root, target);
-                                    if buf.nodes.len().saturating_add(path.len())
+                                    if buf
+                                        .word_count()
+                                        .saturating_add(path.len())
+                                        .saturating_add(1)
                                         <= max_collected_nodes
                                     {
                                         buf.push(&path);
@@ -1378,6 +1383,7 @@ pub fn prune_to_depth(graph: &mut DepGraph, max_depth: usize) {
         }
 
         while let Some((idx, bfs_depth)) = queue.pop_front() {
+            vals[idx].depth = bfs_depth;
             let next_depth = bfs_depth + 1;
             if next_depth >= max_depth {
                 continue;
@@ -1465,6 +1471,12 @@ fn recompute_depths(nodes: &mut HashMap<String, DepNode>, roots: &[String]) {
 /// root nodes so `total_packages` is the user-meaningful count.
 pub fn recompute_stats(graph: &mut DepGraph) {
     recompute_depths(&mut graph.nodes, &graph.roots);
+    recompute_stats_with_fresh_depths(graph);
+}
+
+/// Recompute graph stats when node depths have already been computed by an
+/// immediately preceding BFS pass, avoiding a redundant `HashMap` rebuild.
+pub(crate) fn recompute_stats_with_fresh_depths(graph: &mut DepGraph) {
     let lpm_count = graph
         .nodes
         .values()
@@ -5634,6 +5646,31 @@ mod tests {
         assert_eq!(
             scratch.expanded_edges, 0,
             "exact DP word budget must abort before expanding any DFS edges"
+        );
+    }
+
+    #[test]
+    fn why_plan_out_of_budget_shortest_path_enforces_exact_word_count_cap() {
+        // Cycle a <-> b -> target with zero cyclic search budget forces the
+        // out-of-budget shortest-path fallback (app -> a -> b -> target = 4 nodes + 1 end word = 5 words).
+        let packages = vec![
+            package("a", &["b@1.0.0"]),
+            package("b", &["a@1.0.0", "target@1.0.0"]),
+            package("target", &[]),
+        ];
+        let direct = HashSet::from(["a".to_string()]);
+        let graph = DepGraph::from_lockfile(&packages, &direct, "app@1.0.0");
+
+        let plan = graph.why_plan("target").with_cyclic_search_budget(0);
+        let mut scratch = WalkScratch::new(plan.node_count(), plan.targets.len());
+        // Cap = 4 fits 4 nodes alone, but NOT 4 nodes + 1 end offset word (= 5 words).
+        let (summary, collected) =
+            plan.collect_summary_and_paths_with_scratch(None, 4, &mut scratch);
+        assert!(summary.search_stopped);
+        assert_eq!(summary.shown, 1);
+        assert!(
+            collected.is_none(),
+            "out-of-budget shortest-path fallback must account for both node IDs and path-end word"
         );
     }
 }

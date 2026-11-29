@@ -107,6 +107,7 @@ pub async fn run(
 
     let mut graph = build_graph(&lockfile, &direct_deps, &root_name, pkg_json.is_some())?;
     let mut mutated = false;
+    let mut depths_dirty = false;
 
     // When filtering by --prod or --dev, prune transitive deps that are no longer reachable
     if prod_only || dev_only {
@@ -126,6 +127,7 @@ pub async fn run(
             Ok(Some(key)) => {
                 restrict_to_subtree_nodes(&mut graph, &key);
                 mutated = true;
+                depths_dirty = false;
             }
             Ok(None) => {
                 return Err(LpmError::Script(format!(
@@ -145,6 +147,7 @@ pub async fn run(
     if let Some(f) = filter {
         graph_render::filter_graph(&mut graph, f);
         mutated = true;
+        depths_dirty = true;
     }
 
     // Apply --depth at the graph level so every renderer (tree, dot,
@@ -154,12 +157,17 @@ pub async fn run(
     if let Some(max) = max_depth {
         graph_render::prune_to_depth(&mut graph, max);
         mutated = true;
+        depths_dirty = false;
     }
 
     // Recompute depths, duplicates, and summary stats at most once after all
     // graph mutations (`--why` never reads `graph.stats`).
     if mutated && why.is_none() {
-        graph_render::recompute_stats(&mut graph);
+        if depths_dirty {
+            graph_render::recompute_stats(&mut graph);
+        } else {
+            graph_render::recompute_stats_with_fresh_depths(&mut graph);
+        }
     }
 
     // load the persisted override apply trace
@@ -446,18 +454,20 @@ fn restrict_to_subtree_nodes(graph: &mut DepGraph, subtree_root: &str) {
             .map(|(i, k)| (k.as_str(), i))
             .collect();
         let mut keep = vec![false; keys.len()];
-        let mut queue: VecDeque<usize> = VecDeque::new();
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
         if let Some(&root_idx) = idx_by_key.get(subtree_root) {
             keep[root_idx] = true;
-            queue.push_back(root_idx);
+            queue.push_back((root_idx, 0));
         }
-        while let Some(idx) = queue.pop_front() {
+        while let Some((idx, depth)) = queue.pop_front() {
+            vals[idx].depth = depth;
+            let next_depth = depth + 1;
             for dep_key in &vals[idx].dependencies {
                 if let Some(&dep_idx) = idx_by_key.get(dep_key.as_str())
                     && !keep[dep_idx]
                 {
                     keep[dep_idx] = true;
-                    queue.push_back(dep_idx);
+                    queue.push_back((dep_idx, next_depth));
                 }
             }
         }
@@ -504,22 +514,24 @@ fn prune_unreachable_nodes(graph: &mut DepGraph) {
             .map(|(i, k)| (k.as_str(), i))
             .collect();
         let mut keep = vec![false; keys.len()];
-        let mut queue: VecDeque<usize> = VecDeque::with_capacity(graph.roots.len());
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(graph.roots.len());
         for root_key in &graph.roots {
             if let Some(&root_idx) = idx_by_key.get(root_key.as_str())
                 && !keep[root_idx]
             {
                 keep[root_idx] = true;
-                queue.push_back(root_idx);
+                queue.push_back((root_idx, 0));
             }
         }
-        while let Some(idx) = queue.pop_front() {
+        while let Some((idx, depth)) = queue.pop_front() {
+            vals[idx].depth = depth;
+            let next_depth = depth + 1;
             for dep_key in &vals[idx].dependencies {
                 if let Some(&dep_idx) = idx_by_key.get(dep_key.as_str())
                     && !keep[dep_idx]
                 {
                     keep[dep_idx] = true;
-                    queue.push_back(dep_idx);
+                    queue.push_back((dep_idx, next_depth));
                 }
             }
         }

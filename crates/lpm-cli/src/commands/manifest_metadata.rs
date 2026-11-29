@@ -1164,17 +1164,25 @@ impl<'a> SlotResolver<'a> {
         // Verify every intermediate and final component under `canonical_root`
         // is a real directory (not a symlink or junction); otherwise fall back
         // to `canonicalize()` so ancestor walks inspect the real target tree.
+        // Only cache shared intermediate components; unique leaf package dirs
+        // are already memoized by `slot_cache`.
         let mut probe =
             PathBuf::with_capacity(canonical_root.as_os_str().len() + rel.as_os_str().len() + 1);
         probe.push(canonical_root);
+        let mut components = rel.components().peekable();
         let mut saw_component = false;
-        for component in rel.components() {
+        while let Some(component) = components.next() {
             let Component::Normal(segment) = component else {
                 return None;
             };
             probe.push(segment);
             saw_component = true;
-            if !self.is_real_directory(&probe) {
+            let is_real = if components.peek().is_some() {
+                self.is_real_directory(&probe)
+            } else {
+                std::fs::symlink_metadata(&probe).is_ok_and(|m| m.is_dir() && !m.is_symlink())
+            };
+            if !is_real {
                 return None;
             }
         }

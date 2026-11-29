@@ -531,6 +531,7 @@ fn flush_pending_files(state: &mut SourceScanState<'_>) -> io::Result<()> {
         && batch.len() >= SOURCE_SCAN_PARALLEL_THRESHOLD
         && let Some(pool) = source_scan_pool()
     {
+        let any_oversized = std::sync::atomic::AtomicBool::new(false);
         let results: Vec<io::Result<ParsedSourceFile>> = pool.install(|| {
             batch
                 .into_par_iter()
@@ -545,13 +546,23 @@ fn flush_pending_files(state: &mut SourceScanState<'_>) -> io::Result<()> {
                             &mut allocator,
                         );
                         if allocator.capacity() > MAX_RETAINED_WORKER_ALLOCATOR_BYTES {
-                            *allocator = Allocator::default();
+                            any_oversized.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         res
                     })
                 })
                 .collect()
         });
+        if any_oversized.load(std::sync::atomic::Ordering::Relaxed) {
+            pool.broadcast(|_| {
+                WORKER_PARSER_ALLOCATOR.with(|cell| {
+                    let mut allocator = cell.borrow_mut();
+                    if allocator.capacity() > MAX_RETAINED_WORKER_ALLOCATOR_BYTES {
+                        *allocator = Allocator::default();
+                    }
+                });
+            });
+        }
         for result in results {
             absorb_parsed_file(result?, state)?;
         }
@@ -845,12 +856,12 @@ fn filter_external_specifier<'a>(
 
 /// Fast byte-level pre-scan before walking the full OXC AST for `require(...)`,
 /// `import(...)`, `import x = require(...)`, or TS `import("...").T`.
-/// Conservatively returns `true` whenever `require` appears as an identifier
-/// token (covering TS casts/non-null assertions such as `require!(...)` or
-/// `(require as any)(...)`), when `import` could be followed by `(` or an
-/// Annex B HTML comment, or when a `\u` identifier escape appears in source.
+/// Conservatively returns `true` whenever a non-member `require` identifier is
+/// followed by call/TS/comment syntax (`(`, `!`, `<`, `?`, `)`, `-`, `as`,
+/// `satisfies`), when `import` could be followed by `(` or an Annex B HTML
+/// comment, or when a `\u` identifier escape appears in source.
 fn needs_runtime_import_ast_walk(bytes: &[u8]) -> bool {
-    contains_identifier_token(bytes, b"require")
+    contains_require_call_candidate(bytes)
         || contains_keyword_before_any(bytes, b"import", b"(<-")
         || memchr::memmem::find(bytes, b"\\u").is_some()
 }
@@ -860,8 +871,23 @@ fn is_ascii_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
-fn contains_identifier_token(bytes: &[u8], keyword: &[u8]) -> bool {
-    for pos in memchr::memmem::find_iter(bytes, keyword) {
+#[inline]
+fn is_ascii_js_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+}
+
+#[inline]
+fn starts_with_keyword(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
+    let end = pos + kw.len();
+    bytes.get(pos..end) == Some(kw)
+        && bytes
+            .get(end)
+            .is_none_or(|&next| next < 0x80 && !is_ascii_ident_byte(next))
+}
+
+fn contains_require_call_candidate(bytes: &[u8]) -> bool {
+    const KEYWORD: &[u8] = b"require";
+    for pos in memchr::memmem::find_iter(bytes, KEYWORD) {
         if pos > 0 {
             let prev = bytes[pos - 1];
             if prev >= 0x80 {
@@ -870,8 +896,22 @@ fn contains_identifier_token(bytes: &[u8], keyword: &[u8]) -> bool {
             if is_ascii_ident_byte(prev) {
                 continue;
             }
+            // Skip member accesses (`obj.require(...)`), falling back
+            // conservatively on non-ASCII bytes before whitespace.
+            let mut back = pos;
+            while back > 0 && is_ascii_js_whitespace(bytes[back - 1]) {
+                back -= 1;
+            }
+            if back > 0 {
+                if bytes[back - 1] >= 0x80 {
+                    return true;
+                }
+                if bytes[back - 1] == b'.' {
+                    continue;
+                }
+            }
         }
-        let end = pos + keyword.len();
+        let end = pos + KEYWORD.len();
         if end < bytes.len() {
             let next = bytes[end];
             if next >= 0x80 {
@@ -881,7 +921,54 @@ fn contains_identifier_token(bytes: &[u8], keyword: &[u8]) -> bool {
                 continue;
             }
         }
-        return true;
+        let mut i = end;
+        loop {
+            if i >= bytes.len() {
+                break;
+            }
+            let b = bytes[i];
+            if b >= 0x80 {
+                return true;
+            }
+            if is_ascii_js_whitespace(b) {
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'/' => {
+                        i += 2;
+                        while i < bytes.len() {
+                            let c = bytes[i];
+                            if c >= 0x80 {
+                                return true;
+                            }
+                            i += 1;
+                            if c == b'\n' || c == b'\r' {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    b'*' => {
+                        i += 2;
+                        let Some(close) = memchr::memmem::find(&bytes[i..], b"*/") else {
+                            return true;
+                        };
+                        i += close + 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(b, b'(' | b'!' | b'<' | b'?' | b')' | b'-')
+                || starts_with_keyword(bytes, i, b"as")
+                || starts_with_keyword(bytes, i, b"satisfies")
+            {
+                return true;
+            }
+            break;
+        }
     }
     false
 }
@@ -1178,15 +1265,30 @@ fn read_base_url_top_level_names(
     project_dir: &Path,
     base_url_root: &Path,
 ) -> Option<HashSet<String>> {
+    read_base_url_top_level_names_with_hook(project_dir, base_url_root, || {})
+}
+
+fn read_base_url_top_level_names_with_hook(
+    project_dir: &Path,
+    base_url_root: &Path,
+    after_validation: impl FnOnce(),
+) -> Option<HashSet<String>> {
     // Only eagerly enumerate `baseUrl` when it resolves inside the project
     // directory and stays within the entry cap; otherwise fall back to lazy
-    // per-specifier stat probing.
+    // per-specifier stat probing. Traverse from an open project directory handle
+    // without following symlinks so a concurrent directory swap cannot escape.
     let canonical_project = project_dir.canonicalize().ok()?;
     let canonical_base = base_url_root.canonicalize().ok()?;
-    if !canonical_base.starts_with(&canonical_project) {
-        return None;
+    let rel = canonical_base.strip_prefix(&canonical_project).ok()?;
+    let mut dir = Dir::open_ambient_dir(&canonical_project, cap_std::ambient_authority()).ok()?;
+    after_validation();
+    for component in rel.components() {
+        let std::path::Component::Normal(segment) = component else {
+            return None;
+        };
+        dir = dir.open_dir_nofollow(segment).ok()?;
     }
-    let entries = std::fs::read_dir(&canonical_base).ok()?;
+    let entries = dir.entries().ok()?;
     let mut names = HashSet::new();
     let mut entry_count = 0usize;
     for entry in entries {
@@ -2970,5 +3072,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn runtime_import_prescan_skips_prose_and_member_access_require() {
+        assert!(
+            !needs_runtime_import_ast_walk(
+                b"// We require a valid config here\nexport const x = obj.require('foo');\n"
+            ),
+            "prose comments and member-property `obj.require` should not trigger full AST walks"
+        );
+        assert!(needs_runtime_import_ast_walk(
+            b"const x = (require satisfies Loader)('foo');\n"
+        ));
+        assert!(needs_runtime_import_ast_walk(
+            b"const x = require?.('foo');\n"
+        ));
+        assert!(needs_runtime_import_ast_walk(
+            b"const x = require<any>('foo');\n"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn base_url_top_level_cache_refuses_symlink_swap_between_validation_and_enumeration() {
+        use std::os::unix::fs::symlink;
+
+        let outer = tempfile::tempdir().unwrap();
+        let project = outer.path().join("project");
+        let base_dir = project.join("src");
+        let outside = outer.path().join("outside");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(base_dir.join("inside.ts"), "").unwrap();
+        std::fs::write(outside.join("leaked_secret.ts"), "").unwrap();
+
+        let names = read_base_url_top_level_names_with_hook(&project, &base_dir, || {
+            std::fs::remove_dir_all(&base_dir).unwrap();
+            symlink(&outside, &base_dir).unwrap();
+        });
+        assert!(
+            names.is_none(),
+            "directory replaced by an external symlink after validation must not be enumerated, got {names:?}"
+        );
     }
 }

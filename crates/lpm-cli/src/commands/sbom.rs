@@ -31,7 +31,7 @@ use std::time::Instant;
 const CYCLONEDX_SPEC_VERSION: &str = "1.7";
 const SPDX_SPEC_VERSION: &str = "SPDX-2.3";
 const SBOM_SCHEMA_VERSION: u32 = 1;
-const PACKUMENT_ENRICHMENT_CONCURRENCY: usize = 12;
+const PACKUMENT_ENRICHMENT_CONCURRENCY: usize = 24;
 const PROVENANCE_ENRICHMENT_CONCURRENCY: usize = 12;
 const PROVENANCE_CACHE_PARALLEL_THRESHOLD: usize = 16;
 const PROVENANCE_CACHE_MAX_WORKERS: usize = 4;
@@ -398,25 +398,28 @@ async fn fetch_registry_and_provenance(
     LpmError,
 > {
     let mut grouped: BTreeMap<(String, String), Vec<NeededRegistryEntry>> = BTreeMap::new();
+    let mut seen_keys = std::collections::HashSet::with_capacity(packages.len());
     for package in packages {
         let Some(source_url) = locked_registry_source(package) else {
             continue;
         };
         let key = package_artifact_key(package);
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
         let url = if package.name.starts_with("@lpm.dev/") {
             client.base_url().to_string()
         } else {
             source_url
         };
-        let entries = grouped.entry((url, package.name.clone())).or_default();
-        if entries.iter().any(|existing| existing.key == key) {
-            continue;
-        }
-        entries.push(NeededRegistryEntry {
-            key,
-            version: package.version.clone(),
-            integrity: package.integrity.clone(),
-        });
+        grouped
+            .entry((url, package.name.clone()))
+            .or_default()
+            .push(NeededRegistryEntry {
+                key,
+                version: package.version.clone(),
+                integrity: package.integrity.clone(),
+            });
     }
     if grouped.is_empty() {
         return Ok((BTreeMap::new(), BTreeMap::new()));
@@ -442,8 +445,8 @@ async fn fetch_registry_and_provenance(
 
     struct ProvenanceJob {
         key: String,
-        url: String,
-        name: String,
+        url: Arc<str>,
+        name: Arc<str>,
         version: String,
         integrity: Option<String>,
         attestation_ref: Option<lpm_registry::AttestationRef>,
@@ -455,7 +458,8 @@ async fn fetch_registry_and_provenance(
 
     // Stage 1: bounded packument fetches (`PACKUMENT_ENRICHMENT_CONCURRENCY`).
     // Each slot projects only the locked versions, drops the full packument,
-    // enqueues provenance jobs onto Stage 2, and immediately releases its slot.
+    // and enqueues compact provenance jobs onto Stage 2 under bounded
+    // backpressure (`PROVENANCE_ENRICHMENT_CONCURRENCY * 4`).
     let stage1 = async move {
         let task_count = grouped.len();
         let results = stream::iter(grouped.into_iter().enumerate().map(
@@ -497,6 +501,8 @@ async fn fetch_registry_and_provenance(
                                 })?
                         };
 
+                        let shared_url: Arc<str> = Arc::from(url.as_str());
+                        let shared_name: Arc<str> = Arc::from(name.as_str());
                         let mut manifests = Vec::with_capacity(needed.len());
                         let mut jobs = Vec::with_capacity(if has_provenance_ctx {
                             needed.len()
@@ -518,8 +524,8 @@ async fn fetch_registry_and_provenance(
                                     .and_then(|dist| dist.attestations.clone());
                                 jobs.push(ProvenanceJob {
                                     key: entry.key.clone(),
-                                    url: url.clone(),
-                                    name: name.clone(),
+                                    url: Arc::clone(&shared_url),
+                                    name: Arc::clone(&shared_name),
                                     version: entry.version,
                                     integrity: entry.integrity,
                                     attestation_ref,
@@ -1973,32 +1979,22 @@ mod tests {
     #[tokio::test]
     async fn fetch_registry_and_provenance_caps_global_attestation_concurrency() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use wiremock::matchers::{method, path_regex};
-        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
 
-        struct CountingResponder {
-            in_flight: Arc<AtomicUsize>,
-            peak: Arc<AtomicUsize>,
-        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
 
-        impl Respond for CountingResponder {
-            fn respond(&self, _request: &Request) -> ResponseTemplate {
-                let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                self.peak.fetch_max(current, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                self.in_flight.fetch_sub(1, Ordering::SeqCst);
-                ResponseTemplate::new(404)
-            }
-        }
+        let packument_in_flight = Arc::new(AtomicUsize::new(0));
+        let packument_peak = Arc::new(AtomicUsize::new(0));
+        let attestation_in_flight = Arc::new(AtomicUsize::new(0));
+        let attestation_peak = Arc::new(AtomicUsize::new(0));
 
-        let server = MockServer::start().await;
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-
-        // Serve packuments with attestation URLs pointing back at the mock server.
         let mut packages = Vec::new();
-        let source = format!("registry+{}", server.uri());
-        for pkg_idx in 0..16 {
+        let mut packument_bodies = HashMap::new();
+        let source = format!("registry+{base_url}");
+        for pkg_idx in 0..30 {
             let name = format!("pkg-{pkg_idx:02}");
             let mut versions = serde_json::Map::new();
             for ver_idx in 1..=2 {
@@ -2011,7 +2007,7 @@ mod tests {
                         "license": "MIT",
                         "dist": {
                             "attestations": {
-                                "url": format!("{}/attestations/{name}@{version}", server.uri())
+                                "url": format!("{base_url}/attestations/{name}@{version}")
                             }
                         }
                     }),
@@ -2019,40 +2015,98 @@ mod tests {
                 packages.push(LockedPackage {
                     name: name.clone(),
                     version,
+                    integrity: Some(
+                        "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                            .to_string(),
+                    ),
                     source: Some(source.clone()),
                     ..Default::default()
                 });
             }
-            Mock::given(method("GET"))
-                .and(wiremock::matchers::path(format!("/{name}")))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "name": name,
-                    "versions": versions
-                })))
-                .mount(&server)
-                .await;
+            packument_bodies.insert(
+                format!("/{name}"),
+                serde_json::to_vec(&json!({ "name": name, "versions": versions })).unwrap(),
+            );
         }
+        let packument_bodies = Arc::new(packument_bodies);
 
-        Mock::given(method("GET"))
-            .and(path_regex("^/attestations/.*$"))
-            .respond_with(CountingResponder {
-                in_flight: Arc::clone(&in_flight),
-                peak: Arc::clone(&peak),
-            })
-            .mount(&server)
-            .await;
+        let srv_pack_in_flight = Arc::clone(&packument_in_flight);
+        let srv_pack_peak = Arc::clone(&packument_peak);
+        let srv_att_in_flight = Arc::clone(&attestation_in_flight);
+        let srv_att_peak = Arc::clone(&attestation_peak);
+        let srv_bodies = Arc::clone(&packument_bodies);
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let pack_in_flight = Arc::clone(&srv_pack_in_flight);
+                let pack_peak = Arc::clone(&srv_pack_peak);
+                let att_in_flight = Arc::clone(&srv_att_in_flight);
+                let att_peak = Arc::clone(&srv_att_peak);
+                let bodies = Arc::clone(&srv_bodies);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if let Some(body) = bodies.get(path) {
+                        let current = pack_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        pack_peak.fetch_max(current, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        pack_in_flight.fetch_sub(1, Ordering::SeqCst);
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    } else {
+                        let current = att_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        att_peak.fetch_max(current, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                        att_in_flight.fetch_sub(1, Ordering::SeqCst);
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
 
         let dir = tempfile::tempdir().unwrap();
         let client = RegistryClient::new();
         let (manifests, _prov) = fetch_registry_and_provenance(&client, dir.path(), &packages)
             .await
             .unwrap();
-        assert_eq!(manifests.len(), 32);
+        server_task.abort();
+        assert_eq!(manifests.len(), 60);
         assert!(
-            peak.load(Ordering::SeqCst) <= PROVENANCE_ENRICHMENT_CONCURRENCY,
-            "peak concurrent attestation fetches ({}) exceeded cap ({})",
-            peak.load(Ordering::SeqCst),
+            packument_peak.load(Ordering::SeqCst) <= PACKUMENT_ENRICHMENT_CONCURRENCY,
+            "peak concurrent packument fetches ({}) exceeded cap ({})",
+            packument_peak.load(Ordering::SeqCst),
+            PACKUMENT_ENRICHMENT_CONCURRENCY
+        );
+        assert!(
+            packument_peak.load(Ordering::SeqCst) > PROVENANCE_ENRICHMENT_CONCURRENCY,
+            "packument enrichment concurrency ({}) should exceed provenance cap ({})",
+            packument_peak.load(Ordering::SeqCst),
             PROVENANCE_ENRICHMENT_CONCURRENCY
+        );
+        assert!(
+            attestation_peak.load(Ordering::SeqCst) <= PROVENANCE_ENRICHMENT_CONCURRENCY,
+            "peak concurrent attestation fetches ({}) exceeded cap ({})",
+            attestation_peak.load(Ordering::SeqCst),
+            PROVENANCE_ENRICHMENT_CONCURRENCY
+        );
+        assert!(
+            attestation_peak.load(Ordering::SeqCst) > 1,
+            "attestation fetches should run concurrently"
         );
     }
 }
