@@ -789,18 +789,27 @@ impl GitHubActionsClient {
                     uncertainty: MutationUncertainty::InFlightPossible,
                 })?;
             let response_status = response.status();
-            let retry_after_secs = if attempt == 0
-                && (response_status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                    || response_status == reqwest::StatusCode::FORBIDDEN)
-            {
-                response
+            if (response_status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || response_status == reqwest::StatusCode::FORBIDDEN)
+                && let Some(delay_secs) = response
                     .headers()
                     .get(RETRY_AFTER)
                     .and_then(|value| value.to_str().ok())
                     .and_then(|text| text.trim().parse::<u64>().ok())
-            } else {
-                None
-            };
+            {
+                drop(response);
+                if attempt == 0 && delay_secs <= GITHUB_MAX_RETRY_AFTER_SECS {
+                    tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                    continue;
+                }
+                return Err(GitHubMutationFailure {
+                    error: append_platform_error_context(
+                        github_api_error(operation, response_status, &[]),
+                        format!("GitHub requested Retry-After: {delay_secs}s"),
+                    ),
+                    uncertainty: MutationUncertainty::Definitive,
+                });
+            }
             let (status, body) =
                 read_platform_response(response)
                     .await
@@ -816,19 +825,6 @@ impl GitHubActionsClient {
                     })?;
             if status.is_success() {
                 return Ok(());
-            }
-            if let Some(delay_secs) = retry_after_secs {
-                if delay_secs <= GITHUB_MAX_RETRY_AFTER_SECS {
-                    tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-                    continue;
-                }
-                return Err(GitHubMutationFailure {
-                    error: append_platform_error_context(
-                        github_api_error(operation, status, &body),
-                        format!("GitHub requested Retry-After: {delay_secs}s"),
-                    ),
-                    uncertainty: MutationUncertainty::Definitive,
-                });
             }
             let uncertainty = if matches!(
                 status,
@@ -2449,5 +2445,126 @@ mod tests {
             "timed-out write absent from immediate listing must stay Untracked/Unknown, got {error:?}"
         );
         server.await.expect("raw GitHub server");
+    }
+
+    #[tokio::test]
+    async fn github_actions_over_budget_retry_after_rejects_promptly_without_reading_stalled_body()
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let srv_calls = Arc::clone(&post_calls);
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let calls = Arc::clone(&srv_calls);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST ") {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        // Send complete 429 headers with Retry-After: 60, then stall the body.
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 4096\r\n\r\n{\"partial\":",
+                            )
+                            .await;
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    }
+                });
+            }
+        });
+
+        let api_url = format!("http://{addr}");
+        let _env = crate::test_env::ScopedEnv::set([
+            (
+                "ACCEPTANCE_RUN_ID",
+                "github-retry-after-stalled-body".into(),
+            ),
+            ("LPM_ACCEPTANCE_GITHUB_API_BASE_URL", api_url.into()),
+        ]);
+        let client = GitHubActionsClient::new("github-token".into(), config(None)).expect("client");
+        let failure = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.create_variable("RATE_LIMITED", "v"),
+        )
+        .await
+        .expect("over-budget Retry-After must reject promptly from headers without awaiting stalled body")
+        .expect_err("over-budget Retry-After must fail");
+        server_task.abort();
+
+        assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            failure.error.to_string().contains("60"),
+            "error should include requested Retry-After delay: {}",
+            failure.error
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_503_absent_from_listing_settles_tracked_while_gateway_504_stays_untracked() {
+        for (status_code, expect_tracked) in [(503u16, true), (504u16, false)] {
+            let mut create_pending = true;
+            let (api_url, server) = spawn_raw_github_server(3, move |request_line| {
+                if request_line.starts_with("POST ")
+                    && request_line.contains("/actions/variables ")
+                    && create_pending
+                {
+                    create_pending = false;
+                    return RawResponse::Status(
+                        status_code,
+                        serde_json::json!({ "message": "upstream failure" }),
+                    );
+                }
+                if request_line.contains("/actions/variables?") {
+                    return RawResponse::Json(serde_json::json!({
+                        "total_count": 0,
+                        "variables": []
+                    }));
+                }
+                if request_line.contains("/repos/lpm-dev/example ") {
+                    return RawResponse::Json(repository_response(123, "lpm-dev/example"));
+                }
+                panic!("unexpected raw GitHub request: {request_line}");
+            })
+            .await;
+            let _env = crate::test_env::ScopedEnv::set([
+                (
+                    "ACCEPTANCE_RUN_ID",
+                    format!("github-status-{status_code}").into(),
+                ),
+                ("LPM_ACCEPTANCE_GITHUB_API_BASE_URL", api_url.into()),
+            ]);
+            let client =
+                GitHubActionsClient::new("github-token".into(), config(None)).expect("client");
+            let local = LocalPlatformValues {
+                readable: values(&[("PROBE_VAR", "val")]),
+                write_only: HashMap::new(),
+            };
+            let diff = PlatformDiff {
+                added: vec!["PROBE_VAR".into()],
+                ..PlatformDiff::default()
+            };
+
+            let error = client
+                .apply(&diff, &local, &PlatformState::default(), false)
+                .await
+                .expect_err("absent failed create must fail");
+
+            assert_eq!(
+                matches!(error, PlatformApplyError::Tracked { .. }),
+                expect_tracked,
+                "unexpected tracking classification for HTTP {status_code}: {error:?}"
+            );
+            server.await.expect("raw GitHub server");
+        }
     }
 }
