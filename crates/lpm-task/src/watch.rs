@@ -591,6 +591,11 @@ fn refresh_file_watch(
             parent = directory.parent();
         }
     }
+    // FSEvents caps the roots a process may watch, so obsolete roots go first:
+    // a refresh then fits whenever the new set does.
+    for root in roots.keys().filter(|root| !next_roots.contains_key(*root)) {
+        retire_file_watch(watcher, root)?;
+    }
     for (root, identity) in &next_roots {
         if identity.is_none() || roots.get(root) != Some(identity) {
             if roots.contains_key(root) {
@@ -602,9 +607,6 @@ fn refresh_file_watch(
         }
     }
     filter.replace(next_filter);
-    for root in roots.keys().filter(|root| !next_roots.contains_key(*root)) {
-        retire_file_watch(watcher, root)?;
-    }
     *roots = next_roots;
     Ok(())
 }
@@ -788,6 +790,75 @@ mod tests {
                 .1
                 .iter()
                 .all(|mode| *mode == RecursiveMode::NonRecursive)
+        );
+    }
+
+    /// Refuses a watch that would exceed `limit` active roots, as FSEvents does
+    /// past its root budget.
+    struct LimitedWatches {
+        active: HashSet<PathBuf>,
+        limit: usize,
+    }
+
+    impl Watcher for LimitedWatches {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            unreachable!("constructed directly")
+        }
+        fn watch(&mut self, path: &Path, _: RecursiveMode) -> notify::Result<()> {
+            if !self.active.contains(path) && self.active.len() == self.limit {
+                return Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
+            }
+            self.active.insert(path.to_path_buf());
+            Ok(())
+        }
+        fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            if self.active.remove(path) {
+                Ok(())
+            } else {
+                Err(notify::Error::new(notify::ErrorKind::WatchNotFound))
+            }
+        }
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    #[test]
+    fn file_watch_retires_obsolete_roots_before_adding_replacements() {
+        let project = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        let file = root.join("entry.cjs");
+        std::fs::write(&file, "").unwrap();
+        for directory in ["a", "b", "c", "d"] {
+            std::fs::create_dir(root.join(directory)).unwrap();
+        }
+        let filter = WatchFilterHandle::new(WatchFilter::for_file(&file).unwrap());
+        let mut watcher = LimitedWatches {
+            active: HashSet::new(),
+            limit: 3,
+        };
+        let mut roots = HashMap::new();
+        refresh_file_watch(
+            &file,
+            &mut watcher,
+            &mut roots,
+            &filter,
+            &[root.join("a/schema.json"), root.join("b/schema.json")],
+            Some(&root),
+        )
+        .unwrap();
+        refresh_file_watch(
+            &file,
+            &mut watcher,
+            &mut roots,
+            &filter,
+            &[root.join("c/schema.json"), root.join("d/schema.json")],
+            Some(&root),
+        )
+        .unwrap();
+        assert_eq!(
+            watcher.active,
+            HashSet::from([root.clone(), root.join("c"), root.join("d")])
         );
     }
 
@@ -1449,11 +1520,20 @@ mod tests {
         std::fs::create_dir(root.join("src")).unwrap();
         let input = root.join("src/input.txt");
         std::fs::write(&input, "initial").unwrap();
+        let probe = tempfile::tempdir().unwrap();
+        if Unreadable::create(probe.path().join("probe")).is_none() {
+            return;
+        }
         let mut _locked = None;
         assert_each_step_reruns(
             &root,
             vec![
-                Box::new(|| _locked = Unreadable::create(root.join("src/locked"))),
+                Box::new(|| {
+                    _locked = Some(
+                        Unreadable::create(root.join("src/locked"))
+                            .expect("a mode-000 directory is unreadable"),
+                    );
+                }),
                 Box::new(|| std::fs::write(&input, "changed").unwrap()),
             ],
         );
