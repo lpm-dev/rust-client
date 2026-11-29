@@ -79,17 +79,37 @@ struct ActionsVariableList {
     variables: Vec<ActionsVariable>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutationUncertainty {
+    /// Server returned a definitive rejection (4xx, or local validation failure).
+    Definitive,
+    /// Origin returned a complete 5xx response, so post-phase listing can settle
+    /// whether the mutation applied or failed.
+    ServerError,
+    /// Transport timeout, disconnect, truncated response, or gateway timeout
+    /// (502/504): the request may still commit on GitHub after our listing runs,
+    /// so absence from the listing stays `MutationOutcome::Unknown`.
+    InFlightPossible,
+}
+
+impl MutationUncertainty {
+    #[inline]
+    fn needs_reconciliation(self) -> bool {
+        !matches!(self, Self::Definitive)
+    }
+}
+
 #[derive(Debug)]
 struct GitHubMutationFailure {
     error: LpmError,
-    ambiguous: bool,
+    uncertainty: MutationUncertainty,
 }
 
 impl From<LpmError> for GitHubMutationFailure {
     fn from(error: LpmError) -> Self {
         Self {
             error,
-            ambiguous: false,
+            uncertainty: MutationUncertainty::Definitive,
         }
     }
 }
@@ -202,17 +222,13 @@ impl GitHubActionsClient {
                         applied,
                     )
                 })?;
-                added.push((key.as_str(), value.as_str()));
+                added.push((key.as_str(), Some(value.as_str())));
             }
             let outcomes = self
-                .apply_variable_phase(
-                    added.into_iter().map(|(key, value)| (key, Some(value))),
-                    MutationKind::Added,
-                    |key, value| async move {
-                        self.create_variable(key, value.expect("added variable value"))
-                            .await
-                    },
-                )
+                .apply_variable_phase(&added, MutationKind::Added, |key, value| async move {
+                    self.create_variable(key, value.expect("added variable value"))
+                        .await
+                })
                 .await;
             applied.apply_outcomes(outcomes)?;
         }
@@ -225,37 +241,36 @@ impl GitHubActionsClient {
                         applied,
                     )
                 })?;
-                changed.push((key.as_str(), value.as_str()));
+                changed.push((key.as_str(), Some(value.as_str())));
             }
             let outcomes = self
-                .apply_variable_phase(
-                    changed.into_iter().map(|(key, value)| (key, Some(value))),
-                    MutationKind::Updated,
-                    |key, value| async move {
-                        self.update_variable(key, value.expect("updated variable value"))
-                            .await
-                    },
-                )
+                .apply_variable_phase(&changed, MutationKind::Updated, |key, value| async move {
+                    self.update_variable(key, value.expect("updated variable value"))
+                        .await
+                })
                 .await;
             applied.apply_outcomes(outcomes)?;
         }
         if !encrypted_secrets.is_empty() {
-            let outcomes = self.apply_secret_upsert_phase(encrypted_secrets).await;
+            let outcomes = self.apply_secret_upsert_phase(&encrypted_secrets).await;
             applied.apply_outcomes(outcomes)?;
         }
         if !diff.removed.is_empty() {
+            let removed: Vec<(&str, Option<&str>)> = diff
+                .removed
+                .iter()
+                .map(|key| (key.as_str(), None))
+                .collect();
             let outcomes = self
-                .apply_variable_phase(
-                    diff.removed.iter().map(|key| (key.as_str(), None)),
-                    MutationKind::Removed,
-                    |key, _| async move { self.delete_variable(key).await },
-                )
+                .apply_variable_phase(&removed, MutationKind::Removed, |key, _| async move {
+                    self.delete_variable(key).await
+                })
                 .await;
             applied.apply_outcomes(outcomes)?;
         }
         if !diff.write_only_removed.is_empty() {
             let outcomes = self
-                .apply_secret_delete_phase(diff.write_only_removed.iter().map(String::as_str))
+                .apply_secret_delete_phase(&diff.write_only_removed)
                 .await;
             applied.apply_outcomes(outcomes)?;
         }
@@ -276,17 +291,16 @@ impl GitHubActionsClient {
         Ok(applied)
     }
 
-    async fn run_bounded_mutation_phase<Item, Fut>(
-        items: impl IntoIterator<Item = Item>,
-        mut start: impl FnMut(Item) -> Fut,
-    ) -> Vec<(usize, Item, Result<(), GitHubMutationFailure>)>
+    async fn run_bounded_mutation_phase<'a, Item, Fut>(
+        items: &'a [Item],
+        mut start: impl FnMut(&'a Item) -> Fut,
+    ) -> Vec<(usize, Result<(), GitHubMutationFailure>)>
     where
-        Item: Clone,
         Fut: std::future::Future<Output = Result<(), GitHubMutationFailure>>,
     {
-        let mut iter = items.into_iter().enumerate();
+        let mut iter = items.iter().enumerate();
         let mut in_flight = FuturesUnordered::new();
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(items.len());
         let mut definitive_failure = false;
 
         loop {
@@ -294,27 +308,30 @@ impl GitHubActionsClient {
                 let Some((idx, item)) = iter.next() else {
                     break;
                 };
-                let fut = start(item.clone());
-                in_flight.push(async move { (idx, item, fut.await) });
+                let fut = start(item);
+                in_flight.push(async move { (idx, fut.await) });
             }
-            let Some((idx, item, outcome)) = in_flight.next().await else {
+            let Some((idx, outcome)) = in_flight.next().await else {
                 break;
             };
-            if matches!(&outcome, Err(failure) if !failure.ambiguous) {
+            if matches!(
+                &outcome,
+                Err(failure) if !failure.uncertainty.needs_reconciliation()
+            ) {
                 // Stop scheduling new writes on the first definitive failure while
                 // draining any already-in-flight sibling so reconciliation runs
                 // against a quiescent remote collection.
                 definitive_failure = true;
             }
-            results.push((idx, item, outcome));
+            results.push((idx, outcome));
         }
-        results.sort_unstable_by_key(|(idx, _, _)| *idx);
+        results.sort_unstable_by_key(|(idx, _)| *idx);
         results
     }
 
     async fn apply_variable_phase<'a, Fut>(
         &self,
-        items: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+        items: &[(&'a str, Option<&'a str>)],
         kind: MutationKind,
         mut mutate: impl FnMut(&'a str, Option<&'a str>) -> Fut,
     ) -> Vec<MutationOutcome>
@@ -322,10 +339,10 @@ impl GitHubActionsClient {
         Fut: std::future::Future<Output = Result<(), GitHubMutationFailure>>,
     {
         let raw =
-            Self::run_bounded_mutation_phase(items, |(key, expected)| mutate(key, expected)).await;
-        let has_ambiguous = raw
-            .iter()
-            .any(|(_, _, outcome)| matches!(outcome, Err(failure) if failure.ambiguous));
+            Self::run_bounded_mutation_phase(items, |&(key, expected)| mutate(key, expected)).await;
+        let has_ambiguous = raw.iter().any(|(_, outcome)| {
+            matches!(outcome, Err(failure) if failure.uncertainty.needs_reconciliation())
+        });
         // Reconcile all ambiguous outcomes against one post-phase listing once
         // every in-flight sibling write has settled so pagination totals stay stable.
         let listed = if has_ambiguous {
@@ -335,55 +352,68 @@ impl GitHubActionsClient {
         };
 
         raw.into_iter()
-            .map(|(_, (name, expected_value), outcome)| match outcome {
-                Ok(()) => MutationOutcome::Applied(kind),
-                Err(failure) if !failure.ambiguous => MutationOutcome::Failed {
-                    error: failure.error,
-                    committed: None,
-                },
-                Err(failure) => match listed.as_ref().expect("ambiguous phase queried list") {
-                    Ok(variables) => {
-                        let applied = match expected_value {
-                            Some(value) => variables
-                                .get(name)
-                                .is_some_and(|variable| variable.value == value),
-                            None => !variables.contains_key(name),
-                        };
-                        if applied {
-                            MutationOutcome::Applied(kind)
-                        } else {
-                            MutationOutcome::Failed {
-                                error: failure.error,
-                                committed: None,
-                            }
+            .map(|(idx, outcome)| {
+                let (name, expected_value) = items[idx];
+                match outcome {
+                    Ok(()) => MutationOutcome::Applied(kind),
+                    Err(failure) if !failure.uncertainty.needs_reconciliation() => {
+                        MutationOutcome::Failed {
+                            error: failure.error,
+                            committed: None,
                         }
                     }
-                    Err(reconciliation_error) => {
-                        MutationOutcome::Unknown(append_platform_error_context(
-                            failure.error,
-                            format!(
-                                "GitHub Actions final-state reconciliation for {name} failed: {reconciliation_error}"
-                            ),
-                        ))
-                    }
-                },
+                    Err(failure) => match listed.as_ref().expect("ambiguous phase queried list") {
+                        Ok(variables) => {
+                            let applied = match expected_value {
+                                Some(value) => variables
+                                    .get(name)
+                                    .is_some_and(|variable| variable.value == value),
+                                None => !variables.contains_key(name),
+                            };
+                            if applied {
+                                MutationOutcome::Applied(kind)
+                            } else if failure.uncertainty == MutationUncertainty::InFlightPossible {
+                                MutationOutcome::Unknown(append_platform_error_context(
+                                    failure.error,
+                                    format!(
+                                        "GitHub Actions variable {name} was not visible yet after an interrupted request and may still commit"
+                                    ),
+                                ))
+                            } else {
+                                MutationOutcome::Failed {
+                                    error: failure.error,
+                                    committed: None,
+                                }
+                            }
+                        }
+                        Err(reconciliation_error) => {
+                            MutationOutcome::Unknown(append_platform_error_context(
+                                failure.error,
+                                format!(
+                                    "GitHub Actions final-state reconciliation for {name} failed: {reconciliation_error}"
+                                ),
+                            ))
+                        }
+                    },
+                }
             })
             .collect()
     }
 
     async fn apply_secret_upsert_phase(
         &self,
-        encrypted_secrets: Vec<(String, String, String, bool)>,
+        encrypted_secrets: &[(String, String, String, bool)],
     ) -> Vec<MutationOutcome> {
         let raw = Self::run_bounded_mutation_phase(
             encrypted_secrets,
             |(key, encrypted_value, key_id, _is_new)| async move {
-                self.upsert_secret(&key, &encrypted_value, &key_id).await
+                self.upsert_secret(key, encrypted_value, key_id).await
             },
         )
         .await;
-        let needs_secret_list = raw.iter().any(|(_, (_, _, _, is_new), outcome)| {
-            *is_new && matches!(outcome, Err(failure) if failure.ambiguous)
+        let needs_secret_list = raw.iter().any(|(idx, outcome)| {
+            encrypted_secrets[*idx].3
+                && matches!(outcome, Err(failure) if failure.uncertainty.needs_reconciliation())
         });
         let listed = if needs_secret_list {
             Some(self.list_secret_names().await)
@@ -392,7 +422,9 @@ impl GitHubActionsClient {
         };
 
         raw.into_iter()
-            .map(|(_, (name, _, _, is_new), outcome)| {
+            .map(|(idx, outcome)| {
+                let (name, _, _, is_new) = &encrypted_secrets[idx];
+                let is_new = *is_new;
                 let kind = if is_new {
                     MutationKind::Added
                 } else {
@@ -400,18 +432,91 @@ impl GitHubActionsClient {
                 };
                 match outcome {
                     Ok(()) => MutationOutcome::Applied(kind),
-                    Err(failure) if !failure.ambiguous => MutationOutcome::Failed {
-                        error: failure.error,
-                        committed: None,
-                    },
-                    Err(failure) if !is_new => MutationOutcome::Unknown(append_platform_error_context(
-                        failure.error,
-                        format!(
-                            "GitHub Actions secret {name} is write-only, so its final value cannot be reconciled"
+                    Err(failure) if !failure.uncertainty.needs_reconciliation() => {
+                        MutationOutcome::Failed {
+                            error: failure.error,
+                            committed: None,
+                        }
+                    }
+                    Err(failure) if !is_new => MutationOutcome::Unknown(
+                        append_platform_error_context(
+                            failure.error,
+                            format!(
+                                "GitHub Actions secret {name} is write-only, so its final value cannot be reconciled"
+                            ),
                         ),
-                    )),
-                    Err(failure) => match listed.as_ref().expect("ambiguous new secret queried list") {
-                        Ok(secrets) if secrets.contains(&name) => MutationOutcome::Applied(kind),
+                    ),
+                    Err(failure) => {
+                        match listed.as_ref().expect("ambiguous new secret queried list") {
+                            Ok(secrets) if secrets.contains(name.as_str()) => {
+                                MutationOutcome::Applied(kind)
+                            }
+                            Ok(_) if failure.uncertainty == MutationUncertainty::InFlightPossible => {
+                                MutationOutcome::Unknown(append_platform_error_context(
+                                    failure.error,
+                                    format!(
+                                        "GitHub Actions secret {name} was not visible yet after an interrupted request and may still commit"
+                                    ),
+                                ))
+                            }
+                            Ok(_) => MutationOutcome::Failed {
+                                error: failure.error,
+                                committed: None,
+                            },
+                            Err(reconciliation_error) => {
+                                MutationOutcome::Unknown(append_platform_error_context(
+                                    failure.error,
+                                    format!(
+                                        "GitHub Actions final-state reconciliation for secret {name} failed: {reconciliation_error}"
+                                    ),
+                                ))
+                            }
+                        }
+                    }
+                }
+            })
+            .collect()
+    }
+
+    async fn apply_secret_delete_phase(&self, keys: &[String]) -> Vec<MutationOutcome> {
+        let raw =
+            Self::run_bounded_mutation_phase(
+                keys,
+                |key| async move { self.delete_secret(key).await },
+            )
+            .await;
+        let has_ambiguous = raw.iter().any(|(_, outcome)| {
+            matches!(outcome, Err(failure) if failure.uncertainty.needs_reconciliation())
+        });
+        let listed = if has_ambiguous {
+            Some(self.list_secret_names().await)
+        } else {
+            None
+        };
+
+        raw.into_iter()
+            .map(|(idx, outcome)| {
+                let name = keys[idx].as_str();
+                match outcome {
+                    Ok(()) => MutationOutcome::Applied(MutationKind::Removed),
+                    Err(failure) if !failure.uncertainty.needs_reconciliation() => {
+                        MutationOutcome::Failed {
+                            error: failure.error,
+                            committed: None,
+                        }
+                    }
+                    Err(failure) => match listed.as_ref().expect("ambiguous delete queried list") {
+                        Ok(secrets) if !secrets.contains(name) => {
+                            MutationOutcome::Applied(MutationKind::Removed)
+                        }
+                        Ok(_) if failure.uncertainty == MutationUncertainty::InFlightPossible => {
+                            MutationOutcome::Unknown(append_platform_error_context(
+                                failure.error,
+                                format!(
+                                    "GitHub Actions secret {name} was still visible after an interrupted delete and may still complete"
+                                ),
+                            ))
+                        }
                         Ok(_) => MutationOutcome::Failed {
                             error: failure.error,
                             committed: None,
@@ -426,53 +531,6 @@ impl GitHubActionsClient {
                         }
                     },
                 }
-            })
-            .collect()
-    }
-
-    async fn apply_secret_delete_phase<'a>(
-        &self,
-        keys: impl IntoIterator<Item = &'a str>,
-    ) -> Vec<MutationOutcome> {
-        let raw =
-            Self::run_bounded_mutation_phase(
-                keys,
-                |key| async move { self.delete_secret(key).await },
-            )
-            .await;
-        let has_ambiguous = raw
-            .iter()
-            .any(|(_, _, outcome)| matches!(outcome, Err(failure) if failure.ambiguous));
-        let listed = if has_ambiguous {
-            Some(self.list_secret_names().await)
-        } else {
-            None
-        };
-
-        raw.into_iter()
-            .map(|(_, name, outcome)| match outcome {
-                Ok(()) => MutationOutcome::Applied(MutationKind::Removed),
-                Err(failure) if !failure.ambiguous => MutationOutcome::Failed {
-                    error: failure.error,
-                    committed: None,
-                },
-                Err(failure) => match listed.as_ref().expect("ambiguous delete queried list") {
-                    Ok(secrets) if !secrets.contains(name) => {
-                        MutationOutcome::Applied(MutationKind::Removed)
-                    }
-                    Ok(_) => MutationOutcome::Failed {
-                        error: failure.error,
-                        committed: None,
-                    },
-                    Err(reconciliation_error) => {
-                        MutationOutcome::Unknown(append_platform_error_context(
-                            failure.error,
-                            format!(
-                                "GitHub Actions final-state reconciliation for secret {name} failed: {reconciliation_error}"
-                            ),
-                        ))
-                    }
-                },
             })
             .collect()
     }
@@ -618,30 +676,27 @@ impl GitHubActionsClient {
 
     async fn create_variable(&self, name: &str, value: &str) -> Result<(), GitHubMutationFailure> {
         let url = self.variables_url()?;
-        self.send_mutation(
-            "variable create",
+        self.send_mutation("variable create", || {
             self.request(reqwest::Method::POST, &url)
-                .json(&serde_json::json!({ "name": name, "value": value })),
-        )
+                .json(&serde_json::json!({ "name": name, "value": value }))
+        })
         .await
     }
 
     async fn update_variable(&self, name: &str, value: &str) -> Result<(), GitHubMutationFailure> {
         let url = format!("{}/{}", self.variables_url()?, urlencoding::encode(name));
-        self.send_mutation(
-            "variable update",
+        self.send_mutation("variable update", || {
             self.request(reqwest::Method::PATCH, &url)
-                .json(&serde_json::json!({ "name": name, "value": value })),
-        )
+                .json(&serde_json::json!({ "name": name, "value": value }))
+        })
         .await
     }
 
     async fn delete_variable(&self, name: &str) -> Result<(), GitHubMutationFailure> {
         let url = format!("{}/{}", self.variables_url()?, urlencoding::encode(name));
-        self.send_mutation(
-            "variable delete",
-            self.request(reqwest::Method::DELETE, &url),
-        )
+        self.send_mutation("variable delete", || {
+            self.request(reqwest::Method::DELETE, &url)
+        })
         .await
     }
 
@@ -652,21 +707,22 @@ impl GitHubActionsClient {
         key_id: &str,
     ) -> Result<(), GitHubMutationFailure> {
         let url = format!("{}/{}", self.secrets_url()?, urlencoding::encode(name));
-        self.send_mutation(
-            "secret upsert",
+        self.send_mutation("secret upsert", || {
             self.request(reqwest::Method::PUT, &url)
                 .json(&serde_json::json!({
                     "encrypted_value": encrypted_value,
                     "key_id": key_id,
-                })),
-        )
+                }))
+        })
         .await
     }
 
     async fn delete_secret(&self, name: &str) -> Result<(), GitHubMutationFailure> {
         let url = format!("{}/{}", self.secrets_url()?, urlencoding::encode(name));
-        self.send_mutation("secret delete", self.request(reqwest::Method::DELETE, &url))
-            .await
+        self.send_mutation("secret delete", || {
+            self.request(reqwest::Method::DELETE, &url)
+        })
+        .await
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(
@@ -713,18 +769,16 @@ impl GitHubActionsClient {
     async fn send_mutation(
         &self,
         operation: &str,
-        request: reqwest::RequestBuilder,
+        mut build_request: impl FnMut() -> reqwest::RequestBuilder,
     ) -> Result<(), GitHubMutationFailure> {
-        let mut retry_request = request.try_clone();
-        let mut current = request;
         for attempt in 0..=1 {
             super::check_platform_sources(&self.source_check).map_err(|error| {
                 GitHubMutationFailure {
                     error,
-                    ambiguous: false,
+                    uncertainty: MutationUncertainty::Definitive,
                 }
             })?;
-            let response = current
+            let response = build_request()
                 .send()
                 .await
                 .map_err(|error| GitHubMutationFailure {
@@ -732,7 +786,7 @@ impl GitHubActionsClient {
                         "GitHub Actions {operation} failed: {}",
                         lpm_http::display_error(&error)
                     )),
-                    ambiguous: true,
+                    uncertainty: MutationUncertainty::InFlightPossible,
                 })?;
             let response_status = response.status();
             let retry_after_secs = if attempt == 0
@@ -752,25 +806,43 @@ impl GitHubActionsClient {
                     .await
                     .map_err(|error| GitHubMutationFailure {
                         error,
-                        ambiguous: response_status.is_success()
-                            || response_status.is_server_error(),
+                        uncertainty: if response_status.is_success()
+                            || response_status.is_server_error()
+                        {
+                            MutationUncertainty::InFlightPossible
+                        } else {
+                            MutationUncertainty::Definitive
+                        },
                     })?;
             if status.is_success() {
                 return Ok(());
             }
-            if let Some(delay_secs) = retry_after_secs
-                && let Some(cloned) = retry_request.take()
-            {
-                tokio::time::sleep(std::time::Duration::from_secs(
-                    delay_secs.min(GITHUB_MAX_RETRY_AFTER_SECS),
-                ))
-                .await;
-                current = cloned;
-                continue;
+            if let Some(delay_secs) = retry_after_secs {
+                if delay_secs <= GITHUB_MAX_RETRY_AFTER_SECS {
+                    tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                    continue;
+                }
+                return Err(GitHubMutationFailure {
+                    error: append_platform_error_context(
+                        github_api_error(operation, status, &body),
+                        format!("GitHub requested Retry-After: {delay_secs}s"),
+                    ),
+                    uncertainty: MutationUncertainty::Definitive,
+                });
             }
+            let uncertainty = if matches!(
+                status,
+                reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::GATEWAY_TIMEOUT
+            ) {
+                MutationUncertainty::InFlightPossible
+            } else if status.is_server_error() {
+                MutationUncertainty::ServerError
+            } else {
+                MutationUncertainty::Definitive
+            };
             return Err(GitHubMutationFailure {
                 error: github_api_error(operation, status, &body),
-                ambiguous: status.is_server_error(),
+                uncertainty,
             });
         }
         unreachable!("mutation retry loop returns on the final attempt")
@@ -2274,5 +2346,108 @@ mod tests {
             .await
             .expect("429 with retry-after should retry once and succeed");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn github_actions_mutation_does_not_retry_early_when_retry_after_exceeds_budget() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::{Request, Respond};
+
+        struct LongRetryAfterResponder {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Respond for LongRetryAfterResponder {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "60")
+                    .set_body_json(serde_json::json!({ "message": "secondary rate limit" }))
+            }
+        }
+
+        let server = MockServer::start().await;
+        let _env = acceptance_env(&server, "github-retry-after-exceeds-budget");
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/repos/lpm-dev/example/actions/variables"))
+            .respond_with(LongRetryAfterResponder {
+                calls: Arc::clone(&calls),
+            })
+            .mount(&server)
+            .await;
+
+        let client = GitHubActionsClient::new("github-token".into(), config(None)).expect("client");
+        let started = std::time::Instant::now();
+        let failure = client
+            .create_variable("FOO", "bar")
+            .await
+            .expect_err("429 with Retry-After > 5s must fail without retrying early");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "must fail immediately rather than sleeping and retrying early"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "must not resend mutation before Retry-After expires"
+        );
+        assert!(
+            failure.error.to_string().contains("60"),
+            "error should report requested Retry-After delay: {}",
+            failure.error
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_out_variable_create_stays_unknown_when_listing_runs_before_commit() {
+        let mut create_pending = true;
+        let (api_url, server) = spawn_raw_github_server(3, move |request_line| {
+            if request_line.starts_with("POST ")
+                && request_line.contains("/actions/variables ")
+                && create_pending
+            {
+                create_pending = false;
+                // Simulate transport timeout / drop before server finishes committing.
+                return RawResponse::Disconnect;
+            }
+            if request_line.contains("/actions/variables?") {
+                // Reconciliation GET runs before the delayed write commits on GitHub.
+                return RawResponse::Json(serde_json::json!({
+                    "total_count": 0,
+                    "variables": []
+                }));
+            }
+            if request_line.contains("/repos/lpm-dev/example ") {
+                return RawResponse::Json(repository_response(123, "lpm-dev/example"));
+            }
+            panic!("unexpected raw GitHub request: {request_line}");
+        })
+        .await;
+        let _env = crate::test_env::ScopedEnv::set([
+            ("ACCEPTANCE_RUN_ID", "github-timeout-late-commit".into()),
+            ("LPM_ACCEPTANCE_GITHUB_API_BASE_URL", api_url.into()),
+        ]);
+        let client = GitHubActionsClient::new("github-token".into(), config(None)).expect("client");
+        let local = LocalPlatformValues {
+            readable: values(&[("LATE_VAR", "val")]),
+            write_only: HashMap::new(),
+        };
+        let diff = PlatformDiff {
+            added: vec!["LATE_VAR".into()],
+            ..PlatformDiff::default()
+        };
+
+        let error = client
+            .apply(&diff, &local, &PlatformState::default(), false)
+            .await
+            .expect_err("timed-out create must fail");
+
+        assert!(
+            matches!(error, PlatformApplyError::Untracked(_)),
+            "timed-out write absent from immediate listing must stay Untracked/Unknown, got {error:?}"
+        );
+        server.await.expect("raw GitHub server");
     }
 }

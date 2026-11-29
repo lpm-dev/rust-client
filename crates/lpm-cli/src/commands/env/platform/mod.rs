@@ -2792,10 +2792,17 @@ pub(super) async fn vars_platform_pull(
         ));
     }
     let yes = args.iter().any(|arg| matches!(*arg, "--yes" | "-y"));
-    let manifest = super::sync_payload::CloudManifestSnapshot::read(project_dir)?;
+    let mut manifest = super::sync_payload::CloudManifestSnapshot::read(project_dir)?;
     let vault_id = match manifest.vault.vault_id().map_err(LpmError::Env)? {
         Some(vault_id) => vault_id.to_owned(),
-        None => lpm_vault::vault_id::get_or_create_vault_id(project_dir).map_err(LpmError::Env)?,
+        None => {
+            let created =
+                lpm_vault::vault_id::get_or_create_vault_id(project_dir).map_err(LpmError::Env)?;
+            // Re-read after creating a vault ID so principal validation binds to
+            // the new vault rather than matching an unbound local sync-state file.
+            manifest = super::sync_payload::CloudManifestSnapshot::read(project_dir)?;
+            created
+        }
     };
     super::links::ensure_folder_linked_to(project_dir, &vault_id, json_output)?;
     let expected_principal_id = Some(required_platform_principal_from_manifest(
@@ -2900,13 +2907,8 @@ pub(super) async fn vars_platform_pull(
             ..lpm_vault::history::SourceDetail::default()
         },
     );
-    if env_name == "default" {
-        lpm_vault::set(project_dir, &pairs, &source)
-            .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
-    } else {
-        lpm_vault::set_env(project_dir, env_name, &pairs, &source)
-            .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
-    }
+    lpm_vault::set_env_for_vault(project_dir, &vault_id, env_name, &pairs, &source)
+        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
     let audit = record_platform_audit_with_recovery(
         registry_client,
         serde_json::json!({
@@ -3903,5 +3905,301 @@ mod tests {
             "{connect_err}"
         );
         second.verify().await;
+    }
+
+    #[tokio::test]
+    async fn platform_pull_refuses_write_and_audit_when_lpm_json_switches_vault_during_fetch() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let home = tempfile::tempdir().expect("temp home");
+        let project = tempfile::tempdir().expect("temp project");
+        let registry_server = MockServer::start().await;
+        let github_server = MockServer::start().await;
+        let _env_guard = crate::test_env::ScopedEnv::update([
+            ("HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_HOME", Some(home.path().join(".lpm").into_os_string())),
+            ("LPM_TOKEN", None),
+            ("LPM_FORCE_FILE_VAULT", Some("1".into())),
+            ("LPM_FORCE_FILE_AUTH", Some("1".into())),
+            (
+                "ACCEPTANCE_RUN_ID",
+                Some("platform-pull-vault-switch".into()),
+            ),
+            (
+                "LPM_ACCEPTANCE_GITHUB_API_BASE_URL",
+                Some(github_server.uri().into()),
+            ),
+        ]);
+        lpm_auth::set_token(&registry_server.uri(), TEST_PLATFORM_AUTH_TOKEN).unwrap();
+        lpm_auth::set_refresh_token(&registry_server.uri(), "platform-pull-refresh-token").unwrap();
+        lpm_auth::set_session_access_token_expiry(&registry_server.uri(), "2030-01-01T00:00:00Z");
+
+        let vault_a = "11111111-1111-4111-8111-111111111111";
+        let vault_b = "22222222-2222-4222-8222-222222222222";
+        // Pre-link both vaults to `project` so vault B would be writable if lpm.json switches.
+        std::fs::write(
+            project.path().join("lpm.json"),
+            format!(r#"{{"name":"pull-switch","vault":"{vault_b}"}}"#),
+        )
+        .unwrap();
+        lpm_vault::set(
+            project.path(),
+            &[("EXISTING_B", "keep-b")],
+            &lpm_vault::history::Source::new(lpm_vault::history::Action::Set),
+        )
+        .unwrap();
+
+        std::fs::write(
+            project.path().join("lpm.json"),
+            format!(r#"{{"name":"pull-switch","vault":"{vault_a}"}}"#),
+        )
+        .unwrap();
+        lpm_vault::set(
+            project.path(),
+            &[("EXISTING_A", "keep-a")],
+            &lpm_vault::history::Source::new(lpm_vault::history::Action::Set),
+        )
+        .unwrap();
+        let sync_dir = project.path().join(".lpm");
+        std::fs::create_dir_all(&sync_dir).unwrap();
+        let canonical_registry = registry_server.uri();
+        std::fs::write(
+            sync_dir.join(lpm_vault::vault_id::SYNC_STATE_FILE),
+            serde_json::to_string(&serde_json::json!({
+                "vault": vault_a,
+                "sync": {
+                    "personalPlatformBindings": {
+                        canonical_registry.clone(): {
+                            "registryUrl": canonical_registry,
+                            "principalId": "user-a"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        struct SignedGitHubCredentialsResponse {
+            vault_id: String,
+        }
+        impl Respond for SignedGitHubCredentialsResponse {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let nonce = request
+                    .headers
+                    .get(TEST_PLATFORM_NONCE_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default();
+                let body = serde_json::to_string(&serde_json::json!({
+                    "requestNonce": nonce,
+                    "vaultId": self.vault_id,
+                    "platform": "github-actions",
+                    "scope": "personal",
+                    "principalId": "user-a",
+                    "organizationSlug": null,
+                    "connections": [{
+                        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                        "platform": "github-actions",
+                        "label": null,
+                        "token": "gh-test-token",
+                        "connectionConfig": {
+                            "repository": "lpm-dev/example",
+                            "repositoryId": "123"
+                        },
+                        "lastPushAt": null,
+                    }],
+                }))
+                .unwrap();
+                let (key_id, signature) =
+                    lpm_vault::signature::sign_response_for_test(200, body.as_bytes());
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "application/json")
+                    .insert_header(lpm_vault::signature::KEY_ID_HEADER, key_id.as_str())
+                    .insert_header(lpm_vault::signature::SIGNATURE_HEADER, signature.as_str())
+                    .set_body_string(body)
+            }
+        }
+
+        let audit_calls = Arc::new(AtomicUsize::new(0));
+        struct CountingAuditResponder {
+            calls: Arc<AtomicUsize>,
+        }
+        impl Respond for CountingAuditResponder {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200)
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/vault/platforms/credentials"))
+            .respond_with(SignedGitHubCredentialsResponse {
+                vault_id: vault_a.to_string(),
+            })
+            .mount(&registry_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/vault/platforms/audit"))
+            .respond_with(CountingAuditResponder {
+                calls: Arc::clone(&audit_calls),
+            })
+            .mount(&registry_server)
+            .await;
+
+        let lpm_json_path = project.path().join("lpm.json");
+        let vault_b_content = format!(r#"{{"name":"pull-switch","vault":"{vault_b}"}}"#);
+        struct SwitchVaultOnListResponder {
+            lpm_json_path: std::path::PathBuf,
+            vault_b_content: String,
+        }
+        impl Respond for SwitchVaultOnListResponder {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                // Switch lpm.json to vault B mid-pull while platform list runs.
+                std::fs::write(&self.lpm_json_path, &self.vault_b_content).unwrap();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total_count": 1,
+                    "variables": [{ "name": "PULLED_FROM_A", "value": "secret-from-a" }]
+                }))
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/repos/lpm-dev/example"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 123,
+                "full_name": "lpm-dev/example"
+            })))
+            .mount(&github_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/lpm-dev/example/actions/variables"))
+            .respond_with(SwitchVaultOnListResponder {
+                lpm_json_path,
+                vault_b_content,
+            })
+            .mount(&github_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/lpm-dev/example/actions/secrets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 0,
+                "secrets": []
+            })))
+            .mount(&github_server)
+            .await;
+
+        let session =
+            std::sync::Arc::new(lpm_auth::SessionManager::new(registry_server.uri(), None));
+        let client = lpm_registry::RegistryClient::new()
+            .with_base_url(registry_server.uri())
+            .with_session(session);
+
+        let err = vars_platform_pull(
+            &client,
+            &["--from", "github-actions", "--yes"],
+            project.path(),
+            true,
+        )
+        .await
+        .expect_err("switching lpm.json to vault B mid-pull must refuse the write");
+        assert!(
+            err.to_string().contains("changed"),
+            "unexpected error: {err}"
+        );
+        let vault_b_values = lpm_vault::try_get_all_env_for_vault_id(vault_b, "default").unwrap();
+        assert!(
+            !vault_b_values.contains_key("PULLED_FROM_A"),
+            "vault B must never receive values pulled for vault A"
+        );
+        assert_eq!(
+            audit_calls.load(Ordering::SeqCst),
+            0,
+            "failed pull must not emit a successful import audit"
+        );
+    }
+
+    #[tokio::test]
+    async fn platform_pull_without_existing_vault_does_not_inherit_unbound_sync_state_principal() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let home = tempfile::tempdir().expect("temp home");
+        let project = tempfile::tempdir().expect("temp project");
+        let registry_server = MockServer::start().await;
+        let _env_guard = crate::test_env::ScopedEnv::update([
+            ("HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_HOME", Some(home.path().join(".lpm").into_os_string())),
+            ("LPM_TOKEN", None),
+            ("LPM_FORCE_FILE_VAULT", Some("1".into())),
+            ("LPM_FORCE_FILE_AUTH", Some("1".into())),
+        ]);
+        lpm_auth::set_token(&registry_server.uri(), TEST_PLATFORM_AUTH_TOKEN).unwrap();
+        lpm_auth::set_refresh_token(&registry_server.uri(), "platform-pull-refresh-token").unwrap();
+        lpm_auth::set_session_access_token_expiry(&registry_server.uri(), "2030-01-01T00:00:00Z");
+        let credentials_calls = Arc::new(AtomicUsize::new(0));
+        struct CountingCredsResponder {
+            calls: Arc<AtomicUsize>,
+        }
+        impl Respond for CountingCredsResponder {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(404)
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/vault/platforms/credentials"))
+            .respond_with(CountingCredsResponder {
+                calls: Arc::clone(&credentials_calls),
+            })
+            .mount(&registry_server)
+            .await;
+
+        // lpm.json has NO vault field yet, while .lpm/env-sync.json has an unbound
+        // personalPlatformBindings record (vault omitted / null).
+        std::fs::write(project.path().join("lpm.json"), r#"{"name":"no-vault"}"#).unwrap();
+        let sync_dir = project.path().join(".lpm");
+        std::fs::create_dir_all(&sync_dir).unwrap();
+        let canonical_registry = registry_server.uri();
+        std::fs::write(
+            sync_dir.join(lpm_vault::vault_id::SYNC_STATE_FILE),
+            serde_json::to_string(&serde_json::json!({
+                "sync": {
+                    "personalPlatformBindings": {
+                        canonical_registry.clone(): {
+                            "registryUrl": canonical_registry,
+                            "principalId": "stale-unbound-user"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let session =
+            std::sync::Arc::new(lpm_auth::SessionManager::new(registry_server.uri(), None));
+        let client = lpm_registry::RegistryClient::new()
+            .with_base_url(registry_server.uri())
+            .with_session(session);
+
+        let err = vars_platform_pull(
+            &client,
+            &["--from", "github-actions", "--yes"],
+            project.path(),
+            true,
+        )
+        .await
+        .expect_err("pull without bound principal must fail");
+        assert!(
+            err.to_string()
+                .contains("no authenticated personal platform binding"),
+            "must reject unbound sync-state principal rather than calling credentials, got: {err}"
+        );
+        assert_eq!(
+            credentials_calls.load(Ordering::SeqCst),
+            0,
+            "unbound state file principal must never be forwarded to /api/vault/platforms/credentials"
+        );
     }
 }

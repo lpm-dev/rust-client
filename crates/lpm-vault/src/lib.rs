@@ -1108,6 +1108,24 @@ pub fn set_env(
     write_env(project_dir, &vault_id, env, pairs, source)
 }
 
+/// [`set_env`] bound to `expected_vault_id`, refused if `project_dir` has
+/// switched to a different vault since its values or credentials were fetched.
+pub fn set_env_for_vault(
+    project_dir: &Path,
+    expected_vault_id: &str,
+    env: &str,
+    pairs: &[(&str, &str)],
+    source: &history::Source,
+) -> Result<(), String> {
+    validate_explicit_vault_id(expected_vault_id)?;
+    reject_invalid_keys(pairs.iter().map(|(k, _)| *k))?;
+    let checked = CheckedValues {
+        vault_id: Some(expected_vault_id.to_owned()),
+    };
+    let vault_id = checked.vault_id(project_dir, "its values were fetched")?;
+    write_env(project_dir, &vault_id, env, pairs, source)
+}
+
 fn write_env(
     project_dir: &Path,
     vault_id: &str,

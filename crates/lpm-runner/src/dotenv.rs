@@ -877,12 +877,18 @@ impl DotenvFileCache {
     }
 
     fn verify_bound_project(&mut self, project_dir: &Path) -> Result<(), LpmError> {
+        let incoming_canonical = project_dir.canonicalize().map_err(|error| {
+            LpmError::EnvValidation(format!(
+                "could not resolve project directory '{}': {error}",
+                project_dir.display()
+            ))
+        })?;
         match self.bound_project_dir.as_deref() {
             None => {
                 self.bound_project_dir = Some(project_dir.to_path_buf());
+                self.project_root = Some(Ok(incoming_canonical));
                 Ok(())
             }
-            Some(bound) if bound == project_dir => Ok(()),
             Some(bound) => {
                 let bound_canonical = self
                     .project_root
@@ -896,12 +902,6 @@ impl DotenvFileCache {
                     })
                     .as_ref()
                     .map_err(|msg| LpmError::EnvValidation(msg.clone()))?;
-                let incoming_canonical = project_dir.canonicalize().map_err(|error| {
-                    LpmError::EnvValidation(format!(
-                        "could not resolve project directory '{}': {error}",
-                        project_dir.display()
-                    ))
-                })?;
                 if &incoming_canonical != bound_canonical {
                     return Err(LpmError::EnvValidation(format!(
                         "dotenv file cache bound to '{}' cannot be reused for '{}'",
@@ -2432,14 +2432,41 @@ mod tests {
             &mut cache,
         );
         assert!(
-            b_result.is_err()
-                || b_result
-                    .as_ref()
-                    .ok()
-                    .and_then(|vars| vars.get("SECRET"))
-                    .map(String::as_str)
-                    == Some("from_project_b"),
-            "reusing DotenvFileCache for a second project must never leak project A's secrets"
+            b_result.is_err(),
+            "reusing DotenvFileCache for a second project must return an error, got {b_result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotenv_file_cache_rejects_retargeted_project_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let outer = tempfile::tempdir().expect("create outer tempdir");
+        let project_a = outer.path().join("project_a");
+        let project_b = outer.path().join("project_b");
+        let link = outer.path().join("current_project");
+        fs::create_dir_all(&project_a).unwrap();
+        fs::create_dir_all(&project_b).unwrap();
+        fs::write(project_a.join(".env"), "SECRET=from_project_a\n").unwrap();
+        fs::write(project_b.join(".env"), "SECRET=from_project_b\n").unwrap();
+        symlink(&project_a, &link).unwrap();
+
+        let mut cache = DotenvFileCache::default();
+        let first = load_project_env_files_with_config_cached(&link, None, None, None, &mut cache)
+            .expect("first load through symlink to A");
+        assert_eq!(
+            first.get("SECRET").map(String::as_str),
+            Some("from_project_a")
+        );
+
+        fs::remove_file(&link).unwrap();
+        symlink(&project_b, &link).unwrap();
+
+        let second = load_project_env_files_with_config_cached(&link, None, None, None, &mut cache);
+        assert!(
+            second.is_err(),
+            "retargeting project symlink to B must invalidate cache binding, got {second:?}"
         );
     }
 }
