@@ -2,7 +2,9 @@
 yanked = "deny"
 unmaintained = "workspace"
 unsound = "all"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 5.x is updated to 5.1.0; the remaining 4.1.3 is transitive via crypto_box 0.9.1 (no stable 0.10 release yet) and is unaffected because lpm builds on stable Rust (1.99.1) and crypto_box only uses x-only scalar multiplication. Guarded by [bans].deny so no other crate can pull in curve25519-dalek <5.1.0." },
+]
 
 [licenses]
 allow = [
@@ -29,3 +31,7 @@ ignore = true
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"
+deny = [
+    { crate = "curve25519-dalek:>=5.0.0-0, <5.1.0", reason = "RUSTSEC-2026-0620: curve25519-dalek 5.0.0 is affected on stable Rust >=1.89; require >=5.1.0" },
+    { crate = "curve25519-dalek:<5.0.0-0", wrappers = ["crypto_box"], reason = "RUSTSEC-2026-0620: only crypto_box 0.9.1 (x-only ops on stable Rust) may depend on curve25519-dalek 4.x until crypto_box 0.10 ships" },
+]
