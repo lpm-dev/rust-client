@@ -53,9 +53,8 @@ pub(super) fn check_lockfile_state(lockfile: &DiagnosticLockfile) -> Vec<Check> 
 
 /// Fix: remove the obsolete `lpm.lockb` beside the project's `lpm.lock`.
 pub(super) fn fix_obsolete_binary_lockfile(project_dir: &Path) -> Result<(), String> {
-    let expected_lock_path = lpm_lockfile::Lockfile::read_for_project(project_dir)
-        .map_err(|_| "lpm.lock not found — cannot locate lpm.lockb".to_string())?
-        .path;
+    let expected_lock_path = lpm_lockfile::Lockfile::locate_for_project(project_dir)
+        .map_err(|_| "lpm.lock not found — cannot locate lpm.lockb".to_string())?;
     let lock_root = expected_lock_path.parent().ok_or_else(|| {
         format!(
             "cannot determine the project root for {}",
@@ -63,9 +62,8 @@ pub(super) fn fix_obsolete_binary_lockfile(project_dir: &Path) -> Result<(), Str
         )
     })?;
     lpm_common::with_exclusive_lock(lpm_common::project_install_lock(lock_root), || {
-        let lock_path = lpm_lockfile::Lockfile::read_for_project(project_dir)
-            .map_err(|error| lpm_common::LpmError::Script(format!("read lpm.lock failed: {error}")))?
-            .path;
+        let lock_path = lpm_lockfile::Lockfile::locate_for_project(project_dir)
+            .map_err(|error| lpm_common::LpmError::Script(format!("read lpm.lock failed: {error}")))?;
         if lock_path != expected_lock_path {
             return Err(lpm_common::LpmError::Script(format!(
                 "the owning lockfile changed from {} to {} while waiting for the install transaction; retry lpm doctor --fix",
@@ -156,6 +154,43 @@ mod tests {
         let mut lockfile = lpm_lockfile::Lockfile::new();
         lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_STRUCTURED_PEERS;
         lockfile
+    }
+
+    #[test]
+    fn locate_for_project_matches_read_for_project_for_standalone_and_workspace_member() {
+        let tmp = tempfile::tempdir().unwrap();
+        let member = tmp.path().join("packages").join("app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let mut lock = structured_peers_lockfile();
+        lock.importers.insert(
+            "packages/app".to_string(),
+            lpm_lockfile::ImporterSnapshot::default(),
+        );
+        lock.write_to_file(&tmp.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let root_located = lpm_lockfile::Lockfile::locate_for_project(tmp.path()).unwrap();
+        let root_read = lpm_lockfile::Lockfile::read_for_project(tmp.path())
+            .unwrap()
+            .path;
+        assert_eq!(root_located, root_read);
+
+        let member_located = lpm_lockfile::Lockfile::locate_for_project(&member).unwrap();
+        let member_read = lpm_lockfile::Lockfile::read_for_project(&member)
+            .unwrap()
+            .path;
+        assert_eq!(member_located, member_read);
+        assert_eq!(member_located, tmp.path().join(lpm_lockfile::LOCKFILE_NAME));
     }
 
     fn check_deps_in_sync_at(project_dir: &Path) -> Option<Check> {

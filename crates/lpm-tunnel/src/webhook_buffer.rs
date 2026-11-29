@@ -74,9 +74,23 @@ impl WebhookBuffer {
         self.webhooks.iter().map(AsRef::as_ref)
     }
 
+    /// Iterate over webhooks from newest to oldest without intermediate copying.
+    pub fn iter_rev(&self) -> impl Iterator<Item = &CapturedWebhook> {
+        self.webhooks.iter().rev().map(AsRef::as_ref)
+    }
+
     /// Get a webhook by index (0 = oldest).
     pub fn get(&self, index: usize) -> Option<&CapturedWebhook> {
         self.webhooks.get(index).map(AsRef::as_ref)
+    }
+
+    /// Get a webhook by newest-first index (0 = newest).
+    pub fn get_newest(&self, index: usize) -> Option<&CapturedWebhook> {
+        let len = self.webhooks.len();
+        if index >= len {
+            return None;
+        }
+        self.webhooks.get(len - 1 - index).map(AsRef::as_ref)
     }
 
     /// Get the most recently pushed webhook.

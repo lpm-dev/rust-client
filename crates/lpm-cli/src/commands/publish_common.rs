@@ -196,6 +196,8 @@ pub(crate) struct PreparedTarball {
     pub(crate) files: Vec<TarballFile>,
     pub(crate) secret_scan: Option<lpm_security::behavioral::secrets::SecretScanResult>,
     pub(crate) readme: Option<String>,
+    pub(crate) quality_collector: Option<lpm_security::quality::QualityCollector>,
+    pub(crate) package_json_bytes: Option<Vec<u8>>,
 }
 
 pub(crate) struct RewrittenTarball {
@@ -203,6 +205,7 @@ pub(crate) struct RewrittenTarball {
     len: usize,
     pub(crate) hashes: std::sync::Arc<TarballHashes>,
     pub(crate) package_json_size: Option<u64>,
+    pub(crate) package_json_content: Option<Vec<u8>>,
     pub(crate) secret_scan: Option<lpm_security::behavioral::secrets::SecretScanResult>,
 }
 
@@ -220,6 +223,7 @@ impl RewrittenTarball {
             len: data.len(),
             hashes,
             package_json_size: None,
+            package_json_content: None,
             secret_scan: None,
         })
     }
@@ -270,6 +274,8 @@ pub(crate) struct TarballOptions<'a> {
     pub(crate) content_overrides: &'a [PublishContentOverride<'a>],
     pub(crate) excluded_paths: &'a [&'a str],
     pub(crate) validated_authored_skills: &'a [PublishContentOverride<'a>],
+    pub(crate) collect_quality: bool,
+    pub(crate) explicit_ecosystem: Option<&'a str>,
 }
 
 #[derive(Clone, Copy)]
@@ -685,6 +691,18 @@ fn prepare_tarball_with_source_root_and_open_hook(
     let mut accumulated: u64 = 0;
     let mut files = Vec::with_capacity(candidates.len());
     let mut readme: Option<(usize, String)> = None;
+    let mut quality_collector = options.collect_quality.then(|| {
+        let is_swift = options.explicit_ecosystem == Some("swift")
+            || (options.explicit_ecosystem.is_none_or(|eco| eco == "js")
+                && candidates.iter().any(|c| c.archive_path == "Package.swift"));
+        let ecosystem = if is_swift {
+            lpm_security::quality::QualityEcosystem::Swift
+        } else {
+            lpm_security::quality::QualityEcosystem::Js
+        };
+        lpm_security::quality::QualityCollector::new(ecosystem)
+    });
+    let mut package_json_bytes: Option<Vec<u8>> = None;
     let mut secret_scan = options
         .scan_secrets
         .then(lpm_security::behavioral::secrets::SecretScanResult::default);
@@ -820,7 +838,6 @@ fn prepare_tarball_with_source_root_and_open_hook(
             }
 
             let stream_without_buffering = override_content.is_none()
-                && lpm_security::quality::readme_rank(&candidate.archive_path).is_none()
                 && secret_scan.as_ref().is_none_or(|_| {
                     candidate.secret_scan != CandidateScan::Pending
                         || !lpm_security::behavioral::secrets::file_content_requires_scan(
@@ -850,16 +867,50 @@ fn prepare_tarball_with_source_root_and_open_hook(
                 let tar_path = format!("package/{}", candidate.archive_path);
                 let scans_start =
                     secret_scan.is_some() && candidate.secret_scan != CandidateScan::Done;
-                let mut reader = StartCapture::new(
+                let readme_priority = lpm_security::quality::readme_rank(&candidate.archive_path)
+                    .map(usize::from)
+                    .filter(|priority| {
+                        readme
+                            .as_ref()
+                            .is_none_or(|(current_priority, _)| priority < current_priority)
+                    });
+                let quality_wanted = quality_collector
+                    .as_mut()
+                    .and_then(|quality| quality.note_file(&candidate.archive_path, opened_size));
+                let is_root_manifest = candidate.archive_path == "package.json";
+                let secret_capture_limit = if scans_start {
+                    lpm_security::behavioral::secrets::PRIVATE_KEY_SNIFF_BYTES
+                } else {
+                    0
+                };
+                let readme_capture_limit = if readme_priority.is_some() {
+                    MAX_README_BYTES + 1
+                } else {
+                    0
+                };
+                let quality_capture_limit = if is_root_manifest {
+                    if quality_collector.is_some()
+                        && opened_size <= lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
+                    {
+                        usize::try_from(opened_size).unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    quality_wanted
+                        .and_then(|bytes| usize::try_from(bytes).ok())
+                        .unwrap_or(0)
+                };
+                let capture_limit = secret_capture_limit
+                    .max(readme_capture_limit)
+                    .max(quality_capture_limit);
+                let mut reader = StartCapture::new_with_hint(
                     OptionalSha256Reader::new(
                         (&mut opened_file).take(opened_size),
                         candidate.expected_content_sha256.is_some(),
                     ),
-                    if scans_start {
-                        lpm_security::behavioral::secrets::PRIVATE_KEY_SNIFF_BYTES
-                    } else {
-                        0
-                    },
+                    capture_limit,
+                    usize::try_from(opened_size).unwrap_or(capture_limit),
                 );
                 builder
                     .append_data(&mut header, &tar_path, &mut reader)
@@ -874,8 +925,11 @@ fn prepare_tarball_with_source_root_and_open_hook(
                 if opened_file.metadata().map_err(LpmError::Io)?.len() != opened_size {
                     return Err(unsafe_publish_file_error(&candidate.archive_path));
                 }
+                let secret_slice = &start[..start
+                    .len()
+                    .min(lpm_security::behavioral::secrets::PRIVATE_KEY_SNIFF_BYTES)];
                 if candidate.secret_scan == CandidateScan::StartOnly
-                    && !lpm_security::behavioral::secrets::is_binary_content(&start)
+                    && !lpm_security::behavioral::secrets::is_binary_content(secret_slice)
                 {
                     return Err(unsafe_publish_file_error(&candidate.archive_path));
                 }
@@ -885,13 +939,35 @@ fn prepare_tarball_with_source_root_and_open_hook(
                 {
                     let mut file_scan =
                         lpm_security::behavioral::secrets::scan_file_content_with_budget(
-                            &start,
+                            secret_slice,
                             &candidate.archive_path,
                             budget,
                         );
                     ensure_publish_secret_scan_complete(&file_scan)?;
                     scan.matches.append(&mut file_scan.matches);
                     scan.files_scanned += file_scan.files_scanned;
+                }
+                if let Some(priority) = readme_priority
+                    && let Ok(Some(content)) = read_readme_content(
+                        &start[..start.len().min(MAX_README_BYTES + 1)],
+                        Some(opened_size),
+                    )
+                {
+                    readme = Some((priority, content));
+                }
+                if is_root_manifest {
+                    if quality_collector.is_some()
+                        && opened_size <= lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
+                    {
+                        let end = usize::try_from(opened_size)
+                            .map_or(start.len(), |n| n.min(start.len()));
+                        package_json_bytes = Some(start[..end].to_vec());
+                    }
+                } else if let (Some(quality), Some(wanted)) =
+                    (quality_collector.as_mut(), quality_wanted)
+                {
+                    let end = usize::try_from(wanted).map_or(start.len(), |n| n.min(start.len()));
+                    quality.add_content(&candidate.archive_path, &start[..end]);
                 }
                 files.push(TarballFile {
                     path: candidate.archive_path,
@@ -954,7 +1030,22 @@ fn prepare_tarball_with_source_root_and_open_hook(
                 .append_data(&mut header, &tar_path, content.as_ref())
                 .map_err(LpmError::Io)?;
 
-            if let Some((scan, budget)) = secret_scan.as_mut().zip(secret_scan_budget.as_mut()) {
+            if let Some(quality) = quality_collector.as_mut() {
+                let wanted = quality.note_file(&candidate.archive_path, actual_size);
+                if candidate.archive_path == "package.json" {
+                    if actual_size <= lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
+                        package_json_bytes = Some(content.as_ref().to_vec());
+                    }
+                } else if let Some(bytes) = wanted {
+                    let end =
+                        usize::try_from(bytes).map_or(content.len(), |n| n.min(content.len()));
+                    quality.add_content(&candidate.archive_path, &content[..end]);
+                }
+            }
+
+            if candidate.secret_scan != CandidateScan::Done
+                && let Some((scan, budget)) = secret_scan.as_mut().zip(secret_scan_budget.as_mut())
+            {
                 let mut file_scan =
                     lpm_security::behavioral::secrets::scan_file_content_with_budget(
                         content.as_ref(),
@@ -980,6 +1071,8 @@ fn prepare_tarball_with_source_root_and_open_hook(
         files,
         secret_scan,
         readme: readme.map(|(_, content)| content),
+        quality_collector,
+        package_json_bytes,
     })
 }
 
@@ -1095,10 +1188,10 @@ struct StartCapture<R> {
 }
 
 impl<R> StartCapture<R> {
-    fn new(inner: R, limit: usize) -> Self {
+    fn new_with_hint(inner: R, limit: usize, size_hint: usize) -> Self {
         Self {
             inner,
-            start: Vec::new(),
+            start: Vec::with_capacity(limit.min(size_hint)),
             limit,
         }
     }
@@ -3554,73 +3647,74 @@ pub(crate) fn rewrite_tarball_name_for_publish(
     let mut secret_scan_budget =
         scan_secrets.then(lpm_security::behavioral::secrets::SecretScanBudget::for_operation);
     let mut package_json_size = None;
+    let mut package_json_content = None;
     let temporary = tempfile::NamedTempFile::new().map_err(LpmError::Io)?;
-    let output = HashingWriter::new(temporary);
+    let buffered = std::io::BufWriter::with_capacity(64 * 1024, temporary);
+    let output = HashingWriter::new(buffered);
     let (output, ()) = write_gzipped_tar_to(
         output,
         MAX_UNCOMPRESSED_TARBALL_BYTES,
         MAX_COMPRESSED_TARBALL_BYTES,
         |builder| {
-            lpm_extractor::visit_tar_archive(
-                GzDecoder::new(tarball_data),
-                publish_tar_read_limits(),
-                |mut entry| {
-                    let path = entry.path().to_string_lossy().to_string();
-                    let scan_path = path.strip_prefix("package/").unwrap_or(&path);
+            let reader = std::io::BufReader::with_capacity(64 * 1024, GzDecoder::new(tarball_data));
+            lpm_extractor::visit_tar_archive(reader, publish_tar_read_limits(), |mut entry| {
+                let path = entry.path().to_string_lossy().to_string();
+                let scan_path = path.strip_prefix("package/").unwrap_or(&path);
 
-                    if path != "package/package.json" {
-                        let size = entry.header().size().map_err(LpmError::Io)?;
-                        let mut header = tar::Header::new_gnu();
-                        header.set_size(size);
-                        header.set_mode(entry.header().mode().unwrap_or(0o644));
-                        header.set_cksum();
-                        builder
-                            .append_data(&mut header, &path, &mut entry)
-                            .map_err(LpmError::Io)?;
-                        return Ok(std::ops::ControlFlow::<()>::Continue(()));
-                    }
+                if path != "package/package.json" {
+                    let size = entry.header().size().map_err(LpmError::Io)?;
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(size);
+                    header.set_mode(entry.header().mode().unwrap_or(0o644));
+                    header.set_cksum();
+                    builder
+                        .append_data(&mut header, &path, &mut entry)
+                        .map_err(LpmError::Io)?;
+                    return Ok(std::ops::ControlFlow::<()>::Continue(()));
+                }
 
-                    let mut content = Vec::new();
-                    entry.read_to_end(&mut content).map_err(LpmError::Io)?;
+                let mut content = Vec::new();
+                entry.read_to_end(&mut content).map_err(LpmError::Io)?;
 
-                    if path == "package/package.json" {
-                        let mut pkg =
-                    serde_json::from_slice::<serde_json::Value>(lpm_common::strip_utf8_bom_bytes(&content)).map_err(|error| {
+                if path == "package/package.json" {
+                    let mut pkg = serde_json::from_slice::<serde_json::Value>(
+                        lpm_common::strip_utf8_bom_bytes(&content),
+                    )
+                    .map_err(|error| {
                         LpmError::Registry(format!(
                             "failed to parse package.json while preparing target tarball: {error}"
                         ))
                     })?;
-                        pkg["name"] = serde_json::json!(target_name);
-                        content = serde_json::to_vec_pretty(&pkg).map_err(|error| {
-                            LpmError::Registry(format!(
-                                "failed to serialize package.json for target {target_name}: {error}"
-                            ))
-                        })?;
-                        package_json_size = Some(content.len() as u64);
-                    }
+                    pkg["name"] = serde_json::json!(target_name);
+                    content = serde_json::to_vec_pretty(&pkg).map_err(|error| {
+                        LpmError::Registry(format!(
+                            "failed to serialize package.json for target {target_name}: {error}"
+                        ))
+                    })?;
+                    package_json_size = Some(content.len() as u64);
+                }
 
-                    let mut header = tar::Header::new_gnu();
-                    header.set_size(content.len() as u64);
-                    header.set_mode(entry.header().mode().unwrap_or(0o644));
-                    header.set_cksum();
-                    builder
-                        .append_data(&mut header, &path, content.as_slice())
-                        .map_err(LpmError::Io)?;
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(entry.header().mode().unwrap_or(0o644));
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, &path, content.as_slice())
+                    .map_err(LpmError::Io)?;
 
-                    if let Some((scan, budget)) =
-                        secret_scan.as_mut().zip(secret_scan_budget.as_mut())
-                    {
-                        let mut file_scan =
-                            lpm_security::behavioral::secrets::scan_file_content_with_budget(
-                                &content, scan_path, budget,
-                            );
-                        ensure_publish_secret_scan_complete(&file_scan)?;
-                        scan.matches.append(&mut file_scan.matches);
-                        scan.files_scanned += file_scan.files_scanned;
-                    }
-                    Ok(std::ops::ControlFlow::<()>::Continue(()))
-                },
-            )?;
+                if let Some((scan, budget)) = secret_scan.as_mut().zip(secret_scan_budget.as_mut())
+                {
+                    let mut file_scan =
+                        lpm_security::behavioral::secrets::scan_file_content_with_budget(
+                            &content, scan_path, budget,
+                        );
+                    ensure_publish_secret_scan_complete(&file_scan)?;
+                    scan.matches.append(&mut file_scan.matches);
+                    scan.files_scanned += file_scan.files_scanned;
+                }
+                package_json_content = Some(content);
+                Ok(std::ops::ControlFlow::<()>::Continue(()))
+            })?;
             Ok(())
         },
     )?;
@@ -3628,7 +3722,10 @@ pub(crate) fn rewrite_tarball_name_for_publish(
         LpmError::Registry("publish tarball is missing package/package.json".into())
     })?;
 
-    let (file, hashes, len) = output.finish();
+    let (buffered, hashes, len) = output.finish();
+    let file = buffered
+        .into_inner()
+        .map_err(|error| LpmError::Io(error.into_error()))?;
     let len = usize::try_from(len)
         .map_err(|_| LpmError::Registry("prepared publish tarball is too large".into()))?;
     Ok(Some(RewrittenTarball {
@@ -3636,6 +3733,7 @@ pub(crate) fn rewrite_tarball_name_for_publish(
         len,
         hashes: std::sync::Arc::new(hashes),
         package_json_size: Some(package_json_size),
+        package_json_content,
         secret_scan,
     }))
 }
@@ -8569,6 +8667,153 @@ mod tests {
         assert_eq!(
             bundled_dependency_names(&object_manifest).expect("object bundleDependencies"),
             vec!["alpha".to_string(), "beta".to_string()]
+        );
+    }
+
+    #[test]
+    fn large_readme_is_secret_scanned_once_and_truncated_while_streaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = serde_json::json!({
+            "name": "large-readme-pkg",
+            "version": "1.0.0",
+            "main": "index.js"
+        });
+        let pkg_bytes = serde_json::to_vec_pretty(&pkg).unwrap();
+        std::fs::write(dir.path().join("package.json"), &pkg_bytes).unwrap();
+        std::fs::write(dir.path().join("index.js"), "export const ok = 1;\n").unwrap();
+        let large_readme = "a".repeat(LARGE_SECRET_SCAN_PRESCAN_BYTES as usize + 64 * 1024);
+        std::fs::write(dir.path().join("README.md"), &large_readme).unwrap();
+
+        let prepared = prepare_tarball_with_open_hook(
+            dir.path(),
+            &pkg,
+            TarballOptions {
+                package_json_content: Some(&pkg_bytes),
+                scan_secrets: true,
+                collect_quality: true,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .expect("prepare tarball with large README");
+
+        let scan = prepared
+            .secret_scan
+            .expect("secret scan must run when enabled");
+        assert_eq!(
+            scan.files_scanned, 3,
+            "package.json, index.js, and large README.md must each be scanned exactly once"
+        );
+        let readme = prepared.readme.expect("README must be extracted");
+        assert_eq!(readme.len(), MAX_README_BYTES);
+    }
+
+    #[test]
+    fn single_pass_quality_collector_matches_tarball_quality_analysis_including_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = serde_json::json!({
+            "name": "@lpm.dev/acme.widget",
+            "version": "1.2.3",
+            "description": "Typed widget library for testing quality parity",
+            "license": "MIT",
+            "repository": "https://github.com/acme/widget",
+            "main": "./dist/index.js",
+            "types": "./dist/index.d.ts",
+            "exports": {
+                ".": {
+                    "types": "./dist/index.d.ts",
+                    "default": "./dist/index.js"
+                }
+            }
+        });
+        let pkg_bytes = serde_json::to_vec_pretty(&pkg).unwrap();
+        std::fs::create_dir_all(dir.path().join("dist")).unwrap();
+        std::fs::write(dir.path().join("package.json"), &pkg_bytes).unwrap();
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# Widget\n\n## Install\n\n```sh\nlpm add @lpm.dev/acme.widget\n```\n\n## Usage\n\n```ts\nimport { run } from '@lpm.dev/acme.widget';\nrun();\n```\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("CHANGELOG.md"), "## 1.2.3\n- Initial\n").unwrap();
+        std::fs::write(dir.path().join("LICENSE"), "MIT License\n").unwrap();
+        std::fs::write(
+            dir.path().join("dist/index.js"),
+            "export function run() { return 42; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("dist/index.d.ts"),
+            "export declare function run(): number;\n",
+        )
+        .unwrap();
+
+        let prepared = prepare_tarball_with_open_hook(
+            dir.path(),
+            &pkg,
+            TarballOptions {
+                package_json_content: Some(&pkg_bytes),
+                scan_secrets: true,
+                collect_quality: true,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .expect("prepare tarball");
+
+        let from_tarball = lpm_security::behavioral::release::analyze_release_quality(
+            prepared.data.as_slice(),
+            lpm_security::quality::QualityEcosystem::Js,
+            None,
+        )
+        .expect("analyze base tarball");
+        let collector = prepared
+            .quality_collector
+            .expect("quality collector must be populated");
+        let from_collector = collector.finish(prepared.package_json_bytes.as_deref(), None);
+        assert_eq!(
+            serde_json::to_value(&from_collector).unwrap(),
+            serde_json::to_value(&from_tarball).unwrap(),
+            "single-pass quality report must match full tarball scan"
+        );
+
+        let rewritten = rewrite_tarball_name_for_publish(
+            &prepared.data,
+            "@lpm.dev/acme.widget",
+            "acme-widget-renamed",
+            true,
+        )
+        .expect("rewrite tarball")
+        .expect("rename produces rewritten tarball");
+        let rewritten_bytes = rewritten.read_data().unwrap();
+        let rewritten_from_tarball = lpm_security::behavioral::release::analyze_release_quality(
+            rewritten_bytes.as_slice(),
+            lpm_security::quality::QualityEcosystem::Js,
+            None,
+        )
+        .expect("analyze rewritten tarball");
+        let prepared_again = prepare_tarball_with_open_hook(
+            dir.path(),
+            &pkg,
+            TarballOptions {
+                package_json_content: Some(&pkg_bytes),
+                scan_secrets: false,
+                collect_quality: true,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .expect("prepare second tarball");
+        let mut renamed_collector = prepared_again.quality_collector.unwrap();
+        let rewritten_manifest = rewritten
+            .package_json_content
+            .as_deref()
+            .expect("rewritten tarball keeps package.json bytes");
+        renamed_collector.replace_manifest_size(rewritten_manifest.len() as u64);
+        let renamed_from_collector = renamed_collector.finish(Some(rewritten_manifest), None);
+        assert_eq!(
+            serde_json::to_value(&renamed_from_collector).unwrap(),
+            serde_json::to_value(&rewritten_from_tarball).unwrap(),
+            "renamed single-pass quality report must match rewritten tarball scan"
         );
     }
 }

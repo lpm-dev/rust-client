@@ -1255,7 +1255,8 @@ fn write_remote_artifact(
     set_open_file_permissions_restricted(artifact)?;
     let canonical_project = std::fs::canonicalize(args.project_dir)?;
     let project = Dir::open_ambient_dir(&canonical_project, cap_std::ambient_authority())?;
-    let enc = flate2::write::GzEncoder::new(artifact, flate2::Compression::fast());
+    let buffered = std::io::BufWriter::with_capacity(ARCHIVE_IO_BUFFER_BYTES, artifact);
+    let enc = flate2::write::GzEncoder::new(buffered, flate2::Compression::fast());
     let mut builder = tar::Builder::new(enc);
 
     append_collected_output_files(
@@ -1301,10 +1302,12 @@ fn write_remote_artifact(
             "failed to finish remote cache artifact archive: {e}"
         ))
     })?;
-    let artifact = encoder
+    let buffered = encoder
         .finish()
         .map_err(|e| LpmError::Task(format!("failed to finish remote cache gzip stream: {e}")))?;
-    artifact.flush()?;
+    let artifact = buffered
+        .into_inner()
+        .map_err(|error| LpmError::Io(error.into_error()))?;
     artifact.sync_all()?;
     artifact.rewind()?;
 
@@ -1452,7 +1455,13 @@ fn restore_remote_artifact_locked_if(
     applies: impl FnOnce(&CacheMeta) -> bool,
     validate: impl FnOnce(&CacheMeta) -> Result<bool, LpmError>,
 ) -> Result<Option<CacheHit>, LpmError> {
-    let dec = flate2::read::GzDecoder::new(file);
+    let dec = std::io::BufReader::with_capacity(
+        ARCHIVE_IO_BUFFER_BYTES,
+        flate2::bufread::GzDecoder::new(std::io::BufReader::with_capacity(
+            ARCHIVE_IO_BUFFER_BYTES,
+            file,
+        )),
+    );
     let mut total_bytes: u64 = 0;
     let mut meta: Option<CacheMeta> = None;
     let mut applies = Some(applies);
@@ -1749,7 +1758,8 @@ fn create_archive_in_file(
     ARCHIVES_BUILT.set(ARCHIVES_BUILT.get() + 1);
     file.set_len(0)?;
     file.rewind()?;
-    let enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+    let buffered = std::io::BufWriter::with_capacity(ARCHIVE_IO_BUFFER_BYTES, file);
+    let enc = flate2::write::GzEncoder::new(buffered, flate2::Compression::fast());
     let mut builder = tar::Builder::new(enc);
 
     let file_count = append_output_files(&mut builder, project_dir, output_globs, None)?;
@@ -1760,10 +1770,12 @@ fn create_archive_in_file(
     let encoder = builder
         .into_inner()
         .map_err(|e| LpmError::Task(format!("failed to finish task cache archive: {e}")))?;
-    let file = encoder
+    let buffered = encoder
         .finish()
         .map_err(|e| LpmError::Task(format!("failed to finish task cache gzip stream: {e}")))?;
-    file.flush()?;
+    let file = buffered
+        .into_inner()
+        .map_err(|error| LpmError::Io(error.into_error()))?;
     file.sync_all()?;
     file.rewind()?;
     Ok(file_count)
@@ -1803,13 +1815,19 @@ fn append_collected_output_files<W: Write>(
     archive_prefix: Option<&Path>,
 ) -> Result<(), LpmError> {
     let mut total_bytes = 0;
+    let mut cached_parent: Option<(PathBuf, Dir)> = None;
 
     for relative in output_files {
         let archive_name =
             archive_prefix.map_or_else(|| relative.clone(), |prefix| prefix.join(relative));
         #[cfg(test)]
         wait_for_cache_race_barrier(&SNAPSHOT_RACE_BARRIER, &project_dir.join(relative));
-        let mut source = open_project_file_nofollow(project, relative, "task output")?;
+        let mut source = open_project_file_nofollow_cached(
+            project,
+            &mut cached_parent,
+            relative,
+            "task output",
+        )?;
         let metadata = source.metadata()?;
         let size = metadata.len();
         let identity = crate::hasher::archive_metadata_identity_bytes(&source, &metadata);
@@ -1866,48 +1884,46 @@ pub(crate) fn collect_output_files(
         lpm_common::validate_project_glob(pattern).map_err(|reason| {
             LpmError::Task(format!("invalid output glob {pattern:?}: {reason}"))
         })?;
-        for expanded in expand_glob_pattern(pattern) {
-            let rooted = lpm_common::rooted_project_glob(&glob_root, &expanded);
-            let entries = glob::glob(&rooted).map_err(|error| {
-                LpmError::Task(format!("invalid output glob {pattern:?}: {error}"))
+        let expanded = expand_glob_pattern(pattern);
+        let rooted = lpm_common::rooted_project_glob(&glob_root, &expanded);
+        let entries = glob::glob(&rooted)
+            .map_err(|error| LpmError::Task(format!("invalid output glob {pattern:?}: {error}")))?;
+        for matched in entries {
+            let entry = matched.map_err(|error| {
+                LpmError::Task(format!("failed to expand output glob {pattern:?}: {error}"))
             })?;
-            for matched in entries {
-                let entry = matched.map_err(|error| {
-                    LpmError::Task(format!("failed to expand output glob {pattern:?}: {error}"))
-                })?;
-                let metadata = std::fs::symlink_metadata(&entry).map_err(|error| {
-                    LpmError::Task(format!(
-                        "failed to inspect task output {}: {error}",
-                        entry.display()
-                    ))
-                })?;
-                if lpm_common::is_symlink_or_junction(&metadata) {
-                    return Err(LpmError::Task(format!(
-                        "task output must not be a symlink or junction: {}",
-                        entry.display()
-                    )));
-                }
-                if !metadata.is_file() {
-                    continue;
-                }
-                let relative = entry.strip_prefix(&glob_root).map_err(|_| {
-                    LpmError::Task(format!(
-                        "task output is outside project path: {}",
-                        entry.display()
-                    ))
-                })?;
-                if is_never_an_output(relative)
-                    || short_named.reaches_withheld(project_dir, relative)
-                    || git_directories.contain(project_dir, relative)
-                {
-                    continue;
-                }
-                validate_archive_path(relative, "task output")?;
-                if files.insert(relative.to_path_buf()) && files.len() > MAX_CACHE_ARCHIVE_ENTRIES {
-                    return Err(LpmError::Task(format!(
-                        "task output set exceeds entry-count cap ({MAX_CACHE_ARCHIVE_ENTRIES} entries)"
-                    )));
-                }
+            let metadata = std::fs::symlink_metadata(&entry).map_err(|error| {
+                LpmError::Task(format!(
+                    "failed to inspect task output {}: {error}",
+                    entry.display()
+                ))
+            })?;
+            if lpm_common::is_symlink_or_junction(&metadata) {
+                return Err(LpmError::Task(format!(
+                    "task output must not be a symlink or junction: {}",
+                    entry.display()
+                )));
+            }
+            if !metadata.is_file() {
+                continue;
+            }
+            let relative = entry.strip_prefix(&glob_root).map_err(|_| {
+                LpmError::Task(format!(
+                    "task output is outside project path: {}",
+                    entry.display()
+                ))
+            })?;
+            if is_never_an_output(relative)
+                || short_named.reaches_withheld(project_dir, relative)
+                || git_directories.contain(project_dir, relative)
+            {
+                continue;
+            }
+            validate_archive_path(relative, "task output")?;
+            if files.insert(relative.to_path_buf()) && files.len() > MAX_CACHE_ARCHIVE_ENTRIES {
+                return Err(LpmError::Task(format!(
+                    "task output set exceeds entry-count cap ({MAX_CACHE_ARCHIVE_ENTRIES} entries)"
+                )));
             }
         }
     }
@@ -1917,46 +1933,56 @@ pub(crate) fn collect_output_files(
     Ok(files)
 }
 
-fn open_project_file_nofollow(
+fn open_project_file_nofollow_cached(
     project: &Dir,
+    cached_parent: &mut Option<(PathBuf, Dir)>,
     relative: &Path,
     label: &str,
 ) -> Result<std::fs::File, LpmError> {
-    let mut components = relative.components().peekable();
-    let mut parent = project.try_clone()?;
-    while let Some(component) = components.next() {
-        let Component::Normal(name) = component else {
-            return Err(LpmError::Task(format!(
-                "invalid {label} path: {}",
-                relative.display()
-            )));
-        };
-        if components.peek().is_some() {
+    let parent_path = relative.parent().unwrap_or_else(|| Path::new(""));
+    let file_name = relative
+        .file_name()
+        .ok_or_else(|| LpmError::Task(format!("invalid empty {label} path")))?;
+    let reuse_cached = cached_parent
+        .as_ref()
+        .is_some_and(|(cached_path, _)| cached_path == parent_path);
+    if !reuse_cached {
+        let mut parent = project.try_clone()?;
+        for component in parent_path.components() {
+            let Component::Normal(name) = component else {
+                return Err(LpmError::Task(format!(
+                    "invalid {label} path: {}",
+                    relative.display()
+                )));
+            };
             parent = parent.open_dir_nofollow(name).map_err(|error| {
                 LpmError::Task(format!(
                     "{label} parent is unsafe or resolves outside project at {}: {error}",
                     relative.display()
                 ))
             })?;
-            continue;
         }
-        let mut options = cap_std::fs::OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        let file = parent.open_with(name, &options).map_err(|error| {
-            LpmError::Task(format!(
-                "failed to open {label} {} without following links: {error}",
-                relative.display()
-            ))
-        })?;
-        if !file.metadata()?.is_file() {
-            return Err(LpmError::Task(format!(
-                "{label} is not a real file: {}",
-                relative.display()
-            )));
-        }
-        return Ok(file.into_std());
+        *cached_parent = Some((parent_path.to_path_buf(), parent));
     }
-    Err(LpmError::Task(format!("invalid empty {label} path")))
+    let parent = &cached_parent
+        .as_ref()
+        .expect("cached parent was populated")
+        .1;
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = parent.open_with(file_name, &options).map_err(|error| {
+        LpmError::Task(format!(
+            "failed to open {label} {} without following links: {error}",
+            relative.display()
+        ))
+    })?;
+    if !file.metadata()?.is_file() {
+        return Err(LpmError::Task(format!(
+            "{label} is not a real file: {}",
+            relative.display()
+        )));
+    }
+    Ok(file.into_std())
 }
 
 fn append_bytes<W: Write>(
@@ -1974,14 +2000,15 @@ fn append_bytes<W: Write>(
         .map_err(|e| LpmError::Task(format!("failed to add {} to artifact: {e}", path.display())))
 }
 
-/// Expand a glob pattern to cover both directories and files at any depth.
-/// "dist/**" → ["dist/**", "dist/**/*"]
-fn expand_glob_pattern(pattern: &str) -> Vec<String> {
-    let mut patterns = vec![pattern.to_string()];
+/// Expand a trailing `/**` directory glob into `/**/*` so `glob` yields both
+/// direct children and nested files in a single tree walk (the `glob` crate's
+/// `dir/**` yields only directories).
+fn expand_glob_pattern(pattern: &str) -> std::borrow::Cow<'_, str> {
     if pattern.ends_with("/**") {
-        patterns.push(format!("{pattern}/*"));
+        std::borrow::Cow::Owned(format!("{pattern}/*"))
+    } else {
+        std::borrow::Cow::Borrowed(pattern)
     }
-    patterns
 }
 
 /// Which directories of a project are git directories under a name that
@@ -2091,6 +2118,7 @@ fn is_never_an_output(path: &Path) -> bool {
     })
 }
 
+const ARCHIVE_IO_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_CACHE_LOG_BYTES: u64 = lpm_common::TASK_OUTPUT_CAPTURE_BYTES as u64 + 64;
 
 /// Hard cap on one restored cache entry.
@@ -6515,5 +6543,49 @@ mod tests {
         let cache = TestCache::new();
         let result = cache_entry_dir_with_root(&cache.root, "abcdef0123456789");
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn double_star_glob_collects_direct_and_nested_outputs_without_duplicate_entries() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        fs::create_dir_all(root.join("dist/nested/deep")).unwrap();
+        fs::write(root.join("dist/.hidden"), "dot").unwrap();
+        fs::write(root.join("dist/top.js"), "top").unwrap();
+        fs::write(root.join("dist/nested/mid.js"), "mid").unwrap();
+        fs::write(root.join("dist/nested/deep/leaf.js"), "leaf").unwrap();
+
+        assert_eq!(expand_glob_pattern("dist/**").as_ref(), "dist/**/*");
+        assert_eq!(expand_glob_pattern("dist/*.js").as_ref(), "dist/*.js");
+
+        let collected = collect_output_files(root, &["dist/**".to_string()]).unwrap();
+        assert_eq!(
+            collected,
+            vec![
+                PathBuf::from("dist/.hidden"),
+                PathBuf::from("dist/nested/deep/leaf.js"),
+                PathBuf::from("dist/nested/mid.js"),
+                PathBuf::from("dist/top.js"),
+            ]
+        );
+
+        let cache = TestCache::new();
+        let key = "a1b2c3d4e5f60708";
+        let globs = vec!["dist/**".to_string()];
+        cache
+            .store(key, root, "build", &globs, "ok", "", 5)
+            .unwrap();
+        fs::remove_dir_all(root.join("dist")).unwrap();
+        let hit = cache.restore(key, root, &globs).expect("cache hit");
+        assert_eq!(hit.meta.output_file_count, 4);
+        assert_eq!(
+            fs::read_to_string(root.join("dist/.hidden")).unwrap(),
+            "dot"
+        );
+        assert_eq!(fs::read_to_string(root.join("dist/top.js")).unwrap(), "top");
+        assert_eq!(
+            fs::read_to_string(root.join("dist/nested/deep/leaf.js")).unwrap(),
+            "leaf"
+        );
     }
 }

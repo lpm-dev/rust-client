@@ -36,7 +36,7 @@ impl FrontendUpstream {
 
 #[derive(Clone)]
 pub struct HttpProxyState {
-    registry: Arc<tokio::sync::Mutex<RouteRegistry>>,
+    registry: Arc<RwLock<RouteRegistry>>,
     client: hyper_util::client::legacy::Client<
         hyper_util::client::legacy::connect::HttpConnector,
         axum::body::Body,
@@ -49,16 +49,17 @@ pub struct HttpProxyState {
 }
 
 impl HttpProxyState {
-    pub fn new(registry: Arc<tokio::sync::Mutex<RouteRegistry>>) -> Self {
+    pub fn new(registry: Arc<RwLock<RouteRegistry>>) -> Self {
         Self::with_forwarded_proto(registry, "http")
     }
 
     pub(crate) fn with_forwarded_proto(
-        registry: Arc<tokio::sync::Mutex<RouteRegistry>>,
+        registry: Arc<RwLock<RouteRegistry>>,
         forwarded_proto: &'static str,
     ) -> Self {
         let mut connector = hyper_util::client::legacy::connect::HttpConnector::new();
         connector.set_connect_timeout(Some(UPSTREAM_CONNECT_TIMEOUT));
+        connector.set_nodelay(true);
         let (shutdown, _) = tokio::sync::watch::channel(false);
         Self {
             registry,
@@ -76,7 +77,7 @@ impl HttpProxyState {
 
     pub(crate) fn for_upstream(upstream: FrontendUpstream, forwarded_proto: &'static str) -> Self {
         let mut state = Self::with_forwarded_proto(
-            Arc::new(tokio::sync::Mutex::new(RouteRegistry::new())),
+            Arc::new(RwLock::new(RouteRegistry::new())),
             forwarded_proto,
         );
         state.fallback_upstream = Some(upstream);
@@ -102,7 +103,7 @@ impl HttpProxyState {
 
 #[derive(Clone)]
 struct HttpRedirectState {
-    registry: Arc<tokio::sync::Mutex<RouteRegistry>>,
+    registry: Arc<RwLock<RouteRegistry>>,
     https_port: u16,
 }
 
@@ -170,7 +171,7 @@ pub(crate) async fn wait_for_shutdown(shutdown: &mut tokio::sync::watch::Receive
 }
 
 pub async fn start_http_proxy(
-    registry: Arc<tokio::sync::Mutex<RouteRegistry>>,
+    registry: Arc<RwLock<RouteRegistry>>,
     port: u16,
 ) -> Result<HttpProxyHandle, ProxyError> {
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
@@ -180,7 +181,7 @@ pub async fn start_http_proxy(
 }
 
 pub fn start_http_proxy_on_listener(
-    registry: Arc<tokio::sync::Mutex<RouteRegistry>>,
+    registry: Arc<RwLock<RouteRegistry>>,
     listener: tokio::net::TcpListener,
 ) -> Result<HttpProxyHandle, ProxyError> {
     let addr = listener
@@ -253,7 +254,7 @@ pub(crate) fn validate_frontend_upstream(
 }
 
 pub(crate) async fn start_http_redirect(
-    registry: Arc<tokio::sync::Mutex<RouteRegistry>>,
+    registry: Arc<RwLock<RouteRegistry>>,
     port: u16,
     https_port: u16,
 ) -> Result<HttpProxyHandle, ProxyError> {
@@ -264,7 +265,7 @@ pub(crate) async fn start_http_redirect(
 }
 
 fn start_http_redirect_on_listener(
-    registry: Arc<tokio::sync::Mutex<RouteRegistry>>,
+    registry: Arc<RwLock<RouteRegistry>>,
     listener: tokio::net::TcpListener,
     https_port: u16,
 ) -> Result<HttpProxyHandle, ProxyError> {
@@ -326,6 +327,7 @@ async fn run_http_listener(
                 }
             }
         };
+        let _ = stream.set_nodelay(true);
         let state = state.clone();
         let mut connection_shutdown = shutdown.clone();
         connections.spawn(async move {
@@ -401,27 +403,25 @@ async fn redirect_http_request_inner(
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
     else {
         return (StatusCode::MISDIRECTED_REQUEST, "missing Host header").into_response();
     };
-    let Some(route) = state
+    let Some(route_host) = state
         .registry
-        .lock()
-        .await
-        .lookup_host_header(&host_header)
-        .cloned()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .lookup_host_header(host_header)
+        .map(|route| route.host.clone())
     else {
         return (StatusCode::MISDIRECTED_REQUEST, "unknown local proxy host").into_response();
     };
 
     let path = request.uri().path_and_query().map_or("/", |p| p.as_str());
-    let host = if state.https_port == 443 {
-        route.host
+    let location = if state.https_port == 443 {
+        format!("https://{route_host}{path}")
     } else {
-        format!("{}:{}", route.host, state.https_port)
+        format!("https://{route_host}:{}{path}", state.https_port)
     };
-    let location = format!("https://{host}{path}");
     axum::http::Response::builder()
         .status(StatusCode::TEMPORARY_REDIRECT)
         .header(header::LOCATION, location)
@@ -442,14 +442,14 @@ pub(crate) async fn proxy_http_request_inner(
     use axum::http::{StatusCode, header};
     use axum::response::IntoResponse;
 
-    let Some(host_header) = request_host(&request) else {
+    let Some(host_header_str) = request_host_str(&request) else {
         return Err((StatusCode::MISDIRECTED_REQUEST, "missing Host header").into_response());
     };
     let upstream = state
         .registry
-        .lock()
-        .await
-        .lookup_host_header(&host_header)
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .lookup_host_header(host_header_str)
         .map(|route| {
             lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, route.upstream_port)
         })
@@ -462,6 +462,7 @@ pub(crate) async fn proxy_http_request_inner(
     let Some(upstream) = upstream else {
         return Err((StatusCode::MISDIRECTED_REQUEST, "unknown local proxy host").into_response());
     };
+    let host_header = host_header_str.to_string();
 
     if is_upgrade_request(request.headers()) {
         return proxy_upgrade_request(request, upstream, host_header, forwarded_for, state).await;
@@ -481,10 +482,11 @@ pub(crate) async fn proxy_http_request_inner(
         .method(method)
         .uri(upstream_url);
 
+    let req_nominated = ConnectionNominated::from_headers(&parts.headers);
     for (name, value) in &parts.headers {
         if name != header::COOKIE
             && is_forwardable_request_header(name.as_str())
-            && !connection_header_nominates(&parts.headers, name)
+            && !req_nominated.contains(name)
         {
             builder = builder.header(name.clone(), value.clone());
         }
@@ -530,12 +532,12 @@ pub(crate) async fn proxy_http_request_inner(
     // only the upstream header can carry it.
     let keep_declared_length = is_head || upstream_parts.status == StatusCode::NOT_MODIFIED;
     let mut response_builder = axum::http::Response::builder().status(upstream_parts.status);
+    let resp_nominated = ConnectionNominated::from_headers(&upstream_parts.headers);
     for (name, value) in &upstream_parts.headers {
         let forwardable = if name == header::CONTENT_LENGTH {
             keep_declared_length
         } else {
-            is_forwardable_http_header(name.as_str())
-                && !connection_header_nominates(&upstream_parts.headers, name)
+            is_forwardable_http_header(name.as_str()) && !resp_nominated.contains(name)
         };
         if forwardable {
             response_builder = response_builder.header(name.clone(), value.clone());
@@ -583,9 +585,10 @@ async fn proxy_upgrade_request(
     let mut upstream_builder = axum::http::Request::builder()
         .method(request.method())
         .uri(upstream.upstream_path(path));
+    let upgrade_req_nominated = ConnectionNominated::from_headers(request.headers());
     for (name, value) in request.headers() {
         if is_forwardable_upgrade_request_header(name.as_str())
-            && !connection_header_nominates(request.headers(), name)
+            && !upgrade_req_nominated.contains(name)
         {
             upstream_builder = upstream_builder.header(name, value);
         }
@@ -608,6 +611,7 @@ async fn proxy_upgrade_request(
         let upstream_stream = tokio::net::TcpStream::connect((upstream.address, upstream.port))
             .await
             .map_err(|_| "upstream dev server is not reachable")?;
+        let _ = upstream_stream.set_nodelay(true);
         let io = hyper_util::rt::TokioIo::new(upstream_stream);
         let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
             .max_buf_size(HTTP_HEAD_CAP_BYTES)
@@ -638,10 +642,9 @@ async fn proxy_upgrade_request(
     if upstream_response.status() != StatusCode::SWITCHING_PROTOCOLS {
         let (parts, body) = upstream_response.into_parts();
         let mut response_builder = axum::http::Response::builder().status(parts.status);
+        let declined_nominated = ConnectionNominated::from_headers(&parts.headers);
         for (name, value) in &parts.headers {
-            if is_forwardable_http_header(name.as_str())
-                && !connection_header_nominates(&parts.headers, name)
-            {
+            if is_forwardable_http_header(name.as_str()) && !declined_nominated.contains(name) {
                 response_builder = response_builder.header(name, value);
             }
         }
@@ -667,9 +670,10 @@ async fn proxy_upgrade_request(
     let upstream_upgrade = hyper::upgrade::on(&mut upstream_response);
     let (parts, _body) = upstream_response.into_parts();
     let mut response_builder = axum::http::Response::builder().status(parts.status);
+    let upgrade_resp_nominated = ConnectionNominated::from_headers(&parts.headers);
     for (name, value) in &parts.headers {
         if is_forwardable_upgrade_response_header(name.as_str())
-            && !connection_header_nominates(&parts.headers, name)
+            && !upgrade_resp_nominated.contains(name)
         {
             response_builder = response_builder.header(name, value);
         }
@@ -721,7 +725,7 @@ pub(crate) fn find_header_end(bytes: &[u8]) -> Option<usize> {
 
 /// The host a request names: its `Host` header, or, over HTTP/2, which
 /// carries it as `:authority`, the URI's authority.
-fn request_host(request: &axum::extract::Request) -> Option<String> {
+fn request_host_str(request: &axum::extract::Request) -> Option<&str> {
     request
         .headers()
         .get(axum::http::header::HOST)
@@ -732,7 +736,6 @@ fn request_host(request: &axum::extract::Request) -> Option<String> {
                 .authority()
                 .map(|authority| authority.as_str())
         })
-        .map(str::to_string)
 }
 
 /// One `Cookie` header for the dev server. HTTP/2 lets a client send each
@@ -882,16 +885,38 @@ fn is_forwardable_upgrade_response_header(name: &str) -> bool {
     .any(|blocked| name.eq_ignore_ascii_case(blocked))
 }
 
-fn connection_header_nominates(
-    headers: &axum::http::HeaderMap,
-    candidate: &axum::http::HeaderName,
-) -> bool {
-    headers
-        .get_all(axum::http::header::CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|token| token.trim().eq_ignore_ascii_case(candidate.as_str()))
+struct ConnectionNominated<'a> {
+    tokens: Vec<&'a str>,
+}
+
+impl<'a> ConnectionNominated<'a> {
+    fn from_headers(headers: &'a axum::http::HeaderMap) -> Self {
+        let mut values = headers.get_all(axum::http::header::CONNECTION).iter();
+        let Some(first) = values.next() else {
+            return Self { tokens: Vec::new() };
+        };
+        let mut tokens = Vec::new();
+        for value in std::iter::once(first).chain(values) {
+            if let Ok(text) = value.to_str() {
+                for token in text.split(',') {
+                    let trimmed = token.trim();
+                    if !trimmed.is_empty() {
+                        tokens.push(trimmed);
+                    }
+                }
+            }
+        }
+        Self { tokens }
+    }
+
+    #[inline]
+    fn contains(&self, candidate: &axum::http::HeaderName) -> bool {
+        !self.tokens.is_empty()
+            && self
+                .tokens
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case(candidate.as_str()))
+    }
 }
 
 fn is_upgrade_request(headers: &axum::http::HeaderMap) -> bool {

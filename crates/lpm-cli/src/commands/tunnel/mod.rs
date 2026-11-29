@@ -2420,6 +2420,7 @@ async fn wait_for_tunnel_controls(
     }
 
     let _key_mode = TunnelKeyModeGuard::enter()?;
+    let mut controls = TunnelControlReader::spawn()?;
     tokio::pin!(interrupted);
     loop {
         tokio::select! {
@@ -2427,7 +2428,10 @@ async fn wait_for_tunnel_controls(
                 signal.map_err(|e| LpmError::Tunnel(format!("signal error: {e}")))?;
                 return Ok(());
             }
-            control = read_tunnel_control() => {
+            control = controls.recv() => {
+                let Some(control) = control else {
+                    return Ok(());
+                };
                 match control? {
                     TunnelControl::Quit => return Ok(()),
                     TunnelControl::OpenInspector => {
@@ -2522,24 +2526,75 @@ impl Drop for TunnelKeyModeGuard {
     }
 }
 
-async fn read_tunnel_control() -> Result<TunnelControl, LpmError> {
-    tokio::task::spawn_blocking(|| {
-        if !crossterm::event::poll(Duration::from_millis(100))
-            .map_err(|e| LpmError::Tunnel(format!("terminal input error: {e}")))?
-        {
-            return Ok(TunnelControl::Ignore);
-        }
+struct TunnelControlReader {
+    rx: tokio::sync::mpsc::Receiver<Result<TunnelControl, LpmError>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
 
-        match crossterm::event::read()
-            .map_err(|e| LpmError::Tunnel(format!("terminal input error: {e}")))?
-        {
-            crossterm::event::Event::Key(event) => Ok(tunnel_control_from_key(event)),
-            crossterm::event::Event::Resize(..) => Ok(TunnelControl::Resized),
-            _ => Ok(TunnelControl::Ignore),
+impl TunnelControlReader {
+    fn spawn() -> Result<Self, LpmError> {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("lpm-tunnel-keys".into())
+            .spawn(move || {
+                while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    match crossterm::event::poll(Duration::from_millis(100)) {
+                        Ok(false) => continue,
+                        Ok(true) => {}
+                        Err(e) => {
+                            let _ = tx.blocking_send(Err(LpmError::Tunnel(format!(
+                                "terminal input error: {e}"
+                            ))));
+                            break;
+                        }
+                    }
+                    if thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let control = match crossterm::event::read() {
+                        Ok(crossterm::event::Event::Key(event)) => tunnel_control_from_key(event),
+                        Ok(crossterm::event::Event::Resize(..)) => TunnelControl::Resized,
+                        Ok(_) => TunnelControl::Ignore,
+                        Err(e) => {
+                            let _ = tx.blocking_send(Err(LpmError::Tunnel(format!(
+                                "terminal input error: {e}"
+                            ))));
+                            break;
+                        }
+                    };
+                    if control == TunnelControl::Ignore {
+                        continue;
+                    }
+                    let quit = control == TunnelControl::Quit;
+                    if tx.blocking_send(Ok(control)).is_err() || quit {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| LpmError::Tunnel(format!("terminal input thread failed: {e}")))?;
+        Ok(Self {
+            rx,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    async fn recv(&mut self) -> Option<Result<TunnelControl, LpmError>> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for TunnelControlReader {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.rx.close();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
-    })
-    .await
-    .map_err(|e| LpmError::Tunnel(format!("terminal input task failed: {e}")))?
+    }
 }
 
 fn tunnel_control_from_key(event: crossterm::event::KeyEvent) -> TunnelControl {

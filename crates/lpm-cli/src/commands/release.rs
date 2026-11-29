@@ -304,8 +304,6 @@ pub(crate) async fn publish(
         &project_dir,
         &project_source.try_clone_directory()?,
     )?;
-    let workspace = initial_root.discover(&project_dir)?;
-    let allowed_manifests = release_workspace_manifest_paths(&workspace, true);
     let lock_directory = lpm_common::ProjectLockDirectory::open_or_create(
         &initial_root.directory,
         &initial_root.path,
@@ -318,7 +316,6 @@ pub(crate) async fn publish(
             options,
             json_output,
             initial_root.try_clone()?,
-            allowed_manifests,
         )
         .await?;
         lpm_common::with_project_exclusive_lock_async(
@@ -351,7 +348,6 @@ async fn plan_release_publish_under_workspace_lock(
     options: &ReleasePublishOptions,
     json_output: bool,
     initial_root: SelectedReleaseWorkspaceRoot,
-    allowed_manifests: Vec<PathBuf>,
 ) -> Result<Vec<ReleasePublishMember>, LpmError> {
     initial_root.validate_named_path()?;
     if options.dry_run {
@@ -360,6 +356,11 @@ async fn plan_release_publish_under_workspace_lock(
             &initial_root.directory,
         )?;
     } else {
+        let allowed_manifests = lpm_workspace::workspace_manifest_paths_from_open_root(
+            &initial_root.path,
+            &initial_root.directory,
+        )
+        .map_err(|error| LpmError::Workspace(error.to_string()))?;
         release_plan::recover_pending_release_transaction_from_open_root(
             &initial_root.path,
             &initial_root.directory,
@@ -503,10 +504,15 @@ async fn publish_intent_members(
     for (index, (member, is_published)) in members.iter().zip(&already_published).enumerate() {
         let name = member.intent.package_name().to_string();
         let version = member.intent.package_version().to_string();
+        let validate_workspace_generation = !options.dry_run && index > 0;
         if *is_published {
-            if let Err(error) =
-                validate_release_publish_member(&initial_root, &mut workspace, member, options)
-            {
+            if let Err(error) = validate_release_publish_member(
+                &initial_root,
+                &mut workspace,
+                member,
+                options,
+                validate_workspace_generation,
+            ) {
                 let error_summary = release_publish_error_summary(&error);
                 append_failed_and_unattempted_results(
                     &mut results,
@@ -536,6 +542,7 @@ async fn publish_intent_members(
             &mut workspace,
             member,
             options,
+            validate_workspace_generation,
             json_output,
         )
         .await
@@ -802,9 +809,14 @@ fn validate_release_publish_member(
     workspace: &mut ReleasePublishWorkspace,
     member: &ReleasePublishMember,
     options: &ReleasePublishOptions,
+    validate_workspace_generation: bool,
 ) -> Result<(), LpmError> {
-    let (projection, publish_manifest) =
-        current_release_publish_projection(initial_root, workspace, member, !options.dry_run)?;
+    let (projection, publish_manifest) = current_release_publish_projection(
+        initial_root,
+        workspace,
+        member,
+        validate_workspace_generation,
+    )?;
     publish::validate_intent_with_workspace_lock_held(
         &member.path,
         &publish_manifest,
@@ -823,10 +835,15 @@ async fn prepare_release_publish_member(
     workspace: &mut ReleasePublishWorkspace,
     member: &ReleasePublishMember,
     options: &ReleasePublishOptions,
+    validate_workspace_generation: bool,
     json_output: bool,
 ) -> Result<publish::PreparedPublish, LpmError> {
-    let (projection, publish_manifest) =
-        current_release_publish_projection(initial_root, workspace, member, !options.dry_run)?;
+    let (projection, publish_manifest) = current_release_publish_projection(
+        initial_root,
+        workspace,
+        member,
+        validate_workspace_generation,
+    )?;
     let prepared = publish::prepare_intent_with_workspace_lock_held(
         &member.path,
         publish_manifest,
@@ -860,15 +877,17 @@ async fn prepare_release_publish_member(
 }
 
 const RELEASE_PREFLIGHT_CONCURRENCY: usize = 4;
+const RELEASE_PREFLIGHT_HEAVY_METADATA_CONCURRENCY: usize = 1;
 
 async fn preflight_publish_members(
     client: &RegistryClient,
     members: &[ReleasePublishMember],
     clients: &publish::ReleasePublishClients,
 ) -> Result<Vec<bool>, LpmError> {
-    let permit_limit = u32::try_from(RELEASE_PREFLIGHT_CONCURRENCY)
-        .map_err(|_| LpmError::Registry("release preflight concurrency is invalid".into()))?;
-    let permits = tokio::sync::Semaphore::new(RELEASE_PREFLIGHT_CONCURRENCY);
+    let permits = publish::ReleasePreflightPermits::new(
+        RELEASE_PREFLIGHT_CONCURRENCY,
+        RELEASE_PREFLIGHT_HEAVY_METADATA_CONCURRENCY,
+    );
     let mut jobs = members
         .iter()
         .enumerate()
@@ -890,7 +909,6 @@ async fn preflight_publish_members(
             client,
             clients,
             &permits,
-            permit_limit,
         ));
     }
 
@@ -950,7 +968,6 @@ async fn preflight_publish_members(
                 client,
                 clients,
                 &permits,
-                permit_limit,
             ));
         }
     }
@@ -965,8 +982,7 @@ async fn run_release_preflight_job(
     member: &ReleasePublishMember,
     client: &RegistryClient,
     clients: &publish::ReleasePublishClients,
-    permits: &tokio::sync::Semaphore,
-    permit_limit: u32,
+    permits: &publish::ReleasePreflightPermits,
 ) -> (
     usize,
     usize,
@@ -974,7 +990,7 @@ async fn run_release_preflight_job(
 ) {
     let outcome = member
         .intent
-        .preflight_target(target_index, client, clients, permits, permit_limit)
+        .preflight_target(target_index, client, clients, permits)
         .await;
     (job_index, member_index, outcome)
 }

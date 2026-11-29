@@ -3,7 +3,49 @@
 use crate::log_buffer::LogBuffer;
 use lpm_tunnel::webhook::CapturedWebhook;
 use lpm_tunnel::webhook_buffer::WebhookBuffer;
+use std::cell::RefCell;
 use std::sync::Arc;
+
+pub(crate) const WEBHOOK_BODY_PREVIEW_MAX_LINES: usize = 20;
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedWebhookBodyPreview {
+    pub(crate) webhook_id: String,
+    pub(crate) lines: Vec<String>,
+    pub(crate) truncated: bool,
+}
+
+impl CachedWebhookBodyPreview {
+    pub(crate) fn build(wh: &CapturedWebhook) -> Self {
+        let mut lines = Vec::with_capacity(WEBHOOK_BODY_PREVIEW_MAX_LINES);
+        let mut truncated = false;
+        let pretty = serde_json::from_slice::<serde_json::Value>(&wh.request_body)
+            .ok()
+            .and_then(|json| serde_json::to_string_pretty(&json).ok());
+        let body_cow = if pretty.is_none() {
+            Some(String::from_utf8_lossy(&wh.request_body))
+        } else {
+            None
+        };
+        let display = pretty
+            .as_deref()
+            .or(body_cow.as_deref())
+            .unwrap_or_default();
+        for (idx, line) in display.lines().enumerate() {
+            if idx < WEBHOOK_BODY_PREVIEW_MAX_LINES {
+                lines.push(format!("  {line}"));
+            } else {
+                truncated = true;
+                break;
+            }
+        }
+        Self {
+            webhook_id: wh.id.clone(),
+            lines,
+            truncated,
+        }
+    }
+}
 
 /// Status of a service in the dashboard.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +122,7 @@ pub struct DashboardApp {
     /// open the inspector in the user's default browser without leaving
     /// the TUI.
     pub inspector_url: Option<String>,
+    webhook_body_preview_cache: RefCell<Option<CachedWebhookBodyPreview>>,
 }
 
 impl DashboardApp {
@@ -96,7 +139,23 @@ impl DashboardApp {
             webhook_scroll: 0,
             webhook_detail: None,
             inspector_url: None,
+            webhook_body_preview_cache: RefCell::new(None),
         }
+    }
+
+    pub(crate) fn with_webhook_body_preview<R>(
+        &self,
+        wh: &CapturedWebhook,
+        f: impl FnOnce(&CachedWebhookBodyPreview) -> R,
+    ) -> R {
+        let mut cache = self.webhook_body_preview_cache.borrow_mut();
+        let needs_rebuild = cache
+            .as_ref()
+            .is_none_or(|cached| cached.webhook_id != wh.id);
+        if needs_rebuild {
+            *cache = Some(CachedWebhookBodyPreview::build(wh));
+        }
+        f(cache.as_ref().expect("preview cache populated"))
     }
 
     pub fn select_next(&mut self) {
@@ -383,5 +442,31 @@ mod tests {
 
         app.active_tab = Tab::Services;
         assert_eq!(app.active_tab, Tab::Services);
+    }
+
+    #[test]
+    fn webhook_body_preview_cache_reuses_entry_and_rebuilds_on_id_change() {
+        let app = make_app(10, 0);
+        let mut wh1 = make_test_webhook("wh-1");
+        wh1.request_body =
+            br#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10,"k":11,"l":12,"m":13,"n":14,"o":15,"p":16,"q":17,"r":18,"s":19,"t":20}"#
+                .to_vec();
+
+        let (len1, truncated1) =
+            app.with_webhook_body_preview(&wh1, |p| (p.lines.len(), p.truncated));
+        assert_eq!(len1, WEBHOOK_BODY_PREVIEW_MAX_LINES);
+        assert!(truncated1);
+
+        // Mutating body while keeping the same ID proves the cache entry is reused.
+        wh1.request_body = b"different".to_vec();
+        let cached_len = app.with_webhook_body_preview(&wh1, |p| p.lines.len());
+        assert_eq!(cached_len, WEBHOOK_BODY_PREVIEW_MAX_LINES);
+
+        let mut wh2 = make_test_webhook("wh-2");
+        wh2.request_body = b"plain line".to_vec();
+        let (lines2, truncated2) =
+            app.with_webhook_body_preview(&wh2, |p| (p.lines.clone(), p.truncated));
+        assert_eq!(lines2, vec!["  plain line".to_string()]);
+        assert!(!truncated2);
     }
 }

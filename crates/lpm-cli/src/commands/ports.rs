@@ -198,9 +198,10 @@ fn run_declared_service_list(
             .iter()
             .filter_map(|(name, config)| {
                 service_list_port(name, config, &port_overrides).map(|port| {
-                    let status = match ports::check_port(port) {
-                        ports::PortStatus::Free => "free",
-                        ports::PortStatus::InUse { .. } => "in_use",
+                    let status = if ports::is_port_free(port) {
+                        "free"
+                    } else {
+                        "in_use"
                     };
                     serde_json::json!({
                         "service": name,
@@ -214,32 +215,40 @@ fn run_declared_service_list(
         return;
     }
 
-    let rows: Vec<_> = services
+    let declared: Vec<(&str, u16)> = services
         .iter()
         .filter_map(|(name, config)| {
-            service_list_port(name, config, &port_overrides).map(|port| {
-                let status = match ports::check_port(port) {
-                    ports::PortStatus::Free => crate::install_ui::terminal_line!(
-                        "{} {}",
+            service_list_port(name, config, &port_overrides).map(|port| (name.as_str(), port))
+        })
+        .collect();
+    let declared_ports: Vec<u16> = declared.iter().map(|(_, port)| *port).collect();
+    let statuses = ports::check_ports_batch(&declared_ports);
+
+    let rows: Vec<_> = declared
+        .into_iter()
+        .zip(statuses)
+        .map(|((name, port), port_status)| {
+            let status = match port_status {
+                ports::PortStatus::Free => crate::install_ui::terminal_line!(
+                    "{} {}",
+                    install_ui::bullet(true),
+                    install_ui::status_ok("ready")
+                ),
+                ports::PortStatus::InUse { pid, process_name } => {
+                    let owner = match (&pid, &process_name) {
+                        (Some(p), Some(n)) => format!("{n} (PID {p})"),
+                        (Some(p), None) => format!("PID {p}"),
+                        _ => "unknown".to_string(),
+                    };
+                    crate::install_ui::terminal_line!(
+                        "{} {} ({})",
                         install_ui::bullet(true),
-                        install_ui::status_ok("ready")
-                    ),
-                    ports::PortStatus::InUse { pid, process_name } => {
-                        let owner = match (&pid, &process_name) {
-                            (Some(p), Some(n)) => format!("{n} (PID {p})"),
-                            (Some(p), None) => format!("PID {p}"),
-                            _ => "unknown".to_string(),
-                        };
-                        crate::install_ui::terminal_line!(
-                            "{} {} ({})",
-                            install_ui::bullet(true),
-                            install_ui::status_ok("listening"),
-                            install_ui::dim(&owner)
-                        )
-                    }
-                };
-                (name.as_str(), port, status)
-            })
+                        install_ui::status_ok("listening"),
+                        install_ui::dim(&owner)
+                    )
+                }
+            };
+            (name, port, status)
         })
         .collect();
 

@@ -219,15 +219,25 @@ enum TunnelReachability {
     Unreachable,
 }
 
+fn tunnel_reachability_client() -> Result<&'static reqwest::Client, &'static str> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            lpm_http::client_builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|err| err.to_string())
+        })
+        .as_ref()
+        .map_err(String::as_str)
+}
+
 /// Quick HTTP HEAD check to see if a tunnel domain is reachable.
 async fn check_tunnel_reachability(domain: &str) -> TunnelReachability {
     let url = format!("https://{domain}");
-    let client = match lpm_http::client_builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return TunnelReachability::Unreachable,
+    let Ok(client) = tunnel_reachability_client() else {
+        return TunnelReachability::Unreachable;
     };
 
     match client.head(&url).send().await {

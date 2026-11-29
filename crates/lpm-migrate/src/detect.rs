@@ -104,18 +104,28 @@ pub(crate) fn snapshot_version(
     kind: SourceKind,
 ) -> Result<u32, LpmError> {
     match kind {
-        SourceKind::Npm => crate::npm::lockfile_version_from_value(&serde_json::from_str(content)?),
+        SourceKind::Npm => npm_version_from_snapshot(content),
         SourceKind::Yarn => Ok(yarn_version_from_snapshot(content)),
         SourceKind::Pnpm => Ok(pnpm_version_from_snapshot(content)),
         SourceKind::Bun => Ok(detect_bun_version(path)),
     }
 }
 
-/// npm: parse `lockfileVersion` from JSON.
+/// npm: parse `lockfileVersion` from JSON without building a full lockfile DOM.
 fn detect_npm_version(path: &Path) -> Result<u32, LpmError> {
     let content = crate::read_lockfile_snapshot(path)?;
-    let json: serde_json::Value = serde_json::from_str(&content)?;
-    crate::npm::lockfile_version_from_value(&json)
+    npm_version_from_snapshot(&content)
+}
+
+fn npm_version_from_snapshot(content: &str) -> Result<u32, LpmError> {
+    #[derive(serde::Deserialize)]
+    struct NpmLockfileHeader {
+        #[serde(rename = "lockfileVersion")]
+        lockfile_version: Option<serde_json::Value>,
+    }
+
+    let header: NpmLockfileHeader = serde_json::from_str(content)?;
+    crate::npm::lockfile_version_from_field_pub(header.lockfile_version.as_ref())
 }
 
 /// yarn: check for `# yarn lockfile v1` or Berry's `__metadata` block.

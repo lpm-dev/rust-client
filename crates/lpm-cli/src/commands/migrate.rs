@@ -40,10 +40,12 @@ pub async fn run(
     }
 
     let workspace = migration_workspace(cwd)?;
+    let has_workspace = workspace.is_some();
     // Refused before any lock, so that a refusal leaves no `.lpm` behind.
     refuse_existing_lockfile(cwd, force, dry_run)?;
     let firewall_bypass_report =
         std::sync::Arc::new(super::install::FirewallBypassReport::default());
+    let prediscovered_workspace = (dry_run || !has_workspace).then_some(workspace);
     let migration = migrate_and_install(
         client,
         cwd,
@@ -54,11 +56,12 @@ pub async fn run(
             allow_registry_change,
             force,
             json,
-            workspace_root: workspace.is_some(),
+            workspace_root: has_workspace,
+            prediscovered_workspace,
             firewall_bypass_report: std::sync::Arc::clone(&firewall_bypass_report),
         },
     );
-    let migrated = if dry_run || workspace.is_none() {
+    let migrated = if dry_run || !has_workspace {
         migration.await?
     } else {
         super::install::workspace_lockfile::with_project_install_lock(cwd, migration).await?
@@ -73,10 +76,11 @@ pub async fn run(
     }
 
     // CI template (optional)
+    let mut wrote_after_install_seal = !skip_verify;
     if !no_ci {
         if ci {
             // --ci flag: actually generate the template file
-            generate_ci_template(cwd, json, &mut migration_backup)?;
+            wrote_after_install_seal |= generate_ci_template(cwd, json, &mut migration_backup)?;
         } else if let Some(platform) = lpm_migrate::ci::detect_ci_platform(cwd)
             && !json
         {
@@ -95,7 +99,11 @@ pub async fn run(
     }
 
     // The backup stays so `lpm migrate --rollback` can undo the migration.
-    migration_backup.seal()?;
+    // `migrate_and_install` already sealed after all install/npmrc writes, so
+    // only re-seal if verification scripts or CI template generation ran since.
+    if wrote_after_install_seal {
+        migration_backup.seal()?;
+    }
 
     // Summary
     if json {
@@ -164,6 +172,7 @@ struct MigrationInstallOptions {
     force: bool,
     json: bool,
     workspace_root: bool,
+    prediscovered_workspace: Option<Option<lpm_workspace::Workspace>>,
     firewall_bypass_report: std::sync::Arc<super::install::FirewallBypassReport>,
 }
 
@@ -187,9 +196,13 @@ async fn migrate_and_install(
         force,
         json,
         workspace_root,
+        prediscovered_workspace,
         firewall_bypass_report,
     } = options;
-    let workspace = migration_workspace(cwd)?;
+    let workspace = match prediscovered_workspace {
+        Some(workspace) => workspace,
+        None => migration_workspace(cwd)?,
+    };
     if workspace.is_some() != workspace_root {
         return Err(LpmError::Script(
             "workspace configuration changed while migration waited; retry the command".into(),
@@ -210,7 +223,9 @@ async fn migrate_and_install(
         install_ui::phase("Detecting current package manager");
     }
 
-    let mut result = lpm_migrate::migrate(cwd)?;
+    let workspace_member_count = workspace.as_ref().map_or(0, |ws| ws.members.len());
+    let mut result =
+        lpm_migrate::migrate_with_workspace_members(cwd, Some(workspace_member_count))?;
 
     if !json {
         render_detected_source(&result, dry_run);
@@ -401,97 +416,68 @@ async fn migrate_and_install(
     // Every exit that keeps the migration records what it wrote, so a later
     // `--rollback` can tell LPM's writes from the user's.
     let applied: Result<(), LpmError> = async {
+        // Copy patch files and record lockfile patch hashes before writing
+        // lpm.lock once so patch migrations never write the lockfile twice.
+        if patches_plan.has_entries()
+            && let Err(e) = copy_patch_files(cwd, &patches_plan.to_apply).and_then(|_| {
+                record_migrated_patch_records(cwd, &mut result.lockfile, &patches_plan.to_apply)
+            })
+        {
+            render_migration_failure_with_rollback(&e, &mut migration_backup);
+            return Err(e);
+        }
+
         if let Err(e) = result.lockfile.write_all(&lockfile_path) {
             render_migration_failure_with_rollback(&e, &mut migration_backup);
             return Err(LpmError::Script(format!("failed to write lockfile: {e}")));
         }
 
-        // Apply the validated `pnpm.overrides` translation to
-        // `package.json > lpm.overrides`. The plan was already checked for
-        // blocking errors before any disk mutation; reaching here means every
-        // entry in `to_apply` is parsable and non-conflicting.
-        //
-        // On failure: the backup chain (extended above when the plan had
-        // entries) carries package.json, so `migration_backup.rollback()`
-        // restores it cleanly along with the lockfile.
-        if overrides_plan.has_entries() {
-            if let Err(e) =
-                apply_overrides_to_package_json(&pkg_json_path, &overrides_plan.to_apply)
-            {
+        // Coalesce validated `pnpm.overrides`, `pnpm.patchedDependencies`, and
+        // `pnpm.peerDependencyRules` updates into one atomic package.json write.
+        if overrides_plan.has_entries()
+            || patches_plan.has_entries()
+            || peer_rules_plan.has_entries()
+        {
+            if let Err(e) = apply_package_json_translations(
+                &pkg_json_path,
+                &overrides_plan,
+                &patches_plan,
+                &peer_rules_plan,
+            ) {
                 render_migration_failure_with_rollback(&e, &mut migration_backup);
                 return Err(e);
             }
             if !json {
-                let n = overrides_plan.to_apply.len();
-                install_ui::done_untrusted(&format!(
-                    "Translated {n} `pnpm.overrides` entr{} -> `lpm.overrides`",
-                    if n == 1 { "y" } else { "ies" },
-                ));
-            }
-        }
-
-        // Apply the validated `pnpm.patchedDependencies` translation.
-        // Per-entry: copy the source patch file into LPM's
-        // canonical `patches/<safe_key>.patch` location (skipped for
-        // self-copy entries), then write the matching
-        // `lpm.patchedDependencies[key] = { path, originalIntegrity }`
-        // block to package.json.
-        //
-        // Same rollback contract as the overrides apply: any failure
-        // triggers `migration_backup.rollback()` which restores
-        // package.json, removes any newly-written patch files (tracked
-        // via the v2 manifest's `created` list), and brings the
-        // pre-existing destination paths back from their backups.
-        if patches_plan.has_entries() {
-            if let Err(e) = apply_patches(&pkg_json_path, &patches_plan.to_apply) {
-                render_migration_failure_with_rollback(&e, &mut migration_backup);
-                return Err(e);
-            }
-            if let Err(e) =
-                record_migrated_patch_records(cwd, &mut result.lockfile, &patches_plan.to_apply)
-                    .and_then(|_| {
-                        result.lockfile.write_all(&lockfile_path).map_err(|e| {
-                            LpmError::Script(format!("failed to write lockfile patch records: {e}"))
-                        })
-                    })
-            {
-                render_migration_failure_with_rollback(&e, &mut migration_backup);
-                return Err(e);
-            }
-            if !json {
-                let n = patches_plan.to_apply.len();
-                let copied = patches_plan
-                    .to_apply
-                    .iter()
-                    .filter(|t| !t.is_self_copy)
-                    .count();
-                install_ui::done_untrusted(&format!(
-                    "Translated {n} `pnpm.patchedDependencies` entr{} -> `lpm.patchedDependencies` \
-                     ({copied} patch file{} copied)",
-                    if n == 1 { "y" } else { "ies" },
-                    if copied == 1 { "" } else { "s" },
-                ));
-            }
-        }
-
-        // Apply the validated `pnpm.peerDependencyRules` translation to
-        // `lpm.peerDependencyRules`. Three sub-fields are appended/merged
-        // independently. Same rollback contract: any failure triggers
-        // `migration_backup.rollback()` which restores package.json from the
-        // backup taken alongside the lockfile.
-        if peer_rules_plan.has_entries() {
-            if let Err(e) = apply_peer_rules_to_package_json(&pkg_json_path, &peer_rules_plan) {
-                render_migration_failure_with_rollback(&e, &mut migration_backup);
-                return Err(e);
-            }
-            if !json {
-                let n = peer_rules_plan.ignore_missing_to_apply.len()
-                    + peer_rules_plan.allow_any_to_apply.len()
-                    + peer_rules_plan.allowed_versions_to_apply.len();
-                install_ui::done_untrusted(&format!(
-                    "Translated {n} `pnpm.peerDependencyRules` entr{} -> `lpm.peerDependencyRules`",
-                    if n == 1 { "y" } else { "ies" },
-                ));
+                if overrides_plan.has_entries() {
+                    let n = overrides_plan.to_apply.len();
+                    install_ui::done_untrusted(&format!(
+                        "Translated {n} `pnpm.overrides` entr{} -> `lpm.overrides`",
+                        if n == 1 { "y" } else { "ies" },
+                    ));
+                }
+                if patches_plan.has_entries() {
+                    let n = patches_plan.to_apply.len();
+                    let copied = patches_plan
+                        .to_apply
+                        .iter()
+                        .filter(|t| !t.is_self_copy)
+                        .count();
+                    install_ui::done_untrusted(&format!(
+                        "Translated {n} `pnpm.patchedDependencies` entr{} -> `lpm.patchedDependencies` \
+                         ({copied} patch file{} copied)",
+                        if n == 1 { "y" } else { "ies" },
+                        if copied == 1 { "" } else { "s" },
+                    ));
+                }
+                if peer_rules_plan.has_entries() {
+                    let n = peer_rules_plan.ignore_missing_to_apply.len()
+                        + peer_rules_plan.allow_any_to_apply.len()
+                        + peer_rules_plan.allowed_versions_to_apply.len();
+                    install_ui::done_untrusted(&format!(
+                        "Translated {n} `pnpm.peerDependencyRules` entr{} -> `lpm.peerDependencyRules`",
+                        if n == 1 { "y" } else { "ies" },
+                    ));
+                }
             }
         }
 
@@ -781,7 +767,6 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
             return Err(LpmError::Script(format!("failed to write .npmrc: {e}")));
         }
 
-        backup.seal()?;
         if !json {
             install_ui::done("Updated .npmrc");
         }
@@ -807,7 +792,6 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
             return Err(LpmError::Script(format!("failed to write .npmrc: {e}")));
         }
 
-        backup.seal()?;
         if !json {
             install_ui::done("Configured .npmrc");
         }
@@ -961,11 +945,12 @@ async fn run_verification(
 }
 
 /// Generate a CI workflow template for the detected platform.
+/// Returns `true` when a file was written.
 fn generate_ci_template(
     cwd: &Path,
     json: bool,
     backup: &mut MigrationBackup,
-) -> Result<(), LpmError> {
+) -> Result<bool, LpmError> {
     let platform = match lpm_migrate::ci::detect_ci_platform(cwd) {
         Some(p) => p,
         None => {
@@ -975,7 +960,7 @@ fn generate_ci_template(
                     "info".blue().bold()
                 );
             }
-            return Ok(());
+            return Ok(false);
         }
     };
 
@@ -990,7 +975,6 @@ fn generate_ci_template(
             output_path.display()
         ))
     })?;
-    backup.seal()?;
 
     if !json {
         install_ui::done_untrusted(&format!(
@@ -1002,7 +986,7 @@ fn generate_ci_template(
         ));
     }
 
-    Ok(())
+    Ok(true)
 }
 
 fn run_rollback(cwd: &Path, force: bool, json: bool) -> Result<(), LpmError> {
@@ -1135,17 +1119,11 @@ fn render_overrides_plan_errors(plan: &super::migrate_overrides::PnpmOverridesPl
     ));
 }
 
-/// Merge the validated `pnpm.overrides` plan into
-/// `package.json > lpm.overrides` with an atomic write.
-///
-/// Mirrors the JSON-Value-mutation pattern used by
-/// `commands::patch::update_package_json_patches` so existing key
-/// ordering is preserved (the workspace enables `serde_json`'s
-/// `preserve_order` feature). Atomic replacement prevents a partial
-/// write from leaving the manifest corrupted.
-fn apply_overrides_to_package_json(
+fn apply_package_json_translations(
     pkg_path: &Path,
-    to_apply: &std::collections::HashMap<String, String>,
+    overrides_plan: &super::migrate_overrides::PnpmOverridesPlan,
+    patches_plan: &super::migrate_patches::PnpmPatchesPlan,
+    peer_rules_plan: &super::migrate_peer_rules::PnpmPeerRulesPlan,
 ) -> Result<(), LpmError> {
     let raw = lpm_common::read_text_file_capped(pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
         .map_err(|e| {
@@ -1155,6 +1133,29 @@ fn apply_overrides_to_package_json(
         serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
             .map_err(|e| LpmError::Script(format!("package.json malformed: {e}")))?;
 
+    if overrides_plan.has_entries() {
+        apply_overrides_into_value(&mut value, &overrides_plan.to_apply)?;
+    }
+    if patches_plan.has_entries() {
+        apply_patches_into_value(&mut value, &patches_plan.to_apply)?;
+    }
+    if peer_rules_plan.has_entries() {
+        apply_peer_rules_into_value(&mut value, peer_rules_plan)?;
+    }
+
+    let mut output = serde_json::to_string_pretty(&value)
+        .map_err(|e| LpmError::Script(format!("failed to re-serialize package.json: {e}")))?;
+    if !output.ends_with('\n') {
+        output.push('\n');
+    }
+
+    lpm_common::write_file_atomic(pkg_path, output.as_bytes()).map_err(LpmError::Io)
+}
+
+fn apply_overrides_into_value(
+    value: &mut serde_json::Value,
+    to_apply: &std::collections::HashMap<String, String>,
+) -> Result<(), LpmError> {
     let lpm_section = value
         .as_object_mut()
         .ok_or_else(|| LpmError::Script("package.json root is not an object".into()))?
@@ -1172,20 +1173,10 @@ fn apply_overrides_to_package_json(
         .as_object_mut()
         .ok_or_else(|| LpmError::Script("package.json `lpm.overrides` is not an object".into()))?;
 
-    // Merge: each entry in `to_apply` is either a brand-new key or an
-    // idempotent re-write of an existing same-target entry (the planner
-    // already filtered out conflicts).
     for (key, target) in to_apply {
         overrides_obj.insert(key.clone(), serde_json::Value::String(target.clone()));
     }
-
-    let mut output = serde_json::to_string_pretty(&value)
-        .map_err(|e| LpmError::Script(format!("failed to re-serialize package.json: {e}")))?;
-    if !output.ends_with('\n') {
-        output.push('\n');
-    }
-
-    lpm_common::write_file_atomic(pkg_path, output.as_bytes()).map_err(LpmError::Io)
+    Ok(())
 }
 
 /// Render a structured `pnpm.patchedDependencies` translation-plan
@@ -1423,34 +1414,10 @@ fn render_peer_rules_plan_errors(plan: &super::migrate_peer_rules::PnpmPeerRules
     ));
 }
 
-/// Apply a validated peer-rules plan to
-/// `package.json > lpm.peerDependencyRules`. Three sub-fields are
-/// merged independently:
-///
-/// - `ignoreMissing` — append new names to the existing array,
-///   preserving order.
-/// - `allowAny` — append new patterns to the existing array,
-///   preserving order.
-/// - `allowedVersions` — insert each new (name, range) pair into the
-///   existing object. The planner already filtered out same-name
-///   same-range no-ops and same-name different-range conflicts.
-///
-/// Atomic replacement prevents a partial write from corrupting the
-/// manifest. The caller is responsible for rolling back via
-/// `migration_backup.rollback()` on failure — `package.json` is
-/// already in the backup chain by the time this runs.
-fn apply_peer_rules_to_package_json(
-    pkg_path: &Path,
+fn apply_peer_rules_into_value(
+    value: &mut serde_json::Value,
     plan: &super::migrate_peer_rules::PnpmPeerRulesPlan,
 ) -> Result<(), LpmError> {
-    let raw = lpm_common::read_text_file_capped(pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-        .map_err(|e| {
-        LpmError::Script(format!("package.json at {pkg_path:?} unreadable: {e}"))
-    })?;
-    let mut value: serde_json::Value =
-        serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
-            .map_err(|e| LpmError::Script(format!("package.json malformed: {e}")))?;
-
     let lpm_section = value
         .as_object_mut()
         .ok_or_else(|| LpmError::Script("package.json root is not an object".into()))?
@@ -1514,29 +1481,13 @@ fn apply_peer_rules_to_package_json(
         }
     }
 
-    let mut output = serde_json::to_string_pretty(&value)
-        .map_err(|e| LpmError::Script(format!("failed to re-serialize package.json: {e}")))?;
-    if !output.ends_with('\n') {
-        output.push('\n');
-    }
-
-    lpm_common::write_file_atomic(pkg_path, output.as_bytes()).map_err(LpmError::Io)
+    Ok(())
 }
 
-/// Apply a validated patches plan: copy each patch file into LPM's
-/// canonical `patches/<safe_key>.patch` location (skipping self-copy
-/// entries) and merge the matching `lpm.patchedDependencies[key]`
-/// block into `package.json`. The caller is responsible for rolling
-/// back via `migration_backup.rollback()` on failure — every file we
-/// write here is tracked in the backup chain.
-fn apply_patches(
-    pkg_path: &Path,
+fn copy_patch_files(
+    project_dir: &Path,
     to_apply: &[super::migrate_patches::PatchTranslation],
 ) -> Result<(), LpmError> {
-    use std::collections::HashMap;
-
-    // 1. Copy patch files. Track each new write through the backup
-    //    chain so rollback knows to remove them.
     for t in to_apply {
         if t.is_self_copy {
             continue;
@@ -1547,34 +1498,15 @@ fn apply_patches(
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
         )?
         .0;
-        backup::write_output(
-            pkg_path
-                .parent()
-                .ok_or_else(|| LpmError::Script("missing project directory".into()))?,
-            &t.dest_absolute,
-            content.as_bytes(),
-        )?;
+        backup::write_output(project_dir, &t.dest_absolute, content.as_bytes())?;
     }
+    Ok(())
+}
 
-    // 2. Merge the manifest entries into `lpm.patchedDependencies`.
-    //    Atomic JSON Value mutation pattern (mirrors the overrides
-    //    apply step + commands::patch::update_package_json_patches).
-    let mut entries: HashMap<String, (String, String)> = HashMap::new();
-    for t in to_apply {
-        entries.insert(
-            t.lpm_key.clone(),
-            (t.dest_relative.clone(), t.integrity.clone()),
-        );
-    }
-
-    let raw = lpm_common::read_text_file_capped(pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-        .map_err(|e| {
-        LpmError::Script(format!("package.json at {pkg_path:?} unreadable: {e}"))
-    })?;
-    let mut value: serde_json::Value =
-        serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
-            .map_err(|e| LpmError::Script(format!("package.json malformed: {e}")))?;
-
+fn apply_patches_into_value(
+    value: &mut serde_json::Value,
+    to_apply: &[super::migrate_patches::PatchTranslation],
+) -> Result<(), LpmError> {
     {
         let lpm_section = value
             .as_object_mut()
@@ -1593,34 +1525,17 @@ fn apply_patches(
             LpmError::Script("package.json `lpm.patchedDependencies` is not an object".into())
         })?;
 
-        for (key, (path, integrity)) in &entries {
+        for t in to_apply {
             patches_obj.insert(
-                key.clone(),
+                t.lpm_key.clone(),
                 serde_json::json!({
-                    "path": path,
-                    "originalIntegrity": integrity,
+                    "path": t.dest_relative,
+                    "originalIntegrity": t.integrity,
                 }),
             );
         }
-    } // drop the lpm-side mut borrows so we can re-borrow `value` for pnpm
+    }
 
-    // 3. Rewrite `pnpm.patchedDependencies` values for non-self-copy
-    //    entries to point at LPM's canonical destination. This keeps
-    //    the diff-aware install-time warning correctly silent
-    //    post-migrate when the user had a non-canonical source path —
-    //    without it, `pnpm[k] = "vendor/x.patch"` and
-    //    `lpm[k].path = "patches/x.patch"` would diverge at the path
-    //    level even though both refer to the same patch and the
-    //    migration has done its job.
-    //
-    //    Self-copy entries already point at the canonical path (that
-    //    was the precondition for `is_self_copy = true`), so they
-    //    don't need rewriting.
-    //
-    //    Pnpm itself remains usable: the file we just copied to the
-    //    canonical destination is what pnpm now finds at the rewritten
-    //    path. The original source file is left in place — the user
-    //    can clean it up at their leisure.
     if to_apply.iter().any(|t| !t.is_self_copy) {
         let pnpm_section = value
             .as_object_mut()
@@ -1644,13 +1559,7 @@ fn apply_patches(
         }
     }
 
-    let mut output = serde_json::to_string_pretty(&value)
-        .map_err(|e| LpmError::Script(format!("failed to re-serialize package.json: {e}")))?;
-    if !output.ends_with('\n') {
-        output.push('\n');
-    }
-
-    lpm_common::write_file_atomic(pkg_path, output.as_bytes()).map_err(LpmError::Io)
+    Ok(())
 }
 
 fn record_migrated_patch_records(

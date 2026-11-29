@@ -87,21 +87,24 @@ pub(super) fn write_remote_artifact_from_local_entry_with_root<W: Write>(
         let mut copied = 0;
         if let Some(archive) = archive {
             let mut total_bytes = 0;
-            lpm_extractor::visit_tar_archive(
-                flate2::read::GzDecoder::new(archive),
-                archive_limits(),
-                |mut entry| {
-                    let path = entry.path().to_path_buf();
-                    validate_output_entry(&entry, &path, &mut total_bytes, "task cache archive")?;
-                    copy_entry(
-                        &mut builder,
-                        &mut entry,
-                        &Path::new(REMOTE_OUTPUTS_DIR).join(&path),
-                    )?;
-                    copied += 1;
-                    Ok(std::ops::ControlFlow::<()>::Continue(()))
-                },
-            )?;
+            let reader = std::io::BufReader::with_capacity(
+                super::ARCHIVE_IO_BUFFER_BYTES,
+                flate2::bufread::GzDecoder::new(std::io::BufReader::with_capacity(
+                    super::ARCHIVE_IO_BUFFER_BYTES,
+                    archive,
+                )),
+            );
+            lpm_extractor::visit_tar_archive(reader, archive_limits(), |mut entry| {
+                let path = entry.path().to_path_buf();
+                validate_output_entry(&entry, &path, &mut total_bytes, "task cache archive")?;
+                copy_entry(
+                    &mut builder,
+                    &mut entry,
+                    &Path::new(REMOTE_OUTPUTS_DIR).join(&path),
+                )?;
+                copied += 1;
+                Ok(std::ops::ControlFlow::<()>::Continue(()))
+            })?;
         }
         if copied != meta.output_file_count {
             return Err(LpmError::Task(format!(
@@ -165,58 +168,66 @@ fn write_local_entry_from_remote_artifact(
     let mut meta_json = None;
     let mut stdout = None;
     let mut stderr = None;
-    let mut outputs: Option<tar::Builder<flate2::write::GzEncoder<std::fs::File>>> = None;
+    let mut outputs: Option<
+        tar::Builder<flate2::write::GzEncoder<std::io::BufWriter<std::fs::File>>>,
+    > = None;
     let mut output_file_count = 0;
     let mut total_bytes = 0;
 
-    lpm_extractor::visit_tar_archive(
-        flate2::read::GzDecoder::new(artifact),
-        archive_limits(),
-        |mut entry| {
-            let path = entry.path().to_path_buf();
-            let log = match path.to_str() {
-                Some(REMOTE_META) => Some((&mut meta_json, lpm_common::STATE_FILE_SIZE_CAP_BYTES)),
-                Some(REMOTE_STDOUT) => Some((&mut stdout, MAX_CACHE_LOG_BYTES)),
-                Some(REMOTE_STDERR) => Some((&mut stderr, MAX_CACHE_LOG_BYTES)),
-                _ => None,
-            };
-            if let Some((slot, cap)) = log {
-                validate_archive_entry_type(entry.header().entry_type(), &path, label)?;
-                let size = entry.header().size().unwrap_or(0);
-                check_archive_size_limits(size, &mut total_bytes, &path, label)?;
-                validate_text_entry_size(size, cap, &path)?;
-                if slot.is_some() {
-                    return Err(LpmError::Task(format!(
-                        "{label} contains a duplicate {}",
-                        path.display()
-                    )));
-                }
-                *slot = Some(read_entry_to_string(&mut entry, &path)?);
-                return Ok(std::ops::ControlFlow::<()>::Continue(()));
+    let reader = std::io::BufReader::with_capacity(
+        super::ARCHIVE_IO_BUFFER_BYTES,
+        flate2::bufread::GzDecoder::new(std::io::BufReader::with_capacity(
+            super::ARCHIVE_IO_BUFFER_BYTES,
+            artifact,
+        )),
+    );
+    lpm_extractor::visit_tar_archive(reader, archive_limits(), |mut entry| {
+        let path = entry.path().to_path_buf();
+        let log = match path.to_str() {
+            Some(REMOTE_META) => Some((&mut meta_json, lpm_common::STATE_FILE_SIZE_CAP_BYTES)),
+            Some(REMOTE_STDOUT) => Some((&mut stdout, MAX_CACHE_LOG_BYTES)),
+            Some(REMOTE_STDERR) => Some((&mut stderr, MAX_CACHE_LOG_BYTES)),
+            _ => None,
+        };
+        if let Some((slot, cap)) = log {
+            validate_archive_entry_type(entry.header().entry_type(), &path, label)?;
+            let size = entry.header().size().unwrap_or(0);
+            check_archive_size_limits(size, &mut total_bytes, &path, label)?;
+            validate_text_entry_size(size, cap, &path)?;
+            if slot.is_some() {
+                return Err(LpmError::Task(format!(
+                    "{label} contains a duplicate {}",
+                    path.display()
+                )));
             }
+            *slot = Some(read_entry_to_string(&mut entry, &path)?);
+            return Ok(std::ops::ControlFlow::<()>::Continue(()));
+        }
 
-            let relative = match path.strip_prefix(REMOTE_OUTPUTS_DIR) {
-                Ok(relative) if !relative.as_os_str().is_empty() => relative.to_path_buf(),
-                _ => {
-                    return Err(LpmError::Task(format!(
-                        "{label} contains unexpected entry: {}",
-                        path.display()
-                    )));
-                }
-            };
-            validate_output_entry(&entry, &path, &mut total_bytes, label)?;
-            let builder = match &mut outputs {
-                Some(builder) => builder,
-                empty => empty.insert(tar::Builder::new(flate2::write::GzEncoder::new(
+        let relative = match path.strip_prefix(REMOTE_OUTPUTS_DIR) {
+            Ok(relative) if !relative.as_os_str().is_empty() => relative.to_path_buf(),
+            _ => {
+                return Err(LpmError::Task(format!(
+                    "{label} contains unexpected entry: {}",
+                    path.display()
+                )));
+            }
+        };
+        validate_output_entry(&entry, &path, &mut total_bytes, label)?;
+        let builder = match &mut outputs {
+            Some(builder) => builder,
+            empty => empty.insert(tar::Builder::new(flate2::write::GzEncoder::new(
+                std::io::BufWriter::with_capacity(
+                    super::ARCHIVE_IO_BUFFER_BYTES,
                     create_private_cache_file(staging, "outputs.tar.gz")?,
-                    flate2::Compression::fast(),
-                ))),
-            };
-            copy_entry(builder, &mut entry, &relative)?;
-            output_file_count += 1;
-            Ok(std::ops::ControlFlow::<()>::Continue(()))
-        },
-    )?;
+                ),
+                flate2::Compression::fast(),
+            ))),
+        };
+        copy_entry(builder, &mut entry, &relative)?;
+        output_file_count += 1;
+        Ok(std::ops::ControlFlow::<()>::Continue(()))
+    })?;
 
     let meta_json =
         meta_json.ok_or_else(|| LpmError::Task(format!("{label} is missing {REMOTE_META}")))?;
@@ -240,10 +251,13 @@ fn write_local_entry_from_remote_artifact(
         stderr.ok_or_else(|| LpmError::Task(format!("{label} is missing {REMOTE_STDERR}")))?;
 
     if let Some(builder) = outputs {
-        let file = builder
+        let buffered = builder
             .into_inner()
             .and_then(flate2::write::GzEncoder::finish)
             .map_err(|e| LpmError::Task(format!("failed to finish task cache archive: {e}")))?;
+        let file = buffered
+            .into_inner()
+            .map_err(|error| LpmError::Io(error.into_error()))?;
         file.sync_all()?;
     }
     write_private_cache_file(staging, "stdout.log", stdout.as_bytes())?;

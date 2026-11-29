@@ -1,6 +1,7 @@
-use crate::{LpmError, LpmRoot};
-use cap_fs_ext::DirExt as _;
+use crate::{LpmError, LpmRoot, SingleFileExclusiveLockHandle};
+use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug)]
@@ -117,6 +118,133 @@ impl GlobalInstallsDirectory {
                 "open without following filesystem links",
             )),
         }
+    }
+
+    pub fn open_if_exists(root: &LpmRoot) -> Result<Option<Self>, LpmError> {
+        let Some(global) = open_global_directory(root)? else {
+            return Ok(None);
+        };
+        let display = root.global_installs();
+        match global.open_dir_nofollow(Path::new("installs")) {
+            Ok(directory) => Ok(Some(Self { directory, display })),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(contextual_io_error(
+                error,
+                "global installs directory",
+                &display,
+                "open without following filesystem links",
+            )),
+        }
+    }
+
+    pub fn try_clone(&self) -> Result<Self, LpmError> {
+        let directory = self.directory.try_clone().map_err(|error| {
+            contextual_io_error(error, "global installs directory", &self.display, "clone")
+        })?;
+        Ok(Self {
+            directory,
+            display: self.display.clone(),
+        })
+    }
+
+    pub fn is_real_dir_entry(&self, leaf: &OsStr) -> std::io::Result<Option<bool>> {
+        validate_leaf_io(leaf)?;
+        match self.directory.symlink_metadata(Path::new(leaf)) {
+            Ok(metadata) => Ok(Some(
+                metadata.is_dir() && !crate::symlink::cap_metadata_is_link(&metadata),
+            )),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn rename_entry(&self, from: &OsStr, to: &OsStr) -> std::io::Result<()> {
+        validate_leaf_io(from)?;
+        validate_leaf_io(to)?;
+        self.directory
+            .rename(Path::new(from), &self.directory, Path::new(to))
+    }
+
+    pub fn sync_dir(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        // Reopen through the capability: Linux O_PATH descriptors cannot be synced.
+        self.directory.open(".")?.sync_all()?;
+        Ok(())
+    }
+
+    pub fn try_lock_entry(
+        &self,
+        leaf: &OsStr,
+    ) -> Result<Option<SingleFileExclusiveLockHandle>, LpmError> {
+        validate_leaf(leaf)?;
+        let display = self.display.join(leaf);
+        let mut options = cap_std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create(true)
+            .follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = self
+            .directory
+            .open_with(Path::new(leaf), &options)
+            .map(cap_std::fs::File::into_std)
+            .map_err(|error| contextual_io_error(error, "global sweep lock", &display, "open"))?;
+        crate::try_acquire_single_file_exclusive_lock_from_file(file)
+    }
+
+    pub fn remove_dir_entry_counting_freed_bytes(&self, leaf: &OsStr) -> std::io::Result<u64> {
+        validate_leaf_io(leaf)?;
+        let dir = match self.directory.open_dir_nofollow(Path::new(leaf)) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let freed = crate::symlink::clear_directory_counting_freed_bytes(&dir)?;
+        drop(dir);
+        match self.directory.remove_dir(Path::new(leaf)) {
+            Ok(()) => Ok(freed),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(freed),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn remove_file_entry_if_exists(&self, leaf: &OsStr) -> std::io::Result<()> {
+        validate_leaf_io(leaf)?;
+        match self.directory.remove_file(Path::new(leaf)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn list_entries_with_prefix(&self, prefix: &str) -> std::io::Result<Vec<(String, bool)>> {
+        let mut out = Vec::new();
+        for entry in self.directory.entries()? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let os_name = entry.file_name();
+            let Some(name) = os_name.to_str() else {
+                continue;
+            };
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let is_real_dir = match self.directory.symlink_metadata(Path::new(&os_name)) {
+                Ok(meta) => meta.is_dir() && !crate::symlink::cap_metadata_is_link(&meta),
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(_) => false,
+            };
+            out.push((name.to_owned(), is_real_dir));
+        }
+        Ok(out)
     }
 
     pub fn as_dir(&self) -> &cap_std::fs::Dir {
@@ -270,7 +398,7 @@ fn open_or_create_directory(
         })
 }
 
-fn validate_leaf(leaf: &OsStr) -> Result<(), LpmError> {
+fn validate_leaf_io(leaf: &OsStr) -> std::io::Result<()> {
     let path = Path::new(leaf);
     let mut components = path.components();
     let valid = matches!(
@@ -280,13 +408,17 @@ fn validate_leaf(leaf: &OsStr) -> Result<(), LpmError> {
     if valid {
         return Ok(());
     }
-    Err(LpmError::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
+    Err(std::io::Error::new(
+        ErrorKind::InvalidInput,
         format!(
             "refusing global install root leaf that is not one normal path component: {:?}",
             leaf
         ),
-    )))
+    ))
+}
+
+fn validate_leaf(leaf: &OsStr) -> Result<(), LpmError> {
+    validate_leaf_io(leaf).map_err(LpmError::Io)
 }
 
 fn contextual_io_error(

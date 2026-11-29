@@ -14,6 +14,22 @@ const RESTORE_TOKEN_BYTES: usize = 32;
 const MAX_RESTORE_REGISTRY_BYTES: u64 = 16 * 1024;
 const MAX_RESTORE_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 
+fn copy_with_reusable_buffer(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    loop {
+        let bytes_read = match reader.read(buf) {
+            Ok(0) => return Ok(()),
+            Ok(bytes_read) => bytes_read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        writer.write_all(&buf[..bytes_read])?;
+    }
+}
+
 /// Restore a cache archive only after all entries pass validation.
 #[cfg(test)]
 pub(super) fn restore_archive(
@@ -64,7 +80,13 @@ fn stage_cache_archive_with_project(
     project: &OpenProject,
     label: &str,
 ) -> Result<StagedOutputs, LpmError> {
-    let dec = flate2::read::GzDecoder::new(archive_file);
+    let dec = std::io::BufReader::with_capacity(
+        ARCHIVE_IO_BUFFER_BYTES,
+        flate2::bufread::GzDecoder::new(std::io::BufReader::with_capacity(
+            ARCHIVE_IO_BUFFER_BYTES,
+            archive_file,
+        )),
+    );
     let mut total_bytes: u64 = 0;
     let mut staged = StagedOutputs::new_with_project(root, project)?;
     let archive_limits = lpm_extractor::TarArchiveLimits {
@@ -91,7 +113,13 @@ pub(super) fn scan_cache_archive(
     archive_file: std::fs::File,
     label: &str,
 ) -> Result<usize, LpmError> {
-    let dec = flate2::read::GzDecoder::new(archive_file);
+    let dec = std::io::BufReader::with_capacity(
+        ARCHIVE_IO_BUFFER_BYTES,
+        flate2::bufread::GzDecoder::new(std::io::BufReader::with_capacity(
+            ARCHIVE_IO_BUFFER_BYTES,
+            archive_file,
+        )),
+    );
     let mut total_bytes = 0;
     let mut paths = HashSet::new();
     let mut file_count = 0;
@@ -171,6 +199,7 @@ impl OpenStaging {
 pub(super) struct StagedOutputs {
     temp_path: PathBuf,
     staging: Option<OpenStaging>,
+    staged_parent: Option<(PathBuf, Dir)>,
     staging_parent: Dir,
     project: Dir,
     canonical_project: PathBuf,
@@ -179,6 +208,7 @@ pub(super) struct StagedOutputs {
     cleanup_registry_on_drop: bool,
     seen_paths: HashSet<PathBuf>,
     files: Vec<PathBuf>,
+    io_buf: Vec<u8>,
 }
 
 impl StagedOutputs {
@@ -236,6 +266,7 @@ impl StagedOutputs {
                 root: staging,
                 outputs: output,
             }),
+            staged_parent: None,
             staging_parent,
             project,
             canonical_project,
@@ -244,6 +275,7 @@ impl StagedOutputs {
             cleanup_registry_on_drop: true,
             seen_paths: HashSet::new(),
             files: Vec::new(),
+            io_buf: vec![0u8; ARCHIVE_IO_BUFFER_BYTES],
         })
     }
 
@@ -261,12 +293,36 @@ impl StagedOutputs {
             )));
         }
 
-        let (parent, name) = open_or_create_parent_nofollow(
-            &self.open_staging().outputs,
-            &relative,
-            "staged output",
-            DirectoryCreationDurability::Deferred,
-        )?;
+        let parent_path = relative.parent().unwrap_or_else(|| Path::new(""));
+        let name = relative.file_name().ok_or_else(|| {
+            LpmError::Task(format!(
+                "invalid empty task cache staged output path: {}",
+                relative.display()
+            ))
+        })?;
+        let reuse_parent = self
+            .staged_parent
+            .as_ref()
+            .is_some_and(|(cached_path, _)| cached_path == parent_path);
+        if !reuse_parent {
+            let outputs_root = &self
+                .staging
+                .as_ref()
+                .expect("restore staging directory exists")
+                .outputs;
+            let (parent, _) = open_or_create_parent_nofollow(
+                outputs_root,
+                &relative,
+                "staged output",
+                DirectoryCreationDurability::Deferred,
+            )?;
+            self.staged_parent = Some((parent_path.to_path_buf(), parent));
+        }
+        let parent = &self
+            .staged_parent
+            .as_ref()
+            .expect("staged parent was populated")
+            .1;
         let mut options = cap_std::fs::OpenOptions::new();
         options
             .read(true)
@@ -279,7 +335,7 @@ impl StagedOutputs {
             options.mode(0o600);
         }
         let mut staged_file = parent
-            .open_with(&name, &options)
+            .open_with(name, &options)
             .map(cap_std::fs::File::into_std)
             .map_err(|error| {
                 LpmError::Task(format!(
@@ -293,7 +349,7 @@ impl StagedOutputs {
                 archive_path.display()
             ))
         })?;
-        std::io::copy(entry, &mut staged_file).map_err(|error| {
+        copy_with_reusable_buffer(entry, &mut staged_file, &mut self.io_buf).map_err(|error| {
             LpmError::Task(format!(
                 "failed to stage task cache output {}: {error}",
                 archive_path.display()
@@ -359,6 +415,9 @@ impl StagedOutputs {
         validate: impl FnOnce() -> Result<bool, LpmError>,
     ) -> Result<bool, LpmError> {
         let mut this = self;
+        // Release any cached staged-parent directory handle before moving or
+        // cleaning up staged trees (Windows refuses renames of open dirs).
+        this.staged_parent = None;
         let staging_outputs = this.temp_path.join("outputs");
         verify_open_directory_path(
             &this.open_staging().outputs,
@@ -555,6 +614,7 @@ impl StagedOutputs {
 
     pub(super) fn preserve_recovery_data(&mut self, error: LpmError) -> LpmError {
         self.cleanup_registry_on_drop = false;
+        self.staged_parent = None;
         self.staging.take();
         LpmError::Task(format!(
             "{error}; recovery data was preserved at {}",
@@ -565,6 +625,7 @@ impl StagedOutputs {
 
 impl Drop for StagedOutputs {
     fn drop(&mut self) {
+        self.staged_parent = None;
         if self.cleanup_registry_on_drop {
             let cleanup_succeeded = if let Some(staging) = self.staging.take()
                 && let Some(name) = self.temp_path.file_name()

@@ -330,6 +330,16 @@ impl GlobalManifest {
         self.install_root_reference_status_impl(root, None)
     }
 
+    /// Check whether an arbitrary leaf under `installs/` (including bounded
+    /// `.lpm-sweep-<pid>-<seq>` names without `@`) is referenced by any live
+    /// or pending manifest row, failing closed on indeterminate non-local rows.
+    pub(crate) fn installs_leaf_reference_status(
+        &self,
+        target_leaf: &str,
+    ) -> InstallRootReferenceStatus {
+        self.installs_leaf_reference_status_impl(target_leaf, None)
+    }
+
     fn install_root_reference_status_impl(
         &self,
         root: &str,
@@ -338,6 +348,14 @@ impl GlobalManifest {
         let Some(target_leaf) = install_root_leaf(root) else {
             return InstallRootReferenceStatus::Indeterminate;
         };
+        self.installs_leaf_reference_status_impl(target_leaf, excluded_pending_package)
+    }
+
+    fn installs_leaf_reference_status_impl(
+        &self,
+        target_leaf: &str,
+        excluded_pending_package: Option<&str>,
+    ) -> InstallRootReferenceStatus {
         let mut status = InstallRootReferenceStatus::Unreferenced;
 
         for entry in self.packages.values() {

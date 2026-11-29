@@ -96,13 +96,13 @@ impl RouteRegistry {
     }
 
     pub fn lookup_host(&self, host: &str) -> Option<&RegisteredRoute> {
-        let host = canonical_host(host).ok()?;
-        self.routes.get(&host)
+        let host = canonical_host_cow(host).ok()?;
+        self.routes.get(host.as_ref())
     }
 
     pub fn lookup_host_header(&self, host_header: &str) -> Option<&RegisteredRoute> {
-        let host = canonical_host_from_header(host_header).ok()?;
-        self.routes.get(&host)
+        let host = canonical_host_from_header_cow(host_header).ok()?;
+        self.routes.get(host.as_ref())
     }
 
     pub fn statuses(&self) -> Vec<RouteStatus> {

@@ -91,6 +91,19 @@ fn no_wal_returns_empty_report() {
 }
 
 #[test]
+fn empty_wal_fast_path_returns_clean_report_even_while_tx_lock_is_held() {
+    let tmp = TempDir::new().unwrap();
+    let root = LpmRoot::from_dir(tmp.path());
+    std::fs::create_dir_all(root.global_root()).unwrap();
+    std::fs::write(root.global_wal(), b"").unwrap();
+
+    let report = lpm_common::with_exclusive_lock(root.global_tx_lock(), || recover(&root)).unwrap();
+    assert!(!report.skipped_due_to_lock);
+    assert!(report.reconciled.is_empty());
+    assert!(!report.wal_compacted);
+}
+
+#[test]
 fn fully_resolved_wal_compacts_to_zero() {
     let tmp = TempDir::new().unwrap();
     let root = LpmRoot::from_dir(tmp.path());

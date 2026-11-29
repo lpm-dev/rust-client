@@ -88,6 +88,15 @@ fn root_dependency_target<'a>(name: &'a str, spec: Option<&'a str>) -> &'a str {
 
 /// Check that all deps from package.json are present in the lockfile.
 fn check_root_deps(lockfile: &Lockfile, project_dir: &Path, warnings: &mut Vec<String>) {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(rename_all = "camelCase")]
+    struct RootDepsManifest {
+        #[serde(default)]
+        dependencies: Option<serde_json::Value>,
+        #[serde(default)]
+        dev_dependencies: Option<serde_json::Value>,
+    }
+
     let pkg_json_path = project_dir.join("package.json");
     let content = match lpm_common::read_text_file_capped(
         &pkg_json_path,
@@ -97,7 +106,7 @@ fn check_root_deps(lockfile: &Lockfile, project_dir: &Path, warnings: &mut Vec<S
         Err(_) => return, // No package.json — nothing to check
     };
 
-    let json: serde_json::Value =
+    let manifest: RootDepsManifest =
         match serde_json::from_str(lpm_common::strip_utf8_bom_str(&content)) {
             Ok(j) => j,
             Err(_) => return, // Malformed — skip
@@ -106,8 +115,11 @@ fn check_root_deps(lockfile: &Lockfile, project_dir: &Path, warnings: &mut Vec<S
     let lockfile_names: HashSet<&str> = lockfile.packages.iter().map(|p| p.name.as_str()).collect();
 
     // Check both dependencies and devDependencies
-    for field in &["dependencies", "devDependencies"] {
-        if let Some(deps) = json.get(*field).and_then(|d| d.as_object()) {
+    for (field, section) in [
+        ("dependencies", manifest.dependencies.as_ref()),
+        ("devDependencies", manifest.dev_dependencies.as_ref()),
+    ] {
+        if let Some(deps) = section.and_then(|d| d.as_object()) {
             for (dep_name, spec) in deps {
                 let target = root_dependency_target(dep_name, spec.as_str());
                 if !lockfile_names.contains(target) {
@@ -157,31 +169,11 @@ fn check_integrity_format(lockfile: &Lockfile, warnings: &mut Vec<String>) {
 /// Uses iterative DFS with explicit coloring to detect back-edges.
 /// Cycles in a lockfile typically indicate a corrupt or hand-edited file.
 fn check_cycles(lockfile: &Lockfile, warnings: &mut Vec<String>) {
-    // Build adjacency list: "name@version" → list of "dep_name@dep_version"
-    let mut adj: HashMap<&str, Vec<&str>> = HashMap::with_capacity(lockfile.packages.len());
-    let mut all_ids: Vec<String> = Vec::with_capacity(lockfile.packages.len());
-
-    for pkg in &lockfile.packages {
-        let id = format!("{}@{}", pkg.name, pkg.version);
-        let deps: Vec<&str> = pkg.dependencies.iter().map(|s| s.as_str()).collect();
-        adj.insert(
-            // This is safe because `all_ids` won't be reallocated after this loop
-            // — but we need a different approach. Use indices instead.
-            unsafe { &*(id.as_str() as *const str) },
-            deps,
-        );
-        all_ids.push(id);
+    let n = lockfile.packages.len();
+    let mut id_to_idx: HashMap<(&str, &str), usize> = HashMap::with_capacity(n);
+    for (i, pkg) in lockfile.packages.iter().enumerate() {
+        id_to_idx.insert((pkg.name.as_str(), pkg.version.as_str()), i);
     }
-
-    // Actually, let's use a cleaner index-based approach
-    drop(adj);
-
-    let id_to_idx: HashMap<String, usize> = lockfile
-        .packages
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (format!("{}@{}", p.name, p.version), i))
-        .collect();
 
     let adj_idx: Vec<Vec<usize>> = lockfile
         .packages
@@ -189,7 +181,7 @@ fn check_cycles(lockfile: &Lockfile, warnings: &mut Vec<String>) {
         .map(|p| {
             p.dependencies
                 .iter()
-                .filter_map(|dep| id_to_idx.get(dep.as_str()).copied())
+                .filter_map(|dep| parse_dep_ref(dep).and_then(|pair| id_to_idx.get(&pair).copied()))
                 .collect()
         })
         .collect();
@@ -202,7 +194,6 @@ fn check_cycles(lockfile: &Lockfile, warnings: &mut Vec<String>) {
         Black,
     }
 
-    let n = lockfile.packages.len();
     let mut color = vec![Color::White; n];
     let mut cycle_found = false;
 
@@ -261,21 +252,12 @@ fn check_size(lockfile: &Lockfile, warnings: &mut Vec<String>) {
 }
 
 /// Parse a dep ref like "name@version" into (name, version).
+#[inline]
 fn parse_dep_ref(s: &str) -> Option<(&str, &str)> {
-    // Find the last '@' that is not at position 0
-    let at_pos = s
-        .char_indices()
-        .rev()
-        .find(|&(i, c)| c == '@' && i > 0)
-        .map(|(i, _)| i)?;
-
-    let name = &s[..at_pos];
-    let version = &s[at_pos + 1..];
-
+    let (name, version) = s.rsplit_once('@')?;
     if name.is_empty() || version.is_empty() {
         return None;
     }
-
     Some((name, version))
 }
 
@@ -992,6 +974,44 @@ mod tests {
             !warnings.iter().any(|w| w.contains("cycle")),
             "unexpected cycle warning: {:?}",
             warnings,
+        );
+    }
+
+    #[test]
+    fn scoped_package_cycle_is_detected_without_false_negatives() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_pkg = |name: &str, version: &str, dep: &str| LockedPackage {
+            instance_id: None,
+            dependency_targets: std::collections::BTreeMap::new(),
+            peer_targets: std::collections::BTreeMap::new(),
+            name: name.to_string(),
+            version: version.to_string(),
+            source: None,
+            integrity: Some("sha512-abc".to_string()),
+            unpacked_size: None,
+            manifest_fingerprint: None,
+            registry_signatures: Vec::new(),
+            registry_published_at: None,
+            os: Vec::new(),
+            cpu: Vec::new(),
+            libc: Vec::new(),
+            node_engine: None,
+            optional: false,
+            dependencies: vec![dep.to_string()],
+            alias_dependencies: vec![],
+            peers: vec![],
+            peer_edges: Vec::new(),
+            tarball: None,
+        };
+        let lockfile = make_lockfile(vec![
+            make_pkg("@scope/a", "1.0.0", "@scope/b@2.0.0"),
+            make_pkg("@scope/b", "2.0.0", "@scope/a@1.0.0"),
+        ]);
+
+        let warnings = validate(&lockfile, dir.path());
+        assert!(
+            warnings.iter().any(|w| w.contains("dependency cycle")),
+            "expected cycle warning for scoped packages, got: {warnings:?}"
         );
     }
 }

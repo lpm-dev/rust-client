@@ -19,9 +19,10 @@ pub(crate) use npm_artifact::prepare_npm_target_artifact;
 pub use orchestrator::run;
 pub(crate) use orchestrator::{
     PreparedPublish, PublishExecutionReport, PublishIntent, PublishTargetPreflight,
-    ReleasePublishClients, execute_prepared_for_release, finish_release_publish_preparation,
-    plan_publish_intent_from_source, prepare_intent_with_workspace_lock_held,
-    validate_intent_with_workspace_lock_held, with_publish_install_lock_for_project,
+    ReleasePreflightPermits, ReleasePublishClients, execute_prepared_for_release,
+    finish_release_publish_preparation, plan_publish_intent_from_source,
+    prepare_intent_with_workspace_lock_held, validate_intent_with_workspace_lock_held,
+    with_publish_install_lock_for_project,
 };
 pub(crate) use prepare::{
     PublishManifest, PublishSource, bundled_lpm_json, prepare_publish_project,

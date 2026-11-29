@@ -85,6 +85,7 @@ pub use types::{
 
 #[cfg(all(test, unix, debug_assertions))]
 pub(crate) use client::{LeaseConnection, register_lease_to_path};
+pub(crate) use host::{canonical_host_cow, canonical_host_from_header_cow};
 #[cfg(test)]
 pub(crate) use http::{find_header_end, forwarded_for, is_forwarding_identity_header};
 pub(crate) use http::{format_loopback_bind_error, proxy_http_request_inner, start_http_redirect};

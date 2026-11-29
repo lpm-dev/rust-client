@@ -365,6 +365,25 @@ impl QualityCollector {
         }
     }
 
+    /// Updates the recorded size of the root `package.json` after a target
+    /// rewrite changes its byte length, keeping archive totals identical to
+    /// scanning the rewritten tarball.
+    pub fn replace_manifest_size(&mut self, new_size: u64) {
+        if let Some(old_size) = self
+            .archive
+            .files
+            .insert("package.json".to_string(), new_size)
+        {
+            self.archive.total_bytes = self
+                .archive
+                .total_bytes
+                .saturating_sub(old_size)
+                .saturating_add(new_size);
+        } else {
+            self.archive.total_bytes = self.archive.total_bytes.saturating_add(new_size);
+        }
+    }
+
     /// The bytes of a file [`Self::note_file`] asked for, cut at the length
     /// it asked for.
     pub fn add_content(&mut self, path: &str, content: &[u8]) {

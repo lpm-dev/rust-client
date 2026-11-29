@@ -25,6 +25,21 @@ impl ValidatedLockfile {
 }
 
 impl Lockfile {
+    /// Locate the physical lockfile path owning `project_dir` using the same
+    /// ancestor/workspace-importer precedence as [`Self::read_for_project`],
+    /// without cloning or projecting the parsed lockfile.
+    pub fn locate_for_project(project_dir: &Path) -> Result<PathBuf, LockfileError> {
+        let project_root = if project_dir.join(LOCKFILE_NAME).exists() {
+            project_dir
+        } else {
+            project_dir
+                .ancestors()
+                .find(|ancestor| ancestor.join("package.json").is_file())
+                .unwrap_or(project_dir)
+        };
+        locate_project_document(project_root)
+    }
+
     /// Read the lockfile view for a project, resolving a workspace member to
     /// its importer projection in the nearest ancestor union lockfile.
     pub fn read_for_project(project_dir: &Path) -> Result<ProjectLockfile, LockfileError> {
@@ -322,6 +337,56 @@ struct ProjectDocument {
     importer: String,
     lockfile: ValidatedLockfile,
     content: String,
+}
+
+fn locate_project_document(project_root: &Path) -> Result<PathBuf, LockfileError> {
+    let mut local: Option<Result<PathBuf, LockfileError>> = None;
+    for root in project_root.ancestors() {
+        let path = root.join(LOCKFILE_NAME);
+        if !path.exists() {
+            continue;
+        }
+        if root == project_root {
+            local = Some(Lockfile::read_shared(&path).map(|_| path));
+            continue;
+        }
+        let lockfile = match Lockfile::read_shared(&path) {
+            Ok(lockfile) => lockfile,
+            Err(error) => {
+                if local.is_some() {
+                    let is_member = lpm_workspace::workspace_declares_member(root, project_root)
+                        .map_err(|error| {
+                            LockfileError::Io(format!(
+                                "failed to determine workspace ownership for {}: {error}",
+                                project_root.display()
+                            ))
+                        })?;
+                    if !is_member {
+                        continue;
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let relative = project_root.strip_prefix(root).map_err(|error| {
+            LockfileError::Io(format!(
+                "failed to derive importer path below {}: {error}",
+                root.display()
+            ))
+        })?;
+        let Some(importer) = importer_path(relative) else {
+            continue;
+        };
+        if lockfile.importers.contains_key(&importer) {
+            return Ok(path);
+        }
+    }
+    local.unwrap_or_else(|| {
+        Err(LockfileError::NotFound(format!(
+            "no {LOCKFILE_NAME} found for {}",
+            project_root.display()
+        )))
+    })
 }
 
 fn read_project_document(project_root: &Path) -> Result<ProjectDocument, LockfileError> {

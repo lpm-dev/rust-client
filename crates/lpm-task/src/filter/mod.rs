@@ -30,11 +30,12 @@ pub use ast::FilterExpr;
 pub use explain::{FilterExplain, MatchKind, SelectionTrace, TraceReason};
 pub use parser::{ParseError, parse};
 
+use crate::affected::AffectedSets;
 use crate::graph::WorkspaceGraph;
 use globset::GlobMatcher;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Identifier type for packages within the filter engine.
 ///
@@ -81,6 +82,11 @@ pub enum FilterError {
     NoMatch,
 }
 
+pub(crate) struct CanonicalMemberPaths {
+    pub(crate) by_id: Vec<PathBuf>,
+    pub(crate) by_path: HashMap<PathBuf, Vec<PackageId>>,
+}
+
 /// The shared filter engine. Constructed once per CLI invocation, holds
 /// borrows of the workspace graph and the workspace root path. All evaluation
 /// methods take `&self` and are pure with respect to the borrowed state.
@@ -93,6 +99,8 @@ pub struct FilterEngine<'a> {
     pub(crate) workspace_root: &'a Path,
     pub(crate) options: FilterOptions<'a>,
     pub(crate) glob_cache: RefCell<HashMap<String, GlobMatcher>>,
+    pub(crate) affected_cache: RefCell<HashMap<String, AffectedSets>>,
+    pub(crate) canonical_member_paths: RefCell<Option<CanonicalMemberPaths>>,
 }
 
 /// Evaluation options for workspace filters.
@@ -123,6 +131,8 @@ impl<'a> FilterEngine<'a> {
             workspace_root,
             options,
             glob_cache: RefCell::new(HashMap::new()),
+            affected_cache: RefCell::new(HashMap::new()),
+            canonical_member_paths: RefCell::new(None),
         }
     }
 

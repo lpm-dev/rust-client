@@ -1,4 +1,5 @@
-use std::ffi::{OsStr, OsString};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -9,100 +10,36 @@ use super::tooling::wait_with_timeout;
 
 const RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(super) fn get_system_node_version(project_dir: &Path) -> Option<String> {
-    get_system_runtime_version(project_dir, RuntimeKind::Node).map(|version| {
-        version
-            .strip_prefix('v')
-            .unwrap_or(&version)
-            .trim()
-            .to_owned()
-    })
+/// Precomputed trusted `PATH` and sanitized environment shared across runtime
+/// probes in a single `lpm doctor` pass.
+pub(super) struct TrustedRuntimeEnv {
+    project: PathBuf,
+    workspace: Option<PathBuf>,
+    trusted_dirs: Vec<PathBuf>,
+    trusted_path: OsString,
+    sanitized_env: HashMap<OsString, OsString>,
 }
 
-pub(super) fn get_system_bun_version(project_dir: &Path) -> Option<String> {
-    get_system_runtime_version(project_dir, RuntimeKind::Bun)
-}
+impl TrustedRuntimeEnv {
+    pub(super) fn new(project_dir: &Path) -> Option<Self> {
+        let inherited = std::env::var_os("PATH")?;
+        let project = canonical_or_absolute(project_dir)?;
+        let workspace = crate::workspace_discovery_cache::active_workspace(project_dir)
+            .map(|ws| ws.root.clone())
+            .or_else(|| {
+                lpm_workspace::find_workspace_root(project_dir)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|root| canonical_or_absolute(&root));
 
-pub(super) fn probe_system_version_if_unmanaged(
-    managed_version: Option<&str>,
-    probe: impl FnOnce() -> Option<String>,
-) -> Option<String> {
-    managed_version.is_none().then(probe).flatten()
-}
-
-fn get_system_runtime_version(project_dir: &Path, runtime: RuntimeKind) -> Option<String> {
-    let trusted_path = trusted_runtime_path(project_dir)?;
-    let executable = find_runtime_executable(&trusted_path, project_dir, runtime)?;
-    let mut command = Command::new(executable);
-    command
-        .arg("--version")
-        .current_dir(project_dir)
-        .env_clear()
-        .envs(crate::commands::rebuild::sandbox_env::build_sanitized_env())
-        .env("PATH", &trusted_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let child = lpm_sandbox::spawn_tracked_command(&mut command).ok()?;
-    let output = wait_with_timeout(child, RUNTIME_PROBE_TIMEOUT).ok()?;
-
-    if output.status.success() {
-        let version = std::str::from_utf8(&output.stdout).ok()?.trim();
-        (!version.is_empty()).then(|| version.to_string())
-    } else {
-        None
-    }
-}
-
-fn trusted_runtime_path(project_dir: &Path) -> Option<OsString> {
-    let inherited = std::env::var_os("PATH")?;
-    let project = canonical_or_absolute(project_dir)?;
-    let workspace = lpm_workspace::find_workspace_root(project_dir)
-        .ok()
-        .flatten()
-        .and_then(|root| canonical_or_absolute(&root));
-    let mut trusted = Vec::new();
-
-    for entry in std::env::split_paths(&inherited) {
-        if !entry.is_absolute() || contains_node_modules_bin(&entry) {
-            continue;
-        }
-        let resolved = entry.canonicalize().unwrap_or(entry);
-        if resolved.starts_with(&project)
-            || workspace
-                .as_deref()
-                .is_some_and(|root| resolved.starts_with(root))
-        {
-            continue;
-        }
-        if !trusted.contains(&resolved) {
-            trusted.push(resolved);
-        }
-    }
-
-    std::env::join_paths(trusted).ok()
-}
-
-fn find_runtime_executable(
-    path: &OsStr,
-    project_dir: &Path,
-    runtime: RuntimeKind,
-) -> Option<PathBuf> {
-    let project = canonical_or_absolute(project_dir)?;
-    let workspace = lpm_workspace::find_workspace_root(project_dir)
-        .ok()
-        .flatten()
-        .and_then(|root| canonical_or_absolute(&root));
-
-    for directory in std::env::split_paths(path) {
-        for name in runtime_executable_names(runtime) {
-            let candidate = directory.join(name);
-            if !is_executable_file(&candidate) {
+        let mut trusted_dirs = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in std::env::split_paths(&inherited) {
+            if !entry.is_absolute() || contains_node_modules_bin(&entry) {
                 continue;
             }
-            let Ok(resolved) = candidate.canonicalize() else {
-                continue;
-            };
+            let resolved = entry.canonicalize().unwrap_or(entry);
             if resolved.starts_with(&project)
                 || workspace
                     .as_deref()
@@ -110,10 +47,95 @@ fn find_runtime_executable(
             {
                 continue;
             }
-            return Some(resolved);
+            if seen.insert(resolved.clone()) {
+                trusted_dirs.push(resolved);
+            }
+        }
+
+        let trusted_path = std::env::join_paths(&trusted_dirs).ok()?;
+        let sanitized_env = crate::commands::rebuild::sandbox_env::build_sanitized_env();
+        Some(Self {
+            project,
+            workspace,
+            trusted_dirs,
+            trusted_path,
+            sanitized_env,
+        })
+    }
+
+    pub(super) fn probe_node(&self, project_dir: &Path) -> Option<String> {
+        self.probe_runtime(project_dir, RuntimeKind::Node)
+            .map(|version| {
+                version
+                    .strip_prefix('v')
+                    .unwrap_or(&version)
+                    .trim()
+                    .to_owned()
+            })
+    }
+
+    pub(super) fn probe_bun(&self, project_dir: &Path) -> Option<String> {
+        self.probe_runtime(project_dir, RuntimeKind::Bun)
+    }
+
+    fn probe_runtime(&self, project_dir: &Path, runtime: RuntimeKind) -> Option<String> {
+        let executable = self.find_runtime_executable(runtime)?;
+        let mut command = Command::new(executable);
+        command
+            .arg("--version")
+            .current_dir(project_dir)
+            .env_clear()
+            .envs(&self.sanitized_env)
+            .env("PATH", &self.trusted_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let child = lpm_sandbox::spawn_tracked_command(&mut command).ok()?;
+        let output = wait_with_timeout(child, RUNTIME_PROBE_TIMEOUT).ok()?;
+
+        if output.status.success() {
+            let version = std::str::from_utf8(&output.stdout).ok()?.trim();
+            (!version.is_empty()).then(|| version.to_string())
+        } else {
+            None
         }
     }
-    None
+
+    fn find_runtime_executable(&self, runtime: RuntimeKind) -> Option<PathBuf> {
+        for directory in &self.trusted_dirs {
+            for name in runtime_executable_names(runtime) {
+                let candidate = directory.join(name);
+                if !is_executable_file(&candidate) {
+                    continue;
+                }
+                let Ok(resolved) = candidate.canonicalize() else {
+                    continue;
+                };
+                if resolved.starts_with(&self.project)
+                    || self
+                        .workspace
+                        .as_deref()
+                        .is_some_and(|root| resolved.starts_with(root))
+                {
+                    continue;
+                }
+                return Some(resolved);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn get_system_node_version(project_dir: &Path) -> Option<String> {
+    TrustedRuntimeEnv::new(project_dir)?.probe_node(project_dir)
+}
+
+pub(super) fn probe_system_version_if_unmanaged(
+    managed_version: Option<&str>,
+    probe: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    managed_version.is_none().then(probe).flatten()
 }
 
 #[cfg(windows)]

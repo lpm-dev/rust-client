@@ -770,7 +770,7 @@ fn ensure_https_locked(
             );
         }
         warn_if_ca_bytes_expiring_soon(&root.cert_pem, &root.cert_path);
-        if !trust::is_ca_installed_bytes(&root.cert_pem, &root.cert_path)? {
+        if !trust::is_ca_installed_bytes_cached(&root.cert_pem, &root.cert_path)? {
             let approved = resolve_consent(consent, &root.cert_pem)?;
             if approved {
                 tracing::info!("CA exists but not trusted, installing...");
@@ -813,58 +813,39 @@ fn ensure_https_locked(
         !extra_hostnames.is_empty() || !extra_permitted_dns_subtrees.is_empty();
 
     let existing_project_pair = project_cert_dir.read_optional_pair()?;
-    let needs_reissue_invalid_chain = existing_project_pair.as_ref().is_some_and(|material| {
-        cert::validate_project_server_chain_bytes(&material.cert, &root.cert_pem, extra_hostnames)
-            .is_err()
+    let assessment = existing_project_pair.as_ref().map(|material| {
+        cert::assess_existing_project_cert(
+            &material.cert,
+            material.key.as_deref(),
+            &root.cert_pem,
+            extra_hostnames,
+            extra_permitted_dns_subtrees,
+        )
     });
-    let needs_reissue_key_mismatch = existing_project_pair.as_ref().is_some_and(|material| {
-        material
-            .key
-            .as_deref()
-            .is_none_or(|key| cert::validate_project_key_pair_bytes(&material.cert, key).is_err())
-    });
-    let needs_reissue_for_project_intermediate = needs_project_intermediate
-        && existing_project_pair.as_ref().is_some_and(|material| {
-            !cert::project_cert_has_intermediate_bytes(&material.cert).unwrap_or(false)
-        });
-    let needs_reissue_for_project_constraints = needs_project_intermediate
-        && existing_project_pair.as_ref().is_some_and(|material| {
-            !cert::project_cert_constraints_cover_dns_bytes(
-                &material.cert,
-                extra_hostnames,
-                extra_permitted_dns_subtrees,
-            )
-            .unwrap_or(false)
-        });
 
-    let cert_freshly_generated = if existing_project_pair.is_none()
-        || needs_reissue_invalid_chain
-        || needs_reissue_key_mismatch
-        || needs_reissue_for_project_intermediate
-        || needs_reissue_for_project_constraints
-        || existing_project_pair
-            .as_ref()
-            .is_some_and(|material| cert::needs_renewal_bytes(&material.cert).unwrap_or(true))
-        || existing_project_pair.as_ref().is_some_and(|material| {
-            !cert::covers_requested_hostnames_bytes(&material.cert, extra_hostnames)
-                .unwrap_or(false)
-        }) {
-        if needs_reissue_invalid_chain {
+    let cert_freshly_generated = if assessment
+        .as_ref()
+        .is_none_or(cert::ExistingProjectCertAssessment::needs_reissue)
+    {
+        if assessment.as_ref().is_some_and(|a| a.invalid_chain) {
             tracing::info!(
                 "project leaf at {} does not satisfy the active CA policy; re-issuing",
                 proj_cert_path.display()
             );
-        } else if needs_reissue_key_mismatch {
+        } else if assessment.as_ref().is_some_and(|a| a.key_mismatch) {
             tracing::info!(
                 "project leaf and private key at {} do not match; re-issuing",
                 project_cert_dir.path().display()
             );
-        } else if needs_reissue_for_project_intermediate {
+        } else if assessment
+            .as_ref()
+            .is_some_and(|a| a.missing_project_intermediate)
+        {
             tracing::info!(
                 "project leaf at {} needs a constrained project intermediate for custom hostnames; re-issuing",
                 proj_cert_path.display()
             );
-        } else if needs_reissue_for_project_constraints {
+        } else if assessment.as_ref().is_some_and(|a| a.constraints_miss_dns) {
             tracing::info!(
                 "project leaf at {} needs updated project DNS constraints; re-issuing",
                 proj_cert_path.display()
@@ -933,9 +914,23 @@ fn ensure_https_locked(
     let framework_env = framework::detect_and_get_env(project_dir, &proj_cert_str, &proj_key_str);
     env_vars.extend(framework_env);
 
-    let (cert_pem, key_pem) = project_cert_dir.read_pair()?;
-    cert::validate_project_key_pair_bytes(&cert_pem, &key_pem)?;
-    cert::validate_project_server_chain_bytes(&cert_pem, &root.cert_pem, extra_hostnames)?;
+    // On warm start the existing pair was read under the same lock and just passed
+    // full key-pair and chain validation above; avoid re-reading and re-verifying it.
+    let (cert_pem, key_pem) = if cert_freshly_generated {
+        let (cert_pem, key_pem) = project_cert_dir.read_pair()?;
+        cert::validate_project_key_pair_bytes(&cert_pem, &key_pem)?;
+        cert::validate_project_server_chain_bytes(&cert_pem, &root.cert_pem, extra_hostnames)?;
+        (cert_pem, key_pem)
+    } else if let Some(material) = existing_project_pair
+        && let Some(key) = material.key
+    {
+        (material.cert, key)
+    } else {
+        let (cert_pem, key_pem) = project_cert_dir.read_pair()?;
+        cert::validate_project_key_pair_bytes(&cert_pem, &key_pem)?;
+        cert::validate_project_server_chain_bytes(&cert_pem, &root.cert_pem, extra_hostnames)?;
+        (cert_pem, key_pem)
+    };
     let runtime_lease = operation.acquire_runtime_lease(&root.cert_pem)?;
 
     Ok(HttpsSetup {

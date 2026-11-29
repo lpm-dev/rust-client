@@ -1051,7 +1051,7 @@ async fn failed_state_write_restores_the_previous_tls_certificate_store() {
             }],
         )
         .unwrap();
-    let registry = tokio::sync::Mutex::new(registry);
+    let registry = RwLock::new(registry);
     let state_write_lock = tokio::sync::Mutex::new(());
     let state_path_parent = tempfile::tempdir().unwrap();
     let state_path = state_path_parent.path().join("proxy.json");
@@ -2173,10 +2173,10 @@ async fn named_pipe_route_lease_release_removes_registered_routes() {
 #[tokio::test]
 async fn http_proxy_routes_registered_host_to_upstream() {
     let upstream_port = spawn_echo_upstream().await;
-    let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
     registry
-        .lock()
-        .await
+        .write()
+        .unwrap()
         .register_routes(123, vec![route("app.localhost", upstream_port)])
         .unwrap();
     let proxy = start_http_proxy(Arc::clone(&registry), 0).await.unwrap();
@@ -2485,7 +2485,7 @@ async fn http_frontend_forwards_to_an_ipv6_loopback_upstream() {
 
 #[tokio::test]
 async fn http_proxy_rejects_unknown_host_without_open_proxy_fallback() {
-    let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
     let proxy = start_http_proxy(Arc::clone(&registry), 0).await.unwrap();
 
     let response = reqwest::Client::new()
@@ -2501,10 +2501,10 @@ async fn http_proxy_rejects_unknown_host_without_open_proxy_fallback() {
 
 #[tokio::test]
 async fn http_redirect_rewrites_registered_host_to_https_without_open_redirect() {
-    let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
     registry
-        .lock()
-        .await
+        .write()
+        .unwrap()
         .register_routes(123, vec![route("app.localhost", 3000)])
         .unwrap();
     let redirect = start_http_redirect(Arc::clone(&registry), 0, 9443)
@@ -2561,10 +2561,10 @@ async fn tls_proxy_routes_registered_host_to_upstream_and_marks_https() {
     let project = tempfile::tempdir().unwrap();
     prepare_project_cert(project.path(), &["app.localhost"]);
     let upstream_port = spawn_echo_upstream().await;
-    let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
     registry
-        .lock()
-        .await
+        .write()
+        .unwrap()
         .register_routes(
             123,
             vec![Route {
@@ -2576,7 +2576,7 @@ async fn tls_proxy_routes_registered_host_to_upstream_and_marks_https() {
         )
         .unwrap();
     let cert_store = TlsCertificateStore::default();
-    refresh_tls_cert_store(&cert_store, &registry.lock().await.statuses()).unwrap();
+    refresh_tls_cert_store(&cert_store, &registry.read().unwrap().statuses()).unwrap();
     let proxy = start_tls_proxy(Arc::clone(&registry), cert_store, 0)
         .await
         .unwrap();
@@ -2907,10 +2907,10 @@ async fn http_proxy_tunnels_websocket_upgrade_bytes_to_upstream() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let (upstream_port, upstream_task) = spawn_upgrade_echo_upstream().await;
-    let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
     registry
-        .lock()
-        .await
+        .write()
+        .unwrap()
         .register_routes(123, vec![route("app.localhost", upstream_port)])
         .unwrap();
     let proxy = start_http_proxy(Arc::clone(&registry), 0).await.unwrap();
@@ -3018,10 +3018,10 @@ async fn http_proxy_names_the_real_peer_and_drops_client_forwarding_headers_on_b
     use tokio::io::AsyncWriteExt;
 
     let (upstream_port, mut heads) = spawn_request_head_recorder(2).await;
-    let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
     registry
-        .lock()
-        .await
+        .write()
+        .unwrap()
         .register_routes(123, vec![route("app.localhost", upstream_port)])
         .unwrap();
     let proxy = start_http_proxy(Arc::clone(&registry), 0).await.unwrap();
@@ -3220,10 +3220,10 @@ async fn http_proxy_names_the_address_its_listener_accepted() {
     use tokio::io::AsyncWriteExt;
 
     let (upstream_port, mut heads) = spawn_request_head_recorder(1).await;
-    let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
     registry
-        .lock()
-        .await
+        .write()
+        .unwrap()
         .register_routes(123, vec![route("app.localhost", upstream_port)])
         .unwrap();
     let proxy = start_http_proxy(Arc::clone(&registry), 0).await.unwrap();
@@ -3272,10 +3272,10 @@ async fn http_proxy_returns_the_forwarding_headers_a_dev_server_answers_with() {
         .await
         .unwrap();
     });
-    let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
     registry
-        .lock()
-        .await
+        .write()
+        .unwrap()
         .register_routes(123, vec![route("app.localhost", upstream_port)])
         .unwrap();
     let proxy = start_http_proxy(Arc::clone(&registry), 0).await.unwrap();
@@ -3310,10 +3310,10 @@ async fn http_proxy_preserves_a_declined_upgrade_response_body() {
             .await
             .unwrap();
     });
-    let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
     registry
-        .lock()
-        .await
+        .write()
+        .unwrap()
         .register_routes(123, vec![route("app.localhost", upstream_port)])
         .unwrap();
     let proxy = start_http_proxy(Arc::clone(&registry), 0).await.unwrap();
@@ -3355,10 +3355,10 @@ async fn http_proxy_strips_headers_named_by_the_connection_header() {
             .await
             .unwrap();
     });
-    let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
     registry
-        .lock()
-        .await
+        .write()
+        .unwrap()
         .register_routes(123, vec![route("app.localhost", upstream_port)])
         .unwrap();
     let proxy = start_http_proxy(Arc::clone(&registry), 0).await.unwrap();
@@ -3411,10 +3411,10 @@ async fn http_proxy_strips_response_headers_named_by_the_connection_header() {
         .await
         .unwrap();
     });
-    let registry = Arc::new(tokio::sync::Mutex::new(RouteRegistry::new()));
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
     registry
-        .lock()
-        .await
+        .write()
+        .unwrap()
         .register_routes(123, vec![route("app.localhost", upstream_port)])
         .unwrap();
     let proxy = start_http_proxy(Arc::clone(&registry), 0).await.unwrap();
@@ -3628,4 +3628,21 @@ async fn a_daemon_start_waits_for_no_one_and_leaves_another_starter_s_socket_alo
         socket.exists(),
         "the starter removed a socket it didn't own"
     );
+}
+
+#[test]
+fn canonical_host_cow_borrows_canonical_hosts_and_allocates_only_when_normalizing() {
+    use std::borrow::Cow;
+
+    let borrowed = canonical_host_cow("app.localhost").unwrap();
+    assert!(matches!(borrowed, Cow::Borrowed("app.localhost")));
+
+    let upper = canonical_host_cow("APP.Localhost").unwrap();
+    assert!(matches!(upper, Cow::Owned(ref s) if s == "app.localhost"));
+
+    let trailing_dot = canonical_host_cow("app.localhost.").unwrap();
+    assert!(matches!(trailing_dot, Cow::Borrowed("app.localhost")));
+
+    let header_borrowed = canonical_host_from_header_cow("app.localhost:8443").unwrap();
+    assert!(matches!(header_borrowed, Cow::Borrowed("app.localhost")));
 }

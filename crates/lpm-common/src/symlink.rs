@@ -293,7 +293,9 @@ fn clear_directory_with_test_hook(
     clear_directory_counting_freed_bytes_inner(&dir, &mut hook)
 }
 
-fn clear_directory_counting_freed_bytes(directory: &cap_std::fs::Dir) -> std::io::Result<u64> {
+pub(crate) fn clear_directory_counting_freed_bytes(
+    directory: &cap_std::fs::Dir,
+) -> std::io::Result<u64> {
     #[cfg(test)]
     {
         clear_directory_counting_freed_bytes_inner(directory, &mut |_| {})
@@ -408,7 +410,7 @@ fn clear_directory_counting_freed_bytes_inner(
                 Err(err) => return Err(err),
             }
         } else {
-            match parent_dir.remove_file_or_symlink(&name) {
+            match cap_remove_link(parent_dir, &name, &metadata) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
@@ -645,15 +647,45 @@ fn windows_delete_open_file(file: &std::fs::File) -> bool {
 }
 
 #[cfg(not(windows))]
-fn cap_metadata_is_link(metadata: &cap_std::fs::Metadata) -> bool {
+pub(crate) fn cap_metadata_is_link(metadata: &cap_std::fs::Metadata) -> bool {
     metadata.is_symlink()
 }
 
 #[cfg(windows)]
-fn cap_metadata_is_link(metadata: &cap_std::fs::Metadata) -> bool {
+pub(crate) fn cap_metadata_is_link(metadata: &cap_std::fs::Metadata) -> bool {
     use cap_std::fs::MetadataExt as _;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     metadata.is_symlink() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn cap_remove_link(
+    parent_dir: &cap_std::fs::Dir,
+    name: &std::ffi::OsStr,
+    _metadata: &cap_std::fs::Metadata,
+) -> std::io::Result<()> {
+    use cap_fs_ext::DirExt as _;
+    parent_dir.remove_file_or_symlink(name)
+}
+
+#[cfg(windows)]
+fn cap_remove_link(
+    parent_dir: &cap_std::fs::Dir,
+    name: &std::ffi::OsStr,
+    metadata: &cap_std::fs::Metadata,
+) -> std::io::Result<()> {
+    use cap_fs_ext::DirExt as _;
+    use cap_std::fs::MetadataExt as _;
+
+    // NTFS directory junctions carry `FILE_ATTRIBUTE_DIRECTORY` without reporting
+    // `is_symlink() == true`, so `cap-fs-ext::remove_file_or_symlink` would route
+    // them to `remove_file` instead of `remove_dir`.
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        parent_dir.remove_dir(name)
+    } else {
+        parent_dir.remove_file_or_symlink(name)
+    }
 }
 
 /// Remove a symbolic link or directory junction without removing its target.

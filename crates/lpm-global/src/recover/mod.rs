@@ -62,7 +62,7 @@ mod tests;
 use self::manifest_ops::{post_resolution_path_names, post_resolution_view};
 use self::roll_back::{roll_back, roll_back_with_authoritative_commands};
 use self::roll_forward::{roll_forward, roll_forward_uninstall};
-use self::wal::{compact_wal_if_quiescent, relative_install_root};
+use self::wal::relative_install_root;
 
 /// Outcome of one reconciled transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +177,18 @@ pub fn require_settled(root: &LpmRoot) -> Result<(), LpmError> {
 }
 
 pub fn recover(root: &LpmRoot) -> Result<RecoveryReport, LpmError> {
+    let wal_path = root.global_wal();
+    let wal_extended = as_extended_path(&wal_path);
+    match std::fs::symlink_metadata(&wal_extended) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RecoveryReport::default());
+        }
+        Ok(meta) if meta.file_type().is_file() && meta.len() == 0 => {
+            return Ok(RecoveryReport::default());
+        }
+        _ => {}
+    }
+
     let lock_path = root.global_tx_lock();
     let outcome = try_with_exclusive_lock(&lock_path, || run_recovery_locked(root))?;
     Ok(outcome.unwrap_or(RecoveryReport {
@@ -228,10 +240,15 @@ fn run_recovery_locked(root: &LpmRoot) -> Result<RecoveryReport, LpmError> {
         .collect();
 
     if uncompleted.is_empty() {
-        // Nothing to reconcile. Still compact the WAL if every record
-        // is committed/aborted — keeps the file bounded across many
-        // successful installs.
-        let wal_compacted = compact_wal_if_quiescent(&wal_path, &scan.records)?;
+        // Every scanned intent already has a matching COMMIT/ABORT; compact
+        // directly when the WAL is non-empty.
+        let wal_compacted = if !scan.records.is_empty() {
+            let mut w = WalWriter::open(&wal_path)?;
+            w.truncate_to_zero()?;
+            true
+        } else {
+            false
+        };
         return Ok(RecoveryReport {
             skipped_due_to_lock: false,
             reconciled: Vec::new(),
@@ -242,7 +259,8 @@ fn run_recovery_locked(root: &LpmRoot) -> Result<RecoveryReport, LpmError> {
 
     let mut manifest = read_for(root)?;
     let mut wal_writer = WalWriter::open(&wal_path)?;
-    let mut reconciled = Vec::new();
+    let mut reconciled = Vec::with_capacity(uncompleted.len());
+    let mut all_resolved = true;
 
     // Per-tx ordering matters: the manifest write MUST hit disk before
     // the WAL COMMIT/ABORT record gets appended. If we crashed after
@@ -253,6 +271,12 @@ fn run_recovery_locked(root: &LpmRoot) -> Result<RecoveryReport, LpmError> {
     // unless the manifest already does.
     for intent in uncompleted {
         let outcome = reconcile_one(root, &mut manifest, &mut wal_writer, &intent)?;
+        if matches!(
+            outcome,
+            ReconciliationOutcome::Deferred { .. } | ReconciliationOutcome::InFlight { .. }
+        ) {
+            all_resolved = false;
+        }
         reconciled.push(ReconciledTx {
             tx_id: intent.tx_id.clone(),
             package: intent.package.clone(),
@@ -260,10 +284,15 @@ fn run_recovery_locked(root: &LpmRoot) -> Result<RecoveryReport, LpmError> {
         });
     }
 
-    // Re-scan the WAL after the COMMIT/ABORT records we just wrote so
-    // the compaction check sees them.
-    let post_scan = WalReader::at(&wal_path).scan()?;
-    let wal_compacted = compact_wal_if_quiescent(&wal_path, &post_scan.records)?;
+    // All previously-resolved intents plus every uncompleted intent that
+    // completed with Commit/Abort are now quiescent; compact using the
+    // already-open writer without re-reading the WAL.
+    let wal_compacted = if all_resolved {
+        wal_writer.truncate_to_zero()?;
+        true
+    } else {
+        false
+    };
 
     Ok(RecoveryReport {
         skipped_due_to_lock: false,

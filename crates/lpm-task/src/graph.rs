@@ -16,7 +16,7 @@ pub enum DependencyKind {
 }
 
 impl DependencyKind {
-    fn is_production_graph_edge(self) -> bool {
+    pub(crate) fn is_production_graph_edge(self) -> bool {
         !matches!(self, DependencyKind::DevDependency)
     }
 }

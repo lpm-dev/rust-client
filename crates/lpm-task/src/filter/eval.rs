@@ -9,6 +9,7 @@ use super::explain::{FilterExplain, MatchKind, SelectionTrace, TraceReason};
 use super::{FilterEngine, FilterError, FilterExpr, PackageId};
 use crate::affected;
 use globset::{Glob, GlobMatcher};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 /// Dense bit-set sized to the workspace member count. Used during filter
@@ -233,20 +234,35 @@ impl<'a> FilterEngine<'a> {
         Ok(bits)
     }
 
+    fn ensure_canonical_member_paths(&self) {
+        let mut cache = self.canonical_member_paths.borrow_mut();
+        if cache.is_some() {
+            return;
+        }
+        let mut by_id = Vec::with_capacity(self.graph.members.len());
+        let mut by_path: std::collections::HashMap<PathBuf, Vec<PackageId>> =
+            std::collections::HashMap::with_capacity(self.graph.members.len());
+        for (idx, node) in self.graph.members.iter().enumerate() {
+            let canonical = node
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| node.path.clone());
+            by_path.entry(canonical.clone()).or_default().push(idx);
+            by_id.push(canonical);
+        }
+        *cache = Some(super::CanonicalMemberPaths { by_id, by_path });
+    }
+
     /// Exact directory match. The path is canonicalized against the
     /// workspace root and verified not to escape it.
     fn eval_path_exact(&self, path: &str) -> Result<PackageBits, FilterError> {
         let canonical = canonicalize_workspace_path(self.workspace_root, path)?;
+        self.ensure_canonical_member_paths();
+        let cache = self.canonical_member_paths.borrow();
+        let member_paths = cache.as_ref().expect("canonical member paths initialized");
         let mut bits = PackageBits::empty(self.graph.len());
-        for (idx, node) in self.graph.members.iter().enumerate() {
-            // Member paths are stored already-canonical at workspace discovery
-            // time, so a direct comparison is correct.
-            if let Ok(member_canonical) = node.path.canonicalize() {
-                if member_canonical == canonical {
-                    bits.set(idx);
-                }
-            } else if node.path == canonical {
-                // Fallback for fixtures/tests that use synthetic paths
+        if let Some(ids) = member_paths.by_path.get(&canonical) {
+            for &idx in ids {
                 bits.set(idx);
             }
         }
@@ -269,12 +285,14 @@ impl<'a> FilterEngine<'a> {
             Some(self.get_or_compile_glob(&glob_suffix)?)
         };
 
+        self.ensure_canonical_member_paths();
+        let cache = self.canonical_member_paths.borrow();
+        let member_paths = &cache
+            .as_ref()
+            .expect("canonical member paths initialized")
+            .by_id;
         let mut bits = PackageBits::empty(self.graph.len());
-        for (idx, node) in self.graph.members.iter().enumerate() {
-            let member_path = node
-                .path
-                .canonicalize()
-                .unwrap_or_else(|_| node.path.clone());
+        for (idx, member_path) in member_paths.iter().enumerate() {
             let Ok(relative) = member_path.strip_prefix(&literal_canonical) else {
                 continue;
             };
@@ -312,10 +330,11 @@ impl<'a> FilterEngine<'a> {
         Ok(matcher)
     }
 
-    /// Git ref atom. Per D1, returns directly changed packages only —
-    /// dependents are added by an enclosing `WithDependents` closure.
-    fn eval_git_ref(&self, base_ref: &str) -> Result<PackageBits, FilterError> {
-        let affected_set = affected::find_affected_direct_only_with_options(
+    fn affected_sets_for(&self, base_ref: &str) -> Result<affected::AffectedSets, FilterError> {
+        if let Some(cached) = self.affected_cache.borrow().get(base_ref) {
+            return Ok(cached.clone());
+        }
+        let sets = affected::find_affected_direct_sets_with_options(
             self.graph,
             self.workspace_root,
             base_ref,
@@ -325,8 +344,21 @@ impl<'a> FilterEngine<'a> {
             },
         )
         .map_err(FilterError::GitError)?;
+        self.affected_cache
+            .borrow_mut()
+            .insert(base_ref.to_string(), sets.clone());
+        Ok(sets)
+    }
+
+    /// Git ref atom. Per D1, returns directly changed packages only —
+    /// dependents are added by an enclosing `WithDependents` closure.
+    fn eval_git_ref(&self, base_ref: &str) -> Result<PackageBits, FilterError> {
+        let affected = self.affected_sets_for(base_ref)?;
         let mut bits = PackageBits::empty(self.graph.len());
-        for idx in affected_set {
+        for idx in affected.source_changed {
+            bits.set(idx);
+        }
+        for idx in affected.test_only_changed {
             bits.set(idx);
         }
         Ok(bits)
@@ -337,35 +369,18 @@ impl<'a> FilterEngine<'a> {
         base_ref: &str,
         include_source_seed: bool,
     ) -> Result<PackageBits, FilterError> {
-        let affected = affected::find_affected_direct_sets_with_options(
-            self.graph,
-            self.workspace_root,
-            base_ref,
-            affected::AffectedOptions {
-                changed_files_ignore_patterns: self.options.changed_files_ignore_patterns,
-                test_patterns: self.options.test_patterns,
-            },
-        )
-        .map_err(FilterError::GitError)?;
+        let affected = self.affected_sets_for(base_ref)?;
 
-        let mut bits = PackageBits::empty(self.graph.len());
+        let mut source_seeds = PackageBits::empty(self.graph.len());
+        for &idx in &affected.source_changed {
+            source_seeds.set(idx);
+        }
+        let mut bits = self.expand_closure(&source_seeds, ClosureDirection::Dependents);
+        if !include_source_seed {
+            bits.subtract(&source_seeds);
+        }
         for idx in affected.test_only_changed {
             bits.set(idx);
-        }
-        if include_source_seed {
-            for &idx in &affected.source_changed {
-                bits.set(idx);
-            }
-        }
-        for idx in affected.source_changed {
-            let dependents = if self.options.follow_prod_deps_only {
-                self.graph.transitive_prod_dependents(idx)
-            } else {
-                self.graph.transitive_dependents(idx)
-            };
-            for dep_idx in dependents {
-                bits.set(dep_idx);
-            }
         }
         Ok(bits)
     }
@@ -375,35 +390,116 @@ impl<'a> FilterEngine<'a> {
     /// Forward closure: union of `base` with the transitive dependencies of
     /// every member in `base`. Used by `foo...` and `foo^...`.
     fn closure_with_deps(&self, base: &PackageBits) -> PackageBits {
-        let mut result = base.clone();
-        for idx in base.iter_ids() {
-            let dependencies = if self.options.follow_prod_deps_only {
-                self.graph.transitive_prod_dependencies(idx)
-            } else {
-                self.graph.transitive_dependencies(idx)
-            };
-            for dep_idx in dependencies {
-                result.set(dep_idx);
-            }
-        }
-        result
+        self.expand_closure(base, ClosureDirection::Dependencies)
     }
 
     /// Reverse closure: union of `base` with the transitive dependents of
     /// every member in `base`. Used by `...foo` and `...^foo`.
     fn closure_with_dependents(&self, base: &PackageBits) -> PackageBits {
+        self.expand_closure(base, ClosureDirection::Dependents)
+    }
+
+    fn expand_closure(&self, base: &PackageBits, direction: ClosureDirection) -> PackageBits {
         let mut result = base.clone();
-        for idx in base.iter_ids() {
-            let dependents = if self.options.follow_prod_deps_only {
-                self.graph.transitive_prod_dependents(idx)
-            } else {
-                self.graph.transitive_dependents(idx)
-            };
-            for dep_idx in dependents {
-                result.set(dep_idx);
-            }
+        let mut queue: VecDeque<PackageId> = base.iter_ids().collect();
+        while let Some(node) = queue.pop_front() {
+            self.for_each_closure_neighbor(node, direction, |next| {
+                if !result.contains(next) {
+                    result.set(next);
+                    queue.push_back(next);
+                }
+            });
         }
         result
+    }
+
+    /// Compute unique-or-ambiguous closure origins for every node reachable by
+    /// at least one edge from `base_bits` in O(V + E) time.
+    ///
+    /// Each node can transition at most twice (`Unreached -> Unique(b) -> Ambiguous`),
+    /// matching per-base reachability intersection on DAGs, diamonds, nested
+    /// seeds (`A -> B -> C`), and cycles.
+    fn compute_closure_origins(
+        &self,
+        base_bits: &PackageBits,
+        direction: ClosureDirection,
+    ) -> Vec<Option<PackageId>> {
+        let len = self.graph.len();
+        let mut states = vec![OriginState::Unreached; len];
+        let mut queue: VecDeque<PackageId> = VecDeque::new();
+
+        fn propagate(
+            states: &mut [OriginState],
+            queue: &mut VecDeque<PackageId>,
+            target: PackageId,
+            incoming: OriginState,
+        ) {
+            let next_state = match (states[target], incoming) {
+                (OriginState::Unreached, state) => state,
+                (OriginState::Unique(existing), OriginState::Unique(seed)) if existing == seed => {
+                    return;
+                }
+                (OriginState::Unique(_), _) => OriginState::Ambiguous,
+                (OriginState::Ambiguous, _) => return,
+            };
+            states[target] = next_state;
+            queue.push_back(target);
+        }
+
+        for base_id in base_bits.iter_ids() {
+            self.for_each_closure_neighbor(base_id, direction, |next| {
+                propagate(&mut states, &mut queue, next, OriginState::Unique(base_id));
+            });
+        }
+
+        while let Some(node) = queue.pop_front() {
+            let current = states[node];
+            self.for_each_closure_neighbor(node, direction, |next| {
+                propagate(&mut states, &mut queue, next, current);
+            });
+        }
+
+        states
+            .into_iter()
+            .map(|state| match state {
+                OriginState::Unique(seed) => Some(seed),
+                OriginState::Unreached | OriginState::Ambiguous => None,
+            })
+            .collect()
+    }
+
+    fn for_each_closure_neighbor(
+        &self,
+        node: PackageId,
+        direction: ClosureDirection,
+        mut visit: impl FnMut(PackageId),
+    ) {
+        match (direction, self.options.follow_prod_deps_only) {
+            (ClosureDirection::Dependencies, false) => {
+                for &next in &self.graph.edges[node] {
+                    visit(next);
+                }
+            }
+            (ClosureDirection::Dependents, false) => {
+                for &next in &self.graph.reverse_edges[node] {
+                    visit(next);
+                }
+            }
+            (ClosureDirection::Dependencies, true) => {
+                for edge in &self.graph.dependency_edges[node] {
+                    if edge.kind.is_production_graph_edge() {
+                        visit(edge.target);
+                    }
+                }
+            }
+            (ClosureDirection::Dependents, true) => {
+                for edge in &self.graph.reverse_dependency_edges[node] {
+                    if edge.kind.is_production_graph_edge() {
+                        visit(edge.target);
+                    }
+                }
+            }
+        }
     }
 
     // ── Output ordering ───────────────────────────────────────────────────
@@ -457,21 +553,35 @@ impl<'a> FilterEngine<'a> {
             }
             let bits = self.eval_expr(filter)?;
 
-            // Compute base bits for closure operators so we can distinguish
-            // direct matches from closure-expansion adds.
-            let base_bits = match filter {
-                FilterExpr::WithDeps(inner)
-                | FilterExpr::DepsOnly(inner)
-                | FilterExpr::WithDependents(inner)
-                | FilterExpr::DependentsOnly(inner) => Some(self.eval_expr(inner)?),
-                _ => None,
+            // Compute base bits and closure origins once per closure filter so
+            // explain attribution is O(V + E) instead of O(V^2 * (V + E)).
+            let (base_bits, closure_origins) = match filter {
+                FilterExpr::WithDeps(inner) | FilterExpr::DepsOnly(inner) => {
+                    let base = self.eval_expr(inner)?;
+                    let origins =
+                        self.compute_closure_origins(&base, ClosureDirection::Dependencies);
+                    (Some(base), Some(origins))
+                }
+                FilterExpr::WithDependents(inner) | FilterExpr::DependentsOnly(inner) => {
+                    let base = self.eval_expr(inner)?;
+                    let origins = self.compute_closure_origins(&base, ClosureDirection::Dependents);
+                    (Some(base), Some(origins))
+                }
+                _ => (None, None),
             };
+            let filter_label = format_expr(filter);
 
             for id in bits.iter_ids() {
                 if covered.contains(id) {
                     continue;
                 }
-                let reason = self.trace_reason(filter, id, base_bits.as_ref());
+                let reason = self.trace_reason(
+                    filter,
+                    &filter_label,
+                    id,
+                    base_bits.as_ref(),
+                    closure_origins.as_deref(),
+                );
                 traces.push(SelectionTrace {
                     package: id,
                     reason,
@@ -513,12 +623,14 @@ impl<'a> FilterEngine<'a> {
     }
 
     /// Build a `TraceReason` for a single (package, filter) pair, given the
-    /// optional precomputed base bits for closure operators.
+    /// optional precomputed base bits and closure origins for closure operators.
     fn trace_reason(
         &self,
         filter: &FilterExpr,
+        filter_label: &str,
         package: PackageId,
         base_bits: Option<&PackageBits>,
+        closure_origins: Option<&[Option<PackageId>]>,
     ) -> TraceReason {
         match filter {
             FilterExpr::ExactName(_)
@@ -527,7 +639,7 @@ impl<'a> FilterEngine<'a> {
             | FilterExpr::PathGlob(_)
             | FilterExpr::NamePathScope { .. }
             | FilterExpr::GitRef(_) => TraceReason::DirectMatch {
-                filter: format_expr(filter),
+                filter: filter_label.to_string(),
                 kind: match_kind_for(filter),
             },
             FilterExpr::WithDeps(inner) | FilterExpr::DepsOnly(inner) => {
@@ -536,13 +648,13 @@ impl<'a> FilterEngine<'a> {
                 {
                     // The package is one of the closure's seeds — direct match.
                     TraceReason::DirectMatch {
-                        filter: format_expr(filter),
+                        filter: filter_label.to_string(),
                         kind: match_kind_for(inner),
                     }
                 } else {
                     TraceReason::ViaDependency {
-                        of: trace_origin_dep(self, base_bits, package),
-                        filter: format_expr(filter),
+                        of: closure_origins.and_then(|origins| origins[package]),
+                        filter: filter_label.to_string(),
                     }
                 }
             }
@@ -551,20 +663,20 @@ impl<'a> FilterEngine<'a> {
                     && base.contains(package)
                 {
                     TraceReason::DirectMatch {
-                        filter: format_expr(filter),
+                        filter: filter_label.to_string(),
                         kind: match_kind_for(inner),
                     }
                 } else {
                     TraceReason::ViaDependent {
-                        of: trace_origin_dependent(self, base_bits, package),
-                        filter: format_expr(filter),
+                        of: closure_origins.and_then(|origins| origins[package]),
+                        filter: filter_label.to_string(),
                     }
                 }
             }
             FilterExpr::Exclude(_) => {
                 // Reachable only via parser bug; fall back to a placeholder.
                 TraceReason::DirectMatch {
-                    filter: format_expr(filter),
+                    filter: filter_label.to_string(),
                     kind: MatchKind::ExactName,
                 }
             }
@@ -572,54 +684,17 @@ impl<'a> FilterEngine<'a> {
     }
 }
 
-/// Find a base package whose `transitive_dependencies` contains `package`.
-/// Returns `None` if `base_bits` is `None` or if no single base matches
-/// (or if multiple bases match — we don't pick one in that ambiguous case).
-fn trace_origin_dep(
-    engine: &FilterEngine<'_>,
-    base_bits: Option<&PackageBits>,
-    package: PackageId,
-) -> Option<PackageId> {
-    let base = base_bits?;
-    let mut matches: Vec<PackageId> = Vec::new();
-    for base_id in base.iter_ids() {
-        let dependencies = if engine.options.follow_prod_deps_only {
-            engine.graph.transitive_prod_dependencies(base_id)
-        } else {
-            engine.graph.transitive_dependencies(base_id)
-        };
-        if dependencies.contains(&package) {
-            matches.push(base_id);
-            if matches.len() > 1 {
-                return None;
-            }
-        }
-    }
-    matches.into_iter().next()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosureDirection {
+    Dependencies,
+    Dependents,
 }
 
-/// Symmetric counterpart of `trace_origin_dep` for reverse closures.
-fn trace_origin_dependent(
-    engine: &FilterEngine<'_>,
-    base_bits: Option<&PackageBits>,
-    package: PackageId,
-) -> Option<PackageId> {
-    let base = base_bits?;
-    let mut matches: Vec<PackageId> = Vec::new();
-    for base_id in base.iter_ids() {
-        let dependents = if engine.options.follow_prod_deps_only {
-            engine.graph.transitive_prod_dependents(base_id)
-        } else {
-            engine.graph.transitive_dependents(base_id)
-        };
-        if dependents.contains(&package) {
-            matches.push(base_id);
-            if matches.len() > 1 {
-                return None;
-            }
-        }
-    }
-    matches.into_iter().next()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OriginState {
+    Unreached,
+    Unique(PackageId),
+    Ambiguous,
 }
 
 /// Render a `FilterExpr` as a short human-readable label, used in
@@ -1979,5 +2054,132 @@ mod tests {
         let result = engine.evaluate(&[expr]).unwrap();
         // bar should be selected — the .. stayed inside workspace_root
         assert_eq!(result, vec![idx(&graph, "bar")]);
+    }
+
+    #[test]
+    fn explain_multi_base_closures_preserve_unique_and_ambiguous_origins() {
+        // Realistic graph:
+        // web -> auth -> utils, web -> ui-button
+        // admin -> auth -> utils, admin -> ui-card -> ui-button
+        let (_ws, graph, root) = make_engine();
+        let engine = FilterEngine::new(&graph, &root);
+
+        // Two seeds `{web, admin}` via DepsOnly (`*...` simulated with nested chain + shared dep):
+        // Let's use a custom diamond+unique workspace:
+        // a -> shared, a -> only_a
+        // b -> shared -> leaf, b -> only_b
+        // c -> a (to test chain where both c and a are seeds)
+        let ws = Workspace {
+            root: PathBuf::from("/workspace"),
+            root_package: PackageJson::default(),
+            members: vec![
+                member("leaf", &[]),
+                member("shared", &["leaf"]),
+                member("only-a", &[]),
+                member("only-b", &[]),
+                member("seed-a", &["shared", "only-a"]),
+                member("seed-b", &["shared", "only-b"]),
+            ],
+        };
+        let custom_graph = WorkspaceGraph::from_workspace(&ws);
+        let custom_engine = FilterEngine::new(&custom_graph, &ws.root);
+
+        let expr = FilterExpr::WithDeps(Box::new(FilterExpr::GlobName("seed-*".into())));
+        let explain = custom_engine.explain(&[expr]).unwrap();
+        let trace_for = |name: &str| -> &TraceReason {
+            &explain
+                .traces
+                .iter()
+                .find(|t| t.package == idx(&custom_graph, name))
+                .unwrap_or_else(|| panic!("missing trace for {name}"))
+                .reason
+        };
+
+        assert!(matches!(
+            trace_for("seed-a"),
+            TraceReason::DirectMatch { .. }
+        ));
+        assert!(matches!(
+            trace_for("seed-b"),
+            TraceReason::DirectMatch { .. }
+        ));
+        assert!(matches!(
+            trace_for("only-a"),
+            TraceReason::ViaDependency { of: Some(id), .. } if *id == idx(&custom_graph, "seed-a")
+        ));
+        assert!(matches!(
+            trace_for("only-b"),
+            TraceReason::ViaDependency { of: Some(id), .. } if *id == idx(&custom_graph, "seed-b")
+        ));
+        assert!(matches!(
+            trace_for("shared"),
+            TraceReason::ViaDependency { of: None, .. }
+        ));
+        assert!(matches!(
+            trace_for("leaf"),
+            TraceReason::ViaDependency { of: None, .. }
+        ));
+
+        // Reverse direction: `...only-*` has disjoint dependents (seed-a, seed-b) while
+        // `...{ui-button, utils}` in the realistic graph reaches `web` and `admin` via both seeds.
+        let rev_expr = FilterExpr::WithDependents(Box::new(FilterExpr::GlobName("ui-*".into())));
+        let rev_explain = engine.explain(&[rev_expr]).unwrap();
+        let rev_trace = |name: &str| -> &TraceReason {
+            &rev_explain
+                .traces
+                .iter()
+                .find(|t| t.package == idx(&graph, name))
+                .unwrap_or_else(|| panic!("missing trace for {name}"))
+                .reason
+        };
+        // ui-button and ui-card are both seeds:
+        // web depends ONLY on ui-button -> unique origin ui-button.
+        // admin depends on ui-card -> ui-button -> reachable from BOTH ui-card and ui-button -> None!
+        assert!(matches!(
+            rev_trace("web"),
+            TraceReason::ViaDependent { of: Some(id), .. } if *id == idx(&graph, "ui-button")
+        ));
+        assert!(matches!(
+            rev_trace("admin"),
+            TraceReason::ViaDependent { of: None, .. }
+        ));
+    }
+
+    #[test]
+    fn explain_prod_closure_respects_prod_edges_only() {
+        let ws = Workspace {
+            root: PathBuf::from("/workspace"),
+            root_package: PackageJson::default(),
+            members: vec![
+                member("prod-leaf", &[]),
+                member("dev-leaf", &[]),
+                member_with_sections("app", &["prod-leaf"], &["dev-leaf"], &[], &[]),
+            ],
+        };
+        let graph = WorkspaceGraph::from_workspace(&ws);
+        let engine = FilterEngine::with_options(
+            &graph,
+            &ws.root,
+            crate::filter::FilterOptions {
+                follow_prod_deps_only: true,
+                ..Default::default()
+            },
+        );
+
+        let expr = FilterExpr::WithDeps(Box::new(FilterExpr::ExactName("app".into())));
+        let explain = engine.explain(&[expr]).unwrap();
+        assert_eq!(
+            explain.selected,
+            vec![idx(&graph, "prod-leaf"), idx(&graph, "app")]
+        );
+        let prod_trace = explain
+            .traces
+            .iter()
+            .find(|t| t.package == idx(&graph, "prod-leaf"))
+            .unwrap();
+        assert!(matches!(
+            prod_trace.reason,
+            TraceReason::ViaDependency { of: Some(id), .. } if id == idx(&graph, "app")
+        ));
     }
 }

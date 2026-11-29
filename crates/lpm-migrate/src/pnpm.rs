@@ -6,7 +6,9 @@ use crate::{
 };
 use lpm_common::LpmError;
 use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::Path;
 
 // ---------------------------------------------------------------------------
@@ -16,11 +18,225 @@ use std::path::Path;
 #[derive(Deserialize)]
 struct PnpmLockfile {
     #[serde(rename = "lockfileVersion")]
-    lockfile_version: serde_yaml::Value,
+    lockfile_version: PnpmLockfileVersion,
     #[serde(default)]
     packages: BoundedMap<HashMap<String, PnpmPackage>, MAX_PACKAGES>,
     #[serde(default)]
     snapshots: BoundedMap<HashMap<String, PnpmSnapshot>, MAX_PACKAGES>,
+}
+
+struct PnpmLockfileVersion(Option<String>);
+
+impl<'de> Deserialize<'de> for PnpmLockfileVersion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct VersionVisitor;
+
+        impl<'de> Visitor<'de> for VersionVisitor {
+            type Value = PnpmLockfileVersion;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a pnpm lockfileVersion scalar")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(PnpmLockfileVersion(Some(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(PnpmLockfileVersion(Some(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(PnpmLockfileVersion(Some((v as f64).to_string())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(PnpmLockfileVersion(Some((v as f64).to_string())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(PnpmLockfileVersion(Some(v.to_string())))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PnpmLockfileVersion(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmLockfileVersion(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmLockfileVersion(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(PnpmLockfileVersion(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(PnpmLockfileVersion(None))
+            }
+        }
+
+        deserializer.deserialize_any(VersionVisitor)
+    }
+}
+
+struct PnpmDepVersion(Option<String>);
+
+impl<'de> Deserialize<'de> for PnpmDepVersion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct DepVersionVisitor;
+
+        impl<'de> Visitor<'de> for DepVersionVisitor {
+            type Value = PnpmDepVersion;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a pnpm dependency version string, number, or object")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(PnpmDepVersion((!v.is_empty()).then(|| v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(PnpmDepVersion((!v.is_empty()).then_some(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(PnpmDepVersion(Some(v.to_string())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(PnpmDepVersion(Some(v.to_string())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(PnpmDepVersion(Some(v.to_string())))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut version = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "version" {
+                        version = map.next_value::<PnpmScalarString>()?.0;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(PnpmDepVersion(version.filter(|v| !v.is_empty())))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PnpmDepVersion(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmDepVersion(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmDepVersion(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(PnpmDepVersion(None))
+            }
+        }
+
+        deserializer.deserialize_any(DepVersionVisitor)
+    }
+}
+
+struct PnpmScalarString(Option<String>);
+
+impl<'de> Deserialize<'de> for PnpmScalarString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ScalarVisitor;
+
+        impl<'de> Visitor<'de> for ScalarVisitor {
+            type Value = PnpmScalarString;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a YAML string or number")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(PnpmScalarString(Some(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(PnpmScalarString(Some(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(PnpmScalarString(Some(v.to_string())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(PnpmScalarString(Some(v.to_string())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(PnpmScalarString(Some(v.to_string())))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PnpmScalarString(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmScalarString(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmScalarString(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(PnpmScalarString(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(PnpmScalarString(None))
+            }
+        }
+
+        deserializer.deserialize_any(ScalarVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -28,9 +244,9 @@ struct PnpmPackage {
     #[serde(default)]
     resolution: Option<PnpmResolution>,
     #[serde(default)]
-    dependencies: HashMap<String, serde_yaml::Value>,
+    dependencies: HashMap<String, PnpmDepVersion>,
     #[serde(default, rename = "optionalDependencies")]
-    optional_dependencies: HashMap<String, serde_yaml::Value>,
+    optional_dependencies: HashMap<String, PnpmDepVersion>,
     #[serde(default)]
     dev: Option<bool>,
     #[serde(default)]
@@ -46,9 +262,9 @@ struct PnpmResolution {
 #[derive(Default, Deserialize)]
 struct PnpmSnapshot {
     #[serde(default)]
-    dependencies: HashMap<String, serde_yaml::Value>,
+    dependencies: HashMap<String, PnpmDepVersion>,
     #[serde(default, rename = "optionalDependencies")]
-    optional_dependencies: HashMap<String, serde_yaml::Value>,
+    optional_dependencies: HashMap<String, PnpmDepVersion>,
 }
 
 // ---------------------------------------------------------------------------
@@ -232,14 +448,8 @@ enum PnpmFormat {
 ///
 /// v9 uses `'9.0'` (string); v5/v6 use a number like `5.4` or `'5.4'`.
 /// v9 also uses `name@version` keys; older uses `/name/version`.
-fn detect_format(version_value: &serde_yaml::Value) -> Result<PnpmFormat, LpmError> {
-    let version_str = match version_value {
-        serde_yaml::Value::Number(n) => n.as_f64().map(|f| f.to_string()),
-        serde_yaml::Value::String(s) => Some(s.clone()),
-        _ => None,
-    };
-
-    let version = version_str.ok_or_else(|| {
+fn detect_format(version_value: &PnpmLockfileVersion) -> Result<PnpmFormat, LpmError> {
+    let version = version_value.0.as_deref().ok_or_else(|| {
         LpmError::Script("pnpm-lock.yaml has a nonnumeric lockfileVersion".to_string())
     })?;
     let major = version
@@ -362,26 +572,13 @@ fn split_at_last_at(s: &str) -> (String, String) {
 /// Values can be bare version strings (`"1.3.8"`) or objects
 /// (`{version: "1.3.8", ...}`). Numbers are also coerced to strings
 /// since YAML may parse `1.0` as a float.
-fn extract_deps(deps: &HashMap<String, serde_yaml::Value>) -> Vec<(String, String)> {
+fn extract_deps(deps: &HashMap<String, PnpmDepVersion>) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(deps.len());
     for (name, val) in deps {
-        let version = match val {
-            serde_yaml::Value::String(s) => s.clone(),
-            serde_yaml::Value::Number(n) => n.to_string(),
-            serde_yaml::Value::Mapping(m) => {
-                // Object form: extract "version" field
-                m.get(serde_yaml::Value::String("version".to_string()))
-                    .and_then(|v| match v {
-                        serde_yaml::Value::String(s) => Some(s.clone()),
-                        serde_yaml::Value::Number(n) => Some(n.to_string()),
-                        _ => None,
-                    })
-                    .unwrap_or_default()
-            }
-            _ => continue,
-        };
-        if !version.is_empty() {
-            out.push((name.clone(), version));
+        if let Some(version) = val.0.as_deref()
+            && !version.is_empty()
+        {
+            out.push((name.clone(), version.to_owned()));
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -776,25 +973,21 @@ packages:
     #[test]
     fn detect_format_v9() {
         assert_eq!(
-            detect_format(&serde_yaml::Value::String("9.0".to_string())).unwrap(),
+            detect_format(&PnpmLockfileVersion(Some("9.0".to_string()))).unwrap(),
             PnpmFormat::V9
         );
     }
 
     #[test]
     fn detect_format_v5() {
-        let val: serde_yaml::Value = serde_yaml::from_str("5.4").unwrap();
+        let val: PnpmLockfileVersion = serde_yaml::from_str("5.4").unwrap();
         assert_eq!(detect_format(&val).unwrap(), PnpmFormat::V5);
     }
 
     #[test]
     fn extract_deps_number_coercion() {
-        // YAML parses bare `1.0` as a float
-        let mut map = HashMap::new();
-        map.insert(
-            "some-dep".to_string(),
-            serde_yaml::Value::Number(serde_yaml::Number::from(1)),
-        );
+        // YAML parses bare `1` as a number
+        let map: HashMap<String, PnpmDepVersion> = serde_yaml::from_str("some-dep: 1\n").unwrap();
         let deps = extract_deps(&map);
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].0, "some-dep");
@@ -837,7 +1030,7 @@ some-dep:
   version: "2.1.0"
   optional: true
 "#;
-        let map: HashMap<String, serde_yaml::Value> = serde_yaml::from_str(yaml_str).unwrap();
+        let map: HashMap<String, PnpmDepVersion> = serde_yaml::from_str(yaml_str).unwrap();
         let deps = extract_deps(&map);
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0], ("some-dep".to_string(), "2.1.0".to_string()));

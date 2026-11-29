@@ -47,7 +47,8 @@ const RELAY_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 const MAX_CONCURRENT_HTTP_FORWARDS: usize = 64;
 const HTTP_RESPONSE_MEMORY_PERMITS: usize = 64;
 const HTTP_RESPONSE_MEMORY_UNIT_BYTES: usize = 1024 * 1024;
-const HTTP_RESPONSE_ESTIMATED_OVERHEAD_MULTIPLIER: usize = 4;
+// Peak live bytes during direct JSON+base64 serialization are raw body (1×) + JSON wire (1.33×) ≈ 2.33×.
+const HTTP_RESPONSE_ESTIMATED_OVERHEAD_MULTIPLIER: usize = 3;
 const HTTP_REQUEST_MEMORY_PERMITS: usize = 256;
 const HTTP_REQUEST_ESTIMATED_OVERHEAD_MULTIPLIER: usize = 4;
 const WEBSOCKET_MEMORY_PERMITS: usize = 128;
@@ -1453,52 +1454,211 @@ fn bounded_websocket_upgrade_headers(
     Ok(headers)
 }
 
+enum ForwardedWireMessage {
+    Serialized(String),
+    Message(ClientMessage),
+}
+
+impl ForwardedWireMessage {
+    fn into_json(self) -> Result<String, serde_json::Error> {
+        match self {
+            Self::Serialized(json) => Ok(json),
+            Self::Message(message) => serde_json::to_string(&message),
+        }
+    }
+
+    #[cfg(test)]
+    fn into_client_message(self) -> ClientMessage {
+        match self {
+            Self::Serialized(json) => {
+                serde_json::from_str(&json).expect("serialized ClientMessage must round-trip")
+            }
+            Self::Message(message) => message,
+        }
+    }
+}
+
+fn serialize_http_response(
+    id: &str,
+    status: u16,
+    headers: &HashMap<String, String>,
+    set_cookie: &[String],
+    body: &[u8],
+) -> Result<String, String> {
+    use base64::Engine as _;
+    use std::io::Write as _;
+
+    const PREFIX: &str = "{\"type\":\"http_response\",\"id\":";
+    const STATUS_PREFIX: &str = ",\"status\":";
+    const HEADERS_PREFIX: &str = ",\"headers\":";
+    const SET_COOKIE_PREFIX: &str = ",\"set_cookie\":";
+    const BODY_PREFIX: &str = ",\"body\":\"";
+    const SUFFIX: &str = "\"}";
+
+    let encoded = base64::encoded_len(body.len(), true)
+        .ok_or_else(|| "HTTP response body size overflowed during base64 encoding".to_string())?;
+    let header_estimate = headers
+        .iter()
+        .try_fold(2usize, |acc, (k, v)| {
+            acc.checked_add(k.len())?
+                .checked_add(v.len())?
+                .checked_add(6)
+        })
+        .ok_or_else(|| "HTTP response header size overflowed".to_string())?;
+    let cookie_estimate = if set_cookie.is_empty() {
+        0
+    } else {
+        set_cookie
+            .iter()
+            .try_fold(SET_COOKIE_PREFIX.len() + 2, |acc, cookie| {
+                acc.checked_add(cookie.len())?.checked_add(4)
+            })
+            .ok_or_else(|| "HTTP response Set-Cookie size overflowed".to_string())?
+    };
+    let capacity = PREFIX
+        .len()
+        .checked_add(id.len().saturating_add(4))
+        .and_then(|len| len.checked_add(STATUS_PREFIX.len() + 5))
+        .and_then(|len| len.checked_add(HEADERS_PREFIX.len()))
+        .and_then(|len| len.checked_add(header_estimate))
+        .and_then(|len| len.checked_add(cookie_estimate))
+        .and_then(|len| len.checked_add(BODY_PREFIX.len()))
+        .and_then(|len| len.checked_add(encoded))
+        .and_then(|len| len.checked_add(SUFFIX.len()))
+        .ok_or_else(|| "HTTP response size overflowed during JSON serialization".to_string())?;
+
+    let mut json = Vec::with_capacity(capacity);
+    json.extend_from_slice(PREFIX.as_bytes());
+    serde_json::to_writer(&mut json, id).map_err(|error| error.to_string())?;
+    json.extend_from_slice(STATUS_PREFIX.as_bytes());
+    write!(&mut json, "{status}").map_err(|error| error.to_string())?;
+    json.extend_from_slice(HEADERS_PREFIX.as_bytes());
+    serde_json::to_writer(&mut json, headers).map_err(|error| error.to_string())?;
+    if !set_cookie.is_empty() {
+        json.extend_from_slice(SET_COOKIE_PREFIX.as_bytes());
+        serde_json::to_writer(&mut json, set_cookie).map_err(|error| error.to_string())?;
+    }
+    json.extend_from_slice(BODY_PREFIX.as_bytes());
+    let body_offset = json.len();
+    json.resize(
+        body_offset.checked_add(encoded).ok_or_else(|| {
+            "HTTP response body size overflowed during base64 encoding".to_string()
+        })?,
+        0,
+    );
+    let written = base64::engine::general_purpose::STANDARD
+        .encode_slice(body, &mut json[body_offset..])
+        .map_err(|error| error.to_string())?;
+    json.truncate(body_offset + written);
+    json.extend_from_slice(SUFFIX.as_bytes());
+    String::from_utf8(json).map_err(|error| error.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_http_request(
     http_client: reqwest::Client,
     local_target: lpm_common::LocalTarget,
     live_target: Option<Arc<RwLock<lpm_common::LocalTarget>>>,
-    server_msg: ServerMessage,
+    mut server_msg: ServerMessage,
     auto_ack: bool,
     webhook_tx: Option<tokio::sync::mpsc::Sender<CapturedWebhookEvent>>,
     memory_budget: Arc<tokio::sync::Semaphore>,
     request_memory_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     stream: Option<crate::http_stream::StreamOutput>,
 ) -> (
-    ClientMessage,
+    ForwardedWireMessage,
     Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 ) {
     let forward_start = std::time::Instant::now();
     let mut was_auto_acked = false;
-    let memory_multiplier = if webhook_tx.is_some() {
-        HTTP_RESPONSE_ESTIMATED_OVERHEAD_MULTIPLIER
-    } else {
-        HTTP_RESPONSE_ESTIMATED_OVERHEAD_MULTIPLIER - 1
+    let memory_multiplier = HTTP_RESPONSE_ESTIMATED_OVERHEAD_MULTIPLIER;
+
+    let mut decoded_request_body: Option<tokio_util::bytes::Bytes> = match &mut server_msg {
+        ServerMessage::HttpRequest { body, .. } if body.is_empty() => {
+            Some(tokio_util::bytes::Bytes::new())
+        }
+        ServerMessage::HttpRequest { body, .. } => {
+            match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body.as_str())
+            {
+                Ok(decoded) => {
+                    // Release the base64 wire copy before forwarding so peak RAM stays ~1x body size.
+                    *body = String::new();
+                    Some(tokio_util::bytes::Bytes::from(decoded))
+                }
+                Err(_) => None,
+            }
+        }
+        _ => None,
     };
-    let mut stream_end = None;
+    let forward_body = if webhook_tx.is_some() {
+        decoded_request_body.clone()
+    } else {
+        decoded_request_body.take()
+    };
+
     let mut capture_incomplete = false;
-    let (mut response, memory_permit) = match proxy::forward_request_with_memory_budget(
+    let forward_result = proxy::forward_request_with_memory_budget(
         &http_client,
         &local_target,
         live_target.as_deref(),
         &server_msg,
+        forward_body,
         memory_budget,
         HTTP_RESPONSE_MEMORY_PERMITS,
         HTTP_RESPONSE_MEMORY_UNIT_BYTES,
         memory_multiplier,
         stream,
     )
-    .await
-    {
-        Ok(response) => {
-            stream_end = response.stream_end;
-            capture_incomplete = response.capture_incomplete;
-            (response.message, response.memory_permit.map(Arc::new))
+    .await;
+
+    let (mut wire_response, mut captured_response, memory_permit) = match forward_result {
+        Ok(forwarded) => {
+            capture_incomplete = forwarded.capture_incomplete;
+            let memory_permit = forwarded.memory_permit.map(Arc::new);
+            match forwarded.payload {
+                proxy::ForwardedPayload::RawHttpResponse(mut raw) => {
+                    let wire = if let Some(end) = forwarded.stream_end {
+                        ForwardedWireMessage::Message(end)
+                    } else {
+                        match serialize_http_response(
+                            &raw.id,
+                            raw.status,
+                            &raw.headers,
+                            &raw.set_cookie,
+                            &raw.body,
+                        ) {
+                            Ok(json) => ForwardedWireMessage::Serialized(json),
+                            Err(error) => {
+                                tracing::error!("failed to serialize HTTP response: {error}");
+                                ForwardedWireMessage::Message(proxy::bad_gateway_response(&raw.id))
+                            }
+                        }
+                    };
+                    let captured = if webhook_tx.is_some() {
+                        if !raw.set_cookie.is_empty() {
+                            raw.headers
+                                .insert("set-cookie".to_owned(), raw.set_cookie.join("\n"));
+                        }
+                        Some((raw.status, raw.headers, raw.body))
+                    } else {
+                        None
+                    };
+                    (wire, captured, memory_permit)
+                }
+                proxy::ForwardedPayload::Message(message) => {
+                    let captured = webhook_tx
+                        .is_some()
+                        .then(|| extract_response_data(&message));
+                    let wire =
+                        ForwardedWireMessage::Message(forwarded.stream_end.unwrap_or(message));
+                    (wire, captured, memory_permit)
+                }
+            }
         }
         Err(error) => {
             tracing::debug!("local proxy error: {error}");
             let ServerMessage::HttpRequest { ref id, .. } = server_msg else {
-                return (ClientMessage::Ping, None);
+                return (ForwardedWireMessage::Message(ClientMessage::Ping), None);
             };
             let response = if auto_ack {
                 was_auto_acked = true;
@@ -1507,35 +1667,39 @@ async fn forward_http_request(
             } else {
                 proxy::bad_gateway_response(id)
             };
-            (response, None)
+            let captured = webhook_tx
+                .is_some()
+                .then(|| extract_response_data(&response));
+            (ForwardedWireMessage::Message(response), captured, None)
         }
     };
 
     if let Some(ref tx) = webhook_tx
         && let ServerMessage::HttpRequest {
-            ref id,
-            ref method,
-            ref url,
-            ref headers,
-            ref body,
+            id,
+            method,
+            url,
+            headers,
             ..
         } = server_msg
     {
-        let request_body = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body)
-            .unwrap_or_default();
-        let (response_status, response_headers, response_body) = extract_response_data(&response);
+        let fallback_id = was_auto_acked.then(|| id.clone());
+        let request_body = decoded_request_body.map(Vec::from).unwrap_or_default();
+        let (response_status, response_headers, response_body) =
+            captured_response.take().unwrap_or_default();
+        let provider = webhook::detect_provider(&url, &headers);
         let mut captured = CapturedWebhook {
-            id: id.clone(),
+            id,
             timestamp: lpm_common::Timestamp::now().to_rfc3339(),
-            method: method.clone(),
-            path: url.clone(),
-            request_headers: headers.clone(),
+            method,
+            path: url,
+            request_headers: headers,
             request_body,
             response_status,
             response_headers,
             response_body,
             duration_ms: forward_start.elapsed().as_millis() as u64,
-            provider: webhook::detect_provider(url, headers),
+            provider,
             summary: String::new(),
             signature_diagnostic: None,
             auto_acked: was_auto_acked,
@@ -1580,14 +1744,17 @@ async fn forward_http_request(
                 tracing::warn!(
                     "auto-ack capture was not confirmed; returning a retryable response"
                 );
-                response = proxy::service_unavailable_response(id);
+                if let Some(id) = fallback_id {
+                    wire_response =
+                        ForwardedWireMessage::Message(proxy::service_unavailable_response(&id));
+                }
             }
         }
     } else if was_auto_acked && let ServerMessage::HttpRequest { ref id, .. } = server_msg {
-        response = proxy::service_unavailable_response(id);
+        wire_response = ForwardedWireMessage::Message(proxy::service_unavailable_response(id));
     }
 
-    (stream_end.unwrap_or(response), memory_permit)
+    (wire_response, memory_permit)
 }
 
 // ── TOFU Certificate Pinning ──────────────────────────────────────
@@ -2330,9 +2497,15 @@ async fn try_connect_with_token(
                                     );
                                     let (response, memory_permit) = tokio::select! {
                                         result = forward => result,
-                                        _ = cancel.cancelled() => (ClientMessage::HttpResponseEnd { id: request_id.clone(), failed: true }, None),
+                                        _ = cancel.cancelled() => (
+                                            ForwardedWireMessage::Message(ClientMessage::HttpResponseEnd {
+                                                id: request_id.clone(),
+                                                failed: true,
+                                            }),
+                                            None,
+                                        ),
                                     };
-                                    let json = match serde_json::to_string(&response) {
+                                    let json = match response.into_json() {
                                         Ok(json) => json,
                                         Err(error) => {
                                             tracing::error!(
@@ -5845,6 +6018,86 @@ mod tests {
             assert_eq!(
                 serialize_websocket_frame(id, &bytes, is_binary).unwrap(),
                 expected
+            );
+        }
+    }
+
+    #[test]
+    fn direct_http_response_serialization_matches_the_protocol_contract() {
+        struct Case<'a> {
+            id: &'a str,
+            status: u16,
+            headers: HashMap<String, String>,
+            set_cookie: Vec<String>,
+            body: Vec<u8>,
+        }
+        let cases = [
+            Case {
+                id: "empty-body",
+                status: 204,
+                headers: HashMap::new(),
+                set_cookie: Vec::new(),
+                body: Vec::new(),
+            },
+            Case {
+                id: "req-\"quoted\"-\n-ctrl",
+                status: 200,
+                headers: HashMap::from([
+                    (
+                        "content-type".to_string(),
+                        "application/octet-stream".to_string(),
+                    ),
+                    ("x-quote".to_string(), "a\"b\\c\nd".to_string()),
+                ]),
+                set_cookie: vec![
+                    "session=abc; Path=/".to_string(),
+                    "csrf=\"xyz\"; HttpOnly".to_string(),
+                ],
+                body: vec![0, 1, 2, 127, 128, 255],
+            },
+        ];
+
+        for Case {
+            id,
+            status,
+            headers,
+            set_cookie,
+            body,
+        } in cases
+        {
+            let direct = serialize_http_response(id, status, &headers, &set_cookie, &body).unwrap();
+            let expected = serde_json::to_string(&ClientMessage::HttpResponse {
+                id: id.to_string(),
+                status,
+                headers: headers.clone(),
+                set_cookie: set_cookie.clone(),
+                body: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &body),
+            })
+            .unwrap();
+
+            let direct_val: serde_json::Value = serde_json::from_str(&direct).unwrap();
+            let expected_val: serde_json::Value = serde_json::from_str(&expected).unwrap();
+            assert_eq!(direct_val, expected_val);
+
+            let round_tripped: ClientMessage = serde_json::from_str(&direct).unwrap();
+            let ClientMessage::HttpResponse {
+                id: rt_id,
+                status: rt_status,
+                headers: rt_headers,
+                set_cookie: rt_cookies,
+                body: rt_body,
+            } = round_tripped
+            else {
+                panic!("expected HttpResponse");
+            };
+            assert_eq!(rt_id, id);
+            assert_eq!(rt_status, status);
+            assert_eq!(rt_headers, headers);
+            assert_eq!(rt_cookies, set_cookie);
+            assert_eq!(
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, rt_body)
+                    .unwrap(),
+                body
             );
         }
     }

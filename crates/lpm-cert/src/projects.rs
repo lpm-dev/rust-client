@@ -62,35 +62,30 @@ fn write_index(idx: &IndexFile) -> Result<(), LpmError> {
     .map_err(|e| LpmError::Cert(format!("failed to write projects index: {e}")))
 }
 
-fn with_index_transaction<T>(
-    operation: impl FnOnce(&mut IndexFile) -> Result<T, LpmError>,
-) -> Result<T, LpmError> {
+fn with_index_transaction(
+    operation: impl FnOnce(&mut IndexFile) -> Result<bool, LpmError>,
+) -> Result<(), LpmError> {
     let path = index_path()?;
     let lock_path = path.with_extension("lock");
     lpm_common::with_exclusive_lock(lock_path, || {
         let mut index = read_index()?;
-        let result = operation(&mut index)?;
-        write_index(&index)?;
-        Ok(result)
+        if operation(&mut index)? {
+            write_index(&index)?;
+        }
+        Ok(())
     })
 }
 
 /// Record `project_dir` as a project we've issued a leaf for. Idempotent.
 pub fn record(project_dir: &Path) -> Result<(), LpmError> {
     let canonical = canonicalize_or_keep(project_dir);
-    with_index_transaction(|index| {
-        index.projects.insert(canonical);
-        Ok(())
-    })
+    with_index_transaction(|index| Ok(index.projects.insert(canonical)))
 }
 
 /// Remove a project from the index, e.g. when its directory has been deleted.
 pub fn forget(project_dir: &Path) -> Result<(), LpmError> {
     let canonical = canonicalize_or_keep(project_dir);
-    with_index_transaction(|index| {
-        index.projects.remove(&canonical);
-        Ok(())
-    })
+    with_index_transaction(|index| Ok(index.projects.remove(&canonical)))
 }
 
 /// Every project path the index currently knows about, in stable order.
@@ -144,8 +139,21 @@ mod tests {
             let p = root.join("project-a");
             std::fs::create_dir_all(&p).unwrap();
             record(&p).unwrap();
+            let path = index_path().unwrap();
+            let before = std::fs::metadata(&path).unwrap();
             record(&p).unwrap();
+            let after = std::fs::metadata(&path).unwrap();
             assert_eq!(list().unwrap().len(), 1);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                assert_eq!(
+                    before.ino(),
+                    after.ino(),
+                    "idempotent record must not rewrite cert-projects.json"
+                );
+            }
+            assert_eq!(before.modified().unwrap(), after.modified().unwrap());
         });
     }
 

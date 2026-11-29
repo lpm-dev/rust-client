@@ -588,3 +588,29 @@ pub fn read_available<T>(_reader: &mut T, _buffer: &mut [u8]) -> io::Result<Opti
         "bounded probes are unavailable",
     ))
 }
+
+#[cfg(unix)]
+/// Wait until `reader` has bytes or end of file, or `timeout` elapses.
+pub fn wait_readable(reader: &impl std::os::fd::AsRawFd, timeout: Duration) -> io::Result<()> {
+    let mut descriptor = libc::pollfd {
+        fd: reader.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let milliseconds = i32::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
+    // SAFETY: the pipe descriptor remains owned by `reader`; poll updates only `revents`.
+    if unsafe { libc::poll(&mut descriptor, 1, milliseconds) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+/// Wait briefly before polling `reader` again on platforms without pipe poll.
+pub fn wait_readable<T>(_reader: &T, timeout: Duration) -> io::Result<()> {
+    std::thread::sleep(timeout.min(Duration::from_millis(2)));
+    Ok(())
+}

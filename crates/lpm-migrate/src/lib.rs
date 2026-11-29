@@ -62,29 +62,45 @@ where
     }
 }
 
-impl MapStorage for serde_json::Map<String, serde_json::Value> {
-    type Key = String;
-    type Value = serde_json::Value;
+/// Insertion-ordered map preserving first-seen key order with last-write-wins
+/// value updates, matching `serde_json::Map` under `preserve_order`.
+pub(crate) struct OrderedMap<K, V> {
+    entries: Vec<(K, V)>,
+    index: HashMap<K, usize>,
+}
 
-    fn with_capacity(capacity: usize) -> Self {
-        serde_json::Map::with_capacity(capacity)
+impl<K, V> OrderedMap<K, V> {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
 
-    fn insert(&mut self, key: String, value: serde_json::Value) {
-        serde_json::Map::insert(self, key, value);
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, (K, V)> {
+        self.entries.iter()
     }
 }
 
-impl MapStorage for serde_yaml::Mapping {
-    type Key = serde_yaml::Value;
-    type Value = serde_yaml::Value;
+impl<K, V> MapStorage for OrderedMap<K, V>
+where
+    K: Eq + Hash + Clone,
+{
+    type Key = K;
+    type Value = V;
 
     fn with_capacity(capacity: usize) -> Self {
-        Self::with_capacity(capacity)
+        Self {
+            entries: Vec::with_capacity(capacity),
+            index: HashMap::with_capacity(capacity),
+        }
     }
 
-    fn insert(&mut self, key: Self::Key, value: Self::Value) {
-        serde_yaml::Mapping::insert(self, key, value);
+    fn insert(&mut self, key: K, value: V) {
+        if let Some(&slot) = self.index.get(&key) {
+            self.entries[slot].1 = value;
+        } else {
+            let slot = self.entries.len();
+            self.index.insert(key.clone(), slot);
+            self.entries.push((key, value));
+        }
     }
 }
 
@@ -379,6 +395,15 @@ fn keep_expanded_registries_unshown(
 ///
 /// Does NOT write files — caller decides what to do with the result.
 pub fn migrate(project_dir: &Path) -> Result<MigrateResult, LpmError> {
+    migrate_with_workspace_members(project_dir, None)
+}
+
+/// Run the full migration pipeline, optionally reusing a precomputed workspace
+/// member count when the caller has already discovered the workspace under lock.
+pub fn migrate_with_workspace_members(
+    project_dir: &Path,
+    known_workspace_members: Option<usize>,
+) -> Result<MigrateResult, LpmError> {
     let selected = detect::detect_lockfile(project_dir)?.ok_or_else(|| LpmError::Script(
         "no lockfile found. Expected package-lock.json, yarn.lock, pnpm-lock.yaml, bun.lockb, or bun.lock".into(),
     ))?;
@@ -425,8 +450,11 @@ pub fn migrate(project_dir: &Path) -> Result<MigrateResult, LpmError> {
         normalize::mark_dev_optional(&mut packages, &dev_deps, &optional_deps);
     }
 
-    // Detect workspace members
-    let workspace_members = detect_workspace_members(project_dir)?;
+    // Detect workspace members unless already discovered by the caller.
+    let workspace_members = match known_workspace_members {
+        Some(count) => count,
+        None => detect_workspace_members(project_dir)?,
+    };
 
     // Yarn v1 and npm record a URL for every registry package, and pnpm
     // takes its registries from `.npmrc`, as LPM does.
