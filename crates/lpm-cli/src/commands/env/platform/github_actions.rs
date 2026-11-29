@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use crypto_box::PublicKey;
+use futures::StreamExt;
 use lpm_common::LpmError;
 use lpm_env::EnvSchema;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue, USER_AGENT};
@@ -25,6 +26,7 @@ const GITHUB_VALUE_MAX_BYTES: usize = 48 * 1024;
 const GITHUB_PAGE_SIZE: usize = 100;
 const GITHUB_MAX_PAGES: usize = 20;
 const GITHUB_ENVIRONMENT_MAX_CHARS: usize = 255;
+const GITHUB_ACTIONS_MUTATION_CONCURRENCY: usize = 6;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -188,81 +190,110 @@ impl GitHubActionsClient {
             .map_err(|error| PlatformApplyError::tracked(error, PlatformPushResult::default()))?;
         let mut applied = PlatformPushResult::default();
 
-        for key in &diff.added {
-            let value = local.readable.get(key).ok_or_else(|| {
-                PlatformApplyError::tracked(
-                    LpmError::Env(format!("missing local value for {key}")),
-                    applied,
-                )
-            })?;
-            record_outcome(
-                &mut applied,
-                self.reconcile_variable_mutation(
-                    self.create_variable(key, value).await,
-                    key,
-                    Some(value),
-                    MutationKind::Added,
-                )
-                .await,
-            )?;
+        if !diff.added.is_empty() {
+            let mut added = Vec::with_capacity(diff.added.len());
+            for key in &diff.added {
+                let value = local.readable.get(key).ok_or_else(|| {
+                    PlatformApplyError::tracked(
+                        LpmError::Env(format!("missing local value for {key}")),
+                        applied,
+                    )
+                })?;
+                added.push((key.as_str(), value.as_str()));
+            }
+            let outcomes = futures::stream::iter(added)
+                .map(|(key, value)| async move {
+                    self.reconcile_variable_mutation(
+                        self.create_variable(key, value).await,
+                        key,
+                        Some(value),
+                        MutationKind::Added,
+                    )
+                    .await
+                })
+                .buffer_unordered(GITHUB_ACTIONS_MUTATION_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+            applied.apply_outcomes(outcomes)?;
         }
-        for key in &diff.changed {
-            let value = local.readable.get(key).ok_or_else(|| {
-                PlatformApplyError::tracked(
-                    LpmError::Env(format!("missing local value for {key}")),
-                    applied,
-                )
-            })?;
-            record_outcome(
-                &mut applied,
-                self.reconcile_variable_mutation(
-                    self.update_variable(key, value).await,
-                    key,
-                    Some(value),
-                    MutationKind::Updated,
-                )
-                .await,
-            )?;
+        if !diff.changed.is_empty() {
+            let mut changed = Vec::with_capacity(diff.changed.len());
+            for key in &diff.changed {
+                let value = local.readable.get(key).ok_or_else(|| {
+                    PlatformApplyError::tracked(
+                        LpmError::Env(format!("missing local value for {key}")),
+                        applied,
+                    )
+                })?;
+                changed.push((key.as_str(), value.as_str()));
+            }
+            let outcomes = futures::stream::iter(changed)
+                .map(|(key, value)| async move {
+                    self.reconcile_variable_mutation(
+                        self.update_variable(key, value).await,
+                        key,
+                        Some(value),
+                        MutationKind::Updated,
+                    )
+                    .await
+                })
+                .buffer_unordered(GITHUB_ACTIONS_MUTATION_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+            applied.apply_outcomes(outcomes)?;
         }
-        for (key, encrypted_value, key_id, is_new) in encrypted_secrets {
-            let kind = if is_new {
-                MutationKind::Added
-            } else {
-                MutationKind::Updated
-            };
-            record_outcome(
-                &mut applied,
-                self.reconcile_secret_upsert(
-                    self.upsert_secret(&key, &encrypted_value, &key_id).await,
-                    &key,
-                    is_new,
-                    kind,
-                )
-                .await,
-            )?;
+        if !encrypted_secrets.is_empty() {
+            let outcomes = futures::stream::iter(encrypted_secrets)
+                .map(|(key, encrypted_value, key_id, is_new)| async move {
+                    let kind = if is_new {
+                        MutationKind::Added
+                    } else {
+                        MutationKind::Updated
+                    };
+                    self.reconcile_secret_upsert(
+                        self.upsert_secret(&key, &encrypted_value, &key_id).await,
+                        &key,
+                        is_new,
+                        kind,
+                    )
+                    .await
+                })
+                .buffer_unordered(GITHUB_ACTIONS_MUTATION_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+            applied.apply_outcomes(outcomes)?;
         }
-        for key in &diff.removed {
-            record_outcome(
-                &mut applied,
-                self.reconcile_variable_mutation(
-                    self.delete_variable(key).await,
-                    key,
-                    None,
-                    MutationKind::Removed,
-                )
-                .await,
-            )?;
+        if !diff.removed.is_empty() {
+            let outcomes = futures::stream::iter(diff.removed.iter().map(String::as_str))
+                .map(|key| async move {
+                    self.reconcile_variable_mutation(
+                        self.delete_variable(key).await,
+                        key,
+                        None,
+                        MutationKind::Removed,
+                    )
+                    .await
+                })
+                .buffer_unordered(GITHUB_ACTIONS_MUTATION_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+            applied.apply_outcomes(outcomes)?;
         }
-        for key in &diff.write_only_removed {
-            record_outcome(
-                &mut applied,
-                self.reconcile_secret_delete(
-                    self.delete_secret(key).await,
-                    key,
-                    MutationKind::Removed,
-                )
-                .await,
-            )?;
+        if !diff.write_only_removed.is_empty() {
+            let outcomes =
+                futures::stream::iter(diff.write_only_removed.iter().map(String::as_str))
+                    .map(|key| async move {
+                        self.reconcile_secret_delete(
+                            self.delete_secret(key).await,
+                            key,
+                            MutationKind::Removed,
+                        )
+                        .await
+                    })
+                    .buffer_unordered(GITHUB_ACTIONS_MUTATION_CONCURRENCY)
+                    .collect::<Vec<_>>()
+                    .await;
+            applied.apply_outcomes(outcomes)?;
         }
 
         let observed = self
@@ -708,25 +739,6 @@ impl GitHubActionsClient {
             )),
             None => Ok(format!("{}/actions/secrets", self.repository_url()?)),
         }
-    }
-}
-
-fn record_outcome(
-    applied: &mut PlatformPushResult,
-    outcome: MutationOutcome,
-) -> Result<(), PlatformApplyError> {
-    match outcome {
-        MutationOutcome::Applied(kind) => {
-            applied.record(kind);
-            Ok(())
-        }
-        MutationOutcome::Failed { error, committed } => {
-            if let Some(kind) = committed {
-                applied.record(kind);
-            }
-            Err(PlatformApplyError::tracked(error, *applied))
-        }
-        MutationOutcome::Unknown(error) => Err(PlatformApplyError::untracked(error)),
     }
 }
 
@@ -1862,5 +1874,104 @@ mod tests {
                 panic!("expected tracked GitHub mutation failure, got {error}")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_phase_apply_creates_many_variables_and_secrets_cleanly() {
+        let recipient = SecretKey::generate(&mut crypto_box::aead::OsRng);
+        let public_key = BASE64.encode(recipient.public_key().as_bytes());
+        let server = MockServer::start().await;
+        let _env = acceptance_env(&server, "github-concurrent-apply");
+        Mock::given(method("GET"))
+            .and(path("/repos/lpm-dev/example"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(repository_response(123, "lpm-dev/example")),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/lpm-dev/example/actions/secrets/public-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key_id": "key-123",
+                "key": public_key
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let var_count = 10usize;
+        let secret_count = 8usize;
+        let mut readable = HashMap::new();
+        let mut write_only = HashMap::new();
+        let mut added = Vec::new();
+        let mut write_only_added = Vec::new();
+        let mut listed_vars = Vec::new();
+        let mut listed_secrets = Vec::new();
+
+        for idx in 0..var_count {
+            let name = format!("VAR_{idx}");
+            let val = format!("val-{idx}");
+            readable.insert(name.clone(), val.clone());
+            added.push(name.clone());
+            listed_vars.push(serde_json::json!({ "name": name, "value": val }));
+        }
+        for idx in 0..secret_count {
+            let name = format!("SECRET_{idx}");
+            write_only.insert(name.clone(), format!("sec-{idx}"));
+            write_only_added.push(name.clone());
+            listed_secrets.push(serde_json::json!({ "name": name }));
+            Mock::given(method("PUT"))
+                .and(path(format!(
+                    "/repos/lpm-dev/example/actions/secrets/{name}"
+                )))
+                .respond_with(ResponseTemplate::new(201))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/repos/lpm-dev/example/actions/variables"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(var_count as u64)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/lpm-dev/example/actions/variables"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": var_count,
+                "variables": listed_vars
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/lpm-dev/example/actions/secrets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": secret_count,
+                "secrets": listed_secrets
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = GitHubActionsClient::new("github-token".into(), config(None)).expect("client");
+        let local = LocalPlatformValues {
+            readable,
+            write_only,
+        };
+        let diff = PlatformDiff {
+            added,
+            write_only_added,
+            ..PlatformDiff::default()
+        };
+        let result = client
+            .apply(&diff, &local, &PlatformState::default(), false)
+            .await
+            .expect("concurrent GitHub Actions apply should succeed");
+        assert_eq!(result.added, var_count + secret_count);
+        assert_eq!(result.updated, 0);
+        assert_eq!(result.removed, 0);
     }
 }

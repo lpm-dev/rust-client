@@ -395,16 +395,15 @@ impl PlatformPushResult {
         }
     }
 
-    fn from_mutation_outcomes(outcomes: Vec<MutationOutcome>) -> Result<Self, PlatformApplyError> {
-        let mut result = Self::default();
+    fn apply_outcomes(&mut self, outcomes: Vec<MutationOutcome>) -> Result<(), PlatformApplyError> {
         let mut first_error = None;
         let mut counts_known = true;
         for outcome in outcomes {
             match outcome {
-                MutationOutcome::Applied(kind) => result.record(kind),
+                MutationOutcome::Applied(kind) => self.record(kind),
                 MutationOutcome::Failed { error, committed } => {
                     if let Some(kind) = committed {
-                        result.record(kind);
+                        self.record(kind);
                     }
                     if first_error.is_none() {
                         first_error = Some(error);
@@ -419,10 +418,16 @@ impl PlatformPushResult {
             }
         }
         match first_error {
-            Some(error) if counts_known => Err(PlatformApplyError::tracked(error, result)),
+            Some(error) if counts_known => Err(PlatformApplyError::tracked(error, *self)),
             Some(error) => Err(PlatformApplyError::untracked(error)),
-            None => Ok(result),
+            None => Ok(()),
         }
+    }
+
+    fn from_mutation_outcomes(outcomes: Vec<MutationOutcome>) -> Result<Self, PlatformApplyError> {
+        let mut result = Self::default();
+        result.apply_outcomes(outcomes)?;
+        Ok(result)
     }
 }
 
@@ -1365,6 +1370,20 @@ async fn fetch_platform_context_with_recovery(
     .await
 }
 
+fn platform_lpm_http_client() -> Result<&'static reqwest::Client, LpmError> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        lpm_http::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| format!("failed to build LPM client: {error}"))
+    }) {
+        Ok(client) => Ok(client),
+        Err(message) => Err(LpmError::Network(message.clone())),
+    }
+}
+
 async fn save_platform_connection(
     registry_url: &str,
     auth_token: &str,
@@ -1375,10 +1394,7 @@ async fn save_platform_connection(
     expected_principal_id: &str,
 ) -> Result<PlatformConnectResponse, LpmError> {
     let request_nonce = generate_platform_request_nonce()?;
-    let client = lpm_http::client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| LpmError::Network(format!("failed to build LPM client: {error}")))?;
+    let client = platform_lpm_http_client()?;
     let response = client
         .post(format!("{registry_url}/api/vault/platforms/connect"))
         .bearer_auth(auth_token)
@@ -1497,10 +1513,7 @@ async fn fetch_connections(
     if let PlatformRequestScope::Organization(org_slug) = scope {
         request_body["org"] = serde_json::Value::String(org_slug.to_owned());
     }
-    let client = lpm_http::client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| LpmError::Network(format!("failed to build LPM client: {error}")))?;
+    let client = platform_lpm_http_client()?;
     let response = client
         .post(format!("{registry_url}/api/vault/platforms/credentials"))
         .bearer_auth(auth_token)
@@ -1553,10 +1566,7 @@ async fn fetch_platform_context(
     if let PlatformRequestScope::Organization(org_slug) = scope {
         request_body["org"] = serde_json::Value::String(org_slug.to_owned());
     }
-    let client = lpm_http::client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| LpmError::Network(format!("failed to build LPM client: {error}")))?;
+    let client = platform_lpm_http_client()?;
     let response = client
         .post(format!("{registry_url}/api/vault/platforms/credentials"))
         .bearer_auth(auth_token)
@@ -1613,10 +1623,7 @@ async fn record_platform_audit(
         .ok_or_else(|| LpmError::Env("platform audit omitted the captured principal".into()))?;
     body["expectedPrincipalId"] = expected_principal_id.into();
     let request_nonce = generate_platform_request_nonce()?;
-    let client = lpm_http::client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| LpmError::Network(format!("failed to build LPM client: {error}")))?;
+    let client = platform_lpm_http_client()?;
     let response = client
         .post(format!("{registry_url}/api/vault/platforms/audit"))
         .bearer_auth(auth_token)
@@ -1819,12 +1826,22 @@ fn expected_platform_principal_from_manifest(
     Ok(principal)
 }
 
+#[cfg(test)]
 fn required_platform_principal(
     project_dir: &std::path::Path,
     registry_url: &str,
     org_slug: Option<&str>,
 ) -> Result<String, LpmError> {
-    expected_platform_principal(project_dir, registry_url, org_slug)?.ok_or_else(|| {
+    let manifest = super::sync_payload::CloudManifestSnapshot::read(project_dir)?;
+    required_platform_principal_from_manifest(&manifest, registry_url, org_slug)
+}
+
+fn required_platform_principal_from_manifest(
+    manifest: &super::sync_payload::CloudManifestSnapshot,
+    registry_url: &str,
+    org_slug: Option<&str>,
+) -> Result<String, LpmError> {
+    expected_platform_principal_from_manifest(manifest, registry_url, org_slug)?.ok_or_else(|| {
         LpmError::Env(
             "this checkout has no authenticated personal platform binding; reconnect the platform before using stored credentials"
                 .into(),
@@ -2498,12 +2515,16 @@ pub(super) async fn vars_platform_status(
     const USAGE: &str = "usage: lpm env status [--org <org-slug>]";
     validate_platform_status_arguments(args, USAGE)?;
     let org_slug = parse_platform_org(args, USAGE)?;
-    let vault_id = lpm_vault::vault_id::read_vault_id(project_dir).ok_or_else(|| {
-        LpmError::Env("no env project configured. Run `lpm env set` first".into())
-    })?;
+    let manifest = super::sync_payload::CloudManifestSnapshot::read(project_dir)?;
+    let vault_id = manifest
+        .vault
+        .vault_id()
+        .map_err(LpmError::Env)?
+        .ok_or_else(|| LpmError::Env("no env project configured. Run `lpm env set` first".into()))?
+        .to_owned();
     super::links::ensure_folder_linked_to(project_dir, &vault_id, json_output)?;
-    let expected_principal_id = Some(required_platform_principal(
-        project_dir,
+    let expected_principal_id = Some(required_platform_principal_from_manifest(
+        &manifest,
         registry_client.base_url(),
         org_slug,
     )?);
@@ -2547,7 +2568,8 @@ pub(super) async fn vars_platform_status(
 
     let mut prepared = Vec::with_capacity(connections.len());
     let mut local_cache = HashMap::new();
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir);
+    let config = manifest.config;
+    let _env_access = lpm_runner::env_access::EnvAccessScope::current_or_new().bind();
     for connection in connections {
         let label = connection.label.clone();
         let last_push_at = connection.last_push_at.clone();
@@ -2564,10 +2586,11 @@ pub(super) async fn vars_platform_status(
                 continue;
             }
         };
-        let resolved = match config.as_ref().map_err(Clone::clone).and_then(|config| {
-            resolve_platform_environment(config.as_ref(), None, client.linked_env())
-                .map_err(|error| error.to_string())
-        }) {
+        let resolved = match resolve_platform_environment(
+            config.as_ref(),
+            None,
+            client.linked_env(),
+        ) {
             Ok(resolved) => resolved,
             Err(error) => {
                 prepared.push(Work::Immediate(serde_json::json!({"platform":connection.platform,"label":label,"status":"error","error":error.to_string(),"lastPushAt":last_push_at})));
@@ -2583,7 +2606,7 @@ pub(super) async fn vars_platform_status(
             lpm_runner::dotenv::load_project_env_for_resolved_with_config(
                 project_dir,
                 &resolved,
-                config.as_ref().ok().and_then(Option::as_ref),
+                config.as_ref(),
                 lpm_runner::dotenv::OverridePolicy::Exclude,
             )
             .map_err(|error| error.to_string())
@@ -2605,8 +2628,6 @@ pub(super) async fn vars_platform_status(
             loaded_local,
             config
                 .as_ref()
-                .ok()
-                .and_then(|config| config.as_ref())
                 .and_then(|config| config.env_schema.as_ref()),
         ) {
             Ok(local) => local,
@@ -2774,8 +2795,9 @@ pub(super) async fn vars_platform_pull(
     let vault_id =
         lpm_vault::vault_id::get_or_create_vault_id(project_dir).map_err(LpmError::Env)?;
     super::links::ensure_folder_linked_to(project_dir, &vault_id, json_output)?;
-    let expected_principal_id = Some(required_platform_principal(
-        project_dir,
+    let manifest = super::sync_payload::CloudManifestSnapshot::read(project_dir)?;
+    let expected_principal_id = Some(required_platform_principal_from_manifest(
+        &manifest,
         registry_client.base_url(),
         org_slug,
     )?);
@@ -2794,7 +2816,7 @@ pub(super) async fn vars_platform_pull(
     let connection_id = connection.id.clone();
     let client = PlatformClient::from_connection(&connection)?;
     let display_name = client.display_name();
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Env)?;
+    let config = manifest.config;
     let resolved_env = resolve_platform_environment(
         config.as_ref(),
         parse_flag(args, "--env"),

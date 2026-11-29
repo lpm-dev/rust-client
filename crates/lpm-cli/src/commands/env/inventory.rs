@@ -453,6 +453,7 @@ pub(super) fn vars_ls(project_dir: &std::path::Path, json_output: bool) -> Resul
     }
 
     let validator = schema.map(lpm_env::EnvValidator::new);
+    let mut dotenv_cache = lpm_runner::dotenv::DotenvFileCache::default();
     let mut rows: Vec<EnvRow> = Vec::with_capacity(all_envs.len());
     for env in &all_envs {
         // Replicate the actual loader fallback behavior from dotenv.rs:79-88:
@@ -470,11 +471,12 @@ pub(super) fn vars_ls(project_dir: &std::path::Path, json_output: bool) -> Resul
 
         let mode = (!env.implicit_default).then_some(env.storage_key.as_str());
         let mut composed = (|| -> Result<lpm_runner::dotenv::ChildEnv, LpmError> {
-            let mut values = lpm_runner::dotenv::load_project_env_files_with_config(
+            let mut values = lpm_runner::dotenv::load_project_env_files_with_config_cached(
                 project_dir,
                 mode,
                 env.file_path.as_deref(),
                 config.as_ref(),
+                &mut dotenv_cache,
             )?;
             if let Some(stored) = effective_vars {
                 lpm_runner::dotenv::merge_stored_project_env(&mut values, stored)?;
