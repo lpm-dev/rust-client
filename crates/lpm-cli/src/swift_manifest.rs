@@ -4670,6 +4670,44 @@ let package = Package(
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
+        struct CleanupSetsidDescendant {
+            ready: std::path::PathBuf,
+            stop: std::path::PathBuf,
+        }
+        impl Drop for CleanupSetsidDescendant {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.stop, "stop");
+                let Ok(pid_text) = std::fs::read_to_string(&self.ready) else {
+                    return;
+                };
+                let Ok(pid) = pid_text.trim().parse::<libc::pid_t>() else {
+                    return;
+                };
+                if pid <= 0 {
+                    return;
+                }
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < deadline {
+                    // SAFETY: Signal 0 only probes process existence without sending a signal.
+                    if unsafe { libc::kill(pid, 0) } != 0 {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // SAFETY: Fallback cleanup for our own test-spawned setsid descendant.
+                unsafe {
+                    let _ = libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let stop = dir.path().join("stop");
+        let _cleanup = CleanupSetsidDescendant {
+            ready: ready.clone(),
+            stop: stop.clone(),
+        };
         let cancel = ProcessCancellation::new();
         let cancel_worker = Arc::clone(&cancel);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -4677,9 +4715,9 @@ let package = Package(
         // Direct child spawns a same-pgrp sleeper AND a setsid-detached sleeper
         // that both inherit stdout, then exits immediately.
         let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.args([
+        cmd.env("READY", &ready).env("STOP", &stop).args([
             "-c",
-            "sleep 30 & (python3 -c 'import os,time; os.setsid(); time.sleep(30)' &) ; exit 0",
+            "sleep 30 & (python3 -c 'import os,time\nos.setsid()\nt=os.environ[\"READY\"]+\".tmp\"\nwith open(t,\"w\") as f: f.write(str(os.getpid()))\nos.replace(t,os.environ[\"READY\"])\nd=time.monotonic()+10.0\nwhile not os.path.exists(os.environ[\"STOP\"]) and time.monotonic()<d: time.sleep(0.02)\n' &) ; exit 0",
         ]);
 
         let worker = std::thread::spawn(move || {
@@ -4690,7 +4728,15 @@ let package = Package(
             let _ = done_tx.send(res);
         });
 
-        std::thread::sleep(Duration::from_millis(120));
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() && Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            ready.exists(),
+            "setsid sleeper descendant did not signal readiness"
+        );
+
         let started = Instant::now();
         let cancel_handle = std::thread::spawn(move || {
             cancel.cancel_and_wait();
@@ -4756,21 +4802,36 @@ let package = Package(
         // Direct child spawns a `setsid`-detached descendant that signals
         // readiness after `os.setsid()`, waits for the parent's `go` signal
         // (written only after `cancel_and_wait` finishes), then probes stdout
-        // (ignoring SIGPIPE) and records whether it received EPIPE.
-        let script = format!(
-            "python3 -c 'import errno,os,signal,time; signal.signal(signal.SIGPIPE, signal.SIG_IGN); \
-             os.setsid(); open({:?}, \"w\").write(\"ready\"); \
-             deadline = time.monotonic() + 5.0; \
-             \nwhile not os.path.exists({:?}) and time.monotonic() < deadline:\n time.sleep(0.01)\n\
-             res = \"ok\"; \
-             \ntry:\n os.write(1, b\"probe\")\nexcept OSError as e:\n res = \"EPIPE\" if e.errno == errno.EPIPE else str(e.errno)\n\
-             open({:?}, \"w\").write(res)' & exit 0",
-            ready.to_string_lossy(),
-            go.to_string_lossy(),
-            marker.to_string_lossy()
-        );
+        // (ignoring SIGPIPE) and atomically records whether it received EPIPE.
         let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.args(["-c", &script]);
+        cmd.env("READY", &ready)
+            .env("GO", &go)
+            .env("MARKER", &marker)
+            .args([
+                "-c",
+                concat!(
+                    "python3 -c '",
+                    "import errno,os,signal,time\n",
+                    "def publish(path, text):\n",
+                    "  tmp = path + \".tmp\"\n",
+                    "  with open(tmp, \"w\") as f:\n",
+                    "    f.write(text)\n",
+                    "  os.replace(tmp, path)\n",
+                    "signal.signal(signal.SIGPIPE, signal.SIG_IGN)\n",
+                    "os.setsid()\n",
+                    "publish(os.environ[\"READY\"], \"ready\")\n",
+                    "deadline = time.monotonic() + 5.0\n",
+                    "while not os.path.exists(os.environ[\"GO\"]) and time.monotonic() < deadline:\n",
+                    "  time.sleep(0.01)\n",
+                    "res = \"ok\"\n",
+                    "try:\n",
+                    "  os.write(1, b\"probe\")\n",
+                    "except OSError as e:\n",
+                    "  res = \"EPIPE\" if e.errno == errno.EPIPE else str(e.errno)\n",
+                    "publish(os.environ[\"MARKER\"], res)\n",
+                    "' & exit 0",
+                ),
+            ]);
 
         let worker = std::thread::spawn(move || {
             assert!(cancel_worker.try_start());
@@ -5140,18 +5201,34 @@ let package = Package(
         let (done_tx, done_rx) = std::sync::mpsc::channel();
 
         // Detached descendant signals readiness after `setsid()`, then floods stdout
-        // continuously while holding stderr open until stdout fails with EPIPE.
-        let script = format!(
-            "python3 -c 'import errno,os,signal; signal.signal(signal.SIGPIPE, signal.SIG_IGN); \
-             os.setsid(); open({:?}, \"w\").write(\"ready\"); \
-             chunk = b\"x\" * 4096; res = \"ok\"; \
-             \nwhile True:\n try:\n  os.write(1, chunk)\n except OSError as e:\n  res = \"EPIPE\" if e.errno == errno.EPIPE else str(e.errno)\n  break\n\
-             open({:?}, \"w\").write(res)' & exit 0",
-            ready.to_string_lossy(),
-            marker.to_string_lossy(),
-        );
+        // continuously while holding stderr open until stdout fails with EPIPE,
+        // publishing the outcome atomically via temp-file rename.
         let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.args(["-c", &script]);
+        cmd.env("READY", &ready).env("MARKER", &marker).args([
+            "-c",
+            concat!(
+                "python3 -c '",
+                "import errno,os,signal\n",
+                "def publish(path, text):\n",
+                "  tmp = path + \".tmp\"\n",
+                "  with open(tmp, \"w\") as f:\n",
+                "    f.write(text)\n",
+                "  os.replace(tmp, path)\n",
+                "signal.signal(signal.SIGPIPE, signal.SIG_IGN)\n",
+                "os.setsid()\n",
+                "publish(os.environ[\"READY\"], \"ready\")\n",
+                "chunk = b\"x\" * 16\n",
+                "res = \"ok\"\n",
+                "while True:\n",
+                "  try:\n",
+                "    os.write(1, chunk)\n",
+                "  except OSError as e:\n",
+                "    res = \"EPIPE\" if e.errno == errno.EPIPE else str(e.errno)\n",
+                "    break\n",
+                "publish(os.environ[\"MARKER\"], res)\n",
+                "' & exit 0",
+            ),
+        ]);
 
         let worker = std::thread::spawn(move || {
             assert!(cancel_worker.try_start());
@@ -5166,7 +5243,7 @@ let package = Package(
 
         let ready_deadline = Instant::now() + Duration::from_secs(3);
         while !ready.exists() && Instant::now() < ready_deadline {
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(2));
         }
         assert!(
             ready.exists(),
@@ -5184,15 +5261,20 @@ let package = Package(
             "cancel_and_wait took {:?}",
             started.elapsed()
         );
-        let res = done_rx
+        let err = done_rx
             .recv_timeout(Duration::from_secs(1))
-            .expect("worker must finish");
-        assert!(res.is_err(), "cancelled flood must return Err");
+            .expect("worker must finish")
+            .expect_err("cancelled flood must return Err");
+        let err_text = err.to_string();
+        assert!(
+            err_text.contains("cancelled") || err_text.contains("byte limit"),
+            "unexpected flood abort error: {err_text}"
+        );
         let _ = worker.join();
 
         let marker_deadline = Instant::now() + Duration::from_secs(2);
         while !marker.exists() && Instant::now() < marker_deadline {
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
         let observed = std::fs::read_to_string(&marker)
             .expect("flooding setsid descendant should have recorded write outcome");
