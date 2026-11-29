@@ -1163,9 +1163,8 @@ impl<'a> SlotResolver<'a> {
             cached
         } else {
             let nm_path = directory.join("node_modules");
-            let is_real = std::fs::symlink_metadata(&nm_path)
-                .map(|m| m.is_dir() && !m.is_symlink())
-                .unwrap_or(false);
+            let is_real =
+                std::fs::symlink_metadata(&nm_path).is_ok_and(|m| m.is_dir() && !m.is_symlink());
             self.real_node_modules_cache
                 .insert(directory.to_path_buf(), is_real);
             is_real
@@ -1180,8 +1179,7 @@ impl<'a> SlotResolver<'a> {
             scope_path.push("node_modules");
             scope_path.push(scope);
             return std::fs::symlink_metadata(&scope_path)
-                .map(|m| m.is_dir() && !m.is_symlink())
-                .unwrap_or(false);
+                .is_ok_and(|m| m.is_dir() && !m.is_symlink());
         }
         true
     }

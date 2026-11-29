@@ -385,6 +385,7 @@ pub(crate) struct WhyPlan<'graph> {
 /// without a cycle, which it can count without trying them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WalkMode {
+    #[cfg(test)]
     Count,
     Show,
 }

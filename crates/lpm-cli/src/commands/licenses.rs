@@ -253,12 +253,12 @@ fn policy_summary(inventory: &LicenseInventory) -> PolicySummary {
 
 #[derive(Serialize)]
 struct LicensesJsonOutput<'a> {
-    count: usize,
-    packages: LicensesPackagesJson<'a>,
-    policy: LicensesPolicyJson<'a>,
-    root: LicensesRootJson<'a>,
     success: bool,
+    root: LicensesRootJson<'a>,
+    packages: LicensesPackagesJson<'a>,
+    count: usize,
     summary: LicensesSummaryJson,
+    policy: LicensesPolicyJson<'a>,
 }
 
 struct LicensesPackagesJson<'a>(&'a [PackageLicense]);
@@ -269,16 +269,16 @@ impl Serialize for LicensesPackagesJson<'_> {
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for package in self.0 {
             seq.serialize_element(&LicensesPackageJson {
+                name: &package.name,
+                version: &package.version,
+                source: package.source.as_deref(),
+                scope: package.scope,
+                licenses: &package.licenses,
+                license_expression: &package.license_expression,
+                missing: package.missing,
                 copyleft: package.copyleft,
                 denied: !package.denied_licenses.is_empty(),
                 denied_licenses: &package.denied_licenses,
-                license_expression: &package.license_expression,
-                licenses: &package.licenses,
-                missing: package.missing,
-                name: &package.name,
-                scope: package.scope,
-                source: package.source.as_deref(),
-                version: &package.version,
             })?;
         }
         seq.end()
@@ -287,39 +287,39 @@ impl Serialize for LicensesPackagesJson<'_> {
 
 #[derive(Serialize)]
 struct LicensesRootJson<'a> {
-    copyleft: bool,
-    license_expression: &'a str,
-    licenses: &'a [String],
-    missing: bool,
     name: &'a str,
     version: &'a str,
+    licenses: &'a [String],
+    license_expression: &'a str,
+    missing: bool,
+    copyleft: bool,
 }
 
 #[derive(Serialize)]
 struct LicensesPackageJson<'a> {
+    name: &'a str,
+    version: &'a str,
+    source: Option<&'a str>,
+    scope: &'static str,
+    licenses: &'a [String],
+    license_expression: &'a str,
+    missing: bool,
     copyleft: bool,
     denied: bool,
     denied_licenses: &'a [String],
-    license_expression: &'a str,
-    licenses: &'a [String],
-    missing: bool,
-    name: &'a str,
-    scope: &'static str,
-    source: Option<&'a str>,
-    version: &'a str,
 }
 
 #[derive(Serialize)]
 struct LicensesSummaryJson {
     copyleft: usize,
-    denied: usize,
     missing: usize,
+    denied: usize,
 }
 
 #[derive(Serialize)]
 struct LicensesPolicyJson<'a> {
-    deny: &'a [String],
     fail_on: Vec<&'static str>,
+    deny: &'a [String],
     failed: bool,
 }
 

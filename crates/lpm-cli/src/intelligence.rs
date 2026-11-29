@@ -826,8 +826,8 @@ fn filter_external_specifier<'a>(
 /// Conservatively returns `true` whenever a keyword could be followed by call /
 /// import-type punctuation or when a `\u` identifier escape appears in source.
 fn needs_runtime_import_ast_walk(bytes: &[u8]) -> bool {
-    contains_keyword_before_any(bytes, b"require", &[b'(', b'<', b'?', b')'])
-        || contains_keyword_before_any(bytes, b"import", &[b'('])
+    contains_keyword_before_any(bytes, b"require", b"(<?)")
+        || contains_keyword_before_any(bytes, b"import", b"(")
         || memchr::memmem::find(bytes, b"\\u").is_some()
 }
 

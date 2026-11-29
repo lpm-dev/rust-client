@@ -297,12 +297,7 @@ async fn build_document(
     let has_patches = !patch_metadata.is_empty();
     let mut selector_buf = String::new();
 
-    for (index, (package, bom_ref)) in lockfile
-        .packages
-        .into_iter()
-        .zip(bom_refs.into_iter())
-        .enumerate()
-    {
+    for (index, (package, bom_ref)) in lockfile.packages.into_iter().zip(bom_refs).enumerate() {
         let key = need_artifact_key.then(|| package_artifact_key(&package));
         let mut metadata = ManifestMetadata::default();
         if let Some(local) = local_metadata.get(&package) {
@@ -429,6 +424,14 @@ async fn fetch_registry_and_provenance(
         Err(_) => None,
     };
 
+    struct ProjectedRegistryVersion {
+        key: String,
+        version: String,
+        integrity: Option<String>,
+        manifest: ManifestMetadata,
+        attestation_ref: Option<lpm_registry::AttestationRef>,
+    }
+
     let task_count = grouped.len();
     let fetched_results = stream::iter(grouped.into_iter().enumerate().map(
         |(order, ((url, name), needed))| {
@@ -439,16 +442,7 @@ async fn fetch_registry_and_provenance(
                 // Fetch packument, immediately project ONLY the locked versions needed,
                 // and drop the full packument before awaiting provenance so peak RSS
                 // never retains full multi-version packuments across concurrent fetches.
-                let projected: Result<
-                    Vec<(
-                        String,
-                        String,
-                        Option<String>,
-                        ManifestMetadata,
-                        Option<lpm_registry::AttestationRef>,
-                    )>,
-                    LpmError,
-                > = async {
+                let projected: Result<Vec<ProjectedRegistryVersion>, LpmError> = async {
                     let versions = if name.starts_with("@lpm.dev/") {
                         let required_versions: Vec<&str> =
                             needed.iter().map(|entry| entry.version.as_str()).collect();
@@ -494,13 +488,13 @@ async fn fetch_registry_and_provenance(
                             .dist
                             .as_ref()
                             .and_then(|dist| dist.attestations.clone());
-                        out.push((
-                            entry.key,
-                            entry.version,
-                            entry.integrity,
+                        out.push(ProjectedRegistryVersion {
+                            key: entry.key,
+                            version: entry.version,
+                            integrity: entry.integrity,
                             manifest,
                             attestation_ref,
-                        ));
+                        });
                     }
                     // Full packument `versions` drops here before provenance HTTP awaits.
                     Ok(out)
@@ -514,39 +508,41 @@ async fn fetch_registry_and_provenance(
 
                 let mut completed = Vec::with_capacity(projected.len());
                 if let Some((http, cache_root)) = provenance_ctx {
-                    let prov_results = stream::iter(projected.into_iter().map(
-                        |(key, version, integrity, manifest, attestation_ref)| {
-                            let url = &url;
-                            let name = &name;
-                            async move {
-                                let status = provenance_fetch::map_fetch_result_to_status(
-                                    name,
-                                    &version,
-                                    provenance_fetch::fetch_provenance_snapshot(
-                                        http,
-                                        cache_root,
-                                        provenance_fetch::ProvenanceFetchRequest::new(
-                                            url,
-                                            name,
-                                            &version,
-                                            integrity.as_deref(),
-                                            attestation_ref.as_ref(),
-                                        ),
-                                        None,
-                                    )
-                                    .await,
-                                );
-                                (key, manifest, Some(provenance_from_status(status)))
-                            }
-                        },
-                    ))
+                    let prov_results = stream::iter(projected.into_iter().map(|item| {
+                        let url = &url;
+                        let name = &name;
+                        async move {
+                            let status = provenance_fetch::map_fetch_result_to_status(
+                                name,
+                                &item.version,
+                                provenance_fetch::fetch_provenance_snapshot(
+                                    http,
+                                    cache_root,
+                                    provenance_fetch::ProvenanceFetchRequest::new(
+                                        url,
+                                        name,
+                                        &item.version,
+                                        item.integrity.as_deref(),
+                                        item.attestation_ref.as_ref(),
+                                    ),
+                                    None,
+                                )
+                                .await,
+                            );
+                            (
+                                item.key,
+                                item.manifest,
+                                Some(provenance_from_status(status)),
+                            )
+                        }
+                    }))
                     .buffer_unordered(4)
                     .collect::<Vec<_>>()
                     .await;
                     completed.extend(prov_results);
                 } else {
-                    for (key, _, _, manifest, _) in projected {
-                        completed.push((key, manifest, None));
+                    for item in projected {
+                        completed.push((item.key, item.manifest, None));
                     }
                 }
                 (order, Ok(completed))
@@ -717,9 +713,9 @@ struct CyclonedxProperty<'a> {
 
 #[derive(Serialize)]
 struct CyclonedxToolComponent<'a> {
-    name: &'static str,
     #[serde(rename = "type")]
     kind: &'static str,
+    name: &'static str,
     version: &'a str,
 }
 
@@ -752,9 +748,9 @@ struct CyclonedxPatchDiff<'a> {
 
 #[derive(Serialize)]
 struct CyclonedxPatchEntry<'a> {
-    diff: CyclonedxPatchDiff<'a>,
     #[serde(rename = "type")]
     kind: &'static str,
+    diff: CyclonedxPatchDiff<'a>,
 }
 
 #[derive(Serialize)]
@@ -764,61 +760,61 @@ struct CyclonedxPedigree<'a> {
 
 #[derive(Serialize)]
 struct CyclonedxRootComponent<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    author: Option<&'a str>,
-    #[serde(rename = "bom-ref")]
-    bom_ref: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<&'a str>,
-    #[serde(rename = "externalReferences", skip_serializing_if = "Vec::is_empty")]
-    external_references: Vec<CyclonedxExternalRef<'a>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    licenses: Vec<CyclonedxLicenseEntry<'a>>,
-    name: &'a str,
-    purl: String,
     #[serde(rename = "type")]
     kind: &'static str,
+    #[serde(rename = "bom-ref")]
+    bom_ref: &'static str,
+    name: &'a str,
     version: &'a str,
+    purl: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    licenses: Vec<CyclonedxLicenseEntry<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<&'a str>,
+    #[serde(rename = "externalReferences", skip_serializing_if = "Vec::is_empty")]
+    external_references: Vec<CyclonedxExternalRef<'a>>,
 }
 
 #[derive(Serialize)]
 struct CyclonedxMetadata<'a> {
-    component: CyclonedxRootComponent<'a>,
-    properties: [CyclonedxProperty<'a>; 2],
     timestamp: &'a str,
     tools: CyclonedxTools<'a>,
+    component: CyclonedxRootComponent<'a>,
+    properties: [CyclonedxProperty<'a>; 2],
 }
 
 #[derive(Serialize)]
 struct CyclonedxComponent<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    author: Option<&'a str>,
+    #[serde(rename = "type")]
+    kind: &'static str,
     #[serde(rename = "bom-ref")]
     bom_ref: &'a str,
+    name: &'a str,
+    version: &'a str,
+    purl: &'a str,
+    scope: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
-    #[serde(rename = "externalReferences", skip_serializing_if = "Vec::is_empty")]
-    external_references: Vec<CyclonedxExternalRef<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     licenses: Vec<CyclonedxLicenseEntry<'a>>,
-    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<&'a str>,
+    #[serde(rename = "externalReferences", skip_serializing_if = "Vec::is_empty")]
+    external_references: Vec<CyclonedxExternalRef<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pedigree: Option<CyclonedxPedigree<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     properties: Vec<CyclonedxProperty<'a>>,
-    purl: &'a str,
-    scope: &'static str,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    version: &'a str,
 }
 
 #[derive(Serialize)]
 struct CyclonedxDependency<'a> {
-    #[serde(rename = "dependsOn")]
-    depends_on: &'a [String],
     #[serde(rename = "ref")]
     reference: &'a str,
+    #[serde(rename = "dependsOn")]
+    depends_on: &'a [String],
 }
 
 struct CyclonedxDocument<'a>(&'a SbomDocument);
@@ -1063,47 +1059,47 @@ struct SpdxCreationInfo<'a> {
 struct SpdxExternalRef<'a> {
     #[serde(rename = "referenceCategory")]
     reference_category: &'static str,
-    #[serde(rename = "referenceLocator")]
-    reference_locator: Cow<'a, str>,
     #[serde(rename = "referenceType")]
     reference_type: &'static str,
+    #[serde(rename = "referenceLocator")]
+    reference_locator: Cow<'a, str>,
 }
 
 #[derive(Serialize)]
 struct SpdxPackage<'a> {
+    name: &'a str,
     #[serde(rename = "SPDXID")]
     spdx_id: &'a str,
-    #[serde(rename = "attributionTexts", skip_serializing_if = "Vec::is_empty")]
-    attribution_texts: Vec<String>,
-    #[serde(rename = "copyrightText")]
-    copyright_text: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<&'a str>,
+    #[serde(rename = "versionInfo")]
+    version_info: &'a str,
     #[serde(rename = "downloadLocation")]
     download_location: &'a str,
-    #[serde(rename = "externalRefs")]
-    external_refs: [SpdxExternalRef<'a>; 1],
     #[serde(rename = "filesAnalyzed")]
     files_analyzed: bool,
-    #[serde(rename = "licenseComments", skip_serializing_if = "Option::is_none")]
-    license_comments: Option<String>,
     #[serde(rename = "licenseConcluded")]
     license_concluded: &'a str,
     #[serde(rename = "licenseDeclared")]
     license_declared: &'a str,
-    name: &'a str,
-    #[serde(rename = "versionInfo")]
-    version_info: &'a str,
+    #[serde(rename = "copyrightText")]
+    copyright_text: &'static str,
+    #[serde(rename = "externalRefs")]
+    external_refs: [SpdxExternalRef<'a>; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    #[serde(rename = "licenseComments", skip_serializing_if = "Option::is_none")]
+    license_comments: Option<String>,
+    #[serde(rename = "attributionTexts", skip_serializing_if = "Vec::is_empty")]
+    attribution_texts: Vec<String>,
 }
 
 #[derive(Serialize)]
 struct SpdxRelationship<'a> {
-    #[serde(rename = "relatedSpdxElement")]
-    related_spdx_element: &'a str,
-    #[serde(rename = "relationshipType")]
-    relationship_type: &'static str,
     #[serde(rename = "spdxElementId")]
     spdx_element_id: &'a str,
+    #[serde(rename = "relationshipType")]
+    relationship_type: &'static str,
+    #[serde(rename = "relatedSpdxElement")]
+    related_spdx_element: &'a str,
 }
 
 struct SpdxDocument<'a>(&'a SbomDocument);
