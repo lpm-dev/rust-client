@@ -233,8 +233,10 @@ pub async fn diagnose_request(
 pub async fn failure_patterns(
     State(state): State<InspectorState>,
 ) -> Result<Json<Vec<crate::failure::FailurePattern>>, StatusCode> {
-    let requests = state.get_failed_persisted().await.map_err(database_error)?;
-    let patterns = crate::failure::detect_patterns(&requests);
+    let patterns = state
+        .detect_failure_patterns_persisted()
+        .await
+        .map_err(database_error)?;
     Ok(Json(patterns))
 }
 

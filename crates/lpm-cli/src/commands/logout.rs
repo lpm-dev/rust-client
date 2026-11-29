@@ -122,6 +122,11 @@ pub async fn run(
             &mut local_cleared,
             &mut errors,
         );
+        let swift_registry_url = registry_url.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::commands::swift_registry::invalidate_cached_auth(&swift_registry_url);
+        })
+        .await;
         if environment_credential_active {
             local_cleared = false;
             errors.push(

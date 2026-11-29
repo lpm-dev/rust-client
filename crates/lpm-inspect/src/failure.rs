@@ -38,67 +38,116 @@ pub fn diagnose(webhook: &CapturedWebhook, local_port: Option<u16>) -> Option<Fa
     })
 }
 
+/// Borrowed failure fields fed incrementally into [`PatternAccumulator`].
+pub struct FailureSample<'a> {
+    pub timestamp: &'a str,
+    pub path: &'a str,
+    pub response_status: u16,
+    pub response_body: &'a [u8],
+    pub provider: Option<&'a str>,
+    pub has_signature_diagnostic: bool,
+    pub auto_acked: bool,
+}
+
+/// Incremental accumulator that groups failure captures into [`FailurePattern`]
+/// clusters without retaining all response bodies in memory simultaneously.
+#[derive(Default)]
+pub struct PatternAccumulator {
+    groups: std::collections::HashMap<String, FailurePattern>,
+}
+
+impl PatternAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, webhook: &CapturedWebhook) {
+        let provider = webhook.provider.map(|p| p.to_string());
+        self.push_sample(FailureSample {
+            timestamp: &webhook.timestamp,
+            path: &webhook.path,
+            response_status: webhook.response_status,
+            response_body: &webhook.response_body,
+            provider: provider.as_deref(),
+            has_signature_diagnostic: webhook.signature_diagnostic.is_some(),
+            auto_acked: webhook.auto_acked,
+        });
+    }
+
+    pub fn push_sample(&mut self, sample: FailureSample<'_>) {
+        if sample.response_status < 400 {
+            return;
+        }
+        let error_extract = extract_error_from_body(sample.response_body, sample.response_status);
+        let error_key = error_extract
+            .as_ref()
+            .map_or("", |extract| extract.message.as_str());
+        let fingerprint = format_fingerprint(sample.response_status, sample.path, error_key);
+
+        match self.groups.get_mut(&fingerprint) {
+            Some(pattern) => {
+                pattern.count += 1;
+                if sample.timestamp < pattern.first_seen.as_str() {
+                    pattern.first_seen.clear();
+                    pattern.first_seen.push_str(sample.timestamp);
+                }
+                if sample.timestamp > pattern.last_seen.as_str() {
+                    pattern.last_seen.clear();
+                    pattern.last_seen.push_str(sample.timestamp);
+                }
+                if !pattern.paths.iter().any(|p| p == sample.path) {
+                    pattern.paths.push(sample.path.to_owned());
+                }
+            }
+            None => {
+                let category = classify_failure_fields(
+                    sample.auto_acked,
+                    sample.has_signature_diagnostic,
+                    sample.response_status,
+                    sample.response_body,
+                );
+                self.groups.insert(
+                    fingerprint.clone(),
+                    FailurePattern {
+                        fingerprint,
+                        category,
+                        status: sample.response_status,
+                        count: 1,
+                        first_seen: sample.timestamp.to_owned(),
+                        last_seen: sample.timestamp.to_owned(),
+                        paths: vec![sample.path.to_owned()],
+                        error_extract,
+                        provider: sample.provider.map(str::to_owned),
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn finish(self) -> Vec<FailurePattern> {
+        let mut patterns: Vec<FailurePattern> = self
+            .groups
+            .into_values()
+            .map(|mut pattern| {
+                pattern.paths.sort();
+                pattern
+            })
+            .collect();
+        patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.count));
+        patterns
+    }
+}
+
 /// Analyze a batch of requests and detect failure patterns.
 ///
 /// Groups related failures by error fingerprint (status + path + error pattern)
 /// and returns incident-like clusters.
 pub fn detect_patterns(webhooks: &[CapturedWebhook]) -> Vec<FailurePattern> {
-    let mut groups: std::collections::HashMap<String, Vec<&CapturedWebhook>> =
-        std::collections::HashMap::new();
-
+    let mut accumulator = PatternAccumulator::new();
     for wh in webhooks {
-        if wh.response_status < 400 {
-            continue;
-        }
-        let fingerprint = compute_fingerprint(wh);
-        groups.entry(fingerprint).or_default().push(wh);
+        accumulator.push(wh);
     }
-
-    let mut patterns: Vec<FailurePattern> = groups
-        .into_iter()
-        .map(|(fingerprint, members)| {
-            let first = members[0];
-            let count = members.len();
-            let category = classify_failure(first);
-            let error_extract =
-                extract_error_from_body(&first.response_body, first.response_status);
-
-            // Time range
-            let first_seen = members
-                .iter()
-                .map(|w| w.timestamp.as_str())
-                .min()
-                .unwrap_or("")
-                .to_string();
-            let last_seen = members
-                .iter()
-                .map(|w| w.timestamp.as_str())
-                .max()
-                .unwrap_or("")
-                .to_string();
-
-            // Affected paths
-            let mut paths: Vec<String> = members.iter().map(|w| w.path.clone()).collect();
-            paths.sort();
-            paths.dedup();
-
-            FailurePattern {
-                fingerprint,
-                category,
-                status: first.response_status,
-                count,
-                first_seen,
-                last_seen,
-                paths,
-                error_extract,
-                provider: first.provider.map(|p| p.to_string()),
-            }
-        })
-        .collect();
-
-    // Sort by count descending (most frequent failures first)
-    patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.count));
-    patterns
+    accumulator.finish()
 }
 
 /// Failure diagnosis for a single request.
@@ -173,19 +222,30 @@ pub struct FailurePattern {
 // ── Classification ────────────────────────────────────────────────────
 
 fn classify_failure(webhook: &CapturedWebhook) -> FailureCategory {
-    // Auto-acked requests
-    if webhook.auto_acked {
+    classify_failure_fields(
+        webhook.auto_acked,
+        webhook.signature_diagnostic.is_some(),
+        webhook.response_status,
+        &webhook.response_body,
+    )
+}
+
+fn classify_failure_fields(
+    auto_acked: bool,
+    has_signature_diagnostic: bool,
+    response_status: u16,
+    response_body: &[u8],
+) -> FailureCategory {
+    if auto_acked {
         return FailureCategory::AutoAcked;
     }
 
-    // Signature failure (detected by the signature diagnostic engine)
-    if webhook.signature_diagnostic.is_some() {
+    if has_signature_diagnostic {
         return FailureCategory::SignatureFailure;
     }
 
-    // Server down (502 with our specific message)
-    if webhook.response_status == 502 {
-        let body = String::from_utf8_lossy(&webhook.response_body);
+    if response_status == 502 {
+        let body = String::from_utf8_lossy(response_body);
         if body.contains("local dev server is not running") || body.contains("502 Bad Gateway") {
             return FailureCategory::ServerDown;
         }
@@ -194,14 +254,12 @@ fn classify_failure(webhook: &CapturedWebhook) -> FailureCategory {
         }
     }
 
-    // Client errors
-    if webhook.response_status >= 400 && webhook.response_status < 500 {
+    if (400..500).contains(&response_status) {
         return FailureCategory::ClientError;
     }
 
-    // Server errors — try to extract info
-    if webhook.response_status >= 500 {
-        let body = String::from_utf8_lossy(&webhook.response_body);
+    if response_status >= 500 {
+        let body = String::from_utf8_lossy(response_body);
         if body.contains("Error") || body.contains("error") || body.contains("stack") {
             return FailureCategory::ServerError;
         }
@@ -359,21 +417,21 @@ fn extract_from_text(text: &str) -> Option<ErrorExtract> {
 /// Uses status code + path + first line of the error message to produce
 /// a stable grouping key. Related failures with the same root cause will
 /// have the same fingerprint even if timestamps or request bodies differ.
+fn format_fingerprint(status: u16, path: &str, error_key: &str) -> String {
+    let error_prefix = if error_key.len() > 80 {
+        &error_key[..error_key.floor_char_boundary(80)]
+    } else {
+        error_key
+    };
+    format!("{status}:{path}:{error_prefix}")
+}
+
+#[cfg(test)]
 fn compute_fingerprint(webhook: &CapturedWebhook) -> String {
     let error_key = extract_error_from_body(&webhook.response_body, webhook.response_status)
         .map(|e| e.message)
         .unwrap_or_default();
-
-    let error_prefix = if error_key.len() > 80 {
-        &error_key[..error_key.floor_char_boundary(80)]
-    } else {
-        &error_key
-    };
-
-    format!(
-        "{}:{}:{}",
-        webhook.response_status, webhook.path, error_prefix
-    )
+    format_fingerprint(webhook.response_status, &webhook.path, &error_key)
 }
 
 // ── Guidance generation ───────────────────────────────────────────────

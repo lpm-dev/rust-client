@@ -160,10 +160,15 @@ pub(super) async fn run_swift_install_spm_batch(
     options: SwiftInstallOptions<'_>,
 ) -> Result<serde_json::Value, LpmError> {
     let manifest_dir = manifest_path.parent().unwrap_or(project_dir);
-    crate::commands::swift_registry::preflight_configuration(
-        options.client.base_url(),
-        manifest_dir,
-    )?;
+    {
+        let base_url = options.client.base_url().to_owned();
+        let dir = manifest_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::commands::swift_registry::preflight_configuration(&base_url, &dir)
+        })
+        .await
+        .map_err(|error| LpmError::Registry(format!("Swift preflight task failed: {error}")))??;
+    }
     let prepared = prepare_swift_installs(requests, false).await?;
     let targets = {
         let dir = manifest_dir.to_path_buf();
@@ -224,14 +229,26 @@ pub(super) async fn run_swift_install_xcode_batch(
     options: SwiftInstallOptions<'_>,
 ) -> Result<serde_json::Value, LpmError> {
     let project_root = xcodeproj_path.parent().unwrap_or(project_dir);
-    let containers = crate::xcode_project::native::containers(project_dir, xcodeproj_path)?;
-    crate::commands::swift_registry::preflight_xcode_configuration(
-        options.client.base_url(),
-        &project_root.join(crate::swift_manifest::LPM_DEPS_REL_PATH),
-        &containers,
-    )?;
+    let (containers, wrapper) = {
+        let project_dir = project_dir.to_path_buf();
+        let xcodeproj_path = xcodeproj_path.to_path_buf();
+        let project_root = project_root.to_path_buf();
+        let base_url = options.client.base_url().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let containers =
+                crate::xcode_project::native::containers(&project_dir, &xcodeproj_path)?;
+            crate::commands::swift_registry::preflight_xcode_configuration(
+                &base_url,
+                &project_root.join(crate::swift_manifest::LPM_DEPS_REL_PATH),
+                &containers,
+            )?;
+            let wrapper = crate::swift_manifest::ensure_wrapper_package(&project_root)?;
+            Ok::<_, LpmError>((containers, wrapper))
+        })
+        .await
+        .map_err(|error| LpmError::Registry(format!("Xcode preflight task failed: {error}")))??
+    };
     let prepared = prepare_swift_installs(requests, true).await?;
-    let wrapper = crate::swift_manifest::ensure_wrapper_package(project_root)?;
     let wrapper_dir = wrapper.manifest_path.parent().unwrap_or(project_root);
     let coordinates = requests
         .iter()
@@ -240,6 +257,14 @@ pub(super) async fn run_swift_install_xcode_batch(
         })
         .collect::<Vec<_>>();
     let anonymous = options.client.can_install_anonymously(&coordinates).await?;
+    let xcode_scope_repaired = {
+        let base_url = options.client.base_url().to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::commands::swift_registry::ensure_xcode_registry_scope(&base_url)
+        })
+        .await
+        .map_err(|error| LpmError::Registry(format!("Xcode scope setup task failed: {error}")))??
+    };
     let mut setup = crate::commands::swift_registry::ensure_configured_for_install(
         options.client.session().map(|session| session.as_ref()),
         options.client.base_url(),
@@ -248,9 +273,7 @@ pub(super) async fn run_swift_install_xcode_batch(
         anonymous,
     )
     .await?;
-    setup.include_scope_repair(
-        crate::commands::swift_registry::ensure_xcode_registry_scope(options.client.base_url())?,
-    );
+    setup.include_scope_repair(xcode_scope_repaired);
     let mut platforms = {
         let project = xcodeproj_path.to_path_buf();
         tokio::task::spawn_blocking(move || crate::xcode_project::deployment_targets(&project))
@@ -326,13 +349,69 @@ pub(super) async fn run_swift_install_xcode_batch(
     Ok(report)
 }
 
+struct FinishOnDrop(std::sync::Arc<crate::swift_manifest::ProcessCancellation>);
+
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        self.0.mark_finished();
+    }
+}
+
+struct CancelOnDrop {
+    cancel: std::sync::Arc<crate::swift_manifest::ProcessCancellation>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.cancel_and_wait();
+        }
+    }
+}
+
 async fn run_swift_resolve_blocking(resolve_dir: &Path, force: bool) -> Result<(), LpmError> {
+    let cancel = crate::swift_manifest::ProcessCancellation::new();
+    let mut cancel_guard = CancelOnDrop {
+        cancel: std::sync::Arc::clone(&cancel),
+        armed: true,
+    };
     let dir = resolve_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        crate::swift_manifest::run_swift_resolve_with_force(&dir, force)
+    let result = tokio::task::spawn_blocking(move || {
+        let _finish = FinishOnDrop(std::sync::Arc::clone(&cancel));
+        crate::swift_manifest::run_swift_resolve_with_force_cancelable(&dir, force, Some(&cancel))
     })
     .await
-    .map_err(|error| LpmError::Registry(format!("Swift resolve task failed: {error}")))?
+    .map_err(|error| LpmError::Registry(format!("Swift resolve task failed: {error}")))?;
+    cancel_guard.armed = false;
+    result
+}
+
+async fn run_xcode_resolve_blocking(
+    containers: &[crate::xcode_project::native::Container],
+) -> Result<(), LpmError> {
+    let cancel = crate::swift_manifest::ProcessCancellation::new();
+    let mut cancel_guard = CancelOnDrop {
+        cancel: std::sync::Arc::clone(&cancel),
+        armed: true,
+    };
+    let owned_containers = containers.to_vec();
+    let result = tokio::task::spawn_blocking(move || {
+        let _finish = FinishOnDrop(std::sync::Arc::clone(&cancel));
+        crate::xcode_project::native::resolve_cancelable(&owned_containers, Some(&cancel))
+    })
+    .await
+    .map_err(|error| LpmError::Registry(format!("Xcode resolve task failed: {error}")))?;
+    cancel_guard.armed = false;
+    result
+}
+
+async fn invalidate_cached_auth_blocking(registry_url: &str) {
+    let url = registry_url.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::commands::swift_registry::invalidate_cached_auth(&url);
+    })
+    .await;
 }
 
 async fn finish_swift_batch(
@@ -380,6 +459,7 @@ async fn finish_swift_batch(
     if !options.json_output {
         output::info("Resolving Swift packages...");
     }
+    let mut auth_was_refreshed = false;
     if let Err(error) = run_swift_resolve_blocking(resolve_dir, options.force).await {
         let has_credential = options
             .client
@@ -394,7 +474,7 @@ async fn finish_swift_batch(
             return Err(error);
         }
         if registry_setup.auth_skipped_from_cache() {
-            crate::commands::swift_registry::invalidate_cached_auth(options.client.base_url());
+            invalidate_cached_auth_blocking(options.client.base_url()).await;
         }
         crate::commands::swift_registry::ensure_configured(
             options.client.session().map(|session| session.as_ref()),
@@ -403,15 +483,35 @@ async fn finish_swift_batch(
             options.json_output,
         )
         .await?;
+        auth_was_refreshed = true;
         run_swift_resolve_blocking(resolve_dir, options.force).await?;
     }
-    if !containers.is_empty() {
-        let owned_containers = containers.to_vec();
-        tokio::task::spawn_blocking(move || {
-            crate::xcode_project::native::resolve(&owned_containers)
-        })
-        .await
-        .map_err(|error| LpmError::Registry(format!("Xcode resolve task failed: {error}")))??;
+    if !containers.is_empty()
+        && let Err(error) = run_xcode_resolve_blocking(containers).await
+    {
+        let has_credential = options
+            .client
+            .session()
+            .map(|session| session.current_source())
+            .transpose()?
+            .flatten()
+            .is_some();
+        let should_retry_auth = !auth_was_refreshed
+            && ((anonymous && has_credential) || registry_setup.auth_skipped_from_cache());
+        if !should_retry_auth {
+            return Err(error);
+        }
+        if registry_setup.auth_skipped_from_cache() {
+            invalidate_cached_auth_blocking(options.client.base_url()).await;
+        }
+        crate::commands::swift_registry::ensure_configured(
+            options.client.session().map(|session| session.as_ref()),
+            options.client.base_url(),
+            resolve_dir,
+            options.json_output,
+        )
+        .await?;
+        run_xcode_resolve_blocking(containers).await?;
     }
     let resolved = {
         let dir = resolve_dir.to_path_buf();
@@ -698,5 +798,223 @@ mod tests {
         .unwrap();
 
         assert_eq!(requirement, SwiftRequirement::Exact("2.0.0-beta.1".into()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_swift_resolve_terminates_child_before_returning() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let marker = dir.path().join("child-survived-cancel");
+        let fake_swift = bin_dir.join("swift");
+        std::fs::write(
+            &fake_swift,
+            format!(
+                "#!/bin/sh\nsleep 0.4\ntouch '{}'\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_swift, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let existing_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut combined = bin_dir.into_os_string();
+        combined.push(":");
+        combined.push(existing_path);
+        let _env = crate::test_env::ScopedEnv::update([
+            ("HOME", Some(dir.path().as_os_str().to_owned())),
+            ("XDG_CONFIG_HOME", None),
+            ("PATH", Some(combined)),
+        ]);
+
+        let resolve_fut = run_swift_resolve_blocking(dir.path(), false);
+        let timed_out = tokio::time::timeout(std::time::Duration::from_millis(80), resolve_fut)
+            .await
+            .is_err();
+        assert!(timed_out, "resolve should still be running when cancelled");
+
+        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+        assert!(
+            !marker.exists(),
+            "cancelling run_swift_resolve_blocking must terminate the spawned swift child before rollback"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn xcode_resolve_invalidates_cached_auth_and_retries_after_cached_swift_resolve() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin_dir = dir.path().join("bin");
+        let project_dir = dir.path().join("app");
+        let xcodeproj = project_dir.join("MyApp.xcodeproj");
+        let wrapper_dir = project_dir.join("Packages/LPMDependencies");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&xcodeproj).unwrap();
+        std::fs::create_dir_all(wrapper_dir.join(".swiftpm/configuration")).unwrap();
+
+        let registry_url = "https://127.0.0.1:44443";
+        let swift_registry_url = format!("{registry_url}/api/swift-registry");
+        std::fs::write(
+            wrapper_dir.join(".swiftpm/configuration/registries.json"),
+            serde_json::json!({
+                "version": 1,
+                "registries": {
+                    "lpmdev": {
+                        "url": swift_registry_url,
+                        "supportsAvailability": false
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let login_count_file = dir.path().join("swift-login-count");
+        let xcode_calls_file = dir.path().join("xcode-calls");
+        let fake_swift = bin_dir.join("swift");
+        std::fs::write(
+            &fake_swift,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "package-registry" ] && [ "$2" = "login" ]; then
+  config_dir=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--config-path" ]; then
+      config_dir="$arg"
+    fi
+    prev="$arg"
+  done
+  printf 'login\n' >> '{}'
+  mkdir -p "$config_dir"
+  printf '{{"version":1,"registries":{{}},"authentication":{{"127.0.0.1:44443":{{"type":"token","loginAPIPath":"/api/swift-registry"}}}}}}' > "$config_dir/registries.json"
+  exit 0
+fi
+if [ "$1" = "package" ] && [ "$2" = "resolve" ]; then
+  exit 0
+fi
+if [ "$1" = "package" ] && [ "$2" = "show-dependencies" ]; then
+  printf '{{"name":"LPMDependencies","dependencies":[]}}'
+  exit 0
+fi
+exit 0
+"#,
+                login_count_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_swift, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Fake `xcodebuild` fails until `swift package-registry login` has been called a second time.
+        let fake_xcodebuild = bin_dir.join("xcodebuild");
+        std::fs::write(
+            &fake_xcodebuild,
+            format!(
+                r#"#!/bin/sh
+printf 'resolve\n' >> '{}'
+logins=$(wc -l < '{}' 2>/dev/null || echo 0)
+if [ "$logins" -lt 2 ]; then
+  echo "401 unauthorized" >&2
+  exit 1
+fi
+exit 0
+"#,
+                xcode_calls_file.display(),
+                login_count_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_xcodebuild, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let existing_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut combined = bin_dir.into_os_string();
+        combined.push(":");
+        combined.push(existing_path);
+        let _env = crate::test_env::ScopedEnv::update([
+            ("HOME", Some(home.as_os_str().to_owned())),
+            ("LPM_HOME", Some(home.join(".lpm").into_os_string())),
+            ("XDG_CONFIG_HOME", None),
+            ("PATH", Some(combined)),
+        ]);
+
+        let session = std::sync::Arc::new(lpm_auth::SessionManager::new(
+            registry_url,
+            Some("cached-token".to_string()),
+        ));
+        // First call populates the SwiftPM auth cache (login #1).
+        let first_setup = crate::commands::swift_registry::ensure_configured_for_install(
+            Some(session.as_ref()),
+            registry_url,
+            &wrapper_dir,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!first_setup.auth_skipped_from_cache());
+
+        // Second call skips `swift package-registry login` via cache.
+        let cached_setup = crate::commands::swift_registry::ensure_configured_for_install(
+            Some(session.as_ref()),
+            registry_url,
+            &wrapper_dir,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(cached_setup.auth_skipped_from_cache());
+
+        let containers =
+            crate::xcode_project::native::containers(&project_dir, &xcodeproj).unwrap();
+        let client = RegistryClient::new()
+            .with_base_url(registry_url)
+            .with_session(session);
+        let link = crate::xcode_project::XcodeLinkResult {
+            package_ref_added: false,
+            _already_linked: true,
+            target_name: "MyApp".to_string(),
+        };
+        let options = SwiftInstallOptions {
+            yes: true,
+            force: false,
+            json_output: true,
+            audit_after_install: false,
+            client: &client,
+        };
+
+        finish_swift_batch(
+            &wrapper_dir,
+            &[],
+            &[],
+            "MyApp",
+            Some(XcodeInstallContext {
+                link: &link,
+                containers: &containers,
+                setup: cached_setup,
+                anonymous: false,
+            }),
+            options,
+        )
+        .await
+        .expect("xcode resolve should invalidate cached auth, re-login, and retry");
+
+        let logins = std::fs::read_to_string(&login_count_file)
+            .unwrap()
+            .lines()
+            .count();
+        let xcode_calls = std::fs::read_to_string(&xcode_calls_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(logins, 2, "expected fresh swift login retry");
+        assert_eq!(xcode_calls, 2, "expected xcodebuild retry after re-login");
     }
 }

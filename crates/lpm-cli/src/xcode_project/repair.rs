@@ -67,6 +67,53 @@ pub(super) fn target_link<'a>(
         return Ok(Cow::Borrowed(content));
     }
 
+    // Batched fast path: when the Frameworks build phase already exists, plan
+    // all missing insertions against `initial_index` and apply in a single pass.
+    if let Some(phase) = existing_phase {
+        let mut edits = Vec::with_capacity(4);
+        let mut objects_line_start = None;
+        if needs_project_ref {
+            edits.push(plan_or_create_array_property_insert(
+                content,
+                &initial_index,
+                &project,
+                "packageReferences",
+                &format!("\t\t\t\t{package} /* XCLocalSwiftPackageReference \"{path}\" */,"),
+                "mainGroup",
+            )?);
+        }
+        if needs_product_dep {
+            edits.push(plan_or_create_array_property_insert(
+                content,
+                &initial_index,
+                target,
+                "packageProductDependencies",
+                &format!("\t\t\t\t{resolved_product} /* {name} */,"),
+                "dependencies",
+            )?);
+        }
+        if !has_framework_file {
+            let build = generate_object_id();
+            edits.push(plan_section_insert(
+                content,
+                &mut objects_line_start,
+                "PBXBuildFile",
+                &format!(
+                    "\t\t{build} /* {name} in Frameworks */ = {{isa = PBXBuildFile; productRef = {resolved_product} /* {name} */; }};"
+                ),
+            )?);
+            edits.push(plan_or_create_array_property_insert(
+                content,
+                &initial_index,
+                &phase,
+                "files",
+                &format!("\t\t\t\t{build} /* {name} in Frameworks */,"),
+                "buildActionMask",
+            )?);
+        }
+        return Ok(Cow::Owned(apply_insertions(content, edits)));
+    }
+
     let mut edited = content.to_owned();
     if needs_project_ref {
         edited = insert_or_create_array_property(
@@ -86,29 +133,21 @@ pub(super) fn target_link<'a>(
             "dependencies",
         )?;
     }
-    let phase = if let Some(phase) = existing_phase {
-        phase
-    } else {
-        let phase = generate_object_id();
-        edited = insert_in_section_or_create(
-            &edited,
-            "PBXFrameworksBuildPhase",
-            &format!(
-                "\t\t{phase} /* Frameworks */ = {{\n\t\t\tisa = PBXFrameworksBuildPhase;\n\t\t\tbuildActionMask = 2147483647;\n\t\t\tfiles = (\n\t\t\t);\n\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t}};"
-            ),
-        )?;
-        edited = insert_or_create_array_property(
-            &edited,
-            target,
-            "buildPhases",
-            &format!("\t\t\t\t{phase} /* Frameworks */,"),
-            "isa",
-        )?;
-        phase
-    };
-    if has_framework_file {
-        return Ok(Cow::Owned(edited));
-    }
+    let phase = generate_object_id();
+    edited = insert_in_section_or_create(
+        &edited,
+        "PBXFrameworksBuildPhase",
+        &format!(
+            "\t\t{phase} /* Frameworks */ = {{\n\t\t\tisa = PBXFrameworksBuildPhase;\n\t\t\tbuildActionMask = 2147483647;\n\t\t\tfiles = (\n\t\t\t);\n\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t}};"
+        ),
+    )?;
+    edited = insert_or_create_array_property(
+        &edited,
+        target,
+        "buildPhases",
+        &format!("\t\t\t\t{phase} /* Frameworks */,"),
+        "isa",
+    )?;
     let build = generate_object_id();
     edited = insert_in_section_or_create(
         &edited,

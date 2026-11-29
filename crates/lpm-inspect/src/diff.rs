@@ -78,19 +78,17 @@ fn diff_recursive(old: &Value, new: &Value, path: &mut String, entries: &mut Vec
             let base_len = path.len();
 
             for (key, old_val) in old_map {
-                path.push('/');
-                push_escaped_json_pointer(path, key);
-                if let Some(new_val) = new_map.get(key) {
-                    diff_recursive(old_val, new_val, path, entries);
-                } else {
+                if !new_map.contains_key(key) {
+                    path.push('/');
+                    push_escaped_json_pointer(path, key);
                     entries.push(DiffEntry {
                         path: path.clone(),
                         kind: DiffKind::Removed,
                         old: Some(old_val.clone()),
                         new: None,
                     });
+                    path.truncate(base_len);
                 }
-                path.truncate(base_len);
             }
 
             for (key, new_val) in new_map {
@@ -103,6 +101,15 @@ fn diff_recursive(old: &Value, new: &Value, path: &mut String, entries: &mut Vec
                         old: None,
                         new: Some(new_val.clone()),
                     });
+                    path.truncate(base_len);
+                }
+            }
+
+            for (key, old_val) in old_map {
+                if let Some(new_val) = new_map.get(key) {
+                    path.push('/');
+                    push_escaped_json_pointer(path, key);
+                    diff_recursive(old_val, new_val, path, entries);
                     path.truncate(base_len);
                 }
             }
@@ -488,6 +495,23 @@ mod tests {
             diffs
                 .iter()
                 .any(|d| d.path == "/k~01~12" && d.kind == DiffKind::Added)
+        );
+    }
+
+    #[test]
+    fn diff_json_preserves_removed_added_then_changed_order_for_object_keys() {
+        let old = json!({"a": 1, "b": 2});
+        let new = json!({"a": 3, "c": 4});
+        let diffs = diff_json(&old, &new);
+        let summary: Vec<(&str, &DiffKind)> =
+            diffs.iter().map(|d| (d.path.as_str(), &d.kind)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("/b", &DiffKind::Removed),
+                ("/c", &DiffKind::Added),
+                ("/a", &DiffKind::Changed),
+            ]
         );
     }
 }

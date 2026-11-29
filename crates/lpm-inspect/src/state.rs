@@ -367,8 +367,8 @@ impl InspectorState {
         Ok(requests)
     }
 
-    /// Get failed requests (status >= 400) for failure pattern analysis without
-    /// loading unrelated 2xx/3xx captures or request bodies from SQLite.
+    /// Get failed requests (status >= 400) within the newest capture window
+    /// without loading unrelated 2xx/3xx captures or request bodies from SQLite.
     pub async fn get_failed_persisted(&self) -> Result<Vec<CapturedWebhook>, rusqlite::Error> {
         if let Some(ref db) = self.inner.db {
             return db.list_failed_webhooks(DEFAULT_BUFFER_CAPACITY).await;
@@ -381,6 +381,24 @@ impl InspectorState {
             .collect();
         requests.reverse();
         Ok(requests)
+    }
+
+    /// Detect failure patterns across the newest capture window, streaming
+    /// SQLite rows one at a time when persistence is enabled.
+    pub async fn detect_failure_patterns_persisted(
+        &self,
+    ) -> Result<Vec<crate::failure::FailurePattern>, rusqlite::Error> {
+        if let Some(ref db) = self.inner.db {
+            return db.detect_failure_patterns(DEFAULT_BUFFER_CAPACITY).await;
+        }
+        let buf = self.inner.buffer.read().await;
+        let failed: Vec<&CapturedWebhook> =
+            buf.iter().filter(|w| w.response_status >= 400).collect();
+        let mut accumulator = crate::failure::PatternAccumulator::new();
+        for webhook in failed.into_iter().rev() {
+            accumulator.push(webhook);
+        }
+        Ok(accumulator.finish())
     }
 
     /// Get the number of requests in the buffer.
@@ -674,33 +692,60 @@ impl InspectorState {
     }
 
     /// Delete an ended session, with its captures in storage and in memory.
+    ///
+    /// Runs the database deletion and live-buffer eviction inside a spawned
+    /// task so cancelling the caller future after SQLite commits still evicts
+    /// the deleted captures from the live in-memory buffer.
     pub async fn delete_session(
         &self,
         id: &str,
     ) -> Result<crate::db::SessionDeletion, rusqlite::Error> {
-        let Some(db) = &self.inner.db else {
+        let Some(db) = self.inner.db.clone() else {
             return Ok(crate::db::SessionDeletion::NotFound);
         };
-        let deletion = db.delete_session(id).await?;
-        if let crate::db::SessionDeletion::Deleted(request_ids) = &deletion {
-            self.forget_requests(request_ids).await;
-        }
-        Ok(deletion)
+        let state = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let deletion = db.delete_session(&id).await?;
+            if let crate::db::SessionDeletion::Deleted(request_ids) = &deletion {
+                state.forget_requests(request_ids).await;
+            }
+            Ok(deletion)
+        })
+        .await
+        .map_err(|error| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+                "inspector session deletion task failed: {error}"
+            ))))
+        })?
     }
 
     /// Delete every ended session, with its captures in storage and in memory.
+    ///
+    /// Runs the database deletion and live-buffer eviction inside a spawned
+    /// task so cancelling the caller future after SQLite commits still evicts
+    /// the deleted captures from the live in-memory buffer.
     pub async fn delete_ended_sessions(
         &self,
     ) -> Result<crate::db::DeletedSessions, rusqlite::Error> {
-        let Some(db) = &self.inner.db else {
+        let Some(db) = self.inner.db.clone() else {
             return Ok(crate::db::DeletedSessions {
                 sessions: 0,
                 request_ids: Vec::new(),
             });
         };
-        let deleted = db.delete_ended_sessions().await?;
-        self.forget_requests(&deleted.request_ids).await;
-        Ok(deleted)
+        let state = self.clone();
+        tokio::spawn(async move {
+            let deleted = db.delete_ended_sessions().await?;
+            state.forget_requests(&deleted.request_ids).await;
+            Ok(deleted)
+        })
+        .await
+        .map_err(|error| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+                "inspector ended-sessions deletion task failed: {error}"
+            ))))
+        })?
     }
 
     async fn forget_requests(&self, request_ids: &[String]) {
@@ -1193,5 +1238,95 @@ mod inspector_state_tests {
             .unwrap();
         assert_eq!(ev1, DbRefreshEvent::Refresh);
         assert_eq!(ev2, DbRefreshEvent::Refresh);
+    }
+
+    #[tokio::test]
+    async fn persisted_failure_window_matches_memory_only_recent_capture_window() {
+        let db = InspectorDb::open_temp().unwrap();
+        let state = InspectorState::with_db(3000, db.clone());
+
+        // Insert 1 old failure followed by DEFAULT_BUFFER_CAPACITY (1000) newer successes.
+        let mut old_fail = webhook("req-0000");
+        old_fail.timestamp = "2026-04-01T00:00:00.000Z".to_string();
+        old_fail.response_status = 500;
+        old_fail.response_body = br#"{"error":"old failure"}"#.to_vec();
+        state.push(old_fail).await;
+
+        for i in 1..=DEFAULT_BUFFER_CAPACITY {
+            let mut ok = webhook(&format!("req-{i:04}"));
+            ok.timestamp = format!("2026-04-02T00:{:02}:{:02}.{:03}Z", i / 60, i % 60, i % 1000);
+            ok.response_status = 200;
+            state.push(ok).await;
+            if i % 100 == 0 {
+                db.flush_pending_writes().await.unwrap();
+            }
+        }
+        db.flush_pending_writes().await.unwrap();
+        assert_eq!(db.count().await.unwrap(), DEFAULT_BUFFER_CAPACITY + 1);
+
+        let persisted = state.get_failed_persisted().await.unwrap();
+        assert!(
+            persisted.is_empty(),
+            "old failure outside the newest {DEFAULT_BUFFER_CAPACITY} captures must not appear in persisted failures"
+        );
+        assert!(
+            state
+                .detect_failure_patterns_persisted()
+                .await
+                .unwrap()
+                .is_empty(),
+            "streaming failure pattern detection must apply the same newest-{DEFAULT_BUFFER_CAPACITY} window"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_delete_session_still_evicts_committed_captures_from_live_buffer() {
+        let db = InspectorDb::open_temp().unwrap();
+        let state = InspectorState::with_db(3000, db.clone());
+        state
+            .start_session_immediate("ended-cancel-session".to_string(), None, 3000, None)
+            .unwrap();
+        state.push(webhook("cap-cancel-1")).await;
+        state
+            .start_session_immediate("next-session".to_string(), None, 3000, None)
+            .unwrap();
+        db.flush_pending_writes().await.unwrap();
+
+        // Hold an external SQLite write transaction so `delete_session`'s blocking worker
+        // starts and waits on SQLite's busy timeout while we abort the awaiting future.
+        let blocker = rusqlite::Connection::open(&db.db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let state_clone = state.clone();
+        let handle =
+            tokio::spawn(async move { state_clone.delete_session("ended-cancel-session").await });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        handle.abort();
+        let _ = handle.await;
+
+        blocker.execute_batch("COMMIT;").unwrap();
+        drop(blocker);
+
+        // Wait briefly for the detached blocking worker to finish committing.
+        for _ in 0..40 {
+            if db.get_webhook("cap-cancel-1").await.unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(
+            db.get_webhook("cap-cancel-1").await.unwrap().is_none(),
+            "worker should have finished deleting the session from SQLite"
+        );
+        // Allow post-commit buffer eviction to settle if detached.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            state
+                .get_by_id_persisted("cap-cancel-1")
+                .await
+                .unwrap()
+                .is_none(),
+            "deleted capture committed in SQLite must never remain readable via live buffer"
+        );
     }
 }

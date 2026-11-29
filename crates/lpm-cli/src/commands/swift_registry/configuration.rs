@@ -278,13 +278,23 @@ pub(super) fn update(
     host: &str,
     mutate: impl FnOnce(&mut Value) -> Result<(), LpmError>,
 ) -> Result<bool, LpmError> {
+    update_with_post_commit(path, host, mutate, |(), _| Ok(()))
+}
+
+pub(super) fn update_with_post_commit<T>(
+    path: &Path,
+    host: &str,
+    mutate: impl FnOnce(&mut Value) -> Result<T, LpmError>,
+    post_commit: impl FnOnce(T, bool) -> Result<(), LpmError>,
+) -> Result<bool, LpmError> {
     directories(path, true)?;
     let _guard = exclusive_lock(&path.with_file_name(".lpm-registries.lock"))?;
     let original = read_checked(path)?;
     let mut config = parse(path, original.as_deref(), host)?;
     let before = config.clone();
-    mutate(&mut config)?;
+    let state = mutate(&mut config)?;
     if config == before {
+        post_commit(state, false)?;
         return Ok(false);
     }
     validate(path, &config, host)?;
@@ -295,9 +305,13 @@ pub(super) fn update(
             "updated configuration exceeds the size limit",
         ));
     }
+    // Re-validate parent directories after `mutate` (which may run an external
+    // `swift` subprocess) so a symlink swap cannot redirect the atomic write.
+    directories(path, false)?;
     if read_checked(path)? != original {
         return Err(invalid(path, "file changed during setup"));
     }
     lpm_common::write_file_atomic(path, rendered).map_err(|error| invalid(path, error))?;
+    post_commit(state, true)?;
     Ok(true)
 }

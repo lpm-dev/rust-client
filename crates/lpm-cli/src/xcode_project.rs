@@ -341,9 +341,12 @@ pub fn link_local_package(
     let product_dep_id = generate_object_id();
     let build_file_id = generate_object_id();
 
-    // Apply all edits in a single pass
-    let edited = insert_full_package_link(
+    // Apply all edits in a single pass, reusing the initial object index when
+    // the Frameworks build phase already existed.
+    let reused_index = matches!(link_content, Cow::Borrowed(_)).then_some(&initial_index);
+    let edited = insert_full_package_link_with_index(
         &link_content,
+        reused_index,
         local_pkg_rel_path,
         product_name,
         &target_id,
@@ -699,6 +702,7 @@ fn apply_insertions(content: &str, mut edits: Vec<(usize, String)>) -> String {
 }
 
 /// Insert all 6 pbxproj entries for a new local package link in a single pass.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn insert_full_package_link(
     content: &str,
@@ -710,7 +714,39 @@ fn insert_full_package_link(
     product_dep_id: &str,
     build_file_id: &str,
 ) -> Result<String, LpmError> {
-    let index = PbxObjectIndex::build(content);
+    insert_full_package_link_with_index(
+        content,
+        None,
+        local_pkg_rel_path,
+        product_name,
+        target_id,
+        frameworks_phase_id,
+        pkg_ref_id,
+        product_dep_id,
+        build_file_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_full_package_link_with_index(
+    content: &str,
+    existing_index: Option<&PbxObjectIndex<'_>>,
+    local_pkg_rel_path: &str,
+    product_name: &str,
+    target_id: &str,
+    frameworks_phase_id: &str,
+    pkg_ref_id: &str,
+    product_dep_id: &str,
+    build_file_id: &str,
+) -> Result<String, LpmError> {
+    let owned_index;
+    let index = match existing_index {
+        Some(index) => index,
+        None => {
+            owned_index = PbxObjectIndex::build(content);
+            &owned_index
+        }
+    };
     let mut objects_line_start = None;
     let mut edits = Vec::with_capacity(6);
 
@@ -729,7 +765,7 @@ fn insert_full_package_link(
     // 2. PBXFrameworksBuildPhase — add build file to the Frameworks phase's files list
     edits.push(plan_array_property_insert(
         content,
-        &index,
+        index,
         frameworks_phase_id,
         "files",
         &format!("\t\t\t\t{build_file_id} /* {product_name} in Frameworks */,"),
@@ -740,7 +776,7 @@ fn insert_full_package_link(
         .ok_or_else(|| LpmError::Registry("Could not find PBXProject object in pbxproj".into()))?;
     edits.push(plan_or_create_array_property_insert(
         content,
-        &index,
+        index,
         &project_id,
         "packageReferences",
         &format!(
@@ -752,7 +788,7 @@ fn insert_full_package_link(
     // 4. PBXNativeTarget.packageProductDependencies — add product dep
     edits.push(plan_or_create_array_property_insert(
         content,
-        &index,
+        index,
         target_id,
         "packageProductDependencies",
         &format!("\t\t\t\t{product_dep_id} /* {product_name} */,"),
@@ -2020,6 +2056,56 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(xcodeproj.join("project.pbxproj")).unwrap(),
             linked
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deployment_targets_stops_spawning_xcodebuild_after_first_configuration_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let xcodeproj = write_xcodeproj(dir.path(), "MyApp", SAMPLE_PBXPROJ);
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let counter = dir.path().join("show-build-settings-calls");
+        let fake_xcodebuild = bin_dir.join("xcodebuild");
+        std::fs::write(
+            &fake_xcodebuild,
+            format!(
+                r#"#!/bin/sh
+if [ "$3" = "-list" ]; then
+  printf '{{"project":{{"configurations":["C1","C2","C3","C4","C5","C6","C7","C8","C9","C10","C11","C12"]}}}}'
+  exit 0
+fi
+printf 'call\n' >> '{}'
+echo "simulated build settings error" >&2
+exit 1
+"#,
+                counter.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_xcodebuild, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let existing_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut combined = bin_dir.into_os_string();
+        combined.push(":");
+        combined.push(existing_path);
+        let _env = crate::test_env::ScopedEnv::update([("PATH", Some(combined))]);
+
+        let err = native::deployment_targets(&xcodeproj, "MyApp").unwrap_err();
+        assert!(
+            err.to_string().contains("Xcode build settings failed"),
+            "{err}"
+        );
+        let calls = std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert!(
+            calls <= 2,
+            "failing build-settings queries must stop fail-fast within concurrency bound 2, saw {calls} calls"
         );
     }
 }

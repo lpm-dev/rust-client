@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 use std::process::Command;
 
-const MAX_BUILD_SETTINGS_CONCURRENCY: usize = 4;
+const MAX_BUILD_SETTINGS_CONCURRENCY: usize = 2;
 
 #[derive(Clone)]
 pub(crate) struct Container {
@@ -85,8 +85,13 @@ pub(crate) fn containers(directory: &Path, project: &Path) -> Result<Vec<Contain
     Ok(containers)
 }
 
-fn output(command: Command, operation: &str) -> Result<Vec<u8>, LpmError> {
-    let result = crate::swift_manifest::run_bounded_swift_output(command, operation)?;
+fn output_cancelable(
+    command: Command,
+    operation: &str,
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
+) -> Result<Vec<u8>, LpmError> {
+    let result =
+        crate::swift_manifest::run_bounded_swift_output_cancelable(command, operation, cancel)?;
     if !result.status.success() {
         let diagnostic = if result.stderr.is_empty() {
             &result.stdout
@@ -102,16 +107,32 @@ fn output(command: Command, operation: &str) -> Result<Vec<u8>, LpmError> {
 }
 
 fn json(command: Command, operation: &str) -> Result<serde_json::Value, LpmError> {
-    serde_json::from_slice(&output(command, operation)?)
+    json_cancelable(command, operation, None)
+}
+
+fn json_cancelable(
+    command: Command,
+    operation: &str,
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
+) -> Result<serde_json::Value, LpmError> {
+    serde_json::from_slice(&output_cancelable(command, operation, cancel)?)
         .map_err(|e| LpmError::Registry(format!("Invalid {operation} JSON: {e}")))
 }
 
-pub(crate) fn resolve(containers: &[Container]) -> Result<(), LpmError> {
+pub(crate) fn resolve_cancelable(
+    containers: &[Container],
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
+) -> Result<(), LpmError> {
     for container in containers {
+        if cancel.is_some_and(crate::swift_manifest::ProcessCancellation::is_cancelled) {
+            return Err(LpmError::Registry(
+                "Xcode package resolution was cancelled".into(),
+            ));
+        }
         let primary_scheme = if container.workspace {
             let mut command = container.command();
             command.args(["-list", "-json", "-skipPackageUpdates"]);
-            let listing = json(command, "Xcode scheme discovery")?;
+            let listing = json_cancelable(command, "Xcode scheme discovery", cancel)?;
             let mut schemes = listing["workspace"]["schemes"]
                 .as_array()
                 .ok_or_else(|| LpmError::Registry("Xcode workspace did not report schemes".into()))?
@@ -142,7 +163,7 @@ pub(crate) fn resolve(containers: &[Container]) -> Result<(), LpmError> {
         if let Some(scheme) = primary_scheme {
             command.arg("-scheme").arg(scheme);
         }
-        output(command, "Xcode package resolution")?;
+        output_cancelable(command, "Xcode package resolution", cancel)?;
     }
     Ok(())
 }
@@ -177,14 +198,27 @@ pub(super) fn deployment_targets(
         })
         .collect::<Result<_, _>>()?;
 
-    let mut per_config_settings: Vec<Result<serde_json::Value, LpmError>> =
-        Vec::with_capacity(config_names.len());
-    for chunk in config_names.chunks(MAX_BUILD_SETTINGS_CONCURRENCY) {
-        let chunk_results: Vec<Result<serde_json::Value, LpmError>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(chunk.len());
-            for &name in chunk {
-                let container = &container;
-                handles.push(scope.spawn(move || {
+    let worker_count = config_names.len().min(MAX_BUILD_SETTINGS_CONCURRENCY);
+    let next_index = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let slots: Vec<std::sync::Mutex<Option<Result<serde_json::Value, LpmError>>>> = (0
+        ..config_names.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let container = &container;
+            let config_names = &config_names;
+            let next_index = &next_index;
+            let failed = &failed;
+            let slots = &slots;
+            scope.spawn(move || {
+                while !failed.load(std::sync::atomic::Ordering::Acquire) {
+                    let idx = next_index.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    let Some(&name) = config_names.get(idx) else {
+                        break;
+                    };
                     let mut command = container.command();
                     command.args([
                         "-showBuildSettings",
@@ -195,26 +229,46 @@ pub(super) fn deployment_targets(
                         name,
                         "-skipPackageUpdates",
                     ]);
-                    json(command, "Xcode build settings")
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle.join().unwrap_or_else(|_| {
-                        Err(LpmError::Registry(
-                            "Xcode build settings worker panicked".into(),
-                        ))
-                    })
-                })
-                .collect()
-        });
-        per_config_settings.extend(chunk_results);
+                    let outcome = json(command, "Xcode build settings");
+                    if outcome.is_err() {
+                        failed.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    *slots[idx]
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+                }
+            });
+        }
+    });
+
+    let mut unpacked: Vec<Option<Result<serde_json::Value, LpmError>>> = slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        })
+        .collect();
+    if let Some(first_err) = unpacked.iter_mut().find_map(|entry| match entry.as_ref() {
+        Some(Err(_)) => entry.take().and_then(Result::err),
+        _ => None,
+    }) {
+        return Err(first_err);
     }
+    let per_config_settings: Vec<serde_json::Value> = unpacked
+        .into_iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            entry.ok_or_else(|| {
+                LpmError::Registry(format!(
+                    "Xcode build settings worker stopped before querying {}",
+                    config_names[idx]
+                ))
+            })?
+        })
+        .collect::<Result<_, _>>()?;
 
     let mut platforms = BTreeMap::<String, String>::new();
-    for (&name, settings_result) in config_names.iter().zip(per_config_settings) {
-        let settings = settings_result?;
+    for (&name, settings) in config_names.iter().zip(per_config_settings) {
         let settings = settings
             .as_array()
             .and_then(|rows| {

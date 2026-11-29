@@ -351,10 +351,115 @@ fn read_bounded_pipe(
     Ok((bytes, exceeded))
 }
 
+/// Cooperative cancellation handle for blocking `swift` / `xcodebuild` child
+/// processes so dropping an outer async future terminates and reaps the child
+/// process group before manifest rollback runs.
+pub(crate) struct ProcessCancellation {
+    cancelled: std::sync::atomic::AtomicBool,
+    done_lock: std::sync::Mutex<bool>,
+    done_cv: std::sync::Condvar,
+}
+
+impl ProcessCancellation {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            done_lock: std::sync::Mutex::new(false),
+            done_cv: std::sync::Condvar::new(),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_finished(&self) {
+        let mut done = self
+            .done_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *done = true;
+        self.done_cv.notify_all();
+    }
+
+    pub(crate) fn cancel_and_wait(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut done = self
+            .done_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*done {
+            done = self
+                .done_cv
+                .wait(done)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = libc::pid_t::try_from(child.id())
+            && pid > 0
+        {
+            // SAFETY: The child was spawned with `process_group(0)` and has not
+            // been reaped yet, so `-pid` targets exclusively this child's process group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_child_cancelable(
+    child: &mut std::process::Child,
+    cancel: Option<&ProcessCancellation>,
+    display_name: &str,
+) -> Result<std::process::ExitStatus, LpmError> {
+    let Some(cancel) = cancel else {
+        return child.wait().map_err(|error| {
+            LpmError::Registry(format!("failed to wait for {display_name}: {error}"))
+        });
+    };
+    loop {
+        if let Some(status) = child.try_wait().map_err(|error| {
+            LpmError::Registry(format!("failed to poll {display_name}: {error}"))
+        })? {
+            return Ok(status);
+        }
+        if cancel.is_cancelled() {
+            kill_child_tree(child);
+            return Err(LpmError::Registry(format!("{display_name} was cancelled")));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
 pub(crate) fn run_bounded_swift_output(
-    mut command: std::process::Command,
+    command: std::process::Command,
     display_name: &str,
 ) -> Result<BoundedOutput, LpmError> {
+    run_bounded_swift_output_cancelable(command, display_name, None)
+}
+
+pub(crate) fn run_bounded_swift_output_cancelable(
+    mut command: std::process::Command,
+    display_name: &str,
+    cancel: Option<&ProcessCancellation>,
+) -> Result<BoundedOutput, LpmError> {
+    if cancel.is_some_and(ProcessCancellation::is_cancelled) {
+        return Err(LpmError::Registry(format!("{display_name} was cancelled")));
+    }
+    #[cfg(unix)]
+    if cancel.is_some() {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -373,9 +478,14 @@ pub(crate) fn run_bounded_swift_output(
         std::thread::spawn(move || read_bounded_pipe(stdout, SWIFT_PROCESS_OUTPUT_LIMIT));
     let stderr_reader =
         std::thread::spawn(move || read_bounded_pipe(stderr, SWIFT_PROCESS_OUTPUT_LIMIT));
-    let status = child.wait().map_err(|error| {
-        LpmError::Registry(format!("failed to wait for {display_name}: {error}"))
-    })?;
+    let status = match wait_child_cancelable(&mut child, cancel, display_name) {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(error);
+        }
+    };
     let (stdout, stdout_exceeded) = stdout_reader
         .join()
         .map_err(|_| LpmError::Registry(format!("{display_name} stdout reader panicked")))?
@@ -826,6 +936,30 @@ fn apply_byte_edits(content: &str, mut edits: Vec<(std::ops::Range<usize>, Strin
     result
 }
 
+fn last_code_token_end(content: &str, start: usize, end: usize) -> Option<(usize, u8)> {
+    let bytes = content.as_bytes();
+    let mut index = start;
+    let mut last: Option<(usize, u8)> = None;
+    while index < end {
+        let b = bytes[index];
+        if b.is_ascii_whitespace() {
+            index += 1;
+        } else if b == b'/' && matches!(bytes.get(index + 1), Some(b'/' | b'*')) {
+            index = skip_non_code(bytes, index).min(end);
+        } else if b == b'"' {
+            let next = skip_non_code(bytes, index).min(end);
+            last = Some((next, bytes[next - 1]));
+            index = next;
+        } else {
+            let ch = content[index..end].chars().next()?;
+            let next = index + ch.len_utf8();
+            last = Some((next, bytes[next - 1]));
+            index = next;
+        }
+    }
+    last
+}
+
 fn plan_array_entries_insert(
     content: &str,
     bracket_start: usize,
@@ -847,9 +981,6 @@ fn plan_array_entries_insert(
         return (bracket_start + 1..close_pos, insert);
     }
 
-    let before_close = content[bracket_start + 1..close_pos].trim_end();
-    let needs_comma = !before_close.ends_with(',');
-
     let close_line_start = content[..close_pos].rfind('\n').map_or(0, |i| i + 1);
     let close_on_own_line = content[close_line_start..close_pos].trim().is_empty();
     let close_line_start = if close_on_own_line {
@@ -858,18 +989,29 @@ fn plan_array_entries_insert(
         close_pos
     };
 
-    if needs_comma {
-        let last_char_pos = content[..close_pos]
-            .rfind(|c: char| !c.is_whitespace())
-            .unwrap_or(close_pos - 1);
+    let last_code = last_code_token_end(content, bracket_start + 1, close_pos);
+    let needs_comma = last_code.is_some_and(|(_, byte)| byte != b',');
+
+    if let Some((last_code_end, _)) = last_code
+        && needs_comma
+    {
+        let between = &content[last_code_end..close_line_start];
         let mut insert = String::new();
-        insert.push_str(",\n");
+        insert.push(',');
+        if between.trim().is_empty() {
+            insert.push('\n');
+        } else {
+            insert.push_str(between);
+            if !between.ends_with('\n') {
+                insert.push('\n');
+            }
+        }
         for entry in entries {
             insert.push_str(&indent);
             insert.push_str(entry);
             insert.push_str(",\n");
         }
-        (last_char_pos + 1..close_line_start, insert)
+        (last_code_end..close_line_start, insert)
     } else {
         let mut insert = String::new();
         if !close_on_own_line {
@@ -933,14 +1075,17 @@ pub fn reconcile_registry_dependencies(
         })?;
     let target_deps_array =
         find_direct_argument_array(&content, target.open, target.close, "dependencies");
-    let mut existing_target_products: HashSet<(String, String)> = HashSet::new();
+    let mut existing_target_products: HashMap<String, HashSet<String>> = HashMap::new();
     if let Some(array) = target_deps_array {
         for call in direct_calls_in_array(&content, array) {
             if let (Some(pkg), Some(name)) = (
                 find_direct_string_argument(&content, call.open, call.close, "package"),
                 find_direct_string_argument(&content, call.open, call.close, "name"),
             ) {
-                existing_target_products.insert((pkg, name));
+                existing_target_products
+                    .entry(pkg)
+                    .or_default()
+                    .insert(name);
             }
         }
     }
@@ -991,8 +1136,8 @@ pub fn reconcile_registry_dependencies(
 
         let product_key = (dependency.se0292_id, dependency.product_name);
         let already_in_target = existing_target_products
-            .iter()
-            .any(|(pkg, name)| pkg == dependency.se0292_id && name == dependency.product_name);
+            .get(dependency.se0292_id)
+            .is_some_and(|names| names.contains(dependency.product_name));
         if !already_in_target && new_target_products.insert(product_key) {
             new_target_entries.push(format!(
                 ".product(name: \"{}\", package: \"{}\")",
@@ -1577,18 +1722,43 @@ pub(crate) fn run_swift_resolve_with_force(
     project_dir: &Path,
     force: bool,
 ) -> Result<(), LpmError> {
+    run_swift_resolve_with_force_cancelable(project_dir, force, None)
+}
+
+pub(crate) fn run_swift_resolve_with_force_cancelable(
+    project_dir: &Path,
+    force: bool,
+    cancel: Option<&ProcessCancellation>,
+) -> Result<(), LpmError> {
+    if cancel.is_some_and(ProcessCancellation::is_cancelled) {
+        return Err(LpmError::Registry(
+            "swift package resolve was cancelled".into(),
+        ));
+    }
     if force {
         let mut command = swift_command();
         command.args(["package", "reset"]);
         paths::append_to(&mut command)?;
-        let status = command.current_dir(project_dir).status().map_err(|error| {
+        command.current_dir(project_dir);
+        #[cfg(unix)]
+        if cancel.is_some() {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().map_err(|error| {
             LpmError::Registry(format!("Failed to reset generated Swift state: {error}"))
         })?;
+        let status = wait_child_cancelable(&mut child, cancel, "swift package reset")?;
         if !status.success() {
             return Err(LpmError::Registry(
                 "Swift package reset failed before the forced install".into(),
             ));
         }
+    }
+    if cancel.is_some_and(ProcessCancellation::is_cancelled) {
+        return Err(LpmError::Registry(
+            "swift package resolve was cancelled".into(),
+        ));
     }
     let mut command = swift_command();
     command.args(["package", "resolve"]);
@@ -1596,12 +1766,19 @@ pub(crate) fn run_swift_resolve_with_force(
     if force {
         command.arg("--disable-dependency-cache");
     }
-    let status = command
+    command
         .current_dir(project_dir)
         .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .status()
+        .stderr(std::process::Stdio::inherit());
+    #[cfg(unix)]
+    if cancel.is_some() {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
         .map_err(|e| LpmError::Registry(format!("failed to run swift package resolve: {e}")))?;
+    let status = wait_child_cancelable(&mut child, cancel, "swift package resolve")?;
 
     if !status.success() {
         return Err(LpmError::Registry(
@@ -3368,5 +3545,68 @@ let package = Package(
         assert!(!after.contains("lpmdev.acme_alpha"));
         assert!(!after.contains("lpmdev.acme_gamma"));
         assert!(after.contains("lpmdev.acme_beta"));
+    }
+
+    #[test]
+    fn reconcile_registry_dependencies_preserves_multibyte_trailing_comments_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("Package.swift");
+        std::fs::write(
+            &manifest_path,
+            r#"// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_alpha", from: "1.0.0") // café
+    ],
+    targets: [
+        .executableTarget(
+            name: "App",
+            dependencies: [
+                .product(name: "Alpha", package: "lpmdev.acme_alpha"), // café
+            ]
+        ),
+    ]
+)
+"#,
+        )
+        .unwrap();
+
+        let edits = reconcile_registry_dependencies(
+            &manifest_path,
+            "App",
+            &[RegistryDependency {
+                se0292_id: "lpmdev.acme_beta",
+                requirement: SwiftRequirement::Exact("2.0.0".into()),
+                product_name: "Beta",
+                module_names: &[],
+            }],
+        )
+        .unwrap();
+        assert_eq!(edits.len(), 1);
+        assert!(!edits[0].already_exists);
+        let content = std::fs::read_to_string(&manifest_path).unwrap();
+        assert!(
+            content.contains(r#".package(id: "lpmdev.acme_alpha", from: "1.0.0"), // café"#),
+            "comma must be inserted before trailing comment, got:\n{content}"
+        );
+        assert!(
+            content.contains(r#".package(id: "lpmdev.acme_beta", exact: "2.0.0"),"#),
+            "new package dependency missing:\n{content}"
+        );
+        assert!(
+            content.contains(r#".product(name: "Alpha", package: "lpmdev.acme_alpha"), // café"#),
+            "existing comma before trailing comment must not be duplicated:\n{content}"
+        );
+        assert!(
+            !content.contains(",, // café"),
+            "duplicate comma inserted before comment:\n{content}"
+        );
+        assert!(
+            content.contains(r#".product(name: "Beta", package: "lpmdev.acme_beta"),"#),
+            "new target product missing:\n{content}"
+        );
     }
 }

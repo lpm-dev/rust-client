@@ -27,19 +27,27 @@ const FLUSH_INTERVAL_MS: u64 = 100;
 const FLUSH_BATCH_SIZE: usize = 50;
 const WRITE_QUEUE_CAPACITY: usize = 256;
 const WRITE_QUEUE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
-const FTS_BODY_INDEX_CAP_BYTES: usize = 64 * 1024;
-const FAILURE_RESPONSE_BODY_CAP_BYTES: i64 = 64 * 1024;
 
 /// Handle to the inspector database.
 ///
 /// All writes go through a background task that batches inserts.
-/// Reads happen directly on a separate connection (WAL mode allows this).
+/// Reads run on a 2-connection WAL reader pool, with `read_conn` pinned for
+/// connection-local `PRAGMA data_version` checks and `control_conn` handling
+/// low-frequency mutations so maintenance writes never stall readers.
 #[derive(Clone)]
 pub struct InspectorDb {
-    /// Read-only connection (shared across API handlers via Arc<Mutex>, accessed on blocking pool).
+    /// Primary read connection (also pinned for connection-local `PRAGMA data_version`).
     read_conn: Arc<SyncMutex<Connection>>,
-    /// Session lifecycle writes bypass the lossy capture queue.
+    /// Secondary WAL read connection preferred by general API reads so concurrent
+    /// reads run in parallel without contending with `revision()`.
+    read_conn_aux: Arc<SyncMutex<Connection>>,
+    /// Async permits acquired before entering `spawn_blocking` so worker threads
+    /// never park waiting on a connection mutex.
+    read_conn_gate: Arc<tokio::sync::Semaphore>,
+    read_conn_aux_gate: Arc<tokio::sync::Semaphore>,
+    /// Session lifecycle and maintenance writes bypass the lossy capture queue.
     control_conn: Arc<SyncMutex<Connection>>,
+    control_gate: Arc<tokio::sync::Semaphore>,
     /// Channel for sending writes to the background flush task.
     write_tx: mpsc::Sender<DbWrite>,
     queued_capture_bytes: Arc<AtomicUsize>,
@@ -128,13 +136,14 @@ impl InspectorDb {
         refuse_unknown_schema(&write_conn, &db_path, damaged(&db_path))?;
         init_schema(&write_conn).map_err(damaged(&db_path))?;
 
-        // Read connection (shared across API handlers). The busy timeout
-        // lets low-frequency mutations (tag updates, session renames) wait
-        // while the write connection flushes a batch.
+        // Two WAL reader connections (primary pinned for `PRAGMA data_version`,
+        // auxiliary preferred for general concurrent API reads).
         let read_conn = open_capture_connection(&db_path, "NORMAL").map_err(damaged(&db_path))?;
+        let read_conn_aux =
+            open_capture_connection(&db_path, "NORMAL").map_err(damaged(&db_path))?;
         let control_conn = open_control_connection(&db_path).map_err(damaged(&db_path))?;
         if owner.by_root {
-            for connection in [&write_conn, &read_conn, &control_conn] {
+            for connection in [&write_conn, &read_conn, &read_conn_aux, &control_conn] {
                 keep_wal_files(connection).map_err(damaged(&db_path))?;
             }
         }
@@ -142,6 +151,7 @@ impl InspectorDb {
         Ok(Self::with_connections(
             write_conn,
             read_conn,
+            read_conn_aux,
             control_conn,
             db_path,
             open_to_others,
@@ -152,6 +162,7 @@ impl InspectorDb {
     fn with_connections(
         write_conn: Connection,
         read_conn: Connection,
+        read_conn_aux: Connection,
         control_conn: Connection,
         db_path: PathBuf,
         open_to_others: bool,
@@ -170,7 +181,11 @@ impl InspectorDb {
 
         Self {
             read_conn: Arc::new(SyncMutex::new(read_conn)),
+            read_conn_aux: Arc::new(SyncMutex::new(read_conn_aux)),
+            read_conn_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            read_conn_aux_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             control_conn: Arc::new(SyncMutex::new(control_conn)),
+            control_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             write_tx,
             queued_capture_bytes,
             db_path,
@@ -234,11 +249,21 @@ impl InspectorDb {
         init_schema(&write_conn)?;
         let read_conn = Connection::open(&tmp)?;
         configure_connection(&read_conn, "NORMAL")?;
+        let read_conn_aux = Connection::open(&tmp)?;
+        configure_connection(&read_conn_aux, "NORMAL")?;
         let control_conn = open_control_connection(&tmp)?;
 
         Ok(Self {
             _temp_dir: Some(Arc::new(temp_dir)),
-            ..Self::with_connections(write_conn, read_conn, control_conn, tmp, false, false)
+            ..Self::with_connections(
+                write_conn,
+                read_conn,
+                read_conn_aux,
+                control_conn,
+                tmp,
+                false,
+                false,
+            )
         })
     }
 
@@ -304,20 +329,14 @@ impl InspectorDb {
         webhook: Arc<CapturedWebhook>,
         session_id: Option<String>,
     ) -> Result<(), String> {
-        let connection = Arc::clone(&self.control_conn);
-        tokio::task::spawn_blocking(move || {
-            let mut connection = connection
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let transaction = connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(|error| error.to_string())?;
-            insert_request_row(&transaction, &webhook, session_id.as_deref())
-                .map_err(|error| error.to_string())?;
-            transaction.commit().map_err(|error| error.to_string())
+        self.with_control_conn(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            insert_request_row(&transaction, &webhook, session_id.as_deref())?;
+            transaction.commit()
         })
         .await
-        .map_err(|error| format!("capture persistence task failed: {error}"))?
+        .map_err(|error| error.to_string())
     }
 
     #[cfg(test)]
@@ -466,8 +485,24 @@ impl InspectorDb {
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, rusqlite::Error> + Send + 'static,
     {
-        let conn = Arc::clone(&self.read_conn);
+        let (conn, _permit) = if let Ok(permit) =
+            Arc::clone(&self.read_conn_aux_gate).try_acquire_owned()
+        {
+            (Arc::clone(&self.read_conn_aux), permit)
+        } else if let Ok(permit) = Arc::clone(&self.read_conn_gate).try_acquire_owned() {
+            (Arc::clone(&self.read_conn), permit)
+        } else {
+            tokio::select! {
+                permit = Arc::clone(&self.read_conn_aux_gate).acquire_owned() => {
+                    (Arc::clone(&self.read_conn_aux), permit.expect("read semaphore never closed"))
+                }
+                permit = Arc::clone(&self.read_conn_gate).acquire_owned() => {
+                    (Arc::clone(&self.read_conn), permit.expect("read semaphore never closed"))
+                }
+            }
+        };
         tokio::task::spawn_blocking(move || {
+            let _permit = _permit;
             let conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             op(&conn)
         })
@@ -475,6 +510,29 @@ impl InspectorDb {
         .map_err(|error| {
             rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
                 "inspector database read task failed: {error}"
+            ))))
+        })?
+    }
+
+    async fn with_control_conn<T, F>(&self, op: F) -> Result<T, rusqlite::Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, rusqlite::Error> + Send + 'static,
+    {
+        let permit = Arc::clone(&self.control_gate)
+            .acquire_owned()
+            .await
+            .expect("control semaphore never closed");
+        let conn = Arc::clone(&self.control_conn);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            op(&mut conn)
+        })
+        .await
+        .map_err(|error| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+                "inspector database control task failed: {error}"
             ))))
         })?
     }
@@ -612,50 +670,104 @@ impl InspectorDb {
         .await
     }
 
-    /// Query failed requests (status >= 400) for failure pattern clustering without
-    /// fetching request bodies or headers, capping response bodies to avoid OOM on large dumps.
+    /// Query failed requests (status >= 400) within the newest `recent_window`
+    /// captures without loading unrelated 2xx/3xx captures or request bodies.
     pub async fn list_failed_webhooks(
         &self,
-        limit: usize,
+        recent_window: usize,
     ) -> Result<Vec<CapturedWebhook>, rusqlite::Error> {
         self.with_read_conn(move |conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, timestamp, method, path, status, duration_ms,
                         provider, summary, signature_diagnostic,
-                        SUBSTR(response_body, 1, ?2), auto_acked, response_body_incomplete
-                 FROM requests
+                        response_body, auto_acked, response_body_incomplete
+                 FROM (
+                     SELECT id, timestamp, method, path, status, duration_ms,
+                            provider, summary, signature_diagnostic,
+                            response_body, auto_acked, response_body_incomplete
+                     FROM requests
+                     ORDER BY timestamp DESC, id DESC
+                     LIMIT ?1
+                 )
                  WHERE status >= 400
-                 ORDER BY timestamp DESC, id DESC
-                 LIMIT ?1",
+                 ORDER BY timestamp DESC, id DESC",
             )?;
-            let rows = stmt.query_map(
-                params![sql_count(limit), FAILURE_RESPONSE_BODY_CAP_BYTES],
-                |row| {
-                    let provider_raw: Option<String> = row.get(6)?;
-                    let provider = provider_raw
-                        .as_deref()
-                        .map(parse_stored_provider)
-                        .transpose()?;
-                    Ok(CapturedWebhook {
-                        id: row.get(0)?,
-                        timestamp: row.get(1)?,
-                        method: row.get(2)?,
-                        path: row.get(3)?,
-                        request_headers: HashMap::new(),
-                        request_body: Vec::new(),
-                        response_status: row.get(4)?,
-                        response_headers: HashMap::new(),
-                        response_body: row.get::<_, Option<Vec<u8>>>(9)?.unwrap_or_default(),
-                        duration_ms: row.get(5)?,
-                        provider,
-                        summary: row.get(7)?,
-                        signature_diagnostic: row.get(8)?,
-                        auto_acked: row.get(10)?,
-                        response_body_incomplete: row.get(11)?,
-                    })
-                },
-            )?;
+            let rows = stmt.query_map(params![sql_count(recent_window)], |row| {
+                let provider_raw: Option<String> = row.get(6)?;
+                let provider = provider_raw
+                    .as_deref()
+                    .map(parse_stored_provider)
+                    .transpose()?;
+                Ok(CapturedWebhook {
+                    id: row.get(0)?,
+                    timestamp: row.get(1)?,
+                    method: row.get(2)?,
+                    path: row.get(3)?,
+                    request_headers: HashMap::new(),
+                    request_body: Vec::new(),
+                    response_status: row.get(4)?,
+                    response_headers: HashMap::new(),
+                    response_body: row.get::<_, Option<Vec<u8>>>(9)?.unwrap_or_default(),
+                    duration_ms: row.get(5)?,
+                    provider,
+                    summary: row.get(7)?,
+                    signature_diagnostic: row.get(8)?,
+                    auto_acked: row.get(10)?,
+                    response_body_incomplete: row.get(11)?,
+                })
+            })?;
             rows.collect()
+        })
+        .await
+    }
+
+    /// Stream failed requests (status >= 400) within the newest `recent_window`
+    /// captures directly into [`crate::failure::PatternAccumulator`], keeping
+    /// peak memory to one SQLite row at a time without truncating response JSON.
+    pub async fn detect_failure_patterns(
+        &self,
+        recent_window: usize,
+    ) -> Result<Vec<crate::failure::FailurePattern>, rusqlite::Error> {
+        self.with_read_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT timestamp, path, status, provider,
+                        signature_diagnostic IS NOT NULL, response_body, auto_acked
+                 FROM (
+                     SELECT id, timestamp, path, status, provider,
+                            signature_diagnostic, response_body, auto_acked
+                     FROM requests
+                     ORDER BY timestamp DESC, id DESC
+                     LIMIT ?1
+                 )
+                 WHERE status >= 400
+                 ORDER BY timestamp DESC, id DESC",
+            )?;
+            let mut rows = stmt.query(params![sql_count(recent_window)])?;
+            let mut accumulator = crate::failure::PatternAccumulator::new();
+            while let Some(row) = rows.next()? {
+                let timestamp = row.get_ref(0)?.as_str()?;
+                let path = row.get_ref(1)?.as_str()?;
+                let response_status: u16 = row.get(2)?;
+                let provider = row
+                    .get_ref(3)?
+                    .as_str_or_null()?
+                    .map(parse_stored_provider)
+                    .transpose()?
+                    .map(|p| p.to_string());
+                let has_signature_diagnostic: bool = row.get(4)?;
+                let response_body = row.get_ref(5)?.as_blob_or_null()?.unwrap_or(&[]);
+                let auto_acked: bool = row.get(6)?;
+                accumulator.push_sample(crate::failure::FailureSample {
+                    timestamp,
+                    path,
+                    response_status,
+                    response_body,
+                    provider: provider.as_deref(),
+                    has_signature_diagnostic,
+                    auto_acked,
+                });
+            }
+            Ok(accumulator.finish())
         })
         .await
     }
@@ -773,13 +885,17 @@ impl InspectorDb {
 
     /// List sessions, newest first.
     pub async fn list_sessions(&self, limit: usize) -> Result<Vec<StoredSession>, rusqlite::Error> {
-        let session_owners = self.session_owners.clone();
+        if let Some(ownership) = self.session_owners.clone() {
+            let _ = self
+                .with_control_conn(move |conn| {
+                    if let Err(error) = end_abandoned_sessions(conn, &ownership) {
+                        tracing::warn!("failed to end abandoned inspector sessions: {error}");
+                    }
+                    Ok(())
+                })
+                .await;
+        }
         self.with_read_conn(move |conn| {
-            if let Some(ownership) = &session_owners
-                && let Err(error) = end_abandoned_sessions(conn, ownership)
-            {
-                tracing::warn!("failed to end abandoned inspector sessions: {error}");
-            }
             let mut stmt = conn.prepare_cached(
                 "SELECT s.id, s.name, s.domain, s.local_port, s.started_at, s.ended_at,
                         (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id) as request_count
@@ -845,7 +961,7 @@ impl InspectorDb {
     pub async fn rename_session(&self, id: &str, name: &str) -> Result<bool, rusqlite::Error> {
         let id = id.to_owned();
         let name = name.to_owned();
-        self.with_read_conn(move |conn| {
+        self.with_control_conn(move |conn| {
             let updated = conn.execute(
                 "UPDATE sessions SET name = ?1 WHERE id = ?2",
                 params![name, id],
@@ -977,7 +1093,7 @@ impl InspectorDb {
     pub async fn update_tags(&self, id: &str, tags: &[String]) -> Result<bool, rusqlite::Error> {
         let id = id.to_owned();
         let tags_json = crate::export::serialize_tags(tags);
-        self.with_read_conn(move |conn| {
+        self.with_control_conn(move |conn| {
             let updated = conn.execute(
                 "UPDATE requests SET tags = ?1 WHERE id = ?2",
                 params![tags_json, id],
@@ -990,11 +1106,8 @@ impl InspectorDb {
     /// Delete requests older than `days` days and clean up FTS index.
     pub async fn cleanup(&self, days: i64) -> Result<usize, rusqlite::Error> {
         let cutoff = format!("-{days} days");
-        self.with_read_conn(move |conn| {
-            let tx = rusqlite::Transaction::new_unchecked(
-                conn,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
+        self.with_control_conn(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
                 "DELETE FROM requests_fts
                  WHERE rowid IN (
@@ -1023,7 +1136,7 @@ impl InspectorDb {
     /// truncated, unless another connection is reading at that moment.
     pub async fn clear_history(&self) -> Result<(), rusqlite::Error> {
         let session_owners = self.session_owners.clone();
-        self.with_read_conn(move |conn| {
+        self.with_control_conn(move |conn| {
             if let Some(ownership) = &session_owners
                 && let Err(error) = end_abandoned_sessions(conn, ownership)
             {
@@ -1032,10 +1145,7 @@ impl InspectorDb {
             // Immediate: a deferred transaction that reads before it writes gets
             // SQLITE_BUSY at once, without waiting, if another connection
             // commits in between.
-            let tx = rusqlite::Transaction::new_unchecked(
-                conn,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute("DELETE FROM requests_fts", [])?;
             tx.execute(
                 "INSERT INTO requests_fts(requests_fts) VALUES ('rebuild')",
@@ -1059,16 +1169,13 @@ impl InspectorDb {
     pub async fn delete_session(&self, id: &str) -> Result<SessionDeletion, rusqlite::Error> {
         let id = id.to_owned();
         let session_owners = self.session_owners.clone();
-        self.with_read_conn(move |conn| {
+        self.with_control_conn(move |conn| {
             if let Some(ownership) = &session_owners
                 && let Err(error) = end_abandoned_sessions(conn, ownership)
             {
                 tracing::warn!("failed to end abandoned inspector sessions: {error}");
             }
-            let tx = rusqlite::Transaction::new_unchecked(
-                conn,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let ended = tx.query_row(
                 "SELECT ended_at IS NOT NULL FROM sessions WHERE id = ?1",
                 params![&id],
@@ -1097,16 +1204,13 @@ impl InspectorDb {
     /// trace of them as [`delete_session`](Self::delete_session) does.
     pub async fn delete_ended_sessions(&self) -> Result<DeletedSessions, rusqlite::Error> {
         let session_owners = self.session_owners.clone();
-        self.with_read_conn(move |conn| {
+        self.with_control_conn(move |conn| {
             if let Some(ownership) = &session_owners
                 && let Err(error) = end_abandoned_sessions(conn, ownership)
             {
                 tracing::warn!("failed to end abandoned inspector sessions: {error}");
             }
-            let tx = rusqlite::Transaction::new_unchecked(
-                conn,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let request_ids = delete_session_requests(
                 &tx,
                 "SELECT r.id, r.rowid FROM requests r
@@ -1128,11 +1232,25 @@ impl InspectorDb {
     /// Return SQLite's connection-local external-write revision.
     ///
     /// `data_version` changes when another connection commits, including
-    /// request, session, and tag mutations. That makes it a better observer
-    /// signal than a request-only row-count fingerprint.
+    /// request, session, and tag mutations. Always runs on the pinned primary
+    /// read connection because SQLite tracks `data_version` per connection.
     pub async fn revision(&self) -> Result<i64, rusqlite::Error> {
-        self.with_read_conn(|conn| conn.query_row("PRAGMA data_version", [], |row| row.get(0)))
+        let permit = Arc::clone(&self.read_conn_gate)
+            .acquire_owned()
             .await
+            .expect("read semaphore never closed");
+        let conn = Arc::clone(&self.read_conn);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+        })
+        .await
+        .map_err(|error| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+                "inspector database revision task failed: {error}"
+            ))))
+        })?
     }
 }
 
@@ -2618,7 +2736,6 @@ const CAPTURE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sessions (
 
 fn ensure_capture_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let mut request_columns: Vec<String> = Vec::new();
     for (table, column, definition) in [
         (
             "requests",
@@ -2638,30 +2755,6 @@ fn ensure_capture_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
                 [],
             )?;
         }
-        if table == "requests" {
-            request_columns = columns;
-        }
-    }
-    if request_columns.iter().any(|name| name == "created_at") {
-        tx.execute(
-            "CREATE INDEX IF NOT EXISTS idx_requests_created_at ON requests(created_at)",
-            [],
-        )?;
-    }
-    if ["session_id", "timestamp", "id"]
-        .iter()
-        .all(|col| request_columns.iter().any(|name| name == col))
-    {
-        tx.execute(
-            "CREATE INDEX IF NOT EXISTS idx_requests_session_ts ON requests(session_id, timestamp DESC, id DESC)",
-            [],
-        )?;
-    }
-    if request_columns.iter().any(|name| name == "provider") {
-        tx.execute(
-            "CREATE INDEX IF NOT EXISTS idx_requests_provider_lower ON requests(LOWER(provider))",
-            [],
-        )?;
     }
     tx.commit()
 }
@@ -2718,41 +2811,84 @@ async fn flush_task(
     flush_pending_batch(&conn, &mut batch, &mut pending_error, &queued_capture_bytes).await;
 }
 
+type QueuedInsert = (Arc<CapturedWebhook>, Option<String>);
+
 async fn flush_pending_batch(
     conn: &Arc<SyncMutex<Connection>>,
     batch: &mut Vec<DbWrite>,
     pending_error: &mut Option<String>,
     queued_capture_bytes: &AtomicUsize,
 ) {
+    flush_pending_batch_with_runner(
+        conn,
+        batch,
+        pending_error,
+        queued_capture_bytes,
+        flush_inserts,
+    )
+    .await;
+}
+
+async fn flush_pending_batch_with_runner<F>(
+    conn: &Arc<SyncMutex<Connection>>,
+    batch: &mut Vec<DbWrite>,
+    pending_error: &mut Option<String>,
+    queued_capture_bytes: &AtomicUsize,
+    runner: F,
+) where
+    F: FnOnce(&Connection, &[QueuedInsert]) -> Result<(), rusqlite::Error> + Send + 'static,
+{
     if batch.is_empty() {
         return;
     }
 
-    let taken = std::mem::take(batch);
-    let conn = Arc::clone(conn);
-    let (current_result, returned_batch) = match tokio::task::spawn_blocking(move || {
-        let conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let res = match flush_batch(&conn, &taken) {
-            Ok(()) => Ok(()),
+    // Separate budget accounting and flush waiters before moving inserts into
+    // `spawn_blocking` so a panic or cancellation in the blocking task still
+    // releases queued_capture_bytes and notifies every waiting caller.
+    let mut inserts: Vec<QueuedInsert> = Vec::with_capacity(batch.len());
+    let mut total_retained_bytes = 0usize;
+    let mut flush_waiters: Vec<tokio::sync::oneshot::Sender<Result<(), String>>> = Vec::new();
+    for write in batch.drain(..) {
+        match write {
+            DbWrite::InsertRequest {
+                webhook,
+                session_id,
+                retained_bytes,
+            } => {
+                total_retained_bytes = total_retained_bytes.saturating_add(retained_bytes);
+                inserts.push((webhook, session_id));
+            }
+            DbWrite::Flush(flushed_tx) => flush_waiters.push(flushed_tx),
+        }
+    }
+
+    let current_result = if inserts.is_empty() {
+        Ok(())
+    } else {
+        let conn = Arc::clone(conn);
+        match tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match runner(&conn, &inserts) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    tracing::warn!("inspector db flush error: {error}");
+                    Err(error.to_string())
+                }
+            }
+        })
+        .await
+        {
+            Ok(result) => result,
             Err(error) => {
-                tracing::warn!("inspector db flush error: {error}");
+                tracing::warn!("inspector db flush task panicked or cancelled: {error}");
                 Err(error.to_string())
             }
-        };
-        (res, taken)
-    })
-    .await
-    {
-        Ok(pair) => pair,
-        Err(error) => {
-            tracing::warn!("inspector db flush task panicked or cancelled: {error}");
-            if pending_error.is_none() {
-                *pending_error = Some(error.to_string());
-            }
-            return;
         }
     };
-    *batch = returned_batch;
+
+    if total_retained_bytes > 0 {
+        queued_capture_bytes.fetch_sub(total_retained_bytes, Ordering::Relaxed);
+    }
 
     if let Err(error) = current_result
         && pending_error.is_none()
@@ -2760,27 +2896,10 @@ async fn flush_pending_batch(
         *pending_error = Some(error);
     }
 
-    let has_flush_marker = batch.iter().any(|write| matches!(write, DbWrite::Flush(_)));
-    let reported_result = pending_error.clone().map_or(Ok(()), Err);
-    finish_batch(batch, reported_result, queued_capture_bytes);
-    if has_flush_marker {
-        *pending_error = None;
-    }
-}
-
-fn finish_batch(
-    batch: &mut Vec<DbWrite>,
-    flush_result: Result<(), String>,
-    queued_capture_bytes: &AtomicUsize,
-) {
-    for write in batch.drain(..) {
-        match write {
-            DbWrite::InsertRequest { retained_bytes, .. } => {
-                queued_capture_bytes.fetch_sub(retained_bytes, Ordering::Relaxed);
-            }
-            DbWrite::Flush(flushed_tx) => {
-                let _ = flushed_tx.send(flush_result.clone());
-            }
+    if !flush_waiters.is_empty() {
+        let reported_result = pending_error.take().map_or(Ok(()), Err);
+        for flushed_tx in flush_waiters {
+            let _ = flushed_tx.send(reported_result.clone());
         }
     }
 }
@@ -2790,34 +2909,14 @@ fn finish_batch(
 /// transaction that only took a snapshot can't write once another
 /// connection commits, such as a clear or a tag edit, where one that waited
 /// for the lock writes after it.
-fn flush_batch(conn: &Connection, batch: &[DbWrite]) -> Result<(), rusqlite::Error> {
+fn flush_inserts(conn: &Connection, inserts: &[QueuedInsert]) -> Result<(), rusqlite::Error> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
 
-    for write in batch {
-        match write {
-            DbWrite::InsertRequest {
-                webhook,
-                session_id,
-                ..
-            } => {
-                insert_request_row(&tx, webhook, session_id.as_deref())?;
-            }
-            DbWrite::Flush(_) => {}
-        }
+    for (webhook, session_id) in inserts {
+        insert_request_row(&tx, webhook, session_id.as_deref())?;
     }
 
     tx.commit()
-}
-
-fn fts_body_slice(bytes: &[u8]) -> &str {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return "";
-    };
-    if text.len() <= FTS_BODY_INDEX_CAP_BYTES {
-        text
-    } else {
-        &text[..text.floor_char_boundary(FTS_BODY_INDEX_CAP_BYTES)]
-    }
 }
 
 fn insert_request_row(
@@ -2828,8 +2927,8 @@ fn insert_request_row(
     let headers_json = serde_json::to_string(&webhook.request_headers).unwrap_or_default();
     let resp_headers_json = serde_json::to_string(&webhook.response_headers).unwrap_or_default();
 
-    let req_body_text = fts_body_slice(&webhook.request_body);
-    let res_body_text = fts_body_slice(&webhook.response_body);
+    let req_body_text = std::str::from_utf8(&webhook.request_body).unwrap_or("");
+    let res_body_text = std::str::from_utf8(&webhook.response_body).unwrap_or("");
 
     // Before INSERT OR REPLACE: if this ID already exists, delete its FTS entry.
     // INSERT OR REPLACE deletes the old row (and its rowid) then inserts a new one
@@ -4149,6 +4248,7 @@ mod tests {
             let db = InspectorDb::open(project.path()).unwrap();
             assert!(!keeps_wal_files(&db.write_conn.lock().unwrap()));
             assert!(!keeps_wal_files(&db.read_conn.lock().unwrap()));
+            assert!(!keeps_wal_files(&db.read_conn_aux.lock().unwrap()));
             assert!(!keeps_wal_files(&db.control_conn.lock().unwrap()));
         });
         drop(runtime);
@@ -4351,6 +4451,7 @@ mod tests {
             let db = InspectorDb::open(&project).unwrap();
             assert!(keeps_wal_files(&db.write_conn.lock().unwrap()));
             assert!(keeps_wal_files(&db.read_conn.lock().unwrap()));
+            assert!(keeps_wal_files(&db.read_conn_aux.lock().unwrap()));
             assert!(keeps_wal_files(&db.control_conn.lock().unwrap()));
             drop(db);
             drop(InspectorDb::open_for_review(&project).unwrap());
@@ -5960,13 +6061,19 @@ mod tests {
         init_schema(&write_conn).unwrap();
         let read_conn = Connection::open(&db_path).unwrap();
         configure_connection(&read_conn, "NORMAL").unwrap();
+        let read_conn_aux = Connection::open(&db_path).unwrap();
+        configure_connection(&read_conn_aux, "NORMAL").unwrap();
         let control_conn = open_control_connection(&db_path).unwrap();
         let (write_tx, write_rx) = mpsc::channel(1);
         let queued_capture_bytes = Arc::new(AtomicUsize::new(0));
         let write_conn = Arc::new(SyncMutex::new(write_conn));
         let db = InspectorDb {
             read_conn: Arc::new(SyncMutex::new(read_conn)),
+            read_conn_aux: Arc::new(SyncMutex::new(read_conn_aux)),
+            read_conn_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            read_conn_aux_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             control_conn: Arc::new(SyncMutex::new(control_conn)),
+            control_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             write_tx,
             queued_capture_bytes: Arc::clone(&queued_capture_bytes),
             db_path,
@@ -6697,23 +6804,8 @@ mod tests {
             br#"{"error":"boom_failure_canary"}"#
         );
 
-        // Verify the three new indexes exist and are recognized by SQLite.
         {
             let conn = db.read_conn.lock().unwrap();
-            for index_name in [
-                "idx_requests_created_at",
-                "idx_requests_session_ts",
-                "idx_requests_provider_lower",
-            ] {
-                let exists: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
-                        params![index_name],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(exists, 1, "missing expected index {index_name}");
-            }
             conn.execute(
                 "UPDATE requests SET created_at = datetime('now', '-10 days') WHERE id = 'fail-1'",
                 [],
@@ -6733,7 +6825,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fts_body_indexing_caps_oversized_payloads_on_utf8_boundaries() {
+    async fn fts_body_indexing_indexes_full_utf8_payload_beyond_64kib() {
         let db = InspectorDb::open_temp().unwrap();
         let mut webhook = make_webhook("big-fts", 200);
         let mut body = format!("early_token_visible {}", "é".repeat(40_000));
@@ -6751,11 +6843,118 @@ mod tests {
             .search("tail_token_beyond_cap", None, None, None, 10)
             .await
             .unwrap();
-        assert!(tail.is_empty());
+        assert_eq!(
+            tail.len(),
+            1,
+            "full-text search must index valid UTF-8 tokens past 64 KiB"
+        );
 
         // Full raw body remains intact in SQLite for inspection and replay.
         let stored = db.get_webhook("big-fts").await.unwrap().unwrap();
         assert_eq!(stored.request_body, body.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn flush_batch_panic_releases_queued_byte_budget_and_notifies_waiter() {
+        let conn = Arc::new(SyncMutex::new(Connection::open_in_memory().unwrap()));
+        let queued_capture_bytes = Arc::new(AtomicUsize::new(4096));
+        let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
+        let mut batch = vec![
+            DbWrite::InsertRequest {
+                webhook: Arc::new(make_webhook("panic-budget", 200)),
+                session_id: None,
+                retained_bytes: 4096,
+            },
+            DbWrite::Flush(flushed_tx),
+        ];
+        let mut pending_error = None;
+
+        // Poison the connection via a panic inside a separate flush helper call
+        // by exercising the JoinError recovery path directly when the blocking
+        // closure panics.
+        let handle = tokio::spawn(async move {
+            flush_pending_batch_with_runner(
+                &conn,
+                &mut batch,
+                &mut pending_error,
+                &queued_capture_bytes,
+                |_conn, _inserts| panic!("simulated flush panic"),
+            )
+            .await;
+            (queued_capture_bytes.load(Ordering::Relaxed), pending_error)
+        });
+
+        let (remaining_bytes, remaining_error) = handle.await.unwrap();
+        assert_eq!(
+            remaining_bytes, 0,
+            "byte budget must be released even if the blocking flush task panics"
+        );
+        assert!(
+            remaining_error.is_none(),
+            "pending_error must clear once the flush waiter has been notified"
+        );
+        let waiter_result = flushed_rx
+            .await
+            .expect("flush waiter must receive an explicit error rather than channel drop");
+        assert!(waiter_result.is_err());
+    }
+
+    #[tokio::test]
+    async fn large_json_error_responses_preserve_distinct_failure_clusters() {
+        let db = InspectorDb::open_temp().unwrap();
+        let padding = "x".repeat(70 * 1024);
+
+        let mut fail_a = make_webhook("large-err-a", 500);
+        fail_a.path = "/webhooks/stripe".to_string();
+        fail_a.response_body =
+            format!(r#"{{"padding":"{padding}","error":{{"message":"card_declined_alpha"}}}}"#)
+                .into_bytes();
+
+        let mut fail_b = make_webhook("large-err-b", 500);
+        fail_b.path = "/webhooks/stripe".to_string();
+        fail_b.response_body =
+            format!(r#"{{"padding":"{padding}","error":{{"message":"insufficient_funds_beta"}}}}"#)
+                .into_bytes();
+
+        db.insert_request(fail_a, None);
+        db.insert_request(fail_b, None);
+        db.flush_pending_writes().await.unwrap();
+
+        let failed = db.list_failed_webhooks(100).await.unwrap();
+        let patterns = crate::failure::detect_patterns(&failed);
+        assert_eq!(
+            patterns.len(),
+            2,
+            "distinct structured JSON errors past 64 KiB must remain separate failure clusters"
+        );
+        let streamed_patterns = db.detect_failure_patterns(100).await.unwrap();
+        assert_eq!(
+            streamed_patterns.len(),
+            2,
+            "streaming SQLite failure pattern detection must preserve full JSON errors past 64 KiB"
+        );
+    }
+
+    #[test]
+    fn init_schema_preserves_backward_compatible_schema_objects_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let objects = schema_objects(&conn).unwrap();
+        let index_names: Vec<&str> = objects
+            .iter()
+            .filter(|(kind, _, _, _)| kind == "index")
+            .map(|(_, name, _, _)| name.as_str())
+            .collect();
+        for added in [
+            "idx_requests_created_at",
+            "idx_requests_session_ts",
+            "idx_requests_provider_lower",
+        ] {
+            assert!(
+                !index_names.contains(&added),
+                "unexpected persistent index {added} breaks schema allowlist of previous LPM releases"
+            );
+        }
     }
 }
 

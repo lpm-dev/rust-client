@@ -110,30 +110,43 @@ const SENSITIVE_HEADER_SUBSTRINGS: &[&str] = &[
 
 // ── API key patterns ──────────────────────────────────────────────────
 
-/// Known API key prefixes that indicate a secret value.
-const SECRET_KEY_PREFIXES: &[&str] = &[
-    "sk_live_",    // Stripe live secret
-    "sk_test_",    // Stripe test secret
-    "rk_live_",    // Stripe restricted key
-    "rk_test_",    // Stripe restricted test key
-    "whsec_",      // Stripe webhook secret
-    "ghp_",        // GitHub personal access token
-    "gho_",        // GitHub OAuth token
-    "ghs_",        // GitHub server-to-server token
-    "github_pat_", // GitHub fine-grained PAT
-    "sk-",         // OpenAI API key
-    "xoxb-",       // Slack bot token
-    "xoxp-",       // Slack user token
-    "SG.",         // SendGrid API key
-    "key-",        // Mailgun
-    "Bearer ",     // Generic bearer token in body
+/// Known API key prefixes and their report categories.
+const SECRET_PREFIX_ENTRIES: [(&str, &str); 15] = [
+    ("sk_live_", "stripe_key"),
+    ("sk_test_", "stripe_key"),
+    ("rk_live_", "stripe_key"),
+    ("rk_test_", "stripe_key"),
+    ("whsec_", "stripe_webhook_secret"),
+    ("ghp_", "github_token"),
+    ("gho_", "github_token"),
+    ("ghs_", "github_token"),
+    ("github_pat_", "github_token"),
+    ("sk-", "openai_key"),
+    ("xoxb-", "slack_token"),
+    ("xoxp-", "slack_token"),
+    ("SG.", "sendgrid_key"),
+    ("key-", "mailgun_key"),
+    ("Bearer ", "bearer_token"),
 ];
+
+/// First-byte bitmask over [`SECRET_PREFIX_ENTRIES`] for single-pass body scanning.
+const SECRET_PREFIX_FIRST_BYTE_MASK: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut idx = 0usize;
+    while idx < SECRET_PREFIX_ENTRIES.len() {
+        let first = SECRET_PREFIX_ENTRIES[idx].0.as_bytes()[0] as usize;
+        table[first] |= 1u16 << idx;
+        idx += 1;
+    }
+    table
+};
 
 /// Apply redaction rules to a webhook export.
 ///
 /// Returns the redacted export and a report of what was changed.
 pub fn redact(export: &WebhookExport, rules: &RedactionRules) -> RedactionResult {
-    let mut redacted = export.clone();
+    let mut request_headers = export.request_headers.clone();
+    let mut response_headers = export.response_headers.clone();
     let mut report = RedactionReport {
         headers_redacted: 0,
         redacted_header_names: Vec::new(),
@@ -141,19 +154,36 @@ pub fn redact(export: &WebhookExport, rules: &RedactionRules) -> RedactionResult
         pattern_types: Vec::new(),
     };
 
-    // Redact headers
     if rules.redact_headers {
-        redact_headers(&mut redacted.request_headers, rules, &mut report);
-        redact_headers(&mut redacted.response_headers, rules, &mut report);
+        redact_headers(&mut request_headers, rules, &mut report);
+        redact_headers(&mut response_headers, rules, &mut report);
     }
 
-    if rules.redact_body_secrets {
-        redact_body_in_place(&mut redacted.request_body, rules, &mut report);
-        redact_body_in_place(&mut redacted.response_body, rules, &mut report);
-    }
+    let (request_body, response_body) = if rules.redact_body_secrets {
+        (
+            redact_body(&export.request_body, rules, &mut report),
+            redact_body(&export.response_body, rules, &mut report),
+        )
+    } else {
+        (export.request_body.clone(), export.response_body.clone())
+    };
 
     RedactionResult {
-        export: redacted,
+        export: WebhookExport {
+            version: export.version,
+            id: export.id.clone(),
+            timestamp: export.timestamp.clone(),
+            method: export.method.clone(),
+            path: export.path.clone(),
+            request_headers,
+            request_body,
+            response_status: export.response_status,
+            response_headers,
+            response_body,
+            duration_ms: export.duration_ms,
+            provider: export.provider.clone(),
+            summary: export.summary.clone(),
+        },
         report,
     }
 }
@@ -197,15 +227,17 @@ fn redact_headers(
     }
 }
 
-fn redact_body_in_place(
-    body: &mut ExportBody,
+fn redact_body(
+    body: &ExportBody,
     rules: &RedactionRules,
     report: &mut RedactionReport,
-) {
-    if let ExportBody::Utf8 { data } = body
-        && let Cow::Owned(redacted) = redact_string(data, rules, report)
-    {
-        *data = redacted;
+) -> ExportBody {
+    match body {
+        ExportBody::Utf8 { data } => ExportBody::Utf8 {
+            data: redact_string(data, rules, report).into_owned(),
+        },
+        ExportBody::Base64 { data } => ExportBody::Base64 { data: data.clone() },
+        ExportBody::Empty => ExportBody::Empty,
     }
 }
 
@@ -214,18 +246,7 @@ fn redact_string<'a>(
     rules: &RedactionRules,
     report: &mut RedactionReport,
 ) -> Cow<'a, str> {
-    let mut current = Cow::Borrowed(input);
-
-    for prefix in SECRET_KEY_PREFIXES {
-        if let Some((redacted, count)) = redact_prefix_occurrences(current.as_ref(), prefix) {
-            let key_type = categorize_key_prefix(prefix);
-            report.body_patterns_redacted += count;
-            if !report.pattern_types.iter().any(|t| t == key_type) {
-                report.pattern_types.push(key_type.to_string());
-            }
-            current = Cow::Owned(redacted);
-        }
-    }
+    let mut current = redact_secret_prefixes(input, report);
 
     if rules.redact_card_numbers
         && let Cow::Owned(card_redacted) = redact_card_numbers(current.as_ref())
@@ -258,56 +279,71 @@ fn redact_string<'a>(
     current
 }
 
-fn redact_prefix_occurrences(input: &str, prefix: &str) -> Option<(String, usize)> {
-    let first = input.find(prefix)?;
-    let key_type = categorize_key_prefix(prefix);
-    let mut out = String::with_capacity(input.len());
+#[inline]
+fn is_secret_token_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=' | '~')
+}
+
+fn redact_secret_prefixes<'a>(input: &'a str, report: &mut RedactionReport) -> Cow<'a, str> {
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
     let mut cursor = 0usize;
-    let mut match_pos = first;
-    let mut count = 0usize;
+    let mut i = 0usize;
 
-    loop {
-        let after_prefix = match_pos + prefix.len();
-        let key_end = input[after_prefix..]
-            .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.')
-            .map_or(input.len(), |p| after_prefix + p);
-
-        out.push_str(&input[cursor..match_pos]);
-        out.push_str("[REDACTED:");
-        out.push_str(key_type);
-        out.push(']');
-        cursor = key_end;
-        count += 1;
-
-        match input[cursor..].find(prefix) {
-            Some(rel) => match_pos = cursor + rel,
-            None => break,
+    while i < bytes.len() {
+        let mut mask = SECRET_PREFIX_FIRST_BYTE_MASK[bytes[i] as usize];
+        if mask != 0 {
+            let rest = &bytes[i..];
+            let mut matched: Option<(usize, &'static str)> = None;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let (prefix, key_type) = SECRET_PREFIX_ENTRIES[idx];
+                if rest.starts_with(prefix.as_bytes()) {
+                    matched = Some((prefix.len(), key_type));
+                    break;
+                }
+            }
+            if let Some((prefix_len, key_type)) = matched {
+                let after_prefix = i + prefix_len;
+                let key_end = input[after_prefix..]
+                    .find(|c: char| !is_secret_token_char(c))
+                    .map_or(input.len(), |p| after_prefix + p);
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[cursor..i]);
+                buf.push_str("[REDACTED:");
+                buf.push_str(key_type);
+                buf.push(']');
+                report.body_patterns_redacted += 1;
+                if !report.pattern_types.iter().any(|t| t == key_type) {
+                    report.pattern_types.push(key_type.to_string());
+                }
+                cursor = key_end;
+                i = key_end;
+                continue;
+            }
         }
+        i += 1;
     }
 
-    out.push_str(&input[cursor..]);
-    Some((out, count))
-}
-
-fn categorize_key_prefix(prefix: &str) -> &'static str {
-    match prefix {
-        p if p.starts_with("sk_") || p.starts_with("rk_") => "stripe_key",
-        "whsec_" => "stripe_webhook_secret",
-        p if p.starts_with("gh") || p.starts_with("github_") => "github_token",
-        "sk-" => "openai_key",
-        p if p.starts_with("xox") => "slack_token",
-        "SG." => "sendgrid_key",
-        "key-" => "mailgun_key",
-        "Bearer " => "bearer_token",
-        _ => "api_key",
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
     }
 }
+
+const MIN_CARD_DIGITS: usize = 13;
+const MAX_CARD_DIGITS: usize = 19;
+const MAX_CONSECUTIVE_CARD_SEPARATORS: usize = 4;
 
 /// Redact sequences of 13-19 digits that pass the Luhn check.
 ///
-/// Handles both continuous digits and common separators (space, dash).
-/// Bounded to O(n) time by capping per-candidate lookahead to 19 digits
-/// and disallowing consecutive separators.
+/// Handles continuous digits, repeated space/dash separators, trailing CVV or
+/// expiry groups, and short numeric prefixes concatenated onto a card number
+/// while staying strictly O(n) on long numeric IDs.
 fn redact_card_numbers(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
     let mut out: Option<String> = None;
@@ -321,45 +357,72 @@ fn redact_card_numbers(input: &str) -> Cow<'_, str> {
         }
 
         let start = i;
-        let mut digits = [0u8; 19];
+        let mut token_end = start;
+        while token_end < bytes.len() && bytes[token_end].is_ascii_digit() {
+            token_end += 1;
+        }
+        if token_end - start > MAX_CARD_DIGITS {
+            i = token_end;
+            continue;
+        }
+
+        let mut digits = [0u8; MAX_CARD_DIGITS];
+        let mut ends = [0usize; MAX_CARD_DIGITS];
         let mut count = 0usize;
         let mut j = start;
-        let mut last_digit_end = start;
-        let mut prev_was_sep = false;
-        let mut too_long = false;
+        let mut sep_run = 0usize;
 
-        while j < bytes.len() {
+        while j < bytes.len() && count < MAX_CARD_DIGITS {
             let b = bytes[j];
             if b.is_ascii_digit() {
-                if count == digits.len() {
-                    too_long = true;
+                digits[count] = b - b'0';
+                ends[count] = j + 1;
+                count += 1;
+                sep_run = 0;
+                j += 1;
+            } else if b == b' ' || b == b'-' {
+                sep_run += 1;
+                if sep_run > MAX_CONSECUTIVE_CARD_SEPARATORS {
                     break;
                 }
-                digits[count] = b - b'0';
-                count += 1;
-                last_digit_end = j + 1;
-                prev_was_sep = false;
-                j += 1;
-            } else if (b == b' ' || b == b'-') && !prev_was_sep {
-                prev_was_sep = true;
                 j += 1;
             } else {
                 break;
             }
         }
 
-        if !too_long && count >= 13 && luhn_check_digits(&digits[..count]) {
-            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-            buf.push_str(&input[last_emitted..start]);
-            buf.push_str("[REDACTED:card_number]");
-            last_emitted = last_digit_end;
-            i = last_digit_end;
-        } else {
-            // Advance past the current contiguous digit token so candidates only
-            // begin at non-digit boundaries (prevents O(n^2) on long numeric runs).
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
+        let mut matched: Option<(usize, usize)> = None;
+        if count >= MIN_CARD_DIGITS {
+            for len in (MIN_CARD_DIGITS..=count).rev() {
+                let end = ends[len - 1];
+                let at_non_digit_boundary = end == bytes.len() || !bytes[end].is_ascii_digit();
+                if at_non_digit_boundary && luhn_check_digits(&digits[..len]) {
+                    matched = Some((start, end));
+                    break;
+                }
             }
+        }
+
+        if matched.is_none() {
+            let token_len = token_end - start;
+            if token_len > MIN_CARD_DIGITS {
+                for offset in 1..=(token_len - MIN_CARD_DIGITS) {
+                    if luhn_check_digits(&digits[offset..token_len]) {
+                        matched = Some((start + offset, token_end));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some((match_start, match_end)) = matched {
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[last_emitted..match_start]);
+            buf.push_str("[REDACTED:card_number]");
+            last_emitted = match_end;
+            i = match_end;
+        } else {
+            i = token_end;
         }
     }
 
@@ -848,5 +911,57 @@ mod tests {
         assert!(redacted.starts_with(&format!("id={long_id} order 1234 ")));
         assert!(redacted.ends_with("[REDACTED:card_number] ok"));
         assert!(!redacted.contains("4111 1111 1111 1111"));
+    }
+
+    #[test]
+    fn redact_card_numbers_covers_repeated_separators_prefix_embedded_and_trailing_cvv_or_expiry() {
+        for (label, input, raw_pan) in [
+            (
+                "double spaces",
+                r#"{"card":"4111  1111  1111  1111"}"#,
+                "4111  1111  1111  1111",
+            ),
+            (
+                "mixed space dash",
+                r#"{"card":"4111 - 1111 - 1111 - 1111"}"#,
+                "4111 - 1111 - 1111 - 1111",
+            ),
+            (
+                "prefix embedded",
+                r#"{"ref":"ref994111111111111111"}"#,
+                "4111111111111111",
+            ),
+            (
+                "trailing cvv",
+                r#"{"raw":"4111 1111 1111 1111 123"}"#,
+                "4111 1111 1111 1111",
+            ),
+            (
+                "trailing expiry",
+                r#"{"raw":"4111111111111111 12/26"}"#,
+                "4111111111111111",
+            ),
+        ] {
+            let redacted = redact_card_numbers(input);
+            assert!(
+                !redacted.contains(raw_pan) && redacted.contains("[REDACTED:card_number]"),
+                "card number leaked in case `{label}`: {redacted}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_body_scrubs_base64_bearer_token_tails() {
+        let mut export = make_export();
+        export.request_body = ExportBody::Utf8 {
+            data: r#"{"auth":"Bearer abc+def/ghi== next"}"#.to_string(),
+        };
+        let result = redact(&export, &default_rules());
+        match &result.export.request_body {
+            ExportBody::Utf8 { data } => {
+                assert_eq!(data, r#"{"auth":"[REDACTED:bearer_token] next"}"#);
+            }
+            _ => panic!("expected utf8 body"),
+        }
     }
 }

@@ -619,7 +619,10 @@ impl<'de> Deserialize<'de> for SuccessField {
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                while seq
+                    .next_element::<crate::json_stream::StrictIgnoredJson>()?
+                    .is_some()
+                {}
                 Ok(SuccessField::Other)
             }
 
@@ -628,7 +631,7 @@ impl<'de> Deserialize<'de> for SuccessField {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 while map
-                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .next_entry::<crate::json_stream::StrictIgnoredJson, crate::json_stream::StrictIgnoredJson>()?
                     .is_some()
                 {}
                 Ok(SuccessField::Other)
@@ -655,12 +658,12 @@ impl<'de> Deserialize<'de> for ReportObjectStatus {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut reported_failure = false;
-                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                    if key == "success" {
+                while let Some(key) = map.next_key::<crate::json_stream::BorrowedJsonKey<'de>>()? {
+                    if &*key == "success" {
                         let value: SuccessField = map.next_value()?;
                         reported_failure = matches!(value, SuccessField::Bool(false));
                     } else {
-                        let _: serde::de::IgnoredAny = map.next_value()?;
+                        let _: crate::json_stream::StrictIgnoredJson = map.next_value()?;
                     }
                 }
                 Ok(ReportObjectStatus { reported_failure })
@@ -685,12 +688,14 @@ fn tail_chars(text: &str, max_chars: usize) -> &str {
 /// is an error when the command reports failure. `lpm audit` exits 1 when it
 /// finds problems, which is its report, not a failure.
 fn result_of(tool: LocalTool, command: &str, output: &std::process::Output) -> CallToolResult {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let trimmed = stdout.trim();
-    let status_info = (output.stdout.len() < OUTPUT_LIMIT)
-        .then(|| serde_json::from_str::<ReportObjectStatus>(trimmed).ok())
+    let parsed = (output.stdout.len() < OUTPUT_LIMIT)
+        .then(|| {
+            let trimmed = std::str::from_utf8(&output.stdout).ok()?.trim();
+            let report = serde_json::from_str::<ReportObjectStatus>(trimmed).ok()?;
+            Some((trimmed, report))
+        })
         .flatten();
-    let Some(report) = status_info else {
+    let Some((trimmed, report)) = parsed else {
         let status = output
             .status
             .code()
@@ -1241,6 +1246,21 @@ mod tests {
         };
         let oversized_result = result_of(LocalTool::Audit, "lpm audit", &oversized);
         assert_eq!(oversized_result.is_error, Some(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn result_of_rejects_json_with_lone_surrogate_in_ignored_field() {
+        let invalid = result_of(
+            LocalTool::Install,
+            "lpm install",
+            &output(0, r#"{"success":true,"note":"\uD800"}"#, ""),
+        );
+        assert_eq!(
+            invalid.is_error,
+            Some(true),
+            "streaming JSON validation must reject lone UTF-16 surrogates in ignored fields"
+        );
     }
 
     #[test]
