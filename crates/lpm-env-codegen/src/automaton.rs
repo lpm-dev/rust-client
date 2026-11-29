@@ -1,23 +1,90 @@
 use crate::GenerateError;
 use regex_automata::nfa::thompson::{NFA, State, WhichCaptures};
-use serde::Serialize;
-use serde_json::json;
+use serde::ser::SerializeSeq as _;
+use serde::{Serialize, Serializer};
+use std::sync::OnceLock;
 
 const MAX_STATES: usize = 65_536;
 const MAX_EDGES: usize = 262_144;
 const MAX_PATTERN_BYTES: usize = 32_768;
 
+pub(crate) enum NfaState {
+    ByteRange(u8, u8, usize),
+    Transitions(Vec<(u8, u8, usize)>),
+    Look { tag: u32, next: usize },
+    Union(Vec<usize>),
+    BinaryUnion(usize, usize),
+    SingleUnion(usize),
+    Fail,
+    Match,
+}
+
+impl Serialize for NfaState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::ByteRange(start, end, next) => {
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element(&0u8)?;
+                seq.serialize_element(&[(*start, *end, *next)])?;
+                seq.end()
+            }
+            Self::Transitions(ranges) => {
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element(&0u8)?;
+                seq.serialize_element(ranges)?;
+                seq.end()
+            }
+            Self::Look { tag, next } => {
+                let mut seq = serializer.serialize_seq(Some(3))?;
+                seq.serialize_element(&1u8)?;
+                seq.serialize_element(tag)?;
+                seq.serialize_element(next)?;
+                seq.end()
+            }
+            Self::Union(alternates) => {
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element(&2u8)?;
+                seq.serialize_element(alternates)?;
+                seq.end()
+            }
+            Self::BinaryUnion(alt1, alt2) => {
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element(&2u8)?;
+                seq.serialize_element(&[*alt1, *alt2])?;
+                seq.end()
+            }
+            Self::SingleUnion(next) => {
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element(&2u8)?;
+                seq.serialize_element(&[*next])?;
+                seq.end()
+            }
+            Self::Fail => {
+                let mut seq = serializer.serialize_seq(Some(1))?;
+                seq.serialize_element(&3u8)?;
+                seq.end()
+            }
+            Self::Match => {
+                let mut seq = serializer.serialize_seq(Some(1))?;
+                seq.serialize_element(&4u8)?;
+                seq.end()
+            }
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct Program {
     start: usize,
-    states: Vec<serde_json::Value>,
+    states: Vec<NfaState>,
+    #[serde(skip)]
+    pub(crate) unicode: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Compiler {
     states: usize,
     edges: usize,
-    pub unicode: bool,
 }
 
 impl Compiler {
@@ -41,62 +108,64 @@ impl Compiler {
             return Err(GenerateError::Budget);
         }
         let mut states = Vec::with_capacity(nfa.states().len());
+        let mut program_unicode = false;
         for state in nfa.states() {
             let (value, edges) = match state {
                 State::ByteRange { trans } => (
-                    json!([0, [[trans.start, trans.end, trans.next.as_usize()]]]),
+                    NfaState::ByteRange(trans.start, trans.end, trans.next.as_usize()),
                     1,
                 ),
                 State::Sparse(sparse) => (
-                    json!([
-                        0,
+                    NfaState::Transitions(
                         sparse
                             .transitions
                             .iter()
                             .map(|t| (t.start, t.end, t.next.as_usize()))
-                            .collect::<Vec<_>>()
-                    ]),
+                            .collect(),
+                    ),
                     sparse.transitions.len(),
                 ),
                 State::Dense(dense) => {
-                    let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+                    let mut ranges: Vec<(u8, u8, usize)> = Vec::new();
                     for (byte, next) in dense.transitions.iter().enumerate() {
-                        if next.as_usize() == 0 {
+                        let next = next.as_usize();
+                        if next == 0 {
                             continue;
                         }
+                        let byte = byte as u8;
                         if let Some(last) = ranges.last_mut()
-                            && last.1 + 1 == byte
-                            && last.2 == next.as_usize()
+                            && usize::from(last.1) + 1 == usize::from(byte)
+                            && last.2 == next
                         {
                             last.1 = byte;
                         } else {
-                            ranges.push((byte, byte, next.as_usize()));
+                            ranges.push((byte, byte, next));
                         }
                     }
                     let edges = ranges.len();
-                    (json!([0, ranges]), edges)
+                    (NfaState::Transitions(ranges), edges)
                 }
                 State::Look { look, next } => {
                     let tag = (*look as u32).trailing_zeros();
-                    self.unicode |= matches!(tag, 8 | 9 | 12 | 13 | 16 | 17);
-                    (json!([1, tag, next.as_usize()]), 1)
+                    program_unicode |= matches!(tag, 8 | 9 | 12 | 13 | 16 | 17);
+                    (
+                        NfaState::Look {
+                            tag,
+                            next: next.as_usize(),
+                        },
+                        1,
+                    )
                 }
                 State::Union { alternates } => (
-                    json!([
-                        2,
-                        alternates
-                            .iter()
-                            .map(|id| id.as_usize())
-                            .collect::<Vec<_>>()
-                    ]),
+                    NfaState::Union(alternates.iter().map(|id| id.as_usize()).collect()),
                     alternates.len(),
                 ),
                 State::BinaryUnion { alt1, alt2 } => {
-                    (json!([2, [alt1.as_usize(), alt2.as_usize()]]), 2)
+                    (NfaState::BinaryUnion(alt1.as_usize(), alt2.as_usize()), 2)
                 }
-                State::Capture { next, .. } => (json!([2, [next.as_usize()]]), 1),
-                State::Fail => (json!([3]), 0),
-                State::Match { .. } => (json!([4]), 0),
+                State::Capture { next, .. } => (NfaState::SingleUnion(next.as_usize()), 1),
+                State::Fail => (NfaState::Fail, 0),
+                State::Match { .. } => (NfaState::Match, 0),
             };
             self.edges = self.edges.checked_add(edges).ok_or(GenerateError::Budget)?;
             if self.edges > MAX_EDGES {
@@ -107,20 +176,29 @@ impl Compiler {
         Ok(Program {
             start: nfa.start_unanchored().as_usize(),
             states,
+            unicode: program_unicode,
         })
     }
 }
 
-pub(crate) fn word_ranges() -> Result<Vec<(u32, u32)>, GenerateError> {
-    let hir = regex_syntax::Parser::new()
-        .parse(r"\w")
-        .map_err(|_| GenerateError::Pattern)?;
-    match hir.kind() {
-        regex_syntax::hir::HirKind::Class(regex_syntax::hir::Class::Unicode(class)) => Ok(class
-            .ranges()
-            .iter()
-            .map(|range| (range.start() as u32, range.end() as u32))
-            .collect()),
-        _ => Err(GenerateError::Pattern),
-    }
+pub(crate) fn word_ranges() -> Result<&'static [(u32, u32)], GenerateError> {
+    static WORD_RANGES: OnceLock<Option<Vec<(u32, u32)>>> = OnceLock::new();
+    WORD_RANGES
+        .get_or_init(|| {
+            let hir = regex_syntax::Parser::new().parse(r"\w").ok()?;
+            match hir.kind() {
+                regex_syntax::hir::HirKind::Class(regex_syntax::hir::Class::Unicode(class)) => {
+                    Some(
+                        class
+                            .ranges()
+                            .iter()
+                            .map(|range| (range.start() as u32, range.end() as u32))
+                            .collect(),
+                    )
+                }
+                _ => None,
+            }
+        })
+        .as_deref()
+        .ok_or(GenerateError::Pattern)
 }

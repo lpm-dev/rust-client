@@ -7,8 +7,9 @@ mod tests;
 use lpm_env::{EmptyPolicy, EnvSchema, EnvVarRule, EvalContext, RequiredWhen, VarFormat};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 pub const GENERATOR_VERSION: &str = "lpm-env-codegen-v1";
 pub const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -197,6 +198,13 @@ pub fn generate(schema: &EnvSchema, options: Options<'_>) -> Result<Generated, G
         return Err(GenerateError::Schema);
     }
     let identity = identity_checksum(&canonical)?;
+    let mut compiled_patterns: HashMap<&str, automaton::Program> = HashMap::new();
+    let mut compiler = automaton::Compiler::default();
+    for pattern in vars.values().filter_map(|rule| rule.pattern.as_deref()) {
+        if !compiled_patterns.contains_key(pattern) {
+            compiled_patterns.insert(pattern, compiler.compile(pattern)?);
+        }
+    }
     let mut files = BTreeMap::new();
     let mut total = 0usize;
     for client in [false, true] {
@@ -205,9 +213,10 @@ pub fn generate(schema: &EnvSchema, options: Options<'_>) -> Result<Generated, G
             .filter(|(_, rule)| !client || rule.client)
             .map(|(&key, &rule)| (key, rule))
             .collect::<BTreeMap<_, _>>();
-        let module = module(
+        let module = module_with_patterns(
             &selected,
             &groups,
+            &compiled_patterns,
             options,
             client,
             MAX_OUTPUT_BYTES - total,
@@ -290,9 +299,31 @@ fn selected_default<'a>(rule: &'a EnvVarRule, context: EvalContext<'_>) -> Optio
         .or(rule.default.as_deref())
 }
 
+#[cfg(test)]
 fn module(
     vars: &BTreeMap<&str, &EnvVarRule>,
     groups: &BTreeMap<&String, &lpm_env::VarGroup>,
+    options: Options<'_>,
+    client: bool,
+    limit: usize,
+) -> Result<Vec<u8>, GenerateError> {
+    if limit < include_bytes!("formats.js").len() + include_bytes!("runtime.js").len() {
+        return Err(GenerateError::Budget);
+    }
+    let mut compiled_patterns = HashMap::new();
+    let mut compiler = automaton::Compiler::default();
+    for pattern in vars.values().filter_map(|rule| rule.pattern.as_deref()) {
+        if !compiled_patterns.contains_key(pattern) {
+            compiled_patterns.insert(pattern, compiler.compile(pattern)?);
+        }
+    }
+    module_with_patterns(vars, groups, &compiled_patterns, options, client, limit)
+}
+
+fn module_with_patterns(
+    vars: &BTreeMap<&str, &EnvVarRule>,
+    groups: &BTreeMap<&String, &lpm_env::VarGroup>,
+    compiled_patterns: &HashMap<&str, automaton::Program>,
     options: Options<'_>,
     client: bool,
     limit: usize,
@@ -304,12 +335,14 @@ fn module(
         .values()
         .filter_map(|rule| rule.pattern.as_deref())
         .collect::<BTreeSet<_>>();
-    let mut compiler = automaton::Compiler::default();
     let mut programs = Vec::with_capacity(patterns.len());
-    let mut indices = BTreeMap::new();
+    let mut indices = HashMap::with_capacity(patterns.len());
+    let mut uses_unicode = false;
     for pattern in patterns {
+        let program = &compiled_patterns[pattern];
+        uses_unicode |= program.unicode;
         indices.insert(pattern, programs.len());
-        programs.push(compiler.compile(pattern)?);
+        programs.push(program);
     }
     let rules = vars
         .iter()
@@ -341,10 +374,10 @@ fn module(
         .filter(|(_, group)| group.vars.iter().all(|key| vars.contains_key(key.as_str())))
         .map(|(name, group)| (name.as_str(), *group))
         .collect::<Vec<_>>();
-    let word = if compiler.unicode {
+    let word: &[(u32, u32)] = if uses_unicode {
         automaton::word_ranges()?
     } else {
-        Vec::new()
+        &[]
     };
     let mut result = Output::new(32_768, limit);
     definition(&mut result, "rules", &rules)?;
@@ -356,9 +389,7 @@ fn module(
         .values()
         .any(|rule| rule.format == Some(VarFormat::Url))
     {
-        packed_ranges(&mut result, "bidiRanges", &bidi_ranges())?;
-        packed_ranges(&mut result, "joiningRanges", &joining_ranges())?;
-        packed_ranges(&mut result, "viramaRanges", &virama_ranges())?;
+        append(&mut result, url_range_tables())?;
         append(&mut result, include_bytes!("url.js"))?;
     }
     append(&mut result, include_bytes!("runtime.js"))?;
@@ -456,6 +487,22 @@ fn virama_ranges() -> Vec<(u32, u32, u8)> {
         .filter(|range| range.value != 0)
         .map(|range| (*range.range.start(), *range.range.end(), range.value))
         .collect()
+}
+
+fn url_range_tables() -> &'static [u8] {
+    static TABLES: OnceLock<Vec<u8>> = OnceLock::new();
+    TABLES
+        .get_or_init(|| {
+            let mut output = Output::new(16_384, MAX_OUTPUT_BYTES);
+            packed_ranges(&mut output, "bidiRanges", &bidi_ranges())
+                .expect("static bidi ranges fit output budget");
+            packed_ranges(&mut output, "joiningRanges", &joining_ranges())
+                .expect("static joining ranges fit output budget");
+            packed_ranges(&mut output, "viramaRanges", &virama_ranges())
+                .expect("static virama ranges fit output budget");
+            output.bytes
+        })
+        .as_slice()
 }
 
 fn packed_ranges(

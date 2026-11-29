@@ -629,28 +629,31 @@ impl<'a> EnvValidator<'a> {
                 None => None,
             };
 
-            let value_is_empty = env_vars.get(key).is_some_and(String::is_empty);
+            let value = env_vars.get(key).map(String::as_str);
+            let value_is_empty = value.is_some_and(str::is_empty);
             if value_is_empty && rule.empty == EmptyPolicy::Reject {
                 errors.push(validation_error(key, rule, ValidationErrorKind::Empty));
                 continue;
             }
-            let is_missing_or_empty = !env_vars.contains_key(key)
-                || (value_is_empty && rule.empty == EmptyPolicy::Missing);
-            let required = rule.required
-                || rule
-                    .required_in
-                    .iter()
-                    .any(|selector| selector.matches(context))
-                || rule
-                    .required_when
-                    .as_ref()
-                    .is_some_and(|condition| condition.matches(env_vars));
+            let is_missing_or_empty =
+                value.is_none() || (value_is_empty && rule.empty == EmptyPolicy::Missing);
+            let is_required = || {
+                rule.required
+                    || rule
+                        .required_in
+                        .iter()
+                        .any(|selector| selector.matches(context))
+                    || rule
+                        .required_when
+                        .as_ref()
+                        .is_some_and(|condition| condition.matches(env_vars))
+            };
             if is_missing_or_empty {
-                if required {
+                if is_required() {
                     errors.push(validation_error(key, rule, ValidationErrorKind::Missing));
                 }
-            } else if let Some(value) = env_vars.get(key) {
-                if value.is_empty() && required {
+            } else if let Some(value) = value {
+                if value.is_empty() && is_required() {
                     errors.push(validation_error(key, rule, ValidationErrorKind::Missing));
                     continue;
                 }
