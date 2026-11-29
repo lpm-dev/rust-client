@@ -94,7 +94,7 @@ fn pin(key: &VaultReadKey, values: &VaultValues) {
     });
 }
 
-fn vault_reads_are_fresh() -> bool {
+pub(crate) fn vault_reads_are_fresh() -> bool {
     FRESH_VAULT_READS.with(Cell::get) > 0
 }
 

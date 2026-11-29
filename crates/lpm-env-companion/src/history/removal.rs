@@ -28,7 +28,7 @@ use crate::history::read::{
 };
 use crate::history::values::Values;
 use crate::history::{RecordWrite, head_account, key_account, part_account, part_identity};
-use crate::keyring::{self, Approval, Digest, DigestKeys, KeyRecord, Random, RotationError};
+use crate::keyring::{self, Approval, Digest, DigestKeys, Random, RotationError};
 
 /// The value a person chose on an entry: a key's value before or after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -734,7 +734,7 @@ fn begin(
     approval: Approval,
     random: &mut impl Random,
 ) -> Result<Vec<RecordWrite>, RemovalError> {
-    let mut record = KeyRecord::decode(&opened.record.encode()).expect("a decoded record encodes");
+    let mut record = opened.record.clone();
     record
         .begin_rotation(approval, random)
         .map_err(|error| match error {
@@ -768,8 +768,7 @@ pub fn key_maintenance(opened: &Opened, access: Approval) -> KeyMaintenance {
     match (opened.record.approval_at_generation(), access) {
         (Approval::Automatic, Approval::Protected) => KeyMaintenance::Rotate,
         (Approval::Protected, Approval::Automatic) => {
-            let mut record =
-                KeyRecord::decode(&opened.record.encode()).expect("a decoded record encodes");
+            let mut record = opened.record.clone();
             record.set_approval_at_generation(Approval::Automatic);
             KeyMaintenance::Lower(RecordWrite {
                 account: key_account(&opened.vault_id),
@@ -798,7 +797,7 @@ pub fn rotate_part(
 ) -> Result<Option<RecordWrite>, RemovalError> {
     let (Some(pending), Some(plaintext)) = (
         opened.record.pending(),
-        plaintext_to_rotate(opened, part, sealed),
+        open_unrotated_part(opened, part, sealed),
     ) else {
         return Ok(None);
     };
@@ -842,11 +841,9 @@ fn scrubbed_part(
         .map_err(|error| RemovalError::Damaged(error.to_string()))
 }
 
-/// The plaintext of a part a running rotation still has to seal under the
-/// pending key: present, under another key, opening under the record and
-/// decoding. `None` for a part already rotated, absent, or unreadable under
-/// every key, which a rotation can't change.
-fn plaintext_to_rotate(
+/// Decrypts an unrotated part under the current record without decoding its
+/// CBOR body, so callers that need the decoded `Part` decode it only once.
+fn open_unrotated_part(
     opened: &Opened,
     part: u16,
     sealed: Option<&[u8]>,
@@ -857,12 +854,24 @@ fn plaintext_to_rotate(
         Ok((id, _)) if id != pending.id() => {}
         _ => return None,
     }
-    let plaintext = keyring::open(
+    keyring::open(
         &opened.record,
         &part_identity(&opened.vault_id, part),
         sealed,
     )
-    .ok()?;
+    .ok()
+}
+
+/// The plaintext of a part a running rotation still has to seal under the
+/// pending key: present, under another key, opening under the record and
+/// decoding. `None` for a part already rotated, absent, or unreadable under
+/// every key, which a rotation can't change.
+fn plaintext_to_rotate(
+    opened: &Opened,
+    part: u16,
+    sealed: Option<&[u8]>,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let plaintext = open_unrotated_part(opened, part, sealed)?;
     Part::decode(&plaintext).ok()?;
     Some(plaintext)
 }
@@ -883,7 +892,7 @@ pub fn finish_rotation<'p>(
     {
         return Err(RemovalError::PartNotRotated(*unrotated));
     }
-    let mut record = KeyRecord::decode(&opened.record.encode()).expect("a decoded record encodes");
+    let mut record = opened.record.clone();
     record
         .finish_rotation()
         .map_err(|_| RemovalError::Running)?;

@@ -260,7 +260,7 @@ pub fn decrypt_personal_payload(
     crypto_version: i32,
     encrypted_blob: &str,
     wrapped_key: &str,
-) -> Result<String, String> {
+) -> Result<Zeroizing<String>, String> {
     let context = PersonalKeyContext {
         registry_origin: &project.envelope.personal_registry_origin,
         principal_id: principal,
@@ -280,8 +280,8 @@ pub fn decrypt_personal_payload(
         vault_id,
         revision,
         crypto_version,
-    );
-    String::from_utf8(plaintext?).map_err(|_| "decrypted personal env data is not UTF-8".into())
+    )?;
+    crate::zeroizing_text(plaintext).map_err(|_| "decrypted personal env data is not UTF-8".into())
 }
 
 impl Drop for PersonalProjectKey {
@@ -451,7 +451,8 @@ mod tests {
                 &first_blob,
                 &first_wrapped
             )
-            .unwrap(),
+            .unwrap()
+            .as_str(),
             "first"
         );
         assert_eq!(
@@ -464,7 +465,8 @@ mod tests {
                 &second_blob,
                 &second_wrapped
             )
-            .unwrap(),
+            .unwrap()
+            .as_str(),
             "second"
         );
     }
@@ -505,7 +507,9 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            decrypt_personal_payload(&b, "user-a", "project-b", 7, 3, &blob, &wrapped).unwrap(),
+            decrypt_personal_payload(&b, "user-a", "project-b", 7, 3, &blob, &wrapped)
+                .unwrap()
+                .as_str(),
             "fixture"
         );
     }
@@ -561,7 +565,8 @@ mod tests {
         );
         assert_eq!(
             decrypt_personal_payload(&opened, "user-a", "project-a", 7, 3, &blob, &wrapped)
-                .unwrap(),
+                .unwrap()
+                .as_str(),
             "fixture"
         );
     }

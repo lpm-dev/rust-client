@@ -389,9 +389,14 @@ fn keep_open_lpm_home_ignored(
     home_display: &Path,
 ) -> Result<(), LpmHomeExposed> {
     let name = OsStr::new(PROJECT_STATE_IGNORE_FILE);
+    let existing_ignore = read_ignore_file(directory, name);
+    if let Ok(Some((existing, _))) = &existing_ignore
+        && keeps_lpm_home_out(existing)
+    {
+        return Ok(());
+    }
     let at_repository_root = directory.symlink_metadata(".git").is_ok();
-    let kept_out = match read_ignore_file(directory, name) {
-        Ok(Some((existing, _))) if keeps_lpm_home_out(&existing) => return Ok(()),
+    let kept_out = match existing_ignore {
         Ok(_) if at_repository_root => {
             Err(std::io::Error::other("it is the root of a git repository"))
         }

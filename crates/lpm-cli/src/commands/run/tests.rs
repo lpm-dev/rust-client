@@ -263,6 +263,11 @@ fn build_cache_context_returns_none_without_lpm_json() {
 
 #[test]
 fn a_task_s_keyed_reads_name_the_project_its_parsed_config_names_without_reading_lpm_json_again() {
+    let home = tempfile::tempdir().unwrap();
+    let _env = crate::test_env::ScopedEnv::set([
+        ("LPM_HOME", home.path().as_os_str().to_owned()),
+        ("LPM_FORCE_FILE_VAULT", std::ffi::OsString::from("1")),
+    ]);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("package.json"),

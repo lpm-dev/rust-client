@@ -687,14 +687,65 @@ pub unsafe extern "C" fn lpm_env_seal_box(
     .unwrap_or_else(|_| failure(3, "env.engine_panic"))
 }
 
+/// The 7 small-order Curve25519 u-coordinates in `[0, 2^255)` (on the curve
+/// and its quadratic twist, including non-canonical encodings `p` and `p + 1`).
+/// Because every clamped X25519 scalar is `8 * k` with `2^251 <= k < 2^252 < min(l, l')`,
+/// a recipient public key yields an all-zero shared secret if and only if its
+/// bit-255-masked encoding matches one of these 7 values.
+const LOW_ORDER_CURVE25519_POINTS: [[u8; crypto_box::KEY_SIZE]; 7] = [
+    [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ],
+    [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ],
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    [
+        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+];
+
 /// Whether X25519 with `key` gives a shared secret that depends on the other
 /// side's key. A small-order point gives all zeros for every clamped secret,
 /// so a box sealed to it would be readable by anyone, and libsodium refuses
 /// to open it.
 fn is_contributory(key: &[u8; crypto_box::KEY_SIZE]) -> bool {
-    x25519_dalek::EphemeralSecret::random()
-        .diffie_hellman(&x25519_dalek::PublicKey::from(*key))
-        .was_contributory()
+    let mut masked = *key;
+    masked[31] &= 0x7f;
+    let mut matched_low_order = false;
+    for point in &LOW_ORDER_CURVE25519_POINTS {
+        let mut diff = 0u8;
+        for (lhs, rhs) in masked.iter().zip(point.iter()) {
+            diff |= lhs ^ rhs;
+        }
+        matched_low_order |= diff == 0;
+    }
+    !matched_low_order
 }
 
 /// # Safety
@@ -714,14 +765,17 @@ pub unsafe extern "C" fn lpm_env_clear_output(result: *mut LPMEnvResult) {
     }
 }
 
-/// Frees an output buffer after zeroing it, since some outputs hold secrets.
+/// Wipes an output buffer explicitly before freeing it so secret release never
+/// depends solely on the global allocator configuration.
 ///
 /// # Safety
 /// `data` and `length` must be an unchanged boxed slice this ABI returned.
 unsafe fn wipe_output(data: *mut u8, length: usize) {
+    use zeroize::Zeroize as _;
     // SAFETY: Guaranteed by the caller.
-    let mut output = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(data, length)) };
-    zeroize::Zeroize::zeroize(&mut *output);
+    let mut boxed = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(data, length)) };
+    boxed.zeroize();
+    drop(boxed);
 }
 
 /// # Safety
@@ -1654,6 +1708,40 @@ mod tests {
             unsafe {
                 lpm_env_release(result);
             }
+        }
+    }
+
+    #[test]
+    fn contributory_check_matches_x25519_on_low_order_and_boundary_neighbors() {
+        let probe = x25519_dalek::StaticSecret::from([7u8; crypto_box::KEY_SIZE]);
+        for key in low_order_keys() {
+            assert!(!is_contributory(&key));
+            assert!(
+                !probe
+                    .diffie_hellman(&x25519_dalek::PublicKey::from(key))
+                    .was_contributory()
+            );
+            let mut neighbor = key;
+            neighbor[0] = neighbor[0].wrapping_add(2);
+            assert_eq!(
+                is_contributory(&neighbor),
+                probe
+                    .diffie_hellman(&x25519_dalek::PublicKey::from(neighbor))
+                    .was_contributory(),
+                "neighbor {} must agree with x25519",
+                hex::encode(neighbor)
+            );
+        }
+        for seed in 1u8..=16 {
+            let candidate = crypto_box::SecretKey::from([seed; crypto_box::KEY_SIZE])
+                .public_key()
+                .to_bytes();
+            assert!(is_contributory(&candidate));
+            assert!(
+                probe
+                    .diffie_hellman(&x25519_dalek::PublicKey::from(candidate))
+                    .was_contributory()
+            );
         }
     }
 }

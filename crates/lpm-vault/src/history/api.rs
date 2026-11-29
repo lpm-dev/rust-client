@@ -404,25 +404,23 @@ pub fn status(project_dir: &Path) -> Result<HistoryStatus, HistoryError> {
             oldest: None,
             unreadable_parts: 0,
         };
-        let history =
-            match with_history_store!(directory, |store| marker_history(store, &vault_id))? {
-                Err(error) => return Ok(Err(error)),
-                Ok(MarkerHistory::Off) => {
-                    return Ok(Ok(HistoryStatus {
+        with_history_store!(directory, |store| {
+            let history = match marker_history(store, &vault_id)? {
+                MarkerHistory::Off => {
+                    return Ok(HistoryStatus {
                         state: HistoryState::Off,
                         ..empty
-                    }));
+                    });
                 }
-                Ok(MarkerHistory::Removing | MarkerHistory::Unsupported { .. }) => {
-                    return Ok(Ok(paused(Paused::NewerVersion)));
+                MarkerHistory::Removing | MarkerHistory::Unsupported { .. } => {
+                    return Ok(paused(Paused::NewerVersion));
                 }
-                Ok(MarkerHistory::Both) => return Ok(Ok(paused(Paused::Damaged))),
-                Ok(history) => history,
+                MarkerHistory::Both => return Ok(paused(Paused::Damaged)),
+                history => history,
             };
-        // Only a project history records, or will, needs its values here.
-        let values = read_values(directory, &vault_id)?;
-        let too_many = too_many_values(&values_of(&values));
-        with_history_store!(directory, |store| {
+            // Only a project history records, or will, needs its values here.
+            let values = read_values(directory, &vault_id).map_err(HistoryError::Storage)?;
+            let too_many = too_many_values(&values_of(&values));
             match history {
                 MarkerHistory::Default | MarkerHistory::On if too_many => {
                     return Ok(paused(Paused::TooManyValues));

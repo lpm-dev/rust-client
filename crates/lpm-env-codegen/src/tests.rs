@@ -1239,3 +1239,23 @@ const {probeTables}=await import('./server.js');results.push(probeTables());
     });
     assert_eq!(actual[0], serde_json::json!(expected));
 }
+
+#[test]
+fn client_module_omits_unicode_word_ranges_when_only_server_patterns_need_them() {
+    let generated = generate(
+        &schema(json!({
+            "clientPrefixes": ["PUBLIC_"],
+            "vars": {
+                "SERVER_WORD": {"pattern": r"\b\w+\b"},
+                "PUBLIC_CODE": {"client": true, "pattern": "^[A-Z]{3}$"}
+            }
+        })),
+        options(),
+    )
+    .expect("generate modules");
+
+    let server_js = std::str::from_utf8(&generated.files["server.js"]).unwrap();
+    let client_js = std::str::from_utf8(&generated.files["client.js"]).unwrap();
+    assert!(!server_js.contains("const wordRanges = [];"));
+    assert!(client_js.contains("const wordRanges = [];"));
+}

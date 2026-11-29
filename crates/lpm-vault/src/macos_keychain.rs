@@ -956,7 +956,22 @@ impl SecurityFrameworkBackend {
         })
     }
 
-    fn write(service: &str, account: &str, value: &[u8]) -> Result<(), KeychainStorageError> {
+    fn write(
+        service: &str,
+        account: &str,
+        value: &[u8],
+        update_first: bool,
+    ) -> Result<(), KeychainStorageError> {
+        if update_first {
+            match Self::update(service, account, value) {
+                Ok(()) => return Ok(()),
+                Err(KeychainStorageError::Security {
+                    code: ERR_SEC_ITEM_NOT_FOUND,
+                    ..
+                }) => {}
+                Err(error) => return Err(error),
+            }
+        }
         match Self::add(service, account, value) {
             Ok(()) => Ok(()),
             Err(KeychainStorageError::DuplicateItem) => Self::update(service, account, value),
@@ -969,12 +984,26 @@ impl SecurityFrameworkBackend {
         account: &str,
         value: &[u8],
         access: CliAccess,
+        update_first: bool,
     ) -> Result<(), KeychainStorageError> {
         if access == CliAccess::Automatic {
-            return Self::write(service, account, value);
+            return Self::write(service, account, value, update_first);
         }
         let mut attributes = Self::access_pairs(access)?;
         attributes.extend(Self::attribute_pairs(Some(value)));
+        if update_first {
+            let update = CFDictionary::from_CFType_pairs(&attributes);
+            match with_run_approval(account, |context| {
+                Self::update_through(service, account, &update, context, "write approved env")
+            }) {
+                Ok(()) => return Ok(()),
+                Err(KeychainStorageError::Security {
+                    code: ERR_SEC_ITEM_NOT_FOUND,
+                    ..
+                }) => {}
+                Err(error) => return Err(error),
+            }
+        }
         let mut pairs = Self::identity_pairs(service, account);
         pairs.extend(attributes.iter().cloned());
         let add = CFDictionary::from_CFType_pairs(&pairs);
@@ -993,17 +1022,18 @@ impl SecurityFrameworkBackend {
 }
 
 /// Write `value` to `account` with the CLI approval `source` claims, then
-/// verify it reads back.
+/// verify it reads back, returning the applied CLI approval.
 pub(crate) fn write_bytes_with_access_from(
     service: &str,
     account: &str,
     value: &[u8],
     source: &str,
-) -> Result<(), String> {
+) -> Result<CliAccess, String> {
     let result = (|| {
         let access = SecurityFrameworkBackend::cli_access(service, source)?;
-        SecurityFrameworkBackend::write_with_access(service, account, value, access)?;
-        verify_stored(service, account, value)
+        SecurityFrameworkBackend::write_with_access(service, account, value, access, false)?;
+        verify_stored(service, account, value)?;
+        Ok::<CliAccess, KeychainStorageError>(access)
     })();
     result.map_err(|error| error.to_string())
 }
@@ -1016,7 +1046,20 @@ pub(crate) fn write_bytes_with_access(
     value: &[u8],
     access: CliAccess,
 ) -> Result<(), String> {
-    SecurityFrameworkBackend::write_with_access(service, account, value, access)
+    SecurityFrameworkBackend::write_with_access(service, account, value, access, false)
+        .and_then(|()| verify_stored(service, account, value))
+        .map_err(|error| error.to_string())
+}
+
+/// [`write_bytes_with_access`] trying `SecItemUpdate` first to avoid a failing
+/// `SecItemAdd` XPC round-trip when updating an existing Keychain item.
+pub(crate) fn write_bytes_with_access_update_first(
+    service: &str,
+    account: &str,
+    value: &[u8],
+    access: CliAccess,
+) -> Result<(), String> {
+    SecurityFrameworkBackend::write_with_access(service, account, value, access, true)
         .and_then(|()| verify_stored(service, account, value))
         .map_err(|error| error.to_string())
 }
@@ -1053,7 +1096,17 @@ pub(crate) fn claimed_access(
 }
 
 pub(crate) fn write_bytes(service: &str, account: &str, value: &[u8]) -> Result<(), String> {
-    SecurityFrameworkBackend::write(service, account, value)
+    SecurityFrameworkBackend::write(service, account, value, false)
+        .and_then(|()| verify_stored(service, account, value))
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn write_bytes_update_first(
+    service: &str,
+    account: &str,
+    value: &[u8],
+) -> Result<(), String> {
+    SecurityFrameworkBackend::write(service, account, value, true)
         .and_then(|()| verify_stored(service, account, value))
         .map_err(|error| error.to_string())
 }
@@ -1900,6 +1953,7 @@ mod tests {
             "values",
             b"synthetic-fixture",
             CliAccess::RequireApproval,
+            false,
         )
         .expect("add an item that needs approval");
         assert_eq!(
@@ -2039,6 +2093,7 @@ mod tests {
             "stage",
             b"synthetic-fixture",
             CliAccess::RequireApproval,
+            false,
         )
         .expect("stage must be protected at creation");
         assert!(matches!(
@@ -2069,6 +2124,7 @@ mod tests {
             "protected",
             b"synthetic-fixture",
             CliAccess::RequireApproval,
+            false,
         )
         .expect("protected item");
 

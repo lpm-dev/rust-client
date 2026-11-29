@@ -4,9 +4,10 @@
 use std::sync::Mutex;
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
+use chacha20poly1305::aead::inout::InOutBuf;
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::passphrase::Passphrase;
 
@@ -193,12 +194,14 @@ pub(crate) fn open(file: &[u8], passphrase: &Passphrase) -> Result<Plaintext, Co
     let (ciphertext, tag) = file[HEADER_LEN..]
         .split_last_chunk::<TAG_LEN>()
         .expect("a decoded header leaves room for the tag");
-    let mut plaintext = Zeroizing::new(ciphertext.to_vec());
+    let mut plaintext = Zeroizing::new(vec![0_u8; ciphertext.len()]);
+    let buffer = InOutBuf::new(ciphertext, plaintext.as_mut_slice())
+        .expect("plaintext buffer matches ciphertext length");
     cipher(&key)
         .decrypt_inout_detached(
             <&XNonce>::from(&header.nonce),
             &file[..HEADER_LEN],
-            plaintext.as_mut_slice().into(),
+            buffer,
             <&Tag>::from(tag),
         )
         .map_err(|_| ContainerError::WrongPassphrase)?;
@@ -227,6 +230,50 @@ fn cipher(key: &[u8; 32]) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new_from_slice(key).expect("keys are 32 bytes")
 }
 
+struct ZeroizingBlockBuffer {
+    ptr: std::ptr::NonNull<Block>,
+    len: usize,
+    layout: std::alloc::Layout,
+}
+
+impl ZeroizingBlockBuffer {
+    fn new_zeroed(count: usize) -> Result<Self, ContainerError> {
+        use std::alloc::{GlobalAlloc as _, System};
+        if count == 0 {
+            return Err(ContainerError::OutOfMemory);
+        }
+        let layout =
+            std::alloc::Layout::array::<Block>(count).map_err(|_| ContainerError::OutOfMemory)?;
+        // SAFETY: `count > 0` and `size_of::<Block>() == 1024 > 0`, so `layout.size() > 0`.
+        // Allocate directly through `System` so `Drop`'s explicit zeroize is the
+        // sole wipe even when a caller installs `WipingAllocator` as the global allocator.
+        let raw = unsafe { System.alloc_zeroed(layout) }.cast::<Block>();
+        let ptr = std::ptr::NonNull::new(raw).ok_or(ContainerError::OutOfMemory)?;
+        Ok(Self {
+            ptr,
+            len: count,
+            layout,
+        })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [Block] {
+        // SAFETY: `ptr` points to `len` zero-initialized `Block`s (`Block` is `[u64; 128]`,
+        // where all-zero bits are identical to `Block::default()`), exclusively owned by `self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for ZeroizingBlockBuffer {
+    fn drop(&mut self) {
+        use std::alloc::{GlobalAlloc as _, System};
+        for block in self.as_mut_slice() {
+            block.zeroize();
+        }
+        // SAFETY: `ptr` was allocated via `System` with `self.layout`.
+        unsafe { System.dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout) };
+    }
+}
+
 fn derive_key(
     passphrase: &Passphrase,
     salt: &[u8; SALT_LEN],
@@ -239,11 +286,7 @@ fn derive_key(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Argon2 leaves its working memory as it was, and the last blocks lead
     // straight to the key, so the memory is owned here and wiped on drop.
-    let mut memory = Zeroizing::new(Vec::new());
-    memory
-        .try_reserve_exact(params.block_count())
-        .map_err(|_| ContainerError::OutOfMemory)?;
-    memory.resize(params.block_count(), Block::default());
+    let mut memory = ZeroizingBlockBuffer::new_zeroed(params.block_count())?;
     let mut key = Zeroizing::new([0_u8; 32]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into_with_memory(

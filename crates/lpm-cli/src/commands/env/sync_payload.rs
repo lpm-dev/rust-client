@@ -230,12 +230,13 @@ fn verify_fresh_vault_id(
 
 pub(super) fn build_sync_payload(
     environments: HashMap<String, HashMap<String, String>>,
-) -> Result<String, LpmError> {
+) -> Result<zeroize::Zeroizing<String>, LpmError> {
     #[derive(serde::Serialize)]
     struct SyncPayload {
         environments: HashMap<String, HashMap<String, String>>,
     }
     serde_json::to_string(&SyncPayload { environments })
+        .map(zeroize::Zeroizing::new)
         .map_err(|error| LpmError::Env(format!("failed to serialize: {error}")))
 }
 

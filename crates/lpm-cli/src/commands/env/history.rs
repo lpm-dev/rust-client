@@ -761,7 +761,8 @@ fn print_timeline(timeline: &Timeline, project_dir: &std::path::Path, reveal: bo
     for (row, columns) in timeline.rows.iter().zip(&columns) {
         match row {
             TimelineRow::Entry(info) => {
-                let this_day = day(info.time);
+                let entry_time = local_time(info.time);
+                let this_day = day_of(entry_time);
                 if current_day.as_ref() != Some(&this_day) {
                     println!();
                     println!("{this_day}");
@@ -770,9 +771,10 @@ fn print_timeline(timeline: &Timeline, project_dir: &std::path::Path, reveal: bo
                 let Some((description, environments)) = columns else {
                     continue;
                 };
+                let entry_clock = clock_of(entry_time);
                 let mut line = format!(
                     "  {}  {}  {:<description_width$}  {:<environments_width$}  {}",
-                    clock(info.time),
+                    entry_clock,
                     hex::encode(&info.id[..4]),
                     description,
                     environments,
@@ -780,7 +782,7 @@ fn print_timeline(timeline: &Timeline, project_dir: &std::path::Path, reveal: bo
                 );
                 line.truncate(line.trim_end().len());
                 if let (Some(since), Action::Outside) = (info.since, info.action) {
-                    line.push_str(&format!("   ({} to {})", clock(since), clock(info.time)));
+                    line.push_str(&format!("   ({} to {})", clock(since), entry_clock));
                 }
                 println!("{line}");
                 if let Some(values) = timeline.values.get(&info.id) {

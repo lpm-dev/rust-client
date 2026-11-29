@@ -513,17 +513,20 @@ async fn push_raw_inner(
             .as_deref()
             .ok_or("personal cloud env principal is unavailable")?;
         let fetched;
+        let mut opened_project_key: Option<personal_crypto::PersonalProjectKey> = None;
         let remote = if base_revision.is_some() && !recreate_missing {
             let pulled = match pulled.filter(|pulled| Some(pulled.version) == base_revision) {
                 Some(pulled) => pulled,
                 None => {
-                    fetched = pull_raw_bound_to_principal(
+                    let (pulled_vault, opened) = pull_raw_authenticated_with_key(
                         registry_url,
                         auth_token,
                         vault_id,
                         Some(principal_id),
                     )
                     .await?;
+                    fetched = pulled_vault;
+                    opened_project_key = opened;
                     &fetched
                 }
             };
@@ -547,12 +550,20 @@ async fn push_raw_inner(
         let origin = personal_crypto::registry_origin(registry_url)?;
         let prior_envelope = remote.and_then(|pulled| pulled.key_envelope.as_ref());
         let project = if let Some(envelope) = prior_envelope.filter(|_| !rotate_project_key) {
-            personal_crypto::open_project_key(envelope, registry_url, principal_id, vault_id)?
+            match opened_project_key.take() {
+                Some(project) if &project.envelope == envelope => project,
+                _ => personal_crypto::open_project_key(
+                    envelope,
+                    registry_url,
+                    principal_id,
+                    vault_id,
+                )?,
+            }
         } else {
-            let prior_version = prior_envelope.map_or(
-                personal_crypto::project_key_floor(registry_url, principal_id, vault_id)?,
-                |envelope| envelope.project_key_version,
-            );
+            let prior_version = match prior_envelope {
+                Some(envelope) => envelope.project_key_version,
+                None => personal_crypto::project_key_floor(registry_url, principal_id, vault_id)?,
+            };
             let project_key_version = prior_version
                 .checked_add(1)
                 .ok_or("personal env project key version overflow")?;
@@ -717,7 +728,7 @@ pub async fn pull_bound_to_principal(
 #[derive(Debug)]
 pub struct PulledPersonalVault {
     pub key_envelope: Option<PersonalKeyEnvelope>,
-    pub raw_json: String,
+    pub raw_json: zeroize::Zeroizing<String>,
     pub version: i32,
     pub principal_id: String,
 }
@@ -727,7 +738,7 @@ pub async fn pull_raw(
     registry_url: &str,
     auth_token: &str,
     vault_id: &str,
-) -> Result<(String, i32), SyncError> {
+) -> Result<(zeroize::Zeroizing<String>, i32), SyncError> {
     let pulled = pull_raw_bound(registry_url, auth_token, vault_id).await?;
     Ok((pulled.raw_json, pulled.version))
 }
@@ -756,7 +767,7 @@ pub async fn pull_raw_for_rotation(
     registry_url: &str,
     auth_token: &str,
     vault_id: &str,
-) -> Result<(String, i32), SyncError> {
+) -> Result<(zeroize::Zeroizing<String>, i32), SyncError> {
     let pulled = pull_raw_for_rotation_bound(registry_url, auth_token, vault_id).await?;
     Ok((pulled.raw_json, pulled.version))
 }
@@ -784,6 +795,23 @@ async fn pull_raw_authenticated(
     vault_id: &str,
     expected_principal_id: Option<&str>,
 ) -> Result<PulledPersonalVault, SyncError> {
+    pull_raw_authenticated_with_key(registry_url, auth_token, vault_id, expected_principal_id)
+        .await
+        .map(|(pulled, _)| pulled)
+}
+
+async fn pull_raw_authenticated_with_key(
+    registry_url: &str,
+    auth_token: &str,
+    vault_id: &str,
+    expected_principal_id: Option<&str>,
+) -> Result<
+    (
+        PulledPersonalVault,
+        Option<personal_crypto::PersonalProjectKey>,
+    ),
+    SyncError,
+> {
     let client = sync_http_client()?;
     let url = format!(
         "{registry_url}/api/vaults/{}/sync",
@@ -832,7 +860,7 @@ async fn pull_raw_authenticated(
         &principal_id,
         vault_id,
     )?;
-    let result = if let Some(envelope) = &key_envelope {
+    let (raw_json, opened_key) = if let Some(envelope) = &key_envelope {
         let project =
             personal_crypto::open_project_key(envelope, registry_url, &principal_id, vault_id)?;
         let plaintext = personal_crypto::decrypt_personal_payload(
@@ -845,24 +873,28 @@ async fn pull_raw_authenticated(
             &wrapped_key,
         )?;
         personal_crypto::remember_key_version(envelope, &principal_id, vault_id)?;
-        plaintext
+        (plaintext, Some(project))
     } else {
-        crypto::decrypt_vault_from_sync(
+        let plaintext = crypto::decrypt_vault_from_sync(
             &encrypted_blob,
             &wrapped_key,
             &principal_id,
             vault_id,
             version,
             crypto_version,
-        )?
+        )?;
+        (zeroize::Zeroizing::new(plaintext), None)
     };
 
-    Ok(PulledPersonalVault {
-        key_envelope,
-        raw_json: result,
-        version,
-        principal_id,
-    })
+    Ok((
+        PulledPersonalVault {
+            key_envelope,
+            raw_json,
+            version,
+            principal_id,
+        },
+        opened_key,
+    ))
 }
 
 /// Pull secrets for a specific environment from the cloud vault.

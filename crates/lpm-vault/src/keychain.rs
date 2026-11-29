@@ -309,14 +309,34 @@ pub(crate) trait ProjectStorage {
         Ok(())
     }
 
-    /// Write with the approval `source` claims.
+    /// Write an item expected to already exist, trying update-first on
+    /// backends where add-then-update costs an extra IPC round-trip.
+    fn write_existing_verified(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
+        self.write_verified(account, value)
+    }
+
+    /// Write with the approval `source` claims, returning the applied CLI
+    /// approval when the backend resolved it.
     fn write_verified_with_access_from(
         &mut self,
         account: &str,
         value: &[u8],
         _source: &str,
+    ) -> Result<Option<CliAccess>, String> {
+        self.write_verified(account, value).map(|()| None)
+    }
+
+    /// Write an item expected to already exist with the approval `source`
+    /// claims (or `known_access` already resolved while staging `source`).
+    fn write_existing_verified_with_access_from(
+        &mut self,
+        account: &str,
+        value: &[u8],
+        source: &str,
+        _known_access: Option<CliAccess>,
     ) -> Result<(), String> {
-        self.write_verified(account, value)
+        self.write_verified_with_access_from(account, value, source)
+            .map(|_| ())
     }
 
     /// Write with `access` when the item is created.
@@ -507,15 +527,39 @@ impl<S: ProjectStorage> ProjectStorage for ListedStorage<'_, S> {
         written
     }
 
+    fn write_existing_verified(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
+        let written = self.storage.write_existing_verified(account, value);
+        self.wrote(account, &written);
+        written
+    }
+
     fn write_verified_with_access_from(
         &mut self,
         account: &str,
         value: &[u8],
         source: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<CliAccess>, String> {
         let written = self
             .storage
             .write_verified_with_access_from(account, value, source);
+        let status = written.as_ref().map(|_| ()).map_err(Clone::clone);
+        self.wrote(account, &status);
+        written
+    }
+
+    fn write_existing_verified_with_access_from(
+        &mut self,
+        account: &str,
+        value: &[u8],
+        source: &str,
+        known_access: Option<CliAccess>,
+    ) -> Result<(), String> {
+        let written = self.storage.write_existing_verified_with_access_from(
+            account,
+            value,
+            source,
+            known_access,
+        );
         self.wrote(account, &written);
         written
     }
@@ -569,16 +613,44 @@ impl ProjectStorage for KeychainProjectStorage {
         crate::macos_keychain::write_bytes(&service(), account, value)
     }
 
+    fn write_existing_verified(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
+        crate::macos_keychain::write_bytes_update_first(&service(), account, value)
+    }
+
     fn write_verified_with_access_from(
         &mut self,
         account: &str,
         value: &[u8],
         source: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<CliAccess>, String> {
         if !carries_values_access(account) && !carries_values_access(source) {
-            return crate::macos_keychain::write_bytes(&service(), account, value);
+            crate::macos_keychain::write_bytes(&service(), account, value)?;
+            return Ok(Some(CliAccess::Automatic));
         }
         crate::macos_keychain::write_bytes_with_access_from(&service(), account, value, source)
+            .map(Some)
+    }
+
+    fn write_existing_verified_with_access_from(
+        &mut self,
+        account: &str,
+        value: &[u8],
+        source: &str,
+        known_access: Option<CliAccess>,
+    ) -> Result<(), String> {
+        if !carries_values_access(account) && !carries_values_access(source) {
+            return crate::macos_keychain::write_bytes_update_first(&service(), account, value);
+        }
+        if let Some(access) = known_access {
+            return crate::macos_keychain::write_bytes_with_access_update_first(
+                &service(),
+                account,
+                value,
+                access,
+            );
+        }
+        crate::macos_keychain::write_bytes_with_access_from(&service(), account, value, source)
+            .map(|_| ())
     }
 
     fn write_verified_with_access(
@@ -709,10 +781,11 @@ fn apply_project_transaction_after_recovery(
     };
     let mut commit_was_verified = false;
     let result = (|| {
-        write_journal(storage, &journal)?;
+        write_journal(storage, &journal, false)?;
         let mut values_access = HashMap::new();
+        let mut staged_accesses = Vec::with_capacity(journal.operations.len());
         for (mutation, operation) in mutations.iter().zip(&journal.operations) {
-            if let Some(value) = mutation.value() {
+            let staged_access = if let Some(value) = mutation.value() {
                 let staged_account = operation
                     .staged_account
                     .as_deref()
@@ -724,14 +797,17 @@ fn apply_project_transaction_after_recovery(
                     value,
                     &mutations,
                     &mut values_access,
-                )?;
-            }
+                )?
+            } else {
+                None
+            };
+            staged_accesses.push(staged_access);
         }
 
         journal.state = TransactionState::Committed;
-        write_journal(storage, &journal)?;
+        write_journal(storage, &journal, true)?;
         commit_was_verified = true;
-        roll_forward_prepared_project_transaction(storage, &journal, &mutations)
+        roll_forward_prepared_project_transaction(storage, &journal, &mutations, &staged_accesses)
     })();
 
     if let Err(error) = result {
@@ -781,7 +857,7 @@ fn stage_write(
     value: &[u8],
     mutations: &[ProjectStorageMutation],
     values_access: &mut HashMap<String, CliAccess>,
-) -> Result<(), String> {
+) -> Result<Option<CliAccess>, String> {
     let companion = CompanionAccount::parse(target);
     let verified_for = match companion.as_ref() {
         Some(parsed) if follows_values(parsed) => Some(parsed.vault_id().to_owned()),
@@ -806,9 +882,10 @@ fn stage_write(
                 access
             }
         };
-        return crate::macos_keychain::prompting_as(target, || {
+        crate::macos_keychain::prompting_as(target, || {
             storage.write_verified_with_access(stage, value, access)
-        });
+        })?;
+        return Ok(Some(access));
     }
     crate::macos_keychain::prompting_as(target, || {
         storage.write_verified_with_access_from(stage, value, target)
@@ -945,13 +1022,18 @@ fn recover_project_transaction(
 fn write_journal(
     storage: &mut impl ProjectStorage,
     journal: &TransactionJournal,
+    update_first: bool,
 ) -> Result<(), String> {
     let encoded = serde_json::to_vec(journal)
         .map_err(|error| format!("failed to serialize vault transaction marker: {error}"))?;
     if encoded.len() > MAX_TRANSACTION_MARKER_BYTES {
         return Err("vault transaction marker exceeds its size limit".to_owned());
     }
-    write_verified(storage, TRANSACTION_MARKER_ACCOUNT, &encoded)
+    if update_first {
+        storage.write_existing_verified(TRANSACTION_MARKER_ACCOUNT, &encoded)
+    } else {
+        write_verified(storage, TRANSACTION_MARKER_ACCOUNT, &encoded)
+    }
 }
 
 fn validate_transaction_journal(journal: &TransactionJournal) -> Result<(), String> {
@@ -1006,23 +1088,32 @@ fn roll_forward_prepared_project_transaction(
     storage: &mut impl ProjectStorage,
     journal: &TransactionJournal,
     mutations: &[ProjectStorageMutation],
+    staged_accesses: &[Option<CliAccess>],
 ) -> Result<(), String> {
-    if journal.operations.len() != mutations.len() {
+    if journal.operations.len() != mutations.len()
+        || journal.operations.len() != staged_accesses.len()
+    {
         return Err("vault transaction mutation set changed after preparation".to_owned());
     }
-    for (operation, mutation) in journal.operations.iter().zip(mutations) {
+    for ((operation, mutation), &known_access) in journal
+        .operations
+        .iter()
+        .zip(mutations)
+        .zip(staged_accesses)
+    {
         if operation.target_account != mutation.account() {
             return Err("vault transaction mutation target changed after preparation".to_owned());
         }
         match (operation.action.as_str(), mutation.value()) {
             ("write", Some(value)) => {
-                storage.write_verified_with_access_from(
+                storage.write_existing_verified_with_access_from(
                     &operation.target_account,
                     value,
                     operation
                         .staged_account
                         .as_deref()
                         .ok_or_else(|| "vault transaction stage is missing".to_owned())?,
+                    known_access,
                 )?;
             }
             ("delete", None) => {
@@ -1939,7 +2030,7 @@ fn save_validated_vault_data_with_storage_after_recovery(
             return apply_project_transaction_after_recovery(storage, mutations);
         }
         storage
-            .read(&vault_id)?
+            .claimed_access(&vault_id)?
             .ok_or_else(|| format!("indexed vault payload {vault_id} is missing"))?;
         metadata.record.environment_summaries = payload.environment_summaries().to_vec();
         let metadata_data = serde_json::to_string(&metadata.record)
@@ -3183,7 +3274,7 @@ mod tests {
             account: &str,
             value: &[u8],
             source: &str,
-        ) -> Result<(), String> {
+        ) -> Result<Option<CliAccess>, String> {
             if self.rejected_access_sources.contains(source) {
                 return Err("env access approval was cancelled".to_owned());
             }
@@ -3201,7 +3292,7 @@ mod tests {
                     self.protected.insert(account.to_owned());
                 }
             }
-            self.write_verified(account, value)
+            self.write_verified(account, value).map(|()| None)
         }
 
         fn write_verified_with_access(

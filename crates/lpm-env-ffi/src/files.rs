@@ -27,9 +27,9 @@ unsafe fn absolute_path(bytes: *const u8, length: usize) -> Option<PathBuf> {
 }
 
 fn json(output: &impl Serialize) -> LPMEnvResult {
-    match serde_json::to_vec(output) {
+    match lpm_env_source::bounded_json(output, crate::OUTPUT_LIMIT) {
         Ok(bytes) => result(0, bytes, None),
-        Err(_) => failure(3, "env.engine_internal"),
+        Err(_) => failure(4, "env.output_budget"),
     }
 }
 
@@ -44,14 +44,17 @@ fn refusal(code: &'static str, message: String, detail: Option<Detail>) -> LPMEn
         #[serde(flatten, skip_serializing_if = "Option::is_none")]
         detail: Option<Detail>,
     }
-    match serde_json::to_vec(&Refusal {
-        abi_version: ABI_VERSION,
-        code,
-        message,
-        detail,
-    }) {
+    match lpm_env_source::bounded_json(
+        &Refusal {
+            abi_version: ABI_VERSION,
+            code,
+            message,
+            detail,
+        },
+        crate::OUTPUT_LIMIT,
+    ) {
         Ok(bytes) => result(5, bytes, None),
-        Err(_) => failure(3, "env.engine_internal"),
+        Err(_) => failure(4, "env.output_budget"),
     }
 }
 
