@@ -16,20 +16,145 @@ pub(super) struct IncrementalDeltaKey {
     pub(super) optional_roots: Vec<String>,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct WorkspaceRouteClientKey {
+    client_identity: [u8; 32],
+    route_key: lpm_registry::WorkspaceResolutionKey,
+    eager_tls_origins: Vec<lpm_registry::OriginKey>,
+}
+
+type SharedRouteClientSlot = Arc<std::sync::Mutex<Option<lpm_registry::RegistryClient>>>;
+
+#[derive(Default)]
+struct PartitionedWorkspaceCaches {
+    fact_caches:
+        std::sync::Mutex<HashMap<lpm_registry::WorkspaceResolutionKey, lpm_resolver::SharedCache>>,
+    metadata_concurrency: std::sync::Mutex<
+        HashMap<lpm_registry::WorkspaceResolutionKey, lpm_resolver::SharedMetadataConcurrency>,
+    >,
+    route_clients: std::sync::Mutex<HashMap<WorkspaceRouteClientKey, SharedRouteClientSlot>>,
+}
+
+impl PartitionedWorkspaceCaches {
+    fn fact_cache_for(
+        &self,
+        route_key: &lpm_registry::WorkspaceResolutionKey,
+    ) -> lpm_resolver::SharedCache {
+        let mut map = self
+            .fact_caches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            map.entry(route_key.clone())
+                .or_insert_with(|| Arc::new(dashmap::DashMap::new())),
+        )
+    }
+
+    fn metadata_concurrency_for(
+        &self,
+        route_key: &lpm_registry::WorkspaceResolutionKey,
+        requested_fanout: usize,
+    ) -> Option<lpm_resolver::SharedMetadataConcurrency> {
+        let requested_fanout = requested_fanout.max(1);
+        let mut map = self
+            .metadata_concurrency
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let concurrency = map
+            .entry(route_key.clone())
+            .or_insert_with(|| lpm_resolver::SharedMetadataConcurrency::new(requested_fanout));
+        (concurrency.limit() == requested_fanout).then(|| concurrency.clone())
+    }
+
+    fn shared_route_client_for(
+        &self,
+        client: &lpm_registry::RegistryClient,
+        route_key: lpm_registry::WorkspaceResolutionKey,
+        tls: &lpm_registry::TlsOverrides,
+        eager_origins: &[lpm_registry::OriginKey],
+    ) -> Result<lpm_registry::RegistryClient, LpmError> {
+        let mut eager_tls_origins: Vec<lpm_registry::OriginKey> = eager_origins
+            .iter()
+            .filter(|origin| {
+                tls.per_origin
+                    .get(*origin)
+                    .is_some_and(|overrides| !overrides.is_empty())
+            })
+            .cloned()
+            .collect();
+        eager_tls_origins.sort_unstable_by(|left, right| {
+            left.host_lower
+                .cmp(&right.host_lower)
+                .then_with(|| left.port.cmp(&right.port))
+        });
+        eager_tls_origins.dedup();
+        let key = WorkspaceRouteClientKey {
+            client_identity: client.transport_cache_identity(),
+            route_key,
+            eager_tls_origins,
+        };
+        let slot = {
+            let mut map = self
+                .route_clients
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(std::sync::Mutex::new(None))),
+            )
+        };
+        {
+            let guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.as_ref() {
+                return Ok(existing.clone_with_config());
+            }
+        }
+        let build_or_reuse = || -> Result<lpm_registry::RegistryClient, LpmError> {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.as_ref() {
+                return Ok(existing.clone_with_config());
+            }
+            let mut built = client
+                .clone_with_config()
+                .with_tls_overrides_for(tls, eager_origins)?;
+            if client.has_metadata_memory_cache() {
+                built = built.clone_with_metadata_memory_cache();
+            }
+            *guard = Some(built.clone_with_config());
+            Ok(built)
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(build_or_reuse)
+            }
+            _ => build_or_reuse(),
+        }
+    }
+}
+
 pub(super) struct WorkspaceResolutionCoordinator {
     resolution_permits: Arc<Semaphore>,
     reserved_root_permit: std::sync::Mutex<Option<OwnedSemaphorePermit>>,
     release_age_reference_unix: i64,
     target_count: usize,
     materialized: Box<[TargetCompletion]>,
-    fetch_overlap_hub: OnceLock<Arc<super::fetch_overlap::WorkspaceFetchOverlapHub>>,
-    resolver_fact_cache: lpm_resolver::SharedCache,
-    resolver_metadata_concurrency: OnceLock<lpm_resolver::SharedMetadataConcurrency>,
+    fetch_overlap_hubs: std::sync::Mutex<
+        HashMap<
+            lpm_registry::WorkspaceResolutionKey,
+            Arc<super::fetch_overlap::WorkspaceFetchOverlapHub>,
+        >,
+    >,
+    caches: PartitionedWorkspaceCaches,
     delta_resolve_flight: super::workspace_materialization::SingleFlight<
         IncrementalDeltaKey,
         Arc<lpm_resolver::ResolveResult>,
         (),
     >,
+    firewall_live_verdicts: Arc<super::firewall::WorkspaceFirewallVerdictCache>,
     root_index: Option<usize>,
     root_provider_state: RootProviderState,
     union: Option<WorkspaceUnionState>,
@@ -58,10 +183,12 @@ impl WorkspaceResolutionCoordinator {
             materialized: (0..target_count)
                 .map(|_| TargetCompletion::default())
                 .collect(),
-            fetch_overlap_hub: OnceLock::new(),
-            resolver_fact_cache: Arc::new(dashmap::DashMap::new()),
-            resolver_metadata_concurrency: OnceLock::new(),
+            fetch_overlap_hubs: std::sync::Mutex::new(HashMap::new()),
+            caches: PartitionedWorkspaceCaches::default(),
             delta_resolve_flight: super::workspace_materialization::SingleFlight::default(),
+            firewall_live_verdicts: Arc::new(
+                super::firewall::WorkspaceFirewallVerdictCache::default(),
+            ),
             root_index: None,
             root_provider_state: RootProviderState::new(),
             union: None,
@@ -127,12 +254,27 @@ impl WorkspaceResolutionCoordinator {
         })
     }
 
-    fn fetch_overlap_hub(&self) -> Arc<super::fetch_overlap::WorkspaceFetchOverlapHub> {
-        Arc::clone(self.fetch_overlap_hub.get_or_init(|| {
+    fn fetch_overlap_hub_for_key(
+        &self,
+        route_key: lpm_registry::WorkspaceResolutionKey,
+    ) -> Arc<super::fetch_overlap::WorkspaceFetchOverlapHub> {
+        let mut hubs = self
+            .fetch_overlap_hubs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(hubs.entry(route_key).or_insert_with(|| {
             Arc::new(super::fetch_overlap::WorkspaceFetchOverlapHub::new(
                 super::max_concurrent_downloads(),
             ))
         }))
+    }
+
+    #[cfg(test)]
+    fn fetch_overlap_hub(&self) -> Arc<super::fetch_overlap::WorkspaceFetchOverlapHub> {
+        let default_key = lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct)
+            .workspace_resolution_key()
+            .expect("default route table always has a workspace resolution key");
+        self.fetch_overlap_hub_for_key(default_key)
     }
 
     fn publish_root_providers(&self, snapshot: RootProviderSnapshot) {
@@ -169,7 +311,11 @@ impl WorkspaceResolutionCoordinator {
 
     #[cfg(test)]
     fn fetch_overlap_hub_initialized(&self) -> bool {
-        self.fetch_overlap_hub.get().is_some()
+        !self
+            .fetch_overlap_hubs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
     }
 }
 
@@ -288,8 +434,7 @@ impl RootProviderState {
 
 pub(super) struct WorkspaceRootProviderCoordinator {
     state: RootProviderState,
-    resolver_fact_cache: lpm_resolver::SharedCache,
-    resolver_metadata_concurrency: OnceLock<lpm_resolver::SharedMetadataConcurrency>,
+    caches: PartitionedWorkspaceCaches,
     release_age_reference_unix: i64,
 }
 
@@ -302,8 +447,7 @@ impl WorkspaceRootProviderCoordinator {
     pub(super) fn new_at_unix(release_age_reference_unix: i64) -> Self {
         Self {
             state: RootProviderState::new(),
-            resolver_fact_cache: Arc::new(dashmap::DashMap::new()),
-            resolver_metadata_concurrency: OnceLock::new(),
+            caches: PartitionedWorkspaceCaches::default(),
             release_age_reference_unix,
         }
     }
@@ -521,63 +665,87 @@ pub(super) fn release_age_reference_unix() -> Option<i64> {
         .ok()
 }
 
-pub(super) fn fetch_overlap_hub() -> Option<Arc<super::fetch_overlap::WorkspaceFetchOverlapHub>> {
+pub(super) fn fetch_overlap_hub_for_route(
+    route_table: &lpm_registry::RouteTable,
+) -> Option<Arc<super::fetch_overlap::WorkspaceFetchOverlapHub>> {
+    let route_key = route_table.workspace_resolution_key()?;
     ACTIVE_TASK
-        .try_with(|task| task.coordinator.fetch_overlap_hub())
+        .try_with(|task| task.coordinator.fetch_overlap_hub_for_key(route_key))
+        .ok()
+}
+
+pub(super) fn shared_route_client_for(
+    client: &lpm_registry::RegistryClient,
+    route_key: lpm_registry::WorkspaceResolutionKey,
+    tls: &lpm_registry::TlsOverrides,
+    eager_origins: &[lpm_registry::OriginKey],
+) -> Result<lpm_registry::RegistryClient, LpmError> {
+    if let Ok(result) = ACTIVE_TASK.try_with(|task| {
+        task.coordinator.caches.shared_route_client_for(
+            client,
+            route_key.clone(),
+            tls,
+            eager_origins,
+        )
+    }) {
+        return result;
+    }
+    if let Ok(result) = ACTIVE_ROOT_PROVIDER_TASK.try_with(|task| {
+        task.coordinator
+            .caches
+            .shared_route_client_for(client, route_key, tls, eager_origins)
+    }) {
+        return result;
+    }
+    client
+        .clone_with_config()
+        .with_tls_overrides_for(tls, eager_origins)
+}
+
+pub(super) fn firewall_live_verdicts() -> Option<Arc<super::firewall::WorkspaceFirewallVerdictCache>>
+{
+    ACTIVE_TASK
+        .try_with(|task| Arc::clone(&task.coordinator.firewall_live_verdicts))
         .ok()
 }
 
 pub(super) fn resolver_fact_cache_for_importer(
     route_table: &lpm_registry::RouteTable,
 ) -> Option<lpm_resolver::SharedCache> {
-    if !matches!(route_table.mode(), lpm_registry::RouteMode::Direct)
-        || !route_table.supports_workspace_fetch_sharing()
-    {
+    if !matches!(route_table.mode(), lpm_registry::RouteMode::Direct) {
         return None;
     }
+    let route_key = route_table.workspace_resolution_key()?;
 
     ACTIVE_TASK
-        .try_with(|task| Arc::clone(&task.coordinator.resolver_fact_cache))
+        .try_with(|task| task.coordinator.caches.fact_cache_for(&route_key))
         .or_else(|_| {
             ACTIVE_ROOT_PROVIDER_TASK
-                .try_with(|task| Arc::clone(&task.coordinator.resolver_fact_cache))
+                .try_with(|task| task.coordinator.caches.fact_cache_for(&route_key))
         })
         .ok()
-}
-
-fn metadata_concurrency_with_limit(
-    shared: &OnceLock<lpm_resolver::SharedMetadataConcurrency>,
-    requested_fanout: usize,
-) -> Option<lpm_resolver::SharedMetadataConcurrency> {
-    let requested_fanout = requested_fanout.max(1);
-    let concurrency =
-        shared.get_or_init(|| lpm_resolver::SharedMetadataConcurrency::new(requested_fanout));
-    (concurrency.limit() == requested_fanout).then(|| concurrency.clone())
 }
 
 pub(super) fn resolver_metadata_concurrency_for_importer(
     route_table: &lpm_registry::RouteTable,
     requested_fanout: usize,
 ) -> Option<lpm_resolver::SharedMetadataConcurrency> {
-    if !matches!(route_table.mode(), lpm_registry::RouteMode::Direct)
-        || !route_table.supports_workspace_fetch_sharing()
-    {
+    if !matches!(route_table.mode(), lpm_registry::RouteMode::Direct) {
         return None;
     }
+    let route_key = route_table.workspace_resolution_key()?;
 
     ACTIVE_TASK
         .try_with(|task| {
-            metadata_concurrency_with_limit(
-                &task.coordinator.resolver_metadata_concurrency,
-                requested_fanout,
-            )
+            task.coordinator
+                .caches
+                .metadata_concurrency_for(&route_key, requested_fanout)
         })
         .or_else(|_| {
             ACTIVE_ROOT_PROVIDER_TASK.try_with(|task| {
-                metadata_concurrency_with_limit(
-                    &task.coordinator.resolver_metadata_concurrency,
-                    requested_fanout,
-                )
+                task.coordinator
+                    .caches
+                    .metadata_concurrency_for(&route_key, requested_fanout)
             })
         })
         .ok()
@@ -669,7 +837,7 @@ async fn resolve_submitted_workspace_unions(coordinator: &WorkspaceResolutionCoo
         union.ready.notify_waiters();
         return;
     };
-    let mut groups = Vec::<Vec<usize>>::new();
+    let mut groups = Vec::<(Option<lpm_registry::WorkspaceResolutionKey>, Vec<usize>)>::new();
     let mut group_positions =
         HashMap::<WorkspaceUnionGroupKey, usize>::with_capacity(requests.len());
     for (index, request) in requests.iter().enumerate() {
@@ -679,7 +847,7 @@ async fn resolve_submitted_workspace_unions(coordinator: &WorkspaceResolutionCoo
                 reason = "route-key-unavailable",
                 "workspace union resolution retained isolated importer"
             );
-            groups.push(vec![index]);
+            groups.push((None, vec![index]));
             continue;
         };
         let key = WorkspaceUnionGroupKey {
@@ -688,20 +856,20 @@ async fn resolve_submitted_workspace_unions(coordinator: &WorkspaceResolutionCoo
             auto_install_peers: request.auto_install_peers,
             include_optional_dependencies: request.include_optional_dependencies,
             npm_fanout: request.npm_fanout,
-            route: route_key,
+            route: route_key.clone(),
         };
         if let Some(position) = group_positions.get(&key).copied() {
-            groups[position].push(index);
+            groups[position].1.push(index);
         } else {
             group_positions.insert(key, groups.len());
-            groups.push(vec![index]);
+            groups.push((Some(route_key), vec![index]));
         }
     }
 
     let mut results = (0..requests.len())
         .map(|_| Some(WorkspaceUnionResult::Isolated(None)))
         .collect::<Vec<_>>();
-    for indices in groups {
+    for (route_key, indices) in groups {
         if indices.len() < 2 {
             if let Some(importer_index) = indices.first().copied() {
                 tracing::debug!(
@@ -712,6 +880,9 @@ async fn resolve_submitted_workspace_unions(coordinator: &WorkspaceResolutionCoo
             }
             continue;
         }
+        let Some(route_key) = route_key else {
+            continue;
+        };
         let roots = indices
             .iter()
             .map(|index| requests[*index].root_dependencies.clone())
@@ -726,12 +897,12 @@ async fn resolve_submitted_workspace_unions(coordinator: &WorkspaceResolutionCoo
             .then(|| requests[indices[0]].selected_package_tx.clone())
             .flatten();
         let first = &mut requests[indices[0]];
-        let metadata_concurrency = metadata_concurrency_with_limit(
-            &coordinator.resolver_metadata_concurrency,
-            first.npm_fanout,
-        );
+        let fact_cache = coordinator.caches.fact_cache_for(&route_key);
+        let metadata_concurrency = coordinator
+            .caches
+            .metadata_concurrency_for(&route_key, first.npm_fanout);
         // The union resolver already deduplicates compact ManifestCore facts
-        // through shared_cache + resolver_fact_cache; disable the command-wide
+        // through shared_cache + partitioned fact_cache; disable the command-wide
         // full-packument memory cache during union resolve so 1,400+ full
         // packuments aren't deep-cloned into resident memory.
         let union_client = Arc::new(
@@ -752,7 +923,7 @@ async fn resolve_submitted_workspace_unions(coordinator: &WorkspaceResolutionCoo
                 first.include_optional_dependencies,
                 policies,
                 union_selected_tx,
-                Some(Arc::clone(&coordinator.resolver_fact_cache)),
+                Some(fact_cache),
                 metadata_concurrency,
             )
             .await;
@@ -1943,6 +2114,16 @@ mod tests {
             .expect("valid route table")
     }
 
+    fn unshareable_tls_route_table() -> lpm_registry::RouteTable {
+        let npmrc = lpm_registry::NpmrcConfig::parse(
+            "//registry.internal/:cafile=relative/missing-ca.pem\n",
+            "test",
+            &|_| None,
+        );
+        lpm_registry::RouteTable::new(lpm_registry::RouteMode::Direct, npmrc)
+            .expect("valid route table")
+    }
+
     async fn workspace_union_results_for_routes(
         first_route: lpm_registry::RouteTable,
         second_route: lpm_registry::RouteTable,
@@ -2704,6 +2885,22 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn workspace_union_projects_importers_with_matching_tls_and_isolates_distinct_tls() {
+        let tls_route = tls_customized_route_table();
+        let (first, second) =
+            workspace_union_results_for_routes(tls_route.clone(), tls_route.clone()).await;
+        assert!(first.is_some());
+        assert!(second.is_some());
+
+        let default_route =
+            lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let (isolated_first, isolated_second) =
+            workspace_union_results_for_routes(tls_route, default_route).await;
+        assert!(isolated_first.is_none());
+        assert!(isolated_second.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn workspace_union_logs_when_route_key_is_unavailable() {
         let output = TraceBuffer::default();
         let subscriber = tracing_subscriber::fmt()
@@ -2714,7 +2911,7 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(output.clone())
             .finish();
-        let route_table = tls_customized_route_table();
+        let route_table = unshareable_tls_route_table();
         let (first, second) = workspace_union_results_for_routes(route_table.clone(), route_table)
             .with_subscriber(subscriber)
             .await;
@@ -2943,22 +3140,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn custom_route_workspace_importers_have_no_shared_base_fact_cache() {
+    async fn matching_custom_route_workspace_importers_share_partitioned_fact_cache_and_isolate_distinct_routes()
+     {
         fn no_env(_name: &str) -> Option<String> {
             None
         }
 
-        let npmrc = lpm_registry::NpmrcConfig::parse(
-            "registry=https://registry.example.test\n",
+        let npmrc_a = lpm_registry::NpmrcConfig::parse(
+            "registry=https://registry-a.example.test\n",
             "test",
             &no_env,
         );
-        let route_table =
-            lpm_registry::RouteTable::new(lpm_registry::RouteMode::Direct, npmrc).unwrap();
-        let (first, second) = fact_caches_for_resolution_importers(route_table).await;
+        let route_a =
+            lpm_registry::RouteTable::new(lpm_registry::RouteMode::Direct, npmrc_a).unwrap();
+        let npmrc_b = lpm_registry::NpmrcConfig::parse(
+            "registry=https://registry-b.example.test\n",
+            "test",
+            &no_env,
+        );
+        let route_b =
+            lpm_registry::RouteTable::new(lpm_registry::RouteMode::Direct, npmrc_b).unwrap();
 
-        assert!(first.is_none());
-        assert!(second.is_none());
+        let coordinator = Arc::new(WorkspaceResolutionCoordinator::new(3, 3));
+        let (a1, a2, b1) = scope(Arc::clone(&coordinator), 0, async {
+            let a1 = resolver_fact_cache_for_importer(&route_a).expect("shared custom cache");
+            let a2 = resolver_fact_cache_for_importer(&route_a).expect("shared custom cache");
+            let b1 = resolver_fact_cache_for_importer(&route_b).expect("distinct custom cache");
+            Ok::<_, ()>((a1, a2, b1))
+        })
+        .await
+        .unwrap();
+
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b1));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2971,22 +3185,42 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn custom_route_workspace_importers_have_no_shared_metadata_permit_pool() {
+    async fn matching_custom_route_workspace_importers_share_partitioned_metadata_permit_pool_and_isolate_distinct_routes()
+     {
         fn no_env(_name: &str) -> Option<String> {
             None
         }
 
-        let npmrc = lpm_registry::NpmrcConfig::parse(
-            "registry=https://registry.example.test\n",
+        let npmrc_a = lpm_registry::NpmrcConfig::parse(
+            "registry=https://registry-a.example.test\n",
             "test",
             &no_env,
         );
-        let route_table =
-            lpm_registry::RouteTable::new(lpm_registry::RouteMode::Direct, npmrc).unwrap();
-        let (first, second) = metadata_concurrency_for_resolution_importers(route_table, 16).await;
+        let route_a =
+            lpm_registry::RouteTable::new(lpm_registry::RouteMode::Direct, npmrc_a).unwrap();
+        let npmrc_b = lpm_registry::NpmrcConfig::parse(
+            "registry=https://registry-b.example.test\n",
+            "test",
+            &no_env,
+        );
+        let route_b =
+            lpm_registry::RouteTable::new(lpm_registry::RouteMode::Direct, npmrc_b).unwrap();
 
-        assert!(first.is_none());
-        assert!(second.is_none());
+        let coordinator = Arc::new(WorkspaceResolutionCoordinator::new(3, 3));
+        let (a1, a2, b1) = scope(Arc::clone(&coordinator), 0, async {
+            let a1 = resolver_metadata_concurrency_for_importer(&route_a, 16)
+                .expect("shared custom permit pool");
+            let a2 = resolver_metadata_concurrency_for_importer(&route_a, 16)
+                .expect("shared custom permit pool");
+            let b1 = resolver_metadata_concurrency_for_importer(&route_b, 16)
+                .expect("distinct custom permit pool");
+            Ok::<_, ()>((a1, a2, b1))
+        })
+        .await
+        .unwrap();
+
+        assert!(a1.shares_pool_with(&a2));
+        assert!(!a1.shares_pool_with(&b1));
     }
 
     #[tokio::test(flavor = "current_thread")]

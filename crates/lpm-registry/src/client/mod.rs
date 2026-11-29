@@ -87,7 +87,8 @@ pub use self::url_gate::{
 
 use self::auth::{
     RequestDestination, apply_npmrc_auth, apply_npmrc_auth_to_destination,
-    bearer_principal_fingerprint, cert_pem_fingerprint, principal_fingerprint,
+    apply_npmrc_auth_to_request, bearer_principal_fingerprint, cert_pem_fingerprint,
+    principal_fingerprint,
 };
 use self::body::{
     MAX_METADATA_BYTES, MAX_VERSION_METADATA_BYTES, elapsed_millis,
@@ -95,9 +96,9 @@ use self::body::{
     read_capped_error_text,
 };
 use self::cache::{CachedResolution, MetadataCacheDirective};
-use self::http::{
-    CONNECT_TIMEOUT, HttpClientSet, READ_TIMEOUT, build_per_origin_http_client, request_lane_count,
-};
+use self::http::{CONNECT_TIMEOUT, READ_TIMEOUT, build_per_origin_http_client};
+#[cfg(test)]
+use self::http::{HttpClientSet, request_lane_count};
 use self::projection::{ProjectionFacts, ProjectionSource};
 #[cfg(test)]
 use self::state::CacheContent;

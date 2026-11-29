@@ -282,7 +282,7 @@ fn http_clients_eager_hit_overrides_default() {
     // `for_url_no_build` returns `&reqwest::Client` (the .client
     // field of CachedClient), so pierce CachedClient on the rhs.
     assert!(
-        std::ptr::eq(picked, &client.http.eager.get(&origin).unwrap().client),
+        std::ptr::eq(picked, client.http.eager.get(&origin).unwrap().general()),
         "eager origin must dispatch to its registered client"
     );
     assert!(
@@ -382,13 +382,15 @@ async fn manual_redirect_dispatch_reselects_the_client_for_each_origin() {
             )]))
             .build()
             .expect("manual redirect client");
-        CachedClient {
-            client: reqwest::Client::new(),
-            policy_metadata_lanes: std::sync::Arc::from([reqwest::Client::new()]),
-            request_lanes: std::sync::Arc::from([manual_redirect_client.clone()]),
-            transfer_client: manual_redirect_client,
-            identity_fp: None,
-        }
+        CachedClient::from_eager(
+            HttpClientSet {
+                client: reqwest::Client::new(),
+                policy_metadata_lanes: std::sync::Arc::from([reqwest::Client::new()]),
+                request_lanes: std::sync::Arc::from([manual_redirect_client.clone()]),
+                transfer_client: manual_redirect_client,
+            },
+            None,
+        )
     }
 
     let target = MockServer::start().await;
@@ -464,13 +466,15 @@ async fn retry_transport_reselects_origin_specific_clients_across_redirects() {
             .default_headers(headers)
             .build()
             .expect("manual client");
-        CachedClient {
-            client: automatic.clone(),
-            policy_metadata_lanes: std::sync::Arc::from([automatic]),
-            request_lanes: std::sync::Arc::from([manual.clone()]),
-            transfer_client: manual,
-            identity_fp: None,
-        }
+        CachedClient::from_eager(
+            HttpClientSet {
+                client: automatic.clone(),
+                policy_metadata_lanes: std::sync::Arc::from([automatic]),
+                request_lanes: std::sync::Arc::from([manual.clone()]),
+                transfer_client: manual,
+            },
+            None,
+        )
     }
 
     let target = MockServer::start().await;
@@ -563,7 +567,7 @@ fn http_clients_eager_portless_scope_excludes_explicit_non_default_ports() {
     let picked_8443 = client
         .http
         .for_url_no_build("https://host.internal:8443/bar");
-    let stored = &client.http.eager.get(&key_no_port).unwrap().client;
+    let stored = client.http.eager.get(&key_no_port).unwrap().general();
     assert!(std::ptr::eq(picked_443, stored));
     assert!(std::ptr::eq(picked_8443, client.http.default.general()));
 }
@@ -1501,4 +1505,55 @@ async fn registry_requests_rotate_across_request_lane_connections() {
 
     assert_eq!(connections.load(Ordering::SeqCst), lanes);
     assert_eq!(request_lane_count(Some("h1-pool")), 1);
+}
+
+#[tokio::test]
+async fn tls_override_client_set_builds_only_requested_pools_and_skips_general_on_tarball() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let pem = rcgen_pem();
+    let tls = TlsOverrides {
+        extra_roots: vec![TaggedRoot {
+            pem_bytes: pem.into(),
+            source: "test:.npmrc".into(),
+            line: 1,
+        }],
+        ..TlsOverrides::default()
+    };
+    let client = RegistryClient::new()
+        .with_tls_overrides(&tls)
+        .expect("valid cafile overrides");
+    assert_eq!(
+        client.http.default.built_pool_count(),
+        0,
+        "cafile TLS overrides must validate roots eagerly without building any reqwest::Client up front"
+    );
+    assert!(!client.http.default.is_general_built());
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/pkg/-/pkg-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"tarball-bytes".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = client.with_npm_registry_url(server.uri());
+    let route_table = crate::route::RouteTable::from_mode_only(crate::route::RouteMode::Direct);
+    let tarball_url = format!("{}/pkg/-/pkg-1.0.0.tgz", server.uri());
+    let response = client
+        .download_tarball_streaming_routed(&route_table, "pkg", &tarball_url)
+        .await
+        .expect("routed tarball download");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), b"tarball-bytes");
+    assert!(
+        !client.http.default.is_general_built(),
+        "routed tarball downloads must not construct the unused ClientPool::General client"
+    );
+    assert_eq!(
+        client.http.default.built_pool_count(),
+        1,
+        "only the single manual-redirect lane used by the request should be built"
+    );
 }

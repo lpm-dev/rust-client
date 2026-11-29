@@ -1934,7 +1934,7 @@ fn client_with_read_timeout(server_uri: &str, read_timeout: Duration) -> Registr
     let mut client = RegistryClient::new()
         .with_base_url(server_uri)
         .with_token("publish-token");
-    client.http = HttpClients::from_default_client_set(
+    client.http = HttpClients::from_default_cached_client(CachedClient::from_lazy(
         RegistryClient::build_http_client_set_with_tls_and_identity(
             CONNECT_TIMEOUT,
             read_timeout,
@@ -1942,7 +1942,8 @@ fn client_with_read_timeout(server_uri: &str, read_timeout: Duration) -> Registr
             None,
         )
         .unwrap(),
-    );
+        None,
+    ));
     client
 }
 

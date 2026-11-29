@@ -48,7 +48,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-const PROVENANCE_BATCH_CONCURRENCY: usize = 8;
+const PROVENANCE_BATCH_CONCURRENCY: usize = 16;
 
 pub(crate) type ProvenanceArtifactKey = (String, String, Option<String>);
 
@@ -808,13 +808,19 @@ pub(crate) async fn fetch_provenance_evidence(
     // is bounded small and intentionally not split out (see
     // [`ProvenanceTimings`] doc).
     let cache_start = Instant::now();
-    if let Some(cached) = read_cache(
-        cache_root,
-        url_policy.registry_source(),
-        name,
-        version,
-        &expectation,
-    )? {
+    let cached = {
+        let cache_root = cache_root.to_path_buf();
+        let registry_source = url_policy.registry_source().clone();
+        let name = name.to_string();
+        let version = version.to_string();
+        let expectation = expectation.clone();
+        tokio::task::spawn_blocking(move || {
+            read_cache(&cache_root, &registry_source, &name, &version, &expectation)
+        })
+        .await
+        .map_err(|error| LpmError::Io(std::io::Error::other(error)))??
+    };
+    if let Some(cached) = cached {
         if let Some(t) = timings {
             t.cache_hit_ns
                 .fetch_add(cache_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -856,13 +862,19 @@ pub(crate) async fn fetch_provenance_evidence(
     // are logged but not propagated: the snapshot is already
     // computed and usable; future invalidation is at worst one
     // extra fetch.
-    if let Err(e) = write_cache(
-        cache_root,
-        url_policy.registry_source(),
-        name,
-        version,
-        &buf,
-    ) {
+    let cache_write_result = {
+        let cache_root = cache_root.to_path_buf();
+        let registry_source = url_policy.registry_source().clone();
+        let name = name.to_string();
+        let version = version.to_string();
+        tokio::task::spawn_blocking(move || {
+            write_cache(&cache_root, &registry_source, &name, &version, &buf)
+        })
+        .await
+        .map_err(|error| LpmError::Io(std::io::Error::other(error)))
+        .and_then(|res| res)
+    };
+    if let Err(e) = cache_write_result {
         tracing::warn!(
             "provenance cache write failed for {name}@{version}: {e}; \
              continuing with fresh snapshot"
@@ -1245,7 +1257,11 @@ pub async fn fetch_unverified_snapshot(
             return ProvenanceStatus::VerificationRejected { reason };
         }
     };
-    match parse_sigstore_bundle(&buf) {
+    let parsed = tokio::task::spawn_blocking(move || parse_sigstore_bundle(&buf))
+        .await
+        .map_err(|_| ())
+        .and_then(|res| res);
+    match parsed {
         Ok(snap) => {
             tracing::warn!(
                 target = "lpm::provenance",

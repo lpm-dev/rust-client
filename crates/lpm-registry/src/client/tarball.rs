@@ -259,11 +259,23 @@ impl RegistryClient {
         auth: Option<&crate::npmrc::RegistryAuth>,
         max_compressed_size: u64,
     ) -> Result<DownloadedTarball, LpmError> {
-        self.check_tarball_url_scheme(url)?;
+        let destination = self.parse_and_check_tarball_destination(url)?;
+        self.download_tarball_to_file_with_auth_destination(&destination, auth, max_compressed_size)
+            .await
+    }
+
+    async fn download_tarball_to_file_with_auth_destination(
+        &self,
+        destination: &RequestDestination,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+        max_compressed_size: u64,
+    ) -> Result<DownloadedTarball, LpmError> {
         self.spool_with_body_retry(max_compressed_size, || async move {
-            let req = self.http.for_url(url).await?.get(url);
-            let req = apply_npmrc_auth(req, url, auth)?;
-            self.send_with_retry_with_npmrc_auth(req, auth).await
+            let mut request =
+                reqwest::Request::new(reqwest::Method::GET, destination.as_url().clone());
+            apply_npmrc_auth_to_request(&mut request, destination, auth)?;
+            self.send_request_with_retry_and_npmrc_auth(request, None, auth)
+                .await
         })
         .await
     }
@@ -306,10 +318,21 @@ impl RegistryClient {
         url: &str,
         auth: Option<&crate::npmrc::RegistryAuth>,
     ) -> Result<reqwest::Response, LpmError> {
-        self.check_tarball_url_scheme(url)?;
-        let req = self.http.for_url(url).await?.get(url);
-        let req = apply_npmrc_auth(req, url, auth)?;
-        let response = self.send_with_retry_with_npmrc_auth(req, auth).await?;
+        let destination = self.parse_and_check_tarball_destination(url)?;
+        self.download_tarball_streaming_with_auth_destination(&destination, auth)
+            .await
+    }
+
+    async fn download_tarball_streaming_with_auth_destination(
+        &self,
+        destination: &RequestDestination,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+    ) -> Result<reqwest::Response, LpmError> {
+        let mut request = reqwest::Request::new(reqwest::Method::GET, destination.as_url().clone());
+        apply_npmrc_auth_to_request(&mut request, destination, auth)?;
+        let response = self
+            .send_request_with_retry_and_npmrc_auth(request, None, auth)
+            .await?;
 
         if let Some(content_length) = response.content_length()
             && content_length > MAX_COMPRESSED_TARBALL_SIZE
@@ -490,35 +513,36 @@ impl RegistryClient {
         Ok(response)
     }
 
-    fn custom_route_tarball_auth<'a>(
+    fn custom_route_tarball_auth_parsed<'a>(
         target_base_url: &str,
         route_auth: Option<&'a crate::npmrc::RegistryAuth>,
-        tarball_url: &str,
+        candidate: &reqwest::Url,
     ) -> Option<&'a crate::npmrc::RegistryAuth> {
         let auth = route_auth?;
-        let candidate = reqwest::Url::parse(tarball_url).ok()?;
         let registry = reqwest::Url::parse(target_base_url).ok()?;
-        if !crate::route::registry_serves_tarball(&candidate, &registry) {
+        if !crate::route::registry_serves_tarball(candidate, &registry) {
             return None;
         }
-        auth.matches_destination(&candidate).then_some(auth)
+        auth.matches_destination(candidate).then_some(auth)
     }
 
-    fn npm_direct_tarball_auth<'a>(
+    fn npm_direct_tarball_auth_parsed<'a>(
         &self,
         route_table: &'a crate::route::RouteTable,
         name: &str,
-        tarball_url: &str,
+        candidate: &reqwest::Url,
     ) -> Option<&'a crate::npmrc::RegistryAuth> {
-        let candidate = reqwest::Url::parse(tarball_url).ok()?;
-        let registry = reqwest::Url::parse(&self.npm_registry_url).ok()?;
-        if !crate::route::registry_serves_tarball(&candidate, &registry) {
+        if !route_table.has_any_origin_auth() {
+            return None;
+        }
+        let registry = self.npm_registry_url_parsed.as_ref()?;
+        if !crate::route::registry_serves_tarball(candidate, registry) {
             return None;
         }
         let package_url = format!("{}/{name}", self.npm_registry_url.trim_end_matches('/'));
         route_table
             .auth_for_url(&package_url)
-            .filter(|auth| auth.matches_destination(&candidate))
+            .filter(|auth| auth.matches_destination(candidate))
     }
 
     /// File-spool tarball download with route-appropriate auth.
@@ -542,21 +566,44 @@ impl RegistryClient {
     ) -> Result<DownloadedTarball, LpmError> {
         match route_table.route_for_package(name) {
             crate::route::UpstreamRoute::Custom { target, auth } => {
-                let auth = Self::custom_route_tarball_auth(&target.base_url, auth.as_deref(), url);
-                self.download_tarball_to_file_with_auth(url, auth).await
+                let destination = self.parse_and_check_tarball_destination(url)?;
+                let auth = Self::custom_route_tarball_auth_parsed(
+                    &target.base_url,
+                    auth.as_deref(),
+                    destination.as_url(),
+                );
+                self.download_tarball_to_file_with_auth_destination(
+                    &destination,
+                    auth,
+                    MAX_COMPRESSED_TARBALL_SIZE,
+                )
+                .await
             }
             crate::route::UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => {
                 self.ensure_lpm_tarball_origin(url)?;
                 self.download_tarball_to_file(url).await
             }
             crate::route::UpstreamRoute::LpmWorker => {
-                self.ensure_configured_tarball_origin(url)?;
-                self.download_tarball_to_file_with_auth(url, None).await
+                let destination = self.parse_and_check_tarball_destination(url)?;
+                self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
+                self.download_tarball_to_file_with_auth_destination(
+                    &destination,
+                    None,
+                    MAX_COMPRESSED_TARBALL_SIZE,
+                )
+                .await
             }
             crate::route::UpstreamRoute::NpmDirect => {
-                self.ensure_configured_tarball_origin(url)?;
-                let auth = self.npm_direct_tarball_auth(route_table, name, url);
-                self.download_tarball_to_file_with_auth(url, auth).await
+                let destination = self.parse_and_check_tarball_destination(url)?;
+                self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
+                let auth =
+                    self.npm_direct_tarball_auth_parsed(route_table, name, destination.as_url());
+                self.download_tarball_to_file_with_auth_destination(
+                    &destination,
+                    auth,
+                    MAX_COMPRESSED_TARBALL_SIZE,
+                )
+                .await
             }
         }
     }
@@ -606,6 +653,7 @@ impl RegistryClient {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn ensure_configured_tarball_origin(&self, url: &str) -> Result<(), LpmError> {
         if self.is_configured_origin(url) {
             Ok(())
@@ -614,6 +662,21 @@ impl RegistryClient {
                 "tarball URL refused — fresh dist.tarball origin is not in the configured \
                  set (likely poisoned mirror or metadata tamper): {}",
                 lpm_common::safe_url_origin(url)
+            )))
+        }
+    }
+
+    fn ensure_configured_tarball_origin_parsed(
+        &self,
+        parsed: &reqwest::Url,
+    ) -> Result<(), LpmError> {
+        if self.is_configured_origin_parsed(parsed) {
+            Ok(())
+        } else {
+            Err(LpmError::Registry(format!(
+                "tarball URL refused — fresh dist.tarball origin is not in the configured \
+                 set (likely poisoned mirror or metadata tamper): {}",
+                lpm_common::safe_url_origin(parsed.as_str())
             )))
         }
     }
@@ -642,21 +705,32 @@ impl RegistryClient {
     ) -> Result<reqwest::Response, LpmError> {
         match route_table.route_for_package(name) {
             crate::route::UpstreamRoute::Custom { target, auth } => {
-                let auth = Self::custom_route_tarball_auth(&target.base_url, auth.as_deref(), url);
-                self.download_tarball_streaming_with_auth(url, auth).await
+                let destination = self.parse_and_check_tarball_destination(url)?;
+                let auth = Self::custom_route_tarball_auth_parsed(
+                    &target.base_url,
+                    auth.as_deref(),
+                    destination.as_url(),
+                );
+                self.download_tarball_streaming_with_auth_destination(&destination, auth)
+                    .await
             }
             crate::route::UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => {
                 self.ensure_lpm_tarball_origin(url)?;
                 self.download_tarball_streaming(url).await
             }
             crate::route::UpstreamRoute::LpmWorker => {
-                self.ensure_configured_tarball_origin(url)?;
-                self.download_tarball_streaming_with_auth(url, None).await
+                let destination = self.parse_and_check_tarball_destination(url)?;
+                self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
+                self.download_tarball_streaming_with_auth_destination(&destination, None)
+                    .await
             }
             crate::route::UpstreamRoute::NpmDirect => {
-                self.ensure_configured_tarball_origin(url)?;
-                let auth = self.npm_direct_tarball_auth(route_table, name, url);
-                self.download_tarball_streaming_with_auth(url, auth).await
+                let destination = self.parse_and_check_tarball_destination(url)?;
+                self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
+                let auth =
+                    self.npm_direct_tarball_auth_parsed(route_table, name, destination.as_url());
+                self.download_tarball_streaming_with_auth_destination(&destination, auth)
+                    .await
             }
         }
     }

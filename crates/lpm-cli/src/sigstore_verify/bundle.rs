@@ -5,15 +5,16 @@ use sha2::{Digest, Sha256};
 use std::time::SystemTime;
 use x509_parser::prelude::*;
 
+use super::chain::{verify_cert_chain_parsed, verify_parsed_cert_chain_at};
 use super::checkpoint::logs_signing;
 use super::inclusion::{extract_checkpoint_envelope, verify_rekor_v2_inclusion_proof};
 use super::rekor_body::{RekorEntryVersion, rekor_entry_version, verify_hashedrekord_v002};
 use super::rekor_set::{decode_log_id, parse_log_index};
-use super::sct::der_decode_length;
+use super::sct::{der_decode_length, verify_embedded_sct_parsed};
 use super::timestamp::{MAX_SIGNED_TIMESTAMPS, verify_signed_timestamps};
 use super::{
-    RekorInclusionProofPolicy, TrustRoot, VerifyError, trust_root, verify_cert_chain, verify_dsse,
-    verify_embedded_sct, verify_inclusion_proof, verify_rekor_body, verify_rekor_set,
+    RekorInclusionProofPolicy, TrustRoot, VerifyError, trust_root, verify_dsse,
+    verify_inclusion_proof, verify_rekor_body, verify_rekor_set,
 };
 
 // The composed verifier runs each cryptographic phase to completion
@@ -143,26 +144,38 @@ pub(super) fn extract_certificate_build_claims(
 ) -> Result<CertificateBuildClaims, VerifyError> {
     let mut claims = CertificateBuildClaims::default();
     for ext in leaf.extensions() {
-        let Some(components) = ext.oid.iter() else {
+        let Some(mut iter) = ext.oid.iter() else {
             continue;
         };
-        let components: Vec<u64> = components.collect();
-        let (slot, name) = match components.as_slice() {
-            oid if oid == FULCIO_SOURCE_REPOSITORY_URI_OID => {
-                (&mut claims.source_repository_uri, "source repository URI")
+        let mut buf = [0u64; 10];
+        let mut len = 0usize;
+        for c in &mut iter {
+            if len == buf.len() {
+                len += 1;
+                break;
             }
-            oid if oid == FULCIO_SOURCE_REPOSITORY_DIGEST_OID => (
+            buf[len] = c;
+            len += 1;
+        }
+        if len != 9 {
+            continue;
+        }
+        let oid = &buf[..9];
+        let (slot, name) = if oid == FULCIO_SOURCE_REPOSITORY_URI_OID {
+            (&mut claims.source_repository_uri, "source repository URI")
+        } else if oid == FULCIO_SOURCE_REPOSITORY_DIGEST_OID {
+            (
                 &mut claims.source_repository_digest,
                 "source repository digest",
-            ),
-            oid if oid == FULCIO_SOURCE_REPOSITORY_REF_OID => {
-                (&mut claims.source_repository_ref, "source repository ref")
-            }
-            oid if oid == FULCIO_BUILD_TRIGGER_OID => (&mut claims.build_trigger, "build trigger"),
-            oid if oid == FULCIO_RUNNER_ENVIRONMENT_OID => {
-                (&mut claims.runner_environment, "runner environment")
-            }
-            _ => continue,
+            )
+        } else if oid == FULCIO_SOURCE_REPOSITORY_REF_OID {
+            (&mut claims.source_repository_ref, "source repository ref")
+        } else if oid == FULCIO_BUILD_TRIGGER_OID {
+            (&mut claims.build_trigger, "build trigger")
+        } else if oid == FULCIO_RUNNER_ENVIRONMENT_OID {
+            (&mut claims.runner_environment, "runner environment")
+        } else {
+            continue;
         };
         let value = decode_der_utf8_string(ext.value).ok_or_else(|| {
             VerifyError::BundleParse(format!("Fulcio {name} extension is not a DER UTF8String"))
@@ -277,47 +290,41 @@ pub(super) fn verify_sigstore_bundle_with(
 
     // The certificate must have been valid at every signed time. Trust
     // anchors are filtered to those active at each time so a retired root
-    // doesn't anchor a fresh bundle.
+    // doesn't anchor a fresh bundle. Parse the bundle chain once and reuse
+    // the parsed certs for additional timestamps, DSSE, SCT, and claims.
     let chain_refs: Vec<&[u8]> = components.chain_der.iter().map(|d| d.as_slice()).collect();
-    {
+    let parsed_chain = {
         let _span = tracing::debug_span!("provenance.verify.chain").entered();
-        verify_cert_chain(&chain_refs, &trust.fulcio_roots_at(signed_at), signed_at)?;
+        let parsed =
+            verify_cert_chain_parsed(&chain_refs, &trust.fulcio_roots_at(signed_at), signed_at)?;
         for timestamp in &timestamps.verified {
             if timestamp.time != signed_at {
-                verify_cert_chain(
+                verify_parsed_cert_chain_at(
                     &chain_refs,
+                    &parsed,
                     &trust.fulcio_roots_at(timestamp.time),
                     timestamp.time,
                 )?;
             }
         }
-    }
+        parsed
+    };
 
-    // Parse the leaf cert once for downstream consumers (DSSE,
-    // identity, issuer SPKI lookup). The lifetime is tied to
-    // `components.leaf_cert_der`.
-    let (_, leaf_parsed) = X509Certificate::from_der(&components.leaf_cert_der).map_err(|e| {
-        VerifyError::BundleParse(format!("leaf cert DER did not re-parse for DSSE: {e}"))
-    })?;
+    let leaf_parsed = &parsed_chain[0];
 
     {
         let _span = tracing::debug_span!("provenance.verify.dsse").entered();
-        verify_dsse(&components.dsse_envelope, &leaf_parsed)?;
+        verify_dsse(&components.dsse_envelope, leaf_parsed)?;
     }
 
     // SCT verify — need the immediate issuer's SPKI for the precert
-    // signed-input. Search the bundle's chain first (chain[1..]),
-    // fall back to the active trust anchors. Chain validation has
-    // already cleared the path, so a match is guaranteed.
+    // signed-input. Search the already-parsed bundle chain first, then the
+    // pre-parsed active Fulcio trust anchors.
     let issuer_spki_der =
-        find_leaf_issuer_spki(&leaf_parsed, &components.chain_der, trust, signed_at)?;
+        find_leaf_issuer_spki_from_parsed(leaf_parsed, &parsed_chain[1..], trust, signed_at)?;
     {
         let _span = tracing::debug_span!("provenance.verify.sct").entered();
-        verify_embedded_sct(
-            &components.leaf_cert_der,
-            &issuer_spki_der,
-            &trust.ctlog_keys,
-        )?;
+        verify_embedded_sct_parsed(leaf_parsed, &issuer_spki_der, &trust.ctlog_keys)?;
     }
 
     {
@@ -352,15 +359,15 @@ pub(super) fn verify_sigstore_bundle_with(
     }
 
     if !expectations.is_empty() {
-        check_identity_expectations(&leaf_parsed, expectations)?;
+        check_identity_expectations(leaf_parsed, expectations)?;
     }
 
     let leaf_cert_sha256 = format!(
         "sha256-{}",
         hex::encode(Sha256::digest(&components.leaf_cert_der))
     );
-    let snapshot = build_provenance_snapshot(&leaf_parsed, &leaf_cert_sha256);
-    let build = extract_certificate_build_claims(&leaf_parsed)?;
+    let snapshot = build_provenance_snapshot(leaf_parsed, &leaf_cert_sha256);
+    let build = extract_certificate_build_claims(leaf_parsed)?;
 
     Ok(VerifiedProvenance {
         snapshot,
@@ -699,33 +706,6 @@ pub(super) fn dsse_signature(envelope: &DsseEnvelope) -> Result<Vec<u8>, VerifyE
         .map_err(|e| VerifyError::DsseSignature(format!("signature not valid base64: {e}")))
 }
 
-/// Extract `subject[0].name` and `subject[0].digest.sha256` from the
-/// in-toto statement carried by the DSSE payload of a Sigstore bundle.
-///
-/// Pre-condition: the caller has already verified the bundle via
-/// [`verify_sigstore_bundle`] — this function parses the wire bytes a
-/// second time but adds no new trust decisions. It is purpose-scoped
-/// to the standalone self-update path, which needs to bind the bundle
-/// to the SHA-256 of the `SHA256SUMS.txt` manifest it just downloaded.
-///
-/// Returns `(subject_name, subject_sha256)`. Hex digest is lowercase.
-pub(crate) fn extract_npm_subject_sha512(body: &[u8]) -> Result<(String, String), VerifyError> {
-    extract_in_toto_subject_digest_for_algorithm(body, "sha512", true)
-}
-
-fn extract_in_toto_subject_digest_for_algorithm(
-    body: &[u8],
-    algorithm: &str,
-    require_exactly_one_subject: bool,
-) -> Result<(String, String), VerifyError> {
-    let components = parse_bundle_components(body)?;
-    extract_subject_digest_from_statement(
-        &components.statement,
-        algorithm,
-        require_exactly_one_subject,
-    )
-}
-
 pub(crate) fn extract_subject_digest_from_statement(
     statement: &serde_json::Value,
     algorithm: &str,
@@ -768,34 +748,24 @@ pub(crate) fn extract_subject_digest_from_statement(
     Ok((name, digest))
 }
 
-/// Find the SPKI DER of the leaf cert's immediate issuer. Tries:
-/// 1. Bundle's chain[1..] (the typical case when the bundle ships
-///    leaf + intermediate).
-/// 2. Active Fulcio trust anchors (when the bundle ships only the
-///    leaf and the chain walker traversed the path implicitly).
-///
-/// Chain validation has already cleared the path, so a match is
-/// guaranteed in any valid bundle.
-pub(super) fn find_leaf_issuer_spki(
+/// Find the SPKI DER of the leaf cert's immediate issuer from already-parsed
+/// bundle intermediates and pre-parsed active Fulcio trust anchors.
+pub(super) fn find_leaf_issuer_spki_from_parsed(
     leaf: &X509Certificate<'_>,
-    chain_der: &[Vec<u8>],
+    intermediates: &[X509Certificate<'_>],
     trust: &TrustRoot,
     at_time: SystemTime,
 ) -> Result<Vec<u8>, VerifyError> {
     let leaf_issuer_dn = leaf.tbs_certificate.issuer.as_raw();
-    for der in chain_der.iter().skip(1) {
-        if let Ok((_, parsed)) = X509Certificate::from_der(der)
-            && parsed.tbs_certificate.subject.as_raw() == leaf_issuer_dn
-        {
+    for parsed in intermediates {
+        if parsed.tbs_certificate.subject.as_raw() == leaf_issuer_dn {
             return Ok(parsed.tbs_certificate.subject_pki.raw.to_vec());
         }
     }
     for root in trust.fulcio_roots_at(at_time) {
-        for der in &root.cert_chain_der {
-            if let Ok((_, parsed)) = X509Certificate::from_der(der)
-                && parsed.tbs_certificate.subject.as_raw() == leaf_issuer_dn
-            {
-                return Ok(parsed.tbs_certificate.subject_pki.raw.to_vec());
+        for cached in &root.cached_certs {
+            if cached.subject_dn_der.as_slice() == leaf_issuer_dn {
+                return Ok(cached.spki_der.clone());
             }
         }
     }
@@ -804,6 +774,21 @@ pub(super) fn find_leaf_issuer_spki(
          — cannot compute SCT precert input"
             .into(),
     ))
+}
+
+#[cfg(test)]
+pub(super) fn find_leaf_issuer_spki(
+    leaf: &X509Certificate<'_>,
+    chain_der: &[Vec<u8>],
+    trust: &TrustRoot,
+    at_time: SystemTime,
+) -> Result<Vec<u8>, VerifyError> {
+    let intermediates: Vec<X509Certificate<'_>> = chain_der
+        .iter()
+        .skip(1)
+        .filter_map(|der| X509Certificate::from_der(der).ok().map(|(_, cert)| cert))
+        .collect();
+    find_leaf_issuer_spki_from_parsed(leaf, &intermediates, trust, at_time)
 }
 
 /// Fulcio OIDC issuer extension OIDs (RFC-style, dotted-decimal):

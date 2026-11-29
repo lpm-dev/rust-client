@@ -187,6 +187,7 @@ pub(super) fn authorize(
     // External policy programs and custom TLS inputs require a fresh installation.
     // A receipt is never an authorization: every invocation checks the live grants above.
     let reusable = global.get_value("policy").is_none()
+        && !routes.has_tls_overrides()
         && scripts
             .triage_advisor
             .as_deref()

@@ -73,10 +73,106 @@ fn store_holding(
         embedded_targets_version,
         cache_file,
         repository,
-        current: RwLock::new(None),
+        current: Arc::new(RwLock::new(None)),
+        load_lock: Arc::new(tokio::sync::Mutex::new(())),
+        sync_load_lock: Arc::new(Mutex::new(())),
         last_fetch: tokio::sync::Mutex::new(None),
         last_metadata: Mutex::new(None),
+        load_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        test_load_hook: None,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_cold_load_keeps_load_lock_held_until_blocking_load_finishes() {
+    let roles = RoleSet::new();
+    let server = failing_repository().await;
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let entered_hook = Arc::clone(&entered);
+    let release_hook = Arc::clone(&release);
+
+    let mut store = store_holding(
+        &roles,
+        EMBEDDED_TRUST_ROOT_JSON.to_vec(),
+        1,
+        None,
+        Repository::Url(server.uri()),
+    );
+    store.test_load_hook = Some(Arc::new(move || {
+        entered_hook.wait();
+        release_hook.wait();
+    }));
+    let store = Arc::new(store);
+
+    let first_store = Arc::clone(&store);
+    let first_handle = tokio::spawn(async move { first_store.current_async().await });
+
+    // Wait until the blocking load is actively running inside `spawn_blocking`.
+    tokio::task::spawn_blocking(move || entered.wait())
+        .await
+        .unwrap();
+
+    // Cancel the async caller while the blocking load is still in progress.
+    first_handle.abort();
+    let _ = first_handle.await;
+
+    // A second async caller must wait for the in-flight load rather than
+    // starting a duplicate load, and once released it must reuse the result.
+    let second_store = Arc::clone(&store);
+    let second_handle = tokio::spawn(async move { second_store.current_async().await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !second_handle.is_finished(),
+        "second cold load must remain blocked while cancelled blocking load still holds lock"
+    );
+
+    tokio::task::spawn_blocking(move || release.wait())
+        .await
+        .unwrap();
+    second_handle
+        .await
+        .expect("second caller finished")
+        .expect("trust root loaded");
+    assert_eq!(
+        store.load_count.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "cancelling the first cold loader must not trigger a duplicate load"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cold_verifications_load_trust_root_once() {
+    let roles = RoleSet::new();
+    let server = failing_repository().await;
+    let store = Arc::new(store_holding(
+        &roles,
+        EMBEDDED_TRUST_ROOT_JSON.to_vec(),
+        1,
+        None,
+        Repository::Url(server.uri()),
+    ));
+
+    let mut handles = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let store = Arc::clone(&store);
+        handles.push(tokio::spawn(async move {
+            verify_axios(&store, TrustRefresh::WhenMissing).await
+        }));
+    }
+
+    for handle in handles {
+        handle
+            .await
+            .expect("verify task completed")
+            .expect("axios bundle verifies against embedded trust root");
+    }
+
+    assert_eq!(
+        store.load_count.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "16 concurrent cold verify callers must coalesce into a single trust-root load"
+    );
 }
 
 async fn verify_axios(
@@ -229,6 +325,30 @@ async fn sigstores_current_root_is_fetched_at_most_once_an_hour() {
         assert_missing_rekor_key(&error);
     }
 
+    assert_eq!(timestamp_requests(&server).await, 1);
+}
+
+#[tokio::test]
+async fn concurrent_verifications_on_missing_key_share_single_tuf_refresh() {
+    let roles = RoleSet::new();
+    let server = sigstore_serving(&roles, EMBEDDED_TRUST_ROOT_JSON, 1).await;
+    let store = Arc::new(store_holding(
+        &roles,
+        trust_root_without_the_axios_log(),
+        1,
+        None,
+        Repository::Url(server.uri()),
+    ));
+
+    let results = futures::future::join_all((0..4).map(|_| {
+        let store = Arc::clone(&store);
+        async move { verify_axios(&store, TrustRefresh::WhenMissing).await }
+    }))
+    .await;
+
+    for result in results {
+        result.expect("every concurrent verification succeeds after shared refresh");
+    }
     assert_eq!(timestamp_requests(&server).await, 1);
 }
 

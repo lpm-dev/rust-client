@@ -116,13 +116,15 @@ async fn release_time_redirects_reselect_the_destination_policy_pool() {
         let mut client = policy_client(&source.uri()).with_token("unused-private-session");
         Arc::get_mut(&mut client.http).unwrap().eager.insert(
             OriginKey::from_request_url(&target.uri()).unwrap(),
-            CachedClient {
-                client: marked_client("target-general"),
-                policy_metadata_lanes: std::sync::Arc::from([marked_client("target-policy")]),
-                request_lanes: std::sync::Arc::from([marked_client("target-manual")]),
-                transfer_client: marked_client("target-transfer"),
-                identity_fp: None,
-            },
+            CachedClient::from_eager(
+                HttpClientSet {
+                    client: marked_client("target-general"),
+                    policy_metadata_lanes: std::sync::Arc::from([marked_client("target-policy")]),
+                    request_lanes: std::sync::Arc::from([marked_client("target-manual")]),
+                    transfer_client: marked_client("target-transfer"),
+                },
+                None,
+            ),
         );
         client
             .get_npm_release_times_routed_full("pool-package", crate::UpstreamRoute::NpmDirect)

@@ -1,5 +1,5 @@
 use ecdsa::signature::Verifier;
-use p256::ecdsa::{Signature, VerifyingKey};
+use p256::ecdsa::Signature;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime};
 use x509_parser::prelude::*;
@@ -48,7 +48,14 @@ pub fn verify_embedded_sct(
 ) -> Result<(), VerifyError> {
     let (_, leaf) = X509Certificate::from_der(leaf_cert_der)
         .map_err(|e| VerifyError::Sct(format!("leaf cert is not valid DER: {e}")))?;
+    verify_embedded_sct_parsed(&leaf, issuer_spki_der, ctlog_keys)
+}
 
+pub(super) fn verify_embedded_sct_parsed(
+    leaf: &X509Certificate<'_>,
+    issuer_spki_der: &[u8],
+    ctlog_keys: &[CtLogKey],
+) -> Result<(), VerifyError> {
     // Find the SCT extension on the leaf cert.
     let sct_ext = leaf
         .extensions()
@@ -56,8 +63,7 @@ pub fn verify_embedded_sct(
         .find(|e| {
             e.oid
                 .iter()
-                .map(|it| it.collect::<Vec<u64>>())
-                .is_some_and(|v| v.as_slice() == SCT_EXTENSION_OID_COMPONENTS)
+                .is_some_and(|it| it.eq(SCT_EXTENSION_OID_COMPONENTS.iter().copied()))
         })
         .ok_or_else(|| {
             VerifyError::Sct(
@@ -371,8 +377,8 @@ fn verify_sct_signature(
     }
     let signature = Signature::from_der(sct.signature_der)
         .map_err(|e| format!("SCT signature is not valid DER ECDSA: {e}"))?;
-    use p256::pkcs8::DecodePublicKey;
-    let verifying_key = VerifyingKey::from_public_key_der(&ct_log_key.spki_der)
+    let verifying_key = ct_log_key
+        .p256_verifying_key()
         .map_err(|e| format!("pinned CT log SPKI did not decode as ECDSA P-256: {e}"))?;
     let signed_input = build_precert_sct_signature_input(sct, issuer_key_hash, precert_tbs)?;
     verifying_key

@@ -258,24 +258,31 @@ impl LandlockSandbox {
                     // landlock probe at the chosen ABI to confirm
                     // the kernel actually delivers it.
                     let detected = detect_kernel_version();
-                    match decide_posture(&detected, options.allow_degraded) {
+                    match decide_posture(detected, options.allow_degraded) {
                         PostureDecision::Strict => {
-                            probe_landlock_at(TARGET_ABI_STRICT, /* with_network */ true).map_err(
-                                |_| SandboxError::KernelTooOld {
-                                    detected: detected.clone(),
+                            if !cached_landlock_probe_supported(
+                                TARGET_ABI_STRICT,
+                                /* with_network */ true,
+                            ) {
+                                return Err(SandboxError::KernelTooOld {
+                                    detected: detected.to_string(),
                                     required: MIN_KERNEL_VERSION_STRICT.to_string(),
                                     remediation: strict_remediation(),
-                                },
-                            )?;
+                                });
+                            }
                             BackendPosture::Strict
                         }
                         PostureDecision::Degraded { detected_kernel } => {
-                            probe_landlock_at(TARGET_ABI_FALLBACK, /* with_network */ false)
-                                .map_err(|_| SandboxError::KernelTooOld {
-                                    detected: detected_kernel.clone(),
+                            if !cached_landlock_probe_supported(
+                                TARGET_ABI_FALLBACK,
+                                /* with_network */ false,
+                            ) {
+                                return Err(SandboxError::KernelTooOld {
+                                    detected: detected_kernel,
                                     required: MIN_KERNEL_VERSION_FALLBACK.to_string(),
                                     remediation: degraded_v1_probe_failed_remediation(),
-                                })?;
+                                });
+                            }
                             BackendPosture::Degraded { detected_kernel }
                         }
                         PostureDecision::Refuse {
@@ -303,16 +310,16 @@ impl LandlockSandbox {
                     // landlock is entirely absent (LSM disabled,
                     // kernel < 5.13). Without this, a missing-LSM
                     // host would silently produce a useless sandbox.
-                    probe_landlock_at(TARGET_ABI_FALLBACK, /* with_network */ false).map_err(
-                        |_| {
-                            let detected = detect_kernel_version();
-                            SandboxError::KernelTooOld {
-                                detected,
-                                required: MIN_KERNEL_VERSION_FALLBACK.to_string(),
-                                remediation: default_mode_probe_failed_remediation(),
-                            }
-                        },
-                    )?;
+                    if !cached_landlock_probe_supported(
+                        TARGET_ABI_FALLBACK,
+                        /* with_network */ false,
+                    ) {
+                        return Err(SandboxError::KernelTooOld {
+                            detected: detect_kernel_version().to_string(),
+                            required: MIN_KERNEL_VERSION_FALLBACK.to_string(),
+                            remediation: default_mode_probe_failed_remediation(),
+                        });
+                    }
                     BackendPosture::Default
                 };
                 Ok(Self {
@@ -444,21 +451,8 @@ impl Sandbox for LandlockSandbox {
             }
         })?;
 
-        // compile the seccomp socket(2) deny filter
-        // parent-side. Like the landlock ruleset, all the
-        // allocating work (building the BTreeMap of rules,
-        // emitting BPF instructions into a Vec<sock_filter>)
-        // happens here on the parent thread before fork; the
-        // child only issues the AS-safe `prctl(PR_SET_SECCOMP)`
-        // syscall via `seccompiler::apply_filter`.
-        //
-        // The filter is `None` when the posture doesn't install
-        // it (Default / Degraded). On compile failure we surface
-        // `ProfileRenderFailed` matching the landlock-side error
-        // path; the build is deterministic over a static rule
-        // set, so this branch should never fire in practice.
         let seccomp_program = if self.posture.installs_seccomp_filter() {
-            Some(crate::seccomp::build_socket_deny_filter().map_err(|e| {
+            Some(crate::seccomp::cached_socket_deny_filter().map_err(|e| {
                 SandboxError::ProfileRenderFailed {
                     reason: format!("seccomp filter build failed: {e}"),
                 }
@@ -490,14 +484,11 @@ impl Sandbox for LandlockSandbox {
         // invokes pre_exec once per spawn; the `take().ok_or(...)`
         // path below catches the hypothetical double-invocation.
         let mut ruleset_opt = Some(ruleset);
-        let containment_filters = crate::seccomp::build_containment_filters(
-            self.virtualize_self_process_group,
-        )
-        .map_err(|error| SandboxError::ProfileRenderFailed {
-            reason: format!("process containment filter failed: {error}"),
-        })?;
-        let mut process_filters = Some(containment_filters);
-        let mut seccomp_opt = seccomp_program;
+        let process_filters =
+            crate::seccomp::cached_containment_filters(self.virtualize_self_process_group)
+                .map_err(|error| SandboxError::ProfileRenderFailed {
+                    reason: format!("process containment filter failed: {error}"),
+                })?;
         let mut overlay_opt = overlay_spec;
         // Strict posture promises TCP-egress denial, so the child must
         // refuse `RulesetStatus::PartiallyEnforced` — a kernel build
@@ -514,54 +505,19 @@ impl Sandbox for LandlockSandbox {
         // enum manipulation, or (c) `io::Error::from_raw_os_error`
         // which wraps an integer without allocating.
         //
-        // Captured-state Drop audit (load-bearing — all three captures
-        // need explicit handling, none is trivially AS-safe):
+        // Captured-state Drop audit:
         //   - `ruleset_opt` holds an `Option<RulesetCreated>`. We
         //     `take()` it inside the closure; `restrict_self`
         //     consumes the `RulesetCreated` by value, so its
         //     `Drop` (which closes the inherited FD via `close(2)`,
-        //     AS-safe) runs INSIDE `restrict_self`'s call frame —
-        //     not at our closure's scope exit. The post-`take()`
-        //     `None` left in `ruleset_opt` drops trivially.
-        //   - `seccomp_opt` holds an `Option<BpfProgram>` where
-        //     `BpfProgram = Vec<sock_filter>`. Vec's `Drop` frees
-        //     its heap allocation — `free()` is NOT AS-safe in
-        //     a multithreaded fork-child (it can deadlock against
-        //     an allocator mutex that another thread held when
-        //     `fork` fired). We `take()` the program out of the
-        //     Option, then immediately wrap it in `ManuallyDrop`
-        //     so its inner Vec is NEVER freed in the child. See
-        //     the inline rationale at the seccomp-install site
-        //     below. The post-`take()` `None` in `seccomp_opt`
-        //     drops trivially.
+        //     AS-safe) runs INSIDE `restrict_self`'s call frame.
+        //   - `process_filters` and `seccomp_program` are `&'static`
+        //     references into process-lifetime `OnceLock` caches, so
+        //     they are `Copy` with no `Drop` and zero per-spawn allocation.
         //   - `overlay_opt` holds an `Option<SecretOverlaySpec>` with
         //     heap-owning path and ID-map buffers. We `take()` it and
         //     immediately wrap it in `ManuallyDrop`, so both the success
         //     and fail-closed paths avoid allocator-backed destruction.
-        //
-        // install order:
-        //   0. prctl(PR_SET_NO_NEW_PRIVS, 1, …) — set BEFORE the
-        //      secret-overlay `unshare(CLONE_NEWUSER)`. Inside a
-        //      fresh user namespace a process appears as uid 0
-        //      with full namespaced capabilities, which makes
-        //      any setuid binary inherited via PATH a defense-
-        //      in-depth liability and feeds kernel-CVE chains
-        //      (CVE-2022-0185 / CVE-2023-32233 chained
-        //      CLONE_NEWUSER + post-namespace setuid exec).
-        //      NO_NEW_PRIVS makes setuid bits ineffective for
-        //      this process and every child it execs.
-        //   1. secret-overlay bind-mount + procfs remount.
-        //   2. seccompiler::apply_filter — installs the socket(2)
-        //      deny filter. apply_filter ITSELF redundantly
-        //      issues prctl(PR_SET_NO_NEW_PRIVS, 1, …) (no-op
-        //      after step 0), then the seccomp(2) syscall. Both
-        //      are direct, AS-safe.
-        //   3. landlock_ruleset.restrict_self — the canonical
-        //      lockdown call (also redundantly asserts
-        //      NO_NEW_PRIVS, no-op).
-        // Every layer fail-closes: any failure returns EPERM
-        // from the closure, the kernel skips execve, the
-        // lifecycle script never runs.
         unsafe {
             command.pre_exec(move || {
                 // SAFETY: this child becomes its own group leader before any
@@ -571,15 +527,6 @@ impl Sandbox for LandlockSandbox {
                 }
 
                 // ── Layer 0: NO_NEW_PRIVS (must precede unshare) ──
-                // SAFETY: libc::prctl is async-signal-safe (single
-                // syscall). The trailing three args are ignored for
-                // PR_SET_NO_NEW_PRIVS but the prctl(2) prototype
-                // requires them.
-                //
-                // ENOSYS on kernels < 3.5 (PR_SET_NO_NEW_PRIVS was
-                // added in 3.5). seccompiler::apply_filter would
-                // also fail on such kernels, so the only behavior
-                // change is a more specific stderr line.
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     write_stderr_as_safe(
                         b"lpm-sandbox: PR_SET_NO_NEW_PRIVS failed; refusing to enter namespace\n",
@@ -588,35 +535,11 @@ impl Sandbox for LandlockSandbox {
                 }
 
                 // ── Layer 0.5: resource limits (defense-in-depth DoS cap) ──
-                // setrlimit on RLIMIT_NPROC / NOFILE / CPU / AS.
-                // Best-effort — each call ignores its return; on EPERM
-                // (already-tighter hard cap) or EINVAL (obscure kernel)
-                // we keep the inherited limit. AS-safe: four syscalls,
-                // no alloc. See `rlimits::apply_resource_limits_as_safe`
-                // for the per-resource rationale, including the "8 GiB
-                // RLIMIT_AS on Unix vs 2 GiB JOB_OBJECT_LIMIT_PROCESS_MEMORY
-                // on Windows" accounting-model asymmetry.
                 crate::rlimits::apply_resource_limits_as_safe();
 
                 // ── Layer 1: secret-file bind-mount overlay ──
-                // When the parent found protected secrets, every namespace,
-                // mapping, propagation, and bind-mount operation is required.
-                // The returned stage is Copy and maps to static bytes, so this
-                // failure path remains allocation- and lock-free.
-                //
-                // ManuallyDrop wrap mirrors the seccomp Vec handling
-                // below: `SecretOverlaySpec` owns a `Vec<CString>` +
-                // two `Vec<u8>` maps; Drop would call free() many
-                // times in the child, which is NOT AS-safe. The
-                // wrap suppresses Drop; the child either execve's
-                // (full address-space replace) or returns an Err
-                // before that (no unwind) — either way the
-                // suppressed allocation is harmless.
                 if let Some(spec) = overlay_opt.take() {
                     let spec = std::mem::ManuallyDrop::new(spec);
-                    // SAFETY: nested in the outer `unsafe` of the
-                    // pre_exec closure; clippy correctly flags an
-                    // explicit `unsafe { ... }` here as redundant.
                     match crate::linux_secret_overlay::apply_secret_overlay_in_child(&spec) {
                         Ok(()) => {}
                         Err(stage) => {
@@ -627,50 +550,13 @@ impl Sandbox for LandlockSandbox {
                 }
 
                 // ── Layer 2: seccomp ──
-                // Take the BpfProgram out of the Option, then
-                // wrap it in `ManuallyDrop` so its inner
-                // `Vec<sock_filter>` is NOT freed in the child.
-                //
-                // Why ManuallyDrop matters: `BpfProgram` is a
-                // `Vec<sock_filter>`; on Drop, the Vec frees its
-                // heap allocation — and `free()` is NOT AS-safe.
-                // In a multithreaded parent, another thread may
-                // have held the allocator mutex when `fork`
-                // fired; calling free() in the child would
-                // deadlock against that mutex's now-orphan
-                // owner. `apply_filter` already `copy_from_user`s
-                // the program into the kernel, so we don't need
-                // userspace ownership after the call. The child
-                // either execve()s (full address-space replace —
-                // leak harmless) or _exits via the error path
-                // (no unwind — leak harmless).
-                //
-                // ManuallyDrop suppresses both Ok and Err paths
-                // uniformly: even if `apply_filter` returned Err
-                // and we returned EPERM below, the closure scope
-                // exit would otherwise have run `program.drop()`.
-                if let Some(group) = process_filters.take() {
-                    let group = std::mem::ManuallyDrop::new(group);
-                    for program in group.iter() {
-                        if seccompiler::apply_filter(program).is_err() {
-                            return Err(std::io::Error::from_raw_os_error(libc::EPERM));
-                        }
+                for program in process_filters {
+                    if seccompiler::apply_filter(program).is_err() {
+                        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
                     }
                 }
-                if let Some(program) = seccomp_opt.take() {
-                    let program = std::mem::ManuallyDrop::new(program);
-                    // `Err(_e)` discard is deliberate:
-                    // seccompiler::Error's Display body allocates
-                    // (format!-style), which is NOT AS-safe in
-                    // the child. The `seccomp:` prefix steers
-                    // users to parent-side tracing for the
-                    // underlying errno (typically EACCES if
-                    // NO_NEW_PRIVS failed, ENOSYS on kernels
-                    // without CONFIG_SECCOMP_FILTER). Use `match`
-                    // rather than `if let Err(..)` to avoid
-                    // clippy's `collapsible_if` flagging the
-                    // outer + inner condition pair.
-                    match seccompiler::apply_filter(&program) {
+                if let Some(program) = seccomp_program {
+                    match seccompiler::apply_filter(program) {
                         Ok(()) => {}
                         Err(_) => {
                             write_stderr_as_safe(b"seccomp: apply_filter failed\n");
@@ -742,6 +628,20 @@ impl Sandbox for LandlockSandbox {
                 missing: "network-containment",
             },
         }
+    }
+}
+
+fn cached_landlock_probe_supported(abi: ABI, with_network: bool) -> bool {
+    use std::sync::OnceLock;
+
+    if with_network && abi == TARGET_ABI_STRICT {
+        static STRICT_SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *STRICT_SUPPORTED.get_or_init(|| probe_landlock_at(abi, true).is_ok())
+    } else if !with_network && abi == TARGET_ABI_FALLBACK {
+        static FALLBACK_SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *FALLBACK_SUPPORTED.get_or_init(|| probe_landlock_at(abi, false).is_ok())
+    } else {
+        probe_landlock_at(abi, with_network).is_ok()
     }
 }
 
@@ -870,12 +770,18 @@ fn write_stderr_as_safe(msg: &'static [u8]) {
 }
 
 /// Best-effort kernel version probe for the [`SandboxError::KernelTooOld`]
-/// denial message. Reads `/proc/sys/kernel/osrelease` and trims
-/// whitespace. Falls back to `"unknown"` — the `required` field
-/// already names what's needed; `detected` is display-only.
-fn detect_kernel_version() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map_or_else(|_| "unknown".to_string(), |s| s.trim().to_string())
+/// denial message. Reads `/proc/sys/kernel/osrelease` once per process and
+/// caches the trimmed string. Falls back to `"unknown"`.
+fn detect_kernel_version() -> &'static str {
+    use std::sync::OnceLock;
+
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .map_or_else(|_| "unknown".to_string(), |s| s.trim().to_string())
+        })
+        .as_str()
 }
 
 #[cfg(test)]

@@ -31,7 +31,8 @@ pub(super) fn policy_metadata_lane_count(lpm_http: Option<&str>) -> usize {
     request_lane_count(lpm_http).min(POLICY_METADATA_LANES)
 }
 
-/// The clients built for one TLS configuration.
+/// The clients built for one TLS configuration in unit tests.
+#[cfg(test)]
 pub(super) struct HttpClientSet {
     pub(super) client: reqwest::Client,
     pub(super) policy_metadata_lanes: Arc<[reqwest::Client]>,
@@ -39,15 +40,10 @@ pub(super) struct HttpClientSet {
     pub(super) transfer_client: reqwest::Client,
 }
 
+#[cfg(test)]
 impl HttpClientSet {
     pub(super) fn cached(self, identity_fp: Option<Arc<str>>) -> CachedClient {
-        CachedClient {
-            client: self.client,
-            policy_metadata_lanes: self.policy_metadata_lanes,
-            request_lanes: self.request_lanes,
-            transfer_client: self.transfer_client,
-            identity_fp,
-        }
+        CachedClient::from_eager(self, identity_fp)
     }
 }
 
@@ -151,10 +147,16 @@ impl HttpClients {
         })
     }
 
+    /// Build an `HttpClients` around one cached client set with empty eager/lazy maps.
+    #[cfg(test)]
+    pub(super) fn from_default_cached_client(client: CachedClient) -> Arc<Self> {
+        Self::with_default(DefaultClient::built(client))
+    }
+
     /// Build an `HttpClients` around one client set with empty eager/lazy maps.
     #[cfg(test)]
     pub(super) fn from_default_client_set(clients: HttpClientSet) -> Arc<Self> {
-        Self::with_default(DefaultClient::built(clients.cached(None)))
+        Self::from_default_cached_client(clients.cached(None))
     }
 
     /// An `HttpClients` without TLS overrides, whose default client set is
@@ -186,7 +188,7 @@ impl HttpClients {
         if let Some(origin) = OriginKey::from_request_url(url)
             && let Some(cached) = self.eager.get(&origin)
         {
-            return &cached.client;
+            return cached.general();
         }
         self.default.general()
     }
@@ -478,16 +480,7 @@ impl lpm_auth::RefreshClientSource for HttpClients {
 }
 
 pub(super) fn select_pool(cached: &CachedClient, pool: ClientPool) -> reqwest::Client {
-    match pool {
-        ClientPool::General => cached.client.clone(),
-        ClientPool::PolicyMetadata(lane) => {
-            cached.policy_metadata_lanes[lane % cached.policy_metadata_lanes.len()].clone()
-        }
-        ClientPool::ManualRedirect(lane) => {
-            cached.request_lanes[lane % cached.request_lanes.len()].clone()
-        }
-        ClientPool::Transfer => cached.transfer_client.clone(),
-    }
+    cached.select(pool)
 }
 
 /// Build a `reqwest::Client` for a specific origin, layering its
@@ -553,7 +546,7 @@ pub(super) fn build_per_origin_http_client(
         }
     };
     drop(material.reservations);
-    Ok(clients.cached(identity_fp))
+    Ok(CachedClient::from_lazy(clients, identity_fp))
 }
 
 /// One origin's TLS settings with their files read: the global roots plus

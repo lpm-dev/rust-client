@@ -32,11 +32,15 @@ pub(crate) fn refuse_state_aliases(
         &spec.project_dir,
         lpm_home.as_ref().map(lpm_common::LpmRoot::root),
     );
-    let writable: Vec<PathBuf> = rules
-        .iter()
-        .filter(|(_, access)| *access == crate::landlock_rules::RuleAccess::ReadWrite)
-        .filter_map(|(path, _)| std::fs::canonicalize(path).ok())
-        .collect();
+    let mut writable: Vec<PathBuf> = Vec::new();
+    for (path, access) in rules {
+        if *access == crate::landlock_rules::RuleAccess::ReadWrite
+            && let Ok(canonical) = std::fs::canonicalize(path)
+            && !writable.contains(&canonical)
+        {
+            writable.push(canonical);
+        }
+    }
     match first_alias(&table, &writable, &protected, is_same_directory) {
         Some(alias) => Err(crate::SandboxError::InvalidSpec {
             reason: format!(

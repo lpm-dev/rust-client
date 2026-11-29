@@ -1,7 +1,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ecdsa::signature::hazmat::PrehashVerifier;
-use p256::ecdsa::{Signature, VerifyingKey};
+use p256::ecdsa::Signature;
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
 
@@ -46,7 +46,7 @@ pub fn verify_rekor_set(
             ),
         })?;
 
-    let verifying_key = p256_verifying_key_from_spki(&rekor_key.spki_der).map_err(|e| {
+    let verifying_key = rekor_key.p256_verifying_key().map_err(|e| {
         VerifyError::RekorSet(format!(
             "pinned Rekor key did not decode as ECDSA P-256 SPKI: {e}"
         ))
@@ -162,15 +162,6 @@ pub(super) fn decode_log_id(raw: &str) -> Result<Vec<u8>, String> {
              nor valid base64 (Sigstore Bundle v0.3 protobuf JSON): {e}"
         )
     })
-}
-
-/// Decode a DER SubjectPublicKeyInfo into a P-256 `VerifyingKey`.
-/// Used to consume the `RekorKey.spki_der` material that
-/// [`TrustRoot::parse`] base64-decoded out of the trusted_root
-/// `publicKey.rawBytes` field.
-pub(super) fn p256_verifying_key_from_spki(spki_der: &[u8]) -> Result<VerifyingKey, String> {
-    use p256::pkcs8::DecodePublicKey;
-    VerifyingKey::from_public_key_der(spki_der).map_err(|e| e.to_string())
 }
 
 /// Build the canonical JSON input the SET is signed over.

@@ -3452,6 +3452,198 @@ async fn registry_signing_keys_are_singleflight_cached() {
 }
 
 #[tokio::test]
+async fn registry_signing_keys_ignore_unauthenticated_disk_cache_and_refresh_on_rotation() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let initial_body = serde_json::json!({
+        "keys": [{
+            "expires": null,
+            "keyid": "SHA256:key-v1",
+            "keytype": "ecdsa-sha2-nistp256",
+            "scheme": "ecdsa-sha2-nistp256",
+            "key": "public-key-v1"
+        }]
+    });
+    Mock::given(method("GET"))
+        .and(path("/-/npm/v1/keys"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(initial_body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let server_uri = server.uri();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let first_client = RegistryClient::new()
+        .with_base_url(&server_uri)
+        .with_cache_dir(Some(cache_dir.path().to_path_buf()))
+        .with_synchronous_cache_writes(true);
+
+    let fetched = first_client
+        .get_registry_signing_keys_arc(&server_uri, None)
+        .await
+        .expect("initial signing key fetch succeeds");
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].keyid, "SHA256:key-v1");
+    assert!(
+        std::fs::read_dir(cache_dir.path())
+            .unwrap()
+            .next()
+            .is_none(),
+        "signing keys must never be persisted to the unauthenticated metadata disk cache"
+    );
+
+    // Plant a poisoned signing-key entry directly in the metadata disk cache; a fresh
+    // client must ignore it and fetch real keys over the network.
+    let destination = RequestDestination::parse(&format!(
+        "{}/-/npm/v1/keys",
+        server_uri.trim_end_matches('/')
+    ))
+    .unwrap();
+    let poisoned_key = format!(
+        "registry-signing-keys:{}:{}",
+        principal_fingerprint(
+            None,
+            first_client.http.identity_fp_for_destination(&destination)
+        ),
+        destination.as_str()
+    );
+    let poisoned_keys = vec![RegistrySigningKey {
+        keyid: "SHA256:attacker-key".to_string(),
+        keytype: "ecdsa-sha2-nistp256".to_string(),
+        scheme: "ecdsa-sha2-nistp256".to_string(),
+        key: "attacker-public-key".to_string(),
+        expires: None,
+    }];
+    first_client.write_metadata_cache_with_directive(
+        &poisoned_key,
+        &poisoned_keys,
+        None,
+        crate::client::cache::MetadataCacheDirective::Unspecified,
+    );
+
+    server.reset().await;
+    let rotated_body = serde_json::json!({
+        "keys": [{
+            "expires": null,
+            "keyid": "SHA256:key-v2",
+            "keytype": "ecdsa-sha2-nistp256",
+            "scheme": "ecdsa-sha2-nistp256",
+            "key": "public-key-v2"
+        }]
+    });
+    Mock::given(method("GET"))
+        .and(path("/-/npm/v1/keys"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rotated_body))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let second_client = RegistryClient::new()
+        .with_base_url(&server_uri)
+        .with_cache_dir(Some(cache_dir.path().to_path_buf()))
+        .with_synchronous_cache_writes(true);
+
+    let from_network = second_client
+        .get_registry_signing_keys_arc(&server_uri, None)
+        .await
+        .expect("network fetch ignores poisoned disk cache");
+    assert_eq!(from_network[0].keyid, "SHA256:key-v2");
+
+    // Repeated read on the same client hits process memory without an extra HTTP call.
+    let cached_in_memory = second_client
+        .get_registry_signing_keys_arc(&server_uri, None)
+        .await
+        .expect("in-memory cache hit succeeds");
+    assert!(Arc::ptr_eq(&from_network, &cached_in_memory));
+
+    // Explicit refresh bypasses process memory to pick up rotated/expired key updates.
+    let refreshed = second_client
+        .refresh_registry_signing_keys_arc(&server_uri, None)
+        .await
+        .expect("explicit refresh fetches live keys");
+    assert_eq!(refreshed[0].keyid, "SHA256:key-v2");
+
+    // Stale-bounded refresh skips the network when the cached keys are still fresh.
+    let throttled = second_client
+        .refresh_registry_signing_keys_arc_if_stale(
+            &server_uri,
+            None,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .expect("fresh cache satisfies stale-bounded refresh without network call");
+    assert!(Arc::ptr_eq(&refreshed, &throttled));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn registry_signing_keys_for_distinct_registries_fetch_concurrently() {
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let slow_server = MockServer::start().await;
+    let fast_server = MockServer::start().await;
+    let body = serde_json::json!({
+        "keys": [{
+            "expires": null,
+            "keyid": "SHA256:key",
+            "keytype": "ecdsa-sha2-nistp256",
+            "scheme": "ecdsa-sha2-nistp256",
+            "key": "public-key"
+        }]
+    });
+    Mock::given(method("GET"))
+        .and(path("/-/npm/v1/keys"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(body.clone())
+                .set_delay(Duration::from_millis(250)),
+        )
+        .expect(1)
+        .mount(&slow_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/-/npm/v1/keys"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&fast_server)
+        .await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let client = RegistryClient::new().with_cache_dir(Some(cache_dir.path().to_path_buf()));
+    let slow_uri = slow_server.uri();
+    let fast_uri = fast_server.uri();
+
+    let started = Instant::now();
+    let slow_fut = async {
+        let keys = client
+            .get_registry_signing_keys_arc(&slow_uri, None)
+            .await
+            .expect("slow fetch succeeds");
+        (keys, started.elapsed())
+    };
+    let fast_fut = async {
+        // Yield once so slow_fut starts first and would hold any shared lock.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let keys = client
+            .get_registry_signing_keys_arc(&fast_uri, None)
+            .await
+            .expect("fast fetch succeeds");
+        (keys, started.elapsed())
+    };
+    let ((slow_keys, slow_elapsed), (fast_keys, fast_elapsed)) = tokio::join!(slow_fut, fast_fut);
+    assert_eq!(slow_keys.len(), 1);
+    assert_eq!(fast_keys.len(), 1);
+    assert!(
+        fast_elapsed < slow_elapsed,
+        "distinct registry signing-key fetch must not block behind slow server (fast={fast_elapsed:?}, slow={slow_elapsed:?})"
+    );
+}
+
+#[tokio::test]
 async fn get_npm_metadata_from_attaches_bearer_auth() {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

@@ -489,16 +489,16 @@ fn test_log(seed: u8) -> TestLog {
         0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00,
     ];
     spki.extend_from_slice(key.verifying_key().as_bytes());
-    let trusted = RekorKey {
-        log_id: Sha256::digest(&spki).to_vec(),
-        spki_der: spki,
-        valid_for: ValidityWindow {
+    let trusted = RekorKey::new(
+        Sha256::digest(&spki).to_vec(),
+        spki,
+        ValidityWindow {
             start: Timestamp::parse_rfc3339("2020-01-01T00:00:00Z").unwrap(),
             end: None,
         },
-        base_url: LOG_URL.into(),
-        checkpoint_key_id: None,
-    };
+        LOG_URL.into(),
+        None,
+    );
     TestLog { key, trusted }
 }
 
@@ -597,16 +597,16 @@ fn a_rekor_v1_checkpoint_counts_the_signature_with_the_logs_key_id_under_any_nam
         .unwrap()
         .as_bytes()
         .to_vec();
-    let log = RekorKey {
-        log_id: Sha256::digest(&spki).to_vec(),
-        spki_der: spki,
-        valid_for: ValidityWindow {
+    let log = RekorKey::new(
+        Sha256::digest(&spki).to_vec(),
+        spki,
+        ValidityWindow {
             start: Timestamp::parse_rfc3339("2020-01-01T00:00:00Z").unwrap(),
             end: None,
         },
-        base_url: "http://localhost:8000".into(),
-        checkpoint_key_id: None,
-    };
+        "http://localhost:8000".into(),
+        None,
+    );
     let text = checkpoint_text("localhost:8000 - 124190645164477", "736");
     let signature: p256::ecdsa::Signature =
         ecdsa::signature::hazmat::PrehashSigner::sign_prehash(&key, &Sha256::digest(&text))

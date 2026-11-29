@@ -1773,21 +1773,181 @@ fn token_expiry_lock_path() -> Result<std::path::PathBuf, String> {
         .ok_or_else(|| "could not determine token-expiry lock path".to_string())
 }
 
-fn read_token_expiries_checked_from(path: &Path) -> Result<HashMap<String, TokenExpiry>, String> {
-    let content =
-        match lpm_common::read_text_file_capped(path, lpm_common::STATE_FILE_SIZE_CAP_BYTES) {
-            Ok(content) => content,
-            Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(HashMap::new()),
-            Err(error) => return Err(format!("token-expiry metadata read error: {error}")),
-        };
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TokenExpiryFileStamp {
+    path: std::path::PathBuf,
+    exists: bool,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
 
-    serde_json::from_str(&content)
-        .map_err(|error| format!("token-expiry metadata JSON error: {error}"))
+impl TokenExpiryFileStamp {
+    fn from_metadata(path: std::path::PathBuf, metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        Self {
+            path,
+            exists: true,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(unix)]
+            ctime: metadata.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: metadata.ctime_nsec(),
+        }
+    }
+
+    fn missing(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            exists: false,
+            len: 0,
+            modified: None,
+            #[cfg(unix)]
+            dev: 0,
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(unix)]
+            ctime: 0,
+            #[cfg(unix)]
+            ctime_nsec: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedTokenExpiries {
+    stamp: TokenExpiryFileStamp,
+    result: Result<std::sync::Arc<HashMap<String, TokenExpiry>>, String>,
+}
+
+fn token_expiry_cache() -> &'static std::sync::RwLock<Option<CachedTokenExpiries>> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<Option<CachedTokenExpiries>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+fn invalidate_token_expiry_cache() {
+    let mut guard = token_expiry_cache()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = None;
+}
+
+fn stat_token_expiry_stamp(path: &Path) -> Option<TokenExpiryFileStamp> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Some(TokenExpiryFileStamp::from_metadata(
+            path.to_path_buf(),
+            &metadata,
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Some(TokenExpiryFileStamp::missing(path.to_path_buf()))
+        }
+        Err(_) => None,
+    }
+}
+
+fn read_token_expiries_checked_with_stamp(
+    path: &Path,
+) -> (
+    Option<TokenExpiryFileStamp>,
+    Result<HashMap<String, TokenExpiry>, String>,
+) {
+    let (bytes, metadata) = match lpm_common::read_regular_file_capped_with_metadata(
+        path,
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(pair) => pair,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+            return (
+                Some(TokenExpiryFileStamp::missing(path.to_path_buf())),
+                Ok(HashMap::new()),
+            );
+        }
+        Err(error) => {
+            return (
+                None,
+                Err(format!("token-expiry metadata read error: {error}")),
+            );
+        }
+    };
+    let stamp = Some(TokenExpiryFileStamp::from_metadata(
+        path.to_path_buf(),
+        &metadata,
+    ));
+    let content = match String::from_utf8(bytes) {
+        Ok(content) => content,
+        Err(error) => {
+            return (
+                stamp,
+                Err(format!("token-expiry metadata UTF-8 error: {error}")),
+            );
+        }
+    };
+    let parsed = serde_json::from_str(&content)
+        .map_err(|error| format!("token-expiry metadata JSON error: {error}"));
+    (stamp, parsed)
+}
+
+fn read_token_expiries_checked_from(path: &Path) -> Result<HashMap<String, TokenExpiry>, String> {
+    read_token_expiries_checked_with_stamp(path).1
+}
+
+fn read_token_expiries_cached_from(
+    path: &Path,
+) -> Result<std::sync::Arc<HashMap<String, TokenExpiry>>, String> {
+    let observed_stamp = stat_token_expiry_stamp(path);
+    if let Some(stamp) = observed_stamp.as_ref() {
+        let guard = token_expiry_cache()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref()
+            && cached.stamp == *stamp
+        {
+            return cached.result.clone();
+        }
+    }
+
+    let (stamp, result) = if observed_stamp.as_ref().is_some_and(|stamp| !stamp.exists) {
+        (observed_stamp, Ok(std::sync::Arc::new(HashMap::new())))
+    } else {
+        let (read_stamp, parsed) = read_token_expiries_checked_with_stamp(path);
+        (read_stamp, parsed.map(std::sync::Arc::new))
+    };
+
+    if let Some(stamp) = stamp {
+        let mut guard = token_expiry_cache()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(CachedTokenExpiries {
+            stamp,
+            result: result.clone(),
+        });
+    }
+    result
 }
 
 fn read_token_expiries_checked() -> Result<HashMap<String, TokenExpiry>, String> {
     let path = token_expiry_path().ok_or("could not determine token-expiry path")?;
     read_token_expiries_checked_from(&path)
+}
+
+fn read_token_expiries_cached() -> Result<std::sync::Arc<HashMap<String, TokenExpiry>>, String> {
+    let path = token_expiry_path().ok_or("could not determine token-expiry path")?;
+    read_token_expiries_cached_from(&path)
 }
 
 fn write_token_expiries_checked(
@@ -1823,6 +1983,7 @@ fn mutate_token_expiries(
         if mutation(&mut expiries) {
             write_token_expiries_checked(&path, &expiries, write)
                 .map_err(lpm_common::LpmError::CredentialStorage)?;
+            invalidate_token_expiry_cache();
         }
         Ok(())
     })
@@ -1831,7 +1992,9 @@ fn mutate_token_expiries(
 
 /// Read stored token expiry data.
 pub fn read_token_expiries() -> std::collections::HashMap<String, TokenExpiry> {
-    read_token_expiries_checked().unwrap_or_default()
+    read_token_expiries_cached()
+        .map(|expiries| (*expiries).clone())
+        .unwrap_or_default()
 }
 
 /// Store a token expiry reminder.
@@ -1873,14 +2036,21 @@ pub(crate) fn set_session_access_token_expiry_checked(
     })
 }
 
-fn session_access_token_expiry(registry: &str) -> Option<lpm_common::Timestamp> {
-    let expiries = read_token_expiries();
+fn session_access_token_expiry_in(
+    expiries: &HashMap<String, TokenExpiry>,
+    registry: &str,
+) -> Option<lpm_common::Timestamp> {
     let expiry = expiries
         .get(registry_key(registry))?
         .session_access_expires_at
         .as_deref()?;
 
     lpm_common::Timestamp::parse_rfc3339(expiry).ok()
+}
+
+fn session_access_token_expiry(registry: &str) -> Option<lpm_common::Timestamp> {
+    let expiries = read_token_expiries_cached().ok()?;
+    session_access_token_expiry_in(&expiries, registry)
 }
 
 /// Returns true when a stored session access token is already expired.
@@ -1897,6 +2067,17 @@ pub fn should_refresh_session_access_token(registry: &str) -> bool {
     })
 }
 
+/// Returns true when local session-expiry metadata indicates a proactive
+/// refresh is needed — either the cached access token is already expired or
+/// the local metadata file is corrupted and cannot be trusted.
+pub fn session_needs_proactive_refresh(registry: &str) -> bool {
+    match read_token_expiries_cached() {
+        Ok(expiries) => session_access_token_expiry_in(&expiries, registry)
+            .is_some_and(|expiry| expiry <= lpm_common::Timestamp::now()),
+        Err(_) => token_expiry_path().is_some(),
+    }
+}
+
 /// Returns true if the local session-expiry metadata exists but cannot be read
 /// as a complete metadata map. Missing metadata is not corruption.
 pub fn session_metadata_corrupted() -> bool {
@@ -1905,7 +2086,7 @@ pub fn session_metadata_corrupted() -> bool {
 
 fn session_metadata_corruption_error() -> Option<String> {
     let path = token_expiry_path()?;
-    read_token_expiries_checked_from(&path).err()
+    read_token_expiries_cached_from(&path).err()
 }
 
 /// Remove a token expiry reminder (called on logout).
@@ -6997,5 +7178,112 @@ mod tests {
             sanitize_custom_registry_url_for_display("https://registry.example"),
             "https://registry.example"
         );
+    }
+
+    #[test]
+    fn token_expiry_cache_reuses_parsed_map_and_invalidates_on_external_change_or_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".token-expiry.json");
+        let future =
+            (lpm_common::Timestamp::now() + lpm_common::timestamp::Duration::hours(1)).to_rfc3339();
+        let past =
+            (lpm_common::Timestamp::now() - lpm_common::timestamp::Duration::hours(1)).to_rfc3339();
+
+        let missing = read_token_expiries_cached_from(&path).expect("missing file is empty map");
+        assert!(missing.is_empty());
+
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "https://lpm.dev": {
+                    "expires": "",
+                    "reminded_7d": false,
+                    "reminded_1d": false,
+                    "session_access_expires_at": future
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let first = read_token_expiries_cached_from(&path).expect("valid token expiry JSON");
+        let second = read_token_expiries_cached_from(&path).expect("cached read");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "unchanged file must return the cached Arc without re-parsing"
+        );
+        assert!(
+            !session_access_token_expiry_in(&first, "https://lpm.dev")
+                .is_some_and(|exp| exp <= lpm_common::Timestamp::now())
+        );
+
+        // External atomic replacement with expired timestamp must invalidate the cache.
+        let tmp = dir.path().join(".token-expiry.json.tmp");
+        std::fs::write(
+            &tmp,
+            serde_json::json!({
+                "https://lpm.dev": {
+                    "expires": "",
+                    "reminded_7d": true,
+                    "reminded_1d": false,
+                    "session_access_expires_at": past
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        let updated = read_token_expiries_cached_from(&path).expect("re-parsed after replace");
+        assert!(!std::sync::Arc::ptr_eq(&first, &updated));
+        assert!(
+            session_access_token_expiry_in(&updated, "https://lpm.dev")
+                .is_some_and(|exp| exp <= lpm_common::Timestamp::now())
+        );
+
+        // External corruption must surface as Err rather than returning stale Ok data.
+        std::fs::write(&path, "{not-valid-json").unwrap();
+        assert!(read_token_expiries_cached_from(&path).is_err());
+
+        // A failed bounded read (oversized file) must not cache its error under a
+        // post-error stamp so immediate repair by another process is read cleanly.
+        let oversized = vec![b' '; (lpm_common::STATE_FILE_SIZE_CAP_BYTES as usize) + 64];
+        std::fs::write(&path, &oversized).unwrap();
+        let (read_stamp, read_result) = read_token_expiries_checked_with_stamp(&path);
+        assert!(read_result.is_err());
+        assert!(
+            read_stamp.is_none(),
+            "failed file read must not attach a post-error file stamp for caching"
+        );
+        assert!(read_token_expiries_cached_from(&path).is_err());
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "https://lpm.dev": {
+                    "expires": "",
+                    "reminded_7d": false,
+                    "reminded_1d": false,
+                    "session_access_expires_at": future
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let repaired =
+            read_token_expiries_cached_from(&path).expect("repaired file after failed read");
+        assert!(session_access_token_expiry_in(&repaired, "https://lpm.dev").is_some());
+
+        // Scoped HOME test for the combined `session_needs_proactive_refresh` entry point.
+        let home = tempfile::tempdir().unwrap();
+        let _env = super::test_env::ScopedEnv::set([
+            ("HOME", home.path().as_os_str().to_os_string()),
+            ("USERPROFILE", home.path().as_os_str().to_os_string()),
+            ("LPM_HOME", home.path().join(".lpm").into_os_string()),
+        ]);
+        assert!(!session_needs_proactive_refresh("https://lpm.dev"));
+        set_session_access_token_expiry("https://lpm.dev", &future);
+        assert!(!session_needs_proactive_refresh("https://lpm.dev"));
+        set_session_access_token_expiry("https://lpm.dev", &past);
+        assert!(session_needs_proactive_refresh("https://lpm.dev"));
+        std::fs::write(home.path().join(".lpm/.token-expiry.json"), "{corrupt").unwrap();
+        assert!(session_needs_proactive_refresh("https://lpm.dev"));
     }
 }

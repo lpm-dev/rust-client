@@ -525,8 +525,7 @@ impl RegistryClient {
             // expiry metadata on success, so the metadata-missing
             // path stays optimistic (no refresh fired).
             let needs_proactive = !session.has_token()?
-                || lpm_auth::is_session_access_token_expired(session.registry_url())
-                || lpm_auth::session_metadata_corrupted();
+                || lpm_auth::session_needs_proactive_refresh(session.registry_url());
             if needs_proactive
                 && let Err(error) = session.refresh_now().await
                 && error.is_credential_storage_failure()
@@ -878,12 +877,6 @@ impl RegistryClient {
         request_builder: reqwest::RequestBuilder,
         auth: Option<&crate::npmrc::RegistryAuth>,
     ) -> Result<reqwest::Response, LpmError> {
-        // Reject insecure non-localhost HTTP before making any request
-        self.validate_base_url()?;
-
-        // Clone the request for potential retries.
-        // reqwest::RequestBuilder can only be sent once, so we need to rebuild.
-        // We use try_clone() on the built request.
         let request = request_builder
             .build()
             .map_err(|e| LpmError::Network(format!("failed to build request: {e}")))?;
@@ -918,7 +911,6 @@ impl RegistryClient {
         &self,
         request_builder: reqwest::RequestBuilder,
     ) -> Result<Answered, LpmError> {
-        self.validate_base_url()?;
         let request = request_builder
             .build()
             .map_err(|e| LpmError::Network(format!("failed to build request: {e}")))?;
@@ -956,13 +948,17 @@ impl RegistryClient {
 
         let mut last_error = None;
         let mut waited_long = false;
-        let can_reselect_redirect_clients = request.try_clone().is_some();
+        let mut first_attempt_req = request.try_clone();
+        let can_reselect_redirect_clients = first_attempt_req.is_some();
 
         for attempt in 0..=MAX_RETRIES {
             tracing::event!(name: "request_attempt", target: "lpm_install_timeline", tracing::Level::TRACE, attempt = attempt as u64);
-            let req = request.try_clone().ok_or_else(|| {
-                LpmError::Network("request body cannot be retried (not cloneable)".into())
-            })?;
+            let req = match first_attempt_req.take() {
+                Some(req) => req,
+                None => request.try_clone().ok_or_else(|| {
+                    LpmError::Network("request body cannot be retried (not cloneable)".into())
+                })?,
+            };
 
             let response = if let Some(client) = client_override.as_ref() {
                 client.execute(req).await

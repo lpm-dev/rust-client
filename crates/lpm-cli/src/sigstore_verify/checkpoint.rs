@@ -10,8 +10,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use sha2::{Digest, Sha256, Sha384};
 
 use super::RekorKey;
-use super::chain::verify_ecdsa_prehash;
 use super::der::{self, Reader};
+use super::trust_root::CachedLogKey;
 
 /// More signature lines than any real checkpoint carries; Go's note
 /// parser stops at the same bound.
@@ -58,9 +58,7 @@ pub(super) fn verify_checkpoint(
         if signed_as.is_some() {
             continue;
         }
-        signer
-            .key
-            .verify(text.as_bytes(), &signature[4..])
+        verify_cached_log_key(signer.key, text.as_bytes(), &signature[4..])
             .map_err(|why| format!("the log's signature on the checkpoint: {why}"))?;
         signed_as = Some(name);
     }
@@ -139,18 +137,18 @@ pub(crate) fn unverified_tree_head(envelope: &str) -> Result<(u64, Vec<u8>), Str
 /// Which signature lines on a checkpoint are a log's.
 struct LogSigner<'a> {
     log: &'a RekorKey,
-    key: LogKey,
+    key: &'a CachedLogKey,
     style: LogStyle,
-    host: Option<String>,
+    host: Option<&'a str>,
 }
 
 impl<'a> LogSigner<'a> {
     fn new(log: &'a RekorKey, style: LogStyle) -> Result<Self, String> {
         Ok(Self {
             log,
-            key: LogKey::from_spki(&log.spki_der)?,
+            key: log.cached_log_key().map_err(str::to_owned)?,
             style,
-            host: log_name(&log.base_url),
+            host: log.cached_log_host(),
         })
     }
 
@@ -163,16 +161,25 @@ impl<'a> LogSigner<'a> {
     /// ID commits to nothing, so it doesn't stand in for the host. Rekor v1
     /// is matched by key ID alone, as Rekor's own verifier matches it.
     fn signs_as(&self, name: &str, key_id: &[u8]) -> bool {
-        match &self.key {
-            LogKey::Ecdsa { .. } => {
-                key_id == self.key.key_id("")
-                    && (self.style == LogStyle::RekorV1 || self.host.as_deref() == Some(name))
+        match self.key {
+            CachedLogKey::P256 {
+                spki_sha256_prefix, ..
             }
-            LogKey::Ed25519(_) => {
-                let full = self.key.full_key_id(name);
+            | CachedLogKey::P384 {
+                spki_sha256_prefix, ..
+            } => {
+                key_id == spki_sha256_prefix.as_slice()
+                    && (self.style == LogStyle::RekorV1 || self.host == Some(name))
+            }
+            CachedLogKey::Ed25519(key) => {
+                let mut hasher = Sha256::new();
+                hasher.update(name.as_bytes());
+                hasher.update([b'\n', 0x01]);
+                hasher.update(key.as_bytes());
+                let full: [u8; 32] = hasher.finalize().into();
                 key_id == &full[..4]
                     && (self.style == LogStyle::RekorV1
-                        || self.host.as_deref() == Some(name)
+                        || self.host == Some(name)
                         || self.log.log_id == full
                         || self.log.checkpoint_key_id.as_deref() == Some(&full[..]))
             }
@@ -295,82 +302,35 @@ fn parse_checkpoint_text(text: &str) -> Result<CheckpointText, String> {
     })
 }
 
-enum LogKey {
-    Ed25519(ed25519_dalek::VerifyingKey),
-    /// SubjectPublicKeyInfo DER, with the hash its curve signs with.
-    Ecdsa {
-        spki_der: Vec<u8>,
-        sha384: bool,
-    },
-}
+fn verify_cached_log_key(key: &CachedLogKey, text: &[u8], signature: &[u8]) -> Result<(), String> {
+    use ecdsa::signature::hazmat::PrehashVerifier;
 
-impl LogKey {
-    fn from_spki(spki_der: &[u8]) -> Result<Self, String> {
-        if let Some(raw) = ed25519_spki_key(spki_der) {
-            return ed25519_dalek::VerifyingKey::from_bytes(&raw)
-                .map(Self::Ed25519)
-                .map_err(|e| format!("the log's Ed25519 key is invalid: {e}"));
+    match key {
+        CachedLogKey::Ed25519(key) => {
+            let signature = ed25519_dalek::Signature::from_slice(signature)
+                .map_err(|e| format!("not an Ed25519 signature: {e}"))?;
+            key.verify_strict(text, &signature)
+                .map_err(|e| format!("Ed25519 signature did not verify: {e}"))
         }
-        use p256::pkcs8::DecodePublicKey;
-        if p256::ecdsa::VerifyingKey::from_public_key_der(spki_der).is_ok() {
-            return Ok(Self::Ecdsa {
-                spki_der: spki_der.to_vec(),
-                sha384: false,
-            });
+        CachedLogKey::P256 { key, .. } => {
+            let digest = Sha256::digest(text);
+            let signature = p256::ecdsa::Signature::from_der(signature)
+                .map_err(|e| format!("signature is not valid DER ECDSA: {e}"))?;
+            key.verify_prehash(digest.as_slice(), &signature)
+                .map_err(|e| format!("ECDSA P-256 signature did not verify: {e}"))
         }
-        if p384::ecdsa::VerifyingKey::from_public_key_der(spki_der).is_ok() {
-            return Ok(Self::Ecdsa {
-                spki_der: spki_der.to_vec(),
-                sha384: true,
-            });
-        }
-        Err("the log's key is not an Ed25519, ECDSA P-256 or ECDSA P-384 key".into())
-    }
-
-    /// The C2SP key ID, the first four bytes of [`Self::full_key_id`].
-    fn key_id(&self, name: &str) -> [u8; 4] {
-        let full = self.full_key_id(name);
-        [full[0], full[1], full[2], full[3]]
-    }
-
-    /// For Ed25519, the hash of the key name, a newline, signature type
-    /// 0x01 and the raw key; for ECDSA, the hash of the
-    /// SubjectPublicKeyInfo, whatever the name.
-    fn full_key_id(&self, name: &str) -> [u8; 32] {
-        match self {
-            Self::Ed25519(key) => {
-                let mut hasher = Sha256::new();
-                hasher.update(name.as_bytes());
-                hasher.update([b'\n', 0x01]);
-                hasher.update(key.as_bytes());
-                hasher.finalize().into()
-            }
-            Self::Ecdsa { spki_der, .. } => Sha256::digest(spki_der).into(),
-        }
-    }
-
-    fn verify(&self, text: &[u8], signature: &[u8]) -> Result<(), String> {
-        match self {
-            Self::Ed25519(key) => {
-                let signature = ed25519_dalek::Signature::from_slice(signature)
-                    .map_err(|e| format!("not an Ed25519 signature: {e}"))?;
-                key.verify_strict(text, &signature)
-                    .map_err(|e| format!("Ed25519 signature did not verify: {e}"))
-            }
-            Self::Ecdsa { spki_der, sha384 } => {
-                let digest = if *sha384 {
-                    Sha384::digest(text).to_vec()
-                } else {
-                    Sha256::digest(text).to_vec()
-                };
-                verify_ecdsa_prehash(spki_der, &digest, signature)
-            }
+        CachedLogKey::P384 { key, .. } => {
+            let digest = Sha384::digest(text);
+            let signature = p384::ecdsa::Signature::from_der(signature)
+                .map_err(|e| format!("signature is not valid DER ECDSA: {e}"))?;
+            key.verify_prehash(digest.as_slice(), &signature)
+                .map_err(|e| format!("ECDSA P-384 signature did not verify: {e}"))
         }
     }
 }
 
 /// The raw key of an Ed25519 SubjectPublicKeyInfo (RFC 8410).
-fn ed25519_spki_key(spki_der: &[u8]) -> Option<[u8; 32]> {
+pub(super) fn ed25519_spki_key(spki_der: &[u8]) -> Option<[u8; 32]> {
     const OID_ED25519: &[u8] = &[0x2B, 0x65, 0x70];
     let mut outer = Reader::new(spki_der);
     let mut spki = outer

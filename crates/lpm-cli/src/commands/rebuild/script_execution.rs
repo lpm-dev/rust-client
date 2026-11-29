@@ -13,6 +13,132 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+/// Prebuilt per-package sandbox and base environment reused across `preinstall`,
+/// `install`, and `postinstall` phases of the same package.
+pub(super) struct PreparedPackageScripts {
+    sandbox: Box<dyn lpm_sandbox::Sandbox>,
+    sandbox_mode: SandboxMode,
+    package_dir: PathBuf,
+    base_envs: HashMap<OsString, OsString>,
+    npm_context: lpm_runner::npm_context::NpmScriptContext,
+}
+
+impl PreparedPackageScripts {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        tools: &super::lifecycle_tools::LifecycleTools,
+        pkg_name: &str,
+        pkg_version: &str,
+        package_dir: &Path,
+        project_dir: &Path,
+        env: &super::sandbox_env::ChildEnvironment,
+        sandbox_mode: SandboxMode,
+        read_project_full: bool,
+        sandbox_options: &lpm_sandbox::SandboxOptions,
+        extra_write_dirs: &[PathBuf],
+        extra_secret_read_allow: &[PathBuf],
+        store_root: &Path,
+        home_dir: &Path,
+        tmpdir: &Path,
+        policy_project_dir: &Path,
+    ) -> Result<Self, String> {
+        use lpm_sandbox::{SandboxSpec, new_for_platform_with_options};
+
+        let base_envs: HashMap<_, _> = build_lifecycle_environment(
+            env,
+            project_dir,
+            tmpdir,
+            Some(&tools.bin_dir),
+            tools.project_bins,
+            tools.node_gyp.as_ref(),
+            sandboxed_headers_dir(sandbox_mode, sandbox_options, home_dir).as_deref(),
+        )
+        .into_iter()
+        .collect();
+        let npm_context = lpm_runner::npm_context::NpmScriptContext::new(
+            Some(pkg_name),
+            Some(pkg_version),
+            package_dir,
+            &std::env::current_dir().map_err(|e| e.to_string())?,
+        );
+        let spec = SandboxSpec {
+            package_dir: package_dir.to_path_buf(),
+            project_dir: policy_project_dir.to_path_buf(),
+            package_name: pkg_name.to_string(),
+            package_version: pkg_version.to_string(),
+            store_root: store_root.to_path_buf(),
+            home_dir: home_dir.to_path_buf(),
+            tmpdir: tmpdir.to_path_buf(),
+            read_project_full,
+            secret_read_allow: extra_secret_read_allow.to_vec(),
+            dependency_read_dirs: tools.sandbox_read_dirs(),
+            extra_write_dirs: extra_write_dirs.to_vec(),
+        };
+        let sandbox = new_for_platform_with_options(spec, sandbox_mode, sandbox_options.clone())
+            .map_err(|e| format!("sandbox init failed: {e}"))?;
+        Ok(Self {
+            sandbox,
+            sandbox_mode,
+            package_dir: package_dir.to_path_buf(),
+            base_envs,
+            npm_context,
+        })
+    }
+
+    pub(super) fn execute_phase(
+        &self,
+        cmd: &str,
+        phase: &str,
+        timeout: &Duration,
+        cancelled: &AtomicBool,
+        json_output: bool,
+    ) -> Result<(), String> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Lifecycle script interrupted".to_string());
+        }
+        let mut envs = self.base_envs.clone();
+        self.npm_context.apply(&mut envs, phase, cmd);
+        let envs = envs.into_iter().collect::<Vec<_>>();
+
+        let start = std::time::Instant::now();
+
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Lifecycle script interrupted".to_string());
+        }
+        let (mut child, _directory) = spawn_with_sandbox(
+            self.sandbox.as_ref(),
+            self.sandbox_mode,
+            cmd,
+            &self.package_dir,
+            &envs,
+            lpm_sandbox::SandboxStdio::Inherit,
+            None,
+        )?;
+        let output_readers = spawn_sanitized_output_readers(&mut child, json_output);
+
+        let output =
+            wait_with_timeout_or_cancel(child, timeout, cancelled, "Lifecycle script interrupted");
+        output_readers.finish_and_join();
+
+        match output {
+            Ok(status) => {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("Lifecycle script interrupted".to_string());
+                }
+                if status.success() {
+                    let elapsed = start.elapsed();
+                    tracing::debug!("script completed in {:.1}s", elapsed.as_secs_f64());
+                    Ok(())
+                } else {
+                    Err(format!("exit code {}", status.code().unwrap_or(-1)))
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_script(
     cmd: &str,
@@ -39,71 +165,24 @@ pub(super) fn execute_script(
     if cancelled.load(Ordering::Acquire) {
         return Err("Lifecycle script interrupted".to_string());
     }
-    let mut envs: HashMap<_, _> = build_lifecycle_environment(
-        env,
-        project_dir,
-        tmpdir,
-        Some(&tools.bin_dir),
-        tools.project_bins,
-        tools.node_gyp.as_ref(),
-        sandboxed_headers_dir(sandbox_mode, sandbox_options, home_dir).as_deref(),
-    )
-    .into_iter()
-    .collect();
-    lpm_runner::npm_context::NpmScriptContext::new(
-        Some(pkg_name),
-        Some(pkg_version),
-        package_dir,
-        &std::env::current_dir().map_err(|e| e.to_string())?,
-    )
-    .apply(&mut envs, phase, cmd);
-    let envs = envs.into_iter().collect::<Vec<_>>();
-
-    let start = std::time::Instant::now();
-
-    if cancelled.load(Ordering::Acquire) {
-        return Err("Lifecycle script interrupted".to_string());
-    }
-    let (mut child, _directory) = spawn_lifecycle_child(
-        cmd,
+    let prepared = PreparedPackageScripts::new(
+        tools,
         pkg_name,
         pkg_version,
         package_dir,
-        policy_project_dir,
-        &envs,
+        project_dir,
+        env,
         sandbox_mode,
         read_project_full,
         sandbox_options,
         extra_write_dirs,
         extra_secret_read_allow,
-        &tools.sandbox_read_dirs(),
         store_root,
         home_dir,
         tmpdir,
-        lpm_sandbox::SandboxStdio::Inherit,
-        None,
+        policy_project_dir,
     )?;
-    let output_readers = spawn_sanitized_output_readers(&mut child, json_output);
-
-    let output =
-        wait_with_timeout_or_cancel(child, timeout, cancelled, "Lifecycle script interrupted");
-    output_readers.finish_and_join();
-
-    match output {
-        Ok(status) => {
-            if cancelled.load(Ordering::Acquire) {
-                return Err("Lifecycle script interrupted".to_string());
-            }
-            if status.success() {
-                let elapsed = start.elapsed();
-                tracing::debug!("script completed in {:.1}s", elapsed.as_secs_f64());
-                Ok(())
-            } else {
-                Err(format!("exit code {}", status.code().unwrap_or(-1)))
-            }
-        }
-        Err(e) => Err(e),
-    }
+    prepared.execute_phase(cmd, phase, timeout, cancelled, json_output)
 }
 
 /// Settings that keep a package manager started by a dependency's
@@ -261,9 +340,11 @@ pub(super) fn host_path(path: &OsStr, project_dir: &Path) -> OsString {
     let lpm_state = project_dir.join(".lpm");
     let resolved_lpm_state = lpm_state.canonicalize().ok();
     let host = std::env::split_paths(path).filter(|entry| {
+        if !entry.is_absolute() {
+            return false;
+        }
         let resolved = entry.canonicalize().unwrap_or_else(|_| entry.clone());
-        entry.is_absolute()
-            && !entry.starts_with(&lpm_state)
+        !entry.starts_with(&lpm_state)
             && !resolved_lpm_state
                 .as_ref()
                 .is_some_and(|state| resolved.starts_with(state))
@@ -334,7 +415,7 @@ pub(super) fn spawn_lifecycle_child(
     ),
     String,
 > {
-    use lpm_sandbox::{SandboxSpec, SandboxStdio, SandboxedCommand, new_for_platform_with_options};
+    use lpm_sandbox::{SandboxSpec, new_for_platform_with_options};
 
     if let Some(directory) = retained_directory {
         validate_retained_lifecycle_directory(package_dir, directory)?;
@@ -366,6 +447,34 @@ pub(super) fn spawn_lifecycle_child(
     if let Some(directory) = retained_directory {
         validate_retained_lifecycle_directory(package_dir, directory)?;
     }
+
+    spawn_with_sandbox(
+        sandbox.as_ref(),
+        sandbox_mode,
+        cmd,
+        package_dir,
+        envs,
+        stdin,
+        retained_directory,
+    )
+}
+
+fn spawn_with_sandbox(
+    sandbox: &dyn lpm_sandbox::Sandbox,
+    sandbox_mode: SandboxMode,
+    cmd: &str,
+    package_dir: &Path,
+    envs: &[(OsString, OsString)],
+    stdin: lpm_sandbox::SandboxStdio,
+    retained_directory: Option<&cap_std::fs::Dir>,
+) -> Result<
+    (
+        std::process::Child,
+        Option<lpm_common::script_directory::ScriptDirectory>,
+    ),
+    String,
+> {
+    use lpm_sandbox::{SandboxStdio, SandboxedCommand};
 
     let (shell_program, shell_args) = platform_shell_invocation(cmd)?;
     // Without the sandbox, cmd.exe reaches a package in a network folder

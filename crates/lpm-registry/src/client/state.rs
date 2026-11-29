@@ -18,6 +18,13 @@ pub(super) enum MetadataCommandCachePolicy {
 }
 pub(super) type MetadataCommandCachePolicies =
     Arc<std::sync::Mutex<HashMap<String, MetadataCommandCachePolicy>>>;
+pub(super) struct CachedRegistrySigningKeys {
+    pub(super) keys: Arc<[RegistrySigningKey]>,
+    pub(super) fetched_at: std::time::Instant,
+}
+
+pub(super) type RegistrySigningKeysCache =
+    Arc<std::sync::RwLock<HashMap<String, CachedRegistrySigningKeys>>>;
 pub(super) const MAX_NPMRC_TLS_CLIENT_SETS: usize = 64;
 const HTTP_CLIENTS_PER_TLS_SET: u64 = 3;
 
@@ -586,8 +593,12 @@ pub struct RegistryClient {
     pub(super) http: Arc<HttpClients>,
     /// Base URL of the LPM registry (default: https://lpm.dev).
     pub(super) base_url: String,
+    /// Pre-parsed `base_url` to avoid re-parsing on every request and redirect hop.
+    pub(super) base_url_parsed: Option<reqwest::Url>,
     /// Base URL of the direct npm registry fallback.
     pub(super) npm_registry_url: String,
+    /// Pre-parsed `npm_registry_url` to avoid re-parsing on every request.
+    pub(super) npm_registry_url_parsed: Option<reqwest::Url>,
     /// Origin that serves requests addressed to `npm_registry_url`, which
     /// keeps its identity in lockfiles and routing.
     pub(super) npm_transport_url: Option<String>,
@@ -630,8 +641,7 @@ pub struct RegistryClient {
     pub(super) package_read_recovery: Arc<tokio::sync::Mutex<bool>>,
     /// Process-local cache for registry package-signing keys, keyed by
     /// registry URL plus auth/mTLS principal.
-    pub(super) registry_signing_keys_cache:
-        Arc<tokio::sync::Mutex<HashMap<String, Vec<RegistrySigningKey>>>>,
+    pub(super) registry_signing_keys_cache: RegistrySigningKeysCache,
     /// Precomputed ASCII-serialized origin of `base_url`.
     /// Avoids re-parsing + re-allocating on every `is_configured_origin` call.
     pub(super) base_url_origin: String,
@@ -647,13 +657,107 @@ pub struct RegistryClient {
 // Per-origin HTTP client cache
 // ============================================================================
 
-/// Two configuration-equivalent HTTP clients paired with an opaque
+/// Lazily-constructed HTTP client pools backed by pre-validated TLS roots and
+/// optional client identity. Each pool slot initializes on first use via
+/// `OnceLock`, avoiding upfront construction of unused pools and lanes while
+/// preserving pointer stability for `for_url_no_build`.
+pub(super) struct LazyTlsClientSet {
+    pub(super) connect_timeout: Duration,
+    pub(super) read_timeout: Duration,
+    pub(super) roots: super::config::TrustedRoots,
+    pub(super) strict_ssl_false: bool,
+    pub(super) has_extra_roots: bool,
+    pub(super) identity: Option<reqwest::Identity>,
+    pub(super) client: std::sync::OnceLock<reqwest::Client>,
+    pub(super) policy_metadata_lanes:
+        std::sync::OnceLock<Arc<[std::sync::OnceLock<reqwest::Client>]>>,
+    pub(super) request_lanes: std::sync::OnceLock<Arc<[std::sync::OnceLock<reqwest::Client>]>>,
+    pub(super) transfer_client: std::sync::OnceLock<reqwest::Client>,
+}
+
+impl LazyTlsClientSet {
+    fn build(&self, pool: super::http::ClientPool) -> reqwest::Client {
+        let build = || {
+            RegistryClient::build_prepared_tls_pool_client(self, pool)
+                .expect("pre-validated TLS configuration never fails to build")
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(build)
+            }
+            _ => build(),
+        }
+    }
+
+    pub(super) fn general(&self) -> &reqwest::Client {
+        self.client
+            .get_or_init(|| self.build(super::http::ClientPool::General))
+    }
+
+    pub(super) fn select(&self, pool: super::http::ClientPool) -> reqwest::Client {
+        match pool {
+            super::http::ClientPool::General => self.general().clone(),
+            super::http::ClientPool::PolicyMetadata(lane) => {
+                let lanes = self.policy_metadata_lanes.get_or_init(|| {
+                    let count = super::http::policy_metadata_lane_count(
+                        std::env::var("LPM_HTTP").ok().as_deref(),
+                    );
+                    (0..count)
+                        .map(|_| std::sync::OnceLock::new())
+                        .collect::<Vec<_>>()
+                        .into()
+                });
+                lanes[lane % lanes.len()]
+                    .get_or_init(|| self.build(super::http::ClientPool::PolicyMetadata(lane)))
+                    .clone()
+            }
+            super::http::ClientPool::ManualRedirect(lane) => {
+                let lanes = self.request_lanes.get_or_init(|| {
+                    let count =
+                        super::http::request_lane_count(std::env::var("LPM_HTTP").ok().as_deref());
+                    (0..count)
+                        .map(|_| std::sync::OnceLock::new())
+                        .collect::<Vec<_>>()
+                        .into()
+                });
+                lanes[lane % lanes.len()]
+                    .get_or_init(|| self.build(super::http::ClientPool::ManualRedirect(lane)))
+                    .clone()
+            }
+            super::http::ClientPool::Transfer => self
+                .transfer_client
+                .get_or_init(|| self.build(super::http::ClientPool::Transfer))
+                .clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_general_built(&self) -> bool {
+        self.client.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn built_pool_count(&self) -> usize {
+        let mut count = usize::from(self.client.get().is_some())
+            + usize::from(self.transfer_client.get().is_some());
+        if let Some(lanes) = self.policy_metadata_lanes.get() {
+            count += lanes.iter().filter(|slot| slot.get().is_some()).count();
+        }
+        if let Some(lanes) = self.request_lanes.get() {
+            count += lanes.iter().filter(|slot| slot.get().is_some()).count();
+        }
+        count
+    }
+}
+
+pub(super) enum CachedClientKind {
+    #[cfg(test)]
+    Eager(Box<super::http::HttpClientSet>),
+    Lazy(Box<LazyTlsClientSet>),
+}
+
+/// Configuration-equivalent HTTP client pools paired with an opaque
 /// fingerprint of their TLS identity.
-///
-/// `client` handles the general registry waterfall. The separate policy
-/// metadata client keeps large, late release-time responses off that
-/// connection pool so HTTP/2 flow control does not serialize unrelated
-/// abbreviated packuments.
 ///
 /// `identity_fp` is `Some(<16-hex>)` when the client uses a client
 /// certificate (per-origin or global) and `None` for clients with no
@@ -663,17 +767,71 @@ pub struct RegistryClient {
 /// identity = different cache namespace.
 #[derive(Clone)]
 pub(super) struct CachedClient {
-    pub(super) client: reqwest::Client,
-    /// Redirect-disabled clients for large policy/release-time packuments, each
-    /// with its own connection pool. Never empty.
-    pub(super) policy_metadata_lanes: Arc<[reqwest::Client]>,
-    /// Redirect-disabled clients that carry registry requests in turn, each
-    /// with its own connection pool. Never empty.
-    pub(super) request_lanes: Arc<[reqwest::Client]>,
-    /// Redirect-disabled client without a read timeout, for requests that
-    /// move a tarball.
-    pub(super) transfer_client: reqwest::Client,
+    inner: Arc<CachedClientKind>,
     pub(super) identity_fp: Option<Arc<str>>,
+}
+
+impl CachedClient {
+    #[cfg(test)]
+    pub(super) fn from_eager(
+        set: super::http::HttpClientSet,
+        identity_fp: Option<Arc<str>>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(CachedClientKind::Eager(Box::new(set))),
+            identity_fp,
+        }
+    }
+
+    pub(super) fn from_lazy(set: LazyTlsClientSet, identity_fp: Option<Arc<str>>) -> Self {
+        Self {
+            inner: Arc::new(CachedClientKind::Lazy(Box::new(set))),
+            identity_fp,
+        }
+    }
+
+    pub(super) fn general(&self) -> &reqwest::Client {
+        match self.inner.as_ref() {
+            #[cfg(test)]
+            CachedClientKind::Eager(set) => &set.client,
+            CachedClientKind::Lazy(lazy) => lazy.general(),
+        }
+    }
+
+    pub(super) fn select(&self, pool: super::http::ClientPool) -> reqwest::Client {
+        match self.inner.as_ref() {
+            #[cfg(test)]
+            CachedClientKind::Eager(set) => match pool {
+                super::http::ClientPool::General => set.client.clone(),
+                super::http::ClientPool::PolicyMetadata(lane) => {
+                    set.policy_metadata_lanes[lane % set.policy_metadata_lanes.len()].clone()
+                }
+                super::http::ClientPool::ManualRedirect(lane) => {
+                    set.request_lanes[lane % set.request_lanes.len()].clone()
+                }
+                super::http::ClientPool::Transfer => set.transfer_client.clone(),
+            },
+            CachedClientKind::Lazy(lazy) => lazy.select(pool),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_general_built(&self) -> bool {
+        match self.inner.as_ref() {
+            CachedClientKind::Eager(_) => true,
+            CachedClientKind::Lazy(lazy) => lazy.is_general_built(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn built_pool_count(&self) -> usize {
+        match self.inner.as_ref() {
+            CachedClientKind::Eager(set) => {
+                2 + set.policy_metadata_lanes.len() + set.request_lanes.len()
+            }
+            CachedClientKind::Lazy(lazy) => lazy.built_pool_count(),
+        }
+    }
 }
 
 /// The client set for origins without TLS configuration of their own. A
@@ -778,14 +936,14 @@ impl DefaultClient {
 
     pub(super) fn general(&self) -> &reqwest::Client {
         match self {
-            Self::Built(client) => &client.client,
+            Self::Built(client) => client.general(),
             Self::Lazy(lazy) => lazy.general(),
         }
     }
 
     pub(super) fn select(&self, pool: super::http::ClientPool) -> reqwest::Client {
         match self {
-            Self::Built(client) => super::http::select_pool(client, pool),
+            Self::Built(client) => client.select(pool),
             Self::Lazy(lazy) => lazy.select(pool),
         }
     }
@@ -802,8 +960,34 @@ impl DefaultClient {
     #[cfg(test)]
     pub(super) fn is_built(&self) -> bool {
         match self {
-            Self::Built(_) => true,
+            Self::Built(client) => client.built_pool_count() > 0,
             Self::Lazy(lazy) => lazy.is_built(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_general_built(&self) -> bool {
+        match self {
+            Self::Built(client) => client.is_general_built(),
+            Self::Lazy(lazy) => lazy.client.get().is_some(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn built_pool_count(&self) -> usize {
+        match self {
+            Self::Built(client) => client.built_pool_count(),
+            Self::Lazy(lazy) => {
+                let mut count = usize::from(lazy.client.get().is_some())
+                    + usize::from(lazy.transfer_client.get().is_some());
+                if let Some(lanes) = lazy.policy_metadata_lanes.get() {
+                    count += lanes.iter().filter(|slot| slot.get().is_some()).count();
+                }
+                if let Some(lanes) = lazy.request_lanes.get() {
+                    count += lanes.iter().filter(|slot| slot.get().is_some()).count();
+                }
+                count
+            }
         }
     }
 }

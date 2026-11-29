@@ -452,12 +452,27 @@ pub(super) fn configure_install_client_for_routing(
     eager_origins: &[lpm_registry::OriginKey],
     json_output: bool,
 ) -> Result<RegistryClient, LpmError> {
-    let mut owned_client = client
-        .clone_with_config()
-        .with_tls_overrides_for(route_table.tls_overrides(), eager_origins)?;
-    if workspace_resolution::active() && !route_table.supports_workspace_fetch_sharing() {
-        owned_client = owned_client.without_metadata_memory_cache();
-    }
+    let owned_client = if workspace_resolution::active() {
+        if route_table.supports_workspace_fetch_sharing() {
+            client.clone_with_config()
+        } else if let Some(route_key) = route_table.workspace_resolution_key() {
+            workspace_resolution::shared_route_client_for(
+                client,
+                route_key,
+                route_table.tls_overrides(),
+                eager_origins,
+            )?
+        } else {
+            client
+                .clone_with_config()
+                .with_tls_overrides_for(route_table.tls_overrides(), eager_origins)?
+                .without_metadata_memory_cache()
+        }
+    } else {
+        client
+            .clone_with_config()
+            .with_tls_overrides_for(route_table.tls_overrides(), eager_origins)?
+    };
     if !json_output && let Some(line) = owned_client.render_effective_tls_summary() {
         output::info(&lpm_common::sanitize_terminal_inline(&line));
     }
@@ -4093,5 +4108,116 @@ mod routing_tests {
         })
         .await
         .expect("shared metadata requests");
+    }
+
+    #[tokio::test]
+    async fn matching_custom_registry_and_tls_workspace_members_share_http_pool_and_partitioned_metadata_cache()
+     {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let package = "enterprise-shared-pkg";
+        Mock::given(method("GET"))
+            .and(path(format!("/{package}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": package,
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": package,
+                        "version": "1.0.0",
+                        "dist": {
+                            "tarball": format!("{}/{package}/-/{package}-1.0.0.tgz", server.uri()),
+                            "integrity": "sha512-test"
+                        }
+                    }
+                }
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let shared_client = RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None)
+            .clone_with_metadata_memory_cache();
+        let registry_origin = server.uri().trim_start_matches("http://").to_owned();
+        let npmrc_a = lpm_registry::NpmrcConfig::parse(
+            &format!(
+                "registry={}/\n//{registry_origin}/:_authToken=token-a\nstrict-ssl=false\n",
+                server.uri()
+            ),
+            "test",
+            &|_| None,
+        );
+        let route_a =
+            RouteTable::new(lpm_registry::RouteMode::Direct, npmrc_a).expect("valid route table a");
+        let npmrc_b = lpm_registry::NpmrcConfig::parse(
+            &format!(
+                "registry={}/\n//{registry_origin}/:_authToken=token-b\nstrict-ssl=false\n",
+                server.uri()
+            ),
+            "test",
+            &|_| None,
+        );
+        let route_b =
+            RouteTable::new(lpm_registry::RouteMode::Direct, npmrc_b).expect("valid route table b");
+
+        let coordinator = Arc::new(workspace_resolution::WorkspaceResolutionCoordinator::new(
+            1, 1,
+        ));
+        workspace_resolution::scope(coordinator, 0, async {
+            let member_a1 =
+                configure_install_client_for_routing(&shared_client, &route_a, &[], true)?;
+            let member_a2 =
+                configure_install_client_for_routing(&shared_client, &route_a, &[], true)?;
+            let member_b =
+                configure_install_client_for_routing(&shared_client, &route_b, &[], true)?;
+
+            assert!(
+                std::ptr::eq(
+                    member_a1.http().for_url_no_build(&server.uri()),
+                    member_a2.http().for_url_no_build(&server.uri()),
+                ),
+                "matching custom registry + TLS members must share the same HttpClients pool"
+            );
+            assert!(
+                !std::ptr::eq(
+                    member_a1.http().for_url_no_build(&server.uri()),
+                    member_b.http().for_url_no_build(&server.uri()),
+                ),
+                "members with different credentials must stay on isolated HttpClients pools"
+            );
+
+            // First member in group A fetches once; second member in group A hits
+            // the group's partitioned metadata memory cache; group B fetches independently.
+            let route_pkg_a = route_a.route_for_package(package);
+            let route_pkg_b = route_b.route_for_package(package);
+            assert_eq!(
+                member_a1
+                    .get_npm_metadata_routed(package, route_pkg_a.clone())
+                    .await?
+                    .name,
+                package
+            );
+            assert_eq!(
+                member_a2
+                    .get_npm_metadata_routed(package, route_pkg_a)
+                    .await?
+                    .name,
+                package
+            );
+            assert_eq!(
+                member_b
+                    .get_npm_metadata_routed(package, route_pkg_b)
+                    .await?
+                    .name,
+                package
+            );
+            Ok::<(), LpmError>(())
+        })
+        .await
+        .expect("partitioned custom-route metadata sharing");
     }
 }

@@ -15,7 +15,7 @@ enum HttpRedirectMode {
 /// The roots a registry client trusts. CAs from `.npmrc`'s `cafile` or `ca`
 /// replace the bundled roots, as they do for npm.
 #[derive(Debug)]
-enum TrustedRoots {
+pub(super) enum TrustedRoots {
     Bundled,
     Configured(Vec<reqwest::Certificate>),
 }
@@ -68,15 +68,6 @@ impl RegistryClient {
             mode.filter(|value| !value.is_empty()),
             Some("default" | "h2-worker" | "h1-pool")
         )
-    }
-
-    /// Compute the ASCII-serialized origin of a URL string.
-    /// Returns an empty string for malformed or opaque URLs so the
-    /// precomputed fields are always valid (but will never match).
-    pub(super) fn url_origin(url: &str) -> String {
-        reqwest::Url::parse(url)
-            .map(|u| u.origin().ascii_serialization())
-            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -188,33 +179,68 @@ impl RegistryClient {
         read_timeout: Duration,
         tls: &TlsOverrides,
         identity: Option<reqwest::Identity>,
-    ) -> Result<HttpClientSet, LpmError> {
+    ) -> Result<super::state::LazyTlsClientSet, LpmError> {
         let roots = Self::prepare_tls_roots(tls)?;
-        let build = |read_timeout, redirect, adaptive_h2_window| {
-            Self::build_http_client_with_prepared_tls_identity_and_transport(
-                connect_timeout,
-                read_timeout,
-                tls,
-                &roots,
-                identity.clone(),
-                HttpTransportMode::Default,
-                redirect,
-                adaptive_h2_window,
-            )
+        let strict_ssl_false = matches!(tls.strict_ssl.as_ref(), Some(t) if !t.value);
+        let has_extra_roots = !tls.extra_roots.is_empty();
+        let set = super::state::LazyTlsClientSet {
+            connect_timeout,
+            read_timeout,
+            roots,
+            strict_ssl_false,
+            has_extra_roots,
+            identity,
+            client: std::sync::OnceLock::new(),
+            policy_metadata_lanes: std::sync::OnceLock::new(),
+            request_lanes: std::sync::OnceLock::new(),
+            transfer_client: std::sync::OnceLock::new(),
         };
-        let lpm_http = std::env::var("LPM_HTTP").ok();
-        let lane_count = request_lane_count(lpm_http.as_deref());
-        let policy_lane_count = super::http::policy_metadata_lane_count(lpm_http.as_deref());
-        Ok(HttpClientSet {
-            client: build(Some(read_timeout), HttpRedirectMode::Automatic, false)?,
-            policy_metadata_lanes: (0..policy_lane_count)
-                .map(|_| build(Some(read_timeout), HttpRedirectMode::Manual, true))
-                .collect::<Result<_, _>>()?,
-            request_lanes: (0..lane_count)
-                .map(|_| build(Some(read_timeout), HttpRedirectMode::Manual, false))
-                .collect::<Result<_, _>>()?,
-            transfer_client: build(None, HttpRedirectMode::Manual, false)?,
-        })
+        if set.identity.is_some() {
+            // Validate client identity credentials eagerly by building the first
+            // request lane once (1 client instead of 14), so invalid cert/key pairs
+            // fail at configuration time while leaving every other pool lazy.
+            let first_lane = Self::build_prepared_tls_pool_client(
+                &set,
+                super::http::ClientPool::ManualRedirect(0),
+            )?;
+            let count = super::http::request_lane_count(std::env::var("LPM_HTTP").ok().as_deref());
+            let lanes: Arc<[std::sync::OnceLock<reqwest::Client>]> = (0..count)
+                .map(|_| std::sync::OnceLock::new())
+                .collect::<Vec<_>>()
+                .into();
+            let _ = lanes[0].set(first_lane);
+            let _ = set.request_lanes.set(lanes);
+        }
+        Ok(set)
+    }
+
+    pub(super) fn build_prepared_tls_pool_client(
+        set: &super::state::LazyTlsClientSet,
+        pool: super::http::ClientPool,
+    ) -> Result<reqwest::Client, LpmError> {
+        let (read_timeout, redirect, large_h2_window) = match pool {
+            super::http::ClientPool::General => {
+                (Some(set.read_timeout), HttpRedirectMode::Automatic, false)
+            }
+            super::http::ClientPool::PolicyMetadata(_) => {
+                (Some(set.read_timeout), HttpRedirectMode::Manual, true)
+            }
+            super::http::ClientPool::ManualRedirect(_) => {
+                (Some(set.read_timeout), HttpRedirectMode::Manual, false)
+            }
+            super::http::ClientPool::Transfer => (None, HttpRedirectMode::Manual, false),
+        };
+        Self::build_http_client_with_prepared_tls_identity_and_transport(
+            set.connect_timeout,
+            read_timeout,
+            set.strict_ssl_false,
+            set.has_extra_roots,
+            &set.roots,
+            set.identity.clone(),
+            HttpTransportMode::Default,
+            redirect,
+            large_h2_window,
+        )
     }
 
     /// A client builder that trusts `tls`'s roots, keeps its `strict-ssl`
@@ -229,17 +255,19 @@ impl RegistryClient {
         if identity.is_some() || !tls.extra_roots.is_empty() {
             builder = builder.redirect(lpm_http::same_origin_redirect_policy());
         }
-        Ok(Self::apply_tls_settings(builder, tls, identity))
+        Ok(Self::apply_tls_settings_parts(
+            builder,
+            matches!(tls.strict_ssl.as_ref(), Some(t) if !t.value),
+            identity,
+        ))
     }
 
-    fn apply_tls_settings(
+    fn apply_tls_settings_parts(
         mut builder: reqwest::ClientBuilder,
-        tls: &TlsOverrides,
+        strict_ssl_false: bool,
         identity: Option<reqwest::Identity>,
     ) -> reqwest::ClientBuilder {
-        if let Some(tagged) = tls.strict_ssl.as_ref()
-            && !tagged.value
-        {
+        if strict_ssl_false {
             builder = builder.tls_danger_accept_invalid_certs(true);
         }
         if let Some(identity) = identity {
@@ -251,15 +279,24 @@ impl RegistryClient {
     fn prepare_tls_roots(tls: &TlsOverrides) -> Result<TrustedRoots, LpmError> {
         let mut certificates = Vec::with_capacity(tls.extra_roots.len());
         for root in &tls.extra_roots {
-            validate_pem_root(root.pem_bytes.as_ref(), &root.source, root.line)?;
-            let certificate =
-                reqwest::Certificate::from_pem(root.pem_bytes.as_ref()).map_err(|error| {
+            let ders = validate_pem_root(root.pem_bytes.as_ref(), &root.source, root.line)?;
+            lpm_http::validate_der_root_certificates(ders.iter().map(Vec::as_slice)).map_err(
+                |error| {
+                    LpmError::Cert(format!(
+                        "npmrc cafile/ca at {}:{}: failed to parse PEM: {error}",
+                        root.source, root.line
+                    ))
+                },
+            )?;
+            for der in ders {
+                let certificate = reqwest::Certificate::from_der(&der).map_err(|error| {
                     LpmError::Cert(format!(
                         "npmrc cafile/ca at {}:{}: failed to parse PEM: {error}",
                         root.source, root.line
                     ))
                 })?;
-            certificates.push(certificate);
+                certificates.push(certificate);
+            }
         }
         Ok(if certificates.is_empty() {
             TrustedRoots::Bundled
@@ -281,7 +318,8 @@ impl RegistryClient {
         Self::build_http_client_with_prepared_tls_identity_and_transport(
             connect_timeout,
             Some(read_timeout),
-            tls,
+            matches!(tls.strict_ssl.as_ref(), Some(t) if !t.value),
+            !tls.extra_roots.is_empty(),
             &roots,
             identity,
             transport,
@@ -294,7 +332,8 @@ impl RegistryClient {
     fn build_http_client_with_prepared_tls_identity_and_transport(
         connect_timeout: Duration,
         read_timeout: Option<Duration>,
-        tls: &TlsOverrides,
+        strict_ssl_false: bool,
+        has_extra_roots: bool,
         roots: &TrustedRoots,
         identity: Option<reqwest::Identity>,
         transport: HttpTransportMode,
@@ -310,7 +349,7 @@ impl RegistryClient {
         }
         if redirect == HttpRedirectMode::Manual {
             b = b.redirect(reqwest::redirect::Policy::none());
-        } else if identity.is_some() || !tls.extra_roots.is_empty() {
+        } else if identity.is_some() || has_extra_roots {
             // Per-origin client certificates and custom CA trust roots must
             // never be presented to a different origin across an automatic redirect.
             b = b.redirect(lpm_http::same_origin_redirect_policy());
@@ -334,7 +373,7 @@ impl RegistryClient {
                 .http2_initial_stream_window_size(2 * 1024 * 1024)
                 .http2_initial_connection_window_size(8 * 1024 * 1024);
         }
-        b = Self::apply_tls_settings(b, tls, identity);
+        b = Self::apply_tls_settings_parts(b, strict_ssl_false, identity);
         b.build().map_err(|e| {
             let chain: Vec<String> =
                 std::iter::successors(Some(&e as &dyn std::error::Error), |err| err.source())
@@ -416,7 +455,8 @@ impl RegistryClient {
         Self::build_http_client_with_prepared_tls_identity_and_transport(
             CONNECT_TIMEOUT,
             read_timeout,
-            &TlsOverrides::default(),
+            false,
+            false,
             &TrustedRoots::Bundled,
             None,
             HttpTransportMode::Default,
@@ -433,11 +473,23 @@ impl RegistryClient {
         // Defer creating ~/.lpm/cache/metadata/ until the first disk cache write
         // so read-only / local commands never pay mkdir+chmod syscalls at startup.
         let cache_dir = LpmRoot::from_env().ok().map(|root| root.cache_metadata());
+        let base_url_parsed = reqwest::Url::parse(DEFAULT_REGISTRY_URL).ok();
+        let base_url_origin = base_url_parsed
+            .as_ref()
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default();
+        let npm_registry_url_parsed = reqwest::Url::parse(NPM_REGISTRY_URL).ok();
+        let npm_registry_url_origin = npm_registry_url_parsed
+            .as_ref()
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default();
 
         RegistryClient {
             http,
             base_url: DEFAULT_REGISTRY_URL.to_string(),
+            base_url_parsed,
             npm_registry_url: NPM_REGISTRY_URL.to_string(),
+            npm_registry_url_parsed,
             npm_transport_url: None,
             token: None,
             cache_dir,
@@ -457,9 +509,9 @@ impl RegistryClient {
             allow_insecure: false,
             session: None,
             package_read_recovery: Arc::new(tokio::sync::Mutex::new(false)),
-            registry_signing_keys_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            base_url_origin: Self::url_origin(DEFAULT_REGISTRY_URL),
-            npm_registry_url_origin: Self::url_origin(NPM_REGISTRY_URL),
+            registry_signing_keys_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            base_url_origin,
+            npm_registry_url_origin,
             worker_metadata_http3_enabled: Self::worker_metadata_http3_enabled_from_env(),
             worker_metadata_http3_client: Arc::new(tokio::sync::Mutex::new(None)),
         }
@@ -540,15 +592,20 @@ impl RegistryClient {
     }
 
     pub(crate) fn is_configured_origin_parsed(&self, parsed: &reqwest::Url) -> bool {
-        let parsed_origin = parsed.origin().ascii_serialization();
-        parsed_origin == self.base_url_origin || parsed_origin == self.npm_registry_url_origin
+        self.base_url_parsed
+            .as_ref()
+            .is_some_and(|base| same_tuple_origin(parsed, base))
+            || self
+                .npm_registry_url_parsed
+                .as_ref()
+                .is_some_and(|npm| same_tuple_origin(parsed, npm))
     }
 
     pub(super) fn is_base_url_scope_parsed(&self, candidate: &reqwest::Url) -> bool {
-        let Ok(base) = reqwest::Url::parse(&self.base_url) else {
+        let Some(base) = self.base_url_parsed.as_ref() else {
             return false;
         };
-        lpm_common::url_matches_base_scope(candidate, &base)
+        lpm_common::url_matches_base_scope(candidate, base)
     }
 
     pub(super) fn is_base_url_scope(&self, url: &str) -> bool {
@@ -564,7 +621,12 @@ impl RegistryClient {
     /// at request time unless `--insecure` is set via [`with_insecure`].
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
-        self.base_url_origin = Self::url_origin(&self.base_url);
+        self.base_url_parsed = reqwest::Url::parse(&self.base_url).ok();
+        self.base_url_origin = self
+            .base_url_parsed
+            .as_ref()
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default();
         self
     }
 
@@ -575,7 +637,12 @@ impl RegistryClient {
     /// npmjs.
     pub fn with_npm_registry_url(mut self, url: impl Into<String>) -> Self {
         self.npm_registry_url = url.into();
-        self.npm_registry_url_origin = Self::url_origin(&self.npm_registry_url);
+        self.npm_registry_url_parsed = reqwest::Url::parse(&self.npm_registry_url).ok();
+        self.npm_registry_url_origin = self
+            .npm_registry_url_parsed
+            .as_ref()
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default();
         self
     }
 
@@ -739,13 +806,15 @@ impl RegistryClient {
             .as_ref()
             .map(|l| cert_pem_fingerprint(&l.cert_pem));
         let default_identity = global_loaded.as_ref().map(|l| l.identity.clone());
-        let default_cached = Self::build_http_client_set_with_tls_and_identity(
-            CONNECT_TIMEOUT,
-            READ_TIMEOUT,
-            tls,
-            default_identity,
-        )?
-        .cached(default_identity_fp);
+        let default_cached = CachedClient::from_lazy(
+            Self::build_http_client_set_with_tls_and_identity(
+                CONNECT_TIMEOUT,
+                READ_TIMEOUT,
+                tls,
+                default_identity,
+            )?,
+            default_identity_fp,
+        );
         let eager_tls_origin_count = eager_origins
             .iter()
             .filter(|origin| {
@@ -853,17 +922,24 @@ impl RegistryClient {
     /// non-HTTPS scheme. The `is_http_url` clause in the allowed-set
     /// (rather than `!is_https_url`) is what enforces that.
     pub fn validate_base_url(&self) -> Result<(), LpmError> {
-        let url = self.base_url.as_str();
-        let allowed =
-            is_https_url(url) || is_localhost_url(url) || (self.allow_insecure && is_http_url(url));
+        let Some(parsed) = self.base_url_parsed.as_ref() else {
+            return Err(LpmError::Registry(format!(
+                "registry URL '{}' uses insecure transport. Use HTTPS, or pass --insecure to allow HTTP non-localhost.",
+                safe_url_for_diagnostic(&self.base_url)
+            )));
+        };
+        let is_https = parsed.scheme() == "https";
+        let is_loopback_http = super::url_gate::is_loopback_http_url(parsed);
+        let is_http = parsed.scheme() == "http";
+        let allowed = is_https || is_loopback_http || (self.allow_insecure && is_http);
         if !allowed {
             return Err(LpmError::Registry(format!(
                 "registry URL '{}' uses insecure transport. Use HTTPS, or pass --insecure to allow HTTP non-localhost.",
                 safe_url_for_diagnostic(&self.base_url)
             )));
         }
-        if url.contains('@') {
-            super::auth::RequestDestination::parse(url)?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(LpmError::Registry(lpm_http::URL_CREDENTIALS_REFUSAL.into()));
         }
         // When `--insecure` is the path that admitted an HTTP
         // non-loopback URL, surface the DNS-rebinding window
@@ -876,10 +952,10 @@ impl RegistryClient {
         // without forking reqwest's connector (would need a resolve-
         // once + connect-to-IP pattern), but we CAN surface the
         // trust posture so operators see they're agreeing to it.
-        if self.allow_insecure && is_http_url(url) && !is_localhost_url(url) {
+        if self.allow_insecure && is_http && !is_loopback_http {
             tracing::warn!(
                 target: "lpm_registry::client",
-                base_url = %safe_url_for_diagnostic(url),
+                base_url = %safe_url_for_diagnostic(&self.base_url),
                 "--insecure HTTP non-loopback registry: there is a DNS-rebinding window between this URL validation and the eventual TCP connect. Use HTTPS to anchor the trust to a TLS cert rather than DNS"
             );
         }
@@ -913,20 +989,36 @@ impl RegistryClient {
     /// variants. The [`evaluate_cached_url`] gate mirrors this same
     /// predicate set on the lockfile-read path.
     pub(super) fn check_tarball_url_scheme(&self, url: &str) -> Result<(), LpmError> {
-        let allowed =
-            is_https_url(url) || is_localhost_url(url) || (self.allow_insecure && is_http_url(url));
-        if !allowed {
+        self.parse_and_check_tarball_destination(url).map(|_| ())
+    }
+
+    pub(super) fn parse_and_check_tarball_destination(
+        &self,
+        url: &str,
+    ) -> Result<RequestDestination, LpmError> {
+        let Ok(parsed) = reqwest::Url::parse(url) else {
             return Err(LpmError::Registry(format!(
                 "tarball URL must use HTTPS (got: {}). Pass --insecure to allow HTTP non-localhost.",
                 safe_url_for_diagnostic(url)
             )));
+        };
+        self.check_tarball_url_scheme_parsed(&parsed)?;
+        RequestDestination::from_parsed(parsed)
+    }
+
+    pub(super) fn check_tarball_url_scheme_parsed(
+        &self,
+        parsed: &reqwest::Url,
+    ) -> Result<(), LpmError> {
+        let allowed = parsed.scheme() == "https"
+            || super::url_gate::is_loopback_http_url(parsed)
+            || (self.allow_insecure && parsed.scheme() == "http");
+        if !allowed {
+            return Err(LpmError::Registry(format!(
+                "tarball URL must use HTTPS (got: {}). Pass --insecure to allow HTTP non-localhost.",
+                safe_url_for_diagnostic(parsed.as_str())
+            )));
         }
-        let parsed = reqwest::Url::parse(url).map_err(|_| {
-            LpmError::Registry(format!(
-                "invalid tarball URL: {}",
-                safe_url_for_diagnostic(url)
-            ))
-        })?;
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(LpmError::Registry(lpm_http::URL_CREDENTIALS_REFUSAL.into()));
         }
@@ -1005,6 +1097,67 @@ impl RegistryClient {
         self.session.as_ref()
     }
 
+    /// Whether command-scoped in-memory metadata caching is enabled on this client.
+    #[inline]
+    pub fn has_metadata_memory_cache(&self) -> bool {
+        self.metadata_memory_cache.is_some()
+    }
+
+    /// Opaque identity digest covering this client's transport, registry URLs,
+    /// cache configuration, and LPM credential posture for safe workspace
+    /// client-pool sharing.
+    pub fn transport_cache_identity(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"lpm-registry-client-identity-v1\0");
+        hasher.update((Arc::as_ptr(&self.http) as usize as u64).to_le_bytes());
+        hasher.update((self.base_url.len() as u64).to_le_bytes());
+        hasher.update(self.base_url.as_bytes());
+        hasher.update((self.npm_registry_url.len() as u64).to_le_bytes());
+        hasher.update(self.npm_registry_url.as_bytes());
+        match self.npm_transport_url.as_deref() {
+            Some(url) => {
+                hasher.update([1u8]);
+                hasher.update((url.len() as u64).to_le_bytes());
+                hasher.update(url.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+        match self.cache_dir.as_deref() {
+            Some(dir) => {
+                let bytes = dir.as_os_str().as_encoded_bytes();
+                hasher.update([1u8]);
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            None => hasher.update([0u8]),
+        }
+        hasher.update([
+            u8::from(self.allow_insecure),
+            u8::from(self.metadata_memory_cache.is_some()),
+            u8::from(self.worker_metadata_http3_enabled),
+            u8::from(self.synchronous_cache_writes),
+        ]);
+        match self.session.as_ref() {
+            Some(session) => {
+                hasher.update([1u8]);
+                hasher.update((Arc::as_ptr(session) as usize as u64).to_le_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+        match self.token.as_ref() {
+            Some(token) => {
+                let bytes = token.expose_secret().as_bytes();
+                hasher.update([1u8]);
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            None => hasher.update([0u8]),
+        }
+        hasher.finalize().into()
+    }
+
     /// Create a new client sharing the same HTTP connection pool.
     /// Reuses the inner `reqwest::Client` (which is `Arc`-wrapped internally)
     /// so all clones share TCP/TLS connections via HTTP/2 multiplexing.
@@ -1012,7 +1165,9 @@ impl RegistryClient {
         Self {
             http: self.http.clone(), // Arc clone — shares connection pool
             base_url: self.base_url.clone(),
+            base_url_parsed: self.base_url_parsed.clone(),
             npm_registry_url: self.npm_registry_url.clone(),
+            npm_registry_url_parsed: self.npm_registry_url_parsed.clone(),
             npm_transport_url: self.npm_transport_url.clone(),
             token: self.token.clone(),
             cache_dir: self.cache_dir.clone(),
@@ -1146,6 +1301,13 @@ impl RegistryClient {
         self.worker_metadata_http3_client = Arc::new(tokio::sync::Mutex::new(None));
         self
     }
+}
+
+fn same_tuple_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    matches!(a.scheme(), "http" | "https" | "ws" | "wss" | "ftp")
+        && a.scheme() == b.scheme()
+        && a.host() == b.host()
+        && a.port_or_known_default() == b.port_or_known_default()
 }
 
 pub(super) fn safe_url_for_diagnostic(value: &str) -> String {

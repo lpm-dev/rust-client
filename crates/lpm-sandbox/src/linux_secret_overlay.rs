@@ -165,7 +165,7 @@ pub(crate) fn enumerate_project_secrets(
 
     for rel in SECRET_LITERAL_PATHS {
         let abs = project_dir.join(rel);
-        if allow_set.contains(abs.as_path()) {
+        if !allow_set.is_empty() && allow_set.contains(abs.as_path()) {
             continue;
         }
         match std::fs::symlink_metadata(&abs) {
@@ -188,7 +188,178 @@ pub(crate) fn enumerate_project_secrets(
         }
     }
 
-    walk_for_extensions(project_dir, &mut out, &allow_set)?;
+    walk_for_extensions_from(project_dir, 0, &mut out, &allow_set)?;
+
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Enumerates only the project secret files that fall under at least one
+/// path in `readable_roots`. Avoids scanning project subtrees that the
+/// sandbox already withholds at the LSM layer.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn enumerate_project_secrets_within_roots(
+    project_dir: &Path,
+    allow_list: &[PathBuf],
+    readable_roots: &[&Path],
+) -> Result<Vec<PathBuf>, SecretOverlayBuildError> {
+    if readable_roots
+        .iter()
+        .any(|root| project_dir.starts_with(root))
+    {
+        return enumerate_project_secrets(project_dir, allow_list);
+    }
+
+    let mut project_subroots: Vec<&Path> = readable_roots
+        .iter()
+        .copied()
+        .filter(|root| root.starts_with(project_dir))
+        .collect();
+    if project_subroots.is_empty() {
+        return Ok(Vec::new());
+    }
+    project_subroots.sort_unstable();
+    project_subroots.dedup();
+    // Drop subroots covered by an earlier ancestor subroot so each subtree
+    // is walked at most once.
+    let mut minimal_subroots: Vec<&Path> = Vec::with_capacity(project_subroots.len());
+    for root in project_subroots {
+        if !minimal_subroots
+            .iter()
+            .any(|ancestor| root.starts_with(ancestor))
+        {
+            minimal_subroots.push(root);
+        }
+    }
+
+    let mut allow_set: HashSet<&Path> = HashSet::with_capacity(allow_list.len());
+    allow_set.extend(allow_list.iter().map(PathBuf::as_path));
+    let mut out: Vec<PathBuf> = Vec::new();
+
+    for rel in SECRET_LITERAL_PATHS {
+        let abs = project_dir.join(rel);
+        if !minimal_subroots.iter().any(|root| abs.starts_with(root)) {
+            continue;
+        }
+        if !allow_set.is_empty() && allow_set.contains(abs.as_path()) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&abs) {
+            Ok(meta) if meta.file_type().is_file() => out.push(abs),
+            Ok(_) => {}
+            Err(source) if fixed_descendant_is_absent(&source) => {}
+            Err(source) => return Err(path_io_error("inspect", &abs, source)),
+        }
+    }
+
+    for rel in SECRET_SUBPATH_DIRS {
+        let abs = project_dir.join(rel);
+        let fully_covered = minimal_subroots.iter().any(|root| abs.starts_with(root));
+        let partially_covered =
+            !fully_covered && minimal_subroots.iter().any(|root| root.starts_with(&abs));
+        if !fully_covered && !partially_covered {
+            continue;
+        }
+        match std::fs::symlink_metadata(&abs) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                let before = out.len();
+                collect_files_recursive(&abs, &mut out, &allow_set, WALK_MAX_DEPTH)?;
+                if partially_covered {
+                    let mut idx = before;
+                    while idx < out.len() {
+                        if minimal_subroots
+                            .iter()
+                            .any(|root| out[idx].starts_with(root))
+                        {
+                            idx += 1;
+                        } else {
+                            out.swap_remove(idx);
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(source) if fixed_descendant_is_absent(&source) => {}
+            Err(source) => return Err(path_io_error("inspect", &abs, source)),
+        }
+    }
+
+    for &root in &minimal_subroots {
+        let Ok(rel) = root.strip_prefix(project_dir) else {
+            continue;
+        };
+        let mut depth = 0usize;
+        let mut pruned = false;
+        let mut current = project_dir.to_path_buf();
+        let mut components = rel.components().peekable();
+        let mut skip_root = false;
+
+        while let Some(component) = components.next() {
+            let std::path::Component::Normal(name) = component else {
+                skip_root = true;
+                break;
+            };
+            let is_last = components.peek().is_none();
+            if !is_last
+                && WALK_PRUNED_DIRS
+                    .iter()
+                    .any(|pruned_name| name == OsStr::new(pruned_name))
+            {
+                pruned = true;
+                break;
+            }
+            current.push(name);
+            depth += 1;
+            if is_last {
+                break;
+            }
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => {
+                    skip_root = true;
+                    break;
+                }
+                Err(source) if fixed_descendant_is_absent(&source) => {
+                    skip_root = true;
+                    break;
+                }
+                Err(source) => return Err(path_io_error("inspect", &current, source)),
+            }
+        }
+        if pruned || skip_root {
+            continue;
+        }
+        match std::fs::symlink_metadata(root) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                if let Some(name) = root.file_name()
+                    && WALK_PRUNED_DIRS
+                        .iter()
+                        .any(|pruned_name| name == OsStr::new(pruned_name))
+                {
+                    continue;
+                }
+                if depth < WALK_MAX_DEPTH {
+                    walk_for_extensions_from(root, depth, &mut out, &allow_set)?;
+                }
+            }
+            Ok(meta) if meta.file_type().is_file() => {
+                if depth <= WALK_MAX_DEPTH
+                    && (allow_set.is_empty() || !allow_set.contains(root))
+                    && root.file_name().is_some_and(|name| {
+                        SECRET_FILE_EXTENSIONS
+                            .iter()
+                            .any(|ext| path_ends_with(name, ext))
+                    })
+                {
+                    out.push(root.to_path_buf());
+                }
+            }
+            Ok(_) => {}
+            Err(source) if fixed_descendant_is_absent(&source) => {}
+            Err(source) => return Err(path_io_error("inspect", root, source)),
+        }
+    }
 
     out.sort();
     out.dedup();
@@ -211,40 +382,47 @@ fn collect_files_recursive(
     let entries = std::fs::read_dir(dir).map_err(|source| path_io_error("read", dir, source))?;
     for entry_result in entries {
         let entry = entry_result.map_err(|source| path_io_error("read entry in", dir, source))?;
-        let path = entry.path();
         let ft = entry
             .file_type()
-            .map_err(|source| path_io_error("inspect", &path, source))?;
+            .map_err(|source| path_io_error("inspect", &entry.path(), source))?;
         if ft.is_dir() {
+            let path = entry.path();
             collect_files_recursive(&path, out, allow_set, remaining_depth - 1)?;
-        } else if ft.is_file() && !allow_set.contains(path.as_path()) {
-            out.push(path);
+        } else if ft.is_file() {
+            let path = entry.path();
+            if allow_set.is_empty() || !allow_set.contains(path.as_path()) {
+                out.push(path);
+            }
         }
     }
     Ok(())
 }
 
-/// Bounded walk from `root` that pushes any regular file whose
-/// basename ends with one of `SECRET_FILE_EXTENSIONS`. Prunes
-/// `WALK_PRUNED_DIRS` and caps depth at `WALK_MAX_DEPTH`.
-fn walk_for_extensions(
+/// Bounded walk from `root` (at `initial_depth` relative to the project root)
+/// that pushes any regular file whose basename ends with one of
+/// `SECRET_FILE_EXTENSIONS`. Prunes `WALK_PRUNED_DIRS` and caps depth at
+/// `WALK_MAX_DEPTH`.
+fn walk_for_extensions_from(
     root: &Path,
+    initial_depth: usize,
     out: &mut Vec<PathBuf>,
     allow_set: &HashSet<&Path>,
 ) -> Result<(), SecretOverlayBuildError> {
     let mut stack: Vec<(PathBuf, usize)> = Vec::with_capacity(32);
-    stack.push((root.to_path_buf(), 0));
+    stack.push((root.to_path_buf(), initial_depth));
     while let Some((dir, depth)) = stack.pop() {
         let entries =
             std::fs::read_dir(&dir).map_err(|source| path_io_error("read", &dir, source))?;
         for entry_result in entries {
             let entry =
                 entry_result.map_err(|source| path_io_error("read entry in", &dir, source))?;
-            let path = entry.path();
             let ft = entry
                 .file_type()
-                .map_err(|source| path_io_error("inspect", &path, source))?;
+                .map_err(|source| path_io_error("inspect", &entry.path(), source))?;
             if ft.is_dir() {
+                if depth + 1 >= WALK_MAX_DEPTH {
+                    continue;
+                }
                 let name = entry.file_name();
                 if WALK_PRUNED_DIRS
                     .iter()
@@ -252,20 +430,20 @@ fn walk_for_extensions(
                 {
                     continue;
                 }
-                if depth + 1 < WALK_MAX_DEPTH {
-                    stack.push((path, depth + 1));
-                }
+                stack.push((entry.path(), depth + 1));
             } else if ft.is_file() {
-                if allow_set.contains(path.as_path()) {
-                    continue;
-                }
                 let name = entry.file_name();
-                if SECRET_FILE_EXTENSIONS
+                if !SECRET_FILE_EXTENSIONS
                     .iter()
                     .any(|ext| path_ends_with(&name, ext))
                 {
-                    out.push(path);
+                    continue;
                 }
+                let path = entry.path();
+                if !allow_set.is_empty() && allow_set.contains(path.as_path()) {
+                    continue;
+                }
+                out.push(path);
             }
         }
     }
@@ -321,10 +499,12 @@ impl SecretOverlaySpec {
         if spec.read_project_full {
             return Ok(None);
         }
-        let mut paths = enumerate_project_secrets(&spec.project_dir, &spec.secret_read_allow)?;
-        // Files outside every Landlock read grant are already denied. They do
-        // not need a mount namespace, which can be unavailable in containers.
-        paths.retain(|path| readable.iter().any(|(root, _)| path.starts_with(root)));
+        let readable_roots: Vec<&Path> = readable.iter().map(|(root, _)| root.as_path()).collect();
+        let paths = enumerate_project_secrets_within_roots(
+            &spec.project_dir,
+            &spec.secret_read_allow,
+            &readable_roots,
+        )?;
         Self::from_paths(paths)
     }
 
@@ -1177,5 +1357,82 @@ mod tests {
         );
         let gid_map_str = std::str::from_utf8(&spec.gid_map_bytes).unwrap();
         assert!(gid_map_str.starts_with("0 ") && gid_map_str.ends_with(" 1\n"));
+    }
+
+    #[test]
+    fn scoped_secret_enumeration_matches_full_scan_retained_to_readable_roots() {
+        let tmp = with_project(|root| {
+            fs::write(root.join(".env"), "ROOT_SECRET=1").unwrap();
+            fs::write(root.join("top.pem"), "pem").unwrap();
+            fs::create_dir_all(root.join(".ssh/sub")).unwrap();
+            fs::write(root.join(".ssh/id_rsa"), "key").unwrap();
+            fs::write(root.join(".ssh/sub/id_ed25519"), "key2").unwrap();
+            fs::create_dir_all(root.join(".lpm/wrappers/pkg")).unwrap();
+            fs::write(root.join(".lpm/wrappers/top.pem"), "wrap-pem").unwrap();
+            fs::create_dir_all(root.join("infra/prod")).unwrap();
+            fs::write(root.join("infra/prod/secrets.tfvars"), "tf").unwrap();
+            fs::create_dir_all(root.join("a/b/c/d")).unwrap();
+            fs::write(root.join("a/b/c/leaf.pem"), "d3").unwrap();
+            fs::write(root.join("a/b/c/d/too-deep.pem"), "d4").unwrap();
+            fs::create_dir_all(root.join("node_modules/foo")).unwrap();
+            fs::write(root.join("node_modules/foo/bundled.pem"), "nm").unwrap();
+        });
+
+        let root = tmp.path();
+        let allow = vec![root.join(".ssh/id_rsa")];
+        let full = enumerate_project_secrets(root, &allow).unwrap();
+
+        let cases: Vec<Vec<PathBuf>> = vec![
+            vec![PathBuf::from("/usr"), root.join("node_modules")],
+            vec![
+                root.join("node_modules"),
+                root.join(".lpm/wrappers"),
+                root.join("package.json"),
+            ],
+            vec![root.join("infra"), root.join(".ssh/sub")],
+            vec![
+                root.join("a/b/c/leaf.pem"),
+                root.join("a/b/c/d/too-deep.pem"),
+            ],
+            vec![root.join(".env"), root.join(".ssh")],
+            vec![root.to_path_buf()],
+            vec![root.parent().unwrap().to_path_buf()],
+        ];
+
+        for readable_owned in cases {
+            let readable: Vec<&Path> = readable_owned.iter().map(PathBuf::as_path).collect();
+            let scoped = enumerate_project_secrets_within_roots(root, &allow, &readable).unwrap();
+            let mut expected = full.clone();
+            expected.retain(|path| readable.iter().any(|r| path.starts_with(r)));
+            assert_eq!(
+                scoped, expected,
+                "scoped secret enumeration diverged for readable={readable:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn scoped_secret_enumeration_skips_unreadable_subtrees_outside_grants() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = with_project(|root| {
+            fs::create_dir_all(root.join("private_src")).unwrap();
+            fs::write(root.join("private_src/cert.pem"), "ignored").unwrap();
+            fs::create_dir_all(root.join(".lpm/wrappers")).unwrap();
+            fs::write(root.join(".lpm/wrappers/cert.pem"), "visible").unwrap();
+        });
+        let locked_dir = tmp.path().join("private_src");
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let readable_dir = tmp.path().join(".lpm/wrappers");
+        let scoped =
+            enumerate_project_secrets_within_roots(tmp.path(), &[], &[readable_dir.as_path()]);
+
+        // Restore permissions before assertions so tempdir cleanup always succeeds.
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let paths = scoped.expect("must not walk unrelated unreadable project subtrees");
+        assert_eq!(paths, vec![readable_dir.join("cert.pem")]);
     }
 }
