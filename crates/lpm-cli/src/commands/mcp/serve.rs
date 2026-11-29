@@ -13,6 +13,7 @@ use rmcp::{RoleServer, ServerHandler, ServiceExt};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// How long a tool listing waits for the registry's tools. The local tools
 /// shouldn't wait on a slow network, and the registry's tools are announced
@@ -30,11 +31,21 @@ const INSTRUCTIONS: &str = "LPM.dev is a package registry for JavaScript and Swi
 - Check a project's installed dependencies with lpm_audit.
 Registry tools read what the LPM.dev account signed in with `lpm login` can read, and public packages without one.";
 
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 pub(super) async fn serve(
     client: &RegistryClient,
     explicit_token: Option<&str>,
 ) -> Result<(), LpmError> {
     let retired = tokio::task::spawn_blocking(super::remove_retired_runtime);
+    let shutdown = CancellationToken::new();
+    let _cancel_on_drop = CancelOnDrop(shutdown.clone());
     let server = LpmServer {
         hosted: Arc::new(HostedRegistry::new(client.clone_with_config())),
         local: LocalTools::new(
@@ -44,6 +55,7 @@ pub(super) async fn serve(
         ),
         tools_changed: Arc::new(tokio::sync::watch::Sender::new(0)),
         recovering: Arc::new(AtomicBool::new(false)),
+        shutdown,
     };
     let running = server
         .serve(rmcp::transport::stdio_pipes())
@@ -65,6 +77,8 @@ struct LpmServer {
     tools_changed: Arc<tokio::sync::watch::Sender<u64>>,
     /// Whether the registry's tools are being asked for again.
     recovering: Arc<AtomicBool>,
+    /// Cancelled when `serve` stops so background recovery exits immediately.
+    shutdown: CancellationToken,
 }
 
 impl LpmServer {
@@ -78,11 +92,27 @@ impl LpmServer {
         let hosted = Arc::clone(&self.hosted);
         let tools_changed = Arc::clone(&self.tools_changed);
         let recovering = Arc::clone(&self.recovering);
+        let shutdown = self.shutdown.clone();
         tokio::spawn(async move {
             let mut wait = RECOVERY_FIRST_WAIT;
             loop {
-                tokio::time::sleep(wait).await;
-                if hosted.tools().await.is_ok() {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {
+                        recovering.store(false, Ordering::Release);
+                        return;
+                    }
+                    () = tokio::time::sleep(wait) => {}
+                }
+                let arrived = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {
+                        recovering.store(false, Ordering::Release);
+                        return;
+                    }
+                    result = hosted.tools() => result.is_ok(),
+                };
+                if arrived {
                     break;
                 }
                 wait = (wait * 2).min(RECOVERY_LONGEST_WAIT);

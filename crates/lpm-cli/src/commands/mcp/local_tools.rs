@@ -565,35 +565,148 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// Streaming zero-DOM check that `input` is a valid top-level JSON object and
+/// whether its `"success"` field (if present as a boolean) is `false`.
+struct ReportObjectStatus {
+    reported_failure: bool,
+}
+
+enum SuccessField {
+    Bool(bool),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for SuccessField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = SuccessField;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(SuccessField::Bool(v))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(SuccessField::Other)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(SuccessField::Other)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(SuccessField::Other)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(SuccessField::Other)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(SuccessField::Other)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(SuccessField::Other)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(SuccessField::Other)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(SuccessField::Other)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for ReportObjectStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ReportObjectStatus;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut reported_failure = false;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "success" {
+                        let value: SuccessField = map.next_value()?;
+                        reported_failure = matches!(value, SuccessField::Bool(false));
+                    } else {
+                        let _: serde::de::IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(ReportObjectStatus { reported_failure })
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match text.char_indices().rev().nth(max_chars - 1) {
+        Some((byte_idx, _)) => &text[byte_idx..],
+        None => text,
+    }
+}
+
 /// The tool result for a command that ran to the end: its JSON output, which
 /// is an error when the command reports failure. `lpm audit` exits 1 when it
 /// finds problems, which is its report, not a failure.
 fn result_of(tool: LocalTool, command: &str, output: &std::process::Output) -> CallToolResult {
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let report = serde_json::from_str::<serde_json::Value>(stdout.trim())
-        .ok()
-        .filter(serde_json::Value::is_object);
-    let Some(report) = report.filter(|_| output.stdout.len() < OUTPUT_LIMIT) else {
+    let trimmed = stdout.trim();
+    let status_info = (output.stdout.len() < OUTPUT_LIMIT)
+        .then(|| serde_json::from_str::<ReportObjectStatus>(trimmed).ok())
+        .flatten();
+    let Some(report) = status_info else {
         let status = output
             .status
             .code()
             .map_or_else(|| "a signal".to_owned(), |code| format!("status {code}"));
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr = lpm_common::sanitize_terminal_multiline(stderr.trim());
-        let tail: String = {
-            let skip = stderr.chars().count().saturating_sub(STDERR_TAIL_CHARS);
-            stderr.chars().skip(skip).collect()
-        };
+        let tail = tail_chars(&stderr, STDERR_TAIL_CHARS);
         return tool_error(if tail.is_empty() {
             format!("`{command}` exited with {status} without a JSON result.")
         } else {
             format!("`{command}` exited with {status} without a JSON result:\n{tail}")
         });
     };
-    let reported_failure = report.get("success") == Some(&serde_json::Value::Bool(false));
     let reported_findings = tool == LocalTool::Audit && output.status.code() == Some(1);
-    let failed = reported_failure || !(output.status.success() || reported_findings);
-    let text = serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string());
+    let failed = report.reported_failure || !(output.status.success() || reported_findings);
+    let text = trimmed.to_owned();
     if failed {
         CallToolResult::error(vec![ContentBlock::text(text)])
     } else {
@@ -1099,5 +1212,42 @@ mod tests {
 
         assert!(matches!(ran, Ran::Cancelled));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn result_of_validates_json_object_without_dom_and_checks_success_bool_and_size_limit() {
+        let non_object = result_of(LocalTool::Audit, "lpm audit", &output(0, "[1,2,3]", ""));
+        assert_eq!(non_object.is_error, Some(true));
+
+        let non_bool_success = result_of(
+            LocalTool::Install,
+            "lpm install",
+            &output(0, r#"{"success":"false","nested":{"k":[1,2]}}"#, ""),
+        );
+        assert_eq!(non_bool_success.is_error, Some(false));
+
+        let last_key_wins = result_of(
+            LocalTool::Install,
+            "lpm install",
+            &output(0, r#"{"success":false,"success":true}"#, ""),
+        );
+        assert_eq!(last_key_wins.is_error, Some(false));
+
+        let oversized = std::process::Output {
+            status: output(0, "", "").status,
+            stdout: vec![b' '; OUTPUT_LIMIT],
+            stderr: b"truncated".to_vec(),
+        };
+        let oversized_result = result_of(LocalTool::Audit, "lpm audit", &oversized);
+        assert_eq!(oversized_result.is_error, Some(true));
+    }
+
+    #[test]
+    fn tail_chars_preserves_multibyte_boundaries_and_short_strings() {
+        assert_eq!(tail_chars("héllo", 4), "éllo");
+        assert_eq!(tail_chars("héllo", 10), "héllo");
+        assert_eq!(tail_chars("abcdef", 3), "def");
+        assert_eq!(tail_chars("abcdef", 0), "");
     }
 }
