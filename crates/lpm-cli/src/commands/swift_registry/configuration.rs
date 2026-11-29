@@ -247,11 +247,7 @@ fn parse(path: &Path, original: Option<&str>, host: &str) -> Result<Value, LpmEr
     Ok(config)
 }
 
-/// Holds the lock file at `lock_path`, which must be a regular file and is
-/// never followed through a link.
-pub(super) fn exclusive_lock(
-    lock_path: &Path,
-) -> Result<lpm_common::paths::SingleFileExclusiveLockHandle, LpmError> {
+fn open_lock_file(lock_path: &Path) -> Result<std::fs::File, LpmError> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -270,7 +266,32 @@ pub(super) fn exclusive_lock(
         .open(lock_path)
         .map_err(|error| invalid(lock_path, error))?;
     regular_file(lock_path, &lock_file.metadata()?)?;
+    Ok(lock_file)
+}
+
+/// Holds the lock file at `lock_path`, which must be a regular file and is
+/// never followed through a link.
+pub(super) fn exclusive_lock(
+    lock_path: &Path,
+) -> Result<lpm_common::paths::SingleFileExclusiveLockHandle, LpmError> {
+    let lock_file = open_lock_file(lock_path)?;
     lpm_common::paths::acquire_single_file_exclusive_lock_from_file(lock_file)
+}
+
+/// Holds the lock file at `lock_path`, failing if another process holds it
+/// beyond `timeout`.
+pub(super) fn exclusive_lock_within(
+    lock_path: &Path,
+    timeout: std::time::Duration,
+) -> Result<lpm_common::paths::SingleFileExclusiveLockHandle, LpmError> {
+    let lock_file = open_lock_file(lock_path)?;
+    lpm_common::paths::acquire_single_file_exclusive_lock_from_file_within(lock_file, timeout)?
+        .ok_or_else(|| {
+            LpmError::Registry(format!(
+                "Timed out waiting for SwiftPM registry lock at {}",
+                lock_path.display()
+            ))
+        })
 }
 
 pub(super) fn update(

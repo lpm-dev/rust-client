@@ -352,92 +352,398 @@ fn read_bounded_pipe(
 }
 
 /// Cooperative cancellation handle for blocking `swift` / `xcodebuild` child
-/// processes so dropping an outer async future terminates and reaps the child
-/// process group before manifest rollback runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskLifecycle {
+    Queued,
+    Running,
+    CancelledBeforeStart,
+    Finished,
+}
+
+enum ActiveChild {
+    #[cfg(unix)]
+    UnixProcessGroup(libc::pid_t),
+    #[cfg(windows)]
+    WindowsJob(std::sync::Arc<lpm_common::process_job::ProcessJob>),
+}
+
+struct CancellationState {
+    lifecycle: TaskLifecycle,
+    cancelled: bool,
+    next_child_id: u64,
+    active_children: Vec<(u64, ActiveChild)>,
+}
+
+/// Cooperative cancellation handle shared between async install tasks and
+/// blocking `swift`/`xcodebuild` child processes so dropping an outer async
+/// future terminates the child process tree before manifest rollback runs.
 pub(crate) struct ProcessCancellation {
-    cancelled: std::sync::atomic::AtomicBool,
-    done_lock: std::sync::Mutex<bool>,
-    done_cv: std::sync::Condvar,
+    state: std::sync::Mutex<CancellationState>,
+    cv: std::sync::Condvar,
 }
 
 impl ProcessCancellation {
     pub(crate) fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
-            cancelled: std::sync::atomic::AtomicBool::new(false),
-            done_lock: std::sync::Mutex::new(false),
-            done_cv: std::sync::Condvar::new(),
+            state: std::sync::Mutex::new(CancellationState {
+                lifecycle: TaskLifecycle::Queued,
+                cancelled: false,
+                next_child_id: 1,
+                active_children: Vec::new(),
+            }),
+            cv: std::sync::Condvar::new(),
         })
     }
 
     #[inline]
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cancelled
+    }
+
+    /// Marks the blocking worker as started. Returns `false` if the task was
+    /// already cancelled while queued, allowing the worker to exit immediately
+    /// without spawning subprocesses or mutating project files.
+    pub(crate) fn try_start(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.cancelled || state.lifecycle == TaskLifecycle::CancelledBeforeStart {
+            state.lifecycle = TaskLifecycle::Finished;
+            self.cv.notify_all();
+            return false;
+        }
+        state.lifecycle = TaskLifecycle::Running;
+        true
     }
 
     pub(crate) fn mark_finished(&self) {
-        let mut done = self
-            .done_lock
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *done = true;
-        self.done_cv.notify_all();
+        state.active_children.clear();
+        state.lifecycle = TaskLifecycle::Finished;
+        self.cv.notify_all();
+    }
+
+    fn register_child(&self, child: ActiveChild) -> Result<u64, ActiveChild> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.cancelled {
+            return Err(child);
+        }
+        let id = state.next_child_id;
+        state.next_child_id = state.next_child_id.wrapping_add(1).max(1);
+        state.active_children.push((id, child));
+        Ok(id)
+    }
+
+    fn unregister_child(&self, id: u64) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .active_children
+            .retain(|(entry_id, _)| *entry_id != id);
+        state.cancelled
+    }
+
+    fn kill_registered_child_now(&self, id: u64) {
+        #[cfg(windows)]
+        let mut windows_job = None;
+        {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, active)) = state
+                .active_children
+                .iter()
+                .find(|(entry_id, _)| *entry_id == id)
+            {
+                match active {
+                    #[cfg(unix)]
+                    ActiveChild::UnixProcessGroup(pid) => {
+                        // SAFETY: The child was spawned in its own session/process group
+                        // and has not been reaped yet (`WNOWAIT`), so `-pid` targets
+                        // exclusively this child's process group.
+                        unsafe {
+                            libc::kill(-*pid, libc::SIGKILL);
+                        }
+                    }
+                    #[cfg(windows)]
+                    ActiveChild::WindowsJob(job) => {
+                        windows_job = Some(std::sync::Arc::clone(job));
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        if let Some(job) = windows_job {
+            let _ = job.end(std::time::Duration::from_millis(500));
+        }
     }
 
     pub(crate) fn cancel_and_wait(&self) {
-        self.cancelled
-            .store(true, std::sync::atomic::Ordering::Release);
-        let mut done = self
-            .done_lock
+        const CANCEL_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+        #[cfg(windows)]
+        let mut windows_jobs = Vec::new();
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.cancelled = true;
+            match state.lifecycle {
+                TaskLifecycle::Queued => {
+                    // Worker has not started yet; mark cancelled so it exits
+                    // immediately when scheduled (or dropped unrun) without
+                    // blocking the cancelling thread on a saturated pool.
+                    state.lifecycle = TaskLifecycle::CancelledBeforeStart;
+                    self.cv.notify_all();
+                    return;
+                }
+                TaskLifecycle::CancelledBeforeStart | TaskLifecycle::Finished => {
+                    return;
+                }
+                TaskLifecycle::Running => {
+                    for (_, active) in &state.active_children {
+                        match active {
+                            #[cfg(unix)]
+                            ActiveChild::UnixProcessGroup(pid) => {
+                                // SAFETY: Registered while the child is un-reaped
+                                // (`WNOWAIT`), so `-pid` cannot refer to a recycled PID.
+                                unsafe {
+                                    libc::kill(-*pid, libc::SIGKILL);
+                                }
+                            }
+                            #[cfg(windows)]
+                            ActiveChild::WindowsJob(job) => {
+                                windows_jobs.push(std::sync::Arc::clone(job));
+                            }
+                        }
+                    }
+                    self.cv.notify_all();
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        for job in windows_jobs {
+            let _ = job.end(std::time::Duration::from_millis(500));
+        }
+
+        let deadline = std::time::Instant::now() + CANCEL_WAIT_LIMIT;
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while !*done {
-            done = self
-                .done_cv
-                .wait(done)
+        while state.lifecycle != TaskLifecycle::Finished {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (next_state, wait_result) = self
+                .cv
+                .wait_timeout(state, remaining)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
-    }
-}
-
-fn kill_child_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        if let Ok(pid) = libc::pid_t::try_from(child.id())
-            && pid > 0
-        {
-            // SAFETY: The child was spawned with `process_group(0)` and has not
-            // been reaped yet, so `-pid` targets exclusively this child's process group.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
+            state = next_state;
+            if wait_result.timed_out() {
+                break;
             }
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
-fn wait_child_cancelable(
+struct SpawnedCancelableChild {
+    child: std::process::Child,
+    registration_id: Option<u64>,
+    #[cfg(windows)]
+    _windows_job: Option<std::sync::Arc<lpm_common::process_job::ProcessJob>>,
+}
+
+fn spawn_cancelable_command(
+    mut command: std::process::Command,
+    cancel: Option<&ProcessCancellation>,
+    display_name: &str,
+) -> Result<SpawnedCancelableChild, LpmError> {
+    if cancel.is_some_and(ProcessCancellation::is_cancelled) {
+        return Err(LpmError::Registry(format!("{display_name} was cancelled")));
+    }
+
+    #[cfg(unix)]
+    if cancel.is_some() {
+        use std::os::unix::process::CommandExt as _;
+        // Detach from the controlling terminal with `setsid` and close stdin
+        // so backgrounded children get immediate `ENXIO`/`EOF` on `/dev/tty`
+        // or stdin instead of stopping on `SIGTTIN`/`SIGTTOU`, while still
+        // establishing a dedicated process group (`pgid == child.pid`).
+        command.stdin(std::process::Stdio::null());
+        // SAFETY: `setsid()` is POSIX async-signal-safe and has no Rust
+        // invariants to uphold between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    let windows_job = if cancel.is_some() {
+        use std::os::windows::process::CommandExt as _;
+        let job = lpm_common::process_job::ProcessJob::new().map_err(|error| {
+            LpmError::Registry(format!(
+                "failed to create Windows Job for {display_name}: {error}"
+            ))
+        })?;
+        command
+            .stdin(std::process::Stdio::null())
+            .creation_flags(lpm_common::process_job::SUSPENDED);
+        Some(std::sync::Arc::new(job))
+    } else {
+        None
+    };
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| LpmError::Registry(format!("failed to run {display_name}: {error}")))?;
+
+    #[cfg(windows)]
+    if let Some(job) = &windows_job
+        && let Err(error) = job
+            .assign(&child)
+            .and_then(|()| lpm_common::process_job::resume(&child))
+    {
+        let _ = job.end(std::time::Duration::from_millis(500));
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(LpmError::Registry(format!(
+            "failed to attach {display_name} to Windows Job: {error}"
+        )));
+    }
+
+    let registration_id = if let Some(cancel) = cancel {
+        #[cfg(unix)]
+        let active = {
+            let pid = libc::pid_t::try_from(child.id()).map_err(|_| {
+                let _ = child.kill();
+                let _ = child.wait();
+                LpmError::Registry(format!("invalid process ID for {display_name}"))
+            })?;
+            ActiveChild::UnixProcessGroup(pid)
+        };
+        #[cfg(windows)]
+        let active = ActiveChild::WindowsJob(std::sync::Arc::clone(
+            windows_job
+                .as_ref()
+                .expect("windows job created when cancel is Some"),
+        ));
+        match cancel.register_child(active) {
+            Ok(id) => Some(id),
+            Err(active) => {
+                match active {
+                    #[cfg(unix)]
+                    ActiveChild::UnixProcessGroup(pid) => {
+                        // SAFETY: Child has not been reaped yet.
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
+                    #[cfg(windows)]
+                    ActiveChild::WindowsJob(job) => {
+                        let _ = job.end(std::time::Duration::from_millis(500));
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(LpmError::Registry(format!("{display_name} was cancelled")));
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(SpawnedCancelableChild {
+        child,
+        registration_id,
+        #[cfg(windows)]
+        _windows_job: windows_job,
+    })
+}
+
+/// Blocks until `child` exits without polling. On Unix with cancellation,
+/// waits with `WNOWAIT` so the zombie stays un-reaped (preserving exclusive
+/// ownership of its process group ID) until pipes drain and the caller reaps.
+fn wait_child_until_exited_unreaped(
     child: &mut std::process::Child,
     cancel: Option<&ProcessCancellation>,
     display_name: &str,
-) -> Result<std::process::ExitStatus, LpmError> {
-    let Some(cancel) = cancel else {
-        return child.wait().map_err(|error| {
-            LpmError::Registry(format!("failed to wait for {display_name}: {error}"))
-        });
-    };
-    loop {
-        if let Some(status) = child.try_wait().map_err(|error| {
-            LpmError::Registry(format!("failed to poll {display_name}: {error}"))
-        })? {
-            return Ok(status);
+) -> Result<Option<std::process::ExitStatus>, LpmError> {
+    #[cfg(unix)]
+    if cancel.is_some() {
+        let pid = child.id() as libc::id_t;
+        loop {
+            // SAFETY: Zeroed `siginfo_t` is valid output storage for `waitid`.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `pid` is our un-reaped direct child; `WNOWAIT` leaves
+            // the zombie intact until `child.wait()` reaps it.
+            let rc =
+                unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            if rc == 0 {
+                return Ok(None);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(LpmError::Registry(format!(
+                "failed to wait for {display_name}: {err}"
+            )));
         }
-        if cancel.is_cancelled() {
-            kill_child_tree(child);
-            return Err(LpmError::Registry(format!("{display_name} was cancelled")));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(15));
     }
+    let _ = cancel;
+    child
+        .wait()
+        .map(Some)
+        .map_err(|error| LpmError::Registry(format!("failed to wait for {display_name}: {error}")))
+}
+
+fn reap_spawned_child(
+    spawned: &mut SpawnedCancelableChild,
+    cancel: Option<&ProcessCancellation>,
+    already_reaped: Option<std::process::ExitStatus>,
+    display_name: &str,
+) -> Result<std::process::ExitStatus, LpmError> {
+    let was_cancelled =
+        if let (Some(cancel), Some(reg_id)) = (cancel, spawned.registration_id.take()) {
+            if cancel.is_cancelled() {
+                // Mop up any same-group descendants before unregistering and reaping.
+                cancel.kill_registered_child_now(reg_id);
+            }
+            cancel.unregister_child(reg_id)
+        } else {
+            cancel.is_some_and(ProcessCancellation::is_cancelled)
+        };
+    let status = match already_reaped {
+        Some(status) => Ok(status),
+        None => spawned.child.wait().map_err(|error| {
+            LpmError::Registry(format!("failed to wait for {display_name}: {error}"))
+        }),
+    };
+    if was_cancelled {
+        return Err(LpmError::Registry(format!("{display_name} was cancelled")));
+    }
+    status
 }
 
 pub(crate) fn run_bounded_swift_output(
@@ -452,49 +758,142 @@ pub(crate) fn run_bounded_swift_output_cancelable(
     display_name: &str,
     cancel: Option<&ProcessCancellation>,
 ) -> Result<BoundedOutput, LpmError> {
-    if cancel.is_some_and(ProcessCancellation::is_cancelled) {
-        return Err(LpmError::Registry(format!("{display_name} was cancelled")));
-    }
-    #[cfg(unix)]
-    if cancel.is_some() {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
+    const CANCEL_PIPE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
+
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|error| LpmError::Registry(format!("failed to run {display_name}: {error}")))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| LpmError::Registry(format!("failed to capture {display_name} stdout")))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| LpmError::Registry(format!("failed to capture {display_name} stderr")))?;
-    let stdout_reader =
-        std::thread::spawn(move || read_bounded_pipe(stdout, SWIFT_PROCESS_OUTPUT_LIMIT));
-    let stderr_reader =
-        std::thread::spawn(move || read_bounded_pipe(stderr, SWIFT_PROCESS_OUTPUT_LIMIT));
-    let status = match wait_child_cancelable(&mut child, cancel, display_name) {
-        Ok(status) => status,
-        Err(error) => {
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
-            return Err(error);
+    let mut spawned = spawn_cancelable_command(command, cancel, display_name)?;
+    let stdout =
+        spawned.child.stdout.take().ok_or_else(|| {
+            LpmError::Registry(format!("failed to capture {display_name} stdout"))
+        })?;
+    let stderr =
+        spawned.child.stderr.take().ok_or_else(|| {
+            LpmError::Registry(format!("failed to capture {display_name} stderr"))
+        })?;
+
+    let Some(cancel) = cancel else {
+        let stdout_reader =
+            std::thread::spawn(move || read_bounded_pipe(stdout, SWIFT_PROCESS_OUTPUT_LIMIT));
+        let stderr_reader =
+            std::thread::spawn(move || read_bounded_pipe(stderr, SWIFT_PROCESS_OUTPUT_LIMIT));
+        let status = spawned.child.wait().map_err(|error| {
+            LpmError::Registry(format!("failed to wait for {display_name}: {error}"))
+        })?;
+        let (stdout, stdout_exceeded) = stdout_reader
+            .join()
+            .map_err(|_| LpmError::Registry(format!("{display_name} stdout reader panicked")))?
+            .map_err(|error| {
+                LpmError::Registry(format!("failed to read {display_name} stdout: {error}"))
+            })?;
+        let (stderr, stderr_exceeded) = stderr_reader
+            .join()
+            .map_err(|_| LpmError::Registry(format!("{display_name} stderr reader panicked")))?
+            .map_err(|error| {
+                LpmError::Registry(format!("failed to read {display_name} stderr: {error}"))
+            })?;
+        if stdout_exceeded || stderr_exceeded {
+            return Err(LpmError::Registry(format!(
+                "{display_name} output exceeded the {} byte limit",
+                SWIFT_PROCESS_OUTPUT_LIMIT
+            )));
         }
+        return Ok(BoundedOutput {
+            status,
+            stdout,
+            stderr,
+        });
     };
-    let (stdout, stdout_exceeded) = stdout_reader
-        .join()
-        .map_err(|_| LpmError::Registry(format!("{display_name} stdout reader panicked")))?
+
+    type PipeSlot = std::sync::Arc<std::sync::Mutex<Option<std::io::Result<(Vec<u8>, bool)>>>>;
+    let stdout_slot: PipeSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let stderr_slot: PipeSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let pipes_done = std::sync::Arc::new((std::sync::Mutex::new(0u8), std::sync::Condvar::new()));
+
+    let stdout_out = std::sync::Arc::clone(&stdout_slot);
+    let stderr_out = std::sync::Arc::clone(&stderr_slot);
+    let done_pair_out = std::sync::Arc::clone(&pipes_done);
+    let done_pair_err = std::sync::Arc::clone(&pipes_done);
+
+    let _stdout_reader = std::thread::spawn(move || {
+        let res = read_bounded_pipe(stdout, SWIFT_PROCESS_OUTPUT_LIMIT);
+        *stdout_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(res);
+        let (lock, cv) = &*done_pair_out;
+        let mut count = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *count += 1;
+        cv.notify_all();
+    });
+    let _stderr_reader = std::thread::spawn(move || {
+        let res = read_bounded_pipe(stderr, SWIFT_PROCESS_OUTPUT_LIMIT);
+        *stderr_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(res);
+        let (lock, cv) = &*done_pair_err;
+        let mut count = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *count += 1;
+        cv.notify_all();
+    });
+
+    let already_reaped =
+        wait_child_until_exited_unreaped(&mut spawned.child, Some(cancel), display_name)?;
+
+    // Wait for pipe readers while keeping the direct child un-reaped (Unix
+    // `WNOWAIT`) so cancellation can still kill same-group descendants holding
+    // stdout/stderr open, and bound waiting on `setsid`-escaped pipe holders.
+    let (done_lock, done_cv) = &*pipes_done;
+    let mut cancel_deadline: Option<std::time::Instant> = None;
+    loop {
+        let count = *done_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if count >= 2 {
+            break;
+        }
+        if cancel.is_cancelled() {
+            if let Some(reg_id) = spawned.registration_id {
+                cancel.kill_registered_child_now(reg_id);
+            }
+            let deadline = *cancel_deadline
+                .get_or_insert_with(|| std::time::Instant::now() + CANCEL_PIPE_DRAIN_GRACE);
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                // A detached (`setsid`) descendant still holds the pipe open;
+                // detach the reader threads rather than blocking rollback forever.
+                break;
+            };
+            let guard = done_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *guard < 2 {
+                let _ = done_cv.wait_timeout(guard, remaining);
+            }
+        } else {
+            let guard = done_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *guard < 2 {
+                let _ = done_cv.wait_timeout(guard, std::time::Duration::from_millis(25));
+            }
+        }
+    }
+
+    let status = reap_spawned_child(&mut spawned, Some(cancel), already_reaped, display_name)?;
+
+    let (stdout, stdout_exceeded) = stdout_slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .ok_or_else(|| LpmError::Registry(format!("{display_name} stdout reader did not finish")))?
         .map_err(|error| {
             LpmError::Registry(format!("failed to read {display_name} stdout: {error}"))
         })?;
-    let (stderr, stderr_exceeded) = stderr_reader
-        .join()
-        .map_err(|_| LpmError::Registry(format!("{display_name} stderr reader panicked")))?
+    let (stderr, stderr_exceeded) = stderr_slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .ok_or_else(|| LpmError::Registry(format!("{display_name} stderr reader did not finish")))?
         .map_err(|error| {
             LpmError::Registry(format!("failed to read {display_name} stderr: {error}"))
         })?;
@@ -942,9 +1341,7 @@ fn last_code_token_end(content: &str, start: usize, end: usize) -> Option<(usize
     let mut last: Option<(usize, u8)> = None;
     while index < end {
         let b = bytes[index];
-        if b.is_ascii_whitespace() {
-            index += 1;
-        } else if b == b'/' && matches!(bytes.get(index + 1), Some(b'/' | b'*')) {
+        if b == b'/' && matches!(bytes.get(index + 1), Some(b'/' | b'*')) {
             index = skip_non_code(bytes, index).min(end);
         } else if b == b'"' {
             let next = skip_non_code(bytes, index).min(end);
@@ -953,7 +1350,9 @@ fn last_code_token_end(content: &str, start: usize, end: usize) -> Option<(usize
         } else {
             let ch = content[index..end].chars().next()?;
             let next = index + ch.len_utf8();
-            last = Some((next, bytes[next - 1]));
+            if !ch.is_whitespace() {
+                last = Some((next, bytes[next - 1]));
+            }
             index = next;
         }
     }
@@ -994,6 +1393,7 @@ fn plan_array_entries_insert(
 
     if let Some((last_code_end, _)) = last_code
         && needs_comma
+        && last_code_end <= close_line_start
     {
         let between = &content[last_code_end..close_line_start];
         let mut insert = String::new();
@@ -1740,15 +2140,11 @@ pub(crate) fn run_swift_resolve_with_force_cancelable(
         command.args(["package", "reset"]);
         paths::append_to(&mut command)?;
         command.current_dir(project_dir);
-        #[cfg(unix)]
-        if cancel.is_some() {
-            use std::os::unix::process::CommandExt as _;
-            command.process_group(0);
-        }
-        let mut child = command.spawn().map_err(|error| {
-            LpmError::Registry(format!("Failed to reset generated Swift state: {error}"))
-        })?;
-        let status = wait_child_cancelable(&mut child, cancel, "swift package reset")?;
+        let mut spawned = spawn_cancelable_command(command, cancel, "swift package reset")?;
+        let already_reaped =
+            wait_child_until_exited_unreaped(&mut spawned.child, cancel, "swift package reset")?;
+        let status =
+            reap_spawned_child(&mut spawned, cancel, already_reaped, "swift package reset")?;
         if !status.success() {
             return Err(LpmError::Registry(
                 "Swift package reset failed before the forced install".into(),
@@ -1770,15 +2166,15 @@ pub(crate) fn run_swift_resolve_with_force_cancelable(
         .current_dir(project_dir)
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
-    #[cfg(unix)]
-    if cancel.is_some() {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|e| LpmError::Registry(format!("failed to run swift package resolve: {e}")))?;
-    let status = wait_child_cancelable(&mut child, cancel, "swift package resolve")?;
+    let mut spawned = spawn_cancelable_command(command, cancel, "swift package resolve")?;
+    let already_reaped =
+        wait_child_until_exited_unreaped(&mut spawned.child, cancel, "swift package resolve")?;
+    let status = reap_spawned_child(
+        &mut spawned,
+        cancel,
+        already_reaped,
+        "swift package resolve",
+    )?;
 
     if !status.success() {
         return Err(LpmError::Registry(
@@ -3607,6 +4003,120 @@ let package = Package(
         assert!(
             content.contains(r#".product(name: "Beta", package: "lpmdev.acme_beta"),"#),
             "new target product missing:\n{content}"
+        );
+    }
+
+    #[test]
+    fn reconcile_registry_dependencies_handles_vertical_tab_before_closing_bracket() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("Package.swift");
+        std::fs::write(
+            &manifest_path,
+            "// swift-tools-version: 5.9\n\
+             import PackageDescription\n\n\
+             let package = Package(\n\
+                 name: \"App\",\n\
+                 dependencies: [\n\
+                     .package(id: \"lpmdev.acme_alpha\", from: \"1.0.0\")\n\u{000B}],\n\
+                 targets: [\n\
+                     .executableTarget(\n\
+                         name: \"App\",\n\
+                         dependencies: [\n\
+                             .product(name: \"Alpha\", package: \"lpmdev.acme_alpha\")\n\u{000B}]\n\
+                     ),\n\
+                 ]\n\
+             )\n",
+        )
+        .unwrap();
+
+        let edits = reconcile_registry_dependencies(
+            &manifest_path,
+            "App",
+            &[RegistryDependency {
+                se0292_id: "lpmdev.acme_beta",
+                requirement: SwiftRequirement::Exact("2.0.0".into()),
+                product_name: "Beta",
+                module_names: &[],
+            }],
+        )
+        .expect("vertical tab before closing bracket must not panic");
+        assert_eq!(edits.len(), 1);
+        let content = std::fs::read_to_string(&manifest_path).unwrap();
+        assert!(content.contains("lpmdev.acme_beta"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_swift_output_cancelable_returns_promptly_when_descendant_holds_stdout_open() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let cancel = ProcessCancellation::new();
+        let cancel_worker = Arc::clone(&cancel);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        // Direct child spawns a same-pgrp sleeper AND a setsid-detached sleeper
+        // that both inherit stdout, then exits immediately.
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "sleep 30 & (python3 -c 'import os,time; os.setsid(); time.sleep(30)' &) ; exit 0",
+        ]);
+
+        let worker = std::thread::spawn(move || {
+            assert!(cancel_worker.try_start());
+            let res =
+                run_bounded_swift_output_cancelable(cmd, "test-pipe-holder", Some(&cancel_worker));
+            cancel_worker.mark_finished();
+            let _ = done_tx.send(res);
+        });
+
+        std::thread::sleep(Duration::from_millis(120));
+        let started = Instant::now();
+        let cancel_handle = std::thread::spawn(move || {
+            cancel.cancel_and_wait();
+        });
+
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancellation must return within 2s even when a descendant keeps stdout open");
+        assert!(
+            result.is_err(),
+            "cancelled command with open descendant pipe must fail"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel_and_wait took {:?}",
+            started.elapsed()
+        );
+        let _ = cancel_handle.join();
+        let _ = worker.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_swift_output_cancelable_does_not_stop_on_controlling_tty_read() {
+        use std::time::{Duration, Instant};
+
+        // Run a cancelable child that opens and reads `/dev/tty`. Because
+        // cancelable children detach via `setsid()` + null stdin, `/dev/tty`
+        // fails fast with ENXIO instead of stopping on SIGTTIN.
+        let cancel = ProcessCancellation::new();
+        assert!(cancel.try_start());
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exec < /dev/tty 2>/dev/null; echo done"]);
+        let started = Instant::now();
+        let output = run_bounded_swift_output_cancelable(cmd, "tty-probe", Some(&cancel))
+            .expect("child probing /dev/tty must return promptly without SIGTTIN stop");
+        cancel.mark_finished();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "tty probe should fail fast rather than hanging: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !output.status.success(),
+            "opening /dev/tty in a detached session must fail fast"
         );
     }
 }

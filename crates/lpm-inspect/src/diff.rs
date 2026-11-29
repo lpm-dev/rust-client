@@ -76,18 +76,23 @@ fn diff_recursive(old: &Value, new: &Value, path: &mut String, entries: &mut Vec
     match (old, new) {
         (Value::Object(old_map), Value::Object(new_map)) => {
             let base_len = path.len();
+            let mut shared: Vec<(&str, &Value, &Value)> =
+                Vec::with_capacity(old_map.len().min(new_map.len()));
 
             for (key, old_val) in old_map {
-                if !new_map.contains_key(key) {
-                    path.push('/');
-                    push_escaped_json_pointer(path, key);
-                    entries.push(DiffEntry {
-                        path: path.clone(),
-                        kind: DiffKind::Removed,
-                        old: Some(old_val.clone()),
-                        new: None,
-                    });
-                    path.truncate(base_len);
+                match new_map.get(key) {
+                    Some(new_val) => shared.push((key.as_str(), old_val, new_val)),
+                    None => {
+                        path.push('/');
+                        push_escaped_json_pointer(path, key);
+                        entries.push(DiffEntry {
+                            path: path.clone(),
+                            kind: DiffKind::Removed,
+                            old: Some(old_val.clone()),
+                            new: None,
+                        });
+                        path.truncate(base_len);
+                    }
                 }
             }
 
@@ -105,13 +110,11 @@ fn diff_recursive(old: &Value, new: &Value, path: &mut String, entries: &mut Vec
                 }
             }
 
-            for (key, old_val) in old_map {
-                if let Some(new_val) = new_map.get(key) {
-                    path.push('/');
-                    push_escaped_json_pointer(path, key);
-                    diff_recursive(old_val, new_val, path, entries);
-                    path.truncate(base_len);
-                }
+            for (key, old_val, new_val) in shared {
+                path.push('/');
+                push_escaped_json_pointer(path, key);
+                diff_recursive(old_val, new_val, path, entries);
+                path.truncate(base_len);
             }
         }
 

@@ -106,10 +106,6 @@ fn output_cancelable(
     Ok(result.stdout)
 }
 
-fn json(command: Command, operation: &str) -> Result<serde_json::Value, LpmError> {
-    json_cancelable(command, operation, None)
-}
-
 fn json_cancelable(
     command: Command,
     operation: &str,
@@ -168,9 +164,10 @@ pub(crate) fn resolve_cancelable(
     Ok(())
 }
 
-pub(super) fn deployment_targets(
+pub(super) fn deployment_targets_cancelable(
     project: &Path,
     target: &str,
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
 ) -> Result<BTreeMap<String, String>, LpmError> {
     let container = Container {
         path: project.to_owned(),
@@ -178,7 +175,7 @@ pub(super) fn deployment_targets(
     };
     let mut command = container.command();
     command.args(["-list", "-json", "-skipPackageUpdates"]);
-    let listing = json(command, "Xcode configuration discovery")?;
+    let listing = json_cancelable(command, "Xcode configuration discovery", cancel)?;
     let configurations = listing["project"]["configurations"]
         .as_array()
         .ok_or_else(|| {
@@ -214,7 +211,9 @@ pub(super) fn deployment_targets(
             let failed = &failed;
             let slots = &slots;
             scope.spawn(move || {
-                while !failed.load(std::sync::atomic::Ordering::Acquire) {
+                while !failed.load(std::sync::atomic::Ordering::Acquire)
+                    && !cancel.is_some_and(crate::swift_manifest::ProcessCancellation::is_cancelled)
+                {
                     let idx = next_index.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     let Some(&name) = config_names.get(idx) else {
                         break;
@@ -229,7 +228,7 @@ pub(super) fn deployment_targets(
                         name,
                         "-skipPackageUpdates",
                     ]);
-                    let outcome = json(command, "Xcode build settings");
+                    let outcome = json_cancelable(command, "Xcode build settings", cancel);
                     if outcome.is_err() {
                         failed.store(true, std::sync::atomic::Ordering::Release);
                     }

@@ -670,102 +670,59 @@ impl InspectorDb {
         .await
     }
 
-    /// Query failed requests (status >= 400) within the newest `recent_window`
-    /// captures without loading unrelated 2xx/3xx captures or request bodies.
-    pub async fn list_failed_webhooks(
-        &self,
-        recent_window: usize,
-    ) -> Result<Vec<CapturedWebhook>, rusqlite::Error> {
-        self.with_read_conn(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, timestamp, method, path, status, duration_ms,
-                        provider, summary, signature_diagnostic,
-                        response_body, auto_acked, response_body_incomplete
-                 FROM (
-                     SELECT id, timestamp, method, path, status, duration_ms,
-                            provider, summary, signature_diagnostic,
-                            response_body, auto_acked, response_body_incomplete
-                     FROM requests
-                     ORDER BY timestamp DESC, id DESC
-                     LIMIT ?1
-                 )
-                 WHERE status >= 400
-                 ORDER BY timestamp DESC, id DESC",
-            )?;
-            let rows = stmt.query_map(params![sql_count(recent_window)], |row| {
-                let provider_raw: Option<String> = row.get(6)?;
-                let provider = provider_raw
-                    .as_deref()
-                    .map(parse_stored_provider)
-                    .transpose()?;
-                Ok(CapturedWebhook {
-                    id: row.get(0)?,
-                    timestamp: row.get(1)?,
-                    method: row.get(2)?,
-                    path: row.get(3)?,
-                    request_headers: HashMap::new(),
-                    request_body: Vec::new(),
-                    response_status: row.get(4)?,
-                    response_headers: HashMap::new(),
-                    response_body: row.get::<_, Option<Vec<u8>>>(9)?.unwrap_or_default(),
-                    duration_ms: row.get(5)?,
-                    provider,
-                    summary: row.get(7)?,
-                    signature_diagnostic: row.get(8)?,
-                    auto_acked: row.get(10)?,
-                    response_body_incomplete: row.get(11)?,
-                })
-            })?;
-            rows.collect()
-        })
-        .await
-    }
-
     /// Stream failed requests (status >= 400) within the newest `recent_window`
-    /// captures directly into [`crate::failure::PatternAccumulator`], keeping
-    /// peak memory to one SQLite row at a time without truncating response JSON.
+    /// captures directly into [`crate::failure::PatternAccumulator`].
+    ///
+    /// Selects the window strictly through the covering `idx_requests_timestamp`
+    /// index inside one read transaction and probes each `rowid` in exact
+    /// `(timestamp DESC, id DESC)` order, avoiding overflow-page reads for
+    /// 2xx/3xx rows and eliminating any temporary sort B-tree.
     pub async fn detect_failure_patterns(
         &self,
         recent_window: usize,
     ) -> Result<Vec<crate::failure::FailurePattern>, rusqlite::Error> {
         self.with_read_conn(move |conn| {
-            let mut stmt = conn.prepare_cached(
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            let mut window_stmt = tx.prepare_cached(
+                "SELECT rowid FROM requests ORDER BY timestamp DESC, id DESC LIMIT ?1",
+            )?;
+            let mut row_stmt = tx.prepare_cached(
                 "SELECT timestamp, path, status, provider,
                         signature_diagnostic IS NOT NULL, response_body, auto_acked
-                 FROM (
-                     SELECT id, timestamp, path, status, provider,
-                            signature_diagnostic, response_body, auto_acked
-                     FROM requests
-                     ORDER BY timestamp DESC, id DESC
-                     LIMIT ?1
-                 )
-                 WHERE status >= 400
-                 ORDER BY timestamp DESC, id DESC",
+                 FROM requests
+                 WHERE rowid = ?1 AND status >= 400",
             )?;
-            let mut rows = stmt.query(params![sql_count(recent_window)])?;
+            let mut window_rows = window_stmt.query(params![sql_count(recent_window)])?;
             let mut accumulator = crate::failure::PatternAccumulator::new();
-            while let Some(row) = rows.next()? {
-                let timestamp = row.get_ref(0)?.as_str()?;
-                let path = row.get_ref(1)?.as_str()?;
-                let response_status: u16 = row.get(2)?;
-                let provider = row
-                    .get_ref(3)?
-                    .as_str_or_null()?
-                    .map(parse_stored_provider)
-                    .transpose()?
-                    .map(|p| p.to_string());
-                let has_signature_diagnostic: bool = row.get(4)?;
-                let response_body = row.get_ref(5)?.as_blob_or_null()?.unwrap_or(&[]);
-                let auto_acked: bool = row.get(6)?;
-                accumulator.push_sample(crate::failure::FailureSample {
-                    timestamp,
-                    path,
-                    response_status,
-                    response_body,
-                    provider: provider.as_deref(),
-                    has_signature_diagnostic,
-                    auto_acked,
-                });
+            while let Some(win_row) = window_rows.next()? {
+                let rowid: i64 = win_row.get(0)?;
+                let mut failure_rows = row_stmt.query(params![rowid])?;
+                if let Some(row) = failure_rows.next()? {
+                    let timestamp = row.get_ref(0)?.as_str()?;
+                    let path = row.get_ref(1)?.as_str()?;
+                    let response_status: u16 = row.get(2)?;
+                    let provider = row
+                        .get_ref(3)?
+                        .as_str_or_null()?
+                        .map(parse_stored_provider)
+                        .transpose()?
+                        .map(crate::failure::provider_name);
+                    let has_signature_diagnostic: bool = row.get(4)?;
+                    let response_body = row.get_ref(5)?.as_blob_or_null()?.unwrap_or(&[]);
+                    let auto_acked: bool = row.get(6)?;
+                    accumulator.push_sample(crate::failure::FailureSample {
+                        timestamp,
+                        path,
+                        response_status,
+                        response_body,
+                        provider,
+                        has_signature_diagnostic,
+                        auto_acked,
+                    });
+                }
             }
             Ok(accumulator.finish())
         })
@@ -1135,6 +1092,7 @@ impl InspectorDb {
     /// which still holds the captures' earlier pages, is checkpointed and
     /// truncated, unless another connection is reading at that moment.
     pub async fn clear_history(&self) -> Result<(), rusqlite::Error> {
+        let _ = self.flush_pending_writes().await;
         let session_owners = self.session_owners.clone();
         self.with_control_conn(move |conn| {
             if let Some(ownership) = &session_owners
@@ -1162,11 +1120,15 @@ impl InspectorDb {
     /// Delete an ended session and every request it captured.
     ///
     /// Open sessions are refused, since a running tunnel may still attach
-    /// captures to them. The captures leave no trace, as with
+    /// captures to them. Flushes pending writes first so captures queued for
+    /// the session before deletion are committed, deleted, and returned in
+    /// `SessionDeletion::Deleted` rather than failing a later batch's foreign
+    /// key check. The captures leave no trace, as with
     /// [`clear_history`](Self::clear_history): merging the full-text index
     /// drops their terms, `secure_delete` zeroes the freed pages, and the WAL
     /// is truncated unless another connection is reading.
     pub async fn delete_session(&self, id: &str) -> Result<SessionDeletion, rusqlite::Error> {
+        let _ = self.flush_pending_writes().await;
         let id = id.to_owned();
         let session_owners = self.session_owners.clone();
         self.with_control_conn(move |conn| {
@@ -1203,6 +1165,7 @@ impl InspectorDb {
     /// Delete every ended session and the requests they captured, leaving no
     /// trace of them as [`delete_session`](Self::delete_session) does.
     pub async fn delete_ended_sessions(&self) -> Result<DeletedSessions, rusqlite::Error> {
+        let _ = self.flush_pending_writes().await;
         let session_owners = self.session_owners.clone();
         self.with_control_conn(move |conn| {
             if let Some(ownership) = &session_owners
@@ -6795,13 +6758,15 @@ mod tests {
             vec!["GitHub".to_string(), "Stripe".to_string()]
         );
 
-        let failed = db.list_failed_webhooks(10).await.unwrap();
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].id, "fail-1");
-        assert!(failed[0].request_body.is_empty());
+        let patterns = db.detect_failure_patterns(10).await.unwrap();
+        assert_eq!(patterns.len(), 1);
+        assert_eq!(patterns[0].count, 1);
         assert_eq!(
-            failed[0].response_body,
-            br#"{"error":"boom_failure_canary"}"#
+            patterns[0]
+                .error_extract
+                .as_ref()
+                .map(|extract| extract.message.as_str()),
+            Some("boom_failure_canary")
         );
 
         {
@@ -6920,19 +6885,77 @@ mod tests {
         db.insert_request(fail_b, None);
         db.flush_pending_writes().await.unwrap();
 
-        let failed = db.list_failed_webhooks(100).await.unwrap();
-        let patterns = crate::failure::detect_patterns(&failed);
-        assert_eq!(
-            patterns.len(),
-            2,
-            "distinct structured JSON errors past 64 KiB must remain separate failure clusters"
-        );
         let streamed_patterns = db.detect_failure_patterns(100).await.unwrap();
         assert_eq!(
             streamed_patterns.len(),
             2,
             "streaming SQLite failure pattern detection must preserve full JSON errors past 64 KiB"
         );
+    }
+
+    #[tokio::test]
+    async fn detect_failure_patterns_uses_covering_index_without_temp_btree_and_skips_2xx_bodies() {
+        let db = InspectorDb::open_temp().unwrap();
+        {
+            let conn = db.read_conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT rowid FROM requests ORDER BY timestamp DESC, id DESC LIMIT ?1",
+                )
+                .unwrap();
+            let details: Vec<String> = stmt
+                .query_map(params![1000i64], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let joined = details.join(" | ");
+            assert!(
+                joined.contains("COVERING INDEX idx_requests_timestamp"),
+                "window query must use covering index idx_requests_timestamp, got: {joined}"
+            );
+            assert!(
+                !joined.contains("TEMP B-TREE"),
+                "window query must not build a temporary sort B-tree, got: {joined}"
+            );
+
+            let mut probe = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT timestamp, path, status, provider,
+                        signature_diagnostic IS NOT NULL, response_body, auto_acked
+                     FROM requests WHERE rowid = ?1 AND status >= 400",
+                )
+                .unwrap();
+            let probe_details: Vec<String> = probe
+                .query_map(params![1i64], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let probe_joined = probe_details.join(" | ");
+            assert!(
+                probe_joined.contains("INTEGER PRIMARY KEY (rowid=?)"),
+                "row probe must seek directly by rowid, got: {probe_joined}"
+            );
+        }
+
+        // Insert 120 large 2xx rows + 3 failure rows and verify fast accurate clustering.
+        let large_ok_body = vec![b'a'; 128 * 1024];
+        for i in 0..120 {
+            let mut ok = make_webhook(&format!("ok-large-{i:03}"), 200);
+            ok.timestamp = format!("2026-04-02T00:{:02}:{:02}.000Z", i / 60, i % 60);
+            ok.response_body = large_ok_body.clone();
+            db.insert_request(ok, None);
+        }
+        for i in 0..3 {
+            let mut fail = make_webhook(&format!("fail-{i}"), 500);
+            fail.timestamp = format!("2026-04-02T01:00:0{i}.000Z");
+            fail.response_body = br#"{"error":"boom"}"#.to_vec();
+            db.insert_request(fail, None);
+        }
+        db.flush_pending_writes().await.unwrap();
+
+        let patterns = db.detect_failure_patterns(1000).await.unwrap();
+        assert_eq!(patterns.len(), 1);
+        assert_eq!(patterns[0].count, 3);
     }
 
     #[test]

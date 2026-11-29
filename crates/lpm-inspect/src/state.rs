@@ -138,6 +138,10 @@ struct Inner {
     ws_sse_tx: broadcast::Sender<Arc<WsEvent>>,
     /// Active session ID for tagging requests.
     session_id: SyncRwLock<Option<String>>,
+    /// Serializes session deletion (flush + delete + live eviction) against
+    /// live capture publication so a queued capture for a deleted session can
+    /// neither escape eviction nor fail a later batch's foreign key check.
+    session_mutation_gate: RwLock<()>,
     /// The local endpoint being tunneled and replayed.
     local_target: Arc<SyncRwLock<lpm_common::LocalTarget>>,
     /// The tunnel URL (set after connection).
@@ -192,6 +196,7 @@ impl InspectorState {
                 ws_events: RwLock::new(WsEventBuffer::new()),
                 ws_sse_tx,
                 session_id: SyncRwLock::new(None),
+                session_mutation_gate: RwLock::new(()),
                 local_target: Arc::new(SyncRwLock::new(local_target)),
                 tunnel_url: SyncRwLock::new(None),
                 auth_token: generate_auth_token(),
@@ -255,6 +260,7 @@ impl InspectorState {
                 ws_events: RwLock::new(WsEventBuffer::new()),
                 ws_sse_tx,
                 session_id: SyncRwLock::new(None),
+                session_mutation_gate: RwLock::new(()),
                 local_target: Arc::new(SyncRwLock::new(local_target)),
                 tunnel_url: SyncRwLock::new(None),
                 auth_token: generate_auth_token(),
@@ -274,6 +280,7 @@ impl InspectorState {
 
     /// Push an already shared request without copying its headers and bodies.
     pub async fn push_shared(&self, webhook: Arc<CapturedWebhook>) {
+        let _gate = self.inner.session_mutation_gate.read().await;
         let session_id = self
             .inner
             .session_id
@@ -367,22 +374,6 @@ impl InspectorState {
         Ok(requests)
     }
 
-    /// Get failed requests (status >= 400) within the newest capture window
-    /// without loading unrelated 2xx/3xx captures or request bodies from SQLite.
-    pub async fn get_failed_persisted(&self) -> Result<Vec<CapturedWebhook>, rusqlite::Error> {
-        if let Some(ref db) = self.inner.db {
-            return db.list_failed_webhooks(DEFAULT_BUFFER_CAPACITY).await;
-        }
-        let buf = self.inner.buffer.read().await;
-        let mut requests: Vec<CapturedWebhook> = buf
-            .iter()
-            .filter(|w| w.response_status >= 400)
-            .cloned()
-            .collect();
-        requests.reverse();
-        Ok(requests)
-    }
-
     /// Detect failure patterns across the newest capture window, streaming
     /// SQLite rows one at a time when persistence is enabled.
     pub async fn detect_failure_patterns_persisted(
@@ -392,10 +383,13 @@ impl InspectorState {
             return db.detect_failure_patterns(DEFAULT_BUFFER_CAPACITY).await;
         }
         let buf = self.inner.buffer.read().await;
-        let failed: Vec<&CapturedWebhook> =
+        let mut failed: Vec<&CapturedWebhook> =
             buf.iter().filter(|w| w.response_status >= 400).collect();
+        // Match SQLite's `ORDER BY timestamp DESC, id DESC` so persisted and
+        // live paths pick the exact same representative on equal timestamps.
+        failed.sort_unstable_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
         let mut accumulator = crate::failure::PatternAccumulator::new();
-        for webhook in failed.into_iter().rev() {
+        for webhook in failed {
             accumulator.push(webhook);
         }
         Ok(accumulator.finish())
@@ -706,6 +700,7 @@ impl InspectorState {
         let state = self.clone();
         let id = id.to_owned();
         tokio::spawn(async move {
+            let _gate = state.inner.session_mutation_gate.write().await;
             let deletion = db.delete_session(&id).await?;
             if let crate::db::SessionDeletion::Deleted(request_ids) = &deletion {
                 state.forget_requests(request_ids).await;
@@ -736,6 +731,7 @@ impl InspectorState {
         };
         let state = self.clone();
         tokio::spawn(async move {
+            let _gate = state.inner.session_mutation_gate.write().await;
             let deleted = db.delete_ended_sessions().await?;
             state.forget_requests(&deleted.request_ids).await;
             Ok(deleted)
@@ -1264,11 +1260,6 @@ mod inspector_state_tests {
         db.flush_pending_writes().await.unwrap();
         assert_eq!(db.count().await.unwrap(), DEFAULT_BUFFER_CAPACITY + 1);
 
-        let persisted = state.get_failed_persisted().await.unwrap();
-        assert!(
-            persisted.is_empty(),
-            "old failure outside the newest {DEFAULT_BUFFER_CAPACITY} captures must not appear in persisted failures"
-        );
         assert!(
             state
                 .detect_failure_patterns_persisted()
@@ -1327,6 +1318,86 @@ mod inspector_state_tests {
                 .unwrap()
                 .is_none(),
             "deleted capture committed in SQLite must never remain readable via live buffer"
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_pattern_representative_matches_between_persisted_and_memory_only_on_equal_timestamps()
+     {
+        let db = InspectorDb::open_temp().unwrap();
+        let persisted_state = InspectorState::with_db(3000, db.clone());
+        let memory_state = InspectorState::new(3000);
+
+        let mut cap_z = webhook("id-z");
+        cap_z.timestamp = "2026-04-02T12:00:00.000Z".to_string();
+        cap_z.response_status = 500;
+        cap_z.provider = Some(lpm_tunnel::webhook::WebhookProvider::Stripe);
+        cap_z.response_body = br#"{"message":"boom"}"#.to_vec();
+
+        let mut cap_a = webhook("id-a");
+        cap_a.timestamp = "2026-04-02T12:00:00.000Z".to_string();
+        cap_a.response_status = 500;
+        cap_a.provider = Some(lpm_tunnel::webhook::WebhookProvider::GitHub);
+        cap_a.response_body = br#"{"message":"boom"}"#.to_vec();
+
+        for cap in [cap_z, cap_a] {
+            persisted_state.push(cap.clone()).await;
+            memory_state.push(cap).await;
+        }
+        db.flush_pending_writes().await.unwrap();
+
+        let persisted = persisted_state
+            .detect_failure_patterns_persisted()
+            .await
+            .unwrap();
+        let memory = memory_state
+            .detect_failure_patterns_persisted()
+            .await
+            .unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(memory.len(), 1);
+        assert_eq!(
+            memory[0].provider, persisted[0].provider,
+            "persisted and live failure-pattern representatives must match on equal timestamps"
+        );
+        assert_eq!(memory[0].category, persisted[0].category);
+    }
+
+    #[tokio::test]
+    async fn delete_session_before_writer_flush_evicts_queued_capture_and_preserves_other_session()
+    {
+        let db = InspectorDb::open_temp().unwrap();
+        let state = InspectorState::with_db(3000, db.clone());
+        state
+            .start_session_immediate("session-old".to_string(), None, 3000, None)
+            .unwrap();
+        state.push(webhook("cap-old-queued")).await;
+        // Switch sessions immediately (ending session-old) and push a capture for the new session
+        // before the 50ms background writer flushes either capture.
+        state
+            .start_session_immediate("session-new".to_string(), None, 3000, None)
+            .unwrap();
+        state.push(webhook("cap-new-queued")).await;
+
+        let deletion = state.delete_session("session-old").await.unwrap();
+        assert!(
+            matches!(deletion, crate::db::SessionDeletion::Deleted(_)),
+            "ended session deletion should succeed, got {deletion:?}"
+        );
+        assert!(
+            state
+                .get_by_id_persisted("cap-old-queued")
+                .await
+                .unwrap()
+                .is_none(),
+            "queued capture for deleted session must be evicted from live buffer and storage"
+        );
+        db.flush_pending_writes()
+            .await
+            .expect("flushing after deleting ended session must not fail with FK violation");
+        assert!(
+            db.get_webhook("cap-new-queued").await.unwrap().is_some(),
+            "capture for active session in the same batch must commit"
         );
     }
 }

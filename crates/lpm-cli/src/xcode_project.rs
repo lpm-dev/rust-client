@@ -1180,8 +1180,9 @@ pub(crate) fn deployment_version(value: &str) -> Option<Vec<u32>> {
     (parts.len() <= 3 && !parts.is_empty() && parts[0] > 0).then_some(parts)
 }
 
-pub(crate) fn deployment_targets(
+pub(crate) fn deployment_targets_cancelable(
     project: &Path,
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
 ) -> Result<std::collections::BTreeMap<String, String>, LpmError> {
     let content = read_pbxproj(&project.join("project.pbxproj"))?;
     let project_name = project
@@ -1198,7 +1199,7 @@ pub(crate) fn deployment_targets(
                     .any(|(key, _)| line.contains(key))
         });
     if needs_native_settings {
-        return native::deployment_targets(project, &name);
+        return native::deployment_targets_cancelable(project, &name, cancel);
     }
     let index = PbxObjectIndex::build(&content);
     let project_settings = find_project_object_id(&content)
@@ -2094,7 +2095,7 @@ exit 1
         combined.push(existing_path);
         let _env = crate::test_env::ScopedEnv::update([("PATH", Some(combined))]);
 
-        let err = native::deployment_targets(&xcodeproj, "MyApp").unwrap_err();
+        let err = native::deployment_targets_cancelable(&xcodeproj, "MyApp", None).unwrap_err();
         assert!(
             err.to_string().contains("Xcode build settings failed"),
             "{err}"

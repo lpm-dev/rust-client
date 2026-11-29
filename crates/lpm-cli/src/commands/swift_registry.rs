@@ -91,17 +91,29 @@ fn swift_auth_cache_key_path() -> Result<std::path::PathBuf, LpmError> {
         .join(".swift-auth-cache.key"))
 }
 
-fn read_swift_auth_cache_key(path: &Path) -> Option<[u8; 32]> {
+fn read_swift_auth_cache_key(path: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || lpm_common::is_symlink_or_junction(&metadata) {
         return None;
     }
-    let text = lpm_common::read_text_file_capped_nofollow(path, 256).ok()?;
-    let bytes = hex::decode(text.trim()).ok()?;
-    bytes.try_into().ok()
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
+        // SAFETY: `geteuid()` is always safe to call and returns the process effective UID.
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return None;
+        }
+    }
+    let text = zeroize::Zeroizing::new(lpm_common::read_text_file_capped_nofollow(path, 256).ok()?);
+    let bytes = zeroize::Zeroizing::new(hex::decode(text.trim()).ok()?);
+    let array: [u8; 32] = bytes.as_slice().try_into().ok()?;
+    Some(zeroize::Zeroizing::new(array))
 }
 
-fn load_or_create_swift_auth_cache_key(path: &Path) -> Option<[u8; 32]> {
+fn load_or_create_swift_auth_cache_key(path: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
     use rand::Rng as _;
 
     if let Some(key) = read_swift_auth_cache_key(path) {
@@ -110,9 +122,9 @@ fn load_or_create_swift_auth_cache_key(path: &Path) -> Option<[u8; 32]> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok()?;
     }
-    let mut key = [0u8; 32];
-    rand::rng().fill_bytes(&mut key);
-    let encoded = hex::encode(key);
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    rand::rng().fill_bytes(&mut *key);
+    let encoded = zeroize::Zeroizing::new(hex::encode(*key));
     lpm_common::write_file_atomic_with(
         path,
         lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
@@ -185,6 +197,59 @@ fn write_swift_auth_cache(path: &Path, cache: &SwiftAuthCache) -> Result<(), Lpm
     Ok(())
 }
 
+fn swift_auth_cache_entry_matches_stamp(
+    endpoint: &reqwest::Url,
+    security_dir: &Path,
+    expected_stamp: (u128, u64),
+    token: &str,
+) -> bool {
+    use subtle::ConstantTimeEq as _;
+
+    let authority = swiftpm_registry_authority(endpoint);
+    let expected_path = endpoint.path();
+    let Ok(key_path) = swift_auth_cache_key_path() else {
+        return false;
+    };
+    let Some(key) = read_swift_auth_cache_key(&key_path) else {
+        return false;
+    };
+    let Ok(cache_path) = swift_auth_cache_path() else {
+        return false;
+    };
+    let Some(cache) = read_swift_auth_cache(&cache_path) else {
+        return false;
+    };
+    let Some(entry) = cache.entries.get(&authority) else {
+        return false;
+    };
+    if entry.login_api_path != expected_path
+        || entry.config_mtime_nanos != Some(expected_stamp.0)
+        || entry.config_len != Some(expected_stamp.1)
+    {
+        return false;
+    }
+    let Ok(salt) = hex::decode(&entry.salt_hex) else {
+        return false;
+    };
+    let Ok(stored_digest) = hex::decode(&entry.digest_hex) else {
+        return false;
+    };
+    if salt.len() != 32 || stored_digest.len() != 32 {
+        return false;
+    }
+    let Some(computed) = compute_swift_auth_digest(
+        &key,
+        &salt,
+        endpoint.as_str(),
+        security_dir,
+        expected_stamp,
+        token,
+    ) else {
+        return false;
+    };
+    bool::from(computed.ct_eq(stored_digest.as_slice()))
+}
+
 fn swift_auth_matches_cache(
     global_path: &Path,
     global_config: &serde_json::Value,
@@ -192,8 +257,6 @@ fn swift_auth_matches_cache(
     security_dir: &Path,
     token: &str,
 ) -> bool {
-    use subtle::ConstantTimeEq as _;
-
     let authority = swiftpm_registry_authority(endpoint);
     let expected_path = endpoint.path();
     let Some(auth_entry) = global_config
@@ -216,47 +279,7 @@ fn swift_auth_matches_cache(
     let Some(current_stamp) = registries_file_stamp(global_path) else {
         return false;
     };
-    let Ok(key_path) = swift_auth_cache_key_path() else {
-        return false;
-    };
-    let Some(key) = read_swift_auth_cache_key(&key_path) else {
-        return false;
-    };
-    let Ok(cache_path) = swift_auth_cache_path() else {
-        return false;
-    };
-    let Some(cache) = read_swift_auth_cache(&cache_path) else {
-        return false;
-    };
-    let Some(entry) = cache.entries.get(&authority) else {
-        return false;
-    };
-    if entry.login_api_path != expected_path
-        || entry.config_mtime_nanos != Some(current_stamp.0)
-        || entry.config_len != Some(current_stamp.1)
-    {
-        return false;
-    }
-    let Ok(salt) = hex::decode(&entry.salt_hex) else {
-        return false;
-    };
-    let Ok(stored_digest) = hex::decode(&entry.digest_hex) else {
-        return false;
-    };
-    if salt.len() != 32 || stored_digest.len() != 32 {
-        return false;
-    }
-    let Some(computed) = compute_swift_auth_digest(
-        &key,
-        &salt,
-        endpoint.as_str(),
-        security_dir,
-        current_stamp,
-        token,
-    ) else {
-        return false;
-    };
-    bool::from(computed.ct_eq(stored_digest.as_slice()))
+    swift_auth_cache_entry_matches_stamp(endpoint, security_dir, current_stamp, token)
 }
 
 /// Persist the authentication cache entry while the caller holds
@@ -310,31 +333,53 @@ fn record_swift_auth_cache_locked(
     }
 }
 
-pub(crate) fn invalidate_cached_auth(registry_url: &str) {
+const SWIFT_AUTH_CACHE_INVALIDATE_LOCK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
+pub(crate) fn invalidate_cached_auth(registry_url: &str) -> Result<(), String> {
+    invalidate_cached_auth_within(registry_url, SWIFT_AUTH_CACHE_INVALIDATE_LOCK_TIMEOUT)
+}
+
+fn invalidate_cached_auth_within(
+    registry_url: &str,
+    lock_timeout: std::time::Duration,
+) -> Result<(), String> {
     let Ok(endpoint) = swift_registry_endpoint(registry_url) else {
-        return;
+        return Ok(());
     };
-    let _lock = configuration::global_path().ok().and_then(|global_path| {
-        if global_path.parent().is_some_and(Path::is_dir) {
-            configuration::exclusive_lock(&global_path.with_file_name(".lpm-registries.lock")).ok()
-        } else {
-            None
-        }
-    });
     let Ok(cache_path) = swift_auth_cache_path() else {
-        return;
+        return Ok(());
+    };
+    if !cache_path.exists() {
+        return Ok(());
+    }
+    let _lock = match configuration::global_path() {
+        Ok(global_path) if global_path.parent().is_some_and(Path::is_dir) => Some(
+            configuration::exclusive_lock_within(
+                &global_path.with_file_name(".lpm-registries.lock"),
+                lock_timeout,
+            )
+            .map_err(|error| {
+                format!(
+                    "could not acquire SwiftPM configuration lock within {}ms: {error}",
+                    lock_timeout.as_millis()
+                )
+            })?,
+        ),
+        _ => None,
     };
     let Some(mut cache) = read_swift_auth_cache(&cache_path) else {
-        return;
+        return Ok(());
     };
     if cache
         .entries
         .remove(&swiftpm_registry_authority(&endpoint))
         .is_some()
-        && let Err(error) = write_swift_auth_cache(&cache_path, &cache)
     {
-        tracing::debug!("could not invalidate SwiftPM authentication cache: {error}");
+        write_swift_auth_cache(&cache_path, &cache)
+            .map_err(|error| format!("could not update SwiftPM authentication cache: {error}"))?;
     }
+    Ok(())
 }
 
 async fn run_swift_login(
@@ -1229,16 +1274,30 @@ fn configure_signing_trust_with_cache(
         &config_path,
         host,
         |config| {
+            let pre_write_stamp = registries_file_stamp(&config_path);
             if !signing::is_applied(config, host, trust) {
                 restored_after_earlier_release =
                     signing::set_aside_by_earlier_release(config, host, trust);
                 signing::apply(config, host, trust)?;
             }
             accepts_any_signer = signing::accepts_any_signer(config, host);
-            Ok(())
+            Ok(pre_write_stamp)
         },
-        |(), changed| {
-            if changed && let Some((endpoint, security_dir, token)) = auth_refresh {
+        |pre_write_stamp, changed| {
+            // Re-stamp the auth cache only when the entry under `.lpm-registries.lock`
+            // still matched this caller's token and the exact pre-write `registries.json`
+            // stamp, preventing a stale signing repair from overwriting a concurrent
+            // login or re-validating an externally edited configuration.
+            if changed
+                && let Some((endpoint, security_dir, token)) = auth_refresh
+                && let Some(expected_stamp) = pre_write_stamp
+                && swift_auth_cache_entry_matches_stamp(
+                    endpoint,
+                    security_dir,
+                    expected_stamp,
+                    token.expose_secret(),
+                )
+            {
                 record_swift_auth_cache_locked(
                     &config_path,
                     endpoint,
@@ -3099,7 +3158,7 @@ printf '%s' '{"version":1,"registries":{},"authentication":{"lpm.dev":{"type":"t
         assert_eq!(fs::read_to_string(&login_tokens).unwrap(), "warm-token-1\n");
 
         // Explicit invalidation forces a fresh login on the next call.
-        invalidate_cached_auth(&registry_url);
+        invalidate_cached_auth(&registry_url).expect("cache invalidation should succeed");
         let third = ensure_configured_for_install(
             Some(&session1),
             &registry_url,
@@ -3368,6 +3427,177 @@ printf '%s' '{"version":1,"registries":{},"authentication":{"lpm.dev":{"type":"t
         assert_eq!(
             fs::read_to_string(&login_tokens).unwrap(),
             "logout-cache-token\nlogout-cache-token\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_cache_key_replaces_world_readable_existing_key_with_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let key_path = dir.path().join(".swift-auth-cache.key");
+        let weak_bytes = [0xABu8; 32];
+        fs::write(&key_path, hex::encode(weak_bytes)).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let loaded = load_or_create_swift_auth_cache_key(&key_path)
+            .expect("should replace weak-mode key with a fresh owner-only key");
+        assert_ne!(
+            &loaded[..],
+            &weak_bytes[..],
+            "world-readable pre-existing key file must not be trusted"
+        );
+        let mode = fs::symlink_metadata(&key_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "recreated key file must be mode 0600");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signing_repair_does_not_stamp_stale_token_over_interleaved_login_or_external_config_change()
+     {
+        let server = MockServer::start().await;
+        let registry_url = server.uri().replacen("http://", "https://", 1);
+        let home = TempDir::new().expect("create isolated home");
+        let package = TempDir::new().expect("create Swift package directory");
+        write_matching_package_scope(package.path(), &registry_url);
+        let login_tokens = home.path().join("swift-login-tokens");
+        let path = fake_swift_path(home.path());
+        let lpm_home = home.path().join(".lpm");
+        let _environment = crate::test_env::ScopedEnv::update([
+            ("HOME", Some(home.path().as_os_str().to_owned())),
+            ("LPM_HOME", Some(lpm_home.as_os_str().to_owned())),
+            ("LPM_FORCE_FILE_AUTH", Some("1".into())),
+            ("PATH", Some(path)),
+            ("XDG_CONFIG_HOME", None),
+            (
+                "LPM_TEST_SWIFT_LOGIN_TOKENS",
+                Some(login_tokens.as_os_str().to_owned()),
+            ),
+            ("LPM_TEST_SWIFT_REJECT_TOKEN", Some(String::new().into())),
+            ("LPM_TOKEN", None),
+        ]);
+
+        // 1. Login A, then interleaved Login B (SwiftPM now holds token B).
+        let session_a = lpm_auth::SessionManager::new(&registry_url, Some("token-a".to_string()));
+        let session_b = lpm_auth::SessionManager::new(&registry_url, Some("token-b".to_string()));
+        ensure_configured_for_install(Some(&session_a), &registry_url, package.path(), true, false)
+            .await
+            .unwrap();
+        ensure_configured_for_install(Some(&session_b), &registry_url, package.path(), true, false)
+            .await
+            .unwrap();
+
+        // Now A performs a signing-trust repair (mutating registries.json).
+        let endpoint = swift_registry_endpoint(&registry_url).unwrap();
+        let security_dir = configuration::global_path()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("security");
+        let host = swiftpm_registry_host(&endpoint);
+        let trust_v1 = SignerTrust::Unpinned;
+        let trust_v2 = lpm_dev_trust();
+        let token_a = secrecy::SecretString::from("token-a".to_string());
+        // Force a real registries.json modification under signing repair with A's stale token.
+        configure_signing_trust_with_cache(host, &trust_v1, true, None).unwrap();
+        // Re-login B so cache holds B at current stamp, then A triggers a signing change to trust_v2.
+        ensure_configured_for_install(Some(&session_b), &registry_url, package.path(), true, false)
+            .await
+            .unwrap();
+        configure_signing_trust_with_cache(
+            host,
+            &trust_v2,
+            true,
+            Some((&endpoint, &security_dir, &token_a)),
+        )
+        .unwrap();
+
+        // A later install with token A must NOT skip login because SwiftPM still holds token B.
+        let after_interleaved = ensure_configured_for_install(
+            Some(&session_a),
+            &registry_url,
+            package.path(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !after_interleaved.auth_skipped_from_cache(),
+            "signing repair with stale token A must not overwrite B's auth cache entry"
+        );
+
+        // 2. External modification of registries.json between A's login and signing repair.
+        let config_path = configuration::global_path().unwrap();
+        let mut raw = fs::read_to_string(&config_path).unwrap();
+        raw.push('\n');
+        fs::write(&config_path, raw).unwrap();
+        configure_signing_trust_with_cache(
+            host,
+            &trust_v1,
+            true,
+            Some((&endpoint, &security_dir, &token_a)),
+        )
+        .unwrap();
+        let after_external = ensure_configured_for_install(
+            Some(&session_a),
+            &registry_url,
+            package.path(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !after_external.auth_skipped_from_cache(),
+            "signing repair after external registries.json edit must not re-stamp stale auth cache"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalidate_cached_auth_returns_bounded_error_when_registries_lock_is_held() {
+        use std::time::{Duration, Instant};
+
+        let home = TempDir::new().expect("create isolated home");
+        let lpm_home = home.path().join(".lpm");
+        let _environment = crate::test_env::ScopedEnv::update([
+            ("HOME", Some(home.path().as_os_str().to_owned())),
+            ("LPM_HOME", Some(lpm_home.as_os_str().to_owned())),
+            ("XDG_CONFIG_HOME", None),
+        ]);
+
+        let config_path = configuration::global_path().unwrap();
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(&lpm_home).unwrap();
+        fs::write(
+            lpm_home.join("swift-registry-auth.json"),
+            r#"{"entries":{}}"#,
+        )
+        .unwrap();
+
+        let _held_lock =
+            configuration::exclusive_lock(&config_path.with_file_name(".lpm-registries.lock"))
+                .unwrap();
+
+        let started = Instant::now();
+        let err = invalidate_cached_auth_within("https://lpm.dev", Duration::from_millis(120))
+            .expect_err("held registries lock must return a bounded error instead of hanging");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded invalidation took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.contains("configuration lock"),
+            "error should explain why cache invalidation was skipped: {err}"
         );
     }
 }

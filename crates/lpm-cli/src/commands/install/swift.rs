@@ -229,25 +229,14 @@ pub(super) async fn run_swift_install_xcode_batch(
     options: SwiftInstallOptions<'_>,
 ) -> Result<serde_json::Value, LpmError> {
     let project_root = xcodeproj_path.parent().unwrap_or(project_dir);
-    let (containers, wrapper) = {
-        let project_dir = project_dir.to_path_buf();
-        let xcodeproj_path = xcodeproj_path.to_path_buf();
-        let project_root = project_root.to_path_buf();
-        let base_url = options.client.base_url().to_owned();
-        tokio::task::spawn_blocking(move || {
-            let containers =
-                crate::xcode_project::native::containers(&project_dir, &xcodeproj_path)?;
-            crate::commands::swift_registry::preflight_xcode_configuration(
-                &base_url,
-                &project_root.join(crate::swift_manifest::LPM_DEPS_REL_PATH),
-                &containers,
-            )?;
-            let wrapper = crate::swift_manifest::ensure_wrapper_package(&project_root)?;
-            Ok::<_, LpmError>((containers, wrapper))
-        })
-        .await
-        .map_err(|error| LpmError::Registry(format!("Xcode preflight task failed: {error}")))??
-    };
+    let (containers, wrapper) = run_xcode_preflight_and_wrapper_blocking(
+        project_dir,
+        xcodeproj_path,
+        project_root,
+        options.client.base_url(),
+        || {},
+    )
+    .await?;
     let prepared = prepare_swift_installs(requests, true).await?;
     let wrapper_dir = wrapper.manifest_path.parent().unwrap_or(project_root);
     let coordinates = requests
@@ -259,11 +248,10 @@ pub(super) async fn run_swift_install_xcode_batch(
     let anonymous = options.client.can_install_anonymously(&coordinates).await?;
     let xcode_scope_repaired = {
         let base_url = options.client.base_url().to_owned();
-        tokio::task::spawn_blocking(move || {
+        run_cancelable_blocking("Xcode scope setup", move |_cancel| {
             crate::commands::swift_registry::ensure_xcode_registry_scope(&base_url)
         })
-        .await
-        .map_err(|error| LpmError::Registry(format!("Xcode scope setup task failed: {error}")))??
+        .await?
     };
     let mut setup = crate::commands::swift_registry::ensure_configured_for_install(
         options.client.session().map(|session| session.as_ref()),
@@ -276,12 +264,11 @@ pub(super) async fn run_swift_install_xcode_batch(
     setup.include_scope_repair(xcode_scope_repaired);
     let mut platforms = {
         let project = xcodeproj_path.to_path_buf();
-        tokio::task::spawn_blocking(move || crate::xcode_project::deployment_targets(&project))
-            .await
-            .map_err(|error| {
-                LpmError::Registry(format!("Xcode deployment target discovery failed: {error}"))
-            })?
-    }?;
+        run_cancelable_blocking("Xcode deployment target discovery", move |cancel| {
+            crate::xcode_project::deployment_targets_cancelable(&project, Some(cancel))
+        })
+        .await?
+    };
     for package in &prepared {
         for platform in package.platforms {
             let name = match platform.platform_name.as_deref() {
@@ -365,51 +352,101 @@ struct CancelOnDrop {
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            self.cancel.cancel_and_wait();
+            if matches!(
+                tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()),
+                Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+            ) {
+                tokio::task::block_in_place(|| self.cancel.cancel_and_wait());
+            } else {
+                self.cancel.cancel_and_wait();
+            }
         }
     }
 }
 
-async fn run_swift_resolve_blocking(resolve_dir: &Path, force: bool) -> Result<(), LpmError> {
+async fn run_cancelable_blocking<T, F>(task_label: &str, work: F) -> Result<T, LpmError>
+where
+    T: Send + 'static,
+    F: FnOnce(&crate::swift_manifest::ProcessCancellation) -> Result<T, LpmError> + Send + 'static,
+{
     let cancel = crate::swift_manifest::ProcessCancellation::new();
+    // Create `FinishOnDrop` BEFORE `spawn_blocking` and move it into the
+    // closure so even an unrun dropped closure signals completion.
+    let finish = FinishOnDrop(std::sync::Arc::clone(&cancel));
     let mut cancel_guard = CancelOnDrop {
         cancel: std::sync::Arc::clone(&cancel),
         armed: true,
     };
-    let dir = resolve_dir.to_path_buf();
+    let label = task_label.to_owned();
     let result = tokio::task::spawn_blocking(move || {
-        let _finish = FinishOnDrop(std::sync::Arc::clone(&cancel));
-        crate::swift_manifest::run_swift_resolve_with_force_cancelable(&dir, force, Some(&cancel))
+        let _finish = finish;
+        if !cancel.try_start() {
+            return Err(LpmError::Registry(format!("{label} was cancelled")));
+        }
+        work(&cancel)
     })
     .await
-    .map_err(|error| LpmError::Registry(format!("Swift resolve task failed: {error}")))?;
+    .map_err(|error| LpmError::Registry(format!("{task_label} task failed: {error}")))?;
     cancel_guard.armed = false;
     result
+}
+
+async fn run_xcode_preflight_and_wrapper_blocking(
+    project_dir: &Path,
+    xcodeproj_path: &Path,
+    project_root: &Path,
+    base_url: &str,
+    before_scaffold: impl FnOnce() + Send + 'static,
+) -> Result<
+    (
+        Vec<crate::xcode_project::native::Container>,
+        crate::swift_manifest::WrapperPackageResult,
+    ),
+    LpmError,
+> {
+    let project_dir = project_dir.to_path_buf();
+    let xcodeproj_path = xcodeproj_path.to_path_buf();
+    let project_root = project_root.to_path_buf();
+    let base_url = base_url.to_owned();
+    run_cancelable_blocking("Xcode preflight", move |cancel| {
+        let containers = crate::xcode_project::native::containers(&project_dir, &xcodeproj_path)?;
+        crate::commands::swift_registry::preflight_xcode_configuration(
+            &base_url,
+            &project_root.join(crate::swift_manifest::LPM_DEPS_REL_PATH),
+            &containers,
+        )?;
+        before_scaffold();
+        if cancel.is_cancelled() {
+            return Err(LpmError::Registry("Xcode preflight was cancelled".into()));
+        }
+        let wrapper = crate::swift_manifest::ensure_wrapper_package(&project_root)?;
+        Ok((containers, wrapper))
+    })
+    .await
+}
+
+async fn run_swift_resolve_blocking(resolve_dir: &Path, force: bool) -> Result<(), LpmError> {
+    let dir = resolve_dir.to_path_buf();
+    run_cancelable_blocking("Swift resolve", move |cancel| {
+        crate::swift_manifest::run_swift_resolve_with_force_cancelable(&dir, force, Some(cancel))
+    })
+    .await
 }
 
 async fn run_xcode_resolve_blocking(
     containers: &[crate::xcode_project::native::Container],
 ) -> Result<(), LpmError> {
-    let cancel = crate::swift_manifest::ProcessCancellation::new();
-    let mut cancel_guard = CancelOnDrop {
-        cancel: std::sync::Arc::clone(&cancel),
-        armed: true,
-    };
     let owned_containers = containers.to_vec();
-    let result = tokio::task::spawn_blocking(move || {
-        let _finish = FinishOnDrop(std::sync::Arc::clone(&cancel));
-        crate::xcode_project::native::resolve_cancelable(&owned_containers, Some(&cancel))
+    run_cancelable_blocking("Xcode resolve", move |cancel| {
+        crate::xcode_project::native::resolve_cancelable(&owned_containers, Some(cancel))
     })
     .await
-    .map_err(|error| LpmError::Registry(format!("Xcode resolve task failed: {error}")))?;
-    cancel_guard.armed = false;
-    result
 }
 
 async fn invalidate_cached_auth_blocking(registry_url: &str) {
     let url = registry_url.to_owned();
     let _ = tokio::task::spawn_blocking(move || {
-        crate::commands::swift_registry::invalidate_cached_auth(&url);
+        let _ = crate::commands::swift_registry::invalidate_cached_auth(&url);
     })
     .await;
 }
@@ -1016,5 +1053,103 @@ exit 0
             .count();
         assert_eq!(logins, 2, "expected fresh swift login retry");
         assert_eq!(xcode_calls, 2, "expected xcodebuild retry after re-login");
+    }
+
+    #[test]
+    fn dropping_queued_swift_resolve_does_not_block_when_blocking_pool_is_saturated() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let s2 = Arc::clone(&started);
+        let r2 = Arc::clone(&release);
+        let blocker = rt.spawn_blocking(move || {
+            s2.wait();
+            r2.wait();
+        });
+        started.wait();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let path = dir.path().to_path_buf();
+        let dropper = std::thread::spawn(move || {
+            rt.block_on(async move {
+                let mut fut = Box::pin(run_swift_resolve_blocking(&path, false));
+                // Poll once so `spawn_blocking` queues the closure behind `blocker`.
+                let _ = tokio::time::timeout(Duration::from_millis(30), &mut fut).await;
+                drop(fut);
+            });
+            let _ = dropped_tx.send(());
+            drop(blocker);
+        });
+
+        let finished_in_time = dropped_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        release.wait();
+        let _ = dropper.join();
+        assert!(
+            finished_in_time,
+            "dropping a queued swift resolve future must not deadlock when the blocking pool is saturated"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_xcode_preflight_before_scaffolding_prevents_post_rollback_wrapper_creation()
+    {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("app");
+        let xcodeproj = project_dir.join("MyApp.xcodeproj");
+        std::fs::create_dir_all(&xcodeproj).unwrap();
+
+        let arrived = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let arrived_worker = Arc::clone(&arrived);
+        let release_worker = Arc::clone(&release);
+
+        let project_dir_clone = project_dir.clone();
+        let xcodeproj_clone = xcodeproj.clone();
+        let mut fut = Box::pin(async move {
+            run_xcode_preflight_and_wrapper_blocking(
+                &project_dir_clone,
+                &xcodeproj_clone,
+                &project_dir_clone,
+                "https://lpm.dev",
+                move || {
+                    arrived_worker.wait();
+                    release_worker.wait();
+                },
+            )
+            .await
+        });
+
+        let arrived_waiter = Arc::clone(&arrived);
+        let release_waiter = Arc::clone(&release);
+        let releaser = std::thread::spawn(move || {
+            arrived_waiter.wait();
+            std::thread::sleep(Duration::from_millis(60));
+            release_waiter.wait();
+        });
+
+        // Cancel the install future while the blocking worker is parked at the barrier.
+        let timed_out = tokio::time::timeout(Duration::from_millis(20), &mut fut).await;
+        assert!(timed_out.is_err());
+        drop(fut);
+        let _ = releaser.join();
+
+        assert!(
+            !project_dir
+                .join(crate::swift_manifest::LPM_DEPS_REL_PATH)
+                .exists(),
+            "cancelled Xcode preflight must finish before rollback and never scaffold Packages/LPMDependencies"
+        );
     }
 }
