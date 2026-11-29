@@ -31,6 +31,22 @@ const GITHUB_ENVIRONMENT_MAX_CHARS: usize = 255;
 const GITHUB_ACTIONS_MUTATION_CONCURRENCY: usize = 2;
 const GITHUB_MAX_RETRY_AFTER_SECS: u64 = 5;
 
+fn parse_retry_after_secs(header_value: &str, now: std::time::SystemTime) -> Option<u64> {
+    let trimmed = header_value.trim();
+    if let Ok(seconds) = trimmed.parse::<u64>() {
+        return Some(seconds);
+    }
+    let retry_at = httpdate::parse_http_date(trimmed).ok()?;
+    let Ok(delta) = retry_at.duration_since(now) else {
+        return Some(0);
+    };
+    Some(
+        delta
+            .as_secs()
+            .saturating_add(u64::from(delta.subsec_nanos() > 0)),
+    )
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct GitHubActionsConnectionConfig {
@@ -120,6 +136,8 @@ pub(super) struct GitHubActionsClient {
     api_url: String,
     authorization: HeaderValue,
     config: GitHubActionsConnectionConfig,
+    #[cfg(test)]
+    now_override: Option<std::time::SystemTime>,
 }
 
 impl GitHubActionsClient {
@@ -148,7 +166,17 @@ impl GitHubActionsClient {
             api_url: github_api_url()?,
             authorization,
             config,
+            #[cfg(test)]
+            now_override: None,
         })
+    }
+
+    fn current_time(&self) -> std::time::SystemTime {
+        #[cfg(test)]
+        if let Some(now) = self.now_override {
+            return now;
+        }
+        std::time::SystemTime::now()
     }
 
     pub(super) fn config(&self) -> &GitHubActionsConnectionConfig {
@@ -795,7 +823,7 @@ impl GitHubActionsClient {
                     .headers()
                     .get(RETRY_AFTER)
                     .and_then(|value| value.to_str().ok())
-                    .and_then(|text| text.trim().parse::<u64>().ok())
+                    .and_then(|text| parse_retry_after_secs(text, self.current_time()))
             {
                 drop(response);
                 if attempt == 0 && delay_secs <= GITHUB_MAX_RETRY_AFTER_SECS {
@@ -2566,5 +2594,144 @@ mod tests {
             );
             server.await.expect("raw GitHub server");
         }
+    }
+
+    #[tokio::test]
+    async fn github_actions_http_date_retry_after_enforces_budget_without_reading_stalled_body() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let retry_at = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let http_date = httpdate::fmt_http_date(retry_at);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let srv_calls = Arc::clone(&post_calls);
+        let srv_date = http_date.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let calls = Arc::clone(&srv_calls);
+                let date = srv_date.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST ") {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let response = format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {date}\r\nContent-Length: 4096\r\n\r\n{{\"partial\":"
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    }
+                });
+            }
+        });
+
+        let api_url = format!("http://{addr}");
+        let _env = crate::test_env::ScopedEnv::set([
+            (
+                "ACCEPTANCE_RUN_ID",
+                "github-http-date-retry-after-stalled-body".into(),
+            ),
+            ("LPM_ACCEPTANCE_GITHUB_API_BASE_URL", api_url.into()),
+        ]);
+        let client = GitHubActionsClient::new("github-token".into(), config(None)).expect("client");
+        let failure = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.create_variable("RATE_LIMITED_DATE", "v"),
+        )
+        .await
+        .expect("over-budget HTTP-date Retry-After must reject promptly from headers without awaiting stalled body")
+        .expect_err("over-budget HTTP-date Retry-After must fail");
+        server_task.abort();
+
+        assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            failure.error.to_string().contains("Retry-After:"),
+            "error should include requested Retry-After delay: {}",
+            failure.error
+        );
+    }
+
+    #[tokio::test]
+    async fn github_actions_in_budget_http_date_retry_after_retries_once_and_succeeds() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        // Controlled clock pinned to an exact second so HTTP-date formatting has zero drift.
+        let fixed_now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let retry_at = fixed_now + std::time::Duration::from_secs(1);
+        let http_date = httpdate::fmt_http_date(retry_at);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let srv_calls = Arc::clone(&post_calls);
+        let srv_date = http_date.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let calls = Arc::clone(&srv_calls);
+                let date = srv_date.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST ") {
+                        let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            let response = format!(
+                                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {date}\r\nContent-Length: 4096\r\n\r\n{{\"partial\":"
+                            );
+                            let _ = stream.write_all(response.as_bytes()).await;
+                            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                        } else {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let api_url = format!("http://{addr}");
+        let _env = crate::test_env::ScopedEnv::set([
+            (
+                "ACCEPTANCE_RUN_ID",
+                "github-in-budget-http-date-retry-after".into(),
+            ),
+            ("LPM_ACCEPTANCE_GITHUB_API_BASE_URL", api_url.into()),
+        ]);
+        let mut client =
+            GitHubActionsClient::new("github-token".into(), config(None)).expect("client");
+        client.now_override = Some(fixed_now);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            client.create_variable("RETRY_DATE_OK", "v"),
+        )
+        .await
+        .expect("in-budget HTTP-date Retry-After must not stall on body")
+        .expect("retry after in-budget HTTP-date Retry-After must succeed");
+        server_task.abort();
+
+        assert_eq!(post_calls.load(Ordering::SeqCst), 2);
+        // Sub-second overshoot past an exact second boundary must round up,
+        // preventing a 5.5s HTTP-date from truncating to 5s and retrying early.
+        let subsec_now = fixed_now + std::time::Duration::from_millis(500);
+        let date_6s = httpdate::fmt_http_date(fixed_now + std::time::Duration::from_secs(6));
+        assert_eq!(parse_retry_after_secs(&date_6s, subsec_now), Some(6));
+        let past_date = httpdate::fmt_http_date(fixed_now - std::time::Duration::from_secs(5));
+        assert_eq!(parse_retry_after_secs(&past_date, fixed_now), Some(0));
     }
 }
