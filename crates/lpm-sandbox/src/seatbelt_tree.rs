@@ -338,6 +338,7 @@ struct PreexistingBaseline {
     self_pid: libc::pid_t,
     baseline_wall: std::time::SystemTime,
     baseline_mono: std::time::Instant,
+    invalidated: std::sync::atomic::AtomicBool,
     entries: Vec<(libc::pid_t, i64, i32)>,
 }
 
@@ -407,6 +408,7 @@ impl PreexistingBaseline {
             self_pid,
             baseline_wall,
             baseline_mono,
+            invalidated: std::sync::atomic::AtomicBool::new(false),
             entries: deduped,
         })
     }
@@ -416,11 +418,20 @@ impl PreexistingBaseline {
         now_wall: std::time::SystemTime,
         now_mono: std::time::Instant,
     ) -> bool {
-        let Ok(wall_elapsed) = now_wall.duration_since(self.baseline_wall) else {
+        if self.invalidated.load(std::sync::atomic::Ordering::Acquire) {
             return false;
-        };
-        let mono_elapsed = now_mono.saturating_duration_since(self.baseline_mono);
-        wall_elapsed.saturating_add(BASELINE_CLOCK_BACKSTEP_TOLERANCE) >= mono_elapsed
+        }
+        let ok = now_wall
+            .duration_since(self.baseline_wall)
+            .is_ok_and(|wall_elapsed| {
+                let mono_elapsed = now_mono.saturating_duration_since(self.baseline_mono);
+                wall_elapsed.saturating_add(BASELINE_CLOCK_BACKSTEP_TOLERANCE) >= mono_elapsed
+            });
+        if !ok {
+            self.invalidated
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        ok
     }
 
     fn contains(&self, pid: libc::pid_t, sec: i64, usec: i32) -> bool {
@@ -1091,13 +1102,14 @@ mod tests {
             base_wall + Duration::from_secs(5),
             base_mono + Duration::from_secs(5),
         ));
-        // Backward wall-clock jump invalidates baseline immediately.
+        // Backward wall-clock jump permanently invalidates the baseline even if
+        // the wall clock later steps forward back within tolerance.
         assert!(!baseline.clock_is_monotonic_at(
             base_wall - Duration::from_secs(1),
             base_mono + Duration::from_secs(1),
         ));
         assert!(!baseline.clock_is_monotonic_at(
-            base_wall + Duration::from_secs(2),
+            base_wall + Duration::from_secs(10),
             base_mono + Duration::from_secs(10),
         ));
     }

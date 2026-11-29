@@ -2281,24 +2281,40 @@ async fn cold_recursive_install_runs_one_union_resolution_for_compatible_importe
     );
 }
 
+#[derive(Clone, Copy)]
+enum WorkspaceUnionFixtureMode {
+    DefaultUnion,
+    SharedCustomTlsUnion,
+    DivergentMemberPolicyIndependent,
+}
+
 async fn assert_recursive_workspace_materialization_processes_shared_registry_rows_once(
-    disable_union_resolution: bool,
+    mode: WorkspaceUnionFixtureMode,
 ) {
     let mock = MockRegistry::start().await;
     mount_registry_packages(&mock, &[("shared-dep", "1.0.0")]).await;
     let project =
         TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
-    if disable_union_resolution {
-        std::fs::write(project.home().join(".npmrc"), "strict-ssl=false\n")
-            .expect("write TLS-customized npmrc");
-    }
     for member in ["first", "second"] {
+        let extra = if matches!(
+            mode,
+            WorkspaceUnionFixtureMode::DivergentMemberPolicyIndependent
+        ) && member == "second"
+        {
+            r#","lpm":{"autoInstallPeers":false}"#
+        } else {
+            ""
+        };
         project.write_file(
             &format!("packages/{member}/package.json"),
             &format!(
-                r#"{{"name":"{member}","version":"1.0.0","dependencies":{{"shared-dep":"1.0.0"}}}}"#,
+                r#"{{"name":"{member}","version":"1.0.0","dependencies":{{"shared-dep":"1.0.0"}}{extra}}}"#,
             ),
         );
+    }
+    if matches!(mode, WorkspaceUnionFixtureMode::SharedCustomTlsUnion) {
+        std::fs::write(project.home().join(".npmrc"), "strict-ssl=false\n")
+            .expect("write shared TLS-customized npmrc");
     }
 
     let seed = lpm_with_registry(&project, &mock.url())
@@ -2370,21 +2386,39 @@ async fn assert_recursive_workspace_materialization_processes_shared_registry_ro
     );
     assert_eq!(project.read_file("lpm.lock"), expected_lockfile);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let expect_union_resolution = !matches!(
+        mode,
+        WorkspaceUnionFixtureMode::DivergentMemberPolicyIndependent
+    );
     assert_eq!(
         stderr.contains("workspace union resolution completed"),
-        !disable_union_resolution,
+        expect_union_resolution,
         "the fixture must exercise the intended resolver mode: {stderr}",
     );
 }
 
 #[tokio::test]
 async fn recursive_workspace_materialization_processes_union_rows_once() {
-    assert_recursive_workspace_materialization_processes_shared_registry_rows_once(false).await;
+    assert_recursive_workspace_materialization_processes_shared_registry_rows_once(
+        WorkspaceUnionFixtureMode::DefaultUnion,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recursive_workspace_materialization_shares_union_for_identical_tls_config() {
+    assert_recursive_workspace_materialization_processes_shared_registry_rows_once(
+        WorkspaceUnionFixtureMode::SharedCustomTlsUnion,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn recursive_workspace_materialization_processes_independent_rows_once() {
-    assert_recursive_workspace_materialization_processes_shared_registry_rows_once(true).await;
+    assert_recursive_workspace_materialization_processes_shared_registry_rows_once(
+        WorkspaceUnionFixtureMode::DivergentMemberPolicyIndependent,
+    )
+    .await;
 }
 
 #[tokio::test]

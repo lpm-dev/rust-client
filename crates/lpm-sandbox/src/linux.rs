@@ -484,12 +484,11 @@ impl Sandbox for LandlockSandbox {
         // invokes pre_exec once per spawn; the `take().ok_or(...)`
         // path below catches the hypothetical double-invocation.
         let mut ruleset_opt = Some(ruleset);
-        let process_filters = crate::seccomp::cached_containment_filters(
-            self.virtualize_self_process_group,
-        )
-        .map_err(|error| SandboxError::ProfileRenderFailed {
-            reason: format!("process containment filter failed: {error}"),
-        })?;
+        let process_filters =
+            crate::seccomp::cached_containment_filters(self.virtualize_self_process_group)
+                .map_err(|error| SandboxError::ProfileRenderFailed {
+                    reason: format!("process containment filter failed: {error}"),
+                })?;
         let mut overlay_opt = overlay_spec;
         // Strict posture promises TCP-egress denial, so the child must
         // refuse `RulesetStatus::PartiallyEnforced` — a kernel build

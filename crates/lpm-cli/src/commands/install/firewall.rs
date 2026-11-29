@@ -853,6 +853,10 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
         let mut failure: Option<LpmError> = None;
         // What rules lifted in chunks held back from download.
         let mut held_bypassed = Vec::new();
+        // Uncovered events buffered while earlier public-registry chunks are
+        // still awaiting Enforce verdicts; released only once in-flight chunks
+        // settle clean and discarded on any block or preflight failure.
+        let mut held_uncovered_events: Vec<lpm_resolver::SelectedPackageEvent> = Vec::new();
 
         loop {
             if receiver_closed && tasks.is_empty() && chunk.is_empty() {
@@ -924,6 +928,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                                     blocked || failure.is_some(),
                                     &mut stats,
                                     &mut tasks,
+                                    &mut held_uncovered_events,
                                 )
                                 .await;
                                 idle_flush_deadline = None;
@@ -939,6 +944,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                                     blocked || failure.is_some(),
                                     &mut stats,
                                     &mut tasks,
+                                    &mut held_uncovered_events,
                                 )
                                 .await;
                             }
@@ -958,6 +964,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                             blocked || failure.is_some(),
                             &mut stats,
                             &mut tasks,
+                            &mut held_uncovered_events,
                         )
                         .await;
                     }
@@ -970,6 +977,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                         Ok(chunk_result) => chunk_result,
                         Err(error) => {
                             failure.get_or_insert(error);
+                            held_uncovered_events.clear();
                             if tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS
                                 && !chunk.is_empty()
                                 && (receiver_closed || chunk.len() >= chunk_size)
@@ -980,6 +988,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                                     blocked || failure.is_some(),
                                     &mut stats,
                                     &mut tasks,
+                                    &mut held_uncovered_events,
                                 )
                                 .await;
                                 idle_flush_deadline = None;
@@ -1060,9 +1069,15 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                             blocked || failure.is_some(),
                             &mut stats,
                             &mut tasks,
+                            &mut held_uncovered_events,
                         )
                         .await;
                         idle_flush_deadline = None;
+                    }
+                    if blocked || failure.is_some() {
+                        held_uncovered_events.clear();
+                    } else if tasks.is_empty() && !held_uncovered_events.is_empty() {
+                        release_firewall_events(&fetch_tx, held_uncovered_events.drain(..)).await;
                     }
                 }
                 else => {
@@ -1073,15 +1088,17 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
             }
         }
 
+        if blocked || failure.is_some() {
+            held_uncovered_events.clear();
+        } else if !held_uncovered_events.is_empty() {
+            release_firewall_events(&fetch_tx, held_uncovered_events.drain(..)).await;
+        }
+
         if monitor_cache_feature_on
             && (!monitor_cache_additions.is_empty() || !monitor_cache_removals.is_empty())
             && let Ok((effective_client, false)) = preflight_client.for_mode(mode).await
-            && let Ok(Some(write_target)) = monitor_verdict_cache_target(
-                &effective_client,
-                mode,
-                lookup_mode,
-                policy_profile,
-            )
+            && let Ok(Some(write_target)) =
+                monitor_verdict_cache_target(&effective_client, mode, lookup_mode, policy_profile)
         {
             let write_now = current_unix_secs();
             let _ = tokio::task::spawn_blocking(move || {
@@ -1134,7 +1151,10 @@ enum StreamVerdictState {
 
 enum StreamEventAction {
     ReleaseImmediate(Box<lpm_resolver::SelectedPackageEvent>),
-    HandOffLifted(Box<lpm_resolver::SelectedPackageEvent>, Box<BypassedVerdict>),
+    HandOffLifted(
+        Box<lpm_resolver::SelectedPackageEvent>,
+        Box<BypassedVerdict>,
+    ),
     BufferedOrHeld,
 }
 
@@ -1182,10 +1202,9 @@ fn record_firewall_stream_event(
 
     if let Some(entries) = monitor_cache {
         let cache_key = monitor_verdict_entry_key(&verdict_package, lookup_mode);
-        if let Some(entry) = entries
-            .get(&cache_key)
-            .filter(|entry| is_valid_monitor_verdict_expiry(entry.expires_at, monitor_cache_now_secs))
-        {
+        if let Some(entry) = entries.get(&cache_key).filter(|entry| {
+            is_valid_monitor_verdict_expiry(entry.expires_at, monitor_cache_now_secs)
+        }) {
             seen_verdicts.insert(key, StreamVerdictState::Allowed(None));
             stats.checked_count = stats.checked_count.saturating_add(1);
             stats.cache_hit_count = stats.cache_hit_count.saturating_add(1);
@@ -1226,6 +1245,7 @@ async fn spawn_or_release_firewall_chunk(
     blocked: bool,
     stats: &mut NpmFirewallPreflightStats,
     tasks: &mut tokio::task::JoinSet<Result<FirewallChunkResult, LpmError>>,
+    held_uncovered_events: &mut Vec<lpm_resolver::SelectedPackageEvent>,
 ) {
     let FirewallChunkDispatch {
         fetch_tx,
@@ -1240,7 +1260,11 @@ async fn spawn_or_release_firewall_chunk(
     }
     if chunk.verdict_packages.is_empty() {
         if !blocked {
-            release_firewall_events(fetch_tx, chunk.events.drain(..)).await;
+            if !matches!(mode, NpmFirewallMode::Monitor) && !tasks.is_empty() {
+                held_uncovered_events.append(&mut chunk.events);
+            } else {
+                release_firewall_events(fetch_tx, chunk.events.drain(..)).await;
+            }
         }
         chunk.clear();
         return;
@@ -2360,7 +2384,9 @@ fn extract_live_verdicts_for_chunk(
                 return HashMap::new();
             }
             flagged_pkg_count = flagged_pkg_count.saturating_add(1);
-            let has_block = rows.iter().any(|row| row.action == NpmFirewallAction::Block);
+            let has_block = rows
+                .iter()
+                .any(|row| row.action == NpmFirewallAction::Block);
             let has_warn = rows.iter().any(|row| row.action == NpmFirewallAction::Warn);
             if has_block {
                 block_pkg_count = block_pkg_count.saturating_add(1);
@@ -2397,9 +2423,11 @@ fn extract_live_verdicts_for_chunk(
         let coord = (pkg.name.as_str(), pkg.version.as_str());
         let key = LiveFirewallPackageKey::from_package(pkg);
         if let Some(rows) = decisions_by_coord.get(&coord) {
-            let has_block = rows.iter().any(|row| row.action == NpmFirewallAction::Block);
-            let has_warn = !has_block
-                && rows.iter().any(|row| row.action == NpmFirewallAction::Warn);
+            let has_block = rows
+                .iter()
+                .any(|row| row.action == NpmFirewallAction::Block);
+            let has_warn =
+                !has_block && rows.iter().any(|row| row.action == NpmFirewallAction::Warn);
             out.insert(
                 key,
                 SettledLiveVerdict {
@@ -2731,7 +2759,8 @@ pub(super) async fn request_npm_firewall_preflight_with_bypass_and_live_cache(
                 last_policy_mode = response.policy_mode.clone();
 
                 if claim_guard.is_some() {
-                    settled_for_live_cache.extend(extract_live_verdicts_for_chunk(chunk, &response));
+                    settled_for_live_cache
+                        .extend(extract_live_verdicts_for_chunk(chunk, &response));
                 }
                 if cache_feature_on {
                     collect_monitor_cache_updates(
@@ -2751,6 +2780,33 @@ pub(super) async fn request_npm_firewall_preflight_with_bypass_and_live_cache(
                 guard.finish(settled_for_live_cache);
             }
             if monitor_failed_error.is_some() {
+                // Collect verdicts for already-in-flight peer batches without
+                // launching new RPCs so sibling findings are not silently dropped.
+                if let Some((live_cache, namespace)) = live_namespace.as_ref() {
+                    for (mut rx, package) in waiters {
+                        if !*rx.borrow() {
+                            let _ = rx.changed().await;
+                        }
+                        let key = LiveFirewallPackageKey::from_package(&package);
+                        let settled = {
+                            let by_namespace = live_cache
+                                .entries
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            by_namespace
+                                .get(namespace)
+                                .and_then(|entries| entries.get(&key))
+                                .and_then(|entry| match entry {
+                                    LiveFirewallEntry::Settled(verdict) => Some(verdict.clone()),
+                                    LiveFirewallEntry::InFlight { .. } => None,
+                                })
+                        };
+                        if let Some(verdict) = settled {
+                            coalesced_packages.push(package);
+                            coalesced_verdicts.push(verdict);
+                        }
+                    }
+                }
                 break;
             }
         }
@@ -2822,6 +2878,17 @@ pub(super) async fn request_npm_firewall_preflight_with_bypass_and_live_cache(
         all_decisions.extend(stats.record_classified(classified));
     }
     if let Some(error) = monitor_failed_error {
+        if cache_feature_on {
+            flush_monitor_verdict_cache_updates(
+                &effective_client,
+                mode,
+                lookup_mode,
+                policy_profile,
+                cache_additions,
+                cache_removals,
+            )
+            .await;
+        }
         stats.batch_ms = started.elapsed().as_millis();
         stats.rpc_failed = true;
         return Ok(NpmFirewallPreflightResult {
@@ -2850,15 +2917,15 @@ pub(super) async fn request_npm_firewall_preflight_with_bypass_and_live_cache(
 
     // Compute the write target AFTER the live RPC succeeds so a refresh-only
     // session stores verdicts under the refreshed account's real bearer.
-    if cache_feature_on
-        && (!cache_additions.is_empty() || !cache_removals.is_empty())
-        && let Ok(Some(write_target)) =
-            monitor_verdict_cache_target(&effective_client, mode, lookup_mode, policy_profile)
-    {
-        let write_now = current_unix_secs();
-        let _ = tokio::task::spawn_blocking(move || {
-            update_monitor_verdict_cache(&write_target, cache_additions, cache_removals, write_now);
-        })
+    if cache_feature_on {
+        flush_monitor_verdict_cache_updates(
+            &effective_client,
+            mode,
+            lookup_mode,
+            policy_profile,
+            cache_additions,
+            cache_removals,
+        )
         .await;
     }
 
@@ -2880,6 +2947,28 @@ pub(super) async fn request_npm_firewall_preflight_with_bypass_and_live_cache(
         decisions: all_decisions,
         report_error: None,
     })
+}
+
+async fn flush_monitor_verdict_cache_updates(
+    effective_client: &RegistryClient,
+    mode: NpmFirewallMode,
+    lookup_mode: NpmFirewallLookupMode,
+    policy_profile: NpmFirewallPolicyProfile,
+    cache_additions: Vec<(String, MonitorVerdictCacheEntry)>,
+    cache_removals: Vec<String>,
+) {
+    if cache_additions.is_empty() && cache_removals.is_empty() {
+        return;
+    }
+    if let Ok(Some(write_target)) =
+        monitor_verdict_cache_target(effective_client, mode, lookup_mode, policy_profile)
+    {
+        let write_now = current_unix_secs();
+        let _ = tokio::task::spawn_blocking(move || {
+            update_monitor_verdict_cache(&write_target, cache_additions, cache_removals, write_now);
+        })
+        .await;
+    }
 }
 
 /// A firewall verdict that is either settled or still being requested in the
@@ -4191,6 +4280,219 @@ mod tests {
         assert!(
             !subdir.join(&target_b.filename).exists(),
             "sibling pre-heal verdict file must be removed on heal"
+        );
+    }
+
+    #[tokio::test]
+    async fn enforce_streaming_holds_uncovered_events_while_covered_chunks_are_in_flight() {
+        let (fetch_tx, mut fetch_rx) = tokio::sync::mpsc::channel(8);
+        let client = NpmFirewallPreflightClient::new(Arc::new(RegistryClient::new()));
+        let bypass = FirewallBypassRules::none();
+        let released_bypasses = super::ReleasedFirewallBypasses::default();
+        let dispatch = FirewallChunkDispatch {
+            fetch_tx: &fetch_tx,
+            client: &client,
+            mode: NpmFirewallMode::Enforce,
+            policy_profile: NpmFirewallPolicyProfile::default(),
+            bypass: &bypass,
+            released_bypasses: &released_bypasses,
+        };
+
+        let uncovered = lpm_resolver::SelectedPackageEvent {
+            name: "@lpm.dev/internal".to_string(),
+            version: "1.0.0".to_string(),
+            is_lpm: true,
+            tarball_url: None,
+            integrity: None,
+            unpacked_size: None,
+            platform: None,
+            node_engine: None,
+            optional: false,
+        };
+
+        let mut chunk = FirewallSelectedChunk::with_capacity(4);
+        chunk.events.push(uncovered.clone());
+        let mut stats = NpmFirewallPreflightStats::for_mode(
+            NpmFirewallMode::Enforce,
+            NpmFirewallLookupMode::PackageOnly,
+        );
+        let mut tasks: tokio::task::JoinSet<Result<FirewallChunkResult, LpmError>> =
+            tokio::task::JoinSet::new();
+        // Simulate an earlier covered chunk still awaiting its verdict.
+        tasks
+            .spawn(async { std::future::pending::<Result<FirewallChunkResult, LpmError>>().await });
+        let mut held_uncovered_events = Vec::new();
+
+        spawn_or_release_firewall_chunk(
+            &mut chunk,
+            &dispatch,
+            false,
+            &mut stats,
+            &mut tasks,
+            &mut held_uncovered_events,
+        )
+        .await;
+
+        assert!(
+            fetch_rx.try_recv().is_err(),
+            "Enforce mode must not release uncovered events while covered chunks remain in flight"
+        );
+        assert_eq!(held_uncovered_events.len(), 1);
+        assert_eq!(held_uncovered_events[0].name, "@lpm.dev/internal");
+
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+
+        // Once no covered chunks are in flight and nothing blocked, uncovered
+        // chunks release immediately.
+        chunk.events.push(uncovered);
+        spawn_or_release_firewall_chunk(
+            &mut chunk,
+            &dispatch,
+            false,
+            &mut stats,
+            &mut tasks,
+            &mut held_uncovered_events,
+        )
+        .await;
+        let released = fetch_rx
+            .try_recv()
+            .expect("uncovered event must release when no covered chunks are pending");
+        assert_eq!(released.name, "@lpm.dev/internal");
+    }
+
+    #[tokio::test]
+    async fn monitor_preflight_flushes_stale_cache_evictions_even_when_sibling_chunk_fails() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let root = tempfile::tempdir().unwrap();
+        let cache_root = root.path().join("metadata-cache");
+        let server = MockServer::start().await;
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_base_url(server.uri())
+                .with_token("monitor-cache-token")
+                .with_cache_dir(Some(cache_root)),
+        );
+        let mode = NpmFirewallMode::Monitor;
+        let lookup_mode = NpmFirewallLookupMode::PackageOnly;
+        let policy_profile = NpmFirewallPolicyProfile::default();
+
+        let warned_pkg = NpmFirewallBatchPackage {
+            name: "warned-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            integrity: None,
+            published_at: None,
+        };
+        let warned_key = monitor_verdict_entry_key(&warned_pkg, lookup_mode);
+        let write_target = monitor_verdict_cache_target(&client, mode, lookup_mode, policy_profile)
+            .unwrap()
+            .expect("monitor verdict cache target");
+        let now_secs = current_unix_secs();
+        update_monitor_verdict_cache(
+            &write_target,
+            vec![(
+                warned_key.clone(),
+                MonitorVerdictCacheEntry {
+                    expires_at: now_secs + 300,
+                    unknown: false,
+                    matched: false,
+                },
+            )],
+            Vec::new(),
+            now_secs,
+        );
+        assert!(
+            read_monitor_verdict_cache(&write_target, now_secs).contains_key(&warned_key),
+            "seeded Allow verdict must be present before force re-check"
+        );
+
+        // Chunk 0 (100 packages including `warned-pkg`) returns Warn for `warned-pkg`.
+        Mock::given(method("POST"))
+            .and(path("/api/registry/-/npm-firewall/verdicts"))
+            .and(body_string_contains("\"warned-pkg\""))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .append_header("content-type", "application/json")
+                    .set_body_json(serde_json::json!({
+                        "requestId": "req-chunk-0",
+                        "policyMode": "product_default",
+                        "summary": {
+                            "total": 100,
+                            "allow": 99,
+                            "warn": 1,
+                            "block": 0,
+                            "unknown": 0,
+                            "matched": 1
+                        },
+                        "decisions": [{
+                            "decisionId": "req-chunk-0:1",
+                            "name": "warned-pkg",
+                            "version": "1.0.0",
+                            "action": "warn",
+                            "verdict": "suspicious",
+                            "reason": "newly flagged",
+                            "matchSource": "package",
+                            "matchedKey": "fw:npm:v1:warned-pkg@1.0.0",
+                            "policyMode": "product_default"
+                        }]
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Chunk 1 (101st package) fails with HTTP 500.
+        Mock::given(method("POST"))
+            .and(path("/api/registry/-/npm-firewall/verdicts"))
+            .and(body_string_contains("\"chunk1-trigger\""))
+            .respond_with(ResponseTemplate::new(500).set_body_string("upstream error"))
+            .mount(&server)
+            .await;
+
+        let mut packages = Vec::with_capacity(MAX_FIREWALL_BATCH_PACKAGES + 1);
+        packages.push(warned_pkg);
+        for idx in 1..MAX_FIREWALL_BATCH_PACKAGES {
+            packages.push(NpmFirewallBatchPackage {
+                name: format!("filler-{idx}"),
+                version: "1.0.0".to_string(),
+                integrity: None,
+                published_at: None,
+            });
+        }
+        packages.push(NpmFirewallBatchPackage {
+            name: "chunk1-trigger".to_string(),
+            version: "1.0.0".to_string(),
+            integrity: None,
+            published_at: None,
+        });
+
+        let result = request_npm_firewall_preflight_with_bypass_and_live_cache(
+            PreflightSettings {
+                mode,
+                lookup_mode,
+                policy_profile,
+                offline: false,
+                force: true,
+                bypass: FirewallBypassRules::none(),
+            },
+            client,
+            packages,
+            None,
+        )
+        .await
+        .expect("monitor mode returns Ok even on chunk failure");
+
+        assert!(result.stats.rpc_failed, "chunk 1 failure must be recorded");
+        assert!(
+            result.decisions.iter().any(|d| d.name == "warned-pkg"),
+            "succeeded chunk 0 warning must still be returned"
+        );
+        let after = read_monitor_verdict_cache(&write_target, current_unix_secs());
+        assert!(
+            !after.contains_key(&warned_key),
+            "stale Allow entry for warned-pkg must be evicted from monitor cache even when sibling chunk fails"
         );
     }
 }

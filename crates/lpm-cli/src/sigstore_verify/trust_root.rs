@@ -200,8 +200,9 @@ impl RekorKey {
         let cached_log_key = CachedLogKey::from_spki_der(&spki_der);
         let cached_p256_key = match &cached_log_key {
             Ok(CachedLogKey::P256 { key, .. }) => Ok(*key),
-            _ => p256::ecdsa::VerifyingKey::from_public_key_der(&spki_der)
-                .map_err(|e| e.to_string()),
+            _ => {
+                p256::ecdsa::VerifyingKey::from_public_key_der(&spki_der).map_err(|e| e.to_string())
+            }
         };
         let cached_log_host = super::checkpoint::log_name(&base_url);
         Self {

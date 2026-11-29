@@ -328,8 +328,7 @@ impl RegistryClient {
         destination: &RequestDestination,
         auth: Option<&crate::npmrc::RegistryAuth>,
     ) -> Result<reqwest::Response, LpmError> {
-        let mut request =
-            reqwest::Request::new(reqwest::Method::GET, destination.as_url().clone());
+        let mut request = reqwest::Request::new(reqwest::Method::GET, destination.as_url().clone());
         apply_npmrc_auth_to_request(&mut request, destination, auth)?;
         let response = self
             .send_request_with_retry_and_npmrc_auth(request, None, auth)
@@ -667,7 +666,10 @@ impl RegistryClient {
         }
     }
 
-    fn ensure_configured_tarball_origin_parsed(&self, parsed: &reqwest::Url) -> Result<(), LpmError> {
+    fn ensure_configured_tarball_origin_parsed(
+        &self,
+        parsed: &reqwest::Url,
+    ) -> Result<(), LpmError> {
         if self.is_configured_origin_parsed(parsed) {
             Ok(())
         } else {

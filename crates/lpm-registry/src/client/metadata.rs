@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod batch_hint_tests;
 
+use super::state::CachedRegistrySigningKeys;
 use super::*;
 
 mod preferred;
@@ -781,8 +782,7 @@ impl RegistryClient {
         auth: Option<&crate::npmrc::RegistryAuth>,
         cache_validator: Option<&CacheValidator>,
     ) -> Result<reqwest::Request, LpmError> {
-        let mut request =
-            reqwest::Request::new(reqwest::Method::GET, destination.as_url().clone());
+        let mut request = reqwest::Request::new(reqwest::Method::GET, destination.as_url().clone());
         request.headers_mut().insert(
             reqwest::header::ACCEPT,
             reqwest::header::HeaderValue::from_static(accept),
@@ -4857,7 +4857,7 @@ impl RegistryClient {
         base_url: &str,
         auth: Option<&crate::npmrc::RegistryAuth>,
     ) -> Result<Arc<[RegistrySigningKey]>, LpmError> {
-        self.fetch_registry_signing_keys_arc(base_url, auth, false)
+        self.fetch_registry_signing_keys_arc(base_url, auth, None)
             .await
     }
 
@@ -4868,7 +4868,21 @@ impl RegistryClient {
         base_url: &str,
         auth: Option<&crate::npmrc::RegistryAuth>,
     ) -> Result<Arc<[RegistrySigningKey]>, LpmError> {
-        self.fetch_registry_signing_keys_arc(base_url, auth, true)
+        self.fetch_registry_signing_keys_arc(base_url, auth, Some(std::time::Duration::ZERO))
+            .await
+    }
+
+    /// Re-fetch signing keys from the network only if the cached entry is absent
+    /// or at least `stale_after` old, preventing uncached request storms on
+    /// repeated unknown `keyid` lookups while still picking up key rotations in
+    /// long-lived processes.
+    pub async fn refresh_registry_signing_keys_arc_if_stale(
+        &self,
+        base_url: &str,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+        stale_after: std::time::Duration,
+    ) -> Result<Arc<[RegistrySigningKey]>, LpmError> {
+        self.fetch_registry_signing_keys_arc(base_url, auth, Some(stale_after))
             .await
     }
 
@@ -4876,7 +4890,7 @@ impl RegistryClient {
         &self,
         base_url: &str,
         auth: Option<&crate::npmrc::RegistryAuth>,
-        force_network: bool,
+        refresh_if_older_than: Option<std::time::Duration>,
     ) -> Result<Arc<[RegistrySigningKey]>, LpmError> {
         #[derive(serde::Deserialize)]
         struct KeysResponse {
@@ -4893,32 +4907,42 @@ impl RegistryClient {
             "registry-signing-keys:{}:{url}",
             principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination))
         );
-        if !force_network {
+        let cache_entry_is_usable = |entry: &CachedRegistrySigningKeys| -> bool {
+            match refresh_if_older_than {
+                None => true,
+                Some(stale_after) if stale_after.is_zero() => false,
+                Some(stale_after) => entry.fetched_at.elapsed() < stale_after,
+            }
+        };
+        {
             let cache = self
                 .registry_signing_keys_cache
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(keys) = cache.get(&cache_key) {
-                return Ok(Arc::clone(keys));
+            if let Some(entry) = cache.get(&cache_key)
+                && cache_entry_is_usable(entry)
+            {
+                return Ok(Arc::clone(&entry.keys));
             }
         }
 
         let _flight = metadata_fetch_flight_guard(&cache_key).await;
-        if !force_network {
+        {
             let cache = self
                 .registry_signing_keys_cache
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(keys) = cache.get(&cache_key) {
-                return Ok(Arc::clone(keys));
+            if let Some(entry) = cache.get(&cache_key)
+                && cache_entry_is_usable(entry)
+            {
+                return Ok(Arc::clone(&entry.keys));
             }
         }
 
         // Signing keys are trust anchors: never read from or persist to the
         // unauthenticated metadata disk cache. Process-memory caching plus the
         // per-key flight guard coalesces concurrent fetches within one run.
-        let request =
-            Self::build_direct_get_request(&destination, "application/json", auth, None)?;
+        let request = Self::build_direct_get_request(&destination, "application/json", auth, None)?;
         let response = match self
             .send_request_with_retry_and_npmrc_auth(request, None, auth)
             .await
@@ -4930,7 +4954,13 @@ impl RegistryClient {
                     .registry_signing_keys_cache
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.insert(cache_key, Arc::clone(&empty));
+                cache.insert(
+                    cache_key,
+                    CachedRegistrySigningKeys {
+                        keys: Arc::clone(&empty),
+                        fetched_at: std::time::Instant::now(),
+                    },
+                );
                 return Ok(empty);
             }
             Err(error) => return Err(error),
@@ -4942,7 +4972,13 @@ impl RegistryClient {
             .registry_signing_keys_cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(cache_key, Arc::clone(&keys));
+        cache.insert(
+            cache_key,
+            CachedRegistrySigningKeys {
+                keys: Arc::clone(&keys),
+                fetched_at: std::time::Instant::now(),
+            },
+        );
         Ok(keys)
     }
 

@@ -39,11 +39,11 @@ mod trust_root;
 mod trust_store;
 pub(crate) mod tuf;
 
+pub(crate) use self::bundle::extract_subject_digest_from_statement;
 pub use self::bundle::{
     CertificateBuildClaims, IdentityExpectations, VerifiedProvenance, VerifyOptions,
     verify_sigstore_bundle,
 };
-pub(crate) use self::bundle::extract_subject_digest_from_statement;
 #[cfg(test)]
 pub use self::chain::verify_cert_chain;
 pub(crate) use self::checkpoint::unverified_tree_head;

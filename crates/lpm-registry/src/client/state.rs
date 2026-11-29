@@ -18,8 +18,13 @@ pub(super) enum MetadataCommandCachePolicy {
 }
 pub(super) type MetadataCommandCachePolicies =
     Arc<std::sync::Mutex<HashMap<String, MetadataCommandCachePolicy>>>;
+pub(super) struct CachedRegistrySigningKeys {
+    pub(super) keys: Arc<[RegistrySigningKey]>,
+    pub(super) fetched_at: std::time::Instant,
+}
+
 pub(super) type RegistrySigningKeysCache =
-    Arc<std::sync::RwLock<HashMap<String, Arc<[RegistrySigningKey]>>>>;
+    Arc<std::sync::RwLock<HashMap<String, CachedRegistrySigningKeys>>>;
 pub(super) const MAX_NPMRC_TLS_CLIENT_SETS: usize = 64;
 const HTTP_CLIENTS_PER_TLS_SET: u64 = 3;
 
@@ -677,9 +682,7 @@ impl LazyTlsClientSet {
                 .expect("pre-validated TLS configuration never fails to build")
         };
         match tokio::runtime::Handle::try_current() {
-            Ok(handle)
-                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
-            {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(build)
             }
             _ => build(),

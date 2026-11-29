@@ -1349,15 +1349,24 @@ mod tests {
         std::fs::write(&ca_b, &cert_b).unwrap();
 
         let first_ca = make_table(
-            &format!("registry=https://npm.internal/\ncafile={}\n", ca_a.display()),
+            &format!(
+                "registry=https://npm.internal/\ncafile={}\n",
+                ca_a.display()
+            ),
             RouteMode::Direct,
         );
         let second_ca = make_table(
-            &format!("registry=https://npm.internal/\ncafile={}\n", ca_a.display()),
+            &format!(
+                "registry=https://npm.internal/\ncafile={}\n",
+                ca_a.display()
+            ),
             RouteMode::Direct,
         );
         let other_ca = make_table(
-            &format!("registry=https://npm.internal/\ncafile={}\n", ca_b.display()),
+            &format!(
+                "registry=https://npm.internal/\ncafile={}\n",
+                ca_b.display()
+            ),
             RouteMode::Direct,
         );
         let strict_ssl_false = make_table("strict-ssl=false\n", RouteMode::Direct);

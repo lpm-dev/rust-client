@@ -103,6 +103,14 @@ impl PartitionedWorkspaceCaches {
                     .or_insert_with(|| Arc::new(std::sync::Mutex::new(None))),
             )
         };
+        {
+            let guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.as_ref() {
+                return Ok(existing.clone_with_config());
+            }
+        }
         let build_or_reuse = || -> Result<lpm_registry::RegistryClient, LpmError> {
             let mut guard = slot
                 .lock()
@@ -120,9 +128,7 @@ impl PartitionedWorkspaceCaches {
             Ok(built)
         };
         match tokio::runtime::Handle::try_current() {
-            Ok(handle)
-                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
-            {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(build_or_reuse)
             }
             _ => build_or_reuse(),
@@ -265,10 +271,9 @@ impl WorkspaceResolutionCoordinator {
 
     #[cfg(test)]
     fn fetch_overlap_hub(&self) -> Arc<super::fetch_overlap::WorkspaceFetchOverlapHub> {
-        let default_key =
-            lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct)
-                .workspace_resolution_key()
-                .expect("default route table always has a workspace resolution key");
+        let default_key = lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct)
+            .workspace_resolution_key()
+            .expect("default route table always has a workspace resolution key");
         self.fetch_overlap_hub_for_key(default_key)
     }
 
@@ -676,9 +681,12 @@ pub(super) fn shared_route_client_for(
     eager_origins: &[lpm_registry::OriginKey],
 ) -> Result<lpm_registry::RegistryClient, LpmError> {
     if let Ok(result) = ACTIVE_TASK.try_with(|task| {
-        task.coordinator
-            .caches
-            .shared_route_client_for(client, route_key.clone(), tls, eager_origins)
+        task.coordinator.caches.shared_route_client_for(
+            client,
+            route_key.clone(),
+            tls,
+            eager_origins,
+        )
     }) {
         return result;
     }
@@ -3132,7 +3140,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn matching_custom_route_workspace_importers_share_partitioned_fact_cache_and_isolate_distinct_routes() {
+    async fn matching_custom_route_workspace_importers_share_partitioned_fact_cache_and_isolate_distinct_routes()
+     {
         fn no_env(_name: &str) -> Option<String> {
             None
         }
@@ -3176,7 +3185,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn matching_custom_route_workspace_importers_share_partitioned_metadata_permit_pool_and_isolate_distinct_routes() {
+    async fn matching_custom_route_workspace_importers_share_partitioned_metadata_permit_pool_and_isolate_distinct_routes()
+     {
         fn no_env(_name: &str) -> Option<String> {
             None
         }

@@ -3503,7 +3503,10 @@ async fn registry_signing_keys_ignore_unauthenticated_disk_cache_and_refresh_on_
     .unwrap();
     let poisoned_key = format!(
         "registry-signing-keys:{}:{}",
-        principal_fingerprint(None, first_client.http.identity_fp_for_destination(&destination)),
+        principal_fingerprint(
+            None,
+            first_client.http.identity_fp_for_destination(&destination)
+        ),
         destination.as_str()
     );
     let poisoned_keys = vec![RegistrySigningKey {
@@ -3561,6 +3564,17 @@ async fn registry_signing_keys_ignore_unauthenticated_disk_cache_and_refresh_on_
         .await
         .expect("explicit refresh fetches live keys");
     assert_eq!(refreshed[0].keyid, "SHA256:key-v2");
+
+    // Stale-bounded refresh skips the network when the cached keys are still fresh.
+    let throttled = second_client
+        .refresh_registry_signing_keys_arc_if_stale(
+            &server_uri,
+            None,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .expect("fresh cache satisfies stale-bounded refresh without network call");
+    assert!(Arc::ptr_eq(&refreshed, &throttled));
     server.verify().await;
 }
 

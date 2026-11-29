@@ -383,10 +383,9 @@ impl<'de> serde::Deserialize<'de> for PackageIdentityParseResult {
                         }
                     }
                 }
-                Ok(PackageIdentityParseResult::Object(PackageIdentityManifest {
-                    name,
-                    version,
-                }))
+                Ok(PackageIdentityParseResult::Object(
+                    PackageIdentityManifest { name, version },
+                ))
             }
 
             fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
@@ -2170,6 +2169,8 @@ mod tests {
             serde_json::from_str::<PackageIdentityParseResult>(r#"["not","an","object"]"#).unwrap();
         assert!(matches!(array_root, PackageIdentityParseResult::NonObject));
 
-        assert!(serde_json::from_str::<PackageIdentityParseResult>(r#"{"name":"a", bad}"#).is_err());
+        assert!(
+            serde_json::from_str::<PackageIdentityParseResult>(r#"{"name":"a", bad}"#).is_err()
+        );
     }
 }

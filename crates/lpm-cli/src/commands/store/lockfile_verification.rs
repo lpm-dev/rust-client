@@ -69,9 +69,8 @@ impl<'a> FastCanonicalResolver<'a> {
     fn new(store_root: &'a Path) -> Self {
         let canonical_store_root = store_root.canonicalize().ok();
         let mut verified_real_dirs = HashMap::new();
-        let root_is_real = std::fs::symlink_metadata(store_root).is_ok_and(|meta| {
-            meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta)
-        });
+        let root_is_real = std::fs::symlink_metadata(store_root)
+            .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta));
         verified_real_dirs.insert(store_root.to_path_buf(), root_is_real);
         Self {
             store_root,
@@ -88,7 +87,11 @@ impl<'a> FastCanonicalResolver<'a> {
         let Ok(relative) = path.strip_prefix(self.store_root) else {
             return false;
         };
-        if !*self.verified_real_dirs.get(self.store_root).unwrap_or(&false) {
+        if !*self
+            .verified_real_dirs
+            .get(self.store_root)
+            .unwrap_or(&false)
+        {
             return false;
         }
         let mut current = self.store_root.to_path_buf();
@@ -100,9 +103,8 @@ impl<'a> FastCanonicalResolver<'a> {
             let is_real = if let Some(&cached) = self.verified_real_dirs.get(&current) {
                 cached
             } else {
-                let real = std::fs::symlink_metadata(&current).is_ok_and(|meta| {
-                    meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta)
-                });
+                let real = std::fs::symlink_metadata(&current)
+                    .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta));
                 self.verified_real_dirs.insert(current.clone(), real);
                 real
             };
@@ -415,6 +417,8 @@ mod tests {
         assert_eq!(canon_b, entry_b.canonicalize().unwrap());
 
         let by_path = HashMap::from([(canon_a, 0usize), (canon_b, 1usize)]);
+        assert_eq!(resolver.resolve_entry_index(&entry_a, &by_path), Some(0));
+        assert_eq!(resolver.resolve_entry_index(&entry_b, &by_path), Some(1));
 
         #[cfg(unix)]
         {
@@ -425,7 +429,10 @@ mod tests {
             std::fs::create_dir_all(&scoped_parent).unwrap();
             let rel_link = scoped_parent.join("pkg-b");
             symlink("../../../hash-b/node_modules/@scope/pkg-b", &rel_link).unwrap();
-            assert_eq!(rel_link.canonicalize().unwrap(), entry_b.canonicalize().unwrap());
+            assert_eq!(
+                rel_link.canonicalize().unwrap(),
+                entry_b.canonicalize().unwrap()
+            );
             assert_eq!(resolver.resolve_entry_index(&rel_link, &by_path), Some(1));
 
             // Absolute symlink under store_root (even before macOS /var -> /private/var canonicalization).

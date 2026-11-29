@@ -203,8 +203,7 @@ impl RegistryClient {
                 &set,
                 super::http::ClientPool::ManualRedirect(0),
             )?;
-            let count =
-                super::http::request_lane_count(std::env::var("LPM_HTTP").ok().as_deref());
+            let count = super::http::request_lane_count(std::env::var("LPM_HTTP").ok().as_deref());
             let lanes: Arc<[std::sync::OnceLock<reqwest::Client>]> = (0..count)
                 .map(|_| std::sync::OnceLock::new())
                 .collect::<Vec<_>>()

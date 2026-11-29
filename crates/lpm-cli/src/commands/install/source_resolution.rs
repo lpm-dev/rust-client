@@ -4112,7 +4112,7 @@ mod routing_tests {
 
     #[tokio::test]
     async fn matching_custom_registry_and_tls_workspace_members_share_http_pool_and_partitioned_metadata_cache()
-    {
+     {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 

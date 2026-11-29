@@ -96,9 +96,9 @@ use self::body::{
     read_capped_error_text,
 };
 use self::cache::{CachedResolution, MetadataCacheDirective};
+use self::http::{CONNECT_TIMEOUT, READ_TIMEOUT, build_per_origin_http_client};
 #[cfg(test)]
 use self::http::{HttpClientSet, request_lane_count};
-use self::http::{CONNECT_TIMEOUT, READ_TIMEOUT, build_per_origin_http_client};
 use self::projection::{ProjectionFacts, ProjectionSource};
 #[cfg(test)]
 use self::state::CacheContent;

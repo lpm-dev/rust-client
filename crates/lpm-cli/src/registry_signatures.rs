@@ -364,16 +364,15 @@ async fn verify_one_package(
         Err(reason) => return not_verified(input, reason),
     };
 
-    let abbreviated_hint = if allow_metadata_hydration
-        && (input.signatures.is_empty() || input.integrity.is_none())
-    {
-        match hydrate_from_metadata(&client, &route, &mut input, timings).await {
-            Ok(hint) => hint,
-            Err(reason) => return not_verified(input, reason),
-        }
-    } else {
-        None
-    };
+    let abbreviated_hint =
+        if allow_metadata_hydration && (input.signatures.is_empty() || input.integrity.is_none()) {
+            match hydrate_from_metadata(&client, &route, &mut input, timings).await {
+                Ok(hint) => hint,
+                Err(reason) => return not_verified(input, reason),
+            }
+        } else {
+            None
+        };
 
     if input.signatures.is_empty() {
         return not_verified(input, RegistrySignatureReason::MissingSignatures);
@@ -419,10 +418,14 @@ async fn verify_one_package(
     if allow_metadata_hydration
         && input.published_at.is_none()
         && signed_by_an_expiring_key(&input.signatures, &keys)
-        && let Err(reason) =
-            hydrate_publish_time(&client, &route, &mut input, abbreviated_hint, timings).await
     {
-        return not_verified(input, reason);
+        if let Err(reason) =
+            hydrate_publish_time(&client, &route, &mut input, abbreviated_hint, timings).await
+        {
+            return not_verified(input, reason);
+        }
+    } else {
+        drop(abbreviated_hint);
     }
 
     let name = input.name;
@@ -492,7 +495,21 @@ async fn verify_one_package(
 
 struct AbbreviatedSuffixHint {
     modified: String,
-    metadata: lpm_registry::PackageMetadata,
+    known_versions: Box<[Box<str>]>,
+}
+
+impl AbbreviatedSuffixHint {
+    fn from_metadata(modified: String, metadata: &lpm_registry::PackageMetadata) -> Self {
+        let known_versions: Box<[Box<str>]> = metadata
+            .versions
+            .keys()
+            .map(|version| Box::<str>::from(version.as_str()))
+            .collect();
+        Self {
+            modified,
+            known_versions,
+        }
+    }
 }
 
 async fn hydrate_from_metadata(
@@ -537,7 +554,7 @@ async fn hydrate_from_metadata(
         && let Some(modified) = metadata.modified.clone()
         && !metadata.versions.is_empty()
     {
-        Some(AbbreviatedSuffixHint { modified, metadata })
+        Some(AbbreviatedSuffixHint::from_metadata(modified, &metadata))
     } else {
         None
     };
@@ -588,7 +605,7 @@ async fn hydrate_publish_time(
                 .modified
                 .clone()
                 .filter(|_| !metadata.versions.is_empty());
-            modified.map(|modified| AbbreviatedSuffixHint { modified, metadata })
+            modified.map(|modified| AbbreviatedSuffixHint::from_metadata(modified, &metadata))
         } else {
             None
         }
@@ -597,12 +614,7 @@ async fn hydrate_publish_time(
     };
 
     let release_times = if let Some(hint) = hint.as_ref() {
-        let known_versions: Vec<&str> = hint
-            .metadata
-            .versions
-            .keys()
-            .map(String::as_str)
-            .collect();
+        let known_versions: Vec<&str> = hint.known_versions.iter().map(Box::as_ref).collect();
         let suffix_hint = lpm_registry::ReleaseTimeSuffixHint {
             expected_modified: &hint.modified,
             known_versions: &known_versions,
@@ -777,6 +789,8 @@ fn url_is_below_registry(candidate: &str, registry: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
+const SIGNING_KEY_REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
 async fn registry_signing_keys_matching_or_refresh(
     client: &RegistryClient,
     base_url: &str,
@@ -788,7 +802,7 @@ async fn registry_signing_keys_matching_or_refresh(
         return Ok(keys);
     }
     match client
-        .refresh_registry_signing_keys_arc(base_url, auth)
+        .refresh_registry_signing_keys_arc_if_stale(base_url, auth, SIGNING_KEY_REFRESH_COOLDOWN)
         .await
     {
         Ok(refreshed) => Ok(refreshed),
@@ -1190,12 +1204,18 @@ mod tests {
 
         assert_eq!(input.published_at.as_deref(), Some(modified));
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 2, "expected abbreviated + 206 suffix range only");
+        assert_eq!(
+            requests.len(),
+            2,
+            "expected abbreviated + 206 suffix range only"
+        );
         assert!(
             requests
                 .iter()
-                .filter(|req| req.headers.get("accept").and_then(|v| v.to_str().ok())
-                    == Some("application/json"))
+                .filter(
+                    |req| req.headers.get("accept").and_then(|v| v.to_str().ok())
+                        == Some("application/json")
+                )
                 .all(|req| req.headers.contains_key("range")),
             "full packument request without Range must not be issued"
         );

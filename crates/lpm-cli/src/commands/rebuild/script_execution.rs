@@ -138,7 +138,7 @@ impl PreparedPackageScripts {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_script(
     cmd: &str,

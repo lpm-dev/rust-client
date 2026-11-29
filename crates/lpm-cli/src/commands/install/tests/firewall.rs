@@ -3565,7 +3565,7 @@ async fn a_lifted_version_the_downloader_never_took_fails_the_check() {
 
 #[tokio::test]
 async fn chunked_monitor_forwards_non_public_npm_events_immediately_while_public_verdict_is_pending()
-{
+ {
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
@@ -3729,7 +3729,10 @@ async fn chunked_monitor_consults_and_populates_monitor_verdict_cache() {
         Arc::clone(&client),
         chunked_config(NpmFirewallMode::Monitor),
     );
-    selected_tx.send(selected_event("cached-stream-pkg")).await.unwrap();
+    selected_tx
+        .send(selected_event("cached-stream-pkg"))
+        .await
+        .unwrap();
     drop(selected_tx);
     let (first, _) = tokio::join!(join.drain(), fetch_rx.recv());
     let first = first.expect("first streaming monitor run succeeds");
@@ -3745,7 +3748,10 @@ async fn chunked_monitor_consults_and_populates_monitor_verdict_cache() {
         Arc::clone(&client),
         chunked_config(NpmFirewallMode::Monitor),
     );
-    selected_tx.send(selected_event("cached-stream-pkg")).await.unwrap();
+    selected_tx
+        .send(selected_event("cached-stream-pkg"))
+        .await
+        .unwrap();
     drop(selected_tx);
     let (second, released) = tokio::join!(join.drain(), fetch_rx.recv());
     let second = second.expect("warm streaming monitor run succeeds");
@@ -3820,7 +3826,7 @@ async fn batch_enforce_executes_512_package_chunks_concurrently() {
 
 #[tokio::test]
 async fn workspace_live_firewall_cache_coalesces_concurrent_enforce_importers_and_isolates_principals()
-{
+ {
     use std::sync::Arc;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -3940,10 +3946,19 @@ async fn workspace_live_firewall_cache_coalesces_concurrent_enforce_importers_an
     let res_a2 = res_a2.unwrap();
     let res_b = res_b.unwrap();
 
-    assert!(!npm_firewall_preflight_lets_through(&res_a1), "importer A1 without bypass must block");
-    assert!(npm_firewall_preflight_lets_through(&res_a2), "importer A2 with bypass rule must allow");
+    assert!(
+        !npm_firewall_preflight_lets_through(&res_a1),
+        "importer A1 without bypass must block"
+    );
+    assert!(
+        npm_firewall_preflight_lets_through(&res_a2),
+        "importer A2 with bypass rule must allow"
+    );
     assert_eq!(res_a2.stats.bypassed.len(), 1);
-    assert!(npm_firewall_preflight_lets_through(&res_b), "principal B must get its own isolated verdict");
+    assert!(
+        npm_firewall_preflight_lets_through(&res_b),
+        "principal B must get its own isolated verdict"
+    );
     assert_eq!(res_b.stats.allow_count, 2);
 }
 
@@ -4038,7 +4053,10 @@ async fn monitor_rpc_failure_preserves_settled_workspace_verdicts_and_later_succ
         .await
         .unwrap();
 
-    assert!(outcome.stats.rpc_failed, "failed monitor chunk must set rpc_failed");
+    assert!(
+        outcome.stats.rpc_failed,
+        "failed monitor chunk must set rpc_failed"
+    );
     assert!(
         outcome.report_error.is_some(),
         "failed monitor chunk must preserve report_error"

@@ -87,24 +87,27 @@ pub(crate) struct TrustStore {
     embedded_targets_version: u64,
     cache_file: Option<PathBuf>,
     repository: Repository,
-    current: RwLock<Option<Arc<TrustRoot>>>,
-    load_lock: tokio::sync::Mutex<()>,
+    current: Arc<RwLock<Option<Arc<TrustRoot>>>>,
+    load_lock: Arc<tokio::sync::Mutex<()>>,
+    sync_load_lock: Arc<Mutex<()>>,
     last_fetch: tokio::sync::Mutex<Option<(Instant, Result<(), String>)>>,
     /// The last metadata this process verified and its freshness, the rollback
     /// baseline when the cache can't be written or another process wrote an
     /// older one.
     last_metadata: Mutex<Option<(Freshness, TrustedMetadata)>>,
     #[cfg(test)]
-    load_count: std::sync::atomic::AtomicUsize,
+    load_count: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    test_load_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-fn verify_cpu_semaphore() -> &'static tokio::sync::Semaphore {
-    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+fn verify_cpu_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| {
         let permits = std::thread::available_parallelism()
             .map_or(2, std::num::NonZeroUsize::get)
             .clamp(1, 8);
-        tokio::sync::Semaphore::new(permits)
+        Arc::new(tokio::sync::Semaphore::new(permits))
     })
 }
 
@@ -151,12 +154,15 @@ impl TrustStore {
             embedded_targets_version: EMBEDDED_TRUSTED_ROOT_TARGETS_VERSION,
             cache_file,
             repository: repository_from_environment(),
-            current: RwLock::new(None),
-            load_lock: tokio::sync::Mutex::new(()),
+            current: Arc::new(RwLock::new(None)),
+            load_lock: Arc::new(tokio::sync::Mutex::new(())),
+            sync_load_lock: Arc::new(Mutex::new(())),
             last_fetch: tokio::sync::Mutex::new(None),
             last_metadata: Mutex::new(None),
             #[cfg(test)]
-            load_count: std::sync::atomic::AtomicUsize::new(0),
+            load_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_load_hook: None,
         }
     }
 
@@ -179,6 +185,26 @@ impl TrustStore {
         {
             return Ok(Arc::clone(root));
         }
+        let _sync_guard = self
+            .sync_load_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(root) = self
+            .current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            return Ok(Arc::clone(root));
+        }
+        #[cfg(test)]
+        {
+            if let Some(hook) = &self.test_load_hook {
+                hook();
+            }
+            self.load_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let loaded = self.load_inputs().load()?;
         let mut slot = self.current.write().unwrap_or_else(PoisonError::into_inner);
         Ok(Arc::clone(slot.get_or_insert(loaded)))
@@ -193,7 +219,7 @@ impl TrustStore {
         {
             return Ok(Arc::clone(root));
         }
-        let _load_guard = self.load_lock.lock().await;
+        let load_guard = Arc::clone(&self.load_lock).lock_owned().await;
         if let Some(root) = self
             .current
             .read()
@@ -202,15 +228,40 @@ impl TrustStore {
         {
             return Ok(Arc::clone(root));
         }
-        #[cfg(test)]
-        self.load_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let inputs = self.load_inputs();
-        let loaded = tokio::task::spawn_blocking(move || inputs.load())
-            .await
-            .map_err(|error| VerifyError::TrustRoot(error.to_string()))??;
-        let mut slot = self.current.write().unwrap_or_else(PoisonError::into_inner);
-        Ok(Arc::clone(slot.get_or_insert(loaded)))
+        let current = Arc::clone(&self.current);
+        let sync_load_lock = Arc::clone(&self.sync_load_lock);
+        #[cfg(test)]
+        let load_count = Arc::clone(&self.load_count);
+        #[cfg(test)]
+        let test_load_hook = self.test_load_hook.clone();
+        // Move the owned lock guard into the blocking task so cancelling this
+        // future cannot release the load lock before the blocking load finishes.
+        tokio::task::spawn_blocking(move || {
+            let _load_guard = load_guard;
+            let _sync_guard = sync_load_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(root) = current
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                return Ok(Arc::clone(root));
+            }
+            #[cfg(test)]
+            {
+                if let Some(hook) = &test_load_hook {
+                    hook();
+                }
+                load_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let loaded = inputs.load()?;
+            let mut slot = current.write().unwrap_or_else(PoisonError::into_inner);
+            Ok(Arc::clone(slot.get_or_insert(loaded)))
+        })
+        .await
+        .map_err(|error| VerifyError::TrustRoot(error.to_string()))?
     }
 
     pub(crate) async fn verify(
@@ -233,14 +284,15 @@ impl TrustStore {
         let body_arc: Arc<[u8]> = Arc::from(body);
         let expectations_owned = expectations.clone();
         let first_attempt = {
-            let _cpu_permit = verify_cpu_semaphore()
-                .acquire()
+            let cpu_permit = Arc::clone(verify_cpu_semaphore())
+                .acquire_owned()
                 .await
                 .map_err(|error| VerifyError::TrustRoot(error.to_string()))?;
             let body_arc = Arc::clone(&body_arc);
             let expectations_owned = expectations_owned.clone();
             let used = Arc::clone(&used);
             tokio::task::spawn_blocking(move || {
+                let _cpu_permit = cpu_permit;
                 verify_sigstore_bundle_with(&body_arc, &expectations_owned, options, &used)
             })
             .await
@@ -253,11 +305,12 @@ impl TrustStore {
         let refreshed = self.refresh().await;
         let latest = self.current_async().await?;
         if !Arc::ptr_eq(&used, &latest) {
-            let _cpu_permit = verify_cpu_semaphore()
-                .acquire()
+            let cpu_permit = Arc::clone(verify_cpu_semaphore())
+                .acquire_owned()
                 .await
                 .map_err(|error| VerifyError::TrustRoot(error.to_string()))?;
             return tokio::task::spawn_blocking(move || {
+                let _cpu_permit = cpu_permit;
                 verify_sigstore_bundle_with(&body_arc, &expectations_owned, options, &latest)
             })
             .await
@@ -482,7 +535,10 @@ impl StoreLoadInputs {
     }
 
     fn load_embedded_root(&self) -> Result<Arc<TrustRoot>, VerifyError> {
-        if std::ptr::eq(self.embedded_trusted_root.as_ref(), EMBEDDED_TRUST_ROOT_JSON) {
+        if std::ptr::eq(
+            self.embedded_trusted_root.as_ref(),
+            EMBEDDED_TRUST_ROOT_JSON,
+        ) {
             return built_in_trust_root();
         }
         TrustRoot::parse(&self.embedded_trusted_root).map(Arc::new)

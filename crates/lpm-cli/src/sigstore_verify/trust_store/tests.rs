@@ -73,12 +73,72 @@ fn store_holding(
         embedded_targets_version,
         cache_file,
         repository,
-        current: RwLock::new(None),
-        load_lock: tokio::sync::Mutex::new(()),
+        current: Arc::new(RwLock::new(None)),
+        load_lock: Arc::new(tokio::sync::Mutex::new(())),
+        sync_load_lock: Arc::new(Mutex::new(())),
         last_fetch: tokio::sync::Mutex::new(None),
         last_metadata: Mutex::new(None),
-        load_count: std::sync::atomic::AtomicUsize::new(0),
+        load_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        test_load_hook: None,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_cold_load_keeps_load_lock_held_until_blocking_load_finishes() {
+    let roles = RoleSet::new();
+    let server = failing_repository().await;
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let entered_hook = Arc::clone(&entered);
+    let release_hook = Arc::clone(&release);
+
+    let mut store = store_holding(
+        &roles,
+        EMBEDDED_TRUST_ROOT_JSON.to_vec(),
+        1,
+        None,
+        Repository::Url(server.uri()),
+    );
+    store.test_load_hook = Some(Arc::new(move || {
+        entered_hook.wait();
+        release_hook.wait();
+    }));
+    let store = Arc::new(store);
+
+    let first_store = Arc::clone(&store);
+    let first_handle = tokio::spawn(async move { first_store.current_async().await });
+
+    // Wait until the blocking load is actively running inside `spawn_blocking`.
+    tokio::task::spawn_blocking(move || entered.wait())
+        .await
+        .unwrap();
+
+    // Cancel the async caller while the blocking load is still in progress.
+    first_handle.abort();
+    let _ = first_handle.await;
+
+    // A second async caller must wait for the in-flight load rather than
+    // starting a duplicate load, and once released it must reuse the result.
+    let second_store = Arc::clone(&store);
+    let second_handle = tokio::spawn(async move { second_store.current_async().await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !second_handle.is_finished(),
+        "second cold load must remain blocked while cancelled blocking load still holds lock"
+    );
+
+    tokio::task::spawn_blocking(move || release.wait())
+        .await
+        .unwrap();
+    second_handle
+        .await
+        .expect("second caller finished")
+        .expect("trust root loaded");
+    assert_eq!(
+        store.load_count.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "cancelling the first cold loader must not trigger a duplicate load"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

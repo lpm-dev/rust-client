@@ -225,7 +225,10 @@ pub(crate) fn enumerate_project_secrets_within_roots(
     // is walked at most once.
     let mut minimal_subroots: Vec<&Path> = Vec::with_capacity(project_subroots.len());
     for root in project_subroots {
-        if !minimal_subroots.iter().any(|ancestor| root.starts_with(ancestor)) {
+        if !minimal_subroots
+            .iter()
+            .any(|ancestor| root.starts_with(ancestor))
+        {
             minimal_subroots.push(root);
         }
     }
@@ -1387,7 +1390,10 @@ mod tests {
                 root.join("package.json"),
             ],
             vec![root.join("infra"), root.join(".ssh/sub")],
-            vec![root.join("a/b/c/leaf.pem"), root.join("a/b/c/d/too-deep.pem")],
+            vec![
+                root.join("a/b/c/leaf.pem"),
+                root.join("a/b/c/d/too-deep.pem"),
+            ],
             vec![root.join(".env"), root.join(".ssh")],
             vec![root.to_path_buf()],
             vec![root.parent().unwrap().to_path_buf()],
@@ -1420,11 +1426,8 @@ mod tests {
         fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
 
         let readable_dir = tmp.path().join(".lpm/wrappers");
-        let scoped = enumerate_project_secrets_within_roots(
-            tmp.path(),
-            &[],
-            &[readable_dir.as_path()],
-        );
+        let scoped =
+            enumerate_project_secrets_within_roots(tmp.path(), &[], &[readable_dir.as_path()]);
 
         // Restore permissions before assertions so tempdir cleanup always succeeds.
         fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();

@@ -2290,10 +2290,8 @@ pub(super) async fn run_online_fetch_phase(
                                 crate::provenance_fetch::EnforceMode::Warn => {
                                     if !json_output {
                                         let pkg = lpm_common::sanitize_terminal_inline(&p.name);
-                                        let ver =
-                                            lpm_common::sanitize_terminal_inline(&p.version);
-                                        let reason =
-                                            lpm_common::sanitize_terminal_inline(reason);
+                                        let ver = lpm_common::sanitize_terminal_inline(&p.version);
+                                        let reason = lpm_common::sanitize_terminal_inline(reason);
                                         crate::output::warn(&format!(
                                             "provenance verification FAILED for {pkg}@{ver}: {reason}\n  \
                                          LPM_PROVENANCE_ENFORCE=warn — install proceeds without \

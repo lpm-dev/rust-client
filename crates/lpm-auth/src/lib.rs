@@ -7184,10 +7184,10 @@ mod tests {
     fn token_expiry_cache_reuses_parsed_map_and_invalidates_on_external_change_or_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".token-expiry.json");
-        let future = (lpm_common::Timestamp::now() + lpm_common::timestamp::Duration::hours(1))
-            .to_rfc3339();
-        let past = (lpm_common::Timestamp::now() - lpm_common::timestamp::Duration::hours(1))
-            .to_rfc3339();
+        let future =
+            (lpm_common::Timestamp::now() + lpm_common::timestamp::Duration::hours(1)).to_rfc3339();
+        let past =
+            (lpm_common::Timestamp::now() - lpm_common::timestamp::Duration::hours(1)).to_rfc3339();
 
         let missing = read_token_expiries_cached_from(&path).expect("missing file is empty map");
         assert!(missing.is_empty());
