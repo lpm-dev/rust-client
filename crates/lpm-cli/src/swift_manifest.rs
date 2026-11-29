@@ -8,7 +8,6 @@
 
 use lpm_common::{LpmError, PackageName};
 use std::ffi::OsStr;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod paths;
@@ -330,75 +329,1110 @@ fn swift_command_for(program: &std::ffi::OsStr) -> std::process::Command {
     command
 }
 
+#[derive(Debug)]
 pub(crate) struct BoundedOutput {
     pub(crate) status: std::process::ExitStatus,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: Vec<u8>,
 }
 
+#[cfg(any(not(unix), test))]
 fn read_bounded_pipe(
     mut pipe: impl std::io::Read,
     limit: usize,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     let mut bytes = Vec::with_capacity(limit.min(64 * 1024));
-    pipe.by_ref()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    let exceeded = bytes.len() > limit;
-    if exceeded {
-        bytes.truncate(limit);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return Ok((bytes, false)),
+            Ok(n) => {
+                let remaining = limit.saturating_sub(bytes.len());
+                if n <= remaining {
+                    bytes.extend_from_slice(&chunk[..n]);
+                } else {
+                    bytes.extend_from_slice(&chunk[..remaining]);
+                    return Ok((bytes, true));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
-    Ok((bytes, exceeded))
 }
 
-pub(crate) fn run_bounded_swift_output(
+/// Cooperative cancellation handle for blocking `swift` / `xcodebuild` child
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskLifecycle {
+    Queued,
+    Running,
+    CancelledBeforeStart,
+    Finished,
+}
+
+enum ActiveChild {
+    #[cfg(unix)]
+    UnixProcessGroup(libc::pid_t),
+    #[cfg(windows)]
+    WindowsJob(std::sync::Arc<lpm_common::process_job::ProcessJob>),
+}
+
+#[cfg(unix)]
+struct CancelWakeupPipe {
+    read: std::os::fd::OwnedFd,
+    write: std::os::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+impl CancelWakeupPipe {
+    fn new() -> Option<Self> {
+        use std::os::fd::FromRawFd as _;
+
+        let mut fds = [-1 as libc::c_int; 2];
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `fds` is a valid 2-element output buffer for atomic `pipe2`.
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+                return None;
+            }
+            // SAFETY: Both descriptors were just created by `pipe2` and are uniquely owned.
+            let read = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+            let write = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+            Some(Self { read, write })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: `fds` is a valid 2-element output buffer for `pipe`.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            // SAFETY: Both descriptors were just created by `pipe` and are uniquely owned.
+            let read = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+            let write = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+            for fd in [fds[0], fds[1]] {
+                // SAFETY: Valid owned pipe fd; fail closed (`None`) if any fcntl fails.
+                let ok = unsafe {
+                    if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) != 0 {
+                        false
+                    } else {
+                        let flags = libc::fcntl(fd, libc::F_GETFL);
+                        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+                    }
+                };
+                if !ok {
+                    return None;
+                }
+            }
+            Some(Self { read, write })
+        }
+    }
+
+    fn signal(&self) {
+        use std::os::fd::AsRawFd as _;
+
+        let byte: u8 = 1;
+        // SAFETY: Writing a single byte to a non-blocking owned pipe fd; EAGAIN is harmless.
+        unsafe {
+            let _ = libc::write(
+                self.write.as_raw_fd(),
+                (&raw const byte).cast::<libc::c_void>(),
+                1,
+            );
+        }
+    }
+
+    /// Drains any unread wakeup bytes from a non-blocking pipe so a spurious
+    /// write cannot cause a tight `poll` spin while uncancelled.
+    fn drain(&self) {
+        use std::os::fd::AsRawFd as _;
+
+        let mut buf = [0u8; 64];
+        for _ in 0..16 {
+            // SAFETY: Reading into valid stack buffer from non-blocking owned pipe fd.
+            let n = unsafe {
+                libc::read(
+                    self.read.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    fn read_fd(&self) -> libc::c_int {
+        use std::os::fd::AsRawFd as _;
+        self.read.as_raw_fd()
+    }
+}
+
+#[cfg(all(test, unix))]
+std::thread_local! {
+    static TEST_DROP_KILL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(unix)]
+fn kill_unix_process_group(pid: libc::pid_t) {
+    if pid > 0 {
+        #[cfg(test)]
+        TEST_DROP_KILL_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+        // SAFETY: The child was spawned via `setsid()` and is un-reaped (`WNOWAIT`)
+        // while registered, so `-pid` targets exclusively this child's process group.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+type PipeDoneWaiter = std::sync::Arc<(std::sync::Mutex<u8>, std::sync::Condvar)>;
+
+struct CancellationState {
+    lifecycle: TaskLifecycle,
+    cancelled: bool,
+    next_child_id: u64,
+    active_children: Vec<(u64, ActiveChild)>,
+    #[cfg(not(unix))]
+    pipe_waiters: Vec<(u64, PipeDoneWaiter)>,
+}
+
+/// Cooperative cancellation handle shared between async install tasks and
+/// blocking `swift`/`xcodebuild` child processes so dropping an outer async
+/// future terminates the child process tree before manifest rollback runs.
+pub(crate) struct ProcessCancellation {
+    state: std::sync::Mutex<CancellationState>,
+    cv: std::sync::Condvar,
+    #[cfg(unix)]
+    wakeup_pipe: std::sync::OnceLock<Option<CancelWakeupPipe>>,
+}
+
+impl ProcessCancellation {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(CancellationState {
+                lifecycle: TaskLifecycle::Queued,
+                cancelled: false,
+                next_child_id: 1,
+                active_children: Vec::new(),
+                #[cfg(not(unix))]
+                pipe_waiters: Vec::new(),
+            }),
+            cv: std::sync::Condvar::new(),
+            #[cfg(unix)]
+            wakeup_pipe: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Lazily initializes the Unix cancel-wakeup pipe on first pipe drain so
+    /// cancelable tasks that do not spawn a piped child open zero extra fds.
+    /// Callers must call this BEFORE checking `is_cancelled()` so a concurrent
+    /// `cancel_and_wait` sees the initialized pipe under the `state` mutex.
+    #[cfg(unix)]
+    fn ensure_wakeup_pipe(&self) -> Option<&CancelWakeupPipe> {
+        self.wakeup_pipe.get_or_init(CancelWakeupPipe::new).as_ref()
+    }
+
+    /// Waits up to `timeout` on the cancellation condvar, returning `true`
+    /// immediately when cancellation is signalled.
+    pub(crate) fn wait_cancelled_for(&self, timeout: std::time::Duration) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.cancelled {
+            return true;
+        }
+        let (next_state, _) = self
+            .cv
+            .wait_timeout(state, timeout)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        next_state.cancelled
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn active_child_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active_children
+            .len()
+    }
+
+    #[cfg(not(unix))]
+    fn register_pipe_waiter(&self, waiter: PipeDoneWaiter) -> Option<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.cancelled {
+            return None;
+        }
+        let id = state.next_child_id;
+        state.next_child_id = state.next_child_id.wrapping_add(1).max(1);
+        state.pipe_waiters.push((id, waiter));
+        Some(id)
+    }
+
+    #[cfg(not(unix))]
+    fn unregister_pipe_waiter(&self, id: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.pipe_waiters.retain(|(entry_id, _)| *entry_id != id);
+    }
+
+    #[inline]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cancelled
+    }
+
+    /// Marks the blocking worker as started. Returns `false` if the task was
+    /// already cancelled while queued, allowing the worker to exit immediately
+    /// without spawning subprocesses or mutating project files.
+    pub(crate) fn try_start(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.cancelled || state.lifecycle == TaskLifecycle::CancelledBeforeStart {
+            state.lifecycle = TaskLifecycle::Finished;
+            self.cv.notify_all();
+            return false;
+        }
+        state.lifecycle = TaskLifecycle::Running;
+        true
+    }
+
+    pub(crate) fn mark_finished(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active_children.clear();
+        state.lifecycle = TaskLifecycle::Finished;
+        self.cv.notify_all();
+    }
+
+    fn register_child(&self, child: ActiveChild) -> Result<u64, ActiveChild> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.cancelled {
+            return Err(child);
+        }
+        let id = state.next_child_id;
+        state.next_child_id = state.next_child_id.wrapping_add(1).max(1);
+        state.active_children.push((id, child));
+        Ok(id)
+    }
+
+    fn unregister_child(&self, id: u64) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .active_children
+            .retain(|(entry_id, _)| *entry_id != id);
+        state.cancelled
+    }
+
+    fn kill_registered_child_now(&self, id: u64) {
+        #[cfg(windows)]
+        let mut windows_job = None;
+        {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, active)) = state
+                .active_children
+                .iter()
+                .find(|(entry_id, _)| *entry_id == id)
+            {
+                match active {
+                    #[cfg(unix)]
+                    ActiveChild::UnixProcessGroup(pid) => {
+                        kill_unix_process_group(*pid);
+                    }
+                    #[cfg(windows)]
+                    ActiveChild::WindowsJob(job) => {
+                        windows_job = Some(std::sync::Arc::clone(job));
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        if let Some(job) = windows_job {
+            let _ = job.end(std::time::Duration::from_millis(500));
+        }
+    }
+
+    /// Signals cancellation to any running worker and its child process tree,
+    /// returning `true` when the worker confirmed completion before the wait
+    /// limit expired and `false` if waiting timed out.
+    pub(crate) fn cancel_and_wait(&self) -> bool {
+        self.cancel_and_wait_within(std::time::Duration::from_secs(3))
+    }
+
+    pub(crate) fn cancel_and_wait_within(&self, wait_limit: std::time::Duration) -> bool {
+        #[cfg(windows)]
+        let mut windows_jobs = Vec::new();
+        #[cfg(not(unix))]
+        let mut pipe_waiters = Vec::new();
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.cancelled = true;
+            #[cfg(unix)]
+            if let Some(pipe) = self.wakeup_pipe.get().and_then(Option::as_ref) {
+                pipe.signal();
+            }
+            #[cfg(not(unix))]
+            {
+                pipe_waiters.extend(
+                    state
+                        .pipe_waiters
+                        .iter()
+                        .map(|(_, waiter)| std::sync::Arc::clone(waiter)),
+                );
+            }
+            match state.lifecycle {
+                TaskLifecycle::Queued => {
+                    // Worker has not started yet; mark cancelled so it exits
+                    // immediately when scheduled (or dropped unrun) without
+                    // blocking the cancelling thread on a saturated pool.
+                    state.lifecycle = TaskLifecycle::CancelledBeforeStart;
+                    self.cv.notify_all();
+                    return true;
+                }
+                TaskLifecycle::CancelledBeforeStart | TaskLifecycle::Finished => {
+                    return true;
+                }
+                TaskLifecycle::Running => {
+                    for (_, active) in &state.active_children {
+                        match active {
+                            #[cfg(unix)]
+                            ActiveChild::UnixProcessGroup(pid) => {
+                                kill_unix_process_group(*pid);
+                            }
+                            #[cfg(windows)]
+                            ActiveChild::WindowsJob(job) => {
+                                windows_jobs.push(std::sync::Arc::clone(job));
+                            }
+                        }
+                    }
+                    self.cv.notify_all();
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        for waiter in pipe_waiters {
+            let (lock, cv) = &*waiter;
+            let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            cv.notify_all();
+        }
+
+        #[cfg(windows)]
+        for job in windows_jobs {
+            let _ = job.end(std::time::Duration::from_millis(500));
+        }
+
+        let deadline = std::time::Instant::now() + wait_limit;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.lifecycle != TaskLifecycle::Finished {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (next_state, wait_result) = self
+                .cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next_state;
+            if wait_result.timed_out() {
+                break;
+            }
+        }
+        state.lifecycle == TaskLifecycle::Finished
+    }
+}
+
+struct SpawnedCancelableChild<'a> {
+    child: std::process::Child,
+    cancel: Option<&'a ProcessCancellation>,
+    registration_id: Option<u64>,
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
+    /// Set when `waitid` fails with `ECHILD` (e.g., inherited `SIGCHLD = SIG_IGN`),
+    /// meaning the kernel may already have auto-reaped the child and recycled its
+    /// PID; `Drop` must unregister without signalling the stale PID.
+    may_be_reaped: bool,
+    #[cfg(windows)]
+    windows_job: Option<std::sync::Arc<lpm_common::process_job::ProcessJob>>,
+}
+
+impl SpawnedCancelableChild<'_> {
+    fn kill_group_or_child_now(&mut self) {
+        if self.may_be_reaped {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            kill_unix_process_group(pgid);
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.windows_job {
+            let _ = job.end(std::time::Duration::from_millis(500));
+            return;
+        }
+        #[cfg(all(test, unix))]
+        TEST_DROP_KILL_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+        let _ = self.child.kill();
+    }
+}
+
+impl Drop for SpawnedCancelableChild<'_> {
+    fn drop(&mut self) {
+        let reg_id = self.registration_id.take();
+        if self.may_be_reaped {
+            if let (Some(cancel), Some(reg_id)) = (self.cancel, reg_id) {
+                cancel.unregister_child(reg_id);
+            }
+            return;
+        }
+        // Kill the whole process group / job BEFORE unregistering and reaping so
+        // same-group descendants never survive poll/read/panic error paths.
+        if reg_id.is_some() {
+            self.kill_group_or_child_now();
+            if let (Some(cancel), Some(reg_id)) = (self.cancel, reg_id) {
+                cancel.unregister_child(reg_id);
+            }
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn spawn_cancelable_command<'a>(
     mut command: std::process::Command,
+    cancel: Option<&'a ProcessCancellation>,
     display_name: &str,
-) -> Result<BoundedOutput, LpmError> {
-    command
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+) -> Result<SpawnedCancelableChild<'a>, LpmError> {
+    if cancel.is_some_and(ProcessCancellation::is_cancelled) {
+        return Err(LpmError::Registry(format!("{display_name} was cancelled")));
+    }
+
+    #[cfg(unix)]
+    if cancel.is_some() {
+        use std::os::unix::process::CommandExt as _;
+        // Detach from the controlling terminal with `setsid` and close stdin
+        // so backgrounded children get immediate `ENXIO`/`EOF` on `/dev/tty`
+        // or stdin instead of stopping on `SIGTTIN`/`SIGTTOU`, while still
+        // establishing a dedicated process group (`pgid == child.pid`).
+        command.stdin(std::process::Stdio::null());
+        // SAFETY: `setsid()` is POSIX async-signal-safe and has no Rust
+        // invariants to uphold between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    let windows_job = if cancel.is_some() {
+        use std::os::windows::process::CommandExt as _;
+        let job = lpm_common::process_job::ProcessJob::new().map_err(|error| {
+            LpmError::Registry(format!(
+                "failed to create Windows Job for {display_name}: {error}"
+            ))
+        })?;
+        command
+            .stdin(std::process::Stdio::null())
+            .creation_flags(lpm_common::process_job::SUSPENDED);
+        Some(std::sync::Arc::new(job))
+    } else {
+        None
+    };
+
     let mut child = command
         .spawn()
         .map_err(|error| LpmError::Registry(format!("failed to run {display_name}: {error}")))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| LpmError::Registry(format!("failed to capture {display_name} stdout")))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| LpmError::Registry(format!("failed to capture {display_name} stderr")))?;
-    let stdout_reader =
-        std::thread::spawn(move || read_bounded_pipe(stdout, SWIFT_PROCESS_OUTPUT_LIMIT));
-    let stderr_reader =
-        std::thread::spawn(move || read_bounded_pipe(stderr, SWIFT_PROCESS_OUTPUT_LIMIT));
-    let status = child.wait().map_err(|error| {
-        LpmError::Registry(format!("failed to wait for {display_name}: {error}"))
-    })?;
-    let (stdout, stdout_exceeded) = stdout_reader
-        .join()
-        .map_err(|_| LpmError::Registry(format!("{display_name} stdout reader panicked")))?
-        .map_err(|error| {
-            LpmError::Registry(format!("failed to read {display_name} stdout: {error}"))
-        })?;
-    let (stderr, stderr_exceeded) = stderr_reader
-        .join()
-        .map_err(|_| LpmError::Registry(format!("{display_name} stderr reader panicked")))?
-        .map_err(|error| {
-            LpmError::Registry(format!("failed to read {display_name} stderr: {error}"))
-        })?;
-    if stdout_exceeded || stderr_exceeded {
+
+    #[cfg(windows)]
+    if let Some(job) = &windows_job
+        && let Err(error) = job
+            .assign(&child)
+            .and_then(|()| lpm_common::process_job::resume(&child))
+    {
+        let _ = job.end(std::time::Duration::from_millis(500));
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(LpmError::Registry(format!(
-            "{display_name} output exceeded the {} byte limit",
-            SWIFT_PROCESS_OUTPUT_LIMIT
+            "failed to attach {display_name} to Windows Job: {error}"
         )));
     }
-    Ok(BoundedOutput {
-        status,
-        stdout,
-        stderr,
+
+    #[cfg(unix)]
+    let mut pgid: Option<libc::pid_t> = None;
+    let registration_id = if let Some(cancel) = cancel {
+        #[cfg(unix)]
+        let active = {
+            let pid = libc::pid_t::try_from(child.id()).map_err(|_| {
+                let _ = child.kill();
+                let _ = child.wait();
+                LpmError::Registry(format!("invalid process ID for {display_name}"))
+            })?;
+            pgid = Some(pid);
+            ActiveChild::UnixProcessGroup(pid)
+        };
+        #[cfg(windows)]
+        let active = ActiveChild::WindowsJob(std::sync::Arc::clone(
+            windows_job
+                .as_ref()
+                .expect("windows job created when cancel is Some"),
+        ));
+        match cancel.register_child(active) {
+            Ok(id) => Some(id),
+            Err(active) => {
+                match active {
+                    #[cfg(unix)]
+                    ActiveChild::UnixProcessGroup(pid) => {
+                        kill_unix_process_group(pid);
+                    }
+                    #[cfg(windows)]
+                    ActiveChild::WindowsJob(job) => {
+                        let _ = job.end(std::time::Duration::from_millis(500));
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(LpmError::Registry(format!("{display_name} was cancelled")));
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(SpawnedCancelableChild {
+        child,
+        cancel,
+        registration_id,
+        #[cfg(unix)]
+        pgid,
+        may_be_reaped: false,
+        #[cfg(windows)]
+        windows_job,
     })
+}
+
+/// Blocks until `child` exits without polling. On Unix with cancellation,
+/// waits with `WNOWAIT` so the zombie stays un-reaped (preserving exclusive
+/// ownership of its process group ID) until pipes drain and the caller reaps.
+fn wait_child_until_exited_unreaped(
+    spawned: &mut SpawnedCancelableChild<'_>,
+    cancel: Option<&ProcessCancellation>,
+    display_name: &str,
+) -> Result<Option<std::process::ExitStatus>, LpmError> {
+    #[cfg(unix)]
+    if cancel.is_some() {
+        let pid = spawned.child.id() as libc::id_t;
+        loop {
+            // SAFETY: Zeroed `siginfo_t` is valid output storage for `waitid`.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `pid` is our un-reaped direct child; `WNOWAIT` leaves
+            // the zombie intact until `child.wait()` reaps it.
+            let rc =
+                unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            if rc == 0 {
+                return Ok(None);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                spawned.may_be_reaped = true;
+            }
+            return Err(LpmError::Registry(format!(
+                "failed to wait for {display_name}: {err}"
+            )));
+        }
+    }
+    let _ = cancel;
+    spawned
+        .child
+        .wait()
+        .map(Some)
+        .map_err(|error| LpmError::Registry(format!("failed to wait for {display_name}: {error}")))
+}
+
+fn reap_spawned_child(
+    spawned: &mut SpawnedCancelableChild,
+    cancel: Option<&ProcessCancellation>,
+    already_reaped: Option<std::process::ExitStatus>,
+    display_name: &str,
+) -> Result<std::process::ExitStatus, LpmError> {
+    let was_cancelled =
+        if let (Some(cancel), Some(reg_id)) = (cancel, spawned.registration_id.take()) {
+            if cancel.is_cancelled() {
+                // Mop up any same-group descendants before unregistering and reaping.
+                cancel.kill_registered_child_now(reg_id);
+            }
+            cancel.unregister_child(reg_id)
+        } else {
+            cancel.is_some_and(ProcessCancellation::is_cancelled)
+        };
+    let status = match already_reaped {
+        Some(status) => Ok(status),
+        None => spawned.child.wait().map_err(|error| {
+            LpmError::Registry(format!("failed to wait for {display_name}: {error}"))
+        }),
+    };
+    if was_cancelled {
+        return Err(LpmError::Registry(format!("{display_name} was cancelled")));
+    }
+    status
+}
+
+pub(crate) fn run_bounded_swift_output(
+    command: std::process::Command,
+    display_name: &str,
+) -> Result<BoundedOutput, LpmError> {
+    run_bounded_swift_output_cancelable(command, display_name, None)
+}
+
+#[cfg(unix)]
+fn set_fd_nonblocking(fd: libc::c_int) {
+    // SAFETY: Setting `O_NONBLOCK` on an owned pipe descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipeDrainOutcome {
+    Eof,
+    LimitExceeded,
+    PassBudgetReached,
+}
+
+#[cfg(unix)]
+const PIPE_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Reads at most one bounded 64 KiB chunk from a non-blocking pipe so the
+/// caller's `poll` loop fairly services both stdout and stderr and checks
+/// cancellation / deadlines promptly, and returns `LimitExceeded` immediately
+/// on the first overflow byte without growing `buf` past `limit`.
+#[cfg(unix)]
+fn drain_nonblocking_pipe_once<R: std::io::Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<PipeDrainOutcome> {
+    let mut chunk = [0u8; PIPE_READ_CHUNK_BYTES];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(PipeDrainOutcome::Eof),
+            Ok(n) => {
+                let remaining = limit.saturating_sub(buf.len());
+                if n <= remaining {
+                    buf.extend_from_slice(&chunk[..n]);
+                    return Ok(PipeDrainOutcome::PassBudgetReached);
+                }
+                buf.extend_from_slice(&chunk[..remaining]);
+                return Ok(PipeDrainOutcome::LimitExceeded);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Ok(PipeDrainOutcome::PassBudgetReached);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn drain_pipes_unix(
+    spawned: &mut SpawnedCancelableChild<'_>,
+    mut stdout: Option<std::process::ChildStdout>,
+    mut stderr: Option<std::process::ChildStderr>,
+    cancel: Option<&ProcessCancellation>,
+    display_name: &str,
+    grace: std::time::Duration,
+) -> Result<(Vec<u8>, Vec<u8>, bool, bool), LpmError> {
+    use std::os::fd::AsRawFd as _;
+
+    if let Some(ref pipe) = stdout {
+        set_fd_nonblocking(pipe.as_raw_fd());
+    }
+    if let Some(ref pipe) = stderr {
+        set_fd_nonblocking(pipe.as_raw_fd());
+    }
+
+    // Initialize the wakeup pipe BEFORE checking `cancel.is_cancelled()` so a
+    // concurrent `cancel_and_wait` is guaranteed to observe it under the mutex.
+    let wakeup_pipe = cancel.and_then(ProcessCancellation::ensure_wakeup_pipe);
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut stdout_exceeded = false;
+    let mut stderr_exceeded = false;
+    let mut cancel_deadline: Option<std::time::Instant> = None;
+
+    while stdout.is_some() || stderr.is_some() {
+        if let Some(cancel) = cancel
+            && cancel.is_cancelled()
+        {
+            if cancel_deadline.is_none() {
+                if let Some(reg_id) = spawned.registration_id {
+                    cancel.kill_registered_child_now(reg_id);
+                }
+                cancel_deadline = Some(std::time::Instant::now() + grace);
+            }
+            if let Some(deadline) = cancel_deadline
+                && std::time::Instant::now() >= deadline
+            {
+                // Close both pipe read ends immediately so even a `setsid`-escaped
+                // descendant cannot keep descriptors, threads, or buffers alive.
+                drop(stdout.take());
+                drop(stderr.take());
+                break;
+            }
+        }
+
+        let mut pfds = [libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; 3];
+        let mut nfds = 0usize;
+        let mut stdout_idx = None;
+        let mut stderr_idx = None;
+        let mut wakeup_idx = None;
+        if let Some(ref pipe) = stdout {
+            stdout_idx = Some(nfds);
+            pfds[nfds] = libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+        if let Some(ref pipe) = stderr {
+            stderr_idx = Some(nfds);
+            pfds[nfds] = libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+        if cancel_deadline.is_none()
+            && let Some(wakeup) = wakeup_pipe
+        {
+            wakeup_idx = Some(nfds);
+            pfds[nfds] = libc::pollfd {
+                fd: wakeup.read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+
+        let timeout_ms: libc::c_int = match cancel_deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                remaining.as_millis().min(libc::c_int::MAX as u128) as libc::c_int
+            }
+            None => {
+                if cancel.is_none() || wakeup_pipe.is_some() {
+                    -1
+                } else {
+                    25
+                }
+            }
+        };
+
+        // SAFETY: `pfds` points to `nfds` initialized `pollfd` entries.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(LpmError::Registry(format!(
+                "failed to poll {display_name} output pipes: {err}"
+            )));
+        }
+
+        if let Some(idx) = wakeup_idx
+            && pfds[idx].revents != 0
+            && !cancel.is_some_and(ProcessCancellation::is_cancelled)
+            && let Some(wakeup) = wakeup_pipe
+        {
+            // Drain any spurious bytes on the wakeup fd so it cannot busy-spin.
+            wakeup.drain();
+        }
+
+        if let Some(idx) = stdout_idx
+            && pfds[idx].revents != 0
+            && let Some(ref mut pipe) = stdout
+        {
+            match drain_nonblocking_pipe_once(pipe, &mut stdout_buf, SWIFT_PROCESS_OUTPUT_LIMIT) {
+                Ok(PipeDrainOutcome::Eof) => {
+                    stdout = None;
+                }
+                Ok(PipeDrainOutcome::PassBudgetReached) => {}
+                Ok(PipeDrainOutcome::LimitExceeded) => {
+                    stdout_exceeded = true;
+                    spawned.kill_group_or_child_now();
+                    drop(stdout.take());
+                    drop(stderr.take());
+                    break;
+                }
+                Err(error) => {
+                    return Err(LpmError::Registry(format!(
+                        "failed to read {display_name} stdout: {error}"
+                    )));
+                }
+            }
+        }
+        if let Some(idx) = stderr_idx
+            && pfds[idx].revents != 0
+            && let Some(ref mut pipe) = stderr
+        {
+            match drain_nonblocking_pipe_once(pipe, &mut stderr_buf, SWIFT_PROCESS_OUTPUT_LIMIT) {
+                Ok(PipeDrainOutcome::Eof) => {
+                    stderr = None;
+                }
+                Ok(PipeDrainOutcome::PassBudgetReached) => {}
+                Ok(PipeDrainOutcome::LimitExceeded) => {
+                    stderr_exceeded = true;
+                    spawned.kill_group_or_child_now();
+                    drop(stdout.take());
+                    drop(stderr.take());
+                    break;
+                }
+                Err(error) => {
+                    return Err(LpmError::Registry(format!(
+                        "failed to read {display_name} stderr: {error}"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok((stdout_buf, stderr_buf, stdout_exceeded, stderr_exceeded))
+}
+
+pub(crate) fn run_bounded_swift_output_cancelable(
+    mut command: std::process::Command,
+    display_name: &str,
+    cancel: Option<&ProcessCancellation>,
+) -> Result<BoundedOutput, LpmError> {
+    const CANCEL_PIPE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
+
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut spawned = spawn_cancelable_command(command, cancel, display_name)?;
+    let stdout =
+        spawned.child.stdout.take().ok_or_else(|| {
+            LpmError::Registry(format!("failed to capture {display_name} stdout"))
+        })?;
+    let stderr =
+        spawned.child.stderr.take().ok_or_else(|| {
+            LpmError::Registry(format!("failed to capture {display_name} stderr"))
+        })?;
+
+    #[cfg(unix)]
+    {
+        let (stdout_buf, stderr_buf, stdout_exceeded, stderr_exceeded) = drain_pipes_unix(
+            &mut spawned,
+            Some(stdout),
+            Some(stderr),
+            cancel,
+            display_name,
+            CANCEL_PIPE_DRAIN_GRACE,
+        )?;
+        let already_reaped = if cancel.is_some_and(ProcessCancellation::is_cancelled) {
+            None
+        } else {
+            wait_child_until_exited_unreaped(&mut spawned, cancel, display_name)?
+        };
+        let status = reap_spawned_child(&mut spawned, cancel, already_reaped, display_name)?;
+        if stdout_exceeded || stderr_exceeded {
+            return Err(LpmError::Registry(format!(
+                "{display_name} output exceeded the {} byte limit",
+                SWIFT_PROCESS_OUTPUT_LIMIT
+            )));
+        }
+        Ok(BoundedOutput {
+            status,
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+        })
+    }
+
+    #[cfg(not(unix))]
+    {
+        let Some(cancel) = cancel else {
+            let stdout_reader =
+                std::thread::spawn(move || read_bounded_pipe(stdout, SWIFT_PROCESS_OUTPUT_LIMIT));
+            let stderr_reader =
+                std::thread::spawn(move || read_bounded_pipe(stderr, SWIFT_PROCESS_OUTPUT_LIMIT));
+            let status = spawned.child.wait().map_err(|error| {
+                LpmError::Registry(format!("failed to wait for {display_name}: {error}"))
+            })?;
+            let (stdout, stdout_exceeded) = stdout_reader
+                .join()
+                .map_err(|_| LpmError::Registry(format!("{display_name} stdout reader panicked")))?
+                .map_err(|error| {
+                    LpmError::Registry(format!("failed to read {display_name} stdout: {error}"))
+                })?;
+            let (stderr, stderr_exceeded) = stderr_reader
+                .join()
+                .map_err(|_| LpmError::Registry(format!("{display_name} stderr reader panicked")))?
+                .map_err(|error| {
+                    LpmError::Registry(format!("failed to read {display_name} stderr: {error}"))
+                })?;
+            if stdout_exceeded || stderr_exceeded {
+                return Err(LpmError::Registry(format!(
+                    "{display_name} output exceeded the {} byte limit",
+                    SWIFT_PROCESS_OUTPUT_LIMIT
+                )));
+            }
+            return Ok(BoundedOutput {
+                status,
+                stdout,
+                stderr,
+            });
+        };
+        type PipeSlot = std::sync::Arc<std::sync::Mutex<Option<std::io::Result<(Vec<u8>, bool)>>>>;
+        let stdout_slot: PipeSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stderr_slot: PipeSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let pipes_done =
+            std::sync::Arc::new((std::sync::Mutex::new(0u8), std::sync::Condvar::new()));
+
+        let stdout_out = std::sync::Arc::clone(&stdout_slot);
+        let stderr_out = std::sync::Arc::clone(&stderr_slot);
+        let done_pair_out = std::sync::Arc::clone(&pipes_done);
+        let done_pair_err = std::sync::Arc::clone(&pipes_done);
+
+        let _stdout_reader = std::thread::spawn(move || {
+            let res = read_bounded_pipe(stdout, SWIFT_PROCESS_OUTPUT_LIMIT);
+            *stdout_out
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(res);
+            let (lock, cv) = &*done_pair_out;
+            let mut count = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *count += 1;
+            cv.notify_all();
+        });
+        let _stderr_reader = std::thread::spawn(move || {
+            let res = read_bounded_pipe(stderr, SWIFT_PROCESS_OUTPUT_LIMIT);
+            *stderr_out
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(res);
+            let (lock, cv) = &*done_pair_err;
+            let mut count = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *count += 1;
+            cv.notify_all();
+        });
+
+        let already_reaped =
+            wait_child_until_exited_unreaped(&mut spawned, Some(cancel), display_name)?;
+
+        let waiter_id = cancel.register_pipe_waiter(std::sync::Arc::clone(&pipes_done));
+        let (done_lock, done_cv) = &*pipes_done;
+        let mut cancel_deadline: Option<std::time::Instant> = None;
+        loop {
+            let guard = done_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *guard >= 2 {
+                break;
+            }
+            if cancel.is_cancelled() {
+                drop(guard);
+                if let Some(reg_id) = spawned.registration_id {
+                    cancel.kill_registered_child_now(reg_id);
+                }
+                let deadline = *cancel_deadline
+                    .get_or_insert_with(|| std::time::Instant::now() + CANCEL_PIPE_DRAIN_GRACE);
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    break;
+                };
+                let guard = done_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *guard < 2 {
+                    let _ = done_cv.wait_timeout(guard, remaining);
+                }
+            } else {
+                drop(done_cv.wait(guard));
+            }
+        }
+        if let Some(id) = waiter_id {
+            cancel.unregister_pipe_waiter(id);
+        }
+
+        let status = reap_spawned_child(&mut spawned, Some(cancel), already_reaped, display_name)?;
+
+        let (stdout, stdout_exceeded) = stdout_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .ok_or_else(|| {
+                LpmError::Registry(format!("{display_name} stdout reader did not finish"))
+            })?
+            .map_err(|error| {
+                LpmError::Registry(format!("failed to read {display_name} stdout: {error}"))
+            })?;
+        let (stderr, stderr_exceeded) = stderr_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .ok_or_else(|| {
+                LpmError::Registry(format!("{display_name} stderr reader did not finish"))
+            })?
+            .map_err(|error| {
+                LpmError::Registry(format!("failed to read {display_name} stderr: {error}"))
+            })?;
+        if stdout_exceeded || stderr_exceeded {
+            return Err(LpmError::Registry(format!(
+                "{display_name} output exceeded the {} byte limit",
+                SWIFT_PROCESS_OUTPUT_LIMIT
+            )));
+        }
+        Ok(BoundedOutput {
+            status,
+            stdout,
+            stderr,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -607,6 +1641,7 @@ fn find_direct_argument_label(
     None
 }
 
+#[cfg(test)]
 fn find_package_argument_array(content: &str, label: &str) -> Option<ArgumentArray> {
     let (open, close) = find_package_call(content)?;
     find_direct_argument_array(content, open, close, label)
@@ -740,6 +1775,7 @@ fn direct_calls_in_array(content: &str, array: ArgumentArray) -> Vec<CallSpan> {
     calls
 }
 
+#[cfg(test)]
 fn target_call(content: &str, target_name: &str) -> Option<CallSpan> {
     let targets = find_package_argument_array(content, "targets")?;
     direct_calls_in_array(content, targets)
@@ -748,14 +1784,6 @@ fn target_call(content: &str, target_name: &str) -> Option<CallSpan> {
             find_direct_string_argument(content, call.open, call.close, "name").as_deref()
                 == Some(target_name)
         })
-}
-
-fn replacement(content: &str, start: usize, end: usize, value: &str) -> String {
-    let mut updated = String::with_capacity(content.len() - (end - start) + value.len());
-    updated.push_str(&content[..start]);
-    updated.push_str(value);
-    updated.push_str(&content[end..]);
-    updated
 }
 
 fn call_removal_span(content: &str, array: ArgumentArray, call: CallSpan) -> (usize, usize) {
@@ -818,11 +1846,118 @@ fn add_registry_dependency(
     .map(|mut edits| edits.remove(0))
 }
 
+fn apply_byte_edits(content: &str, mut edits: Vec<(std::ops::Range<usize>, String)>) -> String {
+    edits.sort_by_key(|(range, _)| (range.start, range.end));
+    let mut result = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    for (range, replacement) in edits {
+        debug_assert!(range.start >= cursor, "overlapping manifest edits");
+        result.push_str(&content[cursor..range.start]);
+        result.push_str(&replacement);
+        cursor = range.end;
+    }
+    result.push_str(&content[cursor..]);
+    result
+}
+
+fn last_code_token_end(content: &str, start: usize, end: usize) -> Option<(usize, u8)> {
+    let bytes = content.as_bytes();
+    let mut index = start;
+    let mut last: Option<(usize, u8)> = None;
+    while index < end {
+        let b = bytes[index];
+        if b == b'/' && matches!(bytes.get(index + 1), Some(b'/' | b'*')) {
+            index = skip_non_code(bytes, index).min(end);
+        } else if b == b'"' {
+            let next = skip_non_code(bytes, index).min(end);
+            last = Some((next, bytes[next - 1]));
+            index = next;
+        } else {
+            let ch = content[index..end].chars().next()?;
+            let next = index + ch.len_utf8();
+            if !ch.is_whitespace() {
+                last = Some((next, bytes[next - 1]));
+            }
+            index = next;
+        }
+    }
+    last
+}
+
+fn plan_array_entries_insert(
+    content: &str,
+    bracket_start: usize,
+    close_pos: usize,
+    entries: &[String],
+) -> (std::ops::Range<usize>, String) {
+    let indent = detect_indent(content, bracket_start, close_pos);
+    let inner = content[bracket_start + 1..close_pos].trim();
+    if inner.is_empty() {
+        let close_indent = get_line_indent(content, bracket_start);
+        let mut insert = String::new();
+        insert.push('\n');
+        for entry in entries {
+            insert.push_str(&indent);
+            insert.push_str(entry);
+            insert.push_str(",\n");
+        }
+        insert.push_str(&close_indent);
+        return (bracket_start + 1..close_pos, insert);
+    }
+
+    let close_line_start = content[..close_pos].rfind('\n').map_or(0, |i| i + 1);
+    let close_on_own_line = content[close_line_start..close_pos].trim().is_empty();
+    let close_line_start = if close_on_own_line {
+        close_line_start
+    } else {
+        close_pos
+    };
+
+    let last_code = last_code_token_end(content, bracket_start + 1, close_pos);
+    let needs_comma = last_code.is_some_and(|(_, byte)| byte != b',');
+
+    if let Some((last_code_end, _)) = last_code
+        && needs_comma
+        && last_code_end <= close_line_start
+    {
+        let between = &content[last_code_end..close_line_start];
+        let mut insert = String::new();
+        insert.push(',');
+        if between.trim().is_empty() {
+            insert.push('\n');
+        } else {
+            insert.push_str(between);
+            if !between.ends_with('\n') {
+                insert.push('\n');
+            }
+        }
+        for entry in entries {
+            insert.push_str(&indent);
+            insert.push_str(entry);
+            insert.push_str(",\n");
+        }
+        (last_code_end..close_line_start, insert)
+    } else {
+        let mut insert = String::new();
+        if !close_on_own_line {
+            insert.push('\n');
+        }
+        for entry in entries {
+            insert.push_str(&indent);
+            insert.push_str(entry);
+            insert.push_str(",\n");
+        }
+        (close_line_start..close_line_start, insert)
+    }
+}
+
 pub fn reconcile_registry_dependencies(
     manifest_path: &Path,
     target_name: &str,
     dependencies: &[RegistryDependency<'_>],
 ) -> Result<Vec<ManifestEdit>, LpmError> {
+    use std::collections::{HashMap, HashSet};
+
     for dependency in dependencies {
         validate_registry_identity(dependency.se0292_id)?;
         validate_manifest_value(dependency.requirement.version(), "version")?;
@@ -831,66 +1966,184 @@ pub fn reconcile_registry_dependencies(
         }
         validate_manifest_value(dependency.product_name, "product_name")?;
     }
-    let mut content = read_managed_text(manifest_path, "Package.swift")?;
-    let original_content = content.clone();
-    let mut edits = Vec::with_capacity(dependencies.len());
+    let content = read_managed_text(manifest_path, "Package.swift")?;
+    if dependencies.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    for dependency in dependencies {
-        let before_dependency = content.clone();
-        let desired_dependency = dependency.requirement.render(dependency.se0292_id);
-        let existing_dependency =
-            find_package_argument_array(&content, "dependencies").and_then(|array| {
-                direct_calls_in_array(&content, array)
-                    .into_iter()
-                    .find(|call| {
-                        find_direct_string_argument(&content, call.open, call.close, "id")
-                            .as_deref()
-                            == Some(dependency.se0292_id)
-                    })
-            });
-        if let Some(call) = existing_dependency {
-            content =
-                requirement_edit::update_requirement(&content, call, &dependency.requirement)?;
-        } else {
-            content =
-                insert_into_dependencies_array(&content, &desired_dependency, Some("targets:"))?;
+    let (package_open, package_close) = find_package_call(&content)
+        .ok_or_else(|| LpmError::Registry("Could not find Package(...) in Package.swift".into()))?;
+    let deps_array =
+        find_direct_argument_array(&content, package_open, package_close, "dependencies");
+    let mut existing_pkg_calls: HashMap<String, CallSpan> = HashMap::new();
+    if let Some(array) = deps_array {
+        for call in direct_calls_in_array(&content, array) {
+            if let Some(id) = find_direct_string_argument(&content, call.open, call.close, "id") {
+                existing_pkg_calls.entry(id).or_insert(call);
+            }
         }
+    }
 
-        let desired_product = format!(
-            ".product(name: \"{}\", package: \"{}\")",
-            dependency.product_name, dependency.se0292_id
-        );
-        let target = target_call(&content, target_name).ok_or_else(|| {
+    let target = find_direct_argument_array(&content, package_open, package_close, "targets")
+        .and_then(|targets| {
+            direct_calls_in_array(&content, targets)
+                .into_iter()
+                .find(|call| {
+                    find_direct_string_argument(&content, call.open, call.close, "name").as_deref()
+                        == Some(target_name)
+                })
+        })
+        .ok_or_else(|| {
             LpmError::Registry(format!(
                 "Could not find target '{target_name}' in Package.swift"
             ))
         })?;
-        let existing_product =
-            find_direct_argument_array(&content, target.open, target.close, "dependencies")
-                .and_then(|array| {
-                    direct_calls_in_array(&content, array)
-                        .into_iter()
-                        .find(|call| {
-                            find_direct_string_argument(&content, call.open, call.close, "package")
-                                .as_deref()
-                                == Some(dependency.se0292_id)
-                                && find_direct_string_argument(
-                                    &content, call.open, call.close, "name",
-                                )
-                                .as_deref()
-                                    == Some(dependency.product_name)
-                        })
-                });
-        if existing_product.is_none() {
-            content = insert_into_target_deps(&content, target_name, &desired_product)?;
+    let target_deps_array =
+        find_direct_argument_array(&content, target.open, target.close, "dependencies");
+    let mut existing_target_products: HashMap<String, HashSet<String>> = HashMap::new();
+    if let Some(array) = target_deps_array {
+        for call in direct_calls_in_array(&content, array) {
+            if let (Some(pkg), Some(name)) = (
+                find_direct_string_argument(&content, call.open, call.close, "package"),
+                find_direct_string_argument(&content, call.open, call.close, "name"),
+            ) {
+                existing_target_products
+                    .entry(pkg)
+                    .or_default()
+                    .insert(name);
+            }
         }
+    }
+
+    // Track last requested requirement per existing package ID if repeated in one batch.
+    let mut planned_existing_reqs: HashMap<&str, &SwiftRequirement> = HashMap::new();
+    let mut new_pkg_entries: Vec<String> = Vec::new();
+    let mut new_pkg_ids: HashSet<&str> = HashSet::new();
+    let mut new_target_entries: Vec<String> = Vec::new();
+    let mut new_target_products: HashSet<(&str, &str)> = HashSet::new();
+    let mut edits = Vec::with_capacity(dependencies.len());
+
+    // Pre-pass: check if any dependency repeats an existing se0292_id with a different requirement;
+    // when distinct (the common case), single pass computes exact edits.
+    let mut byte_edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for dependency in dependencies {
+        let mut dep_changed = false;
+
+        if let Some(&call) = existing_pkg_calls.get(dependency.se0292_id) {
+            let prev = planned_existing_reqs.insert(dependency.se0292_id, &dependency.requirement);
+            if prev.is_none() {
+                let repls = requirement_edit::requirement_replacements(
+                    &content,
+                    call,
+                    &dependency.requirement,
+                )?;
+                if !repls.is_empty() {
+                    dep_changed = true;
+                    byte_edits.extend(repls);
+                }
+            } else if prev != Some(&dependency.requirement) {
+                // Rare duplicate ID with differing requirements in one batch: fall back to last-wins replacement.
+                let repls = requirement_edit::requirement_replacements(
+                    &content,
+                    call,
+                    &dependency.requirement,
+                )?;
+                byte_edits.retain(|(r, _)| !(r.start >= call.open && r.end <= call.close));
+                if !repls.is_empty() {
+                    dep_changed = true;
+                    byte_edits.extend(repls);
+                }
+            }
+        } else if new_pkg_ids.insert(dependency.se0292_id) {
+            new_pkg_entries.push(dependency.requirement.render(dependency.se0292_id));
+            dep_changed = true;
+        }
+
+        let product_key = (dependency.se0292_id, dependency.product_name);
+        let already_in_target = existing_target_products
+            .get(dependency.se0292_id)
+            .is_some_and(|names| names.contains(dependency.product_name));
+        if !already_in_target && new_target_products.insert(product_key) {
+            new_target_entries.push(format!(
+                ".product(name: \"{}\", package: \"{}\")",
+                dependency.product_name, dependency.se0292_id
+            ));
+            dep_changed = true;
+        }
+
         edits.push(ManifestEdit {
-            already_exists: content == before_dependency,
+            already_exists: !dep_changed,
         });
     }
 
-    if edits.iter().any(|edit| !edit.already_exists) {
-        replace_managed_text(manifest_path, "Package.swift", &original_content, &content)?;
+    if !new_pkg_entries.is_empty() {
+        let pkg_edit = if let Some(array) = deps_array {
+            plan_array_entries_insert(&content, array.open, array.close, &new_pkg_entries)
+        } else if let Some(kw_pos) =
+            find_direct_argument_label(&content, package_open, package_close, "targets")
+        {
+            let kw_indent = get_line_indent(&content, kw_pos);
+            let entry_indent = indent_one_level(&kw_indent);
+            let line_start = content[..kw_pos].rfind('\n').map_or(0, |i| i + 1);
+            let on_own_line = content[line_start..kw_pos].trim().is_empty();
+            let insertion = if on_own_line { line_start } else { kw_pos };
+            let leading_indent = if on_own_line { kw_indent.as_str() } else { "" };
+            let trailing_indent = if on_own_line { "" } else { kw_indent.as_str() };
+            let mut new_deps = format!("{leading_indent}dependencies: [\n");
+            for entry in &new_pkg_entries {
+                new_deps.push_str(&entry_indent);
+                new_deps.push_str(entry);
+                new_deps.push_str(",\n");
+            }
+            new_deps.push_str(&kw_indent);
+            new_deps.push_str("],\n");
+            new_deps.push_str(trailing_indent);
+            (insertion..insertion, new_deps)
+        } else {
+            return Err(LpmError::Registry(
+                "Could not find 'dependencies:' in Package.swift".into(),
+            ));
+        };
+        byte_edits.push(pkg_edit);
+    }
+
+    if !new_target_entries.is_empty() {
+        let target_edit = if let Some(array) = target_deps_array {
+            plan_array_entries_insert(&content, array.open, array.close, &new_target_entries)
+        } else {
+            let target_indent =
+                indent_one_level_from_context(&content, &get_line_indent(&content, target.open));
+            let entry_indent = indent_one_level_from_context(&content, &target_indent);
+            let arguments = content[target.open + 1..target.close].trim_end();
+            let leading_comma = if arguments.is_empty() || arguments.ends_with(',') {
+                ""
+            } else {
+                ","
+            };
+            let mut new_deps = format!("{leading_comma}\n{target_indent}dependencies: [\n");
+            for entry in &new_target_entries {
+                new_deps.push_str(&entry_indent);
+                new_deps.push_str(entry);
+                new_deps.push_str(",\n");
+            }
+            new_deps.push_str(&target_indent);
+            new_deps.push(']');
+            let trailing_whitespace_start = content[..target.close]
+                .rfind(|character: char| !character.is_whitespace())
+                .map_or(target.open + 1, |position| position + 1);
+            (
+                trailing_whitespace_start..trailing_whitespace_start,
+                new_deps,
+            )
+        };
+        byte_edits.push(target_edit);
+    }
+
+    if !byte_edits.is_empty() {
+        let updated = apply_byte_edits(&content, byte_edits);
+        if updated != content {
+            replace_managed_text(manifest_path, "Package.swift", &content, &updated)?;
+        }
     }
     Ok(edits)
 }
@@ -899,73 +2152,107 @@ pub fn remove_registry_dependencies(
     manifest_path: &Path,
     se0292_ids: &[String],
 ) -> Result<Vec<ManifestRemoval>, LpmError> {
-    let mut content = read_managed_text(manifest_path, "Package.swift")?;
-    let original = content.clone();
-    let mut removals = Vec::with_capacity(se0292_ids.len());
+    use std::collections::HashMap;
 
     for se0292_id in se0292_ids {
         validate_registry_identity(se0292_id)?;
-        let mut removal = ManifestRemoval::default();
-        while let Some(array) = find_package_argument_array(&content, "dependencies") {
-            let Some(call) = direct_calls_in_array(&content, array)
-                .into_iter()
-                .find(|call| {
-                    find_direct_string_argument(&content, call.open, call.close, "id").as_deref()
-                        == Some(se0292_id)
-                })
-            else {
-                break;
-            };
-            let (start, end) = call_removal_span(&content, array, call);
-            content = replacement(&content, start, end, "");
-            removal.removed = true;
-        }
+    }
+    let content = read_managed_text(manifest_path, "Package.swift")?;
+    let mut removals: Vec<ManifestRemoval> = (0..se0292_ids.len())
+        .map(|_| ManifestRemoval::default())
+        .collect();
+    if se0292_ids.is_empty() {
+        return Ok(removals);
+    }
 
-        while let Some(targets) = find_package_argument_array(&content, "targets") {
-            let mut matching = None;
-            for target in direct_calls_in_array(&content, targets) {
-                let Some(dependencies) =
-                    find_direct_argument_array(&content, target.open, target.close, "dependencies")
-                else {
-                    continue;
-                };
-                if let Some(product) = direct_calls_in_array(&content, dependencies)
-                    .into_iter()
-                    .find(|call| {
-                        find_direct_string_argument(&content, call.open, call.close, "package")
-                            .as_deref()
-                            == Some(se0292_id)
-                    })
-                {
-                    matching = Some((dependencies, product));
-                    break;
+    let mut id_indices: HashMap<&str, Vec<usize>> = HashMap::with_capacity(se0292_ids.len());
+    for (idx, id) in se0292_ids.iter().enumerate() {
+        id_indices.entry(id.as_str()).or_default().push(idx);
+    }
+
+    let Some((package_open, package_close)) = find_package_call(&content) else {
+        return Ok(removals);
+    };
+
+    let mut removal_spans: Vec<(usize, usize)> = Vec::new();
+    if let Some(array) =
+        find_direct_argument_array(&content, package_open, package_close, "dependencies")
+    {
+        for call in direct_calls_in_array(&content, array) {
+            if let Some(id) = find_direct_string_argument(&content, call.open, call.close, "id")
+                && let Some(indices) = id_indices.get(id.as_str())
+            {
+                removal_spans.push(call_removal_span(&content, array, call));
+                for &idx in indices {
+                    removals[idx].removed = true;
                 }
             }
-            let Some((dependencies, product)) = matching else {
-                break;
-            };
-            if let Some(name) =
-                find_direct_string_argument(&content, product.open, product.close, "name")
-            {
-                removal.product_names.push(name);
-            }
-            let (start, end) = call_removal_span(&content, dependencies, product);
-            content = replacement(&content, start, end, "");
-            removal.removed = true;
         }
-        removal.product_names.sort();
-        removal.product_names.dedup();
-        removals.push(removal);
     }
 
-    if content != original {
-        replace_managed_text(manifest_path, "Package.swift", &original, &content)?;
+    if let Some(targets) =
+        find_direct_argument_array(&content, package_open, package_close, "targets")
+    {
+        for target in direct_calls_in_array(&content, targets) {
+            let Some(dependencies) =
+                find_direct_argument_array(&content, target.open, target.close, "dependencies")
+            else {
+                continue;
+            };
+            for product in direct_calls_in_array(&content, dependencies) {
+                if let Some(pkg) =
+                    find_direct_string_argument(&content, product.open, product.close, "package")
+                    && let Some(indices) = id_indices.get(pkg.as_str())
+                {
+                    let product_name =
+                        find_direct_string_argument(&content, product.open, product.close, "name");
+                    removal_spans.push(call_removal_span(&content, dependencies, product));
+                    for &idx in indices {
+                        removals[idx].removed = true;
+                        if let Some(ref name) = product_name {
+                            removals[idx].product_names.push(name.clone());
+                        }
+                    }
+                }
+            }
+        }
     }
+
+    for removal in &mut removals {
+        removal.product_names.sort();
+        removal.product_names.dedup();
+    }
+
+    if !removal_spans.is_empty() {
+        removal_spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(removal_spans.len());
+        for (start, end) in removal_spans {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        let mut updated = String::with_capacity(content.len());
+        let mut cursor = 0usize;
+        for (start, end) in merged {
+            updated.push_str(&content[cursor..start]);
+            cursor = end;
+        }
+        updated.push_str(&content[cursor..]);
+        if updated != content {
+            replace_managed_text(manifest_path, "Package.swift", &content, &updated)?;
+        }
+    }
+
     Ok(removals)
 }
 
 /// Insert an entry into the top-level `dependencies: [...]` array.
 /// If `before_keyword` is Some, only consider arrays that appear before that keyword.
+#[cfg(test)]
 fn insert_into_dependencies_array(
     content: &str,
     entry: &str,
@@ -1071,6 +2358,7 @@ fn insert_into_dependencies_array(
 }
 
 /// Insert a product entry into a specific target's `dependencies: [...]` array.
+#[cfg(test)]
 fn insert_into_target_deps(
     content: &str,
     target_name: &str,
@@ -1359,18 +2647,39 @@ pub(crate) fn run_swift_resolve_with_force(
     project_dir: &Path,
     force: bool,
 ) -> Result<(), LpmError> {
+    run_swift_resolve_with_force_cancelable(project_dir, force, None)
+}
+
+pub(crate) fn run_swift_resolve_with_force_cancelable(
+    project_dir: &Path,
+    force: bool,
+    cancel: Option<&ProcessCancellation>,
+) -> Result<(), LpmError> {
+    if cancel.is_some_and(ProcessCancellation::is_cancelled) {
+        return Err(LpmError::Registry(
+            "swift package resolve was cancelled".into(),
+        ));
+    }
     if force {
         let mut command = swift_command();
         command.args(["package", "reset"]);
         paths::append_to(&mut command)?;
-        let status = command.current_dir(project_dir).status().map_err(|error| {
-            LpmError::Registry(format!("Failed to reset generated Swift state: {error}"))
-        })?;
+        command.current_dir(project_dir);
+        let mut spawned = spawn_cancelable_command(command, cancel, "swift package reset")?;
+        let already_reaped =
+            wait_child_until_exited_unreaped(&mut spawned, cancel, "swift package reset")?;
+        let status =
+            reap_spawned_child(&mut spawned, cancel, already_reaped, "swift package reset")?;
         if !status.success() {
             return Err(LpmError::Registry(
                 "Swift package reset failed before the forced install".into(),
             ));
         }
+    }
+    if cancel.is_some_and(ProcessCancellation::is_cancelled) {
+        return Err(LpmError::Registry(
+            "swift package resolve was cancelled".into(),
+        ));
     }
     let mut command = swift_command();
     command.args(["package", "resolve"]);
@@ -1378,12 +2687,19 @@ pub(crate) fn run_swift_resolve_with_force(
     if force {
         command.arg("--disable-dependency-cache");
     }
-    let status = command
+    command
         .current_dir(project_dir)
         .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .status()
-        .map_err(|e| LpmError::Registry(format!("failed to run swift package resolve: {e}")))?;
+        .stderr(std::process::Stdio::inherit());
+    let mut spawned = spawn_cancelable_command(command, cancel, "swift package resolve")?;
+    let already_reaped =
+        wait_child_until_exited_unreaped(&mut spawned, cancel, "swift package resolve")?;
+    let status = reap_spawned_child(
+        &mut spawned,
+        cancel,
+        already_reaped,
+        "swift package resolve",
+    )?;
 
     if !status.success() {
         return Err(LpmError::Registry(
@@ -1534,16 +2850,99 @@ pub struct WrapperPackageResult {
 ///
 /// If it doesn't exist yet, scaffolds the directory structure with Package.swift and Exports.swift.
 /// If it already exists, returns the existing manifest path.
+#[cfg(test)]
 pub fn ensure_wrapper_package(project_dir: &Path) -> Result<WrapperPackageResult, LpmError> {
+    ensure_wrapper_package_with_hook(project_dir, None, || {})
+}
+
+pub(crate) fn ensure_wrapper_package_with_hook(
+    project_dir: &Path,
+    cancel: Option<&ProcessCancellation>,
+    before_scaffold_writes: impl FnOnce(),
+) -> Result<WrapperPackageResult, LpmError> {
+    ensure_wrapper_package_with_hooks(project_dir, cancel, before_scaffold_writes, || {})
+}
+
+fn ensure_wrapper_package_with_hooks(
+    project_dir: &Path,
+    cancel: Option<&ProcessCancellation>,
+    before_scaffold_writes: impl FnOnce(),
+    before_manifest_write: impl FnOnce(),
+) -> Result<WrapperPackageResult, LpmError> {
+    // Tracks newly created scaffolding paths so if cancellation arrives after a
+    // pre-write check (including after `cancel_and_wait` times out on a slow
+    // volume), the worker still removes any files/dirs it created on unwind.
+    struct WrapperCancelCleanup {
+        armed: bool,
+        created_files: Vec<PathBuf>,
+        created_dirs: Vec<PathBuf>,
+    }
+    impl WrapperCancelCleanup {
+        fn new() -> Self {
+            Self {
+                armed: true,
+                created_files: Vec::new(),
+                created_dirs: Vec::new(),
+            }
+        }
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+    impl Drop for WrapperCancelCleanup {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            for file in self.created_files.iter().rev() {
+                let _ = std::fs::remove_file(file);
+            }
+            for dir in self.created_dirs.iter().rev() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+
+    let check_cancel = || -> Result<(), LpmError> {
+        if cancel.is_some_and(ProcessCancellation::is_cancelled) {
+            return Err(LpmError::Registry(
+                "Xcode wrapper scaffolding was cancelled".into(),
+            ));
+        }
+        Ok(())
+    };
+    let mut cleanup = WrapperCancelCleanup::new();
+    check_cancel()?;
+    before_scaffold_writes();
+    check_cancel()?;
     let packages_dir = project_dir.join("Packages");
+    let packages_existed = packages_dir.exists();
     ensure_real_directory(&packages_dir, "Swift packages directory")?;
+    if !packages_existed {
+        cleanup.created_dirs.push(packages_dir.clone());
+    }
+    check_cancel()?;
     let pkg_dir = packages_dir.join(LPM_DEPS_PACKAGE_NAME);
+    let pkg_dir_existed = pkg_dir.exists();
     ensure_real_directory(&pkg_dir, "LPMDependencies package directory")?;
+    if !pkg_dir_existed {
+        cleanup.created_dirs.push(pkg_dir.clone());
+    }
     let manifest_path = pkg_dir.join("Package.swift");
     let sources_root = pkg_dir.join("Sources");
+    check_cancel()?;
+    let sources_root_existed = sources_root.exists();
     ensure_real_directory(&sources_root, "LPMDependencies sources directory")?;
+    if !sources_root_existed {
+        cleanup.created_dirs.push(sources_root.clone());
+    }
     let sources_dir = sources_root.join(LPM_DEPS_PACKAGE_NAME);
+    check_cancel()?;
+    let sources_dir_existed = sources_dir.exists();
     ensure_real_directory(&sources_dir, "LPMDependencies module directory")?;
+    if !sources_dir_existed {
+        cleanup.created_dirs.push(sources_dir.clone());
+    }
     let exports_path = sources_dir.join("Exports.swift");
 
     if manifest_path.exists() {
@@ -1551,12 +2950,17 @@ pub fn ensure_wrapper_package(project_dir: &Path) -> Result<WrapperPackageResult
         if exports_path.exists() {
             read_managed_text(&exports_path, "LPMDependencies Exports.swift")?;
         } else {
+            check_cancel()?;
             write_managed_text(
                 &exports_path,
                 "LPMDependencies Exports.swift",
                 LPM_DEPS_EXPORTS_HEADER,
             )?;
+            cleanup.created_files.push(exports_path);
+            check_cancel()?;
         }
+        check_cancel()?;
+        cleanup.disarm();
         return Ok(WrapperPackageResult {
             #[cfg(test)]
             created: false,
@@ -1591,7 +2995,11 @@ let package = Package(
     ]
 )
 "#;
+    check_cancel()?;
+    before_manifest_write();
     write_managed_text(&manifest_path, "LPMDependencies Package.swift", manifest)?;
+    cleanup.created_files.push(manifest_path.clone());
+    check_cancel()?;
 
     // Write Exports.swift — re-exports are added by add_wrapper_dependency()
     write_managed_text(
@@ -1599,6 +3007,9 @@ let package = Package(
         "LPMDependencies Exports.swift",
         LPM_DEPS_EXPORTS_HEADER,
     )?;
+    cleanup.created_files.push(exports_path);
+    check_cancel()?;
+    cleanup.disarm();
 
     Ok(WrapperPackageResult {
         #[cfg(test)]
@@ -1696,14 +3107,15 @@ pub fn reconcile_wrapper_dependencies(
     let original_exports = exports.clone();
     let mut edits =
         reconcile_registry_dependencies(manifest_path, LPM_DEPS_PACKAGE_NAME, dependencies)?;
+    let mut existing_lines: std::collections::HashSet<String> =
+        exports.lines().map(|line| line.trim().to_owned()).collect();
     for (dependency, edit) in dependencies.iter().zip(&mut edits) {
         for module_name in dependency.module_names {
             let import_line = format!(
                 "@_exported import {module_name} // lpm:{}",
                 dependency.se0292_id
             );
-            let already_present = exports.lines().any(|line| line.trim() == import_line);
-            if !already_present {
+            if existing_lines.insert(import_line.clone()) {
                 exports.reserve(import_line.len() + 1);
                 exports.push_str(&import_line);
                 exports.push('\n');
@@ -1726,6 +3138,8 @@ pub fn remove_wrapper_dependencies(
     manifest_path: &Path,
     se0292_ids: &[String],
 ) -> Result<Vec<ManifestRemoval>, LpmError> {
+    use std::collections::HashSet;
+
     let exports_path = manifest_path
         .parent()
         .ok_or_else(|| LpmError::Registry("wrapper manifest has no parent directory".into()))?
@@ -1746,17 +3160,22 @@ pub fn remove_wrapper_dependencies(
     };
     let removals = remove_registry_dependencies(manifest_path, se0292_ids)?;
     if let Some(exports) = exports {
+        let removed_ids: HashSet<&str> = se0292_ids.iter().map(String::as_str).collect();
+        let legacy_products: HashSet<&str> = removals
+            .iter()
+            .flat_map(|removal| removal.product_names.iter().map(String::as_str))
+            .collect();
         let mut updated = String::with_capacity(exports.len());
         for line in exports.lines() {
-            let tagged = se0292_ids
-                .iter()
-                .any(|identity| line.trim_end().ends_with(&format!("// lpm:{identity}")));
-            let legacy = removals.iter().any(|removal| {
-                removal
-                    .product_names
-                    .iter()
-                    .any(|product| line.trim() == format!("@_exported import {product}"))
-            });
+            let tagged = line
+                .trim_end()
+                .rsplit_once("// lpm:")
+                .is_some_and(|(_, id)| removed_ids.contains(id));
+            let legacy = !legacy_products.is_empty()
+                && line
+                    .trim()
+                    .strip_prefix("@_exported import ")
+                    .is_some_and(|product| legacy_products.contains(product));
             if !tagged && !legacy {
                 updated.push_str(line);
                 updated.push('\n');
@@ -3041,9 +4460,824 @@ let package = Package(name: "App", dependencies: [], targets: [.target(name: "Ap
         ]);
 
         let error = run_bounded_swift_output(command, "swift package dump-package")
-            .err()
-            .expect("oversized child output must be rejected");
+            .expect_err("oversized child output must be rejected");
 
         assert!(error.to_string().contains("output exceeded"));
+    }
+
+    #[test]
+    fn batch_reconcile_and_remove_handle_multiple_dependencies_and_inline_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("Package.swift");
+        std::fs::write(
+            &manifest_path,
+            r#"// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_alpha", from: "1.0.0"),
+    ],
+    targets: [
+        .executableTarget(
+            name: "App",
+            dependencies: [.product(name: "Alpha", package: "lpmdev.acme_alpha")]
+        ),
+    ]
+)
+"#,
+        )
+        .unwrap();
+
+        let edits = reconcile_registry_dependencies(
+            &manifest_path,
+            "App",
+            &[
+                RegistryDependency {
+                    se0292_id: "lpmdev.acme_alpha",
+                    requirement: SwiftRequirement::UpToNextMajor("2.0.0".into()),
+                    product_name: "Alpha",
+                    module_names: &[],
+                },
+                RegistryDependency {
+                    se0292_id: "lpmdev.acme_beta",
+                    requirement: SwiftRequirement::Exact("1.2.3".into()),
+                    product_name: "Beta",
+                    module_names: &[],
+                },
+                RegistryDependency {
+                    se0292_id: "lpmdev.acme_gamma",
+                    requirement: SwiftRequirement::UpToNextMinor {
+                        lower: "3.1.0".into(),
+                        upper: "3.2.0".into(),
+                    },
+                    product_name: "Gamma",
+                    module_names: &[],
+                },
+            ],
+        )
+        .unwrap();
+        assert!(edits.iter().all(|edit| !edit.already_exists));
+        let content = std::fs::read_to_string(&manifest_path).unwrap();
+        assert!(content.contains(r#".package(id: "lpmdev.acme_alpha", from: "2.0.0")"#));
+        assert!(content.contains(r#".package(id: "lpmdev.acme_beta", exact: "1.2.3")"#));
+        assert!(content.contains(r#".package(id: "lpmdev.acme_gamma", "3.1.0"..<"3.2.0")"#));
+        assert!(content.contains(r#".product(name: "Beta", package: "lpmdev.acme_beta")"#));
+        assert!(content.contains(r#".product(name: "Gamma", package: "lpmdev.acme_gamma")"#));
+
+        let idempotent = reconcile_registry_dependencies(
+            &manifest_path,
+            "App",
+            &[
+                RegistryDependency {
+                    se0292_id: "lpmdev.acme_alpha",
+                    requirement: SwiftRequirement::UpToNextMajor("2.0.0".into()),
+                    product_name: "Alpha",
+                    module_names: &[],
+                },
+                RegistryDependency {
+                    se0292_id: "lpmdev.acme_beta",
+                    requirement: SwiftRequirement::Exact("1.2.3".into()),
+                    product_name: "Beta",
+                    module_names: &[],
+                },
+            ],
+        )
+        .unwrap();
+        assert!(idempotent.iter().all(|edit| edit.already_exists));
+
+        let removals = remove_registry_dependencies(
+            &manifest_path,
+            &["lpmdev.acme_alpha".into(), "lpmdev.acme_gamma".into()],
+        )
+        .unwrap();
+        assert!(removals[0].removed);
+        assert_eq!(removals[0].product_names, vec!["Alpha"]);
+        assert!(removals[1].removed);
+        assert_eq!(removals[1].product_names, vec!["Gamma"]);
+        let after = std::fs::read_to_string(&manifest_path).unwrap();
+        assert!(!after.contains("lpmdev.acme_alpha"));
+        assert!(!after.contains("lpmdev.acme_gamma"));
+        assert!(after.contains("lpmdev.acme_beta"));
+    }
+
+    #[test]
+    fn reconcile_registry_dependencies_preserves_multibyte_trailing_comments_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("Package.swift");
+        std::fs::write(
+            &manifest_path,
+            r#"// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_alpha", from: "1.0.0") // café
+    ],
+    targets: [
+        .executableTarget(
+            name: "App",
+            dependencies: [
+                .product(name: "Alpha", package: "lpmdev.acme_alpha"), // café
+            ]
+        ),
+    ]
+)
+"#,
+        )
+        .unwrap();
+
+        let edits = reconcile_registry_dependencies(
+            &manifest_path,
+            "App",
+            &[RegistryDependency {
+                se0292_id: "lpmdev.acme_beta",
+                requirement: SwiftRequirement::Exact("2.0.0".into()),
+                product_name: "Beta",
+                module_names: &[],
+            }],
+        )
+        .unwrap();
+        assert_eq!(edits.len(), 1);
+        assert!(!edits[0].already_exists);
+        let content = std::fs::read_to_string(&manifest_path).unwrap();
+        assert!(
+            content.contains(r#".package(id: "lpmdev.acme_alpha", from: "1.0.0"), // café"#),
+            "comma must be inserted before trailing comment, got:\n{content}"
+        );
+        assert!(
+            content.contains(r#".package(id: "lpmdev.acme_beta", exact: "2.0.0"),"#),
+            "new package dependency missing:\n{content}"
+        );
+        assert!(
+            content.contains(r#".product(name: "Alpha", package: "lpmdev.acme_alpha"), // café"#),
+            "existing comma before trailing comment must not be duplicated:\n{content}"
+        );
+        assert!(
+            !content.contains(",, // café"),
+            "duplicate comma inserted before comment:\n{content}"
+        );
+        assert!(
+            content.contains(r#".product(name: "Beta", package: "lpmdev.acme_beta"),"#),
+            "new target product missing:\n{content}"
+        );
+    }
+
+    #[test]
+    fn reconcile_registry_dependencies_handles_vertical_tab_before_closing_bracket() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("Package.swift");
+        std::fs::write(
+            &manifest_path,
+            "// swift-tools-version: 5.9\n\
+             import PackageDescription\n\n\
+             let package = Package(\n\
+                 name: \"App\",\n\
+                 dependencies: [\n\
+                     .package(id: \"lpmdev.acme_alpha\", from: \"1.0.0\")\n\u{000B}],\n\
+                 targets: [\n\
+                     .executableTarget(\n\
+                         name: \"App\",\n\
+                         dependencies: [\n\
+                             .product(name: \"Alpha\", package: \"lpmdev.acme_alpha\")\n\u{000B}]\n\
+                     ),\n\
+                 ]\n\
+             )\n",
+        )
+        .unwrap();
+
+        let edits = reconcile_registry_dependencies(
+            &manifest_path,
+            "App",
+            &[RegistryDependency {
+                se0292_id: "lpmdev.acme_beta",
+                requirement: SwiftRequirement::Exact("2.0.0".into()),
+                product_name: "Beta",
+                module_names: &[],
+            }],
+        )
+        .expect("vertical tab before closing bracket must not panic");
+        assert_eq!(edits.len(), 1);
+        let content = std::fs::read_to_string(&manifest_path).unwrap();
+        assert!(content.contains("lpmdev.acme_beta"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_swift_output_cancelable_returns_promptly_when_descendant_holds_stdout_open() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct CleanupSetsidDescendant {
+            ready: std::path::PathBuf,
+            stop: std::path::PathBuf,
+        }
+        impl Drop for CleanupSetsidDescendant {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.stop, "stop");
+                let Ok(pid_text) = std::fs::read_to_string(&self.ready) else {
+                    return;
+                };
+                let Ok(pid) = pid_text.trim().parse::<libc::pid_t>() else {
+                    return;
+                };
+                if pid <= 0 {
+                    return;
+                }
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < deadline {
+                    // SAFETY: Signal 0 only probes process existence without sending a signal.
+                    if unsafe { libc::kill(pid, 0) } != 0 {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // SAFETY: Fallback cleanup for our own test-spawned setsid descendant.
+                unsafe {
+                    let _ = libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let stop = dir.path().join("stop");
+        let _cleanup = CleanupSetsidDescendant {
+            ready: ready.clone(),
+            stop: stop.clone(),
+        };
+        let cancel = ProcessCancellation::new();
+        let cancel_worker = Arc::clone(&cancel);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        // Direct child spawns a same-pgrp sleeper AND a setsid-detached sleeper
+        // that both inherit stdout, then exits immediately.
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.env("READY", &ready).env("STOP", &stop).args([
+            "-c",
+            "sleep 30 & (python3 -c 'import os,time\nos.setsid()\nt=os.environ[\"READY\"]+\".tmp\"\nwith open(t,\"w\") as f: f.write(str(os.getpid()))\nos.replace(t,os.environ[\"READY\"])\nd=time.monotonic()+10.0\nwhile not os.path.exists(os.environ[\"STOP\"]) and time.monotonic()<d: time.sleep(0.02)\n' &) ; exit 0",
+        ]);
+
+        let worker = std::thread::spawn(move || {
+            assert!(cancel_worker.try_start());
+            let res =
+                run_bounded_swift_output_cancelable(cmd, "test-pipe-holder", Some(&cancel_worker));
+            cancel_worker.mark_finished();
+            let _ = done_tx.send(res);
+        });
+
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() && Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            ready.exists(),
+            "setsid sleeper descendant did not signal readiness"
+        );
+
+        let started = Instant::now();
+        let cancel_handle = std::thread::spawn(move || {
+            cancel.cancel_and_wait();
+        });
+
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancellation must return within 2s even when a descendant keeps stdout open");
+        assert!(
+            result.is_err(),
+            "cancelled command with open descendant pipe must fail"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel_and_wait took {:?}",
+            started.elapsed()
+        );
+        let _ = cancel_handle.join();
+        let _ = worker.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_swift_output_cancelable_does_not_stop_on_controlling_tty_read() {
+        use std::time::{Duration, Instant};
+
+        // Run a cancelable child that opens and reads `/dev/tty`. Because
+        // cancelable children detach via `setsid()` + null stdin, `/dev/tty`
+        // fails fast with ENXIO instead of stopping on SIGTTIN.
+        let cancel = ProcessCancellation::new();
+        assert!(cancel.try_start());
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exec < /dev/tty 2>/dev/null; echo done"]);
+        let started = Instant::now();
+        let output = run_bounded_swift_output_cancelable(cmd, "tty-probe", Some(&cancel))
+            .expect("child probing /dev/tty must return promptly without SIGTTIN stop");
+        cancel.mark_finished();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "tty probe should fail fast rather than hanging: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !output.status.success(),
+            "opening /dev/tty in a detached session must fail fast"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_swift_output_cancelable_closes_pipe_read_end_for_setsid_descendant() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let go = dir.path().join("go");
+        let marker = dir.path().join("pipe-state.txt");
+        let cancel = ProcessCancellation::new();
+        let cancel_worker = Arc::clone(&cancel);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        // Direct child spawns a `setsid`-detached descendant that signals
+        // readiness after `os.setsid()`, waits for the parent's `go` signal
+        // (written only after `cancel_and_wait` finishes), then probes stdout
+        // (ignoring SIGPIPE) and atomically records whether it received EPIPE.
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.env("READY", &ready)
+            .env("GO", &go)
+            .env("MARKER", &marker)
+            .args([
+                "-c",
+                concat!(
+                    "python3 -c '",
+                    "import errno,os,signal,time\n",
+                    "def publish(path, text):\n",
+                    "  tmp = path + \".tmp\"\n",
+                    "  with open(tmp, \"w\") as f:\n",
+                    "    f.write(text)\n",
+                    "  os.replace(tmp, path)\n",
+                    "signal.signal(signal.SIGPIPE, signal.SIG_IGN)\n",
+                    "os.setsid()\n",
+                    "publish(os.environ[\"READY\"], \"ready\")\n",
+                    "deadline = time.monotonic() + 5.0\n",
+                    "while not os.path.exists(os.environ[\"GO\"]) and time.monotonic() < deadline:\n",
+                    "  time.sleep(0.01)\n",
+                    "res = \"ok\"\n",
+                    "try:\n",
+                    "  os.write(1, b\"probe\")\n",
+                    "except OSError as e:\n",
+                    "  res = \"EPIPE\" if e.errno == errno.EPIPE else str(e.errno)\n",
+                    "publish(os.environ[\"MARKER\"], res)\n",
+                    "' & exit 0",
+                ),
+            ]);
+
+        let worker = std::thread::spawn(move || {
+            assert!(cancel_worker.try_start());
+            let res =
+                run_bounded_swift_output_cancelable(cmd, "test-epipe-close", Some(&cancel_worker));
+            cancel_worker.mark_finished();
+            let _ = done_tx.send(res);
+        });
+
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() && Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            ready.exists(),
+            "setsid descendant did not signal readiness after setsid()"
+        );
+
+        let started = Instant::now();
+        let finished = cancel.cancel_and_wait();
+        assert!(finished, "cancel_and_wait must complete cleanly");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancel_and_wait took {:?}",
+            started.elapsed()
+        );
+        let res = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker must finish");
+        assert!(res.is_err(), "cancelled command must return Err");
+        let _ = worker.join();
+
+        std::fs::write(&go, "go").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let observed = std::fs::read_to_string(&marker)
+            .expect("setsid descendant should have recorded write outcome");
+        assert_eq!(
+            observed, "EPIPE",
+            "cancelled command must close pipe read end instead of leaking reader thread/fd"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waitid_error_under_ignored_sigchld_unregisters_child_and_leaves_no_stale_pid() {
+        struct RestoreSigchld(libc::sighandler_t);
+        impl Drop for RestoreSigchld {
+            fn drop(&mut self) {
+                // SAFETY: Restoring the previous process SIGCHLD handler saved by `signal`.
+                unsafe {
+                    libc::signal(libc::SIGCHLD, self.0);
+                }
+            }
+        }
+
+        // SAFETY: Setting SIGCHLD to SIG_IGN for this single-threaded unit test
+        // and restoring it unconditionally on drop.
+        let prev = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        let _restore = RestoreSigchld(prev);
+
+        TEST_DROP_KILL_COUNT.with(|count| count.set(0));
+        let cancel = ProcessCancellation::new();
+        assert!(cancel.try_start());
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "echo ok"]);
+        let _ = run_bounded_swift_output_cancelable(cmd, "sigchld-ign-probe", Some(&cancel));
+        assert_eq!(
+            cancel.active_child_count(),
+            0,
+            "child registration must be cleaned up on every waitid error path"
+        );
+        assert_eq!(
+            TEST_DROP_KILL_COUNT.with(std::cell::Cell::get),
+            0,
+            "ECHILD under SIG_IGN must not signal a potentially reaped/recycled PID"
+        );
+        cancel.mark_finished();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_cancelable_child_drop_kills_same_group_grandchild_on_error_path() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let cancel = ProcessCancellation::new();
+        assert!(cancel.try_start());
+
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            &format!(
+                "sleep 30 & echo $! > {:?}; wait",
+                pid_file.to_string_lossy()
+            ),
+        ]);
+        let spawned = spawn_cancelable_command(cmd, Some(&cancel), "grandchild-drop-test").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && !text.trim().is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let grandchild_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid should be written")
+            .trim()
+            .parse()
+            .expect("valid pid");
+
+        // Drop `spawned` directly (simulating a poll/read error before reap).
+        drop(spawned);
+        assert_eq!(cancel.active_child_count(), 0);
+        cancel.mark_finished();
+
+        let exit_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // SAFETY: Signal 0 probes whether `grandchild_pid` still exists.
+            let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < exit_deadline,
+                "same-group grandchild {grandchild_pid} survived SpawnedCancelableChild::drop"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_wakeup_pipe_sets_cloexec_nonblock_and_drains_spurious_bytes() {
+        use std::os::fd::AsRawFd as _;
+
+        let pipe = CancelWakeupPipe::new().expect("wakeup pipe creation");
+        for fd in [pipe.read.as_raw_fd(), pipe.write.as_raw_fd()] {
+            // SAFETY: Querying fd/status flags on our own open pipe descriptors.
+            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            let status_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+            assert!(status_flags >= 0 && (status_flags & libc::O_NONBLOCK) != 0);
+        }
+
+        // Write a spurious wakeup byte, drain it, and confirm `poll` no longer wakes.
+        pipe.signal();
+        pipe.drain();
+        let mut pfd = libc::pollfd {
+            fd: pipe.read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: Valid single `pollfd` with 0ms non-blocking timeout.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+        assert_eq!(rc, 0, "drained wakeup pipe must not stay readable and spin");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drain_nonblocking_pipe_once_bounds_work_per_pass_and_caps_buffer_at_limit() {
+        struct EndlessReader;
+        impl std::io::Read for EndlessReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(b'a');
+                Ok(buf.len())
+            }
+        }
+
+        let mut reader = EndlessReader;
+        let limit = 100 * 1024;
+        let mut buf = Vec::new();
+        // First pass reads at most one 64 KiB chunk and yields back to the caller.
+        let first = drain_nonblocking_pipe_once(&mut reader, &mut buf, limit).unwrap();
+        assert_eq!(first, PipeDrainOutcome::PassBudgetReached);
+        assert_eq!(buf.len(), PIPE_READ_CHUNK_BYTES);
+
+        // Second pass hits the limit and stops immediately without exceeding `limit`.
+        let second = drain_nonblocking_pipe_once(&mut reader, &mut buf, limit).unwrap();
+        assert_eq!(second, PipeDrainOutcome::LimitExceeded);
+        assert_eq!(buf.len(), limit);
+
+        // Verify `read_bounded_pipe` (Windows / non-Unix helper) also stops at `limit`
+        // without allocating a 2x oversized buffer.
+        let (bounded, exceeded) = read_bounded_pipe(EndlessReader, limit).unwrap();
+        assert!(exceeded);
+        assert_eq!(bounded.len(), limit);
+        assert!(bounded.capacity() <= limit + PIPE_READ_CHUNK_BYTES);
+    }
+
+    #[test]
+    fn ensure_wrapper_package_aborts_without_writes_when_cancelled_after_timeout() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        // Case 1: stalled before any scaffolding directory/file creation.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cancel = ProcessCancellation::new();
+            let cancel_worker = Arc::clone(&cancel);
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let entered_w = Arc::clone(&entered);
+            let release_w = Arc::clone(&release);
+            let root = dir.path().to_path_buf();
+
+            let worker = std::thread::spawn(move || {
+                assert!(cancel_worker.try_start());
+                let res =
+                    ensure_wrapper_package_with_hook(&root, Some(&cancel_worker), move || {
+                        let (lock, cv) = &*entered_w;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                        let (rlock, rcv) = &*release_w;
+                        let mut ready = rlock.lock().unwrap();
+                        while !*ready {
+                            ready = rcv.wait(ready).unwrap();
+                        }
+                    });
+                cancel_worker.mark_finished();
+                res
+            });
+
+            {
+                let (lock, cv) = &*entered;
+                let mut is_entered = lock.lock().unwrap();
+                while !*is_entered {
+                    is_entered = cv.wait(is_entered).unwrap();
+                }
+            }
+            assert!(
+                !cancel.cancel_and_wait_within(Duration::from_millis(50)),
+                "cancel_and_wait_within must report timeout when worker has not exited yet"
+            );
+            {
+                let (rlock, rcv) = &*release;
+                *rlock.lock().unwrap() = true;
+                rcv.notify_all();
+            }
+            let result = worker.join().unwrap();
+            assert!(
+                result.is_err(),
+                "stalled scaffolding worker must abort on resume after cancellation"
+            );
+            assert!(
+                !dir.path().join("Packages").exists(),
+                "cancelled scaffolding must not create Packages/LPMDependencies after rollback"
+            );
+        }
+
+        // Case 2: stalled BETWEEN the last pre-write cancel check and
+        // `write_managed_text` (simulating a write stalled past the cancel timeout);
+        // worker must clean up any newly created directories/files on unwind.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cancel = ProcessCancellation::new();
+            let cancel_worker = Arc::clone(&cancel);
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let entered_w = Arc::clone(&entered);
+            let release_w = Arc::clone(&release);
+            let root = dir.path().to_path_buf();
+
+            let worker = std::thread::spawn(move || {
+                assert!(cancel_worker.try_start());
+                let res = ensure_wrapper_package_with_hooks(
+                    &root,
+                    Some(&cancel_worker),
+                    || {},
+                    move || {
+                        let (lock, cv) = &*entered_w;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                        let (rlock, rcv) = &*release_w;
+                        let mut ready = rlock.lock().unwrap();
+                        while !*ready {
+                            ready = rcv.wait(ready).unwrap();
+                        }
+                    },
+                );
+                cancel_worker.mark_finished();
+                res
+            });
+
+            {
+                let (lock, cv) = &*entered;
+                let mut is_entered = lock.lock().unwrap();
+                while !*is_entered {
+                    is_entered = cv.wait(is_entered).unwrap();
+                }
+            }
+            assert!(!cancel.cancel_and_wait_within(Duration::from_millis(50)));
+            {
+                let (rlock, rcv) = &*release;
+                *rlock.lock().unwrap() = true;
+                rcv.notify_all();
+            }
+            let result = worker.join().unwrap();
+            assert!(result.is_err());
+            assert!(
+                !dir.path().join("Packages").exists(),
+                "post-write cancellation cleanup must remove newly created wrapper scaffolding"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_swift_output_cancelable_aborts_runaway_stdout_and_stderr_floods_promptly() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        for (label, script) in [("stdout flood", "yes"), ("stderr flood", "yes >&2")] {
+            let cancel = ProcessCancellation::new();
+            let cancel_worker = Arc::clone(&cancel);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", script]);
+
+            let started = Instant::now();
+            let worker = std::thread::spawn(move || {
+                assert!(cancel_worker.try_start());
+                let res = run_bounded_swift_output_cancelable(cmd, label, Some(&cancel_worker));
+                cancel_worker.mark_finished();
+                let _ = done_tx.send(res);
+            });
+
+            let result = match done_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(res) => res,
+                Err(_) => {
+                    let _ = cancel.cancel_and_wait();
+                    let _ = worker.join();
+                    panic!("{label} hung past 2s instead of aborting on output limit");
+                }
+            };
+            let _ = worker.join();
+            let err = result.expect_err("runaway flood must return output-limit error");
+            assert!(
+                err.to_string().contains("byte limit"),
+                "{label} should report byte limit error, got: {err}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{label} took {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_swift_output_cancelable_honors_cancel_deadline_under_continuous_setsid_flood() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let marker = dir.path().join("pipe-state.txt");
+        let cancel = ProcessCancellation::new();
+        let cancel_worker = Arc::clone(&cancel);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        // Detached descendant signals readiness after `setsid()`, then floods stdout
+        // continuously while holding stderr open until stdout fails with EPIPE,
+        // publishing the outcome atomically via temp-file rename.
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.env("READY", &ready).env("MARKER", &marker).args([
+            "-c",
+            concat!(
+                "python3 -c '",
+                "import errno,os,signal\n",
+                "def publish(path, text):\n",
+                "  tmp = path + \".tmp\"\n",
+                "  with open(tmp, \"w\") as f:\n",
+                "    f.write(text)\n",
+                "  os.replace(tmp, path)\n",
+                "signal.signal(signal.SIGPIPE, signal.SIG_IGN)\n",
+                "os.setsid()\n",
+                "publish(os.environ[\"READY\"], \"ready\")\n",
+                "chunk = b\"x\" * 16\n",
+                "res = \"ok\"\n",
+                "while True:\n",
+                "  try:\n",
+                "    os.write(1, chunk)\n",
+                "  except OSError as e:\n",
+                "    res = \"EPIPE\" if e.errno == errno.EPIPE else str(e.errno)\n",
+                "    break\n",
+                "publish(os.environ[\"MARKER\"], res)\n",
+                "' & exit 0",
+            ),
+        ]);
+
+        let worker = std::thread::spawn(move || {
+            assert!(cancel_worker.try_start());
+            let res = run_bounded_swift_output_cancelable(
+                cmd,
+                "test-continuous-flood-cancel",
+                Some(&cancel_worker),
+            );
+            cancel_worker.mark_finished();
+            let _ = done_tx.send(res);
+        });
+
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() && Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            ready.exists(),
+            "setsid flood descendant did not become ready"
+        );
+
+        let started = Instant::now();
+        let finished = cancel.cancel_and_wait_within(Duration::from_secs(1));
+        assert!(
+            finished,
+            "cancel_and_wait must complete within 1s even while detached descendant floods stdout"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancel_and_wait took {:?}",
+            started.elapsed()
+        );
+        let err = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker must finish")
+            .expect_err("cancelled flood must return Err");
+        let err_text = err.to_string();
+        assert!(
+            err_text.contains("cancelled") || err_text.contains("byte limit"),
+            "unexpected flood abort error: {err_text}"
+        );
+        let _ = worker.join();
+
+        let marker_deadline = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && Instant::now() < marker_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let observed = std::fs::read_to_string(&marker)
+            .expect("flooding setsid descendant should have recorded write outcome");
+        assert_eq!(observed, "EPIPE");
     }
 }

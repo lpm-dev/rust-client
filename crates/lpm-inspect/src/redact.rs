@@ -20,6 +20,7 @@
 
 use crate::export::{ExportBody, WebhookExport};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Marker used to replace redacted values.
@@ -109,30 +110,47 @@ const SENSITIVE_HEADER_SUBSTRINGS: &[&str] = &[
 
 // ── API key patterns ──────────────────────────────────────────────────
 
-/// Known API key prefixes that indicate a secret value.
-const SECRET_KEY_PREFIXES: &[&str] = &[
-    "sk_live_",    // Stripe live secret
-    "sk_test_",    // Stripe test secret
-    "rk_live_",    // Stripe restricted key
-    "rk_test_",    // Stripe restricted test key
-    "whsec_",      // Stripe webhook secret
-    "ghp_",        // GitHub personal access token
-    "gho_",        // GitHub OAuth token
-    "ghs_",        // GitHub server-to-server token
-    "github_pat_", // GitHub fine-grained PAT
-    "sk-",         // OpenAI API key
-    "xoxb-",       // Slack bot token
-    "xoxp-",       // Slack user token
-    "SG.",         // SendGrid API key
-    "key-",        // Mailgun
-    "Bearer ",     // Generic bearer token in body
+/// Known API key prefixes and their report categories.
+const SECRET_PREFIX_ENTRIES: [(&str, &str); 15] = [
+    ("sk_live_", "stripe_key"),
+    ("sk_test_", "stripe_key"),
+    ("rk_live_", "stripe_key"),
+    ("rk_test_", "stripe_key"),
+    ("whsec_", "stripe_webhook_secret"),
+    ("ghp_", "github_token"),
+    ("gho_", "github_token"),
+    ("ghs_", "github_token"),
+    ("github_pat_", "github_token"),
+    ("sk-", "openai_key"),
+    ("xoxb-", "slack_token"),
+    ("xoxp-", "slack_token"),
+    ("SG.", "sendgrid_key"),
+    ("key-", "mailgun_key"),
+    ("Bearer ", "bearer_token"),
 ];
+
+/// First-byte bitmask over [`SECRET_PREFIX_ENTRIES`] for single-pass body scanning.
+const SECRET_PREFIX_FIRST_BYTE_MASK: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut idx = 0usize;
+    while idx < SECRET_PREFIX_ENTRIES.len() {
+        let first = SECRET_PREFIX_ENTRIES[idx].0.as_bytes()[0];
+        table[first as usize] |= 1u16 << idx;
+        // Bearer scheme is matched case-insensitively per RFC 6750 / RFC 9110.
+        if first == b'B' {
+            table[b'b' as usize] |= 1u16 << idx;
+        }
+        idx += 1;
+    }
+    table
+};
 
 /// Apply redaction rules to a webhook export.
 ///
 /// Returns the redacted export and a report of what was changed.
 pub fn redact(export: &WebhookExport, rules: &RedactionRules) -> RedactionResult {
-    let mut redacted = export.clone();
+    let mut request_headers = export.request_headers.clone();
+    let mut response_headers = export.response_headers.clone();
     let mut report = RedactionReport {
         headers_redacted: 0,
         redacted_header_names: Vec::new(),
@@ -140,20 +158,36 @@ pub fn redact(export: &WebhookExport, rules: &RedactionRules) -> RedactionResult
         pattern_types: Vec::new(),
     };
 
-    // Redact headers
     if rules.redact_headers {
-        redact_headers(&mut redacted.request_headers, rules, &mut report);
-        redact_headers(&mut redacted.response_headers, rules, &mut report);
+        redact_headers(&mut request_headers, rules, &mut report);
+        redact_headers(&mut response_headers, rules, &mut report);
     }
 
-    // Redact body secrets
-    if rules.redact_body_secrets {
-        redacted.request_body = redact_body(&redacted.request_body, rules, &mut report);
-        redacted.response_body = redact_body(&redacted.response_body, rules, &mut report);
-    }
+    let (request_body, response_body) = if rules.redact_body_secrets {
+        (
+            redact_body(&export.request_body, rules, &mut report),
+            redact_body(&export.response_body, rules, &mut report),
+        )
+    } else {
+        (export.request_body.clone(), export.response_body.clone())
+    };
 
     RedactionResult {
-        export: redacted,
+        export: WebhookExport {
+            version: export.version,
+            id: export.id.clone(),
+            timestamp: export.timestamp.clone(),
+            method: export.method.clone(),
+            path: export.path.clone(),
+            request_headers,
+            request_body,
+            response_status: export.response_status,
+            response_headers,
+            response_body,
+            duration_ms: export.duration_ms,
+            provider: export.provider.clone(),
+            summary: export.summary.clone(),
+        },
         report,
     }
 }
@@ -168,11 +202,15 @@ fn redact_headers(
         .iter()
         .map(|h| h.to_lowercase())
         .collect();
+    let custom_lower: Vec<String> = rules
+        .custom_header_patterns
+        .iter()
+        .map(|p| p.to_lowercase())
+        .collect();
 
     for (key, value) in headers.iter_mut() {
         let lower = key.to_lowercase();
 
-        // Skip explicitly allowed headers
         if allow_lower.contains(&lower) {
             continue;
         }
@@ -181,10 +219,7 @@ fn redact_headers(
             || SENSITIVE_HEADER_SUBSTRINGS
                 .iter()
                 .any(|sub| lower.contains(sub))
-            || rules
-                .custom_header_patterns
-                .iter()
-                .any(|p| lower.contains(&p.to_lowercase()));
+            || custom_lower.iter().any(|p| lower.contains(p.as_str()));
 
         if should_redact {
             *value = REDACTED_MARKER.to_string();
@@ -202,140 +237,415 @@ fn redact_body(
     report: &mut RedactionReport,
 ) -> ExportBody {
     match body {
-        ExportBody::Utf8 { data } => {
-            let redacted = redact_string(data, rules, report);
-            ExportBody::Utf8 { data: redacted }
-        }
-        // Can't redact binary or empty bodies
-        other => other.clone(),
+        ExportBody::Utf8 { data } => ExportBody::Utf8 {
+            data: redact_string(data, rules, report).into_owned(),
+        },
+        ExportBody::Base64 { data } => ExportBody::Base64 { data: data.clone() },
+        ExportBody::Empty => ExportBody::Empty,
     }
 }
 
-fn redact_string(input: &str, rules: &RedactionRules, report: &mut RedactionReport) -> String {
-    let mut result = input.to_string();
+fn redact_string<'a>(
+    input: &'a str,
+    rules: &RedactionRules,
+    report: &mut RedactionReport,
+) -> Cow<'a, str> {
+    let mut current = redact_secret_prefixes(input, report);
 
-    // Redact known API key prefixes
-    for prefix in SECRET_KEY_PREFIXES {
-        if let Some(pos) = result.find(prefix) {
-            // Find the end of the key (alphanumeric + special chars common in keys)
-            let key_start = pos;
-            let after_prefix = pos + prefix.len();
-            let key_end = result[after_prefix..]
-                .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.')
-                .map_or(result.len(), |p| after_prefix + p);
-
-            let key_type = categorize_key_prefix(prefix);
-            result.replace_range(key_start..key_end, &format!("[REDACTED:{key_type}]"));
-            report.body_patterns_redacted += 1;
-            if !report.pattern_types.contains(&key_type) {
-                report.pattern_types.push(key_type);
-            }
+    if rules.redact_card_numbers
+        && let Cow::Owned(card_redacted) = redact_card_numbers(current.as_ref())
+    {
+        report.body_patterns_redacted += 1;
+        if !report.pattern_types.iter().any(|t| t == "card_number") {
+            report.pattern_types.push("card_number".to_string());
         }
+        current = Cow::Owned(card_redacted);
     }
 
-    // Redact credit card numbers (13-19 digit sequences with optional separators)
-    if rules.redact_card_numbers {
-        let card_redacted = redact_card_numbers(&result);
-        if card_redacted != result {
-            report.body_patterns_redacted += 1;
-            if !report.pattern_types.contains(&"card_number".to_string()) {
-                report.pattern_types.push("card_number".to_string());
-            }
-            result = card_redacted;
+    if rules.redact_emails
+        && let Cow::Owned(email_redacted) = redact_emails(current.as_ref())
+    {
+        report.body_patterns_redacted += 1;
+        if !report.pattern_types.iter().any(|t| t == "email") {
+            report.pattern_types.push("email".to_string());
         }
+        current = Cow::Owned(email_redacted);
     }
 
-    // Redact email addresses
-    if rules.redact_emails {
-        let email_redacted = redact_emails(&result);
-        if email_redacted != result {
-            report.body_patterns_redacted += 1;
-            if !report.pattern_types.contains(&"email".to_string()) {
-                report.pattern_types.push("email".to_string());
-            }
-            result = email_redacted;
-        }
-    }
-
-    // Apply custom body patterns
     for pattern in &rules.custom_body_patterns {
-        if result.contains(pattern.as_str()) {
-            result = result.replace(pattern.as_str(), REDACTED_MARKER);
+        if !pattern.is_empty() && current.contains(pattern.as_str()) {
+            let replaced = current.replace(pattern.as_str(), REDACTED_MARKER);
             report.body_patterns_redacted += 1;
+            current = Cow::Owned(replaced);
         }
     }
 
-    result
+    current
 }
 
-fn categorize_key_prefix(prefix: &str) -> String {
-    match prefix {
-        p if p.starts_with("sk_") || p.starts_with("rk_") => "stripe_key".to_string(),
-        "whsec_" => "stripe_webhook_secret".to_string(),
-        p if p.starts_with("gh") || p.starts_with("github_") => "github_token".to_string(),
-        "sk-" => "openai_key".to_string(),
-        p if p.starts_with("xox") => "slack_token".to_string(),
-        "SG." => "sendgrid_key".to_string(),
-        "key-" => "mailgun_key".to_string(),
-        "Bearer " => "bearer_token".to_string(),
-        _ => "api_key".to_string(),
+#[inline]
+fn is_secret_token_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=' | '~')
+}
+
+/// Advance past secret token characters, including JSON escape sequences
+/// (`\/` and `\uXXXX`) whose decoded character belongs to the token alphabet
+/// (e.g. PHP's `\/` or .NET's `\u002B`/`\u003D` inside base64 bearer tokens),
+/// stopping before quotes, whitespace, or structural JSON escapes like `\"`.
+/// Returns `(end_byte_offset, decoded_char_count, has_non_ascii_letter)`.
+fn scan_secret_token(input: &str, start: usize) -> (usize, usize, bool) {
+    let bytes = input.as_bytes();
+    let mut idx = start;
+    let mut decoded_len = 0usize;
+    let mut has_non_ascii_letter = false;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'\\' {
+            if idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+                idx += 2;
+                decoded_len += 1;
+                has_non_ascii_letter = true;
+                continue;
+            }
+            if idx + 6 <= bytes.len()
+                && bytes[idx + 1] == b'u'
+                && let Ok(hex) = std::str::from_utf8(&bytes[idx + 2..idx + 6])
+                && let Ok(code) = u32::from_str_radix(hex, 16)
+                && let Some(ch) = char::from_u32(code)
+                && is_secret_token_char(ch)
+            {
+                idx += 6;
+                decoded_len += 1;
+                if !ch.is_ascii_alphabetic() {
+                    has_non_ascii_letter = true;
+                }
+                continue;
+            }
+            break;
+        }
+        let Some(ch) = input[idx..].chars().next() else {
+            break;
+        };
+        if !is_secret_token_char(ch) {
+            break;
+        }
+        idx += ch.len_utf8();
+        decoded_len += 1;
+        if !ch.is_ascii_alphabetic() {
+            has_non_ascii_letter = true;
+        }
     }
+    (idx, decoded_len, has_non_ascii_letter)
+}
+
+fn find_secret_token_end(input: &str, start: usize) -> usize {
+    scan_secret_token(input, start).0
+}
+
+/// Match `"Bearer"` case-insensitively on a word boundary followed by one or
+/// more horizontal spaces/tabs (including JSON `\t`, `\u0020`, `\u0009`) and
+/// a bearer token, returning the end byte offset of the matched credential in
+/// one pass. For non-title-case `"bearer"`, requires a plausible token shape
+/// (at least 8 decoded characters or a non-letter token character) so ordinary
+/// prose like `"the bearer of this note"` is not over-redacted.
+fn match_bearer_token_end(input: &str, pos: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if pos > 0 && bytes[pos - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let rest = bytes.get(pos..)?;
+    if rest.len() < 7 || !rest[..6].eq_ignore_ascii_case(b"bearer") {
+        return None;
+    }
+    let canonical_case = &rest[..6] == b"Bearer";
+    let mut ws_end = 6usize;
+    while ws_end < rest.len() {
+        if matches!(rest[ws_end], b' ' | b'\t') {
+            ws_end += 1;
+        } else if rest[ws_end] == b'\\' && ws_end + 1 < rest.len() && rest[ws_end + 1] == b't' {
+            ws_end += 2;
+        } else if rest[ws_end] == b'\\'
+            && ws_end + 6 <= rest.len()
+            && rest[ws_end + 1] == b'u'
+            && (rest[ws_end + 2..ws_end + 6].eq_ignore_ascii_case(b"0020")
+                || rest[ws_end + 2..ws_end + 6].eq_ignore_ascii_case(b"0009"))
+        {
+            ws_end += 6;
+        } else {
+            break;
+        }
+    }
+    if ws_end == 6 {
+        return None;
+    }
+    let after = pos + ws_end;
+    let (key_end, decoded_len, has_non_ascii_letter) = scan_secret_token(input, after);
+    if decoded_len == 0 {
+        return None;
+    }
+    if !canonical_case && decoded_len < 8 && !has_non_ascii_letter {
+        return None;
+    }
+    Some(key_end)
+}
+
+fn redact_secret_prefixes<'a>(input: &'a str, report: &mut RedactionReport) -> Cow<'a, str> {
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let mut mask = SECRET_PREFIX_FIRST_BYTE_MASK[bytes[i] as usize];
+        if mask != 0 {
+            let rest = &bytes[i..];
+            let mut matched: Option<(usize, &'static str)> = None;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let (prefix, key_type) = SECRET_PREFIX_ENTRIES[idx];
+                if key_type == "bearer_token" {
+                    if let Some(key_end) = match_bearer_token_end(input, i) {
+                        matched = Some((key_end, key_type));
+                        break;
+                    }
+                } else if rest.starts_with(prefix.as_bytes()) {
+                    let key_end = find_secret_token_end(input, i + prefix.len());
+                    matched = Some((key_end, key_type));
+                    break;
+                }
+            }
+            if let Some((key_end, key_type)) = matched {
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[cursor..i]);
+                buf.push_str("[REDACTED:");
+                buf.push_str(key_type);
+                buf.push(']');
+                report.body_patterns_redacted += 1;
+                if !report.pattern_types.iter().any(|t| t == key_type) {
+                    report.pattern_types.push(key_type.to_string());
+                }
+                cursor = key_end;
+                i = key_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
+const MIN_CARD_DIGITS: usize = 13;
+const MAX_CARD_DIGITS: usize = 19;
+const MIN_PREFIXED_FIRST_GROUP_DIGITS: usize = 4;
+const MAX_CONSECUTIVE_CARD_SEPARATORS: usize = 4;
+
+fn match_card_at(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut digits = [0u8; MAX_CARD_DIGITS];
+    let mut ends = [0usize; MAX_CARD_DIGITS];
+    let mut count = 0usize;
+    let mut j = start;
+    let mut sep_run = 0usize;
+
+    while j < bytes.len() && count < MAX_CARD_DIGITS {
+        let b = bytes[j];
+        if b.is_ascii_digit() {
+            digits[count] = b - b'0';
+            ends[count] = j + 1;
+            count += 1;
+            sep_run = 0;
+            j += 1;
+        } else if b == b' ' || b == b'-' {
+            sep_run += 1;
+            if sep_run > MAX_CONSECUTIVE_CARD_SEPARATORS {
+                break;
+            }
+            j += 1;
+        } else {
+            break;
+        }
+    }
+
+    if count < MIN_CARD_DIGITS {
+        return None;
+    }
+    for len in (MIN_CARD_DIGITS..=count).rev() {
+        let end = ends[len - 1];
+        let at_non_digit_boundary = end == bytes.len() || !bytes[end].is_ascii_digit();
+        if at_non_digit_boundary && luhn_check_digits(&digits[..len]) {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// If `token_end` is followed by `1..=MAX_CONSECUTIVE_CARD_SEPARATORS` space/dash
+/// separators and another ASCII digit, returns the byte offset of that next group.
+fn next_separated_digit_group(bytes: &[u8], token_end: usize) -> Option<usize> {
+    let mut j = token_end;
+    let mut sep_run = 0usize;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'-') {
+        sep_run += 1;
+        if sep_run > MAX_CONSECUTIVE_CARD_SEPARATORS {
+            return None;
+        }
+        j += 1;
+    }
+    (sep_run > 0 && j < bytes.len() && bytes[j].is_ascii_digit()).then_some(j)
+}
+
+/// Checks interior suffixes of a standalone 14..=19-digit token directly on its
+/// bounded digit slice without re-scanning separators.
+fn find_standalone_card_suffix(
+    bytes: &[u8],
+    token_start: usize,
+    token_end: usize,
+) -> Option<usize> {
+    let token_len = token_end - token_start;
+    if token_len <= MIN_CARD_DIGITS {
+        return None;
+    }
+    let mut digits = [0u8; MAX_CARD_DIGITS];
+    for (dst, &src) in digits[..token_len]
+        .iter_mut()
+        .zip(&bytes[token_start..token_end])
+    {
+        *dst = src - b'0';
+    }
+    for offset in 1..=(token_len - MIN_CARD_DIGITS) {
+        if luhn_check_digits(&digits[offset..token_len]) {
+            return Some(token_start + offset);
+        }
+    }
+    None
 }
 
 /// Redact sequences of 13-19 digits that pass the Luhn check.
 ///
-/// Handles both continuous digits and common separators (space, dash).
-fn redact_card_numbers(input: &str) -> String {
-    let mut result = input.to_string();
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0;
+/// Handles continuous digits, repeated space/dash separators, trailing CVV or
+/// expiry groups, and joined numeric prefixes before contiguous or formatted
+/// card groups while staying strictly O(n). Prefers group-boundary alignments
+/// over interior prefix splits when the next group itself begins a valid card,
+/// and extends overlapping shifted group matches so trailing card digits never
+/// survive. Contiguous digit runs longer than 19 digits, separators other than
+/// space/dash, and cards glued directly to trailing digits without a separator
+/// are intentionally left unredacted to avoid corrupting long numeric
+/// identifiers and hashes.
+fn redact_card_numbers(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last_emitted = 0usize;
+    let mut i = 0usize;
+    let mut cached_match: Option<(usize, Option<usize>)> = None;
 
-    // Collect ranges to redact (avoid mutating while scanning)
-    let mut redactions: Vec<(usize, usize)> = Vec::new();
+    let mut match_card_cached = |start: usize| -> Option<usize> {
+        if let Some((cached_start, cached_end)) = cached_match
+            && cached_start == start
+        {
+            return cached_end;
+        }
+        let end = match_card_at(bytes, start);
+        cached_match = Some((start, end));
+        end
+    };
 
-    while i < chars.len() {
-        if chars[i].is_ascii_digit() {
-            // Collect a run of digits (possibly with separators)
-            let start = i;
-            let mut digits = String::new();
-            let mut j = i;
-            while j < chars.len()
-                && (chars[j].is_ascii_digit() || chars[j] == ' ' || chars[j] == '-')
-            {
-                if chars[j].is_ascii_digit() {
-                    digits.push(chars[j]);
-                }
-                j += 1;
-            }
-
-            if digits.len() >= 13 && digits.len() <= 19 && luhn_check(&digits) {
-                redactions.push((start, j));
-                i = j;
-            } else {
-                i += 1;
-            }
-        } else {
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
             i += 1;
+            continue;
+        }
+
+        let token_start = i;
+        let mut token_end = token_start;
+        while token_end < bytes.len() && bytes[token_end].is_ascii_digit() {
+            token_end += 1;
+        }
+        let token_len = token_end - token_start;
+        if token_len > MAX_CARD_DIGITS {
+            i = token_end;
+            continue;
+        }
+
+        let mut matched: Option<(usize, usize)> =
+            match_card_cached(token_start).map(|end| (token_start, end));
+
+        if matched.is_none() {
+            // Check whether this token already ends in a standalone card before
+            // looking ahead to the next group (e.g. `ref994111111111111111 4111 ...`).
+            if let Some(suffix_start) = find_standalone_card_suffix(bytes, token_start, token_end) {
+                matched = Some((suffix_start, token_end));
+            } else if let Some(next_group) = next_separated_digit_group(bytes, token_end) {
+                if match_card_cached(next_group).is_some() {
+                    // Prefer the group-aligned card over an accidental interior
+                    // prefix alignment, and advance to `next_group` so it runs
+                    // full overlap extension on the next iteration (using the cache).
+                    i = next_group;
+                    continue;
+                } else if token_len > MIN_PREFIXED_FIRST_GROUP_DIGITS {
+                    let max_offset = token_len - MIN_PREFIXED_FIRST_GROUP_DIGITS;
+                    for offset in 1..=max_offset {
+                        if let Some(end) = match_card_at(bytes, token_start + offset) {
+                            matched = Some((token_start + offset, end));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((match_start, mut match_end)) = matched {
+            if match_end > token_end {
+                // If an interior group inside a multi-group match starts another
+                // valid card extending further (e.g. `1004 4111 1111 1111 1111`),
+                // extend the redacted span over the union so no tail digits leak.
+                let mut probe_end = token_end;
+                while let Some(next_g) = next_separated_digit_group(bytes, probe_end) {
+                    if next_g >= match_end {
+                        break;
+                    }
+                    if let Some(next_e) = match_card_cached(next_g)
+                        && next_e > match_end
+                    {
+                        match_end = next_e;
+                    }
+                    probe_end = next_g;
+                    while probe_end < bytes.len() && bytes[probe_end].is_ascii_digit() {
+                        probe_end += 1;
+                    }
+                }
+            }
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[last_emitted..match_start]);
+            buf.push_str("[REDACTED:card_number]");
+            last_emitted = match_end;
+            i = match_end;
+        } else {
+            i = token_end;
         }
     }
 
-    // Apply redactions in reverse order to preserve byte offsets
-    for (start, end) in redactions.into_iter().rev() {
-        let byte_start = chars[..start].iter().map(|c| c.len_utf8()).sum::<usize>();
-        let byte_end = chars[..end].iter().map(|c| c.len_utf8()).sum::<usize>();
-        result.replace_range(byte_start..byte_end, "[REDACTED:card_number]");
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[last_emitted..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
     }
-
-    result
 }
 
-/// Luhn algorithm for credit card number validation.
-fn luhn_check(digits: &str) -> bool {
+fn luhn_check_digits(digits: &[u8]) -> bool {
     let mut sum = 0u32;
     let mut double = false;
 
-    for ch in digits.chars().rev() {
-        let mut d = ch.to_digit(10).unwrap_or(0);
+    for &digit in digits.iter().rev() {
+        let mut d = u32::from(digit);
         if double {
             d *= 2;
             if d > 9 {
@@ -349,34 +659,43 @@ fn luhn_check(digits: &str) -> bool {
     sum.is_multiple_of(10)
 }
 
+/// Luhn algorithm for credit card number validation.
+#[cfg(test)]
+fn luhn_check(digits: &str) -> bool {
+    let mut buf = [0u8; 32];
+    let mut count = 0usize;
+    for ch in digits.chars() {
+        if count == buf.len() {
+            return false;
+        }
+        buf[count] = ch.to_digit(10).unwrap_or(0) as u8;
+        count += 1;
+    }
+    luhn_check_digits(&buf[..count])
+}
+
 /// Simple email redaction — matches word@word.tld patterns.
-fn redact_emails(input: &str) -> String {
-    let mut result = String::with_capacity(input.len());
-    let mut i = 0;
+fn redact_emails(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last_emitted = 0usize;
+    let mut i = 0usize;
 
     while i < bytes.len() {
-        // Find @ sign
-        if bytes[i] == b'@' && i > 0 {
-            // Walk back to find local part start
+        if bytes[i] == b'@' && i > last_emitted {
             let mut local_start = i;
-            while local_start > 0
+            while local_start > last_emitted
                 && (bytes[local_start - 1].is_ascii_alphanumeric()
-                    || bytes[local_start - 1] == b'.'
-                    || bytes[local_start - 1] == b'+'
-                    || bytes[local_start - 1] == b'_'
-                    || bytes[local_start - 1] == b'-')
+                    || matches!(bytes[local_start - 1], b'.' | b'+' | b'_' | b'-'))
             {
                 local_start -= 1;
             }
 
-            // Walk forward to find domain end
             let mut domain_end = i + 1;
             let mut has_dot = false;
             while domain_end < bytes.len()
                 && (bytes[domain_end].is_ascii_alphanumeric()
-                    || bytes[domain_end] == b'.'
-                    || bytes[domain_end] == b'-')
+                    || matches!(bytes[domain_end], b'.' | b'-'))
             {
                 if bytes[domain_end] == b'.' {
                     has_dot = true;
@@ -385,22 +704,24 @@ fn redact_emails(input: &str) -> String {
             }
 
             if local_start < i && has_dot && domain_end > i + 2 {
-                // Valid-looking email — redact it
-                // Trim result back to local_start
-                let chars_to_remove = i - local_start;
-                let current_len = result.len();
-                result.truncate(current_len - chars_to_remove);
-                result.push_str("[REDACTED:email]");
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[last_emitted..local_start]);
+                buf.push_str("[REDACTED:email]");
+                last_emitted = domain_end;
                 i = domain_end;
                 continue;
             }
         }
-
-        result.push(bytes[i] as char);
         i += 1;
     }
 
-    result
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[last_emitted..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
 impl Clone for ExportBody {
@@ -736,5 +1057,211 @@ mod tests {
     fn luhn_invalid_numbers() {
         assert!(!luhn_check("4111111111111112")); // Off by one
         assert!(!luhn_check("1234567890123456")); // Random
+    }
+
+    #[test]
+    fn redact_body_scrubs_every_occurrence_of_a_secret_prefix() {
+        let mut export = make_export();
+        export.request_body = ExportBody::Utf8 {
+            data: r#"{"primary":"sk_test_firstSecret111","backup":"sk_test_secondSecret222","third":"sk_test_thirdSecret333"}"#
+                .to_string(),
+        };
+        let result = redact(&export, &default_rules());
+        match &result.export.request_body {
+            ExportBody::Utf8 { data } => {
+                assert!(
+                    !data.contains("sk_test_firstSecret111"),
+                    "first key leaked: {data}"
+                );
+                assert!(
+                    !data.contains("sk_test_secondSecret222"),
+                    "second key leaked: {data}"
+                );
+                assert!(
+                    !data.contains("sk_test_thirdSecret333"),
+                    "third key leaked: {data}"
+                );
+                assert_eq!(data.matches("[REDACTED:stripe_key]").count(), 3);
+            }
+            _ => panic!("expected utf8 body"),
+        }
+        assert!(result.report.body_patterns_redacted >= 3);
+    }
+
+    #[test]
+    fn redact_emails_preserves_multibyte_utf8_text() {
+        let mut export = make_export();
+        export.request_body = ExportBody::Utf8 {
+            data: r#"{"note":"café — 日本語","email":"user@example.com"}"#.to_string(),
+        };
+        let mut rules = default_rules();
+        rules.redact_emails = true;
+        let result = redact(&export, &rules);
+        match &result.export.request_body {
+            ExportBody::Utf8 { data } => {
+                assert_eq!(
+                    data,
+                    r#"{"note":"café — 日本語","email":"[REDACTED:email]"}"#
+                );
+            }
+            _ => panic!("expected utf8 body"),
+        }
+    }
+
+    #[test]
+    fn redact_card_numbers_ignores_long_numeric_ids_and_scrubs_card_after_prefix_number() {
+        let long_id = "9".repeat(10_000);
+        let input = format!("id={long_id} order 1234 4111 1111 1111 1111 ok");
+        let redacted = redact_card_numbers(&input);
+        assert!(redacted.starts_with(&format!("id={long_id} order 1234 ")));
+        assert!(redacted.ends_with("[REDACTED:card_number] ok"));
+        assert!(!redacted.contains("4111 1111 1111 1111"));
+    }
+
+    #[test]
+    fn redact_card_numbers_covers_repeated_separators_prefix_embedded_and_trailing_cvv_or_expiry() {
+        for (label, input, raw_pan) in [
+            (
+                "double spaces",
+                r#"{"card":"4111  1111  1111  1111"}"#,
+                "4111  1111  1111  1111",
+            ),
+            (
+                "mixed space dash",
+                r#"{"card":"4111 - 1111 - 1111 - 1111"}"#,
+                "4111 - 1111 - 1111 - 1111",
+            ),
+            (
+                "prefix embedded",
+                r#"{"ref":"ref994111111111111111"}"#,
+                "4111111111111111",
+            ),
+            (
+                "trailing cvv",
+                r#"{"raw":"4111 1111 1111 1111 123"}"#,
+                "4111 1111 1111 1111",
+            ),
+            (
+                "trailing expiry",
+                r#"{"raw":"4111111111111111 12/26"}"#,
+                "4111111111111111",
+            ),
+            (
+                "joined numeric prefix before formatted groups",
+                r#"{"raw":"994111 1111 1111 1111"}"#,
+                "4111 1111 1111 1111",
+            ),
+            (
+                "preceding 5-digit group must not misalign into card and leave tail digits",
+                r#"{"raw":"10345 4111 1111 1111 1111"}"#,
+                "1111",
+            ),
+            (
+                "preceding 4-digit group forming shifted Luhn window must not leak trailing card digits",
+                r#"{"raw":"1004 4111 1111 1111 1111"}"#,
+                "1111",
+            ),
+            (
+                "preceding 5-digit group forming 13-digit shifted Luhn window must not leak last 8 digits",
+                r#"{"raw":"10001 4111 1111 1111 1111"}"#,
+                "1111",
+            ),
+            (
+                "multi-group prefix before shifted Luhn window must not leak trailing card digits",
+                r#"{"raw":"9999 1004 4111 1111 1111 1111"}"#,
+                "1111",
+            ),
+        ] {
+            let redacted = redact_card_numbers(input);
+            assert!(
+                !redacted.contains(raw_pan) && redacted.contains("[REDACTED:card_number]"),
+                "card number leaked in case `{label}`: {redacted}"
+            );
+        }
+
+        // Prefix-embedded card immediately followed by a second formatted card:
+        // both cards must be redacted while preserving `ref99`.
+        assert_eq!(
+            redact_card_numbers("ref994111111111111111 4111 1111 1111 1111"),
+            "ref99[REDACTED:card_number] [REDACTED:card_number]"
+        );
+    }
+
+    #[test]
+    fn redact_body_scrubs_base64_bearer_token_tails() {
+        for (label, data, expected) in [
+            (
+                "plain base64",
+                r#"{"auth":"Bearer abc+def/ghi== next"}"#,
+                r#"{"auth":"[REDACTED:bearer_token] next"}"#,
+            ),
+            (
+                "json escaped slash",
+                r#"{"auth":"Bearer abc+def\/ghi=="}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+            (
+                "json unicode escaped base64 chars",
+                r#"{"auth":"Bearer abc\u002Bdef\u002Fghi\u003D\u003D"}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+            (
+                "double space after scheme",
+                r#"{"auth":"Bearer  abc+def/ghi=="}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+            (
+                "lowercase bearer scheme",
+                r#"{"auth":"bearer abc+def/ghi=="}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+            (
+                "json unicode escaped space separator",
+                r#"{"auth":"Bearer\u0020abc+def\/ghi=="}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+            (
+                "json escaped tab separator",
+                r#"{"auth":"Bearer\tabc+def/ghi=="}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+            (
+                "json unicode escaped tab separator",
+                r#"{"auth":"Bearer\u0009abc+def/ghi=="}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+            (
+                "ordinary prose mentioning bearer is not over-redacted",
+                r#"{"note":"the bearer of this note holds no token"}"#,
+                r#"{"note":"the bearer of this note holds no token"}"#,
+            ),
+            (
+                "lowercase bearer short all-letter prose boundary kept",
+                r#"{"note":"bearer abcdefg"}"#,
+                r#"{"note":"bearer abcdefg"}"#,
+            ),
+            (
+                "lowercase bearer 8-letter token boundary redacted",
+                r#"{"auth":"bearer abcdefgh"}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+            (
+                "lowercase bearer short alphanumeric token with digit redacted",
+                r#"{"auth":"bearer abc1"}"#,
+                r#"{"auth":"[REDACTED:bearer_token]"}"#,
+            ),
+        ] {
+            let mut export = make_export();
+            export.request_body = ExportBody::Utf8 {
+                data: data.to_string(),
+            };
+            let result = redact(&export, &default_rules());
+            match &result.export.request_body {
+                ExportBody::Utf8 { data: actual } => {
+                    assert_eq!(actual, expected, "case `{label}` failed");
+                }
+                _ => panic!("expected utf8 body"),
+            }
+        }
     }
 }

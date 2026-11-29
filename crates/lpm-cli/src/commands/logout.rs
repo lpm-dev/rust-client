@@ -122,6 +122,19 @@ pub async fn run(
             &mut local_cleared,
             &mut errors,
         );
+        let swift_registry_url = registry_url.to_owned();
+        let swift_cache_result = tokio::task::spawn_blocking(move || {
+            crate::commands::swift_registry::invalidate_cached_auth(&swift_registry_url)
+        })
+        .await
+        .map_err(|error| format!("SwiftPM authentication cache task failed: {error}"))
+        .and_then(|inner| inner);
+        record_local_clear(
+            swift_cache_result,
+            "SwiftPM authentication cache invalidation",
+            &mut local_cleared,
+            &mut errors,
+        );
         if environment_credential_active {
             local_cleared = false;
             errors.push(

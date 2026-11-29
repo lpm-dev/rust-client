@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// The offline roots LPM.dev signs its Swift releases' source archives
 /// under. An archive verifies only when a certificate one of them issued
@@ -53,10 +54,7 @@ impl SignerTrust {
             return Ok(Self::Unpinned);
         }
         Ok(Self::Pinned {
-            roots: LPM_DEV_SIGNING_ROOTS
-                .iter()
-                .map(|pem| decode_built_in_root(pem))
-                .collect::<Result<_, _>>()?,
+            roots: built_in_lpm_dev_roots()?.to_vec(),
             // Written into SwiftPM's configuration, so spelled plainly
             // rather than with a canonical path's `\\?\` prefix.
             directory: lpm_common::symlink::windows_plain_path(
@@ -73,14 +71,23 @@ impl SignerTrust {
     }
 }
 
-fn decode_built_in_root(pem: &str) -> Result<Vec<u8>, LpmError> {
+fn built_in_lpm_dev_roots() -> Result<&'static [Vec<u8>], LpmError> {
+    static DECODED: OnceLock<Result<Vec<Vec<u8>>, String>> = OnceLock::new();
+    DECODED
+        .get_or_init(|| {
+            LPM_DEV_SIGNING_ROOTS
+                .iter()
+                .map(|pem| decode_built_in_root(pem))
+                .collect()
+        })
+        .as_deref()
+        .map_err(|message| LpmError::Registry(message.clone()))
+}
+
+fn decode_built_in_root(pem: &str) -> Result<Vec<u8>, String> {
     x509_parser::pem::parse_x509_pem(pem.as_bytes())
         .map(|(_, pem)| pem.contents)
-        .map_err(|error| {
-            LpmError::Registry(format!(
-                "LPM CLI's built-in Swift signing root can't be read: {error}"
-            ))
-        })
+        .map_err(|error| format!("LPM CLI's built-in Swift signing root can't be read: {error}"))
 }
 
 /// What [`install_roots`] changed.

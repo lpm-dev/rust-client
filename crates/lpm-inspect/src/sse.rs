@@ -11,7 +11,7 @@
 //! with the count of missed events, and should re-fetch via the REST API.
 
 use crate::server::ServerShutdown;
-use crate::state::InspectorState;
+use crate::state::{DbRefreshEvent, InspectorState};
 use axum::Extension;
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -30,10 +30,11 @@ pub async fn stream(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let mut rx = state.subscribe();
     let observes_database = state.observes_database();
-    let mut revision = state.database_revision().await.ok().flatten();
-    let mut refresh_interval = tokio::time::interval(std::time::Duration::from_millis(500));
-    refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    refresh_interval.tick().await;
+    let mut db_rx = if observes_database {
+        Some(state.subscribe_db_refresh().await)
+    } else {
+        None
+    };
 
     let stream = async_stream::stream! {
         // Close the fetch-before-subscribe race in the standalone observer:
@@ -63,17 +64,21 @@ pub async fn stream(
                         break;
                     }
                 },
-                _ = refresh_interval.tick(), if observes_database => {
-                    match state.database_revision().await {
-                        Ok(next) if next != revision => {
-                            revision = next;
-                            yield Ok(Event::default().event("refresh").data("{}"));
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            tracing::warn!("inspector database refresh failed: {error}");
-                            yield Ok(Event::default().event("storage_error").data("{}"));
-                        }
+                refresh = async {
+                    match db_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if db_rx.is_some() => match refresh {
+                    Ok(DbRefreshEvent::Refresh)
+                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        yield Ok(Event::default().event("refresh").data("{}"));
+                    }
+                    Ok(DbRefreshEvent::StorageError) => {
+                        yield Ok(Event::default().event("storage_error").data("{}"));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        db_rx = None;
                     }
                 }
             }

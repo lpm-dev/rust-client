@@ -8,7 +8,10 @@ use lpm_registry::{
     HostedMcpAnswer, HostedMcpRequest, MAX_HOSTED_MCP_RESPONSE_BYTES, RegistryClient,
 };
 use rmcp::model::{CallToolResult, ContentBlock, ErrorData, JsonObject, ListToolsResult, Tool};
-use serde_json::{Map, Value, json};
+use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -112,7 +115,7 @@ impl HostedRegistry {
                 .send(
                     "tools/list",
                     None,
-                    params,
+                    &params,
                     AuthPosture::AnonymousOnly,
                     budget,
                 )
@@ -144,7 +147,7 @@ impl HostedRegistry {
         name: &str,
         arguments: Option<JsonObject>,
     ) -> Result<CallToolResult, ErrorData> {
-        let mut params = Map::with_capacity(3);
+        let mut params = Map::with_capacity(2);
         params.insert("name".to_owned(), Value::String(name.to_owned()));
         if let Some(arguments) = arguments {
             params.insert("arguments".to_owned(), Value::Object(arguments));
@@ -153,7 +156,7 @@ impl HostedRegistry {
             .send(
                 "tools/call",
                 Some(name),
-                params.clone(),
+                &params,
                 AuthPosture::AuthRequired,
                 MAX_HOSTED_MCP_RESPONSE_BYTES,
             )
@@ -165,13 +168,13 @@ impl HostedRegistry {
             outcome,
             Err(HostedFailure::SignIn(_)
                 | HostedFailure::Request(LpmError::AuthRequired | LpmError::SessionExpired))
-        ) && self.login_changed()
+        ) && self.login_changed().await
         {
             outcome = self
                 .send(
                     "tools/call",
                     Some(name),
-                    params,
+                    &params,
                     AuthPosture::AuthRequired,
                     MAX_HOSTED_MCP_RESPONSE_BYTES,
                 )
@@ -185,33 +188,36 @@ impl HostedRegistry {
         }
     }
 
-    /// Read the stored login again, and say whether it differs from the one
-    /// the failed request used.
-    fn login_changed(&self) -> bool {
-        let Some(session) = self.client.session() else {
+    /// Read the stored login again on a blocking thread, and say whether it
+    /// differs from the one the failed request used.
+    async fn login_changed(&self) -> bool {
+        let Some(session) = self.client.session().map(Arc::clone) else {
             return false;
         };
-        let before = session.current_bearer_lazy().ok().flatten();
-        session.reread_stored_credentials().unwrap_or(false)
-            && session.current_bearer_lazy().ok().flatten() != before
+        tokio::task::spawn_blocking(move || {
+            let before = session.current_bearer_lazy().ok().flatten();
+            session.reread_stored_credentials().unwrap_or(false)
+                && session.current_bearer_lazy().ok().flatten() != before
+        })
+        .await
+        .unwrap_or(false)
     }
 
     async fn send(
         &self,
         method: &str,
         name: Option<&str>,
-        mut params: Map<String, Value>,
+        params: &Map<String, Value>,
         posture: AuthPosture,
         max_response_bytes: usize,
     ) -> Result<(Value, usize), HostedFailure> {
-        params.insert("_meta".to_owned(), request_meta());
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let body = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }))
+        let body = serde_json::to_vec(&JsonRpcRequest {
+            jsonrpc: "2.0",
+            id,
+            method,
+            params: ParamsWithMeta { params },
+        })
         .map_err(|error| HostedFailure::Protocol(error.to_string()))?;
         let answer = self
             .client
@@ -290,17 +296,60 @@ impl HostedRegistry {
     }
 }
 
+#[derive(Serialize)]
+struct JsonRpcRequest<'a, P: Serialize> {
+    jsonrpc: &'static str,
+    id: u64,
+    method: &'a str,
+    params: P,
+}
+
+#[derive(Serialize)]
+struct EmptyCapabilities {}
+
+#[derive(Serialize)]
+struct ClientInfo {
+    name: &'static str,
+    version: &'static str,
+}
+
 /// `_meta` for a 2026-07-28 request, which carries what an `initialize`
 /// handshake used to.
-fn request_meta() -> Value {
-    json!({
-        "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-        "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {
-            "name": "lpm",
-            "version": env!("CARGO_PKG_VERSION"),
-        },
-    })
+#[derive(Serialize)]
+struct RequestMeta {
+    #[serde(rename = "io.modelcontextprotocol/protocolVersion")]
+    protocol_version: &'static str,
+    #[serde(rename = "io.modelcontextprotocol/clientCapabilities")]
+    client_capabilities: EmptyCapabilities,
+    #[serde(rename = "io.modelcontextprotocol/clientInfo")]
+    client_info: ClientInfo,
+}
+
+const REQUEST_META: RequestMeta = RequestMeta {
+    protocol_version: PROTOCOL_VERSION,
+    client_capabilities: EmptyCapabilities {},
+    client_info: ClientInfo {
+        name: "lpm",
+        version: env!("CARGO_PKG_VERSION"),
+    },
+};
+
+struct ParamsWithMeta<'a> {
+    params: &'a Map<String, Value>,
+}
+
+impl Serialize for ParamsWithMeta<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let extra = usize::from(!self.params.contains_key("_meta"));
+        let mut map = serializer.serialize_map(Some(self.params.len() + extra))?;
+        for (key, value) in self.params {
+            if key != "_meta" {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.serialize_entry("_meta", &REQUEST_META)?;
+        map.end()
+    }
 }
 
 /// A tool result from the hosted server, as this server's own. Metadata
@@ -386,32 +435,69 @@ fn response_in(body: &[u8], id: u64) -> Option<Result<Value, ErrorData>> {
     message.remove("result").map(Ok)
 }
 
-/// The data of each event in a `text/event-stream` body.
+/// The data of each event in a `text/event-stream` body, streamed lazily in one pass
+/// without rewriting line endings across the entire body.
 fn event_data(body: &[u8]) -> impl Iterator<Item = String> + '_ {
-    // An event stream may end its lines with CRLF, LF, or a lone CR.
-    let text = String::from_utf8_lossy(body)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    let mut events = Vec::new();
-    let mut data = String::new();
-    for line in text.split('\n') {
-        if line.is_empty() {
-            if !data.is_empty() {
-                events.push(std::mem::take(&mut data));
+    EventDataIter {
+        text: String::from_utf8_lossy(body),
+        pos: 0,
+    }
+}
+
+struct EventDataIter<'a> {
+    text: Cow<'a, str>,
+    pos: usize,
+}
+
+fn next_sse_line<'a>(text: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let bytes = text.as_bytes();
+    if *pos >= bytes.len() {
+        return None;
+    }
+    let start = *pos;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                *pos = i + 1;
+                return Some(&text[start..i]);
             }
-            continue;
-        }
-        if let Some(value) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
+            b'\r' => {
+                *pos = if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                return Some(&text[start..i]);
             }
-            data.push_str(value.strip_prefix(' ').unwrap_or(value));
+            _ => i += 1,
         }
     }
-    if !data.is_empty() {
-        events.push(data);
+    *pos = bytes.len();
+    Some(&text[start..])
+}
+
+impl Iterator for EventDataIter<'_> {
+    type Item = String;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut data = String::new();
+        while let Some(line) = next_sse_line(&self.text, &mut self.pos) {
+            if line.is_empty() {
+                if !data.is_empty() {
+                    return Some(data);
+                }
+                continue;
+            }
+            if let Some(value) = line.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(value.strip_prefix(' ').unwrap_or(value));
+            }
+        }
+        if !data.is_empty() { Some(data) } else { None }
     }
-    events.into_iter()
 }
 
 /// The message of a JSON-RPC error answer, shortened for quoting.
@@ -431,6 +517,7 @@ fn error_message(answer: &HostedMcpAnswer) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn answer(status: u16, content_type: &str, body: &str) -> HostedMcpAnswer {
         HostedMcpAnswer {
@@ -624,5 +711,40 @@ mod tests {
 
         assert_eq!(message.chars().count(), MAX_MESSAGE_CHARS + 1);
         assert!(message.ends_with('…'));
+    }
+
+    #[test]
+    fn params_with_meta_serializes_borrowed_params_and_protocol_meta() {
+        let mut params = Map::new();
+        params.insert("name".to_owned(), Value::String("lpm_search".to_owned()));
+        params.insert("arguments".to_owned(), json!({ "q": "zod" }));
+
+        let serialized: Value = serde_json::from_slice(
+            &serde_json::to_vec(&JsonRpcRequest {
+                jsonrpc: "2.0",
+                id: 9,
+                method: "tools/call",
+                params: ParamsWithMeta { params: &params },
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(serialized["jsonrpc"], "2.0");
+        assert_eq!(serialized["id"], 9);
+        assert_eq!(serialized["method"], "tools/call");
+        assert_eq!(serialized["params"]["name"], "lpm_search");
+        assert_eq!(serialized["params"]["arguments"]["q"], "zod");
+        assert_eq!(
+            serialized["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+            PROTOCOL_VERSION
+        );
+    }
+
+    #[test]
+    fn event_data_streams_crlf_lf_lone_cr_and_trailing_event_without_newline() {
+        let body = b"data: line1\r\ndata: line2\r\n\r\ndata: solo\r\rdata: trailing";
+        let events: Vec<String> = event_data(body).collect();
+        assert_eq!(events, vec!["line1\nline2", "solo", "trailing"]);
     }
 }

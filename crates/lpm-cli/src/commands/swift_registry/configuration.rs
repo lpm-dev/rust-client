@@ -218,16 +218,73 @@ fn regular_file(path: &Path, metadata: &std::fs::Metadata) -> Result<(), LpmErro
     Ok(())
 }
 
+pub(super) type FileStamp = (u128, u64);
+type CheckedRead = (Option<String>, Option<FileStamp>);
+
+fn metadata_stamp(metadata: &std::fs::Metadata) -> Option<FileStamp> {
+    let modified = metadata.modified().ok()?;
+    let nanos = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    Some((nanos, metadata.len()))
+}
+
+fn open_regular_nofollow(
+    path: &Path,
+) -> Result<Option<(std::fs::File, std::fs::Metadata)>, LpmError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(invalid(
+                path,
+                "expected a regular file, not a link or special file",
+            ));
+        }
+        Err(error) => return Err(invalid(path, error)),
+    };
+    let metadata = file.metadata().map_err(|error| invalid(path, error))?;
+    regular_file(path, &metadata)?;
+    Ok(Some((file, metadata)))
+}
+
+fn read_checked_with_stamp(path: &Path) -> Result<CheckedRead, LpmError> {
+    let Some((mut file, metadata)) = open_regular_nofollow(path)? else {
+        return Ok((None, None));
+    };
+    let stamp = metadata_stamp(&metadata);
+    let bytes = lpm_common::read_opened_file_capped(
+        &mut file,
+        path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        metadata.len(),
+    )
+    .map_err(|error| invalid(path, error))?;
+    let text = String::from_utf8(bytes).map_err(|error| invalid(path, error))?;
+    Ok((Some(text), stamp))
+}
+
+fn read_checked(path: &Path) -> Result<Option<String>, LpmError> {
+    read_checked_with_stamp(path).map(|(text, _)| text)
+}
+
 fn read(path: &Path) -> Result<Option<String>, LpmError> {
     directories(path, false)?;
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => regular_file(path, &metadata)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(invalid(path, error)),
-    }
-    lpm_common::read_text_file_capped_nofollow(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-        .map(Some)
-        .map_err(|error| invalid(path, error))
+    read_checked(path)
 }
 
 pub(super) fn load(path: &Path, host: &str) -> Result<Value, LpmError> {
@@ -243,11 +300,7 @@ fn parse(path: &Path, original: Option<&str>, host: &str) -> Result<Value, LpmEr
     Ok(config)
 }
 
-/// Holds the lock file at `lock_path`, which must be a regular file and is
-/// never followed through a link.
-pub(super) fn exclusive_lock(
-    lock_path: &Path,
-) -> Result<lpm_common::paths::SingleFileExclusiveLockHandle, LpmError> {
+fn open_lock_file(lock_path: &Path) -> Result<std::fs::File, LpmError> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -266,7 +319,62 @@ pub(super) fn exclusive_lock(
         .open(lock_path)
         .map_err(|error| invalid(lock_path, error))?;
     regular_file(lock_path, &lock_file.metadata()?)?;
+    Ok(lock_file)
+}
+
+/// Holds the lock file at `lock_path`, which must be a regular file and is
+/// never followed through a link.
+pub(super) fn exclusive_lock(
+    lock_path: &Path,
+) -> Result<lpm_common::paths::SingleFileExclusiveLockHandle, LpmError> {
+    let lock_file = open_lock_file(lock_path)?;
     lpm_common::paths::acquire_single_file_exclusive_lock_from_file(lock_file)
+}
+
+/// Holds the lock file at `lock_path`, failing if another process holds it
+/// beyond `timeout`.
+pub(super) fn exclusive_lock_within(
+    lock_path: &Path,
+    timeout: std::time::Duration,
+) -> Result<lpm_common::paths::SingleFileExclusiveLockHandle, LpmError> {
+    let lock_file = open_lock_file(lock_path)?;
+    lpm_common::paths::acquire_single_file_exclusive_lock_from_file_within(lock_file, timeout)?
+        .ok_or_else(|| {
+            LpmError::Registry(format!(
+                "Timed out waiting for SwiftPM registry lock at {}",
+                lock_path.display()
+            ))
+        })
+}
+
+/// Holds the lock file at `lock_path`, waking promptly if `cancel` is signalled
+/// while another process holds the lock.
+fn exclusive_lock_cancelable(
+    lock_path: &Path,
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
+) -> Result<lpm_common::paths::SingleFileExclusiveLockHandle, LpmError> {
+    let Some(cancel) = cancel else {
+        return exclusive_lock(lock_path);
+    };
+    const LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
+    loop {
+        if cancel.is_cancelled() {
+            return Err(LpmError::Registry(
+                "SwiftPM registry configuration update was cancelled".into(),
+            ));
+        }
+        let lock_file = open_lock_file(lock_path)?;
+        if let Some(guard) =
+            lpm_common::paths::try_acquire_single_file_exclusive_lock_from_file(lock_file)?
+        {
+            return Ok(guard);
+        }
+        if cancel.wait_cancelled_for(LOCK_POLL_INTERVAL) {
+            return Err(LpmError::Registry(
+                "SwiftPM registry configuration update was cancelled".into(),
+            ));
+        }
+    }
 }
 
 pub(super) fn update(
@@ -274,14 +382,102 @@ pub(super) fn update(
     host: &str,
     mutate: impl FnOnce(&mut Value) -> Result<(), LpmError>,
 ) -> Result<bool, LpmError> {
-    load(path, host)?;
+    update_with_post_commit_cancelable_hook(path, host, None, mutate, || {}, |(), _, _| Ok(()))
+}
+
+pub(super) fn update_cancelable(
+    path: &Path,
+    host: &str,
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
+    mutate: impl FnOnce(&mut Value) -> Result<(), LpmError>,
+) -> Result<bool, LpmError> {
+    update_with_post_commit_cancelable_hook(path, host, cancel, mutate, || {}, |(), _, _| Ok(()))
+}
+
+#[cfg(test)]
+pub(super) fn update_cancelable_with_before_commit_hook(
+    path: &Path,
+    host: &str,
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
+    mutate: impl FnOnce(&mut Value) -> Result<(), LpmError>,
+    before_commit: impl FnOnce(),
+) -> Result<bool, LpmError> {
+    update_with_post_commit_cancelable_hook(
+        path,
+        host,
+        cancel,
+        mutate,
+        before_commit,
+        |(), _, _| Ok(()),
+    )
+}
+
+pub(super) fn update_with_post_commit<T>(
+    path: &Path,
+    host: &str,
+    mutate: impl FnOnce(&mut Value) -> Result<T, LpmError>,
+    post_commit: impl FnOnce(T, bool, Option<(u128, u64)>) -> Result<(), LpmError>,
+) -> Result<bool, LpmError> {
+    update_with_post_commit_cancelable_hook(path, host, None, mutate, || {}, post_commit)
+}
+
+fn verify_unchanged_before_commit(
+    path: &Path,
+    original: Option<&str>,
+    original_stamp: Option<FileStamp>,
+) -> Result<(), LpmError> {
+    let Some((mut file, metadata)) = open_regular_nofollow(path)? else {
+        return if original.is_none() && original_stamp.is_none() {
+            Ok(())
+        } else {
+            Err(invalid(path, "file changed during setup"))
+        };
+    };
+    let current_stamp = metadata_stamp(&metadata);
+    // Short-circuit on `fstat` stamp mismatch without reading up to 16 MiB.
+    if current_stamp != original_stamp {
+        return Err(invalid(path, "file changed during setup"));
+    }
+    let bytes = lpm_common::read_opened_file_capped(
+        &mut file,
+        path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        metadata.len(),
+    )
+    .map_err(|error| invalid(path, error))?;
+    let current = String::from_utf8(bytes).map_err(|error| invalid(path, error))?;
+    if original != Some(current.as_str()) {
+        return Err(invalid(path, "file changed during setup"));
+    }
+    Ok(())
+}
+
+fn update_with_post_commit_cancelable_hook<T>(
+    path: &Path,
+    host: &str,
+    cancel: Option<&crate::swift_manifest::ProcessCancellation>,
+    mutate: impl FnOnce(&mut Value) -> Result<T, LpmError>,
+    before_commit: impl FnOnce(),
+    post_commit: impl FnOnce(T, bool, Option<(u128, u64)>) -> Result<(), LpmError>,
+) -> Result<bool, LpmError> {
+    let check_cancel = || -> Result<(), LpmError> {
+        if cancel.is_some_and(crate::swift_manifest::ProcessCancellation::is_cancelled) {
+            return Err(LpmError::Registry(
+                "SwiftPM registry configuration update was cancelled".into(),
+            ));
+        }
+        Ok(())
+    };
+    check_cancel()?;
     directories(path, true)?;
-    let _guard = exclusive_lock(&path.with_file_name(".lpm-registries.lock"))?;
-    let original = read(path)?;
+    let _guard = exclusive_lock_cancelable(&path.with_file_name(".lpm-registries.lock"), cancel)?;
+    check_cancel()?;
+    let (original, original_stamp) = read_checked_with_stamp(path)?;
     let mut config = parse(path, original.as_deref(), host)?;
     let before = config.clone();
-    mutate(&mut config)?;
+    let state = mutate(&mut config)?;
     if config == before {
+        post_commit(state, false, original_stamp)?;
         return Ok(false);
     }
     validate(path, &config, host)?;
@@ -292,9 +488,14 @@ pub(super) fn update(
             "updated configuration exceeds the size limit",
         ));
     }
-    if read(path)? != original {
-        return Err(invalid(path, "file changed during setup"));
-    }
+    check_cancel()?;
+    // Re-validate parent directories after `mutate` (which may run an external
+    // `swift` subprocess) so a symlink swap cannot redirect the atomic write.
+    directories(path, false)?;
+    verify_unchanged_before_commit(path, original.as_deref(), original_stamp)?;
+    before_commit();
+    check_cancel()?;
     lpm_common::write_file_atomic(path, rendered).map_err(|error| invalid(path, error))?;
+    post_commit(state, true, original_stamp)?;
     Ok(true)
 }

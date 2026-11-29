@@ -11,8 +11,26 @@
 //! - **Response body analysis**: surface error messages and stack traces prominently
 //! - **Failure timeline**: track when failures started and how many occurred
 
-use lpm_tunnel::webhook::CapturedWebhook;
-use serde::Serialize;
+use lpm_tunnel::webhook::{CapturedWebhook, WebhookProvider};
+use memchr::memmem::Finder;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+use std::sync::OnceLock;
+
+/// Static display name matching [`WebhookProvider::Display`] without allocating.
+#[inline]
+pub(crate) fn provider_name(provider: WebhookProvider) -> &'static str {
+    match provider {
+        WebhookProvider::Stripe => "Stripe",
+        WebhookProvider::GitHub => "GitHub",
+        WebhookProvider::Clerk => "Clerk",
+        WebhookProvider::Resend => "Resend",
+        WebhookProvider::SendGrid => "SendGrid",
+        WebhookProvider::Twilio => "Twilio",
+        WebhookProvider::Svix => "Svix",
+    }
+}
 
 /// Analyze a captured request and produce a failure diagnosis.
 ///
@@ -38,67 +56,122 @@ pub fn diagnose(webhook: &CapturedWebhook, local_port: Option<u16>) -> Option<Fa
     })
 }
 
+/// Borrowed failure fields fed incrementally into [`PatternAccumulator`].
+pub struct FailureSample<'a> {
+    pub timestamp: &'a str,
+    pub path: &'a str,
+    pub response_status: u16,
+    pub response_body: &'a [u8],
+    pub provider: Option<&'a str>,
+    pub has_signature_diagnostic: bool,
+    pub auto_acked: bool,
+}
+
+/// Incremental accumulator that groups failure captures into [`FailurePattern`]
+/// clusters without retaining all response bodies in memory simultaneously.
+#[derive(Default)]
+pub struct PatternAccumulator {
+    groups: std::collections::HashMap<String, FailurePattern>,
+    fingerprint_buf: String,
+}
+
+impl PatternAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, webhook: &CapturedWebhook) {
+        self.push_sample(FailureSample {
+            timestamp: &webhook.timestamp,
+            path: &webhook.path,
+            response_status: webhook.response_status,
+            response_body: &webhook.response_body,
+            provider: webhook.provider.map(provider_name),
+            has_signature_diagnostic: webhook.signature_diagnostic.is_some(),
+            auto_acked: webhook.auto_acked,
+        });
+    }
+
+    pub fn push_sample(&mut self, sample: FailureSample<'_>) {
+        if sample.response_status < 400 {
+            return;
+        }
+        let error_extract = extract_error_from_body(sample.response_body, sample.response_status);
+        let error_key = error_extract
+            .as_ref()
+            .map_or("", |extract| extract.message.as_str());
+        write_fingerprint(
+            &mut self.fingerprint_buf,
+            sample.response_status,
+            sample.path,
+            error_key,
+        );
+
+        match self.groups.get_mut(self.fingerprint_buf.as_str()) {
+            Some(pattern) => {
+                pattern.count += 1;
+                if sample.timestamp < pattern.first_seen.as_str() {
+                    pattern.first_seen.clear();
+                    pattern.first_seen.push_str(sample.timestamp);
+                }
+                if sample.timestamp > pattern.last_seen.as_str() {
+                    pattern.last_seen.clear();
+                    pattern.last_seen.push_str(sample.timestamp);
+                }
+                if !pattern.paths.iter().any(|p| p == sample.path) {
+                    pattern.paths.push(sample.path.to_owned());
+                }
+            }
+            None => {
+                let category = classify_failure_fields(
+                    sample.auto_acked,
+                    sample.has_signature_diagnostic,
+                    sample.response_status,
+                    sample.response_body,
+                );
+                let fingerprint = self.fingerprint_buf.clone();
+                self.groups.insert(
+                    fingerprint.clone(),
+                    FailurePattern {
+                        fingerprint,
+                        category,
+                        status: sample.response_status,
+                        count: 1,
+                        first_seen: sample.timestamp.to_owned(),
+                        last_seen: sample.timestamp.to_owned(),
+                        paths: vec![sample.path.to_owned()],
+                        error_extract,
+                        provider: sample.provider.map(str::to_owned),
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn finish(self) -> Vec<FailurePattern> {
+        let mut patterns: Vec<FailurePattern> = self
+            .groups
+            .into_values()
+            .map(|mut pattern| {
+                pattern.paths.sort();
+                pattern
+            })
+            .collect();
+        patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.count));
+        patterns
+    }
+}
+
 /// Analyze a batch of requests and detect failure patterns.
 ///
 /// Groups related failures by error fingerprint (status + path + error pattern)
 /// and returns incident-like clusters.
 pub fn detect_patterns(webhooks: &[CapturedWebhook]) -> Vec<FailurePattern> {
-    let mut groups: std::collections::HashMap<String, Vec<&CapturedWebhook>> =
-        std::collections::HashMap::new();
-
+    let mut accumulator = PatternAccumulator::new();
     for wh in webhooks {
-        if wh.response_status < 400 {
-            continue;
-        }
-        let fingerprint = compute_fingerprint(wh);
-        groups.entry(fingerprint).or_default().push(wh);
+        accumulator.push(wh);
     }
-
-    let mut patterns: Vec<FailurePattern> = groups
-        .into_iter()
-        .map(|(fingerprint, members)| {
-            let first = members[0];
-            let count = members.len();
-            let category = classify_failure(first);
-            let error_extract =
-                extract_error_from_body(&first.response_body, first.response_status);
-
-            // Time range
-            let first_seen = members
-                .iter()
-                .map(|w| w.timestamp.as_str())
-                .min()
-                .unwrap_or("")
-                .to_string();
-            let last_seen = members
-                .iter()
-                .map(|w| w.timestamp.as_str())
-                .max()
-                .unwrap_or("")
-                .to_string();
-
-            // Affected paths
-            let mut paths: Vec<String> = members.iter().map(|w| w.path.clone()).collect();
-            paths.sort();
-            paths.dedup();
-
-            FailurePattern {
-                fingerprint,
-                category,
-                status: first.response_status,
-                count,
-                first_seen,
-                last_seen,
-                paths,
-                error_extract,
-                provider: first.provider.map(|p| p.to_string()),
-            }
-        })
-        .collect();
-
-    // Sort by count descending (most frequent failures first)
-    patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.count));
-    patterns
+    accumulator.finish()
 }
 
 /// Failure diagnosis for a single request.
@@ -173,36 +246,69 @@ pub struct FailurePattern {
 // ── Classification ────────────────────────────────────────────────────
 
 fn classify_failure(webhook: &CapturedWebhook) -> FailureCategory {
-    // Auto-acked requests
-    if webhook.auto_acked {
+    classify_failure_fields(
+        webhook.auto_acked,
+        webhook.signature_diagnostic.is_some(),
+        webhook.response_status,
+        &webhook.response_body,
+    )
+}
+
+#[inline]
+fn finder_contains(
+    cell: &OnceLock<Finder<'static>>,
+    needle: &'static [u8],
+    haystack: &[u8],
+) -> bool {
+    cell.get_or_init(|| Finder::new(needle))
+        .find(haystack)
+        .is_some()
+}
+
+fn classify_failure_fields(
+    auto_acked: bool,
+    has_signature_diagnostic: bool,
+    response_status: u16,
+    response_body: &[u8],
+) -> FailureCategory {
+    static NOT_RUNNING: OnceLock<Finder<'static>> = OnceLock::new();
+    static BAD_GATEWAY: OnceLock<Finder<'static>> = OnceLock::new();
+    static TIMED_OUT: OnceLock<Finder<'static>> = OnceLock::new();
+    static ERROR_UPPER: OnceLock<Finder<'static>> = OnceLock::new();
+    static ERROR_LOWER: OnceLock<Finder<'static>> = OnceLock::new();
+    static STACK: OnceLock<Finder<'static>> = OnceLock::new();
+
+    if auto_acked {
         return FailureCategory::AutoAcked;
     }
 
-    // Signature failure (detected by the signature diagnostic engine)
-    if webhook.signature_diagnostic.is_some() {
+    if has_signature_diagnostic {
         return FailureCategory::SignatureFailure;
     }
 
-    // Server down (502 with our specific message)
-    if webhook.response_status == 502 {
-        let body = String::from_utf8_lossy(&webhook.response_body);
-        if body.contains("local dev server is not running") || body.contains("502 Bad Gateway") {
+    if response_status == 502 {
+        if finder_contains(
+            &NOT_RUNNING,
+            b"local dev server is not running",
+            response_body,
+        ) || finder_contains(&BAD_GATEWAY, b"502 Bad Gateway", response_body)
+        {
             return FailureCategory::ServerDown;
         }
-        if body.contains("timed out") {
+        if finder_contains(&TIMED_OUT, b"timed out", response_body) {
             return FailureCategory::Timeout;
         }
     }
 
-    // Client errors
-    if webhook.response_status >= 400 && webhook.response_status < 500 {
+    if (400..500).contains(&response_status) {
         return FailureCategory::ClientError;
     }
 
-    // Server errors — try to extract info
-    if webhook.response_status >= 500 {
-        let body = String::from_utf8_lossy(&webhook.response_body);
-        if body.contains("Error") || body.contains("error") || body.contains("stack") {
+    if response_status >= 500 {
+        if finder_contains(&ERROR_UPPER, b"Error", response_body)
+            || finder_contains(&ERROR_LOWER, b"error", response_body)
+            || finder_contains(&STACK, b"stack", response_body)
+        {
             return FailureCategory::ServerError;
         }
         return FailureCategory::ServerErrorOpaque;
@@ -218,133 +324,564 @@ fn extract_error_from_body(body: &[u8], status: u16) -> Option<ErrorExtract> {
         return None;
     }
 
-    // Try JSON error extraction first
-    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
-        return extract_from_json(&json);
+    // Stream-project only error-related JSON fields so large response payloads
+    // (up to tens of MiB of unrelated data) never materialize a full DOM tree.
+    if let Ok(projected) = serde_json::from_slice::<ProjectedJsonDocument>(body) {
+        return projected.into_error_extract();
     }
 
-    // Try plain text extraction (stack traces, error messages)
-    let text = String::from_utf8_lossy(body);
-    extract_from_text(&text)
+    // Plain text fallback (stack traces, error messages), borrowing UTF-8 without copying.
+    match std::str::from_utf8(body) {
+        Ok(text) => extract_from_text(text),
+        Err(_) => {
+            let text = String::from_utf8_lossy(body);
+            extract_from_text(&text)
+        }
+    }
 }
 
-/// Extract error info from a JSON response body.
-///
-/// Handles common patterns:
-/// - `{"error": "message"}` or `{"error": {"message": "..."}}`
-/// - `{"message": "..."}`
-/// - `{"errors": [{"message": "..."}]}`
-/// - `{"stack": "Error: ...\n    at ..."}`
-/// - Next.js: `{"error": "...", "message": "...", "statusCode": 500}`
+#[cfg(test)]
 fn extract_from_json(json: &serde_json::Value) -> Option<ErrorExtract> {
-    let mut message = None;
-    let mut error_type = None;
-    let mut stack_trace = None;
-
-    // Extract message from common fields
-    if let Some(err) = json.get("error") {
-        match err {
-            serde_json::Value::String(s) => message = Some(s.clone()),
-            serde_json::Value::Object(obj) => {
-                if let Some(serde_json::Value::String(msg)) = obj.get("message") {
-                    message = Some(msg.clone());
-                }
-                if let Some(serde_json::Value::String(t)) = obj.get("type") {
-                    error_type = Some(t.clone());
-                }
-                if let Some(serde_json::Value::String(t)) = obj.get("name") {
-                    error_type = Some(t.clone());
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if message.is_none()
-        && let Some(serde_json::Value::String(msg)) = json.get("message")
-    {
-        message = Some(msg.clone());
-    }
-
-    // Check for array errors: {"errors": [{"message": "..."}]}
-    if message.is_none()
-        && let Some(serde_json::Value::Array(errors)) = json.get("errors")
-        && let Some(first) = errors.first()
-        && let Some(serde_json::Value::String(msg)) = first.get("message")
-    {
-        message = Some(msg.clone());
-    }
-
-    // Extract error type from top-level fields
-    if error_type.is_none() {
-        for field in &["name", "type", "code", "errorType"] {
-            if let Some(serde_json::Value::String(t)) = json.get(*field) {
-                error_type = Some(t.clone());
-                break;
-            }
-        }
-    }
-
-    // Extract stack trace
-    if let Some(serde_json::Value::String(stack)) = json.get("stack") {
-        let lines: Vec<String> = stack.lines().map(|l| l.to_string()).collect();
-        if lines.len() > 1 {
-            stack_trace = Some(lines);
-        }
-    }
-
-    message.map(|msg| ErrorExtract {
-        message: msg,
-        stack_trace,
-        error_type,
-    })
+    let bytes = serde_json::to_vec(json).ok()?;
+    serde_json::from_slice::<ProjectedJsonDocument>(&bytes)
+        .ok()?
+        .into_error_extract()
 }
 
-/// Extract error info from plain text (HTML error pages, raw stack traces).
+/// Strictly validates and discards any JSON value via `deserialize_any`,
+/// matching `serde_json::Value`'s rejection of lone UTF-16 surrogates,
+/// out-of-range numbers, and nesting depth limits without retaining a DOM tree.
+struct StrictIgnoredJson;
+
+impl<'de> Deserialize<'de> for StrictIgnoredJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StrictIgnoredJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
+                Ok(StrictIgnoredJson)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<StrictIgnoredJson, StrictIgnoredJson>()?
+                    .is_some()
+                {}
+                Ok(StrictIgnoredJson)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Captures an optional JSON string value while strictly validating and
+/// skipping any non-string value in O(1) memory.
+struct OptionalJsonString(Option<String>);
+
+impl<'de> Deserialize<'de> for OptionalJsonString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptionalJsonString;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(Some(v.to_owned())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(Some(v)))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<StrictIgnoredJson, StrictIgnoredJson>()?
+                    .is_some()
+                {}
+                Ok(OptionalJsonString(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+enum ErrorObjKey {
+    Message,
+    Type,
+    Name,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for ErrorObjKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = ErrorObjKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "message" => ErrorObjKey::Message,
+                    "type" => ErrorObjKey::Type,
+                    "name" => ErrorObjKey::Name,
+                    _ => ErrorObjKey::Other,
+                })
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+enum EntryKey {
+    Message,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for EntryKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = EntryKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(if v == "message" {
+                    EntryKey::Message
+                } else {
+                    EntryKey::Other
+                })
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+enum TopKey {
+    Error,
+    Message,
+    Errors,
+    Name,
+    Type,
+    Code,
+    ErrorType,
+    Stack,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for TopKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = TopKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "error" => TopKey::Error,
+                    "message" => TopKey::Message,
+                    "errors" => TopKey::Errors,
+                    "name" => TopKey::Name,
+                    "type" => TopKey::Type,
+                    "code" => TopKey::Code,
+                    "errorType" => TopKey::ErrorType,
+                    "stack" => TopKey::Stack,
+                    _ => TopKey::Other,
+                })
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+enum ProjectedErrorField {
+    String(String),
+    Object {
+        message: Option<String>,
+        error_type: Option<String>,
+        name: Option<String>,
+    },
+    Other,
+}
+
+impl<'de> Deserialize<'de> for ProjectedErrorField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ProjectedErrorField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ProjectedErrorField::String(v.to_owned()))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ProjectedErrorField::String(v))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut message = None;
+                let mut error_type = None;
+                let mut name = None;
+                while let Some(key) = map.next_key::<ErrorObjKey>()? {
+                    match key {
+                        ErrorObjKey::Message => message = map.next_value::<OptionalJsonString>()?.0,
+                        ErrorObjKey::Type => error_type = map.next_value::<OptionalJsonString>()?.0,
+                        ErrorObjKey::Name => name = map.next_value::<OptionalJsonString>()?.0,
+                        ErrorObjKey::Other => {
+                            let _ = map.next_value::<StrictIgnoredJson>()?;
+                        }
+                    }
+                }
+                Ok(ProjectedErrorField::Object {
+                    message,
+                    error_type,
+                    name,
+                })
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ProjectedErrorField::Other)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ProjectedErrorField::Other)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ProjectedErrorField::Other)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ProjectedErrorField::Other)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ProjectedErrorField::Other)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ProjectedErrorField::Other)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
+                Ok(ProjectedErrorField::Other)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Extracts `errors[0].message` if `errors` is a JSON array whose first element
+/// is an object with a string `message`, skipping all remaining elements.
+struct FirstArrayErrorMessage(Option<String>);
+
+impl<'de> Deserialize<'de> for FirstArrayErrorMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FirstEntry(Option<String>);
+        impl<'de> Deserialize<'de> for FirstEntry {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct EntryV;
+                impl<'de> Visitor<'de> for EntryV {
+                    type Value = FirstEntry;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut message = None;
+                        while let Some(key) = map.next_key::<EntryKey>()? {
+                            match key {
+                                EntryKey::Message => {
+                                    message = map.next_value::<OptionalJsonString>()?.0;
+                                }
+                                EntryKey::Other => {
+                                    let _ = map.next_value::<StrictIgnoredJson>()?;
+                                }
+                            }
+                        }
+                        Ok(FirstEntry(message))
+                    }
+                    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(FirstEntry(None))
+                    }
+                    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(FirstEntry(None))
+                    }
+                    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(FirstEntry(None))
+                    }
+                    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(FirstEntry(None))
+                    }
+                    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(FirstEntry(None))
+                    }
+                    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(FirstEntry(None))
+                    }
+                    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(FirstEntry(None))
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
+                        Ok(FirstEntry(None))
+                    }
+                }
+                deserializer.deserialize_any(EntryV)
+            }
+        }
+
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FirstArrayErrorMessage;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let first = seq.next_element::<FirstEntry>()?.and_then(|entry| entry.0);
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
+                Ok(FirstArrayErrorMessage(first))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FirstArrayErrorMessage(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(FirstArrayErrorMessage(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(FirstArrayErrorMessage(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FirstArrayErrorMessage(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(FirstArrayErrorMessage(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FirstArrayErrorMessage(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FirstArrayErrorMessage(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<StrictIgnoredJson, StrictIgnoredJson>()?
+                    .is_some()
+                {}
+                Ok(FirstArrayErrorMessage(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct ProjectedJsonDocument {
+    error: Option<ProjectedErrorField>,
+    message: Option<String>,
+    first_array_message: Option<String>,
+    name: Option<String>,
+    kind: Option<String>,
+    code: Option<String>,
+    error_type: Option<String>,
+    stack: Option<String>,
+}
+
+impl ProjectedJsonDocument {
+    fn into_error_extract(self) -> Option<ErrorExtract> {
+        let mut message = None;
+        let mut error_type = None;
+
+        if let Some(err) = self.error {
+            match err {
+                ProjectedErrorField::String(s) => message = Some(s),
+                ProjectedErrorField::Object {
+                    message: nested_message,
+                    error_type: nested_type,
+                    name: nested_name,
+                } => {
+                    message = nested_message;
+                    if let Some(t) = nested_type {
+                        error_type = Some(t);
+                    }
+                    if let Some(n) = nested_name {
+                        error_type = Some(n);
+                    }
+                }
+                ProjectedErrorField::Other => {}
+            }
+        }
+
+        if message.is_none() {
+            message = self.message;
+        }
+        if message.is_none() {
+            message = self.first_array_message;
+        }
+        if error_type.is_none() {
+            error_type = self.name.or(self.kind).or(self.code).or(self.error_type);
+        }
+
+        let stack_trace = self.stack.and_then(|stack| {
+            let lines: Vec<String> = stack.lines().map(str::to_owned).collect();
+            (lines.len() > 1).then_some(lines)
+        });
+
+        message.map(|msg| ErrorExtract {
+            message: msg,
+            stack_trace,
+            error_type,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ProjectedJsonDocument {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ProjectedJsonDocument;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON document")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut doc = ProjectedJsonDocument::default();
+                while let Some(key) = map.next_key::<TopKey>()? {
+                    match key {
+                        TopKey::Error => doc.error = Some(map.next_value::<ProjectedErrorField>()?),
+                        TopKey::Message => doc.message = map.next_value::<OptionalJsonString>()?.0,
+                        TopKey::Errors => {
+                            doc.first_array_message = map.next_value::<FirstArrayErrorMessage>()?.0;
+                        }
+                        TopKey::Name => doc.name = map.next_value::<OptionalJsonString>()?.0,
+                        TopKey::Type => doc.kind = map.next_value::<OptionalJsonString>()?.0,
+                        TopKey::Code => doc.code = map.next_value::<OptionalJsonString>()?.0,
+                        TopKey::ErrorType => {
+                            doc.error_type = map.next_value::<OptionalJsonString>()?.0;
+                        }
+                        TopKey::Stack => doc.stack = map.next_value::<OptionalJsonString>()?.0,
+                        TopKey::Other => {
+                            let _ = map.next_value::<StrictIgnoredJson>()?;
+                        }
+                    }
+                }
+                Ok(doc)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ProjectedJsonDocument::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ProjectedJsonDocument::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ProjectedJsonDocument::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ProjectedJsonDocument::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ProjectedJsonDocument::default())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ProjectedJsonDocument::default())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ProjectedJsonDocument::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<StrictIgnoredJson>()?.is_some() {}
+                Ok(ProjectedJsonDocument::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Extract error info from plain text (HTML error pages, raw stack traces)
+/// in a single streaming pass without collecting every line of the body.
 fn extract_from_text(text: &str) -> Option<ErrorExtract> {
     if text.is_empty() {
         return None;
     }
 
-    let lines: Vec<&str> = text.lines().collect();
+    let mut lines = text.lines();
+    let mut first_non_empty: Option<&str> = None;
+    let mut prev_line: Option<&str> = None;
 
-    // Look for stack trace patterns (Node.js, Python, etc.)
-    let stack_start = lines
-        .iter()
-        .position(|l| l.contains("    at ") || l.starts_with("Traceback"));
+    while let Some(line) = lines.next() {
+        if first_non_empty.is_none() && !line.trim().is_empty() {
+            first_non_empty = Some(line);
+        }
+        if line.contains("    at ") || line.starts_with("Traceback") {
+            let message = prev_line.unwrap_or(line).trim().to_string();
+            let mut stack_lines = Vec::with_capacity(20);
+            stack_lines.push(line.to_string());
+            for extra in lines.take(19) {
+                stack_lines.push(extra.to_string());
+            }
+            let error_type = message
+                .split_once(':')
+                .filter(|(name, _)| {
+                    name.chars().all(|c| c.is_alphanumeric())
+                        && name.chars().next().is_some_and(|c| c.is_uppercase())
+                })
+                .map(|(name, _)| name.to_string());
 
-    if let Some(start) = stack_start {
-        // The line before the stack is usually the error message
-        let message = if start > 0 {
-            lines[start - 1].trim().to_string()
-        } else {
-            lines[0].trim().to_string()
-        };
-
-        let stack_lines: Vec<String> = lines[start..]
-            .iter()
-            .take(20) // Cap stack trace at 20 lines
-            .map(|l| l.to_string())
-            .collect();
-
-        // Try to extract error type from message (e.g., "TypeError: ...")
-        let error_type = message
-            .split_once(':')
-            .filter(|(name, _)| {
-                name.chars().all(|c| c.is_alphanumeric())
-                    && name.chars().next().is_some_and(|c| c.is_uppercase())
-            })
-            .map(|(name, _)| name.to_string());
-
-        return Some(ErrorExtract {
-            message,
-            stack_trace: Some(stack_lines),
-            error_type,
-        });
+            return Some(ErrorExtract {
+                message,
+                stack_trace: Some(stack_lines),
+                error_type,
+            });
+        }
+        prev_line = Some(line);
     }
 
-    // No stack trace — use the first non-empty line as the message
-    let first_line = lines.iter().find(|l| !l.trim().is_empty())?;
+    let first_line = first_non_empty?;
     Some(ErrorExtract {
         message: first_line.trim().to_string(),
         stack_trace: None,
@@ -354,27 +891,25 @@ fn extract_from_text(text: &str) -> Option<ErrorExtract> {
 
 // ── Fingerprinting ────────────────────────────────────────────────────
 
-/// Compute a fingerprint for grouping related failures.
-///
-/// Uses status code + path + first line of the error message to produce
-/// a stable grouping key. Related failures with the same root cause will
-/// have the same fingerprint even if timestamps or request bodies differ.
+/// Compute a fingerprint for grouping related failures into `out`.
+fn write_fingerprint(out: &mut String, status: u16, path: &str, error_key: &str) {
+    let error_prefix = if error_key.len() > 80 {
+        &error_key[..error_key.floor_char_boundary(80)]
+    } else {
+        error_key
+    };
+    out.clear();
+    let _ = write!(out, "{status}:{path}:{error_prefix}");
+}
+
+#[cfg(test)]
 fn compute_fingerprint(webhook: &CapturedWebhook) -> String {
     let error_key = extract_error_from_body(&webhook.response_body, webhook.response_status)
         .map(|e| e.message)
         .unwrap_or_default();
-
-    // Truncate the error message to avoid fingerprint explosion from dynamic data
-    let error_prefix = if error_key.len() > 80 {
-        &error_key[..80]
-    } else {
-        &error_key
-    };
-
-    format!(
-        "{}:{}:{}",
-        webhook.response_status, webhook.path, error_prefix
-    )
+    let mut out = String::new();
+    write_fingerprint(&mut out, webhook.response_status, &webhook.path, &error_key);
+    out
 }
 
 // ── Guidance generation ───────────────────────────────────────────────
@@ -750,5 +1285,30 @@ mod tests {
         let mut w2 = make_webhook(500, br#"{"error":"boom"}"#);
         w2.path = "/api/other".to_string();
         assert_ne!(compute_fingerprint(&w1), compute_fingerprint(&w2));
+    }
+
+    #[test]
+    fn fingerprint_truncates_multibyte_utf8_errors_without_panicking() {
+        let message = format!("{}ééé", "a".repeat(79));
+        let body = serde_json::json!({ "error": message }).to_string();
+        let wh = make_webhook(500, body.as_bytes());
+        let fp = compute_fingerprint(&wh);
+        assert!(fp.starts_with("500:/api/webhook:"));
+        assert!(fp.len() <= "500:/api/webhook:".len() + 80);
+    }
+
+    #[test]
+    fn projected_json_rejects_lone_surrogate_in_ignored_field_and_falls_back_to_text() {
+        let body = br#"{"message":"structured","ignored":"\uD800"}"#;
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(body).is_err(),
+            "serde_json::Value must reject lone surrogate in ignored field"
+        );
+        let extract = extract_error_from_body(body, 500);
+        assert_ne!(
+            extract.as_ref().map(|e| e.message.as_str()),
+            Some("structured"),
+            "projected JSON must reject lone surrogate in ignored field and fall back to text"
+        );
     }
 }

@@ -9,8 +9,15 @@ use lpm_tunnel::webhook::CapturedWebhook;
 use lpm_tunnel::webhook_buffer::WebhookBuffer;
 use lpm_tunnel::ws_capture::WsEvent;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock as SyncRwLock};
 use tokio::sync::{RwLock, broadcast};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DbRefreshEvent {
+    Refresh,
+    StorageError,
+}
 
 /// Maximum number of requests held in the in-memory ring buffer.
 const DEFAULT_BUFFER_CAPACITY: usize = 1000;
@@ -121,12 +128,24 @@ struct Inner {
     db: Option<InspectorDb>,
     /// Whether SSE should watch SQLite for captures written by another process.
     observe_database: bool,
+    /// Shared broadcast channel for external-database revision notifications.
+    db_refresh_tx: broadcast::Sender<DbRefreshEvent>,
+    /// Whether a single shared observer task is currently polling `db_refresh_tx`.
+    db_watcher_running: AtomicBool,
     /// WebSocket events ring buffer (bounded, FIFO eviction).
     ws_events: RwLock<WsEventBuffer>,
     /// Broadcast channel for real-time WS event streaming to browser.
     ws_sse_tx: broadcast::Sender<Arc<WsEvent>>,
     /// Active session ID for tagging requests.
     session_id: SyncRwLock<Option<String>>,
+    /// Serializes session deletion (flush + delete + live eviction) against
+    /// live capture publication so a queued capture for a deleted session can
+    /// neither escape eviction nor fail a later batch's foreign key check.
+    session_mutation_gate: RwLock<()>,
+    /// Incremented under `session_mutation_gate.write()` after every committed
+    /// deletion so durable captures (which commit SQLite rows outside the gate)
+    /// can detect concurrent deletion before publishing into the live buffer.
+    deletion_epoch: AtomicU64,
     /// The local endpoint being tunneled and replayed.
     local_target: Arc<SyncRwLock<lpm_common::LocalTarget>>,
     /// The tunnel URL (set after connection).
@@ -166,6 +185,7 @@ impl InspectorState {
     pub fn new_for_target(local_target: lpm_common::LocalTarget) -> Self {
         let (sse_tx, _) = broadcast::channel(SSE_BROADCAST_CAPACITY);
         let (ws_sse_tx, _) = broadcast::channel(SSE_BROADCAST_CAPACITY);
+        let (db_refresh_tx, _) = broadcast::channel(16);
         Self {
             inner: Arc::new(Inner {
                 buffer: RwLock::new(WebhookBuffer::with_limits(
@@ -175,9 +195,13 @@ impl InspectorState {
                 sse_tx,
                 db: None,
                 observe_database: false,
+                db_refresh_tx,
+                db_watcher_running: AtomicBool::new(false),
                 ws_events: RwLock::new(WsEventBuffer::new()),
                 ws_sse_tx,
                 session_id: SyncRwLock::new(None),
+                session_mutation_gate: RwLock::new(()),
+                deletion_epoch: AtomicU64::new(0),
                 local_target: Arc::new(SyncRwLock::new(local_target)),
                 tunnel_url: SyncRwLock::new(None),
                 auth_token: generate_auth_token(),
@@ -226,6 +250,7 @@ impl InspectorState {
     ) -> Self {
         let (sse_tx, _) = broadcast::channel(SSE_BROADCAST_CAPACITY);
         let (ws_sse_tx, _) = broadcast::channel(SSE_BROADCAST_CAPACITY);
+        let (db_refresh_tx, _) = broadcast::channel(16);
         Self {
             inner: Arc::new(Inner {
                 buffer: RwLock::new(WebhookBuffer::with_limits(
@@ -235,9 +260,13 @@ impl InspectorState {
                 sse_tx,
                 db: Some(db),
                 observe_database,
+                db_refresh_tx,
+                db_watcher_running: AtomicBool::new(false),
                 ws_events: RwLock::new(WsEventBuffer::new()),
                 ws_sse_tx,
                 session_id: SyncRwLock::new(None),
+                session_mutation_gate: RwLock::new(()),
+                deletion_epoch: AtomicU64::new(0),
                 local_target: Arc::new(SyncRwLock::new(local_target)),
                 tunnel_url: SyncRwLock::new(None),
                 auth_token: generate_auth_token(),
@@ -257,6 +286,7 @@ impl InspectorState {
 
     /// Push an already shared request without copying its headers and bodies.
     pub async fn push_shared(&self, webhook: Arc<CapturedWebhook>) {
+        let _gate = self.inner.session_mutation_gate.read().await;
         let session_id = self
             .inner
             .session_id
@@ -293,26 +323,59 @@ impl InspectorState {
             self.push_shared(Arc::clone(&captured.webhook)).await;
             return;
         }
+        let result = self
+            .push_durable_with_hook(Arc::clone(&captured.webhook), async {})
+            .await;
+        captured.complete_persistence(result);
+    }
+
+    async fn push_durable_with_hook(
+        &self,
+        webhook: Arc<CapturedWebhook>,
+        after_durable_insert: impl std::future::Future<Output = ()>,
+    ) -> Result<(), String> {
+        // Perform the durable SQLite insert WITHOUT holding `session_mutation_gate`
+        // so queued deletions waiting on `control_gate` can never form a writer
+        // barrier blocking live `push_shared` captures. Verify against
+        // `deletion_epoch` (and SQLite's WAL reader on epoch mismatch) under the
+        // short read gate before publishing into the live buffer.
+        let epoch_before = self.inner.deletion_epoch.load(Ordering::Acquire);
         let session_id = self
             .inner
             .session_id
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let result = match &self.inner.db {
-            Some(db) => {
-                db.insert_durable_request(Arc::clone(&captured.webhook), session_id.clone())
-                    .await
-            }
-            None => Err("inspector database is unavailable".to_owned()),
+        let Some(db) = self.inner.db.as_ref() else {
+            let error = "inspector database is unavailable".to_owned();
+            tracing::warn!("auto-ack capture persistence failed: {error}");
+            return Err(error);
         };
+        let result = db
+            .insert_durable_request(Arc::clone(&webhook), session_id.clone())
+            .await;
+        after_durable_insert.await;
         if result.is_ok() {
-            self.publish_capture(Arc::clone(&captured.webhook), session_id)
-                .await;
+            loop {
+                let epoch = self.inner.deletion_epoch.load(Ordering::Acquire);
+                let still_exists = if epoch == epoch_before {
+                    true
+                } else {
+                    db.request_exists(&webhook.id).await.unwrap_or(false)
+                };
+                let _gate = self.inner.session_mutation_gate.read().await;
+                if self.inner.deletion_epoch.load(Ordering::Acquire) != epoch {
+                    continue;
+                }
+                if still_exists {
+                    self.publish_capture(webhook, session_id).await;
+                }
+                break;
+            }
         } else if let Err(error) = &result {
             tracing::warn!("auto-ack capture persistence failed: {error}");
         }
-        captured.complete_persistence(result);
+        result
     }
 
     /// Get all requests currently in the buffer (oldest first).
@@ -348,6 +411,27 @@ impl InspectorState {
         let mut requests = self.get_all().await;
         requests.reverse();
         Ok(requests)
+    }
+
+    /// Detect failure patterns across the newest capture window, streaming
+    /// SQLite rows one at a time when persistence is enabled.
+    pub async fn detect_failure_patterns_persisted(
+        &self,
+    ) -> Result<Vec<crate::failure::FailurePattern>, rusqlite::Error> {
+        if let Some(ref db) = self.inner.db {
+            return db.detect_failure_patterns(DEFAULT_BUFFER_CAPACITY).await;
+        }
+        let buf = self.inner.buffer.read().await;
+        let mut failed: Vec<&CapturedWebhook> =
+            buf.iter().filter(|w| w.response_status >= 400).collect();
+        // Match SQLite's `ORDER BY timestamp DESC, id DESC` so persisted and
+        // live paths pick the exact same representative on equal timestamps.
+        failed.sort_unstable_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
+        let mut accumulator = crate::failure::PatternAccumulator::new();
+        for webhook in failed {
+            accumulator.push(webhook);
+        }
+        Ok(accumulator.finish())
     }
 
     /// Get the number of requests in the buffer.
@@ -446,9 +530,129 @@ impl InspectorState {
             .collect()
     }
 
+    /// Aggregate WebSocket connection summaries without cloning buffered frame payloads.
+    pub async fn ws_connection_summaries(&self) -> Vec<crate::api::WsConnectionSummary> {
+        let buf = self.inner.ws_events.read().await;
+        let mut connections: std::collections::HashMap<&str, crate::api::WsConnectionSummary> =
+            std::collections::HashMap::new();
+
+        for event in &buf.events {
+            let conn_id = event.connection_id();
+            let entry = if let Some(entry) = connections.get_mut(conn_id) {
+                entry
+            } else {
+                connections
+                    .entry(conn_id)
+                    .or_insert_with(|| crate::api::WsConnectionSummary {
+                        connection_id: conn_id.to_owned(),
+                        url: String::new(),
+                        started_at: String::new(),
+                        ended_at: None,
+                        frame_count: 0,
+                        inbound_frames: 0,
+                        outbound_frames: 0,
+                        total_bytes: 0,
+                    })
+            };
+
+            match event.as_ref() {
+                WsEvent::Connected { url, timestamp, .. } => {
+                    entry.url.clone_from(url);
+                    entry.started_at.clone_from(timestamp);
+                }
+                WsEvent::Frame {
+                    direction, size, ..
+                } => {
+                    entry.frame_count += 1;
+                    entry.total_bytes += size;
+                    match direction {
+                        lpm_tunnel::ws_capture::FrameDirection::Inbound => {
+                            entry.inbound_frames += 1;
+                        }
+                        lpm_tunnel::ws_capture::FrameDirection::Outbound => {
+                            entry.outbound_frames += 1;
+                        }
+                    }
+                }
+                WsEvent::Closed { timestamp, .. } => {
+                    entry.ended_at = Some(timestamp.clone());
+                }
+            }
+        }
+
+        let mut result: Vec<crate::api::WsConnectionSummary> = connections.into_values().collect();
+        result.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        result
+    }
+
     /// Subscribe to the WS SSE broadcast channel.
     pub fn subscribe_ws(&self) -> broadcast::Receiver<Arc<WsEvent>> {
         self.inner.ws_sse_tx.subscribe()
+    }
+
+    /// Subscribe to shared external-database revision notifications, lazily
+    /// starting a single polling task shared across all connected SSE tabs.
+    pub(crate) async fn subscribe_db_refresh(&self) -> broadcast::Receiver<DbRefreshEvent> {
+        let rx = self.inner.db_refresh_tx.subscribe();
+        if self.inner.observe_database
+            && self.inner.db.is_some()
+            && !self.inner.db_watcher_running.load(Ordering::Acquire)
+        {
+            let initial_revision = self.database_revision().await.ok().flatten();
+            if self
+                .inner
+                .db_watcher_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let weak = Arc::downgrade(&self.inner);
+                tokio::spawn(async move {
+                    let mut revision = initial_revision;
+                    let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        let Some(inner) = weak.upgrade() else {
+                            break;
+                        };
+                        if inner.db_refresh_tx.receiver_count() == 0 {
+                            inner.db_watcher_running.store(false, Ordering::Release);
+                            if inner.db_refresh_tx.receiver_count() > 0
+                                && inner
+                                    .db_watcher_running
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        let Some(db) = inner.db.as_ref() else {
+                            inner.db_watcher_running.store(false, Ordering::Release);
+                            break;
+                        };
+                        match db.revision().await {
+                            Ok(next) if Some(next) != revision => {
+                                revision = Some(next);
+                                let _ = inner.db_refresh_tx.send(DbRefreshEvent::Refresh);
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::warn!("inspector database refresh failed: {error}");
+                                let _ = inner.db_refresh_tx.send(DbRefreshEvent::StorageError);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        rx
     }
 
     /// Get a reference to the database (if persistence is enabled).
@@ -521,33 +725,110 @@ impl InspectorState {
     }
 
     /// Delete an ended session, with its captures in storage and in memory.
+    ///
+    /// Runs the database deletion and live-buffer eviction inside a spawned
+    /// task so cancelling the caller future after SQLite commits still evicts
+    /// the deleted captures from the live in-memory buffer.
     pub async fn delete_session(
         &self,
         id: &str,
     ) -> Result<crate::db::SessionDeletion, rusqlite::Error> {
-        let Some(db) = &self.inner.db else {
+        self.delete_session_with_before_purge_hook(id, async {})
+            .await
+    }
+
+    async fn delete_session_with_before_purge_hook(
+        &self,
+        id: &str,
+        before_purge: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<crate::db::SessionDeletion, rusqlite::Error> {
+        self.delete_session_with_hooks(id, before_purge, || {})
+            .await
+    }
+
+    async fn delete_session_with_hooks(
+        &self,
+        id: &str,
+        before_purge: impl std::future::Future<Output = ()> + Send + 'static,
+        inside_purge_control: impl FnOnce() + Send + 'static,
+    ) -> Result<crate::db::SessionDeletion, rusqlite::Error> {
+        let Some(db) = self.inner.db.clone() else {
             return Ok(crate::db::SessionDeletion::NotFound);
         };
-        let deletion = db.delete_session(id).await?;
-        if let crate::db::SessionDeletion::Deleted(request_ids) = &deletion {
-            self.forget_requests(request_ids).await;
-        }
-        Ok(deletion)
+        let state = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let (deletion, need_purge) = {
+                // Acquire `control_gate` BEFORE `session_mutation_gate.write()`
+                // so a second deletion queued behind an active purge waits on
+                // `control_gate` without blocking live `push_shared` readers.
+                let permit = db.acquire_control_permit().await;
+                let _gate = state.inner.session_mutation_gate.write().await;
+                let (deletion, need_purge) = db
+                    .delete_session_rows_with_permit(permit, &id, std::time::Duration::from_secs(5))
+                    .await?;
+                if let crate::db::SessionDeletion::Deleted(ref request_ids) = deletion {
+                    state.forget_requests(request_ids).await;
+                    state.inner.deletion_epoch.fetch_add(1, Ordering::AcqRel);
+                }
+                (deletion, need_purge)
+            };
+            if need_purge {
+                before_purge.await;
+                db.purge_pending_with_hook(inside_purge_control).await?;
+            }
+            Ok(deletion)
+        })
+        .await
+        .map_err(|error| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+                "inspector session deletion task failed: {error}"
+            ))))
+        })?
     }
 
     /// Delete every ended session, with its captures in storage and in memory.
+    ///
+    /// Runs the database deletion and live-buffer eviction inside a spawned
+    /// task so cancelling the caller future after SQLite commits still evicts
+    /// the deleted captures from the live in-memory buffer.
     pub async fn delete_ended_sessions(
         &self,
     ) -> Result<crate::db::DeletedSessions, rusqlite::Error> {
-        let Some(db) = &self.inner.db else {
+        let Some(db) = self.inner.db.clone() else {
             return Ok(crate::db::DeletedSessions {
                 sessions: 0,
                 request_ids: Vec::new(),
             });
         };
-        let deleted = db.delete_ended_sessions().await?;
-        self.forget_requests(&deleted.request_ids).await;
-        Ok(deleted)
+        let state = self.clone();
+        tokio::spawn(async move {
+            let (deleted, need_purge) = {
+                let permit = db.acquire_control_permit().await;
+                let _gate = state.inner.session_mutation_gate.write().await;
+                let (deleted, need_purge) = db
+                    .delete_ended_sessions_rows_with_permit(
+                        permit,
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await?;
+                if deleted.sessions > 0 || !deleted.request_ids.is_empty() {
+                    state.forget_requests(&deleted.request_ids).await;
+                    state.inner.deletion_epoch.fetch_add(1, Ordering::AcqRel);
+                }
+                (deleted, need_purge)
+            };
+            if need_purge {
+                db.purge_pending_with_hook(|| {}).await?;
+            }
+            Ok(deleted)
+        })
+        .await
+        .map_err(|error| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+                "inspector ended-sessions deletion task failed: {error}"
+            ))))
+        })?
     }
 
     async fn forget_requests(&self, request_ids: &[String]) {
@@ -963,5 +1244,573 @@ mod inspector_state_tests {
             state.get_tunnel_url().await.as_deref(),
             Some("https://new.lpm.fyi")
         );
+    }
+
+    #[tokio::test]
+    async fn ws_connection_summaries_aggregate_without_dropping_counts_or_ordering() {
+        use lpm_tunnel::ws_capture::FrameDirection;
+
+        let state = InspectorState::new(3000);
+        state
+            .push_ws_event(WsEvent::Connected {
+                connection_id: "c1".to_string(),
+                url: "ws://localhost:3000/a".to_string(),
+                headers: std::collections::HashMap::new(),
+                timestamp: "2026-04-06T12:00:00Z".to_string(),
+            })
+            .await;
+        state
+            .push_ws_event(WsEvent::captured_frame(
+                "c1".to_string(),
+                FrameDirection::Inbound,
+                b"hello",
+                false,
+                "2026-04-06T12:00:01Z".to_string(),
+            ))
+            .await;
+        state
+            .push_ws_event(WsEvent::captured_frame(
+                "c1".to_string(),
+                FrameDirection::Outbound,
+                b"world!",
+                false,
+                "2026-04-06T12:00:02Z".to_string(),
+            ))
+            .await;
+        state
+            .push_ws_event(WsEvent::Connected {
+                connection_id: "c2".to_string(),
+                url: "ws://localhost:3000/b".to_string(),
+                headers: std::collections::HashMap::new(),
+                timestamp: "2026-04-06T12:05:00Z".to_string(),
+            })
+            .await;
+
+        let summaries = state.ws_connection_summaries().await;
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].connection_id, "c2");
+        assert_eq!(summaries[1].connection_id, "c1");
+        assert_eq!(summaries[1].frame_count, 2);
+        assert_eq!(summaries[1].inbound_frames, 1);
+        assert_eq!(summaries[1].outbound_frames, 1);
+        assert_eq!(summaries[1].total_bytes, 11);
+    }
+
+    #[tokio::test]
+    async fn observer_db_refresh_broadcasts_external_commits_to_all_subscribers() {
+        let project = tempfile::tempdir().unwrap();
+        let writer = InspectorDb::open(project.path()).unwrap();
+        let observer_db = InspectorDb::open_for_review(project.path()).unwrap();
+        let state = InspectorState::with_db_observer(3000, observer_db);
+
+        let mut rx1 = state.subscribe_db_refresh().await;
+        let mut rx2 = state.subscribe_db_refresh().await;
+        assert!(state.inner.db_watcher_running.load(Ordering::Acquire));
+
+        writer
+            .start_session("ext-session".to_string(), None, 3000)
+            .unwrap();
+
+        let ev1 = tokio::time::timeout(std::time::Duration::from_secs(3), rx1.recv())
+            .await
+            .expect("first subscriber timed out")
+            .unwrap();
+        let ev2 = tokio::time::timeout(std::time::Duration::from_secs(3), rx2.recv())
+            .await
+            .expect("second subscriber timed out")
+            .unwrap();
+        assert_eq!(ev1, DbRefreshEvent::Refresh);
+        assert_eq!(ev2, DbRefreshEvent::Refresh);
+    }
+
+    #[tokio::test]
+    async fn persisted_failure_window_matches_memory_only_recent_capture_window() {
+        let db = InspectorDb::open_temp().unwrap();
+        let state = InspectorState::with_db(3000, db.clone());
+
+        // Insert 1 old failure followed by DEFAULT_BUFFER_CAPACITY (1000) newer successes.
+        let mut old_fail = webhook("req-0000");
+        old_fail.timestamp = "2026-04-01T00:00:00.000Z".to_string();
+        old_fail.response_status = 500;
+        old_fail.response_body = br#"{"error":"old failure"}"#.to_vec();
+        state.push(old_fail).await;
+
+        for i in 1..=DEFAULT_BUFFER_CAPACITY {
+            let mut ok = webhook(&format!("req-{i:04}"));
+            ok.timestamp = format!("2026-04-02T00:{:02}:{:02}.{:03}Z", i / 60, i % 60, i % 1000);
+            ok.response_status = 200;
+            state.push(ok).await;
+            if i % 100 == 0 {
+                db.flush_pending_writes().await.unwrap();
+            }
+        }
+        db.flush_pending_writes().await.unwrap();
+        assert_eq!(db.count().await.unwrap(), DEFAULT_BUFFER_CAPACITY + 1);
+
+        assert!(
+            state
+                .detect_failure_patterns_persisted()
+                .await
+                .unwrap()
+                .is_empty(),
+            "streaming failure pattern detection must apply the same newest-{DEFAULT_BUFFER_CAPACITY} window"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_delete_session_still_evicts_committed_captures_from_live_buffer() {
+        let db = InspectorDb::open_temp().unwrap();
+        let state = InspectorState::with_db(3000, db.clone());
+        state
+            .start_session_immediate("ended-cancel-session".to_string(), None, 3000, None)
+            .unwrap();
+        state.push(webhook("cap-cancel-1")).await;
+        state
+            .start_session_immediate("next-session".to_string(), None, 3000, None)
+            .unwrap();
+        db.flush_pending_writes().await.unwrap();
+
+        // Hold an external SQLite write transaction so `delete_session`'s blocking worker
+        // starts and waits on SQLite's busy timeout while we abort the awaiting future.
+        let blocker = rusqlite::Connection::open(&db.db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let state_clone = state.clone();
+        let handle =
+            tokio::spawn(async move { state_clone.delete_session("ended-cancel-session").await });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        handle.abort();
+        let _ = handle.await;
+
+        blocker.execute_batch("COMMIT;").unwrap();
+        drop(blocker);
+
+        // Wait briefly for the detached blocking worker to finish committing.
+        for _ in 0..40 {
+            if db.get_webhook("cap-cancel-1").await.unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(
+            db.get_webhook("cap-cancel-1").await.unwrap().is_none(),
+            "worker should have finished deleting the session from SQLite"
+        );
+        // Allow post-commit buffer eviction to settle if detached.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            state
+                .get_by_id_persisted("cap-cancel-1")
+                .await
+                .unwrap()
+                .is_none(),
+            "deleted capture committed in SQLite must never remain readable via live buffer"
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_pattern_representative_matches_between_persisted_and_memory_only_on_equal_timestamps()
+     {
+        let db = InspectorDb::open_temp().unwrap();
+        let persisted_state = InspectorState::with_db(3000, db.clone());
+        let memory_state = InspectorState::new(3000);
+
+        let mut cap_z = webhook("id-z");
+        cap_z.timestamp = "2026-04-02T12:00:00.000Z".to_string();
+        cap_z.response_status = 500;
+        cap_z.provider = Some(lpm_tunnel::webhook::WebhookProvider::Stripe);
+        cap_z.response_body = br#"{"message":"boom"}"#.to_vec();
+
+        let mut cap_a = webhook("id-a");
+        cap_a.timestamp = "2026-04-02T12:00:00.000Z".to_string();
+        cap_a.response_status = 500;
+        cap_a.provider = Some(lpm_tunnel::webhook::WebhookProvider::GitHub);
+        cap_a.response_body = br#"{"message":"boom"}"#.to_vec();
+
+        for cap in [cap_z, cap_a] {
+            persisted_state.push(cap.clone()).await;
+            memory_state.push(cap).await;
+        }
+        db.flush_pending_writes().await.unwrap();
+
+        let persisted = persisted_state
+            .detect_failure_patterns_persisted()
+            .await
+            .unwrap();
+        let memory = memory_state
+            .detect_failure_patterns_persisted()
+            .await
+            .unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(memory.len(), 1);
+        assert_eq!(
+            memory[0].provider, persisted[0].provider,
+            "persisted and live failure-pattern representatives must match on equal timestamps"
+        );
+        assert_eq!(memory[0].category, persisted[0].category);
+    }
+
+    #[tokio::test]
+    async fn delete_session_before_writer_flush_evicts_queued_capture_and_preserves_other_session()
+    {
+        let db = InspectorDb::open_temp().unwrap();
+        let state = InspectorState::with_db(3000, db.clone());
+        state
+            .start_session_immediate("session-old".to_string(), None, 3000, None)
+            .unwrap();
+        state.push(webhook("cap-old-queued")).await;
+        // Switch sessions immediately (ending session-old) and push a capture for the new session
+        // before the 50ms background writer flushes either capture.
+        state
+            .start_session_immediate("session-new".to_string(), None, 3000, None)
+            .unwrap();
+        state.push(webhook("cap-new-queued")).await;
+
+        let deletion = state.delete_session("session-old").await.unwrap();
+        assert!(
+            matches!(deletion, crate::db::SessionDeletion::Deleted(_)),
+            "ended session deletion should succeed, got {deletion:?}"
+        );
+        assert!(
+            state
+                .get_by_id_persisted("cap-old-queued")
+                .await
+                .unwrap()
+                .is_none(),
+            "queued capture for deleted session must be evicted from live buffer and storage"
+        );
+        db.flush_pending_writes()
+            .await
+            .expect("flushing after deleting ended session must not fail with FK violation");
+        assert!(
+            db.get_webhook("cap-new-queued").await.unwrap().is_some(),
+            "capture for active session in the same batch must commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_capture_publication_does_not_resurrect_capture_after_session_deletion() {
+        let db = InspectorDb::open_temp().unwrap();
+        let state = InspectorState::with_db(3000, db.clone());
+        state
+            .start_session_immediate("session-durable".to_string(), None, 3000, None)
+            .unwrap();
+
+        let after_insert_hit = Arc::new(tokio::sync::Notify::new());
+        let allow_publish = Arc::new(tokio::sync::Notify::new());
+
+        let push_state = state.clone();
+        let hit_tx = Arc::clone(&after_insert_hit);
+        let pub_rx = Arc::clone(&allow_publish);
+        let push_task = tokio::spawn(async move {
+            push_state
+                .push_durable_with_hook(Arc::new(webhook("cap-durable-1")), async move {
+                    hit_tx.notify_one();
+                    pub_rx.notified().await;
+                })
+                .await
+        });
+
+        after_insert_hit.notified().await;
+        // Switch sessions so `session-durable` is ended, then run deletion TO
+        // COMPLETION while the durable capture is still paused right before
+        // publishing to the live buffer. Without the epoch/existence guard,
+        // releasing `allow_publish` afterwards would resurrect `cap-durable-1`
+        // into the live buffer and SSE stream.
+        state
+            .start_session_immediate("session-next".to_string(), None, 3000, None)
+            .unwrap();
+        let mut sse_rx = state.subscribe();
+        let deletion = state.delete_session("session-durable").await.unwrap();
+        assert!(matches!(deletion, crate::db::SessionDeletion::Deleted(_)));
+        allow_publish.notify_one();
+
+        push_task
+            .await
+            .unwrap()
+            .expect("durable insert should succeed");
+        assert!(
+            state
+                .get_by_id_persisted("cap-durable-1")
+                .await
+                .unwrap()
+                .is_none(),
+            "deleted durable capture must not reappear in live buffer or storage"
+        );
+        assert!(
+            sse_rx.try_recv().is_err(),
+            "deleted durable capture must not be broadcast to SSE subscribers after deletion"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_shared_completes_while_delete_session_runs_fts_optimize_and_wal_checkpoint() {
+        let db = InspectorDb::open_temp().unwrap();
+        let state = InspectorState::with_db(3000, db.clone());
+        state
+            .start_session_immediate("session-old".to_string(), None, 3000, None)
+            .unwrap();
+        state.push(webhook("cap-old-1")).await;
+        state
+            .start_session_immediate("session-live".to_string(), None, 3000, None)
+            .unwrap();
+
+        let in_purge = Arc::new(tokio::sync::Notify::new());
+        let allow_purge = Arc::new(tokio::sync::Notify::new());
+        let del_state = state.clone();
+        let in_purge_tx = Arc::clone(&in_purge);
+        let allow_purge_rx = Arc::clone(&allow_purge);
+        let delete_task = tokio::spawn(async move {
+            del_state
+                .delete_session_with_before_purge_hook("session-old", async move {
+                    in_purge_tx.notify_one();
+                    allow_purge_rx.notified().await;
+                })
+                .await
+        });
+
+        in_purge.notified().await;
+        // While FTS optimize / WAL checkpoint is stalled, pushing live captures must
+        // not block behind `session_mutation_gate`.
+        let push_start = std::time::Instant::now();
+        for idx in 0..10 {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                state.push_shared(Arc::new(webhook(&format!("cap-live-{idx}")))),
+            )
+            .await
+            .expect("push_shared must not stall during FTS optimize / WAL checkpoint");
+        }
+        assert!(push_start.elapsed() < std::time::Duration::from_millis(200));
+
+        allow_purge.notify_one();
+        let deletion = delete_task.await.unwrap().unwrap();
+        assert!(matches!(deletion, crate::db::SessionDeletion::Deleted(_)));
+        assert!(state.get_by_id("cap-live-9").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn failed_fts_purge_remains_retryable_after_committed_session_deletion() {
+        const SECRET: &[u8] = b"zqxfaultypurgesecretzqx";
+
+        let project = tempfile::tempdir().unwrap();
+        let db = InspectorDb::open(project.path()).unwrap();
+        let state = InspectorState::with_db(3000, db.clone());
+        state
+            .start_session_immediate("session-secret".to_string(), None, 3000, None)
+            .unwrap();
+        let mut cap = webhook("cap-secret-1");
+        cap.request_body = SECRET.to_vec();
+        cap.summary = String::from_utf8(SECRET.to_vec()).unwrap();
+        state
+            .push_durable_with_hook(Arc::new(cap), async {})
+            .await
+            .unwrap();
+        state
+            .start_session_immediate("session-keep".to_string(), None, 3000, None)
+            .unwrap();
+        state
+            .push_durable_with_hook(Arc::new(webhook("cap-keep-1")), async {})
+            .await
+            .unwrap();
+
+        let blocker_path = db.db_path.clone();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let blocker_task = tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(&blocker_path).unwrap();
+            let _ = hold_rx.blocking_recv();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            let _ = release_rx.blocking_recv();
+            conn.execute_batch("ROLLBACK;").unwrap();
+        });
+
+        let first_err = state
+            .delete_session_with_before_purge_hook("session-secret", async move {
+                let _ = hold_tx.send(());
+                // Wait briefly so the external connection acquires SQLite's write lock
+                // before `purge_deleted_fts_and_checkpoint` runs (exceeding 5s busy timeout).
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            })
+            .await;
+        let _ = release_tx.send(());
+        blocker_task.await.unwrap();
+        assert!(
+            first_err.is_err(),
+            "first delete must report error when post-commit purge hits SQLITE_BUSY"
+        );
+
+        // Retry after releasing the blocker: the session rows are already gone
+        // (`NotFound`), but the retry must still complete the pending FTS purge
+        // and WAL truncation so no deleted terms remain on disk.
+        let retry = state.delete_session("session-secret").await.unwrap();
+        assert!(matches!(retry, crate::db::SessionDeletion::NotFound));
+        for name in ["inspector.db", "inspector.db-wal"] {
+            let bytes = std::fs::read(project.path().join(".lpm").join(name)).unwrap_or_default();
+            assert!(
+                !bytes.windows(SECRET.len()).any(|window| window == SECRET),
+                "{name} still contains deleted capture bytes after retry"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_delete_and_durable_push_during_fts_purge_do_not_stall_push_shared() {
+        let db = InspectorDb::open_temp().unwrap();
+        let state = InspectorState::with_db(3000, db.clone());
+        state
+            .start_session_immediate("session-a".to_string(), None, 3000, None)
+            .unwrap();
+        state.push(webhook("cap-a-1")).await;
+        state
+            .start_session_immediate("session-b".to_string(), None, 3000, None)
+            .unwrap();
+        state.push(webhook("cap-b-1")).await;
+        state
+            .start_session_immediate("session-live".to_string(), None, 3000, None)
+            .unwrap();
+        db.flush_pending_writes().await.unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let del_a_state = state.clone();
+        let del_a = tokio::spawn(async move {
+            del_a_state
+                .delete_session_with_hooks("session-a", async {}, move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                })
+                .await
+        });
+
+        // Wait until Delete A is inside purge holding `control_conn`.
+        entered_rx.await.unwrap();
+
+        // Spawn BOTH a durable push D and a second deletion B while A holds `control_conn`.
+        let durable_state = state.clone();
+        let durable_task = tokio::spawn(async move {
+            durable_state
+                .push_durable_with_hook(Arc::new(webhook("cap-durable-concurrent")), async {})
+                .await
+        });
+        let del_b_state = state.clone();
+        let del_b = tokio::spawn(async move { del_b_state.delete_session("session-b").await });
+
+        // Give both queued tasks time to reach their lock/control wait points.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Live `push_shared` captures must complete promptly without stalling behind
+        // Delete A's purge, Durable Push D, or queued Delete B.
+        for idx in 0..10 {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                state.push_shared(Arc::new(webhook(&format!("cap-unblocked-{idx}")))),
+            )
+            .await
+            .expect("push_shared must not stall while another delete holds control_conn in purge");
+        }
+
+        let _ = release_tx.send(());
+        assert!(matches!(
+            del_a.await.unwrap().unwrap(),
+            crate::db::SessionDeletion::Deleted(_)
+        ));
+        assert!(matches!(
+            del_b.await.unwrap().unwrap(),
+            crate::db::SessionDeletion::Deleted(_)
+        ));
+        durable_task.await.unwrap().unwrap();
+        assert!(state.get_by_id("cap-unblocked-9").await.is_some());
+        assert!(state.get_by_id("cap-durable-concurrent").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn pending_fts_purge_recovers_via_bulk_delete_retry_and_database_reopen() {
+        const SECRET_BULK: &[u8] = b"zqxbulkretrysecretzqx";
+        const SECRET_REOPEN: &[u8] = b"zqxreopenrecoverysecretzqx";
+
+        // Case 1: bulk `delete_ended_sessions()` retry clears terms left behind by an
+        // earlier committed row deletion whose purge never ran.
+        {
+            let project = tempfile::tempdir().unwrap();
+            let db = InspectorDb::open(project.path()).unwrap();
+            let state = InspectorState::with_db(3000, db.clone());
+            state
+                .start_session_immediate("s-bulk".to_string(), None, 3000, None)
+                .unwrap();
+            let mut cap = webhook("cap-bulk-1");
+            cap.request_body = SECRET_BULK.to_vec();
+            cap.summary = String::from_utf8(SECRET_BULK.to_vec()).unwrap();
+            state
+                .push_durable_with_hook(Arc::new(cap), async {})
+                .await
+                .unwrap();
+            state
+                .start_session_immediate("s-live".to_string(), None, 3000, None)
+                .unwrap();
+
+            // Commit row deletion only (skipping purge to simulate mid-purge failure).
+            let deleted = db
+                .delete_ended_sessions_rows_committed(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(deleted.sessions, 1);
+
+            // Retry `delete_ended_sessions`: 0 ended sessions remain, yet pending
+            // FTS merge + WAL truncation must still execute and erase `SECRET_BULK`.
+            let retry = state.delete_ended_sessions().await.unwrap();
+            assert_eq!(retry.sessions, 0);
+            for name in ["inspector.db", "inspector.db-wal"] {
+                let bytes =
+                    std::fs::read(project.path().join(".lpm").join(name)).unwrap_or_default();
+                assert!(
+                    !bytes
+                        .windows(SECRET_BULK.len())
+                        .any(|window| window == SECRET_BULK),
+                    "{name} still contains deleted capture bytes after bulk delete retry"
+                );
+            }
+        }
+
+        // Case 2: reopening the project database after a crash between row commit
+        // and purge automatically finishes the pending FTS purge and WAL truncation.
+        {
+            let project = tempfile::tempdir().unwrap();
+            {
+                let db = InspectorDb::open(project.path()).unwrap();
+                let state = InspectorState::with_db(3000, db.clone());
+                state
+                    .start_session_immediate("s-crash".to_string(), None, 3000, None)
+                    .unwrap();
+                let mut cap = webhook("cap-crash-1");
+                cap.request_body = SECRET_REOPEN.to_vec();
+                cap.summary = String::from_utf8(SECRET_REOPEN.to_vec()).unwrap();
+                state
+                    .push_durable_with_hook(Arc::new(cap), async {})
+                    .await
+                    .unwrap();
+                state
+                    .start_session_immediate("s-after".to_string(), None, 3000, None)
+                    .unwrap();
+                let _ = db
+                    .delete_session_rows_committed("s-crash", std::time::Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            }
+
+            let reopened = InspectorDb::open(project.path()).unwrap();
+            drop(reopened);
+            for name in ["inspector.db", "inspector.db-wal"] {
+                let bytes =
+                    std::fs::read(project.path().join(".lpm").join(name)).unwrap_or_default();
+                assert!(
+                    !bytes
+                        .windows(SECRET_REOPEN.len())
+                        .any(|window| window == SECRET_REOPEN),
+                    "{name} still contains deleted capture bytes after database reopen"
+                );
+            }
+        }
     }
 }
