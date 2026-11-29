@@ -6,8 +6,10 @@ pub(crate) enum NpmMetadataSource {
 
 pub(crate) struct LockfileRootIndex<'a> {
     lockfile: Option<&'a lpm_lockfile::Lockfile>,
-    by_instance:
-        std::collections::HashMap<lpm_common::PackageInstanceId, &'a lpm_lockfile::LockedPackage>,
+    by_instance: std::collections::HashMap<
+        lpm_common::PackageInstanceId,
+        Option<&'a lpm_lockfile::LockedPackage>,
+    >,
     by_name: std::collections::HashMap<&'a str, UniquePackage<'a>>,
     by_name_version: std::collections::HashMap<(&'a str, &'a str), UniquePackage<'a>>,
     by_name_version_source:
@@ -39,37 +41,86 @@ fn insert_unique<'a, K>(
 
 impl<'a> LockfileRootIndex<'a> {
     pub(crate) fn new(lockfile: Option<&'a lpm_lockfile::Lockfile>) -> Self {
-        let mut by_instance = std::collections::HashMap::with_capacity(
-            lockfile.map_or(0, |lockfile| lockfile.packages.len()),
-        );
-        let package_count = lockfile.map_or(0, |lockfile| lockfile.packages.len());
-        let mut by_name = std::collections::HashMap::with_capacity(package_count);
-        let mut by_name_version = std::collections::HashMap::with_capacity(package_count);
-        let mut by_name_version_source = std::collections::HashMap::with_capacity(package_count);
-        if let Some(lockfile) = lockfile {
+        let Some(lockfile) = lockfile else {
+            return Self {
+                lockfile: None,
+                by_instance: std::collections::HashMap::new(),
+                by_name: std::collections::HashMap::new(),
+                by_name_version: std::collections::HashMap::new(),
+                by_name_version_source: std::collections::HashMap::new(),
+            };
+        };
+
+        let mut by_instance =
+            std::collections::HashMap::with_capacity(lockfile.root_resolutions.len());
+        let mut need_by_name_version = false;
+        let mut need_by_name_version_source = false;
+        for root in lockfile.root_resolutions.values() {
+            if let Some(instance_id) = root.instance_id {
+                by_instance.insert(instance_id, None);
+            } else if root.source.is_some() {
+                need_by_name_version_source = true;
+            } else {
+                need_by_name_version = true;
+            }
+        }
+        let need_by_name = lockfile.metadata.lockfile_version
+            < lpm_lockfile::LOCKFILE_VERSION_WITH_ROOT_RESOLUTIONS;
+
+        let package_count = lockfile.packages.len();
+        let mut by_name = if need_by_name {
+            std::collections::HashMap::with_capacity(package_count)
+        } else {
+            std::collections::HashMap::new()
+        };
+        let mut by_name_version = if need_by_name_version {
+            std::collections::HashMap::with_capacity(package_count)
+        } else {
+            std::collections::HashMap::new()
+        };
+        let mut by_name_version_source = if need_by_name_version_source {
+            std::collections::HashMap::with_capacity(package_count)
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        if !by_instance.is_empty()
+            || need_by_name
+            || need_by_name_version
+            || need_by_name_version_source
+        {
             for package in &lockfile.packages {
-                if let Some(instance_id) = package.instance_id {
-                    by_instance.insert(instance_id, package);
+                if !by_instance.is_empty()
+                    && let Some(instance_id) = package.instance_id
+                    && let Some(slot) = by_instance.get_mut(&instance_id)
+                {
+                    *slot = Some(package);
                 }
-                insert_unique(&mut by_name, package.name.as_str(), package);
-                insert_unique(
-                    &mut by_name_version,
-                    (package.name.as_str(), package.version.as_str()),
-                    package,
-                );
-                insert_unique(
-                    &mut by_name_version_source,
-                    (
-                        package.name.as_str(),
-                        package.version.as_str(),
-                        package.source.as_deref(),
-                    ),
-                    package,
-                );
+                if need_by_name {
+                    insert_unique(&mut by_name, package.name.as_str(), package);
+                }
+                if need_by_name_version {
+                    insert_unique(
+                        &mut by_name_version,
+                        (package.name.as_str(), package.version.as_str()),
+                        package,
+                    );
+                }
+                if need_by_name_version_source {
+                    insert_unique(
+                        &mut by_name_version_source,
+                        (
+                            package.name.as_str(),
+                            package.version.as_str(),
+                            package.source.as_deref(),
+                        ),
+                        package,
+                    );
+                }
             }
         }
         Self {
-            lockfile,
+            lockfile: Some(lockfile),
             by_instance,
             by_name,
             by_name_version,
@@ -88,7 +139,7 @@ impl<'a> LockfileRootIndex<'a> {
                 return None;
             }
             if let Some(instance_id) = root.instance_id {
-                return self.by_instance.get(&instance_id).copied();
+                return self.by_instance.get(&instance_id).copied().flatten();
             }
             let selected = if let Some(source) = root.source.as_deref() {
                 self.by_name_version_source.get(&(
@@ -150,8 +201,8 @@ where
 pub(crate) fn read_optional_project_lockfile(
     project_dir: &std::path::Path,
 ) -> Result<Option<lpm_lockfile::Lockfile>, lpm_common::LpmError> {
-    match lpm_lockfile::Lockfile::read_for_project(project_dir) {
-        Ok(project) => Ok(Some(project.lockfile)),
+    match lpm_lockfile::Lockfile::read_project_view(project_dir) {
+        Ok(lockfile) => Ok(Some(lockfile)),
         Err(lpm_lockfile::LockfileError::NotFound(_)) => Ok(None),
         Err(error) => Err(lpm_common::LpmError::Script(format!(
             "failed to read project lockfile: {error}"
@@ -537,6 +588,63 @@ mod tests {
         assert!(
             LockfileRootIndex::new(Some(&lockfile))
                 .root_package("alias", "new-target")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn modern_lockfile_with_instance_ids_skips_legacy_fallback_maps_and_transitive_instances() {
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        let root_id = lpm_common::PackageInstanceId::derive(
+            "root-pkg",
+            "1.0.0",
+            "registry+https://registry.npmjs.org",
+            "root/root-pkg",
+        );
+        let transitive_id = lpm_common::PackageInstanceId::derive(
+            "transitive-pkg",
+            "2.0.0",
+            "registry+https://registry.npmjs.org",
+            "transitive/pkg",
+        );
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            name: "root-pkg".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            instance_id: Some(root_id),
+            ..Default::default()
+        });
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            name: "transitive-pkg".into(),
+            version: "2.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            instance_id: Some(transitive_id),
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            "root-pkg".into(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(root_id),
+                package: "root-pkg".into(),
+                version: "1.0.0".into(),
+                source: Some("registry+https://registry.npmjs.org".into()),
+            },
+        );
+
+        let index = LockfileRootIndex::new(Some(&lockfile));
+        assert_eq!(index.by_instance.len(), 1);
+        assert!(index.by_name.is_empty());
+        assert!(index.by_name_version.is_empty());
+        assert!(index.by_name_version_source.is_empty());
+        assert_eq!(
+            index
+                .root_package("root-pkg", "root-pkg")
+                .and_then(|package| package.instance_id),
+            Some(root_id)
+        );
+        assert!(
+            index
+                .root_package("transitive-pkg", "transitive-pkg")
                 .is_none()
         );
     }

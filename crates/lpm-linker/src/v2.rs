@@ -654,6 +654,98 @@ pub fn refresh_links_after_package_mutation(
     )
 }
 
+/// Refresh only the project compatibility copies, root symlinks, and `.bin` shims
+/// affected by the mutated link package directories. Returns `Ok(None)` when no
+/// direct package or compatibility entry was affected so callers keep the prior
+/// `.bin` count without re-scanning all direct manifests.
+pub fn refresh_links_after_mutated_packages(
+    project_dir: &Path,
+    plan: &LinkPlanV2,
+    store: &Store,
+    mutated_package_dirs: &HashSet<&Path>,
+) -> Result<Option<usize>, LpmError> {
+    if mutated_package_dirs.is_empty() {
+        return Ok(None);
+    }
+
+    let links_root = store.paths().links_root();
+    let canonical_links_root = links_root.canonicalize().ok();
+    let mut mutated_canonical: HashSet<PathBuf> =
+        HashSet::with_capacity(mutated_package_dirs.len());
+    for path in mutated_package_dirs {
+        if let Ok(canonical) = path.canonicalize() {
+            mutated_canonical.insert(canonical);
+        }
+    }
+
+    let mut mutated_keys: HashSet<&str> = HashSet::with_capacity(mutated_package_dirs.len());
+    let mut any_direct_mutated = false;
+    let mut canonical_scratch = PathBuf::with_capacity(
+        canonical_links_root
+            .as_ref()
+            .map_or(0, |root| root.as_os_str().len() + 96),
+    );
+
+    for v2t in &plan.augmented_targets {
+        let Some(key) = plan.key_map.get_for(v2t) else {
+            continue;
+        };
+        let package_dir = store.paths().link_package_dir(key);
+        let matched = mutated_package_dirs.contains(package_dir.as_path())
+            || (!mutated_canonical.is_empty()
+                && canonical_links_root.as_ref().is_some_and(|canonical_root| {
+                    let Ok(rel) = package_dir.strip_prefix(&links_root) else {
+                        return false;
+                    };
+                    canonical_scratch.clear();
+                    canonical_scratch.push(canonical_root);
+                    canonical_scratch.push(rel);
+                    mutated_canonical.contains(canonical_scratch.as_path())
+                }));
+        if matched {
+            mutated_keys.insert(key.dir_name());
+            if reconcile::is_direct(&v2t.target) {
+                any_direct_mutated = true;
+            }
+        }
+    }
+
+    if mutated_keys.is_empty() {
+        return Ok(None);
+    }
+
+    let (compatibility_links, compat_changed) =
+        compat_island::refresh_project_compatibility_links_for_mutations(
+            project_dir,
+            &plan.augmented_targets,
+            store,
+            &plan.key_map,
+            &plan.compatibility_bin_names,
+            &mutated_keys,
+        )?;
+    if compat_changed {
+        create_root_symlinks(
+            project_dir,
+            &plan.augmented_targets,
+            store,
+            &plan.key_map,
+            &compatibility_links,
+        )?;
+    }
+    if compat_changed || any_direct_mutated {
+        let bin_count = create_bin_links_v2(
+            project_dir,
+            &plan.augmented_targets,
+            store,
+            &plan.key_map,
+            &compatibility_links,
+        )?;
+        Ok(Some(bin_count))
+    } else {
+        Ok(None)
+    }
+}
+
 fn link_v2_finalize_inner(
     project_dir: &Path,
     plan: &LinkPlanV2,

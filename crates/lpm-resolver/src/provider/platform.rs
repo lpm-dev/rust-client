@@ -96,7 +96,7 @@ pub fn is_platform_compatible(meta: &PlatformMeta) -> bool {
     is_platform_compatible_for(meta, &Platform::current())
 }
 
-pub(super) fn is_platform_compatible_values<'a>(
+pub fn is_platform_compatible_values<'a>(
     os: impl IntoIterator<Item = &'a str>,
     cpu: impl IntoIterator<Item = &'a str>,
     libc: impl IntoIterator<Item = &'a str>,

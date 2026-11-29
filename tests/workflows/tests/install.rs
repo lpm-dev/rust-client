@@ -19327,3 +19327,715 @@ async fn install_never_sends_path_scoped_token_after_encoded_tarball_traversal()
     );
     server.verify().await;
 }
+
+#[tokio::test]
+async fn install_add_reuses_unchanged_locked_subgraphs_and_writes_lockfile_once() {
+    let mock = MockRegistry::start().await;
+    for (name, version) in [
+        ("keep-alpha", "1.0.0"),
+        ("keep-beta", "1.0.0"),
+        ("added-leaf", "1.2.3"),
+    ] {
+        mock.with_full_package_metadata(
+            name,
+            version,
+            &[(
+                version,
+                serde_json::json!({}),
+                Some(make_tarball(name, version)),
+            )],
+        )
+        .await;
+    }
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "incremental-add-test",
+  "version": "1.0.0",
+  "dependencies": {
+    "keep-alpha": "^1.0.0",
+    "keep-beta": "^1.0.0"
+  }
+}"#,
+    );
+
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+
+    // Remove cached metadata so any re-resolution of unchanged roots must hit MockRegistry.
+    let metadata_cache = project.home().join(".lpm").join("cache").join("metadata");
+    if metadata_cache.exists() {
+        std::fs::remove_dir_all(&metadata_cache).expect("clear metadata cache");
+    }
+
+    let requests_before = mock
+        .server()
+        .received_requests()
+        .await
+        .expect("received requests")
+        .len();
+
+    let add_output = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TIMING_DETAIL", "detailed")
+        .args([
+            "install",
+            "added-leaf",
+            "--no-security-summary",
+            "--no-skills",
+            "--json",
+            "--timing",
+        ])
+        .output()
+        .expect("run lpm install added-leaf");
+    assert!(
+        add_output.status.success(),
+        "incremental add failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&add_output.stdout),
+        String::from_utf8_lossy(&add_output.stderr)
+    );
+
+    let report: serde_json::Value =
+        serde_json::from_slice(&add_output.stdout).expect("parse add json");
+    assert_eq!(
+        report["timing"]["resolve"]["dispatcher"]["rpc_count"].as_u64(),
+        Some(1),
+        "incremental add must only resolve the newly added package: {report}"
+    );
+    assert_eq!(
+        report["timing"]["detail"]["tail"]["lockfile_write_count"].as_u64(),
+        Some(1),
+        "add must finalize before writing lpm.lock once: {report}"
+    );
+
+    let deps = read_dependencies(&project);
+    assert_eq!(
+        deps.get("added-leaf").and_then(serde_json::Value::as_str),
+        Some("^1.2.3")
+    );
+    let lockfile = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock"))
+        .expect("read lockfile after add");
+    assert_eq!(
+        lockfile
+            .importers
+            .get(".")
+            .and_then(|imp| imp.dependencies.get("added-leaf"))
+            .map(String::as_str),
+        Some("^1.2.3"),
+        "lockfile importer snapshot must record finalized range on first write"
+    );
+    assert!(lockfile.packages.iter().any(|p| p.name == "keep-alpha"));
+    assert!(lockfile.packages.iter().any(|p| p.name == "keep-beta"));
+    assert!(lockfile.packages.iter().any(|p| p.name == "added-leaf"));
+
+    let requests_after_add = mock
+        .server()
+        .received_requests()
+        .await
+        .expect("received requests");
+    let add_requests = &requests_after_add[requests_before..];
+    for req in add_requests {
+        let path = req.url.path();
+        let body = String::from_utf8_lossy(&req.body);
+        assert!(
+            !path.contains("keep-alpha")
+                && !path.contains("keep-beta")
+                && !body.contains("keep-alpha")
+                && !body.contains("keep-beta"),
+            "unchanged locked roots must not be refetched during incremental add; saw {} {} (body: {})",
+            req.method,
+            path,
+            body
+        );
+    }
+
+    // Immediate follow-up install must hit the fresh no-op path without network I/O.
+    let count_before_noop = requests_after_add.len();
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+    let count_after_noop = mock
+        .server()
+        .received_requests()
+        .await
+        .expect("received requests")
+        .len();
+    assert_eq!(
+        count_after_noop, count_before_noop,
+        "post-add install-hash must keep the subsequent install completely offline/no-op"
+    );
+}
+
+#[tokio::test]
+async fn install_add_falls_back_when_kept_package_declares_optional_peer_on_added_package() {
+    let mock = MockRegistry::start().await;
+    let consumer_tarball = {
+        use std::io::Write as _;
+        let mut builder = tar::Builder::new(Vec::new());
+        let manifest = br#"{
+  "name": "peer-consumer",
+  "version": "1.0.0",
+  "main": "index.js",
+  "peerDependencies": { "peer-provider": "^1.0.0" },
+  "peerDependenciesMeta": { "peer-provider": { "optional": true } }
+}"#;
+        let mut header = tar::Header::new_gnu();
+        header.set_path("package/package.json").unwrap();
+        header.set_size(manifest.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, &manifest[..]).unwrap();
+        let index = b"module.exports = {};";
+        let mut idx_header = tar::Header::new_gnu();
+        idx_header.set_path("package/index.js").unwrap();
+        idx_header.set_size(index.len() as u64);
+        idx_header.set_mode(0o644);
+        idx_header.set_cksum();
+        builder.append(&idx_header, &index[..]).unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    };
+    let consumer_meta = mock
+        .mount_package_manifest_routes(
+            "peer-consumer",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({
+                    "peerDependencies": { "peer-provider": "^1.0.0" },
+                    "peerDependenciesMeta": { "peer-provider": { "optional": true } }
+                }),
+                Some(consumer_tarball),
+            )],
+        )
+        .await;
+    let provider_meta = mock
+        .mount_package_manifest_routes(
+            "peer-provider",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({}),
+                Some(make_tarball("peer-provider", "1.0.0")),
+            )],
+        )
+        .await;
+    mock.with_batch_metadata(vec![consumer_meta, provider_meta])
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "optional-peer-fallback-test",
+  "version": "1.0.0",
+  "dependencies": {
+    "peer-consumer": "^1.0.0"
+  }
+}"#,
+    );
+
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "peer-provider",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let lockfile = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock"))
+        .expect("read lockfile after adding optional peer");
+    let consumer = lockfile
+        .packages
+        .iter()
+        .find(|pkg| pkg.name == "peer-consumer")
+        .expect("peer-consumer in lockfile");
+    assert!(
+        consumer
+            .peer_edges
+            .iter()
+            .any(|edge| edge.target_name == "peer-provider" && edge.target_version == "1.0.0"),
+        "adding an optional peer must fall back and wire peer_edges on kept consumer: {consumer:?}"
+    );
+}
+
+#[tokio::test]
+async fn filtered_add_installs_multiple_members_and_reuses_unchanged_subgraphs() {
+    let mock = MockRegistry::start().await;
+    for (name, version) in [("keep-shared", "1.0.0"), ("added-shared", "2.0.0")] {
+        mock.with_full_package_metadata(
+            name,
+            version,
+            &[(
+                version,
+                serde_json::json!({}),
+                Some(make_tarball(name, version)),
+            )],
+        )
+        .await;
+    }
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "filtered-add-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    for member in ["app-a", "app-b", "app-c"] {
+        project.write_file(
+            &format!("packages/{member}/package.json"),
+            &format!(
+                r#"{{
+  "name": "{member}",
+  "version": "1.0.0",
+  "dependencies": {{
+    "keep-shared": "^1.0.0"
+  }}
+}}"#
+            ),
+        );
+    }
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--recursive",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let metadata_cache = project.home().join(".lpm").join("cache").join("metadata");
+    if metadata_cache.exists() {
+        std::fs::remove_dir_all(&metadata_cache).expect("clear metadata cache");
+    }
+
+    let requests_before = mock
+        .server()
+        .received_requests()
+        .await
+        .expect("received requests")
+        .len();
+
+    let add_output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "added-shared",
+            "--filter",
+            "app-*",
+            "--no-security-summary",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .expect("run filtered add");
+    assert!(
+        add_output.status.success(),
+        "filtered add failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&add_output.stdout),
+        String::from_utf8_lossy(&add_output.stderr)
+    );
+
+    let report: serde_json::Value =
+        serde_json::from_slice(&add_output.stdout).expect("parse filtered add json");
+    assert_eq!(
+        report["javascript"].as_array().map(Vec::len),
+        Some(3),
+        "filtered add must emit reports for all 3 matched members: {report}"
+    );
+
+    for member in ["app-a", "app-b", "app-c"] {
+        let pkg_json: serde_json::Value =
+            serde_json::from_str(&project.read_file(&format!("packages/{member}/package.json")))
+                .expect("parse member package.json");
+        assert_eq!(
+            pkg_json["dependencies"]["added-shared"].as_str(),
+            Some("^2.0.0"),
+            "member {member} must be finalized to ^2.0.0"
+        );
+        assert!(
+            project
+                .path()
+                .join(format!(
+                    "packages/{member}/node_modules/added-shared/package.json"
+                ))
+                .is_file(),
+            "member {member} must have added-shared linked"
+        );
+    }
+
+    let lockfile = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock"))
+        .expect("read workspace lockfile");
+    for importer in ["packages/app-a", "packages/app-b", "packages/app-c"] {
+        assert_eq!(
+            lockfile
+                .importers
+                .get(importer)
+                .and_then(|imp| imp.dependencies.get("added-shared"))
+                .map(String::as_str),
+            Some("^2.0.0"),
+            "workspace lockfile importer {importer} must hold finalized range"
+        );
+    }
+
+    let requests_after = mock
+        .server()
+        .received_requests()
+        .await
+        .expect("received requests");
+    let filtered_requests = &requests_after[requests_before..];
+    for req in filtered_requests {
+        let path = req.url.path();
+        let body = String::from_utf8_lossy(&req.body);
+        assert!(
+            !path.contains("keep-shared") && !body.contains("keep-shared"),
+            "unchanged locked dep keep-shared must not be refetched during filtered add; saw {} {}",
+            req.method,
+            path
+        );
+    }
+    let added_metadata_requests = filtered_requests
+        .iter()
+        .filter(|req| req.method.as_str() == "GET" && req.url.path().ends_with("/added-shared"))
+        .count();
+    assert!(
+        added_metadata_requests <= 1,
+        "shared metadata memory/fact cache must deduplicate added-shared metadata fetches across 3 members; got {added_metadata_requests}"
+    );
+}
+
+#[tokio::test]
+async fn install_incremental_preserves_unmet_required_peer_warnings_when_auto_install_peers_disabled()
+ {
+    let mock = MockRegistry::start().await;
+    let consumer_tarball = {
+        use std::io::Write as _;
+        let mut builder = tar::Builder::new(Vec::new());
+        let manifest = br#"{
+  "name": "required-peer-consumer",
+  "version": "1.0.0",
+  "main": "index.js",
+  "peerDependencies": { "missing-peer": "^1.0.0" }
+}"#;
+        let mut header = tar::Header::new_gnu();
+        header.set_path("package/package.json").unwrap();
+        header.set_size(manifest.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, &manifest[..]).unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    };
+    let consumer_meta = mock
+        .mount_package_manifest_routes(
+            "required-peer-consumer",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({
+                    "peerDependencies": { "missing-peer": "^1.0.0" }
+                }),
+                Some(consumer_tarball),
+            )],
+        )
+        .await;
+    let leaf_meta = mock
+        .mount_package_manifest_routes(
+            "unrelated-leaf",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({}),
+                Some(make_tarball("unrelated-leaf", "1.0.0")),
+            )],
+        )
+        .await;
+    mock.with_batch_metadata(vec![consumer_meta, leaf_meta])
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "unmet-peer-incremental-test",
+  "version": "1.0.0",
+  "lpm": { "autoInstallPeers": false },
+  "dependencies": {
+    "required-peer-consumer": "^1.0.0"
+  }
+}"#,
+    );
+
+    let initial = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills", "--json"])
+        .output()
+        .expect("initial install");
+    assert!(
+        initial.status.success(),
+        "initial install failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&initial.stdout),
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    let initial_json: serde_json::Value =
+        serde_json::from_slice(&initial.stdout).expect("parse initial json");
+    assert!(
+        initial_json["peer_issues"]["missing"]
+            .as_array()
+            .is_some_and(|issues| issues.iter().any(|issue| issue["peer"] == "missing-peer")),
+        "initial install must report unmet missing-peer warning: {initial_json}"
+    );
+
+    let after_add = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "unrelated-leaf",
+            "--no-security-summary",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .expect("install unrelated-leaf");
+    assert!(
+        after_add.status.success(),
+        "install unrelated-leaf failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&after_add.stdout),
+        String::from_utf8_lossy(&after_add.stderr)
+    );
+    let after_json: serde_json::Value =
+        serde_json::from_slice(&after_add.stdout).expect("parse after json");
+    assert!(
+        after_json["peer_issues"]["missing"]
+            .as_array()
+            .is_some_and(|issues| issues.iter().any(|issue| issue["peer"] == "missing-peer")),
+        "installing an unrelated dependency must preserve pre-existing unmet peer warnings: {after_json}"
+    );
+}
+
+#[tokio::test]
+async fn install_incremental_restores_missing_platform_optional_dependency_from_cross_platform_lockfile()
+ {
+    let mock = MockRegistry::start().await;
+    let current_os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+
+    let parent_tarball = {
+        use std::io::Write as _;
+        let mut builder = tar::Builder::new(Vec::new());
+        let manifest = br#"{
+  "name": "platform-parent",
+  "version": "1.0.0",
+  "main": "index.js",
+  "optionalDependencies": { "host-native-bin": "1.0.0" }
+}"#;
+        let mut header = tar::Header::new_gnu();
+        header.set_path("package/package.json").unwrap();
+        header.set_size(manifest.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, &manifest[..]).unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    };
+
+    let parent_meta = mock
+        .mount_package_manifest_routes(
+            "platform-parent",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({
+                    "optionalDependencies": { "host-native-bin": "1.0.0" }
+                }),
+                Some(parent_tarball),
+            )],
+        )
+        .await;
+    let native_meta = mock
+        .mount_package_manifest_routes(
+            "host-native-bin",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({
+                    "os": [current_os]
+                }),
+                Some(make_tarball("host-native-bin", "1.0.0")),
+            )],
+        )
+        .await;
+    let unrelated_meta = mock
+        .mount_package_manifest_routes(
+            "unrelated-pkg",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({}),
+                Some(make_tarball("unrelated-pkg", "1.0.0")),
+            )],
+        )
+        .await;
+    mock.with_batch_metadata(vec![parent_meta, native_meta, unrelated_meta])
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "cross-platform-optional-test",
+  "version": "1.0.0",
+  "dependencies": {
+    "platform-parent": "^1.0.0"
+  }
+}"#,
+    );
+
+    // Seed initial install, then simulate a lockfile authored on a different OS where
+    // `host-native-bin` had been omitted from `platform-parent`'s dependency edges.
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+
+    let lockfile_path = project.path().join("lpm.lock");
+    let mut lockfile =
+        lpm_lockfile::Lockfile::read_from_file(&lockfile_path).expect("read initial lockfile");
+    lockfile
+        .packages
+        .retain(|pkg| pkg.name != "host-native-bin");
+    for pkg in &mut lockfile.packages {
+        if pkg.name == "platform-parent" {
+            pkg.dependencies.clear();
+            pkg.dependency_targets.clear();
+        }
+    }
+    lockfile
+        .write_to_file(&lockfile_path)
+        .expect("write simulated cross-platform lockfile");
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "unrelated-pkg",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let updated =
+        lpm_lockfile::Lockfile::read_from_file(&lockfile_path).expect("read updated lockfile");
+    assert!(
+        updated
+            .packages
+            .iter()
+            .any(|pkg| pkg.name == "host-native-bin"),
+        "installing an unrelated package on a compatible host must restore the omitted optional dep"
+    );
+    let parent = updated
+        .packages
+        .iter()
+        .find(|pkg| pkg.name == "platform-parent")
+        .expect("platform-parent present");
+    assert!(
+        parent.dependency_targets.contains_key("host-native-bin"),
+        "platform-parent lockfile edge to host-native-bin must be restored"
+    );
+}
+
+#[tokio::test]
+async fn incremental_install_preserves_required_peer_warning_when_registry_metadata_diverges_from_tarball()
+ {
+    let mock = MockRegistry::start().await;
+    // Tarball `package.json` intentionally omits `peerDependencies`, while registry
+    // metadata declares a required peer dependency on `missing-peer`.
+    let divergent_tarball = make_tarball("divergent-pkg", "1.0.0");
+    let divergent_meta = mock
+        .mount_package_manifest_routes(
+            "divergent-pkg",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({
+                    "peerDependencies": { "missing-peer": "^2.0.0" }
+                }),
+                Some(divergent_tarball),
+            )],
+        )
+        .await;
+    let unrelated_meta = mock
+        .mount_package_manifest_routes(
+            "unrelated-leaf",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({}),
+                Some(make_tarball("unrelated-leaf", "1.0.0")),
+            )],
+        )
+        .await;
+    mock.with_batch_metadata(vec![divergent_meta, unrelated_meta])
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "divergent-peer-warning-test",
+  "version": "1.0.0",
+  "dependencies": {
+    "divergent-pkg": "^1.0.0"
+  },
+  "lpm": {
+    "autoInstallPeers": false
+  }
+}"#,
+    );
+
+    let first = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run initial install");
+    assert!(first.status.success(), "initial install should succeed");
+    let first_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        first_combined.contains("missing-peer"),
+        "initial install must warn about unmet registry peer dependency, got:\n{first_combined}"
+    );
+
+    let second = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "unrelated-leaf",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run second install");
+    assert!(second.status.success(), "second install should succeed");
+    let second_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        second_combined.contains("missing-peer"),
+        "installing an unrelated package must preserve unmet registry peer warning, got:\n{second_combined}"
+    );
+}

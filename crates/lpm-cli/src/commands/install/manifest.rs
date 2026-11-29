@@ -563,6 +563,15 @@ pub(crate) fn finalize_packages_in_manifest(
     )
 }
 
+pub(crate) struct AddManifestFinalizer<'a> {
+    pub(super) staged: &'a StagedManifest,
+    pub(super) save_flags: crate::save_spec::SaveFlags,
+    pub(super) save_config: crate::save_spec::SaveConfig,
+    pub(super) catalog_policy: &'a CatalogSavePolicy,
+    pub(super) cleanup_unused_catalogs: bool,
+    pub(super) finalized: &'a std::sync::atomic::AtomicBool,
+}
+
 pub(super) fn finalize_packages_in_manifest_with_catalog_policy(
     staged: &StagedManifest,
     resolved_versions: &HashMap<String, lpm_semver::Version>,
@@ -570,8 +579,25 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy(
     config: crate::save_spec::SaveConfig,
     catalog_policy: &CatalogSavePolicy,
 ) -> Result<(), LpmError> {
+    finalize_packages_in_manifest_with_catalog_policy_changed(
+        staged,
+        resolved_versions,
+        flags,
+        config,
+        catalog_policy,
+    )?;
+    Ok(())
+}
+
+pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
+    staged: &StagedManifest,
+    resolved_versions: &HashMap<String, lpm_semver::Version>,
+    flags: crate::save_spec::SaveFlags,
+    config: crate::save_spec::SaveConfig,
+    catalog_policy: &CatalogSavePolicy,
+) -> Result<bool, LpmError> {
     if !staged.needs_finalize() && !catalog_policy.can_rewrite_manifest() {
-        return Ok(());
+        return Ok(false);
     }
 
     let content = read_manifest_text(&staged.pkg_json_path)?;
@@ -714,7 +740,7 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy(
             format!("{updated}\n"),
         )?;
     }
-    Ok(())
+    Ok(doc_mutated)
 }
 
 pub(super) fn catalog_range_matches_resolved(
@@ -864,6 +890,26 @@ pub(super) async fn preflight_catalog_policy_rejection(
     staged: &StagedManifest,
     catalog_policy: &CatalogSavePolicy,
 ) -> Result<(), LpmError> {
+    let mut candidate_cache = HashMap::new();
+    preflight_catalog_policy_rejection_cached(
+        client,
+        route_table,
+        staged,
+        catalog_policy,
+        None,
+        &mut candidate_cache,
+    )
+    .await
+}
+
+async fn preflight_catalog_policy_rejection_cached(
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    staged: &StagedManifest,
+    catalog_policy: &CatalogSavePolicy,
+    preloaded_workspace: Option<&lpm_workspace::Workspace>,
+    candidate_cache: &mut HashMap<(String, String), lpm_semver::Version>,
+) -> Result<(), LpmError> {
     let forced_catalog = catalog_policy.forced_catalog.as_deref();
     let strict_mode = matches!(catalog_policy.mode, lpm_workspace::CatalogMode::Strict);
     if forced_catalog.is_none() && !strict_mode {
@@ -878,10 +924,15 @@ pub(super) async fn preflight_catalog_policy_rejection(
     } else {
         "dependencies"
     };
-    let workspace = crate::workspace_discovery_cache::discover_workspace(
-        staged.pkg_json_path.parent().unwrap_or(Path::new(".")),
-    )
-    .map_err(|error| LpmError::Workspace(error.to_string()))?;
+    let discovered_workspace = if preloaded_workspace.is_none() {
+        crate::workspace_discovery_cache::discover_workspace(
+            staged.pkg_json_path.parent().unwrap_or(Path::new(".")),
+        )
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
+    } else {
+        None
+    };
+    let workspace = preloaded_workspace.or(discovered_workspace.as_deref());
     for entry in &staged.entries {
         let manifest_spec = doc
             .get(dep_key)
@@ -902,14 +953,21 @@ pub(super) async fn preflight_catalog_policy_rejection(
 
         if let Some(catalog_name) = forced_catalog {
             let catalog_range = catalog_policy.catalog_entry(catalog_name, &entry.name)?;
-            let resolved = resolve_catalog_policy_candidate_version(
-                client,
-                route_table,
-                workspace.as_deref(),
-                &entry.name,
-                &effective_spec,
-            )
-            .await?;
+            let cache_key = (entry.name.clone(), effective_spec.clone());
+            let resolved = if let Some(cached) = candidate_cache.get(&cache_key) {
+                cached.clone()
+            } else {
+                let version = resolve_catalog_policy_candidate_version(
+                    client,
+                    route_table,
+                    workspace,
+                    &entry.name,
+                    &effective_spec,
+                )
+                .await?;
+                candidate_cache.insert(cache_key, version.clone());
+                version
+            };
             if !catalog_range_matches_resolved(&entry.name, catalog_range, &resolved)? {
                 let requested_spec = catalog_mode_requested_spec(&entry.intent, &resolved);
                 return Err(forced_catalog_mismatch_error(
@@ -930,14 +988,21 @@ pub(super) async fn preflight_catalog_policy_rejection(
             )));
         };
 
-        let resolved = resolve_catalog_policy_candidate_version(
-            client,
-            route_table,
-            workspace.as_deref(),
-            &entry.name,
-            &effective_spec,
-        )
-        .await?;
+        let cache_key = (entry.name.clone(), effective_spec.clone());
+        let resolved = if let Some(cached) = candidate_cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            let version = resolve_catalog_policy_candidate_version(
+                client,
+                route_table,
+                workspace,
+                &entry.name,
+                &effective_spec,
+            )
+            .await?;
+            candidate_cache.insert(cache_key, version.clone());
+            version
+        };
         if !catalog_range_matches_resolved(&entry.name, catalog_range, &resolved)? {
             let requested_spec = catalog_mode_requested_spec(&entry.intent, &resolved);
             return Err(catalog_mode_mismatch_error(
@@ -971,6 +1036,17 @@ pub(super) async fn pin_staged_dist_tags_for_resolution(
     route_table: &RouteTable,
     staged: &StagedManifest,
 ) -> Result<(), LpmError> {
+    let mut dist_tag_cache = HashMap::new();
+    pin_staged_dist_tags_for_resolution_cached(client, route_table, staged, &mut dist_tag_cache)
+        .await
+}
+
+async fn pin_staged_dist_tags_for_resolution_cached(
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    staged: &StagedManifest,
+    dist_tag_cache: &mut HashMap<(String, String), String>,
+) -> Result<(), LpmError> {
     let dist_tag_entries: Vec<(&str, &str)> = staged
         .entries
         .iter()
@@ -997,15 +1073,22 @@ pub(super) async fn pin_staged_dist_tags_for_resolution(
     };
 
     for (name, tag) in dist_tag_entries {
-        let resolved_version = if lpm_common::package_name::is_lpm_package(name) {
-            let pkg_name = lpm_common::PackageName::parse(name)
-                .map_err(|e| LpmError::Registry(e.to_string()))?;
-            client.get_package_metadata(&pkg_name).await?
+        let cache_key = (name.to_string(), tag.to_string());
+        let resolved_version = if let Some(cached) = dist_tag_cache.get(&cache_key) {
+            cached.clone()
         } else {
-            let route = route_table.route_for_package(name);
-            client.get_npm_metadata_routed(name, route).await?
-        }
-        .resolve_version_spec(tag)?;
+            let resolved = if lpm_common::package_name::is_lpm_package(name) {
+                let pkg_name = lpm_common::PackageName::parse(name)
+                    .map_err(|e| LpmError::Registry(e.to_string()))?;
+                client.get_package_metadata(&pkg_name).await?
+            } else {
+                let route = route_table.route_for_package(name);
+                client.get_npm_metadata_routed(name, route).await?
+            }
+            .resolve_version_spec(tag)?;
+            dist_tag_cache.insert(cache_key, resolved.clone());
+            resolved
+        };
 
         doc[dep_key][name] = serde_json::Value::String(resolved_version);
     }
@@ -1572,6 +1655,17 @@ pub async fn run_add_packages(
             // entries no longer satisfy the staged manifest, so keeping the file
             // does not suppress a needed re-resolve.
             let mut direct_versions: HashMap<String, lpm_semver::Version> = HashMap::new();
+            let finalized_in_pipeline = std::sync::atomic::AtomicBool::new(false);
+            let caller_context = InstallCallerContext::from(route_table).with_manifest_finalizer(
+                AddManifestFinalizer {
+                    staged: &staged,
+                    save_flags,
+                    save_config,
+                    catalog_policy: &catalog_policy,
+                    cleanup_unused_catalogs: true,
+                    finalized: &finalized_in_pipeline,
+                },
+            );
             run_with_options_with_lpm_root(
                 client,
                 project_dir,
@@ -1605,25 +1699,27 @@ pub async fn run_add_packages(
                 &[],
                 true,
                 false,
-                Some(route_table.into()),
+                Some(caller_context),
                 lpm_common::LpmRoot::from_env()?,
             )
             .await?;
             maybe_test_panic("after-install");
 
-            // 5. Finalize the manifest using the resolved direct-dep versions
-            // from the resolver. No-op if stage produced no placeholders.
-            finalize_packages_in_manifest_with_catalog_policy(
-                &staged,
-                &direct_versions,
-                save_flags,
-                save_config,
-                &catalog_policy,
-            )?;
-            maybe_test_panic("after-finalize");
+            if !finalized_in_pipeline.load(std::sync::atomic::Ordering::Acquire) {
+                finalize_packages_in_manifest_with_catalog_policy(
+                    &staged,
+                    &direct_versions,
+                    save_flags,
+                    save_config,
+                    &catalog_policy,
+                )?;
+                maybe_test_panic("after-finalize");
 
-            cleanup_unused_catalogs_after_install(project_dir)?;
-            reconcile_finalized_add_install_state(project_dir)?;
+                cleanup_unused_catalogs_after_install(project_dir)?;
+                reconcile_finalized_add_install_state(project_dir)?;
+            } else {
+                maybe_test_panic("after-finalize");
+            }
 
             // 6. All steps succeeded — commit the transaction so the manifest
             // edits persist.
@@ -2091,11 +2187,14 @@ pub async fn run_install_filtered_add(
         // reachable from a workspace context, but the fallback keeps the
         // loader call infallible if `discover_workspace` ever returns None
         // through some future code change).
+        let shared_client =
+            (targets.member_manifests.len() > 1).then(|| client.clone_with_metadata_memory_cache());
+        let active_client = shared_client.as_ref().unwrap_or(client);
         let save_config =
             crate::save_config::SaveConfigLoader::load_for_project(&workspace_root_for_config)?;
         let catalog_policy =
             catalog_save_policy_for_project(&workspace_root_for_config, catalog_name_override)?;
-        let route_table = load_install_route_table(&workspace_root_for_config, client)?;
+        let route_table = load_install_route_table(&workspace_root_for_config, active_client)?;
         let lpm_root = lpm_common::LpmRoot::from_env()?;
 
         // Wrap the workspace-install snapshot, target loop, and commit in an
@@ -2118,10 +2217,19 @@ pub async fn run_install_filtered_add(
 
             let mut staged_manifests: Vec<StagedManifest> =
                 Vec::with_capacity(targets.member_manifests.len());
+            let mut dist_tag_cache: HashMap<(String, String), String> = HashMap::new();
+            let mut catalog_candidate_cache: HashMap<(String, String), lpm_semver::Version> =
+                HashMap::new();
+            let needs_catalog_preflight = catalog_policy.forced_catalog.is_some()
+                || matches!(catalog_policy.mode, lpm_workspace::CatalogMode::Strict);
+            let preflight_workspace = if needs_catalog_preflight {
+                crate::workspace_discovery_cache::discover_workspace(&workspace_root_for_config)
+                    .map_err(|error| LpmError::Workspace(error.to_string()))?
+            } else {
+                None
+            };
             let mut last_err: Option<LpmError> = None;
             for manifest_path in &targets.member_manifests {
-                // (a) Stage the target manifest. Explicit specs land verbatim;
-                // bare/dist-tag entries get a `*` placeholder.
                 let staged = match stage_packages_with_catalog_policy(
                     manifest_path,
                     &packages,
@@ -2136,18 +2244,25 @@ pub async fn run_install_filtered_add(
                     }
                 };
 
-                if let Err(e) =
-                    pin_staged_dist_tags_for_resolution(client, &route_table, &staged).await
+                if let Err(e) = pin_staged_dist_tags_for_resolution_cached(
+                    active_client,
+                    &route_table,
+                    &staged,
+                    &mut dist_tag_cache,
+                )
+                .await
                 {
                     last_err = Some(e);
                     break;
                 }
 
-                if let Err(e) = preflight_catalog_policy_rejection(
-                    client,
+                if let Err(e) = preflight_catalog_policy_rejection_cached(
+                    active_client,
                     &route_table,
                     &staged,
                     &catalog_policy,
+                    preflight_workspace.as_deref(),
+                    &mut catalog_candidate_cache,
                 )
                 .await
                 {
@@ -2162,107 +2277,307 @@ pub async fn run_install_filtered_add(
                 return Err(e);
             }
 
-            for (idx, staged) in staged_manifests.iter().enumerate() {
-                let install_root = &member_install_roots[idx];
+            let finalized_flags: Vec<Arc<std::sync::atomic::AtomicBool>> = (0..staged_manifests
+                .len())
+                .map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+                .collect();
+            let all_distinct_roots = {
+                let mut seen = std::collections::HashSet::with_capacity(member_install_roots.len());
+                member_install_roots
+                    .iter()
+                    .all(|root| seen.insert(root.as_path()))
+            };
+            let concurrency = if staged_manifests.len() > 1 && all_distinct_roots {
+                std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .clamp(1, 4)
+                    .min(staged_manifests.len())
+            } else {
+                1
+            };
 
-                // (b) Run the install pipeline at THIS member's directory,
-                // capturing the direct-dep map for finalize via the // out-param.
-                // Keep the existing importer projection available so the install
-                // pipeline can diff against the pre-install direct graph. The
-                // warm fast-path validator rejects projections that no longer
-                // satisfy the staged manifest.
-                let mut direct_versions: HashMap<String, lpm_semver::Version> = HashMap::new();
-                let capture = json_output.then(report_capture::new_capture);
-                let install = run_with_options_with_lpm_root(
-                    client,
-                    install_root,
-                    json_output,
-                    false, // offline
-                    FrozenLockfileMode::Never,
-                    force,
-                    allow_new,
-                    install_options.strict_integrity,
-                    no_engine_strict,
-                    strict_peer_dependencies_override,
-                    install_options.linker_override,
-                    lpm_skills_preference,
-                    install_options.no_security_summary,
-                    install_options.auto_build,
-                    Some(&target_paths),
-                    Some(&mut direct_versions),
-                    Some(packages.len()),
-                    script_policy_override,
-                    // Same per-iteration clone rationale as `drift_ignore_policy`
-                    // below: each loop pass moves the override into
-                    // `run_with_options`, so the multi-member loop has to clone.
-                    // `Option<String>` is cheap to clone.
-                    advisor_override.clone(),
-                    min_release_age_override,
-                    min_release_age_exclude,
-                    // Multi-member loop: `run_install_filtered_add` runs the
-                    // install pipeline once per targeted member. Each
-                    // iteration consumes the policy, so we clone per call.
-                    // Cloning an enum + HashSet of ignored names is cheap
-                    // relative to the per-iteration install pipeline itself.
-                    drift_ignore_policy.clone(),
-                    // Same per-iteration clone rationale as drift_ignore_policy.
-                    // `VerifyPolicy` carries an `EnforceMode` (Copy) and a
-                    // `SkipPolicy` (HashSet of skip-listed names); cloning is
-                    // bounded by the user-passed flag count.
-                    verify_policy.clone(),
-                    omit_policy,
-                    strict_sandbox,
-                    no_sandbox,
-                    verbose,
-                    audit_after_install,
-                    timing,
-                    &[],
-                    true,
-                    false,
-                    Some(route_table.clone().into()),
-                    lpm_root.clone(),
+            let mut member_direct_versions: Vec<HashMap<String, lpm_semver::Version>> =
+                vec![HashMap::new(); staged_manifests.len()];
+            if concurrency > 1 {
+                let materialization = Arc::new(
+                    super::workspace_materialization::WorkspaceMaterializationCoordinator::default(
+                    ),
                 );
-                let result = if let Some(capture) = capture.as_ref() {
-                    report_capture::scope(Arc::clone(capture), install).await
-                } else {
-                    install.await
-                };
+                let resolution = Arc::new(
+                    super::workspace_resolution::WorkspaceResolutionCoordinator::new_at_unix(
+                        staged_manifests.len(),
+                        concurrency,
+                        super::workspace_resolution::current_unix_timestamp(),
+                    ),
+                );
+                let staged_arcs: Vec<Arc<StagedManifest>> =
+                    staged_manifests.iter().cloned().map(Arc::new).collect();
+                let target_paths_arc = Arc::new(target_paths.clone());
+                let catalog_policy_arc = Arc::new(catalog_policy.clone());
+                let min_release_age_exclude_arc = Arc::new(min_release_age_exclude.to_vec());
+                let packages_len = packages.len();
 
-                if let Err(e) = result {
-                    // Abort on first failure. Half-installed multi-member states
-                    // are confusing and the user should fix the failure before
-                    // retrying. The transaction guard restores ALL touched
-                    // manifests when we drop without commit.
-                    last_err = Some(e);
-                    break;
-                }
-                if let Some(report) = capture.as_ref().and_then(report_capture::take) {
-                    javascript_reports.push(report);
+                let shared_managed_policy =
+                    crate::security_approval::current_or_new_managed_policy_cache();
+                let shared_node_versions =
+                    crate::engine_check::capture_shared_node_versions().unwrap_or_default();
+                let mut in_flight = tokio::task::JoinSet::new();
+                let mut outcomes = Vec::with_capacity(staged_manifests.len());
+                let mut next_idx = 0usize;
+                let mut first_err: Option<LpmError> = None;
+
+                loop {
+                    while first_err.is_none()
+                        && next_idx < staged_arcs.len()
+                        && in_flight.len() < concurrency
+                    {
+                        let idx = next_idx;
+                        next_idx += 1;
+                        let member_client = active_client.clone_with_config();
+                        let staged = Arc::clone(&staged_arcs[idx]);
+                        let install_root = member_install_roots[idx].clone();
+                        let lockfile_scope =
+                            super::workspace_lockfile::capture_spawned_member_scope(&install_root)?;
+                        let recovery_scope = crate::install_recovery::capture_spawned_scope();
+                        let trust_snapshot_scope = crate::trust_snapshot::capture_spawned_scope();
+                        let managed_policy_shared = Arc::clone(&shared_managed_policy);
+                        let node_versions_shared = Arc::clone(&shared_node_versions);
+                        let finalized = Arc::clone(&finalized_flags[idx]);
+                        let target_paths_shared = Arc::clone(&target_paths_arc);
+                        let route_table_cloned = route_table.clone();
+                        let catalog_policy_shared = Arc::clone(&catalog_policy_arc);
+                        let lpm_root_cloned = lpm_root.clone();
+                        let advisor_cloned = advisor_override.clone();
+                        let min_release_age_exclude_shared =
+                            Arc::clone(&min_release_age_exclude_arc);
+                        let drift_cloned = drift_ignore_policy.clone();
+                        let verify_cloned = verify_policy.clone();
+                        let materialization_shared = Arc::clone(&materialization);
+                        let resolution_shared = Arc::clone(&resolution);
+
+                        in_flight.spawn(async move {
+                            let mut direct_versions: HashMap<String, lpm_semver::Version> =
+                                HashMap::new();
+                            let capture = json_output.then(report_capture::new_capture);
+                            let caller_context = InstallCallerContext::from(route_table_cloned)
+                                .with_manifest_finalizer(AddManifestFinalizer {
+                                    staged: staged.as_ref(),
+                                    save_flags,
+                                    save_config,
+                                    catalog_policy: catalog_policy_shared.as_ref(),
+                                    cleanup_unused_catalogs: false,
+                                    finalized: finalized.as_ref(),
+                                });
+                            let install = run_with_options_with_lpm_root(
+                                &member_client,
+                                &install_root,
+                                json_output,
+                                false, // offline
+                                FrozenLockfileMode::Never,
+                                force,
+                                allow_new,
+                                install_options.strict_integrity,
+                                no_engine_strict,
+                                strict_peer_dependencies_override,
+                                install_options.linker_override,
+                                lpm_skills_preference,
+                                install_options.no_security_summary,
+                                install_options.auto_build,
+                                Some(target_paths_shared.as_slice()),
+                                Some(&mut direct_versions),
+                                Some(packages_len),
+                                script_policy_override,
+                                advisor_cloned,
+                                min_release_age_override,
+                                min_release_age_exclude_shared.as_slice(),
+                                drift_cloned,
+                                verify_cloned,
+                                omit_policy,
+                                strict_sandbox,
+                                no_sandbox,
+                                verbose,
+                                audit_after_install,
+                                timing,
+                                &[],
+                                true,
+                                false,
+                                Some(caller_context),
+                                lpm_root_cloned,
+                            );
+                            let scoped = crate::install_recovery::with_spawned_scope(
+                                recovery_scope,
+                                crate::trust_snapshot::with_spawned_scope(
+                                    trust_snapshot_scope,
+                                    crate::security_approval::scope_managed_policy_cache(
+                                        managed_policy_shared,
+                                        crate::engine_check::scope_shared_node_versions(
+                                            node_versions_shared,
+                                            super::workspace_lockfile::with_spawned_member_scope(
+                                                lockfile_scope,
+                                                super::defer_dependency_skills(
+                                                    super::workspace_materialization::scope(
+                                                        materialization_shared,
+                                                        super::workspace_resolution::scope(
+                                                            resolution_shared,
+                                                            idx,
+                                                            async {
+                                                                if let Some(capture) =
+                                                                    capture.as_ref()
+                                                                {
+                                                                    report_capture::scope(
+                                                                        Arc::clone(capture),
+                                                                        install,
+                                                                    )
+                                                                    .await
+                                                                } else {
+                                                                    install.await
+                                                                }
+                                                            },
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            );
+                            scoped.await?;
+                            let report = capture.as_ref().and_then(report_capture::take);
+                            Ok::<_, LpmError>((idx, report, direct_versions))
+                        });
+                    }
+
+                    let Some(joined) = in_flight.join_next().await else {
+                        break;
+                    };
+                    match joined {
+                        Ok(Ok(outcome)) => outcomes.push(outcome),
+                        Ok(Err(error)) => {
+                            if first_err.is_none() {
+                                first_err = Some(error);
+                                in_flight.abort_all();
+                            }
+                        }
+                        Err(join_error) => {
+                            if first_err.is_none() && !join_error.is_cancelled() {
+                                first_err = Some(LpmError::Registry(format!(
+                                    "workspace member install task failed: {join_error}"
+                                )));
+                                in_flight.abort_all();
+                            }
+                        }
+                    }
                 }
 
-                // (d) Finalize this member's manifest using the direct-dep
-                // versions from the resolver.
-                if let Err(e) = finalize_packages_in_manifest_with_catalog_policy(
-                    staged,
-                    &direct_versions,
-                    save_flags,
-                    save_config,
-                    &catalog_policy,
-                ) {
-                    last_err = Some(e);
-                    break;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    active_client.flush_pending_cache_writes(),
+                )
+                .await;
+                active_client.clear_metadata_memory_cache();
+
+                if let Some(error) = first_err {
+                    return Err(error);
+                }
+
+                outcomes.sort_unstable_by_key(|(idx, _, _)| *idx);
+                for (idx, report, direct_versions) in outcomes {
+                    if let Some(report) = report {
+                        javascript_reports.push(report);
+                    }
+                    member_direct_versions[idx] = direct_versions;
+                }
+            } else {
+                for (idx, staged) in staged_manifests.iter().enumerate() {
+                    let install_root = &member_install_roots[idx];
+                    let mut direct_versions: HashMap<String, lpm_semver::Version> = HashMap::new();
+                    let capture = json_output.then(report_capture::new_capture);
+                    let caller_context = InstallCallerContext::from(route_table.clone())
+                        .with_manifest_finalizer(AddManifestFinalizer {
+                            staged,
+                            save_flags,
+                            save_config,
+                            catalog_policy: &catalog_policy,
+                            cleanup_unused_catalogs: false,
+                            finalized: finalized_flags[idx].as_ref(),
+                        });
+                    let install = run_with_options_with_lpm_root(
+                        active_client,
+                        install_root,
+                        json_output,
+                        false, // offline
+                        FrozenLockfileMode::Never,
+                        force,
+                        allow_new,
+                        install_options.strict_integrity,
+                        no_engine_strict,
+                        strict_peer_dependencies_override,
+                        install_options.linker_override,
+                        lpm_skills_preference,
+                        install_options.no_security_summary,
+                        install_options.auto_build,
+                        Some(&target_paths),
+                        Some(&mut direct_versions),
+                        Some(packages.len()),
+                        script_policy_override,
+                        advisor_override.clone(),
+                        min_release_age_override,
+                        min_release_age_exclude,
+                        drift_ignore_policy.clone(),
+                        verify_policy.clone(),
+                        omit_policy,
+                        strict_sandbox,
+                        no_sandbox,
+                        verbose,
+                        audit_after_install,
+                        timing,
+                        &[],
+                        true,
+                        false,
+                        Some(caller_context),
+                        lpm_root.clone(),
+                    );
+                    let result = if let Some(capture) = capture.as_ref() {
+                        report_capture::scope(Arc::clone(capture), install).await
+                    } else {
+                        install.await
+                    };
+
+                    if let Err(e) = result {
+                        last_err = Some(e);
+                        break;
+                    }
+                    if let Some(report) = capture.as_ref().and_then(report_capture::take) {
+                        javascript_reports.push(report);
+                    }
+                    member_direct_versions[idx] = direct_versions;
+                }
+
+                if let Some(e) = last_err {
+                    return Err(e);
                 }
             }
 
-            if let Some(e) = last_err {
-                // Drop `tx` here without committing → every snapshotted manifest
-                // is restored to its pre-stage bytes.
-                return Err(e);
+            for (idx, staged) in staged_manifests.iter().enumerate() {
+                if !finalized_flags[idx].load(std::sync::atomic::Ordering::Acquire) {
+                    finalize_packages_in_manifest_with_catalog_policy(
+                        staged,
+                        &member_direct_versions[idx],
+                        save_flags,
+                        save_config,
+                        &catalog_policy,
+                    )?;
+                }
             }
 
-            cleanup_unused_catalogs_after_install(&workspace_root_for_config)?;
-            for install_root in &member_install_roots {
-                reconcile_finalized_add_install_state(install_root)?;
+            let catalogs_cleaned =
+                cleanup_unused_catalogs_after_install(&workspace_root_for_config)?;
+            for (idx, install_root) in member_install_roots.iter().enumerate() {
+                if catalogs_cleaned
+                    || !finalized_flags[idx].load(std::sync::atomic::Ordering::Acquire)
+                {
+                    reconcile_finalized_add_install_state(install_root)?;
+                }
             }
 
             // All members succeeded — persist every staged + finalized manifest.
@@ -2315,6 +2630,113 @@ pub async fn run_install_filtered_add(
         )
         .await
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn refresh_finalized_manifest_lockfile_state(
+    project_dir: &Path,
+    package_json_path: &Path,
+    workspace: Option<&lpm_workspace::Workspace>,
+    catalogs_cleaned: bool,
+    auto_install_peers: bool,
+    packages_for_lockfile: &[InstallPackage],
+    override_catalog_resolutions: &[lpm_workspace::CatalogProtocolResolution],
+    current_importer_snapshot: &mut lpm_lockfile::ImporterSnapshot,
+    catalog_resolutions: &mut Vec<lpm_workspace::CatalogProtocolResolution>,
+    dependency_catalog_resolution_count: &mut usize,
+) -> Result<(), LpmError> {
+    let package_json = lpm_common::read_text_file_capped(
+        package_json_path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .map_err(|e| {
+        LpmError::Registry(format!(
+            "failed to read finalized {}: {e}",
+            package_json_path.display(),
+        ))
+    })?;
+    let package: lpm_workspace::PackageJson = serde_json::from_str(&package_json).map_err(|e| {
+        LpmError::Registry(format!(
+            "failed to parse finalized {}: {e}",
+            package_json_path.display(),
+        ))
+    })?;
+
+    let rediscovered_workspace = if catalogs_cleaned {
+        crate::workspace_discovery_cache::discover_workspace(project_dir).map_err(|e| {
+            LpmError::Registry(format!(
+                "failed to rediscover workspace after finalizing package.json: {e}"
+            ))
+        })?
+    } else {
+        None
+    };
+    let effective_workspace = if catalogs_cleaned {
+        rediscovered_workspace.as_deref()
+    } else {
+        workspace
+    };
+    let catalogs = match effective_workspace {
+        Some(ws) if !catalogs_cleaned && ws.root == project_dir && !package.catalogs.is_empty() => {
+            &package.catalogs
+        }
+        Some(ws) => &ws.root_package.catalogs,
+        None => &package.catalogs,
+    };
+
+    let mut finalized_deps = manifest_install_deps(&package);
+    let finalized_dep_catalogs =
+        lpm_workspace::resolve_catalog_protocol(&mut finalized_deps, catalogs)
+            .map_err(catalog_protocol_error_to_lpm)?;
+
+    let root_resolutions = lockfile::root_resolutions_for_lockfile(packages_for_lockfile);
+    for resolution in &finalized_dep_catalogs {
+        let root = root_resolutions
+            .get(&resolution.package_name)
+            .ok_or_else(|| {
+                LpmError::Registry(format!(
+                    "catalog snapshot: finalized dependency `{}` has no exact root resolution",
+                    resolution.package_name
+                ))
+            })?;
+        let resolved_version = lpm_semver::Version::parse(&root.version).map_err(|e| {
+            LpmError::Registry(format!(
+                "catalog snapshot: resolved version `{}` for `{}` did not parse as semver: {e}",
+                root.version, resolution.package_name
+            ))
+        })?;
+        let version_range =
+            match parse_manifest_spec(&resolution.package_name, &resolution.specifier)? {
+                lpm_resolver::Specifier::SemverRange(range) => Some(range),
+                lpm_resolver::Specifier::NpmAlias { range, .. } => {
+                    lpm_semver::VersionReq::parse(&range).ok().map(|_| range)
+                }
+                _ => None,
+            };
+        if let Some(range) = version_range
+            && !catalog_range_matches_resolved(&resolution.package_name, &range, &resolved_version)?
+        {
+            return Err(LpmError::Registry(format!(
+                "catalog snapshot: resolved {}@{} does not satisfy finalized catalog range {}",
+                resolution.package_name, root.version, resolution.specifier
+            )));
+        }
+    }
+
+    let mut finalized_importer =
+        finalized_importer_snapshot(&package, catalogs, auto_install_peers)?;
+    finalized_importer.workspace_root_peer_providers_fingerprint = current_importer_snapshot
+        .workspace_root_peer_providers_fingerprint
+        .take();
+    *current_importer_snapshot = finalized_importer;
+
+    let mut updated_catalogs =
+        Vec::with_capacity(finalized_dep_catalogs.len() + override_catalog_resolutions.len());
+    updated_catalogs.extend(finalized_dep_catalogs);
+    *dependency_catalog_resolution_count = updated_catalogs.len();
+    updated_catalogs.extend_from_slice(override_catalog_resolutions);
+    *catalog_resolutions = updated_catalogs;
+    Ok(())
 }
 
 pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Result<(), LpmError> {

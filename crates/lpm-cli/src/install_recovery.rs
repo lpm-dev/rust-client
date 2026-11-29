@@ -1,9 +1,10 @@
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
 use cap_std::fs::Dir;
@@ -50,10 +51,40 @@ struct Recovery {
     total_bytes: usize,
     sources: Option<source::Sources>,
     moves: Option<moves::Moves>,
+    finished: bool,
 }
 
 tokio::task_local! {
-    static ACTIVE: RefCell<Recovery>;
+    static ACTIVE: Arc<Mutex<Recovery>>;
+}
+
+#[derive(Clone)]
+pub(crate) struct SpawnedRecoveryScope {
+    active: Option<Arc<Mutex<Recovery>>>,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+pub(crate) fn capture_spawned_scope() -> SpawnedRecoveryScope {
+    SpawnedRecoveryScope {
+        active: ACTIVE.try_with(Arc::clone).ok(),
+        cancelled: cancellation::capture_flag(),
+    }
+}
+
+pub(crate) async fn with_spawned_scope<F, T>(scope_ctx: SpawnedRecoveryScope, future: F) -> T
+where
+    F: Future<Output = T>,
+{
+    let inner = async move {
+        match scope_ctx.active {
+            Some(active) => ACTIVE.scope(active, future).await,
+            None => future.await,
+        }
+    };
+    match scope_ctx.cancelled {
+        Some(flag) => cancellation::with_flag(flag, inner).await,
+        None => inner.await,
+    }
 }
 
 pub(crate) fn pending(root: &Path) -> bool {
@@ -335,7 +366,18 @@ impl Recovery {
         sync_directory(&lpm)
     }
 
+    fn ensure_not_finished(&self) -> io::Result<()> {
+        if self.finished {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "install recovery scope has already finished",
+            ));
+        }
+        Ok(())
+    }
+
     fn write(&mut self, path: &Path, expected: &str, contents: &[u8]) -> io::Result<()> {
+        self.ensure_not_finished()?;
         let canonical_parent = path
             .parent()
             .ok_or_else(|| invalid("manifest has no parent"))?
@@ -403,6 +445,7 @@ impl Recovery {
     }
 
     fn finish(&mut self, success: bool) -> io::Result<()> {
+        self.finished = true;
         if self.records.is_empty() && self.sources.is_none() && self.moves.is_none() {
             return Ok(());
         }
@@ -434,7 +477,8 @@ pub(crate) fn write_manifest(
 ) -> io::Result<()> {
     match ACTIVE.try_with(|recovery| {
         recovery
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .write(path, expected, contents.as_ref())
     }) {
         Ok(result) => result,
@@ -445,7 +489,7 @@ pub(crate) fn write_manifest(
 pub(crate) fn may_restore(path: &Path) -> bool {
     ACTIVE
         .try_with(|recovery| {
-            let recovery = recovery.borrow();
+            let recovery = recovery.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(parent) = path.parent().and_then(|parent| parent.canonicalize().ok()) else {
                 return false;
             };
@@ -488,7 +532,8 @@ pub(crate) fn source_moves_active() -> bool {
 pub(crate) fn register_source_archive(path: &Path) -> io::Result<()> {
     ACTIVE
         .try_with(|active| {
-            let mut recovery = active.borrow_mut();
+            let mut recovery = active.lock().unwrap_or_else(PoisonError::into_inner);
+            recovery.ensure_not_finished()?;
             let relative = path
                 .strip_prefix(&recovery.root)
                 .map_err(|_| invalid("source archive is outside the locked project"))?
@@ -509,7 +554,8 @@ pub(crate) fn register_source_archive(path: &Path) -> io::Result<()> {
 pub(crate) fn move_source(source: &Path, destination: &Path, mode: Option<u32>) -> io::Result<()> {
     ACTIVE
         .try_with(|active| {
-            let mut recovery = active.borrow_mut();
+            let mut recovery = active.lock().unwrap_or_else(PoisonError::into_inner);
+            recovery.ensure_not_finished()?;
             let source = source
                 .strip_prefix(&recovery.root)
                 .map_err(|_| invalid("source move is outside the locked project"))?
@@ -553,7 +599,8 @@ pub(crate) fn prune_source_directory(
         return Ok(false);
     }
     let archive = ACTIVE.with(|active| {
-        let recovery = active.borrow();
+        let recovery = active.lock().unwrap_or_else(PoisonError::into_inner);
+        recovery.ensure_not_finished()?;
         let project_relative = project
             .strip_prefix(&recovery.root)
             .map_err(|_| invalid("source cleanup is outside the locked project"))?;
@@ -578,7 +625,8 @@ pub(crate) fn prune_source_directory(
     let entry_name = ACTIVE
         .with(|active| {
             active
-                .borrow()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
                 .moves
                 .as_ref()
                 .map(moves::Moves::next_directory_name)
@@ -601,7 +649,7 @@ pub(crate) fn prune_source_directory(
     drop(staged);
     if !still_empty || !same_identity {
         ACTIVE.with(|active| {
-            let mut recovery = active.borrow_mut();
+            let mut recovery = active.lock().unwrap_or_else(PoisonError::into_inner);
             let state = recovery
                 .state_directory(false)?
                 .ok_or_else(|| invalid("missing source recovery directory"))?;
@@ -646,7 +694,8 @@ pub(crate) fn test_pause(stage: &str) {
 pub(crate) fn enable_source_recovery() {
     let _ = ACTIVE.try_with(|recovery| {
         recovery
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .sources
             .get_or_insert_with(Default::default);
     });
@@ -655,7 +704,8 @@ pub(crate) fn enable_source_recovery() {
 pub(crate) fn record_source_directories(paths: &[PathBuf]) -> io::Result<()> {
     ACTIVE
         .try_with(|recovery| {
-            let mut recovery = recovery.borrow_mut();
+            let mut recovery = recovery.lock().unwrap_or_else(PoisonError::into_inner);
+            recovery.ensure_not_finished()?;
             if recovery.sources.is_none() || paths.is_empty() {
                 return Ok(());
             }
@@ -686,7 +736,13 @@ pub(crate) fn write_source_with<T>(
     write: impl FnOnce(&mut std::fs::File) -> io::Result<T>,
 ) -> io::Result<T> {
     let enabled = ACTIVE
-        .try_with(|recovery| recovery.borrow().sources.is_some())
+        .try_with(|recovery| {
+            recovery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .sources
+                .is_some()
+        })
         .unwrap_or(false);
     if !enabled {
         let options = mode.map_or(lpm_common::AtomicWriteOptions::new(), |mode| {
@@ -695,7 +751,8 @@ pub(crate) fn write_source_with<T>(
         return lpm_common::write_file_atomic_with(path, options, write);
     }
     ACTIVE.with(|recovery| {
-        let mut recovery = recovery.borrow_mut();
+        let mut recovery = recovery.lock().unwrap_or_else(PoisonError::into_inner);
+        recovery.ensure_not_finished()?;
         let relative = path
             .strip_prefix(&recovery.root)
             .map_err(|_| invalid("source file is outside the locked project"))?
@@ -716,13 +773,20 @@ pub(crate) fn write_source_with<T>(
 
 pub(crate) fn remove_source(path: &Path) -> io::Result<()> {
     let enabled = ACTIVE
-        .try_with(|recovery| recovery.borrow().sources.is_some())
+        .try_with(|recovery| {
+            recovery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .sources
+                .is_some()
+        })
         .unwrap_or(false);
     if !enabled {
         return std::fs::remove_file(path);
     }
     ACTIVE.with(|recovery| {
-        let mut recovery = recovery.borrow_mut();
+        let mut recovery = recovery.lock().unwrap_or_else(PoisonError::into_inner);
+        recovery.ensure_not_finished()?;
         let relative = path
             .strip_prefix(&recovery.root)
             .map_err(|_| invalid("source file is outside the locked project"))?
@@ -752,6 +816,7 @@ where
         total_bytes: 0,
         sources: None,
         moves: None,
+        finished: false,
     };
     recovery.recover()?;
     let cancellation = cancellation::SignalCancellation::new()?;
@@ -759,7 +824,7 @@ where
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    cancellation.scope(ACTIVE.scope(RefCell::new(recovery), async {
+    cancellation.scope(ACTIVE.scope(Arc::new(Mutex::new(recovery)), async {
         let result = {
             tokio::pin!(future);
             #[cfg(unix)]
@@ -772,7 +837,79 @@ where
                 result = &mut future => result,
             }
         };
-        ACTIVE.with(|recovery| recovery.borrow_mut().finish(result.is_ok()))?;
+        ACTIVE.with(|recovery| {
+            recovery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .finish(result.is_ok())
+        })?;
         result
     })).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn spawned_install_recovery_scope_propagates_journal_and_rejects_post_finish_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".lpm")).unwrap();
+        let manifest_path = root.join("package.json");
+        let original = r#"{"name":"demo","version":"1.0.0"}"#;
+        let updated = r#"{"name":"demo","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#;
+        std::fs::write(&manifest_path, original).unwrap();
+
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let leaked_scope = Arc::new(Mutex::new(None));
+        let leaked_slot = Arc::clone(&leaked_scope);
+        let manifest_for_spawn = manifest_path.clone();
+        let manifest_for_scope = manifest_path.clone();
+
+        let outcome: Result<(), LpmError> = scope(&root, root_dir, async move {
+            let captured = capture_spawned_scope();
+            assert!(
+                captured.active.is_some(),
+                "capture_spawned_scope must capture active recovery scope"
+            );
+            *leaked_slot.lock().unwrap() = Some(captured.clone());
+
+            tokio::spawn(with_spawned_scope(captured, async move {
+                write_manifest(&manifest_for_spawn, original, updated.as_bytes())
+                    .expect("spawned worker writes through shared recovery journal");
+            }))
+            .await
+            .unwrap();
+
+            assert_eq!(
+                std::fs::read_to_string(&manifest_for_scope).unwrap(),
+                updated
+            );
+            Err(LpmError::Registry("simulated install failure".into()))
+        })
+        .await;
+
+        let err_msg = outcome
+            .expect_err("simulated error must propagate")
+            .to_string();
+        assert!(
+            err_msg.contains("simulated install failure"),
+            "unexpected scope error: {err_msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            original,
+            "failed install must roll back manifest written by a spawned worker"
+        );
+
+        let finished_scope = leaked_scope.lock().unwrap().take().unwrap();
+        let late_write = with_spawned_scope(finished_scope, async {
+            write_manifest(&manifest_path, original, updated.as_bytes())
+        })
+        .await;
+        let err = late_write.expect_err("writes after recovery finish must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), original);
+    }
 }

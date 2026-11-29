@@ -3250,6 +3250,67 @@ async fn install_panics_after_install_hash_write_rollback_invalidates_hash() {
     );
 }
 
+#[tokio::test]
+async fn filtered_install_with_more_members_than_concurrency_returns_error_promptly_on_worker_failure()
+ {
+    let project = TempProject::empty(
+        r#"{"name":"filtered-fail-ws","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    let members = ["a", "b", "c", "d", "e", "f"];
+    let mut originals = Vec::with_capacity(members.len());
+    for member in members {
+        let content = if member == "a" {
+            r#"{"name":"member-a","version":"1.0.0","dependencies":{"does-not-exist-pkg":"^1.0.0"}}"#
+                .to_string()
+        } else {
+            format!(r#"{{"name":"member-{member}","version":"1.0.0"}}"#)
+        };
+        project.write_file(&format!("packages/{member}/package.json"), &content);
+        originals.push((member, content));
+    }
+
+    let mock = MockRegistry::start().await;
+    let tarball = make_tarball("good-pkg", "1.0.0");
+    mock.with_package("good-pkg", "1.0.0", &tarball).await;
+
+    let mut cmd = lpm_with_registry(&project, &mock.url());
+    cmd.args(install_args_with(&[
+        "good-pkg@1.0.0",
+        "--filter",
+        "member-*",
+    ]));
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || cmd.output().expect("run filtered install")),
+    )
+    .await
+    .expect("filtered install with worker failure must not hang")
+    .unwrap();
+
+    assert!(
+        !output.status.success(),
+        "filtered install must fail when one targeted member fails to resolve"
+    );
+    for (member, original) in originals {
+        assert_eq!(
+            project.read_file(&format!("packages/{member}/package.json")),
+            original,
+            "member-{member} manifest must roll back after sibling worker failure"
+        );
+        assert!(
+            !project
+                .path()
+                .join(format!("packages/{member}/.lpm/trust-snapshot.json"))
+                .exists(),
+            "member-{member} must not persist trust-snapshot.json when filtered install fails"
+        );
+    }
+    assert!(
+        !project.path().join(".lpm/install-recovery").exists(),
+        "install-recovery directory must be cleaned up after failure"
+    );
+}
+
 // ─── Shared mini-helpers ─────────────────────────────────────────────
 
 fn install_args_with<'a>(packages: &'a [&'a str]) -> Vec<&'a str> {

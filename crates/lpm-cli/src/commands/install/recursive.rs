@@ -1024,6 +1024,7 @@ async fn run_workspace_target_install(
             locked_integrities,
             firewall_bypass_root: None,
             firewall_bypass_report: options.firewall_bypass_report.clone(),
+            manifest_finalizer: None,
         })
     } else {
         None

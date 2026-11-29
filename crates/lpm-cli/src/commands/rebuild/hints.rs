@@ -33,68 +33,55 @@ pub(crate) struct ScriptableHintRow {
 /// resolver recorded at install time. `None` is accepted (some
 /// packages lack an SRI hash or the caller couldn't resolve one); the
 /// strict gate still works, just with a weaker binding.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scriptable_package_rows(
-    // switched `&PackageStore`
-    // (v1-only) for `&LpmRoot` so per-package lookups can route
-    // through `find_installed_package_baseline` and pick up v2-
-    // installed packages. Without this, the install-time build hint
-    // silently dropped every v2 package — users saw "0 packages have
-    // install scripts" even when prisma-codegen / esbuild / sharp
-    // were waiting in the v2 store.
     lpm_root: &lpm_common::LpmRoot,
     packages: &[(String, String, Option<String>)], // (name, version, integrity)
     policy: &SecurityPolicy,
     project_dir: &Path,
-    // Without these two
-    // params, the install hint reports `trusted ✓` for packages
-    // whose capability request the capability gate will block at
-    // `lpm rebuild` time. The hint is a user-facing contract about
-    // what the next build will do; misstating it contradicts the
-    // adjacent approve-scripts guidance. Baseline defaults
-    // preserve existing behavior for tests and callers that don't
-    // yet parse the project capability set.
     requested_capabilities: &crate::capability::CapabilitySet,
     user_bound: &crate::capability::UserBound,
 ) -> Vec<ScriptableHintRow> {
+    scriptable_package_rows_with_index(
+        lpm_root,
+        packages,
+        policy,
+        project_dir,
+        requested_capabilities,
+        user_bound,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scriptable_package_rows_with_index(
+    lpm_root: &lpm_common::LpmRoot,
+    packages: &[(String, String, Option<String>)], // (name, version, integrity)
+    policy: &SecurityPolicy,
+    project_dir: &Path,
+    requested_capabilities: &crate::capability::CapabilitySet,
+    user_bound: &crate::capability::UserBound,
+    baseline_index: Option<&V2BaselineIndex>,
+) -> Vec<ScriptableHintRow> {
     use rayon::prelude::*;
 
-    // Hoist trustedScopes parsing out of the per-package loop. The previous implementation called `is_scope_trusted`
-    // inside the loop, which re-read AND re-parsed
-    // `project_dir/package.json` for every package. On the 266-pkg
-    // bench/fixture-large fixture that's 266 redundant disk reads of
-    // the same file. Reading once before the loop keeps the contract
-    // (same scopes against same names → same answer) while turning
-    // the per-package step into a pure in-memory glob match.
     let trusted_scopes = parse_trusted_scopes(project_dir);
 
-    // Build the
-    // virtual-store link-entry index ONCE before the rayon walk, scoped to this
-    // project's tree. Per-package lookups become O(1) map reads;
-    // the project scoping prevents the same-coordinate ambiguity where a
-    // global scan might return a sibling project's link entry for
-    // the same `(name, version)`.
-    //
-    let baseline_index = V2BaselineIndex::for_project(project_dir, lpm_root);
+    let owned_index;
+    let baseline_index = match baseline_index {
+        Some(index) => index,
+        None => {
+            owned_index = V2BaselineIndex::for_project(project_dir, lpm_root);
+            &owned_index
+        }
+    };
 
     let walk_start = std::time::Instant::now();
 
-    //
-    // Same pattern as `build_state::compute_blocked_packages_with_metadata`.
-    // Each iteration is independent — pure CPU + read-only disk: one
-    // package.json read, one `BUILD_MARKER` stat, one
-    // `compute_script_hash`, and pure policy/capability lookups.
-    // No shared mutable state, so `par_iter().filter_map().collect()`
-    // is drop-in. Output ordering matches input ordering; downstream
-    // (hint print + `unbuilt` filter) does not depend on a specific
-    // ordering of equally-typed rows but the Vec preserves
-    // input order anyway under rayon's stable collect.
     let per_pkg = |(name, version, integrity): &(String, String, Option<String>)|
      -> Option<ScriptableHintRow> {
-        // v2-aware lookup, routed through the invocation-local index. See
-        // [`package_baseline_dir`] for the silent-skip-vs-real-skip
-        // semantic.
-        let pkg_dir = package_baseline_dir_indexed(&baseline_index, lpm_root, name, version)?;
+        let pkg_dir = package_baseline_dir_indexed(baseline_index, lpm_root, name, version)?;
         let pkg_json_path = pkg_dir.join("package.json");
 
         let scripts = match read_lifecycle_scripts(&pkg_json_path) {
@@ -183,27 +170,22 @@ pub(crate) fn scriptable_package_rows(
 /// decisions live in the pure helper.
 #[allow(clippy::too_many_arguments)]
 pub fn show_install_build_hint(
-    // see
-    // `scriptable_package_rows` for why this is `&LpmRoot` not
-    // `&PackageStore`.
     lpm_root: &lpm_common::LpmRoot,
     packages: &[(String, String, Option<String>)], // (name, version, integrity)
     policy: &SecurityPolicy,
     project_dir: &Path,
-    // threaded to
-    // `scriptable_package_rows` so the hint reflects the
-    // capability gate's effect on trust (see comment on that
-    // function for the full rationale).
     requested_capabilities: &crate::capability::CapabilitySet,
     user_bound: &crate::capability::UserBound,
+    baseline_index: Option<&V2BaselineIndex>,
 ) {
-    let rows = scriptable_package_rows(
+    let rows = scriptable_package_rows_with_index(
         lpm_root,
         packages,
         policy,
         project_dir,
         requested_capabilities,
         user_bound,
+        baseline_index,
     );
     let unbuilt: Vec<&ScriptableHintRow> = rows.iter().filter(|r| !r.is_built).collect();
 

@@ -604,6 +604,8 @@ async fn assert_online_phase_cancellation(pubgrub_opt_out: bool) {
     let no_names = HashSet::new();
     let policy =
         Arc::new(crate::engine_check::prepare_dependency_policy(root.path(), true, true).unwrap());
+    let importer_snapshot = lpm_lockfile::ImporterSnapshot::default();
+    let lockfile_path = root.path().join(lpm_lockfile::LOCKFILE_NAME);
     let mut phase = Box::pin(run_online_resolution_phase(OnlineResolutionPhaseInput {
         start: Instant::now(),
         lockfile_result: None,
@@ -611,6 +613,12 @@ async fn assert_online_phase_cancellation(pubgrub_opt_out: bool) {
         install_accounting: ManagedInstallAccounting,
         route_table: route,
         project_dir: root.path(),
+        lockfile_path: &lockfile_path,
+        current_importer_snapshot: &importer_snapshot,
+        catalog_resolutions: &[],
+        dependency_catalog_resolution_count: 0,
+        overrides_changed: false,
+        workspace_root_provider_state_changed: false,
         deps: &mut dependencies,
         pkg: &package,
         requested_add_count: None,

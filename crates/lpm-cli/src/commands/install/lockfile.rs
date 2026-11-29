@@ -17,6 +17,9 @@ pub(super) struct LockfileFastPath {
     /// An `lpm.lockb` from an earlier LPM CLI sits beside the lockfile, and
     /// the install removes it.
     pub(super) obsolete_binary_lockfile: bool,
+    /// Canonical paths and `(len, modified)` stamps for local `.tgz` archives
+    /// already integrity-verified during lockfile replay validation.
+    pub(super) verified_local_archives: HashMap<PathBuf, (u64, std::time::SystemTime)>,
 }
 
 pub(super) const MIN_LOCKFILE_VERSION_WITH_AUTHORITATIVE_PEER_STATE: u32 = 2;
@@ -2111,7 +2114,7 @@ impl<'rows, 'a> LockedRows<'rows, 'a> {
     }
 
     #[inline]
-    fn instance(
+    pub(super) fn instance(
         &self,
         instance_id: lpm_common::PackageInstanceId,
     ) -> Option<&'a lpm_lockfile::LockedPackage> {
@@ -3054,12 +3057,30 @@ fn lockfile_satisfies_fast_path_with_rows_and_optional_roots(
     optional_root_names: &HashSet<String>,
     input: LockfileReplayInput<'_>,
 ) -> bool {
+    let mut local_index =
+        LocalSourceReplayIndex::new(input.lockfile_dir, input.deps, input.workspace);
+    lockfile_satisfies_fast_path_with_index(
+        lockfile,
+        rows,
+        optional_root_names,
+        input,
+        &mut local_index,
+    )
+}
+
+fn lockfile_satisfies_fast_path_with_index(
+    lockfile: &lpm_lockfile::Lockfile,
+    rows: &LockedRows<'_, '_>,
+    optional_root_names: &HashSet<String>,
+    input: LockfileReplayInput<'_>,
+    local_index: &mut LocalSourceReplayIndex<'_>,
+) -> bool {
     let packages = rows.packages;
     let LockfileReplayInput {
         lockfile_dir,
         deps,
         catalog_resolutions,
-        workspace,
+        workspace: _,
         registry_source,
         policy,
     } = input;
@@ -3095,8 +3116,7 @@ fn lockfile_satisfies_fast_path_with_rows_and_optional_roots(
         if let Some(source) = package.source.as_deref()
             && !lpm_lockfile::is_safe_source(source)
         {
-            let local_source_valid =
-                online_local_source_is_allowed(package, lockfile_dir, deps, workspace);
+            let local_source_valid = local_index.allows_package(package);
             if local_source_valid
                 || policy.accept_unsafe_sources && !is_mutable_local_source(package)
             {
@@ -3136,7 +3156,7 @@ fn lockfile_satisfies_fast_path_with_rows_and_optional_roots(
         }
     }
 
-    locked_catalogs_and_roots_match_manifest(
+    locked_catalogs_and_roots_match_manifest_with_index(
         lockfile,
         rows,
         LockedManifest {
@@ -3146,6 +3166,7 @@ fn lockfile_satisfies_fast_path_with_rows_and_optional_roots(
         },
         lockfile_dir,
         policy.emit_warnings,
+        Some(local_index),
     )
 }
 
@@ -3170,6 +3191,24 @@ pub(super) fn locked_catalogs_and_roots_match_manifest(
     lockfile_dir: &Path,
     emit_warnings: bool,
 ) -> bool {
+    locked_catalogs_and_roots_match_manifest_with_index(
+        lockfile,
+        rows,
+        manifest,
+        lockfile_dir,
+        emit_warnings,
+        None,
+    )
+}
+
+fn locked_catalogs_and_roots_match_manifest_with_index(
+    lockfile: &lpm_lockfile::Lockfile,
+    rows: &LockedRows<'_, '_>,
+    manifest: LockedManifest<'_>,
+    lockfile_dir: &Path,
+    emit_warnings: bool,
+    local_index: Option<&mut LocalSourceReplayIndex<'_>>,
+) -> bool {
     if !lockfile_catalog_snapshots_match_rows(
         lockfile,
         rows,
@@ -3189,6 +3228,7 @@ pub(super) fn locked_catalogs_and_roots_match_manifest(
         manifest.optional_root_names,
         lockfile_dir,
         emit_warnings,
+        local_index,
     )
 }
 
@@ -3199,6 +3239,7 @@ fn locked_roots_satisfy_manifest(
     optional_root_names: &HashSet<String>,
     lockfile_dir: &Path,
     emit_warnings: bool,
+    mut local_index: Option<&mut LocalSourceReplayIndex<'_>>,
 ) -> bool {
     for (local, requested_spec) in deps {
         let target = lockfile
@@ -3207,10 +3248,13 @@ fn locked_roots_satisfy_manifest(
             .map_or(local.as_str(), String::as_str);
         let selected =
             select_locked_root_package_from_rows(lockfile, rows, local, target, requested_spec);
-        if selected.is_none_or(|package| {
-            !locked_source_identity_matches_requested_spec(package, requested_spec, lockfile_dir)
-        }) && !optional_root_names.contains(local)
-        {
+        let matches = selected.is_some_and(|package| match local_index.as_deref_mut() {
+            Some(index) => index.source_identity_matches(package, requested_spec),
+            None => {
+                locked_source_identity_matches_requested_spec(package, requested_spec, lockfile_dir)
+            }
+        });
+        if !matches && !optional_root_names.contains(local) {
             if emit_warnings {
                 tracing::debug!(
                     "lockfile miss: {local} (resolved target {target}) not found, re-resolving"
@@ -3222,7 +3266,7 @@ fn locked_roots_satisfy_manifest(
     true
 }
 
-fn locked_registry_source_matches_active_route(
+pub(super) fn locked_registry_source_matches_active_route(
     package: &lpm_lockfile::LockedPackage,
     registry_source: RegistrySourceContext<'_>,
 ) -> bool {
@@ -3318,119 +3362,284 @@ pub(super) struct LockfileReplayInput<'a> {
     pub(super) policy: LockfileReplayPolicy,
 }
 
+/// Per-pass lazy index used during lockfile replay validation so local
+/// `file:`/`link:`/`tarball+file:` verification runs in `O(L)` instead of
+/// repeating workspace canonicalization, BFS reachability, and manifest parses
+/// for every locked local package.
+struct LocalSourceReplayIndex<'a> {
+    lockfile_dir: &'a Path,
+    deps: &'a HashMap<String, String>,
+    workspace: Option<&'a lpm_workspace::Workspace>,
+    workspace_canonical_sources: Option<HashSet<PathBuf>>,
+    discovered_workspace_identities: Option<HashSet<(PathBuf, String, String)>>,
+    direct_local_sources: Option<HashSet<PathBuf>>,
+    reachable_local_sources: Option<HashSet<PathBuf>>,
+    manifest_semantics: HashMap<PathBuf, Option<LocalManifestSemantics>>,
+    canonical_paths: HashMap<String, Option<PathBuf>>,
+    verified_local_archives: HashMap<PathBuf, (u64, std::time::SystemTime)>,
+}
+
+impl<'a> LocalSourceReplayIndex<'a> {
+    fn new(
+        lockfile_dir: &'a Path,
+        deps: &'a HashMap<String, String>,
+        workspace: Option<&'a lpm_workspace::Workspace>,
+    ) -> Self {
+        Self {
+            lockfile_dir,
+            deps,
+            workspace,
+            workspace_canonical_sources: None,
+            discovered_workspace_identities: None,
+            direct_local_sources: None,
+            reachable_local_sources: None,
+            manifest_semantics: HashMap::new(),
+            canonical_paths: HashMap::new(),
+            verified_local_archives: HashMap::new(),
+        }
+    }
+
+    fn into_verified_local_archives(self) -> HashMap<PathBuf, (u64, std::time::SystemTime)> {
+        self.verified_local_archives
+    }
+
+    fn canonicalize_relative(&mut self, relative: &str) -> Option<PathBuf> {
+        if let Some(cached) = self.canonical_paths.get(relative) {
+            return cached.clone();
+        }
+        let resolved = self.lockfile_dir.join(relative).canonicalize().ok();
+        self.canonical_paths
+            .insert(relative.to_string(), resolved.clone());
+        resolved
+    }
+
+    fn canonical_source_paths_match(&mut self, requested: &str, locked: &str) -> bool {
+        let Some(requested_canonical) = self.canonicalize_relative(requested) else {
+            return false;
+        };
+        let Some(locked_canonical) = self.canonicalize_relative(locked) else {
+            return false;
+        };
+        requested_canonical == locked_canonical
+    }
+
+    fn source_identity_matches(
+        &mut self,
+        package: &lpm_lockfile::LockedPackage,
+        requested_spec: &str,
+    ) -> bool {
+        let Ok(requested) = lpm_resolver::Specifier::parse(requested_spec) else {
+            return false;
+        };
+        match (requested, package.source_kind()) {
+            (
+                lpm_resolver::Specifier::File { path },
+                Some(Ok(lpm_lockfile::Source::Directory { path: locked_path })),
+            )
+            | (
+                lpm_resolver::Specifier::Link { path },
+                Some(Ok(lpm_lockfile::Source::Link { path: locked_path })),
+            ) => self.canonical_source_paths_match(&path, &locked_path),
+            (
+                lpm_resolver::Specifier::File { path },
+                Some(Ok(lpm_lockfile::Source::Tarball { url })),
+            ) => url
+                .strip_prefix("file:")
+                .is_some_and(|locked_path| self.canonical_source_paths_match(&path, locked_path)),
+            _ => locked_source_kind_matches_requested_spec(package, requested_spec),
+        }
+    }
+
+    fn is_declared_workspace_source(
+        &mut self,
+        canonical_source: &Path,
+        package_name: &str,
+        package_version: &str,
+    ) -> bool {
+        if let Some(workspace) = self.workspace {
+            let sources = self.workspace_canonical_sources.get_or_insert_with(|| {
+                let mut set = HashSet::with_capacity(workspace.members.len() + 1);
+                if let Ok(canonical_root) = workspace.root.canonicalize() {
+                    set.insert(canonical_root.clone());
+                    for member in &workspace.members {
+                        if let Ok(relative) = member.path.strip_prefix(&workspace.root) {
+                            set.insert(canonical_root.join(relative));
+                        }
+                    }
+                }
+                set
+            });
+            if sources.contains(canonical_source) {
+                return true;
+            }
+        }
+
+        let lockfile_dir = self.lockfile_dir;
+        let identities = self
+            .discovered_workspace_identities
+            .get_or_insert_with(|| build_declared_workspace_identities(lockfile_dir));
+        identities.contains(&(
+            canonical_source.to_path_buf(),
+            package_name.to_string(),
+            package_version.to_string(),
+        ))
+    }
+
+    fn ensure_direct_local_sources(&mut self) -> &HashSet<PathBuf> {
+        if self.direct_local_sources.is_none() {
+            let mut direct = HashSet::new();
+            let paths: Vec<&str> = self
+                .deps
+                .values()
+                .filter_map(|specifier| {
+                    specifier
+                        .strip_prefix("file:")
+                        .or_else(|| specifier.strip_prefix("link:"))
+                })
+                .collect();
+            for path in paths {
+                if let Some(canonical) = self.canonicalize_relative(path) {
+                    direct.insert(canonical);
+                }
+            }
+            self.direct_local_sources = Some(direct);
+        }
+        self.direct_local_sources
+            .as_ref()
+            .expect("direct_local_sources initialized immediately above")
+    }
+
+    fn is_reachable_from_declared_local_source(&mut self, target: &Path) -> bool {
+        if self.reachable_local_sources.is_none() {
+            let seeds: Vec<PathBuf> = self.ensure_direct_local_sources().iter().cloned().collect();
+            let mut queue = VecDeque::from(seeds);
+            let mut visited = HashSet::new();
+            while let Some(source) = queue.pop_front() {
+                if !visited.insert(source.clone()) {
+                    continue;
+                }
+                let Ok(specs) = read_source_dep_specs(&source) else {
+                    continue;
+                };
+                for spec in specs {
+                    let path = match spec.kind {
+                        DepKind::FileDir => spec.raw_spec.strip_prefix("file:"),
+                        DepKind::Link => spec.raw_spec.strip_prefix("link:"),
+                        DepKind::Registry | DepKind::Workspace | DepKind::Git => None,
+                    };
+                    if let Some(path) = path
+                        && let Ok(child) = source.join(path).canonicalize()
+                        && !visited.contains(&child)
+                    {
+                        queue.push_back(child);
+                    }
+                }
+            }
+            self.reachable_local_sources = Some(visited);
+        }
+        self.reachable_local_sources
+            .as_ref()
+            .is_some_and(|reachable| reachable.contains(target))
+    }
+
+    fn local_manifest_matches_locked_package(
+        &mut self,
+        canonical_source: &Path,
+        package: &lpm_lockfile::LockedPackage,
+    ) -> bool {
+        let semantics = if let Some(cached) = self.manifest_semantics.get(canonical_source) {
+            cached.as_ref()
+        } else {
+            let computed = read_local_manifest_semantics(canonical_source).ok();
+            self.manifest_semantics
+                .insert(canonical_source.to_path_buf(), computed);
+            self.manifest_semantics
+                .get(canonical_source)
+                .and_then(Option::as_ref)
+        };
+        let Some(manifest) = semantics else {
+            return false;
+        };
+        manifest.name == package.name
+            && manifest.version == package.version
+            && package
+                .manifest_fingerprint
+                .as_deref()
+                .is_some_and(|fingerprint| fingerprint == manifest.fingerprint)
+    }
+
+    fn allows_package(&mut self, package: &lpm_lockfile::LockedPackage) -> bool {
+        if let Some(Ok(lpm_lockfile::Source::Tarball { url })) = package.source_kind()
+            && let Some(path) = url.strip_prefix("file:")
+        {
+            if validate_local_tarball_raw_path(path).is_err() {
+                return false;
+            }
+            let declared = self
+                .deps
+                .values()
+                .any(|spec| self.source_identity_matches(package, spec));
+            if !declared {
+                return false;
+            }
+            let archive = self.lockfile_dir.join(path);
+            let Ok(metadata) = std::fs::metadata(&archive) else {
+                return false;
+            };
+            if !metadata.is_file() || metadata.len() > MAX_LOCAL_TARBALL_BYTES {
+                return false;
+            }
+            let verified = package.integrity.as_deref().is_some_and(|sri| {
+                lpm_common::integrity::Integrity::parse(sri)
+                    .is_ok_and(|integrity| integrity.verify_file(&archive).is_ok())
+            });
+            if verified
+                && let Some(canonical_archive) = self.canonicalize_relative(path)
+                && let Ok(modified) = metadata.modified()
+            {
+                self.verified_local_archives
+                    .insert(canonical_archive, (metadata.len(), modified));
+            }
+            return verified;
+        }
+        let source_path = match package
+            .source
+            .as_deref()
+            .and_then(|source| lpm_lockfile::Source::parse(source).ok())
+        {
+            Some(lpm_lockfile::Source::Directory { path })
+            | Some(lpm_lockfile::Source::Link { path }) => path,
+            _ => return false,
+        };
+        let Some(canonical_source) = self.canonicalize_relative(&source_path) else {
+            return false;
+        };
+        if !canonical_source.is_dir() {
+            return false;
+        }
+
+        let allowed_source =
+            self.is_declared_workspace_source(&canonical_source, &package.name, &package.version)
+                || self
+                    .ensure_direct_local_sources()
+                    .contains(&canonical_source)
+                || self.is_reachable_from_declared_local_source(&canonical_source);
+        if !allowed_source {
+            return false;
+        }
+
+        self.local_manifest_matches_locked_package(&canonical_source, package)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn online_local_source_is_allowed(
     package: &lpm_lockfile::LockedPackage,
     lockfile_dir: &Path,
     deps: &HashMap<String, String>,
     workspace: Option<&lpm_workspace::Workspace>,
 ) -> bool {
-    if let Some(Ok(lpm_lockfile::Source::Tarball { url })) = package.source_kind()
-        && let Some(path) = url.strip_prefix("file:")
-    {
-        if validate_local_tarball_raw_path(path).is_err()
-            || !deps.values().any(|spec| {
-                locked_source_identity_matches_requested_spec(package, spec, lockfile_dir)
-            })
-        {
-            return false;
-        }
-        let archive = lockfile_dir.join(path);
-        return std::fs::metadata(&archive)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= 500 * 1024 * 1024)
-            && package.integrity.as_deref().is_some_and(|sri| {
-                lpm_common::integrity::Integrity::parse(sri)
-                    .is_ok_and(|integrity| integrity.verify_file(&archive).is_ok())
-            });
-    }
-    let source_path = match package
-        .source
-        .as_deref()
-        .and_then(|source| lpm_lockfile::Source::parse(source).ok())
-    {
-        Some(lpm_lockfile::Source::Directory { path })
-        | Some(lpm_lockfile::Source::Link { path }) => path,
-        _ => return false,
-    };
-    let Ok(canonical_source) = lockfile_dir.join(source_path).canonicalize() else {
-        return false;
-    };
-    if !canonical_source.is_dir() {
-        return false;
-    }
-
-    let declared_workspace_source = workspace
-        .and_then(|workspace| workspace_package_at_source(workspace, &canonical_source))
-        .is_some()
-        || is_declared_workspace_package_source(
-            lockfile_dir,
-            &canonical_source,
-            &package.name,
-            &package.version,
-        );
-    let declared_directly = deps.values().any(|specifier| {
-        let Some(path) = specifier
-            .strip_prefix("file:")
-            .or_else(|| specifier.strip_prefix("link:"))
-        else {
-            return false;
-        };
-        lockfile_dir
-            .join(path)
-            .canonicalize()
-            .is_ok_and(|declared| declared == canonical_source)
-    });
-    let reachable_from_declared_local_source =
-        declared_local_source_reaches(lockfile_dir, deps, &canonical_source);
-    if !declared_workspace_source && !declared_directly && !reachable_from_declared_local_source {
-        return false;
-    }
-
-    local_manifest_matches_locked_package(&canonical_source, package)
-}
-
-fn declared_local_source_reaches(
-    lockfile_dir: &Path,
-    deps: &HashMap<String, String>,
-    target: &Path,
-) -> bool {
-    let mut queue = VecDeque::new();
-    let mut visited = HashSet::new();
-    for specifier in deps.values() {
-        let Some(path) = specifier
-            .strip_prefix("file:")
-            .or_else(|| specifier.strip_prefix("link:"))
-        else {
-            continue;
-        };
-        if let Ok(source) = lockfile_dir.join(path).canonicalize() {
-            queue.push_back(source);
-        }
-    }
-
-    while let Some(source) = queue.pop_front() {
-        if !visited.insert(source.clone()) {
-            continue;
-        }
-        if source == target {
-            return true;
-        }
-        let Ok(specs) = read_source_dep_specs(&source) else {
-            continue;
-        };
-        for spec in specs {
-            let path = match spec.kind {
-                DepKind::FileDir => spec.raw_spec.strip_prefix("file:"),
-                DepKind::Link => spec.raw_spec.strip_prefix("link:"),
-                DepKind::Registry | DepKind::Workspace | DepKind::Git => None,
-            };
-            if let Some(path) = path
-                && let Ok(child) = source.join(path).canonicalize()
-            {
-                queue.push_back(child);
-            }
-        }
-    }
-    false
+    LocalSourceReplayIndex::new(lockfile_dir, deps, workspace).allows_package(package)
 }
 
 fn is_mutable_local_source(package: &lpm_lockfile::LockedPackage) -> bool {
@@ -3440,35 +3649,6 @@ fn is_mutable_local_source(package: &lpm_lockfile::LockedPackage) -> bool {
             lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. }
         ))
     )
-}
-
-fn workspace_package_at_source<'a>(
-    workspace: &'a lpm_workspace::Workspace,
-    canonical_source: &Path,
-) -> Option<&'a lpm_workspace::PackageJson> {
-    let canonical_root = workspace.root.canonicalize().ok()?;
-    if canonical_source == canonical_root {
-        return Some(&workspace.root_package);
-    }
-    workspace.members.iter().find_map(|member| {
-        let relative = member.path.strip_prefix(&workspace.root).ok()?;
-        (canonical_root.join(relative) == canonical_source).then_some(&member.package)
-    })
-}
-
-fn local_manifest_matches_locked_package(
-    source_dir: &Path,
-    package: &lpm_lockfile::LockedPackage,
-) -> bool {
-    let Ok(manifest) = read_local_manifest_semantics(source_dir) else {
-        return false;
-    };
-    manifest.name == package.name
-        && manifest.version == package.version
-        && package
-            .manifest_fingerprint
-            .as_deref()
-            .is_some_and(|fingerprint| fingerprint == manifest.fingerprint)
 }
 
 #[cfg(test)]
@@ -3549,12 +3729,14 @@ fn try_lockfile_fast_path_from_rows(
     let obsolete_binary_lockfile = obsolete_binary_lockfile_exists(input.lockfile_path);
 
     let rows = LockedRows::indexed(package_rows);
-    if !lockfile_satisfies_fast_path_with_rows_and_optional_roots(
+    let lockfile_dir = input.lockfile_path.parent()?;
+    let mut local_index = LocalSourceReplayIndex::new(lockfile_dir, input.deps, input.workspace);
+    if !lockfile_satisfies_fast_path_with_index(
         lockfile,
         &rows,
         input.optional_root_names,
         LockfileReplayInput {
-            lockfile_dir: input.lockfile_path.parent()?,
+            lockfile_dir,
             deps: input.deps,
             catalog_resolutions: input.catalog_resolutions,
             workspace: input.workspace,
@@ -3564,9 +3746,11 @@ fn try_lockfile_fast_path_from_rows(
                 emit_warnings: true,
             },
         },
+        &mut local_index,
     ) {
         return None;
     }
+    let verified_local_archives = local_index.into_verified_local_archives();
 
     // Rebuild per-package root_link_names from root_aliases + deps,
     // using the same algorithm as `resolved_to_install_packages` so
@@ -3648,181 +3832,15 @@ fn try_lockfile_fast_path_from_rows(
         .iter()
         .copied()
         .map(|lp| {
-            let is_lpm = lp.name.starts_with("@lpm.dev/");
-
-            // Parse dependency strings back to (name, version) tuples
-            let dependencies: Vec<(String, String)> = lp
-                .dependencies
-                .iter()
-                .filter_map(|dep_str| {
-                    // Format: "name@version"
-                    dep_str
-                        .rfind('@')
-                        .map(|at| (dep_str[..at].to_string(), dep_str[at + 1..].to_string()))
-                })
-                .collect();
-
-            // — restore per-package alias map from the
-            // lockfile's `alias-dependencies` entries.
-            let aliases: HashMap<String, String> = lp
-                .alias_dependencies
-                .iter()
-                .map(|pair| (pair[0].clone(), pair[1].clone()))
-                .collect();
-
-            // restore per-package peer pinning from the
-            // lockfile. Same string shape as `dependencies`:
-            // `<peer_name>@<version>`. Empty for packages without
-            // peer dependencies (most of the tree). Load-bearing for
-            // v2 graph-key reproducibility — the v2 linker hashes
-            // peer pinning into the link-entry identity, so a warm
-            // install that forgets peer state computes a different
-            // graph key than the cold install and silently
-            // materializes a separate link entry (worst case: shares
-            // an entry with an unrelated project that happens to
-            // have matching dep edges + empty peers).
-            //
-            // Older lockfiles have no `peers = [...]` field; serde
-            // defaults to empty Vec. The first warm install on such
-            // a lockfile reconstructs with empty peers, which
-            // happens to match what the v2 linker would have
-            // produced under the empty-peer-context graph key — same
-            // wrong-but-self-consistent shape as before.
-            // Re-running a fresh resolve writes the peers field and
-            // upgrades the project to the correct shape.
-            let peers = if lp.peer_edges.is_empty() {
-                lp.peers
-                    .iter()
-                    .filter_map(|value| {
-                        value.rfind('@').map(|at| {
-                            lpm_common::PeerEdge::registry(
-                                &value[..at],
-                                &value[..at],
-                                &value[at + 1..],
-                            )
-                        })
-                    })
-                    .collect()
-            } else {
-                lp.peer_edges.clone()
-            };
-
-            let root_link_names = lp
-                .instance_id
-                .and_then(|instance_id| root_link_map.get(&instance_id).cloned());
-            let is_direct = root_link_names.as_deref().is_some_and(|names| {
-                names.iter().any(|name| {
-                    input.deps.contains_key(name) && !ambient_peer_installs.contains(name)
-                })
-            });
-
-            InstallPackage {
-                instance_id: lp.instance_id,
-                dependency_targets: lp
-                    .dependency_targets
-                    .iter()
-                    .map(|(local_name, target)| (local_name.clone(), *target))
-                    .collect(),
-                peer_targets: lp
-                    .peer_targets
-                    .iter()
-                    .map(|(local_name, target)| (local_name.clone(), *target))
-                    .collect(),
-                name: lp.name.clone(),
-                version: lp.version.clone(),
-                source: lp
-                    .source
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_REGISTRY_SOURCE.to_string()),
-                dependencies,
-                aliases,
-                // `root_link_names` restored from the lockfile's
-                // `root-aliases` map. `None` for transitive packages
-                // (no root symlink); `Some(vec)` for direct deps,
-                // including aliased ones.
-                root_link_names,
-                is_direct,
-                is_lpm,
-                peers,
-                integrity: lp.integrity.clone(),
-                unpacked_size: lp.unpacked_size,
-                registry_signatures: install_registry_signatures(&lp.registry_signatures),
-                registry_published_at: lp.registry_published_at.clone(),
-                platform: platform_meta_from_lockfile(lp),
-                node_engine: lp.node_engine.clone(),
-                optional: lp.optional,
-                // — gate a stored URL against scheme/shape/
-                // origin before reusing it. Any rejection downgrades
-                // to `None`, which forces on-demand lookup against
-                // the current registry.
-                tarball_url: match lp.source_kind() {
-                    Some(Ok(lpm_lockfile::Source::Git { url })) => github_archive_url(&url).ok(),
-                    _ => lp.tarball.as_deref().and_then(|url| {
-                        if !lpm_lockfile::is_recordable_tarball_hint(url) {
-                            input
-                                .gate_stats
-                                .query_string
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        match lpm_registry::evaluate_cached_url_for_package(
-                            url,
-                            &lp.name,
-                            input.client,
-                            input.route_table,
-                        ) {
-                            GateDecision::Accepted => Some(url.to_string()),
-                            GateDecision::RejectedScheme => {
-                                // Writer never emits scheme-unsafe URLs,
-                                // so this path signals a corrupt lockfile.
-                                // Counter-bumped for telemetry symmetry
-                                // with shape/origin — makes corrupt-
-                                // lockfile signals observable instead of
-                                // trace-log-only.
-                                input
-                                    .gate_stats
-                                    .scheme_mismatch
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                tracing::warn!(
-                                    "cached tarball URL for {}@{} has unsafe scheme; \
-                                 falling back to on-demand lookup",
-                                    lp.name,
-                                    lp.version,
-                                );
-                                None
-                            }
-                            GateDecision::RejectedShape => {
-                                input
-                                    .gate_stats
-                                    .shape_mismatch
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                tracing::warn!(
-                                    "cached tarball URL for {}@{} failed shape check; \
-                                 falling back to on-demand lookup",
-                                    lp.name,
-                                    lp.version,
-                                );
-                                None
-                            }
-                            GateDecision::RejectedQuery => None,
-                            GateDecision::RejectedOrigin => {
-                                // Expected after `LPM_REGISTRY_URL` switch:
-                                // stored `@lpm.dev/*` URLs mismatch the new
-                                // origin and fall through to on-demand
-                                // lookup against the mirror. The writeback
-                                // trigger ( Change 3) will persist the
-                                // rebased URLs on the next install.
-                                input
-                                    .gate_stats
-                                    .origin_mismatch
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                None
-                            }
-                        }
-                    }),
-                },
-                metadata_checked_for_tarball: false,
-                manifest_fingerprint: lp.manifest_fingerprint.clone(),
-            }
+            locked_package_to_install_package(
+                lp,
+                &root_link_map,
+                input.deps,
+                &ambient_peer_installs,
+                input.client,
+                input.route_table,
+                input.gate_stats,
+            )
         })
         .collect();
 
@@ -3830,7 +3848,142 @@ fn try_lockfile_fast_path_from_rows(
         packages,
         lockfile: Arc::clone(lockfile),
         obsolete_binary_lockfile,
+        verified_local_archives,
     })
+}
+
+pub(super) fn locked_package_to_install_package(
+    lp: &lpm_lockfile::LockedPackage,
+    root_link_map: &HashMap<lpm_common::PackageInstanceId, Vec<String>>,
+    deps: &HashMap<String, String>,
+    ambient_peer_installs: &[String],
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    gate_stats: &GateStats,
+) -> InstallPackage {
+    let is_lpm = lp.name.starts_with("@lpm.dev/");
+
+    let dependencies: Vec<(String, String)> = lp
+        .dependencies
+        .iter()
+        .filter_map(|dep_str| {
+            dep_str
+                .rfind('@')
+                .map(|at| (dep_str[..at].to_string(), dep_str[at + 1..].to_string()))
+        })
+        .collect();
+
+    let aliases: HashMap<String, String> = lp
+        .alias_dependencies
+        .iter()
+        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .collect();
+
+    let peers = if lp.peer_edges.is_empty() {
+        lp.peers
+            .iter()
+            .filter_map(|value| {
+                value.rfind('@').map(|at| {
+                    lpm_common::PeerEdge::registry(&value[..at], &value[..at], &value[at + 1..])
+                })
+            })
+            .collect()
+    } else {
+        lp.peer_edges.clone()
+    };
+
+    let root_link_names = lp
+        .instance_id
+        .and_then(|instance_id| root_link_map.get(&instance_id).cloned());
+    let is_direct = root_link_names.as_deref().is_some_and(|names| {
+        names
+            .iter()
+            .any(|name| deps.contains_key(name) && !ambient_peer_installs.contains(name))
+    });
+
+    InstallPackage {
+        instance_id: lp.instance_id,
+        dependency_targets: lp
+            .dependency_targets
+            .iter()
+            .map(|(local_name, target)| (local_name.clone(), *target))
+            .collect(),
+        peer_targets: lp
+            .peer_targets
+            .iter()
+            .map(|(local_name, target)| (local_name.clone(), *target))
+            .collect(),
+        name: lp.name.clone(),
+        version: lp.version.clone(),
+        source: lp
+            .source
+            .clone()
+            .unwrap_or_else(|| DEFAULT_REGISTRY_SOURCE.to_string()),
+        dependencies,
+        aliases,
+        root_link_names,
+        is_direct,
+        is_lpm,
+        peers,
+        integrity: lp.integrity.clone(),
+        unpacked_size: lp.unpacked_size,
+        registry_signatures: install_registry_signatures(&lp.registry_signatures),
+        registry_published_at: lp.registry_published_at.clone(),
+        platform: platform_meta_from_lockfile(lp),
+        node_engine: lp.node_engine.clone(),
+        optional: lp.optional,
+        tarball_url: match lp.source_kind() {
+            Some(Ok(lpm_lockfile::Source::Git { url })) => github_archive_url(&url).ok(),
+            _ => lp.tarball.as_deref().and_then(|url| {
+                if !lpm_lockfile::is_recordable_tarball_hint(url) {
+                    gate_stats
+                        .query_string
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                match lpm_registry::evaluate_cached_url_for_package(
+                    url,
+                    &lp.name,
+                    client,
+                    route_table,
+                ) {
+                    GateDecision::Accepted => Some(url.to_string()),
+                    GateDecision::RejectedScheme => {
+                        gate_stats
+                            .scheme_mismatch
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tracing::warn!(
+                            "cached tarball URL for {}@{} has unsafe scheme; \
+                         falling back to on-demand lookup",
+                            lp.name,
+                            lp.version,
+                        );
+                        None
+                    }
+                    GateDecision::RejectedShape => {
+                        gate_stats
+                            .shape_mismatch
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tracing::warn!(
+                            "cached tarball URL for {}@{} failed shape check; \
+                         falling back to on-demand lookup",
+                            lp.name,
+                            lp.version,
+                        );
+                        None
+                    }
+                    GateDecision::RejectedQuery => None,
+                    GateDecision::RejectedOrigin => {
+                        gate_stats
+                            .origin_mismatch
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        None
+                    }
+                }
+            }),
+        },
+        metadata_checked_for_tarball: false,
+        manifest_fingerprint: lp.manifest_fingerprint.clone(),
+    }
 }
 
 /// — rebuild the root-level alias map from `packages`

@@ -162,6 +162,7 @@ pub(super) fn maybe_emit_post_install_lifecycle_hint(
     requested_capabilities: &crate::capability::CapabilitySet,
     user_bound: &crate::capability::UserBound,
     blocked_capture: &crate::build_state::BlockedSetCapture,
+    baseline_index: Option<&lpm_store::V2BaselineIndex>,
     json_output: bool,
 ) -> Result<(), LpmError> {
     if json_output || !blocked_capture.should_emit_warning {
@@ -207,6 +208,7 @@ pub(super) fn maybe_emit_post_install_lifecycle_hint(
                 project_dir,
                 requested_capabilities,
                 user_bound,
+                baseline_index,
             );
             output::info(
                 "Run `lpm approve-scripts` to review and approve their lifecycle scripts.",
@@ -273,7 +275,7 @@ pub(super) struct OnlineLifecyclePrepareInput<'a> {
     pub(super) materialized: &'a [lpm_linker::MaterializedPackage],
     pub(super) package: &'a lpm_workspace::PackageJson,
     pub(super) store: &'a lpm_store::PackageStore,
-    pub(super) baseline_index: Option<lpm_store::V2BaselineIndex>,
+    pub(super) baseline_index: Option<&'a lpm_store::V2BaselineIndex>,
     pub(super) used_lockfile: bool,
     pub(super) script_policy_override: Option<crate::script_policy_config::ScriptPolicy>,
     pub(super) advisor_override: Option<&'a str>,
@@ -417,7 +419,7 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
             &requested_capabilities,
             &user_bound,
             advisor_session.as_ref().map(|s| s.approvals()),
-            baseline_index.as_ref(),
+            baseline_index,
             Some(&registry_packages),
         )
     };

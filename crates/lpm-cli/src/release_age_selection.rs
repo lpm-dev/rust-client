@@ -105,6 +105,50 @@ pub(crate) struct AllowedVersionIndex {
     pub(crate) versions: Vec<Version>,
 }
 
+pub(crate) struct AllowedVersionLookup {
+    pub(crate) latest: String,
+    versions: Option<Vec<Version>>,
+}
+
+impl AllowedVersionLookup {
+    pub(crate) fn for_specs(
+        metadata: &PackageMetadata,
+        policy: &ResolverPolicy,
+        need_version_list: bool,
+    ) -> Result<Self, LpmError> {
+        if !need_version_list && let Some(latest) = direct_latest_allowed(metadata, policy) {
+            return Ok(Self {
+                latest: latest.to_string(),
+                versions: None,
+            });
+        }
+        let index = allowed_version_index(metadata, policy)?;
+        Ok(Self {
+            latest: index.latest,
+            versions: Some(index.versions),
+        })
+    }
+
+    pub(crate) fn versions(&self) -> &[Version] {
+        self.versions.as_deref().unwrap_or(&[])
+    }
+
+    pub(crate) fn resolve_spec(
+        &self,
+        metadata: &PackageMetadata,
+        spec: &str,
+        policy: &ResolverPolicy,
+    ) -> Result<String, LpmError> {
+        if let Some(result) = resolve_direct_tag_or_exact(metadata, spec, policy) {
+            return result;
+        }
+        if let Some(versions) = self.versions.as_deref() {
+            return resolve_range_against_versions(metadata, spec, versions);
+        }
+        allowed_version_index(metadata, policy)?.resolve_spec(metadata, spec, policy)
+    }
+}
+
 impl AllowedVersionIndex {
     pub(crate) fn resolve_spec(
         &self,
@@ -112,9 +156,34 @@ impl AllowedVersionIndex {
         spec: &str,
         policy: &ResolverPolicy,
     ) -> Result<String, LpmError> {
-        let canonical = CanonicalKey::from_dep_name(&metadata.name);
-        if let Some(version) = metadata.dist_tags.get(spec) {
-            return if metadata.versions.contains_key(version)
+        if let Some(result) = resolve_direct_tag_or_exact(metadata, spec, policy) {
+            return result;
+        }
+        resolve_range_against_versions(metadata, spec, &self.versions)
+    }
+}
+
+fn direct_latest_allowed<'a>(
+    metadata: &'a PackageMetadata,
+    policy: &ResolverPolicy,
+) -> Option<&'a str> {
+    let latest = metadata.latest_version_tag()?;
+    if !metadata.versions.contains_key(latest) || Version::parse(latest).is_err() {
+        return None;
+    }
+    let canonical = CanonicalKey::from_dep_name(&metadata.name);
+    version_allowed_by_policy(&canonical, metadata, latest, policy).then_some(latest)
+}
+
+fn resolve_direct_tag_or_exact(
+    metadata: &PackageMetadata,
+    spec: &str,
+    policy: &ResolverPolicy,
+) -> Option<Result<String, LpmError>> {
+    let canonical = CanonicalKey::from_dep_name(&metadata.name);
+    if let Some(version) = metadata.dist_tags.get(spec) {
+        return Some(
+            if metadata.versions.contains_key(version)
                 && version_allowed_by_policy(&canonical, metadata, version, policy)
             {
                 Ok(version.clone())
@@ -125,44 +194,48 @@ impl AllowedVersionIndex {
                 )))
             } else {
                 Err(policy_blocked_error(&canonical, metadata, version, policy))
-            };
-        }
+            },
+        );
+    }
 
-        if metadata.versions.contains_key(spec) {
-            return if version_allowed_by_policy(&canonical, metadata, spec, policy) {
+    if metadata.versions.contains_key(spec) {
+        return Some(
+            if version_allowed_by_policy(&canonical, metadata, spec, policy) {
                 Ok(spec.to_string())
             } else {
                 Err(policy_blocked_error(&canonical, metadata, spec, policy))
-            };
-        }
+            },
+        );
+    }
 
-        let req = VersionReq::parse(spec).map_err(|e| {
-            LpmError::Script(format!("could not parse version token '{spec}': {e}"))
-        })?;
-        if let Some(version) = self
-            .versions
+    None
+}
+
+fn resolve_range_against_versions(
+    metadata: &PackageMetadata,
+    spec: &str,
+    versions: &[Version],
+) -> Result<String, LpmError> {
+    let req = VersionReq::parse(spec)
+        .map_err(|e| LpmError::Script(format!("could not parse version token '{spec}': {e}")))?;
+    if let Some(version) = versions.iter().rev().find(|version| req.matches(version)) {
+        return Ok(version.to_string());
+    }
+
+    let mut available = parse_versions(metadata);
+    available.sort();
+    Err(LpmError::Script(format!(
+        "no version of '{}' satisfies '{}'. Available: {}",
+        metadata.name,
+        spec,
+        available
             .iter()
             .rev()
-            .find(|version| req.matches(version))
-        {
-            return Ok(version.to_string());
-        }
-
-        let mut available = parse_versions(metadata);
-        available.sort();
-        Err(LpmError::Script(format!(
-            "no version of '{}' satisfies '{}'. Available: {}",
-            metadata.name,
-            spec,
-            available
-                .iter()
-                .rev()
-                .take(5)
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )))
-    }
+            .take(5)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
 }
 
 pub(crate) fn allowed_version_index(
@@ -241,13 +314,14 @@ pub(crate) async fn hydrate_release_times_if_needed(
     source: ReleaseTimeMetadataSource<'_>,
 ) -> Result<(), LpmError> {
     let canonical = CanonicalKey::from_dep_name(&metadata.name);
+    if !policy.metadata_may_need_release_times(&canonical, metadata.modified.as_deref()) {
+        return Ok(());
+    }
     let missing_release_times = metadata
         .versions
         .keys()
         .any(|version| !metadata.time.contains_key(version));
-    if !missing_release_times
-        || !policy.metadata_may_need_release_times(&canonical, metadata.modified.as_deref())
-    {
+    if !missing_release_times {
         return Ok(());
     }
 
@@ -305,6 +379,41 @@ pub(crate) async fn hydrate_release_times_if_needed(
     Ok(())
 }
 
+/// Skip full release-time hydration when `latest` and every requested spec
+/// resolve directly to known versions whose publish times are already present
+/// in `metadata.time` (and `latest` is already allowed, so no fallback across
+/// older versions can occur).
+pub(crate) async fn hydrate_release_times_for_specs_if_needed(
+    client: &lpm_registry::RegistryClient,
+    metadata: &mut PackageMetadata,
+    policy: &ResolverPolicy,
+    source: ReleaseTimeMetadataSource<'_>,
+    specs: &[&str],
+    need_version_list: bool,
+) -> Result<(), LpmError> {
+    let canonical = CanonicalKey::from_dep_name(&metadata.name);
+    if !policy.metadata_may_need_release_times(&canonical, metadata.modified.as_deref()) {
+        return Ok(());
+    }
+    if !need_version_list
+        && direct_latest_allowed(metadata, policy).is_some()
+        && all_specs_covered_by_existing_times(metadata, specs)
+    {
+        return Ok(());
+    }
+    hydrate_release_times_if_needed(client, metadata, policy, source).await
+}
+
+fn all_specs_covered_by_existing_times(metadata: &PackageMetadata, specs: &[&str]) -> bool {
+    specs.iter().all(|spec| {
+        if let Some(version) = metadata.dist_tags.get(*spec) {
+            !metadata.versions.contains_key(version) || metadata.time.contains_key(version)
+        } else {
+            metadata.versions.contains_key(*spec) && metadata.time.contains_key(*spec)
+        }
+    })
+}
+
 pub(crate) fn resolve_version_spec_with_policy(
     metadata: &PackageMetadata,
     spec: &str,
@@ -316,6 +425,14 @@ pub(crate) fn resolve_version_spec_with_policy(
             Ok(version.clone())
         } else {
             Err(policy_blocked_error(&canonical, metadata, version, policy))
+        };
+    }
+    if metadata.versions.contains_key(spec) {
+        let canonical = CanonicalKey::from_dep_name(&metadata.name);
+        return if version_allowed_by_policy(&canonical, metadata, spec, policy) {
+            Ok(spec.to_string())
+        } else {
+            Err(policy_blocked_error(&canonical, metadata, spec, policy))
         };
     }
     allowed_version_index(metadata, policy)?.resolve_spec(metadata, spec, policy)
@@ -445,5 +562,90 @@ mod tests {
         };
 
         assert!(error.to_string().contains("no parseable versions"));
+    }
+
+    #[test]
+    fn allowed_version_lookup_skips_version_sort_for_direct_exact_and_tag_lookups() {
+        let metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "fast-lookup",
+            "dist-tags": { "latest": "2.0.0", "next": "3.0.0-rc.1" },
+            "versions": {
+                "1.0.0": { "name": "fast-lookup", "version": "1.0.0" },
+                "2.0.0": { "name": "fast-lookup", "version": "2.0.0" },
+                "3.0.0-rc.1": { "name": "fast-lookup", "version": "3.0.0-rc.1" }
+            },
+            "time": {
+                "2.0.0": "2025-01-01T00:00:00.000Z",
+                "3.0.0-rc.1": "2025-01-01T00:00:00.000Z"
+            }
+        }))
+        .unwrap();
+        let policy = ResolverPolicy::new(86_400, TrustPolicyMode::Off);
+
+        let lookup = AllowedVersionLookup::for_specs(&metadata, &policy, false).unwrap();
+        assert_eq!(lookup.latest, "2.0.0");
+        assert!(lookup.versions().is_empty());
+        assert_eq!(
+            lookup.resolve_spec(&metadata, "next", &policy).unwrap(),
+            "3.0.0-rc.1"
+        );
+        assert_eq!(
+            lookup.resolve_spec(&metadata, "2.0.0", &policy).unwrap(),
+            "2.0.0"
+        );
+    }
+
+    #[test]
+    fn allowed_version_lookup_falls_back_when_latest_is_blocked_by_release_age() {
+        let metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "blocked-latest",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": {
+                "1.0.0": { "name": "blocked-latest", "version": "1.0.0" },
+                "2.0.0": { "name": "blocked-latest", "version": "2.0.0" }
+            },
+            "time": {
+                "1.0.0": "2025-01-01T00:00:00.000Z",
+                "2.0.0": "9999-01-01T00:00:00.000Z"
+            }
+        }))
+        .unwrap();
+        let policy = ResolverPolicy::new(86_400, TrustPolicyMode::Off);
+
+        let lookup = AllowedVersionLookup::for_specs(&metadata, &policy, false).unwrap();
+        assert_eq!(lookup.latest, "1.0.0");
+        assert_eq!(lookup.versions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn candidate_hydration_skips_network_when_direct_targets_already_have_times() {
+        let client = lpm_registry::RegistryClient::new()
+            .with_base_url("http://127.0.0.1:9")
+            .with_npm_registry_url("http://127.0.0.1:9");
+        let mut metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "partial-times",
+            "modified": "9999-01-01T00:00:00.000Z",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": {
+                "1.0.0": { "name": "partial-times", "version": "1.0.0" },
+                "2.0.0": { "name": "partial-times", "version": "2.0.0" }
+            },
+            "time": {
+                "2.0.0": "2025-01-01T00:00:00.000Z"
+            }
+        }))
+        .unwrap();
+        let policy = ResolverPolicy::new(86_400, TrustPolicyMode::Off);
+
+        hydrate_release_times_for_specs_if_needed(
+            &client,
+            &mut metadata,
+            &policy,
+            ReleaseTimeMetadataSource::NpmDirect,
+            &["latest", "2.0.0"],
+            false,
+        )
+        .await
+        .expect("direct specs with existing times must not trigger network hydration");
     }
 }

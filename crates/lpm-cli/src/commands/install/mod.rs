@@ -86,7 +86,6 @@ pub(crate) use firewall::{
 };
 pub(crate) use github_source::download_github_archive_to_file;
 pub(crate) use github_source::github_archive_url;
-use github_source::resolve_github_source;
 use gitignore::*;
 use lifecycle::*;
 use linking::*;
@@ -459,6 +458,9 @@ pub(crate) struct InstallCallerContext<'a> {
     pub(crate) firewall_bypass_root: Option<&'a Path>,
     /// Where the install hands what LPM Firewall bypass rules let through.
     pub(crate) firewall_bypass_report: Option<Arc<FirewallBypassReport>>,
+    /// Optional inline manifest finalizer for add-path installs so `package.json`
+    /// is finalized before `lpm.lock` and `.lpm/install-hash` are written once.
+    pub(crate) manifest_finalizer: Option<manifest::AddManifestFinalizer<'a>>,
 }
 
 impl From<RouteTable> for InstallCallerContext<'_> {
@@ -470,11 +472,12 @@ impl From<RouteTable> for InstallCallerContext<'_> {
             locked_integrities: None,
             firewall_bypass_root: None,
             firewall_bypass_report: None,
+            manifest_finalizer: None,
         }
     }
 }
 
-impl InstallCallerContext<'_> {
+impl<'a> InstallCallerContext<'a> {
     /// A context that only collects what LPM Firewall bypass rules let
     /// through, for a command that runs an install of its own.
     pub(crate) fn reporting_firewall_bypasses(report: Arc<FirewallBypassReport>) -> Self {
@@ -485,7 +488,16 @@ impl InstallCallerContext<'_> {
             locked_integrities: None,
             firewall_bypass_root: None,
             firewall_bypass_report: Some(report),
+            manifest_finalizer: None,
         }
+    }
+
+    pub(super) fn with_manifest_finalizer(
+        mut self,
+        finalizer: manifest::AddManifestFinalizer<'a>,
+    ) -> Self {
+        self.manifest_finalizer = Some(finalizer);
+        self
     }
 }
 
@@ -1094,10 +1106,11 @@ async fn run_install_pipeline(
         .as_ref()
         .and_then(|context| context.policy_project_dir)
         .unwrap_or(project_dir);
-    let (preloaded_route_table, mut expectations) = caller_context
+    let (preloaded_route_table, manifest_finalizer, mut expectations) = caller_context
         .map(|context| {
             (
                 context.route_table,
+                context.manifest_finalizer,
                 InstallExpectations {
                     root: context.expected_root,
                     locked_integrities: context.locked_integrities,
@@ -1203,6 +1216,7 @@ async fn run_install_pipeline(
             emit_install_report,
             reserve_stdout,
             preloaded_route_table,
+            manifest_finalizer,
             &lpm_root,
         )),
     );
@@ -1405,6 +1419,7 @@ async fn run_with_options_under_store_lock(
     // See `run_with_options_with_lpm_root` for the stdio contract.
     reserve_stdout: bool,
     preloaded_route_table: Option<RouteTable>,
+    manifest_finalizer: Option<manifest::AddManifestFinalizer<'_>>,
     lpm_root: &lpm_common::LpmRoot,
 ) -> Result<(), LpmError> {
     let start = Instant::now();
@@ -1634,7 +1649,7 @@ async fn run_with_options_under_store_lock(
         resolutions,
         override_catalogs,
         override_catalog_resolutions,
-        dependency_catalog_resolution_count,
+        mut dependency_catalog_resolution_count,
         override_set,
     } = prepare_override_resolution_state(OverrideResolutionInput {
         package: &pkg,
@@ -2069,6 +2084,7 @@ async fn run_with_options_under_store_lock(
             additional_workspace_links,
             optional_registry_roots,
             resolved_git_sources,
+            fresh_non_registry_materialized: _,
         } = pre_resolve_non_registry_deps_with_optional_registry_roots(
             &arc_client,
             &store,
@@ -2176,6 +2192,12 @@ async fn run_with_options_under_store_lock(
         install_accounting,
         route_table: route_table.clone(),
         project_dir,
+        lockfile_path: &lockfile_path,
+        current_importer_snapshot: &current_importer_snapshot,
+        catalog_resolutions: &catalog_resolutions,
+        dependency_catalog_resolution_count,
+        overrides_changed: override_drift.changed(),
+        workspace_root_provider_state_changed,
         deps: &mut deps,
         pkg: &pkg,
         requested_add_count,
@@ -2245,6 +2267,8 @@ async fn run_with_options_under_store_lock(
         fast_path_lockfile,
         lockfile_peer_context_authoritative,
         obsolete_binary_lockfile,
+        verified_local_archives,
+        fresh_non_registry_materialized,
         wf_setup_ms,
         wf_resolve_end_ms,
         auto_isolated_peer_conflicts,
@@ -2428,6 +2452,8 @@ async fn run_with_options_under_store_lock(
         lockfile_provenance: &lockfile_provenance,
         trust_no_downgrade: resolver_trust_policy.is_no_downgrade(),
         used_lockfile,
+        verified_local_archives,
+        fresh_non_registry_materialized,
         lockfile_peer_context_authoritative,
         defer_link_for_peer_validation: used_lockfile && strict_peer_dependencies,
         force,
@@ -2591,68 +2617,6 @@ async fn run_with_options_under_store_lock(
     //
     // Apply is unconditional even on the lockfile fast path: see the
     // module-level comment in `patch_engine.rs` for why.
-    let needs_full_baseline_index = !current_patches.is_empty();
-    let baseline_index = store_version.uses_virtual_store().then(|| {
-        if needs_full_baseline_index {
-            lpm_store::V2BaselineIndex::for_project(project_dir, lpm_root)
-        } else {
-            let pkg_by_instance: HashMap<&lpm_common::PackageInstanceId, &InstallPackage> =
-                packages
-                    .iter()
-                    .filter_map(|pkg| pkg.instance_id.as_ref().map(|id| (id, pkg)))
-                    .collect();
-            let mut pkg_by_coords: HashMap<(&str, &str), &InstallPackage> =
-                HashMap::with_capacity(packages.len());
-            for pkg in &packages {
-                let key = (pkg.name.as_str(), pkg.version.as_str());
-                pkg_by_coords
-                    .entry(key)
-                    .and_modify(|existing| {
-                        if pkg.is_direct && !existing.is_direct {
-                            *existing = pkg;
-                        }
-                    })
-                    .or_insert(pkg);
-            }
-            let mut ordered: Vec<(bool, String, String, PathBuf, PathBuf, String)> =
-                Vec::with_capacity(link_result.materialized.len());
-            for entry in &link_result.materialized {
-                let matched_pkg = entry
-                    .instance_id
-                    .as_ref()
-                    .and_then(|id| pkg_by_instance.get(id).copied())
-                    .or_else(|| {
-                        pkg_by_coords
-                            .get(&(entry.name.as_str(), entry.version.as_str()))
-                            .copied()
-                    });
-                let is_direct = matched_pkg.is_some_and(|pkg| pkg.is_direct);
-                let integrity = matched_pkg
-                    .and_then(|pkg| pkg.integrity.clone())
-                    .unwrap_or_default();
-                let pristine_dir = store_v2_handle
-                    .as_deref()
-                    .filter(|_| !integrity.is_empty())
-                    .and_then(|store_v2| store_v2.paths().object_dir(&integrity).ok())
-                    .filter(|dir| dir.is_dir())
-                    .unwrap_or_else(|| entry.destination.clone());
-                ordered.push((
-                    is_direct,
-                    entry.name.clone(),
-                    entry.version.clone(),
-                    entry.destination.clone(),
-                    pristine_dir,
-                    integrity,
-                ));
-            }
-            ordered.sort_by_key(|(is_direct, ..)| !*is_direct);
-            lpm_store::V2BaselineIndex::from_materialized_coords(ordered.into_iter().map(
-                |(_, name, version, package_dir, pristine_dir, integrity)| {
-                    (name, version, package_dir, pristine_dir, integrity)
-                },
-            ))
-        }
-    });
     let mut omitted_patch_targets =
         registered_patch_targets(&current_patches, packages_for_lockfile.iter())?;
     retain_omitted_patch_targets(&mut omitted_patch_targets, packages.iter());
@@ -2663,14 +2627,13 @@ async fn run_with_options_under_store_lock(
         &store,
         project_dir,
         &omitted_patch_targets,
-        baseline_index.as_ref(),
+        store_version.uses_virtual_store(),
+        lpm_root,
     )?;
 
-    let mut baseline_index = baseline_index;
     if !applied_patches.is_empty()
         && let Some(store_v2) = store_v2_handle.as_deref()
-    {
-        link_result.bin_linked = refresh_links_after_patches(
+        && let Some(bin_linked) = refresh_links_after_patches(
             project_dir,
             &packages,
             &link_targets,
@@ -2678,13 +2641,18 @@ async fn run_with_options_under_store_lock(
             linker_mode,
             compatibility_bin_names,
             v2_plan.as_deref(),
-        )?;
-        // Refreshed links can replace the entries the index recorded.
-        baseline_index = Some(lpm_store::V2BaselineIndex::for_project(
-            project_dir,
-            lpm_root,
-        ));
+            &applied_patches,
+        )?
+    {
+        link_result.bin_linked = bin_linked;
     }
+    let baseline_index = store_version.uses_virtual_store().then(|| {
+        linking::build_materialized_baseline_index(
+            &packages,
+            &link_result.materialized,
+            store_v2_handle.as_deref(),
+        )
+    });
 
     let OnlineLifecyclePrepareResult {
         policy,
@@ -2707,7 +2675,7 @@ async fn run_with_options_under_store_lock(
         materialized: &link_result.materialized,
         package: policy_package,
         store: &store,
-        baseline_index,
+        baseline_index: baseline_index.as_ref(),
         used_lockfile,
         script_policy_override,
         advisor_override: advisor_override.as_deref(),
@@ -2893,6 +2861,41 @@ async fn run_with_options_under_store_lock(
         })
         .await,
     );
+
+    let mut finalized_in_pipeline = false;
+    if let Some(finalizer) = manifest_finalizer {
+        let direct_versions = collect_direct_versions(&packages);
+        let doc_mutated = manifest::finalize_packages_in_manifest_with_catalog_policy_changed(
+            finalizer.staged,
+            &direct_versions,
+            finalizer.save_flags,
+            finalizer.save_config,
+            finalizer.catalog_policy,
+        )?;
+        let cleaned = if finalizer.cleanup_unused_catalogs {
+            cleanup_unused_catalogs_after_install(project_dir)?
+        } else {
+            false
+        };
+        if doc_mutated || cleaned {
+            manifest::refresh_finalized_manifest_lockfile_state(
+                project_dir,
+                &pkg_json_path,
+                workspace.as_deref(),
+                cleaned,
+                auto_install_peers,
+                &packages_for_lockfile,
+                &override_catalog_resolutions,
+                &mut current_importer_snapshot,
+                &mut catalog_resolutions,
+                &mut dependency_catalog_resolution_count,
+            )?;
+        }
+        finalized_in_pipeline = true;
+        finalizer
+            .finalized
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
 
     let lockfile_write_result = run_online_lockfile_write_phase(OnlineLockfileWritePhaseInput {
         project_dir,
@@ -3134,6 +3137,7 @@ async fn run_with_options_under_store_lock(
             &install_requested_capabilities,
             &install_user_bound,
             &blocked_capture,
+            baseline_index.as_ref(),
             json_output,
         )?;
     }
@@ -3148,7 +3152,7 @@ async fn run_with_options_under_store_lock(
     // check can take the mtime fast path.
     if omit_policy.is_default() {
         let proof_context = if !catalogs_cleaned
-            && direct_versions_out.is_none()
+            && (direct_versions_out.is_none() || finalized_in_pipeline)
             && policy_project_dir == project_dir
         {
             let parsed_lockfile = if !auto_build_attempted {

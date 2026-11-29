@@ -220,15 +220,31 @@ pub async fn run(
     let client = read_context
         .as_ref()
         .map_or(client, |context| &context.client);
+    // Outdated only renders compact version rows and never installs afterward;
+    // disabling the command-wide memory cache drops each packument as soon as
+    // its rows are computed.
+    let planning_client = client.clone_with_config().without_metadata_memory_cache();
 
     let mut outcomes: Vec<Option<LookupOutcome>> = std::iter::repeat_with(|| None)
         .take(dependencies.len())
         .collect();
     {
+        let planning_client_ref = &planning_client;
         let release_age_policy_ref = &release_age_policy;
+        let dependencies_ref = &dependencies;
         let fetches = futures::stream::iter(jobs.into_iter().map(|job| async move {
             let result = async {
-                let mut metadata = fetch_metadata(client, job.route, &job.lookup_name).await?;
+                let mut metadata =
+                    fetch_metadata(planning_client_ref, job.route, &job.lookup_name).await?;
+                let specs: Vec<&str> = job
+                    .dependency_indices
+                    .iter()
+                    .map(|index| dependencies_ref[*index].version_range.as_str())
+                    .collect();
+                let need_version_list = specs.iter().any(|spec| {
+                    !metadata.dist_tags.contains_key(*spec)
+                        && !metadata.versions.contains_key(*spec)
+                });
                 let release_time_source = match job.route {
                     MetadataRoute::PublicNpm => {
                         crate::release_age_selection::ReleaseTimeMetadataSource::NpmDirect
@@ -237,17 +253,21 @@ pub async fn run(
                         crate::release_age_selection::ReleaseTimeMetadataSource::WorkerOnly
                     }
                 };
-                crate::release_age_selection::hydrate_release_times_if_needed(
-                    client,
+                crate::release_age_selection::hydrate_release_times_for_specs_if_needed(
+                    planning_client_ref,
                     &mut metadata,
                     release_age_policy_ref,
                     release_time_source,
+                    &specs,
+                    need_version_list,
                 )
                 .await?;
-                let allowed_versions = crate::release_age_selection::allowed_version_index(
-                    &metadata,
-                    release_age_policy_ref,
-                )?;
+                let allowed_versions =
+                    crate::release_age_selection::AllowedVersionLookup::for_specs(
+                        &metadata,
+                        release_age_policy_ref,
+                        need_version_list,
+                    )?;
                 Ok::<_, LpmError>((metadata, allowed_versions))
             }
             .await;
@@ -507,7 +527,7 @@ async fn fetch_metadata(
 fn plan_outdated_result(
     dependency: &DependencyEntry,
     metadata: &PackageMetadata,
-    allowed_versions: &crate::release_age_selection::AllowedVersionIndex,
+    allowed_versions: &crate::release_age_selection::AllowedVersionLookup,
     roots: &LockfileRootIndex<'_>,
     release_age_policy: &lpm_resolver::ResolverPolicy,
 ) -> Result<OutdatedResult, LpmError> {

@@ -286,6 +286,10 @@ pub(super) struct NonRegistryPreResolveResult {
     pub(super) additional_workspace_links: Vec<WorkspaceMemberLink>,
     pub(super) optional_registry_roots: HashSet<String>,
     pub(super) resolved_git_sources: HashMap<String, String>,
+    /// Package keys (`install_pkg_key`) for remote tarball and GitHub packages
+    /// freshly downloaded, verified, and extracted during pre-resolve so the
+    /// fetch phase does not download them a second time under `--force`.
+    pub(super) fresh_non_registry_materialized: HashSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -460,6 +464,89 @@ pub(super) fn configure_install_client_for_routing(
     Ok(owned_client)
 }
 
+pub(super) const MAX_LOCAL_TARBALL_BYTES: u64 = 500 * 1024 * 1024;
+const NON_REGISTRY_PRE_RESOLVE_CONCURRENCY: usize = 8;
+
+#[cfg(target_os = "windows")]
+type CanonicalWorkspacePathKey = String;
+#[cfg(not(target_os = "windows"))]
+type CanonicalWorkspacePathKey = PathBuf;
+
+#[inline]
+fn canonical_workspace_path_key(path: &Path) -> CanonicalWorkspacePathKey {
+    #[cfg(target_os = "windows")]
+    {
+        path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.to_path_buf()
+    }
+}
+
+struct WorkspaceOverlapIndex<'a> {
+    members: &'a [WorkspaceMemberLink],
+    by_canonical_path: HashMap<CanonicalWorkspacePathKey, &'a WorkspaceMemberLink>,
+    by_name: HashMap<&'a str, &'a WorkspaceMemberLink>,
+}
+
+impl<'a> WorkspaceOverlapIndex<'a> {
+    fn new(members: &'a [WorkspaceMemberLink]) -> Self {
+        let mut by_canonical_path = HashMap::with_capacity(members.len());
+        let mut by_name = HashMap::with_capacity(members.len());
+        for member in members {
+            by_name.entry(member.name.as_str()).or_insert(member);
+            if let Ok(member_realpath) =
+                crate::workspace_discovery_cache::canonicalize_cached(member.resolution_dir())
+            {
+                by_canonical_path
+                    .entry(canonical_workspace_path_key(&member_realpath))
+                    .or_insert(member);
+            }
+        }
+        Self {
+            members,
+            by_canonical_path,
+            by_name,
+        }
+    }
+
+    fn detect_overlap(
+        &self,
+        source_realpath: &Path,
+        source_version: &str,
+        dep_local_name: &str,
+        dep_raw_path: &str,
+    ) -> Result<WorkspaceOverlap<'a>, LpmError> {
+        if self.by_canonical_path.is_empty() {
+            return Ok(WorkspaceOverlap::NoOverlap);
+        }
+        let key = canonical_workspace_path_key(source_realpath);
+        let Some(&member) = self.by_canonical_path.get(&key) else {
+            return Ok(WorkspaceOverlap::NoOverlap);
+        };
+        if member.version != source_version {
+            return Err(LpmError::Workspace(format!(
+                "dep '{dep_local_name}' uses '{dep_raw_path}' which resolves to \
+                 workspace member '{name}', but versions disagree (workspace \
+                 member declares version='{ws_ver}'; source's package.json \
+                 declares version='{src_ver}'). Re-run `lpm install` from the \
+                 workspace root to sync, or update one of the package.json \
+                 files so both agree.",
+                name = member.name,
+                ws_ver = member.version,
+                src_ver = source_version,
+            )));
+        }
+        Ok(WorkspaceOverlap::DedupeWith(member))
+    }
+
+    #[inline]
+    fn get_by_name(&self, name: &str) -> Option<&'a WorkspaceMemberLink> {
+        self.by_name.get(name).copied()
+    }
+}
+
 pub(super) fn expand_local_source_install_packages(
     project_dir: &Path,
     deps: &mut HashMap<String, String>,
@@ -506,12 +593,22 @@ pub(super) fn expand_local_source_install_packages(
         std::collections::HashSet::new();
     let mut additional_workspace_links: Vec<WorkspaceMemberLink> = Vec::new();
     let mut promoted_git_root_names = HashSet::new();
+    if immediate_dir_link.is_empty() {
+        return Ok(LocalSourceExpansionResult {
+            source_deps: source_deps_out,
+            additional_workspace_links,
+            promoted_git_root_names,
+        });
+    }
+    let workspace_index = WorkspaceOverlapIndex::new(workspace_members);
+    let project_realpath = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
     for (parent_source_string, parent_abs, inherited_optional) in immediate_dir_link {
         let Ok(realpath) = parent_abs.canonicalize() else {
             continue;
         };
-        recurse_local_source_deps(
+        recurse_local_source_deps_with_index(
             project_dir,
+            &project_realpath,
             &realpath,
             &parent_source_string,
             deps,
@@ -520,7 +617,7 @@ pub(super) fn expand_local_source_install_packages(
             &mut visited_realpaths,
             1,
             3,
-            workspace_members,
+            &workspace_index,
             json_output,
             &mut node_modules_warned,
             &mut additional_workspace_links,
@@ -978,6 +1075,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             additional_workspace_links: Vec::new(),
             optional_registry_roots: inherited_optional_registry_roots.clone(),
             resolved_git_sources: HashMap::new(),
+            fresh_non_registry_materialized: HashSet::new(),
         });
     }
 
@@ -989,472 +1087,646 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             + git_specs.len(),
     );
 
-    // workspace members
-    // discovered through dedupe (immediate + transitive) and the
-    // the invariant transitive `workspace:` arm. The caller merges this
-    // into `workspace_member_deps` before passing to
-    // `link_workspace_members` so each discovered member gets a root
-    // symlink. Empty for non-workspace projects (the / the invariant
-    // checks short-circuit on empty `workspace_members`).
     let mut additional_workspace_links: Vec<WorkspaceMemberLink> = Vec::new();
     let dependency_names_before_expansion: HashSet<String> = deps.keys().cloned().collect();
     let mut archive_source_deps: HashMap<String, Vec<SourceDep>> = HashMap::new();
     let mut resolved_git_sources = HashMap::with_capacity(git_specs.len());
+    let mut fresh_non_registry_materialized =
+        HashSet::with_capacity(git_specs.len() + tarball_url_specs.len());
 
-    for (local_name, raw_spec, url, reference) in git_specs {
-        let resolved = resolve_github_source(&url, reference.as_deref()).await?;
-        let mut downloaded =
-            match download_github_archive_to_file(&resolved.archive_url, None).await {
-                Ok(downloaded) => downloaded,
-                Err(error) if inherited_optional_registry_roots.contains(&local_name) => {
+    if !git_specs.is_empty() {
+        use futures::stream::{self, StreamExt as _, TryStreamExt as _};
+
+        struct NormalizedGitSpec {
+            local_name: String,
+            raw_spec: String,
+            is_optional: bool,
+            commit_key: (String, Option<String>),
+        }
+
+        struct CommitRequest {
+            commit_key: (String, Option<String>),
+            repository: github_source::GitHubRepository,
+            normalized_ref: Option<String>,
+        }
+
+        let mut normalized_git_specs = Vec::with_capacity(git_specs.len());
+        let mut unique_commit_requests: Vec<CommitRequest> = Vec::new();
+        let mut seen_commit_keys: HashSet<(String, Option<String>)> =
+            HashSet::with_capacity(git_specs.len());
+
+        for (local_name, raw_spec, url, reference) in git_specs {
+            let (repository, normalized_ref) =
+                github_source::normalize_github_request(&url, reference.as_deref())?;
+            let commit_key = (repository.canonical_source.clone(), normalized_ref.clone());
+            if seen_commit_keys.insert(commit_key.clone()) {
+                unique_commit_requests.push(CommitRequest {
+                    commit_key: commit_key.clone(),
+                    repository,
+                    normalized_ref,
+                });
+            }
+            let is_optional = inherited_optional_registry_roots.contains(&local_name);
+            normalized_git_specs.push(NormalizedGitSpec {
+                local_name,
+                raw_spec,
+                is_optional,
+                commit_key,
+            });
+        }
+
+        let resolved_commits: HashMap<
+            (String, Option<String>),
+            github_source::ResolvedGitHubSource,
+        > = stream::iter(unique_commit_requests.into_iter().map(
+            |CommitRequest {
+                 commit_key,
+                 repository,
+                 normalized_ref,
+             }| async move {
+                let resolved = github_source::resolve_normalized_github_source(
+                    &repository,
+                    normalized_ref.as_deref(),
+                )
+                .await?;
+                Ok::<_, LpmError>((commit_key, resolved))
+            },
+        ))
+        .buffer_unordered(NON_REGISTRY_PRE_RESOLVE_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+        let mut unique_archives: Vec<(String, String, bool)> = Vec::new();
+        let mut archive_index_by_source: HashMap<String, usize> =
+            HashMap::with_capacity(resolved_commits.len());
+        for spec in &normalized_git_specs {
+            let resolved = &resolved_commits[&spec.commit_key];
+            if let Some(&idx) = archive_index_by_source.get(&resolved.locked_source) {
+                unique_archives[idx].2 |= !spec.is_optional;
+            } else {
+                archive_index_by_source
+                    .insert(resolved.locked_source.clone(), unique_archives.len());
+                unique_archives.push((
+                    resolved.locked_source.clone(),
+                    resolved.archive_url.clone(),
+                    !spec.is_optional,
+                ));
+            }
+        }
+
+        let materialized_archives: HashMap<String, Result<(PathBuf, String), String>> =
+            stream::iter(unique_archives.into_iter().map(
+                |(locked_source, archive_url, has_required_consumer)| {
+                    let store_v2 = store_v2.cloned();
+                    let store = store.clone();
+                    async move {
+                        let mut downloaded =
+                            match download_github_archive_to_file(&archive_url, None).await {
+                                Ok(downloaded) => downloaded,
+                                Err(error) if !has_required_consumer => {
+                                    return Ok::<_, LpmError>((
+                                        locked_source,
+                                        Err(error.to_string()),
+                                    ));
+                                }
+                                Err(error) => return Err(error),
+                            };
+                        let extracted =
+                            tokio::task::spawn_blocking(move || -> Result<_, LpmError> {
+                                if let Some(store_v2) = store_v2 {
+                                    let (_, integrity, _) = store_v2
+                                        .extract_object_from_file_with_fresh_integrity(
+                                            downloaded.file.path(),
+                                            &downloaded.sha512_sri,
+                                            Some(&downloaded.sri),
+                                        )?;
+                                    Ok((store_v2.paths().object_dir(&integrity)?, integrity))
+                                } else {
+                                    let package_dir = store.store_tarball_at_cas_path_from_file(
+                                        &downloaded.sri,
+                                        downloaded.file.path(),
+                                    )?;
+                                    Ok((package_dir, std::mem::take(&mut downloaded.sri)))
+                                }
+                            })
+                            .await
+                            .map_err(|error| {
+                                LpmError::Registry(format!("GitHub extract task panicked: {error}"))
+                            })??;
+                        Ok((locked_source, Ok(extracted)))
+                    }
+                },
+            ))
+            .buffer_unordered(NON_REGISTRY_PRE_RESOLVE_CONCURRENCY)
+            .try_collect()
+            .await?;
+
+        let mut git_manifest_cache: HashMap<String, (ArchiveManifestMetadata, serde_json::Value)> =
+            HashMap::with_capacity(materialized_archives.len());
+
+        for spec in normalized_git_specs {
+            let resolved = &resolved_commits[&spec.commit_key];
+            let (package_dir, integrity) = match &materialized_archives[&resolved.locked_source] {
+                Ok(materialized) => materialized,
+                Err(error) => {
                     tracing::warn!(
-                        dependency = %local_name,
+                        dependency = %spec.local_name,
                         source = %resolved.locked_source,
                         error = %error,
                         "skipping unavailable optional GitHub dependency"
                     );
                     continue;
                 }
-                Err(error) => return Err(error),
             };
-        let store_v2 = store_v2.cloned();
-        let store = store.clone();
-        let (package_dir, integrity) =
-            tokio::task::spawn_blocking(move || -> Result<_, LpmError> {
-                if let Some(store_v2) = store_v2 {
-                    let (_, integrity, _) = store_v2
-                        .extract_object_from_file_with_fresh_integrity(
-                            downloaded.file.path(),
-                            &downloaded.sha512_sri,
-                            Some(&downloaded.sri),
-                        )?;
-                    Ok((store_v2.paths().object_dir(&integrity)?, integrity))
+            if !git_manifest_cache.contains_key(&resolved.locked_source) {
+                let parsed = read_archive_manifest_with_json(
+                    package_dir,
+                    &format!("GitHub dependency {}", resolved.locked_source),
+                )?;
+                git_manifest_cache.insert(resolved.locked_source.clone(), parsed);
+            }
+            let (
+                ArchiveManifestMetadata {
+                    name: real_name,
+                    version: real_version,
+                    node_engine,
+                    platform,
+                },
+                pkg_json,
+            ) = &git_manifest_cache[&resolved.locked_source];
+            if spec.local_name != *real_name && !json_output {
+                output::warn(&format!(
+                    "dep '{}' resolves to package '{}' from GitHub; using the dependency key as the node_modules link name",
+                    lpm_common::sanitize_terminal_inline(&spec.local_name),
+                    lpm_common::sanitize_terminal_inline(real_name),
+                ));
+            }
+            let platform_compatible = platform
+                .as_ref()
+                .is_none_or(lpm_resolver::is_platform_compatible);
+            collect_archive_source_dependencies_from_value(
+                package_dir,
+                pkg_json,
+                &resolved.locked_source,
+                deps,
+                &mut archive_source_deps,
+                auto_install_peers && (!spec.is_optional || platform_compatible),
+                spec.is_optional && !platform_compatible,
+                &dependency_names_before_expansion,
+            )?;
+            resolved_git_sources.insert(spec.raw_spec, resolved.locked_source.clone());
+            let promoted = promoted_git_root_names.contains(&spec.local_name);
+            let pkg = InstallPackage {
+                instance_id: None,
+                dependency_targets: HashMap::new(),
+                peer_targets: HashMap::new(),
+                name: real_name.clone(),
+                version: real_version.clone(),
+                source: resolved.locked_source.clone(),
+                dependencies: Vec::new(),
+                aliases: HashMap::new(),
+                root_link_names: Some(if promoted {
+                    Vec::new()
                 } else {
-                    let package_dir = store.store_tarball_at_cas_path_from_file(
-                        &downloaded.sri,
-                        downloaded.file.path(),
-                    )?;
-                    Ok((package_dir, std::mem::take(&mut downloaded.sri)))
+                    vec![spec.local_name]
+                }),
+                is_direct: !promoted,
+                is_lpm: false,
+                peers: Vec::new(),
+                integrity: Some(integrity.clone()),
+                unpacked_size: None,
+                registry_signatures: Vec::new(),
+                registry_published_at: None,
+                platform: platform.clone(),
+                node_engine: node_engine.clone(),
+                optional: spec.is_optional,
+                tarball_url: Some(resolved.archive_url.clone()),
+                metadata_checked_for_tarball: false,
+                manifest_fingerprint: None,
+            };
+            fresh_non_registry_materialized.insert(install_pkg_key(&pkg));
+            install_pkgs.push(pkg);
+        }
+    }
+
+    // ── Arm 1: — remote tarball URLs ──────────────────────
+    if !tarball_url_specs.is_empty() {
+        use futures::stream::{self, StreamExt as _, TryStreamExt as _};
+
+        enum TarballMaterializeOutcome {
+            Ready {
+                cas_path: PathBuf,
+                integrity: String,
+            },
+            UnavailableOptional {
+                reason: &'static str,
+                error: String,
+            },
+        }
+
+        struct PreparedTarballSpec {
+            local_name: String,
+            url: String,
+            display_url: String,
+            declared_integrity: Option<String>,
+            is_optional: bool,
+        }
+
+        struct UniqueTarballRequest {
+            key: (String, Option<String>),
+            first_local_name: String,
+            display_url: String,
+            declared_integrity: Option<String>,
+            has_required_consumer: bool,
+        }
+
+        let mut prepared_tarballs = Vec::with_capacity(tarball_url_specs.len());
+        let mut unique_tarballs: Vec<UniqueTarballRequest> = Vec::new();
+        let mut tarball_idx_by_key: HashMap<(String, Option<String>), usize> =
+            HashMap::with_capacity(tarball_url_specs.len());
+
+        for (local_name, url, declared_integrity) in tarball_url_specs {
+            let display_url = install_ui::safe_url_origin(&url);
+            let is_optional = inherited_optional_registry_roots.contains(&local_name);
+            if strict_integrity && declared_integrity.is_none() {
+                return Err(LpmError::Registry(format!(
+                    "--strict-integrity: dep '{local_name}' uses tarball URL {display_url} without a \
+                     declared SRI. Add `#sha512-...` (or `#sha256-...`) to the URL in your \
+                     manifest, or remove --strict-integrity to allow trust-on-first-use."
+                )));
+            }
+            if declared_integrity.is_none() {
+                tracing::warn!(
+                    target: "lpm_cli::install",
+                    local_name = %local_name,
+                    tarball_url = %display_url,
+                    "tarball+URL dep without declared SRI — trusting whatever the server returns AND pinning the computed hash into lpm.lock (trust-on-first-use). Pin via `#sha512-...` on the URL, or pass `--strict-integrity` to refuse."
+                );
+                if !json_output {
+                    let local_name = lpm_common::sanitize_terminal_inline(&local_name);
+                    let url = lpm_common::sanitize_terminal_inline(&display_url);
+                    output::warn(&format!(
+                        "tarball+URL dep '{local_name}' has no declared SRI — pinning trust-on-first-use to {url}"
+                    ));
                 }
-            })
-            .await
-            .map_err(|error| {
-                LpmError::Registry(format!("GitHub extract task panicked: {error}"))
-            })??;
-        let (
-            ArchiveManifestMetadata {
+            }
+            let key = (url.clone(), declared_integrity.clone());
+            if let Some(&idx) = tarball_idx_by_key.get(&key) {
+                unique_tarballs[idx].has_required_consumer |= !is_optional;
+            } else {
+                tarball_idx_by_key.insert(key.clone(), unique_tarballs.len());
+                unique_tarballs.push(UniqueTarballRequest {
+                    key,
+                    first_local_name: local_name.clone(),
+                    display_url: display_url.clone(),
+                    declared_integrity: declared_integrity.clone(),
+                    has_required_consumer: !is_optional,
+                });
+            }
+            prepared_tarballs.push(PreparedTarballSpec {
+                local_name,
+                url,
+                display_url,
+                declared_integrity,
+                is_optional,
+            });
+        }
+
+        let materialized_tarballs: HashMap<(String, Option<String>), TarballMaterializeOutcome> =
+            stream::iter(unique_tarballs.into_iter().map(
+                |UniqueTarballRequest {
+                     key,
+                     first_local_name,
+                     display_url,
+                     declared_integrity,
+                     has_required_consumer,
+                 }| {
+                    let client = Arc::clone(client);
+                    let store = store.clone();
+                    let store_v2 = store_v2.cloned();
+                    async move {
+                        let url = &key.0;
+                        let downloaded = if !has_required_consumer {
+                            match client.download_tarball_to_file_with_auth(url, None).await {
+                                Ok(downloaded) => {
+                                    if let Some(expected) = declared_integrity.as_deref()
+                                        && downloaded.sri != expected
+                                    {
+                                        lpm_extractor::verify_integrity_file(
+                                            downloaded.file.path(),
+                                            expected,
+                                        )
+                                        .map_err(|error| {
+                                            LpmError::Registry(format!(
+                                                "integrity verification failed for optional tarball dep '{first_local_name}' at {display_url}: {error}"
+                                            ))
+                                        })?;
+                                    }
+                                    downloaded
+                                }
+                                Err(error) => {
+                                    return Ok::<_, LpmError>((
+                                        key,
+                                        TarballMaterializeOutcome::UnavailableOptional {
+                                            reason: "unavailable",
+                                            error: error.to_string(),
+                                        },
+                                    ));
+                                }
+                            }
+                        } else {
+                            match declared_integrity.as_deref() {
+                                Some(expected) => {
+                                    client
+                                        .download_tarball_to_file_with_auth_and_integrity(
+                                            url, None, expected,
+                                        )
+                                        .await?
+                                }
+                                None => {
+                                    client.download_tarball_to_file_with_auth(url, None).await?
+                                }
+                            }
+                        };
+                        if let Some(locked) = locked_integrities {
+                            locked.check_tarball_file(url, downloaded.file.path())?;
+                        }
+                        let extract_result =
+                            tokio::task::spawn_blocking(move || -> Result<_, LpmError> {
+                                if let Some(store_v2) = store_v2 {
+                                    let (_, integrity, _) = store_v2
+                                        .extract_object_from_file_with_fresh_integrity(
+                                            downloaded.file.path(),
+                                            &downloaded.sha512_sri,
+                                            None,
+                                        )?;
+                                    Ok((store_v2.paths().object_dir(&integrity)?, integrity))
+                                } else {
+                                    let cas_path = store.store_tarball_at_cas_path_from_file(
+                                        &downloaded.sri,
+                                        downloaded.file.path(),
+                                    )?;
+                                    Ok((cas_path, downloaded.sri.clone()))
+                                }
+                            })
+                            .await
+                            .map_err(|error| {
+                                LpmError::Registry(format!(
+                                    "tarball extract task panicked: {error}"
+                                ))
+                            })?;
+                        match extract_result {
+                            Ok((cas_path, integrity)) => Ok((
+                                key,
+                                TarballMaterializeOutcome::Ready {
+                                    cas_path,
+                                    integrity,
+                                },
+                            )),
+                            Err(error) if !has_required_consumer => Ok((
+                                key,
+                                TarballMaterializeOutcome::UnavailableOptional {
+                                    reason: "unreadable",
+                                    error: error.to_string(),
+                                },
+                            )),
+                            Err(error) => Err(error),
+                        }
+                    }
+                },
+            ))
+            .buffer_unordered(NON_REGISTRY_PRE_RESOLVE_CONCURRENCY)
+            .try_collect()
+            .await?;
+
+        for spec in prepared_tarballs {
+            let key = (spec.url.clone(), spec.declared_integrity);
+            let (cas_path, computed_sri) = match &materialized_tarballs[&key] {
+                TarballMaterializeOutcome::Ready {
+                    cas_path,
+                    integrity,
+                } => (cas_path, integrity.clone()),
+                TarballMaterializeOutcome::UnavailableOptional { reason, error } => {
+                    tracing::warn!(
+                        dependency = %spec.local_name,
+                        tarball_url = %spec.display_url,
+                        error = %error,
+                        "skipping {reason} optional remote tarball dependency"
+                    );
+                    if !json_output {
+                        output::warn(&format!(
+                            "skipping {reason} optional tarball dependency '{}' ({}): {}",
+                            lpm_common::sanitize_terminal_inline(&spec.local_name),
+                            lpm_common::sanitize_terminal_inline(&spec.display_url),
+                            lpm_common::sanitize_terminal_inline(error),
+                        ));
+                    }
+                    continue;
+                }
+            };
+
+            let ArchiveManifestMetadata {
                 name: real_name,
                 version: real_version,
                 node_engine,
                 platform,
-            },
-            pkg_json,
-        ) = read_archive_manifest_with_json(
-            &package_dir,
-            &format!("GitHub dependency {}", resolved.locked_source),
-        )?;
-        let is_optional = inherited_optional_registry_roots.contains(&local_name);
-        if local_name != real_name && !json_output {
-            output::warn(&format!(
-                "dep '{}' resolves to package '{}' from GitHub; using the dependency key as the node_modules link name",
-                lpm_common::sanitize_terminal_inline(&local_name),
-                lpm_common::sanitize_terminal_inline(&real_name),
-            ));
-        }
-        let platform_compatible = platform
-            .as_ref()
-            .is_none_or(lpm_resolver::is_platform_compatible);
-        collect_archive_source_dependencies_from_value(
-            &package_dir,
-            &pkg_json,
-            &resolved.locked_source,
-            deps,
-            &mut archive_source_deps,
-            auto_install_peers && (!is_optional || platform_compatible),
-            is_optional && !platform_compatible,
-            &dependency_names_before_expansion,
-        )?;
-        resolved_git_sources.insert(raw_spec, resolved.locked_source.clone());
-        let promoted = promoted_git_root_names.contains(&local_name);
-        install_pkgs.push(InstallPackage {
-            instance_id: None,
-            dependency_targets: HashMap::new(),
-            peer_targets: HashMap::new(),
-            name: real_name,
-            version: real_version,
-            source: resolved.locked_source,
-            dependencies: Vec::new(),
-            aliases: HashMap::new(),
-            root_link_names: Some(if promoted {
-                Vec::new()
-            } else {
-                vec![local_name]
-            }),
-            is_direct: !promoted,
-            is_lpm: false,
-            peers: Vec::new(),
-            integrity: Some(integrity),
-            unpacked_size: None,
-            registry_signatures: Vec::new(),
-            registry_published_at: None,
-            platform,
-            node_engine,
-            optional: is_optional,
-            tarball_url: Some(resolved.archive_url),
-            metadata_checked_for_tarball: false,
-            manifest_fingerprint: None,
-        });
-    }
-
-    // ── Arm 1: — remote tarball URLs ──────────────────────
-    for (local_name, url, declared_integrity) in tarball_url_specs {
-        let display_url = install_ui::safe_url_origin(&url);
-        let is_optional = inherited_optional_registry_roots.contains(&local_name);
-        // () — strict-integrity gate. When set,
-        // a tarball-URL dep without a manifest-declared SRI is a
-        // hard error rather than trust-on-first-use. Recommended
-        // for CI to prevent supply-chain surprises on fresh installs.
-        // Lockfile-resident integrity is unaffected — once the
-        // SRI is in `lpm.lock`, it's the source of truth and
-        // strict-integrity has nothing more to enforce.
-        if strict_integrity && declared_integrity.is_none() {
-            return Err(LpmError::Registry(format!(
-                "--strict-integrity: dep '{local_name}' uses tarball URL {display_url} without a \
-                 declared SRI. Add `#sha512-...` (or `#sha256-...`) to the URL in your \
-                 manifest, or remove --strict-integrity to allow trust-on-first-use."
-            )));
-        }
-
-        // H7: trust-on-first-use SRI capture. With no declared
-        // integrity, whatever the server returns gets pinned into the
-        // lockfile and trusted on every subsequent install. Surface
-        // the trust posture loudly so the operator sees what they're
-        // agreeing to: the project is now bound to whoever owned the
-        // server at the moment of first install. `--strict-integrity`
-        // above already hard-fails when this is unacceptable; the
-        // warn lands on the default permissive path so silent TOFU
-        // becomes visible TOFU.
-        if declared_integrity.is_none() {
-            tracing::warn!(
-                target: "lpm_cli::install",
-                local_name = %local_name,
-                tarball_url = %display_url,
-                "tarball+URL dep without declared SRI — trusting whatever the server returns AND pinning the computed hash into lpm.lock (trust-on-first-use). Pin via `#sha512-...` on the URL, or pass `--strict-integrity` to refuse."
-            );
-            if !json_output {
-                let local_name = lpm_common::sanitize_terminal_inline(&local_name);
-                let url = lpm_common::sanitize_terminal_inline(&display_url);
-                output::warn(&format!(
-                    "tarball+URL dep '{local_name}' has no declared SRI — pinning trust-on-first-use to {url}"
-                ));
-            }
-        }
-
-        // Step 1+2: download (with optional SRI verify) and extract
-        // into the CAS. If the CAS dir already exists for the same
-        // computed SRI, store_tarball_at_cas_path's fast path skips
-        // re-extraction. For optional remote tarballs, network/extract/manifest
-        // failures warn and skip, but a manifest-declared SRI mismatch always
-        // fails hard so tampering is never silently bypassed.
-        let downloaded = if is_optional {
-            match client.download_tarball_to_file_with_auth(&url, None).await {
-                Ok(downloaded) => {
-                    if let Some(expected) = declared_integrity.as_deref()
-                        && downloaded.sri != expected
-                    {
-                        lpm_extractor::verify_integrity_file(downloaded.file.path(), expected)
-                            .map_err(|error| {
-                                LpmError::Registry(format!(
-                                    "integrity verification failed for optional tarball dep '{local_name}' at {display_url}: {error}"
-                                ))
-                            })?;
-                    }
-                    downloaded
-                }
-                Err(error) => {
+            } = match read_archive_manifest_metadata(
+                cas_path,
+                &format!("tarball at {}", spec.display_url),
+            ) {
+                Ok(metadata) => metadata,
+                Err(error) if spec.is_optional => {
                     tracing::warn!(
-                        dependency = %local_name,
-                        tarball_url = %display_url,
+                        dependency = %spec.local_name,
+                        tarball_url = %spec.display_url,
                         error = %error,
-                        "skipping unavailable optional remote tarball dependency"
+                        "skipping optional remote tarball dependency with unreadable manifest"
                     );
                     if !json_output {
                         output::warn(&format!(
-                            "skipping unavailable optional tarball dependency '{}' ({}): {}",
-                            lpm_common::sanitize_terminal_inline(&local_name),
-                            lpm_common::sanitize_terminal_inline(&display_url),
+                            "skipping optional tarball dependency '{}' ({}) with unreadable package.json: {}",
+                            lpm_common::sanitize_terminal_inline(&spec.local_name),
+                            lpm_common::sanitize_terminal_inline(&spec.display_url),
                             lpm_common::sanitize_terminal_inline(&error.to_string()),
                         ));
                     }
                     continue;
                 }
+                Err(error) => return Err(error),
+            };
+
+            if spec.local_name != real_name && !json_output {
+                let local_name = lpm_common::sanitize_terminal_inline(&spec.local_name);
+                let real_name = lpm_common::sanitize_terminal_inline(&real_name);
+                let url = lpm_common::sanitize_terminal_inline(&spec.display_url);
+                output::warn(&format!(
+                    "dep '{local_name}' resolves to package '{real_name}' from {url}; \
+                     using local key as the link name in node_modules"
+                ));
             }
-        } else {
-            match declared_integrity.as_deref() {
-                Some(expected) => {
-                    client
-                        .download_tarball_to_file_with_auth_and_integrity(&url, None, expected)
-                        .await?
-                }
-                None => {
-                    client
-                        .download_tarball_to_file_with_auth(&url, None)
-                        .await?
-                }
-            }
-        };
-        if let Some(locked) = locked_integrities {
-            locked.check_tarball_file(&url, downloaded.file.path())?;
+
+            let pkg = InstallPackage {
+                instance_id: None,
+                dependency_targets: HashMap::new(),
+                peer_targets: HashMap::new(),
+                name: real_name,
+                version: real_version,
+                source: format!("tarball+{}", spec.url),
+                dependencies: Vec::new(),
+                aliases: HashMap::new(),
+                root_link_names: Some(vec![spec.local_name]),
+                is_direct: true,
+                is_lpm: false,
+                peers: Vec::new(),
+                integrity: Some(computed_sri),
+                unpacked_size: None,
+                registry_signatures: Vec::new(),
+                registry_published_at: None,
+                platform,
+                node_engine,
+                optional: spec.is_optional,
+                tarball_url: Some(spec.url),
+                metadata_checked_for_tarball: false,
+                manifest_fingerprint: None,
+            };
+            fresh_non_registry_materialized.insert(install_pkg_key(&pkg));
+            install_pkgs.push(pkg);
         }
-        let computed_sri = downloaded.sri.clone();
-        let store_sri = computed_sri.clone();
-        let store = store.clone();
-        let extract_result = tokio::task::spawn_blocking(move || {
-            store.store_tarball_at_cas_path_from_file(&store_sri, downloaded.file.path())
-        })
-        .await
-        .map_err(|error| LpmError::Registry(format!("tarball extract task panicked: {error}")))?;
-        let cas_path = match extract_result {
-            Ok(cas_path) => cas_path,
-            Err(error) if is_optional => {
-                tracing::warn!(
-                    dependency = %local_name,
-                    tarball_url = %display_url,
-                    error = %error,
-                    "skipping unreadable optional remote tarball dependency"
-                );
-                if !json_output {
-                    output::warn(&format!(
-                        "skipping unreadable optional tarball dependency '{}' ({}): {}",
-                        lpm_common::sanitize_terminal_inline(&local_name),
-                        lpm_common::sanitize_terminal_inline(&display_url),
-                        lpm_common::sanitize_terminal_inline(&error.to_string()),
-                    ));
-                }
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-
-        let ArchiveManifestMetadata {
-            name: real_name,
-            version: real_version,
-            node_engine,
-            platform,
-        } = match read_archive_manifest_metadata(&cas_path, &format!("tarball at {display_url}")) {
-            Ok(metadata) => metadata,
-            Err(error) if is_optional => {
-                tracing::warn!(
-                    dependency = %local_name,
-                    tarball_url = %display_url,
-                    error = %error,
-                    "skipping optional remote tarball dependency with unreadable manifest"
-                );
-                if !json_output {
-                    output::warn(&format!(
-                        "skipping optional tarball dependency '{}' ({}) with unreadable package.json: {}",
-                        lpm_common::sanitize_terminal_inline(&local_name),
-                        lpm_common::sanitize_terminal_inline(&display_url),
-                        lpm_common::sanitize_terminal_inline(&error.to_string()),
-                    ));
-                }
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-
-        // Dep-key vs fetched-name policy: warn rather than reject. The manifest dep key
-        // controls node_modules layout (via `root_link_names`); the
-        // fetched-package name controls store identity. Surface the
-        // divergence so users notice unintended renames.
-        if local_name != real_name && !json_output {
-            let local_name = lpm_common::sanitize_terminal_inline(&local_name);
-            let real_name = lpm_common::sanitize_terminal_inline(&real_name);
-            let url = lpm_common::sanitize_terminal_inline(&display_url);
-            output::warn(&format!(
-                "dep '{local_name}' resolves to package '{real_name}' from {url}; \
-                 using local key as the link name in node_modules"
-            ));
-        }
-
-        install_pkgs.push(InstallPackage {
-            instance_id: None,
-            dependency_targets: HashMap::new(),
-            peer_targets: HashMap::new(),
-            name: real_name,
-            version: real_version,
-            source: format!("tarball+{url}"),
-            dependencies: Vec::new(),
-            aliases: HashMap::new(),
-            root_link_names: Some(vec![local_name]),
-            is_direct: true,
-            is_lpm: false,
-            peers: Vec::new(),
-            integrity: Some(computed_sri),
-            unpacked_size: None,
-            registry_signatures: Vec::new(),
-            registry_published_at: None,
-            platform,
-            node_engine,
-            optional: is_optional,
-            tarball_url: Some(url),
-            metadata_checked_for_tarball: false,
-            manifest_fingerprint: None,
-        });
     }
 
     // ── Arm 2: — local-file tarballs ────────────────
-    //
-    // No network. Path resolved against `project_dir`. Identity is
-    // content-only (SHA-256 of bytes); the user-typed path lives in
-    // the wire-format `tarball+file:<path>` source for the lockfile,
-    // but the store key is the content hash so two paths to the
-    // same bytes dedupe. Strict-integrity has no effect here — the
-    // content hash IS the integrity, computed every time.
-    for (local_name, raw_path) in file_tarball_specs {
-        let is_optional = inherited_optional_registry_roots.contains(&local_name);
-        // Reject relative paths that escape the project root via `..`
-        // components. The lockfile parser allows the `tarball+file:`
-        // shape with `../`, so a tampered manifest could otherwise
-        // read e.g. `/etc/passwd.tgz` into the LPM CAS. Absolute paths
-        // are still accepted because they are an explicit user choice
-        // (shared CI cache, etc.) and don't constitute traversal
-        // surprise.
-        if let Err(reason) = validate_local_tarball_raw_path(&raw_path) {
-            return Err(LpmError::Registry(format!(
-                "dep '{local_name}' has invalid file: path '{raw_path}': {reason}"
-            )));
+    if !file_tarball_specs.is_empty() {
+        use futures::stream::{self, StreamExt as _, TryStreamExt as _};
+
+        let mut prepared_local_tarballs = Vec::with_capacity(file_tarball_specs.len());
+        let mut extraction_tasks = Vec::with_capacity(file_tarball_specs.len());
+        for (index, (local_name, raw_path)) in file_tarball_specs.into_iter().enumerate() {
+            if let Err(reason) = validate_local_tarball_raw_path(&raw_path) {
+                return Err(LpmError::Registry(format!(
+                    "dep '{local_name}' has invalid file: path '{raw_path}': {reason}"
+                )));
+            }
+            let abs_path = project_dir.join(&raw_path);
+            let is_optional = inherited_optional_registry_roots.contains(&local_name);
+            extraction_tasks.push((index, local_name.clone(), abs_path.clone()));
+            prepared_local_tarballs.push((local_name, raw_path, abs_path, is_optional));
         }
-        let abs_path = project_dir.join(&raw_path);
 
-        // Cap reads at lpm-extractor's hard ceiling (500 MB). A
-        // multi-GB local "tarball" is almost always a misconfigured
-        // dep — failing fast at the manifest boundary is friendlier
-        // than OOMing the extractor mid-walk.
-        const MAX_LOCAL_TARBALL_BYTES: u64 = 500 * 1024 * 1024;
-        let data = read_local_tarball_bounded(&abs_path, MAX_LOCAL_TARBALL_BYTES)
-            .await
-            .map_err(|e| {
-                LpmError::Registry(format!(
-                    "dep '{local_name}' file: tarball at {} is unreadable: {e}",
-                    abs_path.display()
-                ))
-            })?;
+        let mut extracted_local_tarballs: Vec<(usize, PathBuf, String)> = stream::iter(
+            extraction_tasks
+                .into_iter()
+                .map(|(index, local_name, abs_path)| {
+                    let store = store.clone();
+                    let store_v2 = store_v2.cloned();
+                    async move {
+                        let (cas_path, integrity_sri) = tokio::task::spawn_blocking(move || {
+                            materialize_local_tarball_streaming(
+                            &abs_path,
+                            MAX_LOCAL_TARBALL_BYTES,
+                            &store,
+                            store_v2.as_ref(),
+                        )
+                        .map_err(|error| match error {
+                            LpmError::Io(io_err) => LpmError::Registry(format!(
+                                "dep '{local_name}' file: tarball at {} is unreadable: {io_err}",
+                                abs_path.display()
+                            )),
+                            other => other,
+                        })
+                        })
+                        .await
+                        .map_err(|error| {
+                            LpmError::Registry(format!(
+                                "local tarball extract task panicked: {error}"
+                            ))
+                        })??;
+                        Ok::<_, LpmError>((index, cas_path, integrity_sri))
+                    }
+                }),
+        )
+        .buffer_unordered(NON_REGISTRY_PRE_RESOLVE_CONCURRENCY)
+        .try_collect()
+        .await?;
+        extracted_local_tarballs.sort_unstable_by_key(|(index, _, _)| *index);
 
-        let integrity = lpm_common::integrity::Integrity::from_bytes(
-            lpm_common::integrity::HashAlgorithm::Sha256,
-            &data,
-        );
-        let integrity_sri = integrity.to_string();
-        let cas_path = if let Some(store_v2) = store_v2 {
-            store_v2.extract_object(&integrity_sri, &data)?
-        } else {
-            let content_hash = hex::encode(&integrity.hash);
-            store.store_local_tarball_at_cas_path(&content_hash, &data)?
-        };
+        for ((local_name, raw_path, abs_path, is_optional), (_, cas_path, integrity_sri)) in
+            prepared_local_tarballs
+                .into_iter()
+                .zip(extracted_local_tarballs)
+        {
+            let (
+                ArchiveManifestMetadata {
+                    name: real_name,
+                    version: real_version,
+                    node_engine,
+                    platform,
+                },
+                pkg_json,
+            ) = read_archive_manifest_with_json(
+                &cas_path,
+                &format!("local tarball at {}", abs_path.display()),
+            )?;
 
-        let (
-            ArchiveManifestMetadata {
+            if local_name != real_name && !json_output {
+                let local_name = lpm_common::sanitize_terminal_inline(&local_name);
+                let real_name = lpm_common::sanitize_terminal_inline(&real_name);
+                let path = lpm_common::sanitize_terminal_inline(&abs_path.display().to_string())
+                    .into_owned();
+                output::warn(&format!(
+                    "dep '{local_name}' resolves to package '{real_name}' from local \
+                     tarball {path}; using local key as the link name in node_modules",
+                ));
+            }
+
+            let source = format!("tarball+file:{raw_path}");
+
+            let platform_compatible = platform
+                .as_ref()
+                .is_none_or(lpm_resolver::is_platform_compatible);
+            collect_archive_source_dependencies_from_value(
+                &cas_path,
+                &pkg_json,
+                &source,
+                deps,
+                &mut archive_source_deps,
+                auto_install_peers && (!is_optional || platform_compatible),
+                is_optional && !platform_compatible,
+                &dependency_names_before_expansion,
+            )?;
+
+            install_pkgs.push(InstallPackage {
+                instance_id: None,
+                dependency_targets: HashMap::new(),
+                peer_targets: HashMap::new(),
                 name: real_name,
                 version: real_version,
-                node_engine,
+                source,
+                dependencies: Vec::new(),
+                aliases: HashMap::new(),
+                root_link_names: Some(vec![local_name]),
+                is_direct: true,
+                is_lpm: false,
+                peers: Vec::new(),
+                integrity: Some(integrity_sri),
+                unpacked_size: None,
+                registry_signatures: Vec::new(),
+                registry_published_at: None,
                 platform,
-            },
-            pkg_json,
-        ) = read_archive_manifest_with_json(
-            &cas_path,
-            &format!("local tarball at {}", abs_path.display()),
-        )?;
-
-        if local_name != real_name && !json_output {
-            let local_name = lpm_common::sanitize_terminal_inline(&local_name);
-            let real_name = lpm_common::sanitize_terminal_inline(&real_name);
-            let path =
-                lpm_common::sanitize_terminal_inline(&abs_path.display().to_string()).into_owned();
-            output::warn(&format!(
-                "dep '{local_name}' resolves to package '{real_name}' from local \
-                 tarball {path}; using local key as the link name in node_modules",
-            ));
+                node_engine,
+                optional: is_optional,
+                tarball_url: None,
+                metadata_checked_for_tarball: false,
+                manifest_fingerprint: None,
+            });
         }
-
-        // Wire-format source: `tarball+file:<raw-path>` — the user-
-        // typed path is preserved verbatim so the lockfile records
-        // what the manifest declared. The CAS slot is keyed by
-        // content hash, so two consumers with the same bytes from
-        // different paths dedupe at the store layer; the lockfile
-        // entry remains per-consumer.
-        let source = format!("tarball+file:{raw_path}");
-
-        let platform_compatible = platform
-            .as_ref()
-            .is_none_or(lpm_resolver::is_platform_compatible);
-        collect_archive_source_dependencies_from_value(
-            &cas_path,
-            &pkg_json,
-            &source,
-            deps,
-            &mut archive_source_deps,
-            auto_install_peers && (!is_optional || platform_compatible),
-            is_optional && !platform_compatible,
-            &dependency_names_before_expansion,
-        )?;
-
-        install_pkgs.push(InstallPackage {
-            instance_id: None,
-            dependency_targets: HashMap::new(),
-            peer_targets: HashMap::new(),
-            name: real_name,
-            version: real_version,
-            source,
-            dependencies: Vec::new(),
-            aliases: HashMap::new(),
-            root_link_names: Some(vec![local_name]),
-            is_direct: true,
-            is_lpm: false,
-            peers: Vec::new(),
-            integrity: Some(integrity_sri),
-            unpacked_size: None,
-            registry_signatures: Vec::new(),
-            registry_published_at: None,
-            platform,
-            node_engine,
-            optional: is_optional,
-            // Local archives retain their file source and have no remote fetch URL.
-            tarball_url: None,
-            metadata_checked_for_tarball: false,
-            manifest_fingerprint: None,
-        });
     }
 
-    // ── (): node_modules-warn dedupe set ─────────
-    //
-    // Tracks realpaths already warned-about in this install so the
-    // SAME source doesn't warn multiple times when:
-    // - Two separate immediate deps share the same realpath
-    // (file: + link: at the same dir).
-    // - Diamond pattern hits the same source from two parents.
-    // - Recursive walker visits a transitive that's also an
-    // immediate.
-    // Threaded into the immediate arms below AND into
-    // `recurse_local_source_deps` for transitive coverage.
+    let workspace_overlap_index = (!directory_specs.is_empty() || !link_specs.is_empty())
+        .then(|| WorkspaceOverlapIndex::new(workspace_members));
     let mut node_modules_warned: std::collections::HashSet<PathBuf> =
         std::collections::HashSet::new();
 
     // ── Arm 3: — directory deps ─────────────────────
-    //
-    // No network, no extraction. The source dir IS the package; the
-    // linker materializes per-file symlinks pointing at it ( work
-    // in lpm-linker). This loop's job is pre-resolve only:
-    // 1. Realpath the source to produce a stable identity.
-    // 2. Detect workspace overlap — short-circuit if
-    // this source IS already a workspace member.
-    // 3. -warn on top-level node_modules/.
-    // 4. Read the source's package.json for (name, version).
-    // 5. Build an InstallPackage so the linker layer () gets
-    // a `Source::Directory` it can route through `wrapper_id`.
-    //
-    // (-transitive) wired the recursive walker that feeds
-    // transitive deps back through this same path.
     for (local_name, raw_path) in directory_specs {
         let abs_path = project_dir.join(&raw_path);
         let realpath = abs_path.canonicalize().map_err(|e| {
@@ -1468,18 +1740,16 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         let real_name = semantics.name;
         let real_version = semantics.version;
 
-        // : workspace overlap detection. Realpath of source
-        // matched against every workspace member; on match dedupe
-        // (skip building InstallPackage — workspace member is
-        // already extracted and will be linked by
-        // `link_workspace_members`).
-        match detect_workspace_overlap(
-            &realpath,
-            &real_version,
-            workspace_members,
-            &local_name,
-            &format!("file:{raw_path}"),
-        )? {
+        let overlap = match workspace_overlap_index.as_ref() {
+            Some(index) => index.detect_overlap(
+                &realpath,
+                &real_version,
+                &local_name,
+                &format!("file:{raw_path}"),
+            )?,
+            None => WorkspaceOverlap::NoOverlap,
+        };
+        match overlap {
             WorkspaceOverlap::DedupeWith(member) => {
                 if !json_output {
                     let local_name = lpm_common::sanitize_terminal_inline(&local_name);
@@ -1491,16 +1761,6 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                         raw_path,
                     ));
                 }
-                // **Invariant invariant.** Previously this branch
-                // SKIPPED InstallPackage construction and assumed
-                // `link_workspace_members` would plant the root
-                // symlink — but that helper only walks the EXTRACTED
-                // top-level subset, so deps the consumer wrote as
-                // `file:` (not `workspace:*`) silently ended up
-                // without a `node_modules/<local>` entry. Push the
-                // matched member into `additional_workspace_links`
-                // under the consumer's local_name so the caller can
-                // merge it into the slice that drives root linking.
                 additional_workspace_links.push(WorkspaceMemberLink {
                     name: member.name.clone(),
                     link_name: local_name.clone(),
@@ -1514,7 +1774,6 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             WorkspaceOverlap::NoOverlap => {}
         }
 
-        // finalization — warn-once per realpath.
         maybe_warn_pkg_node_modules(
             &realpath,
             &local_name,
@@ -1522,8 +1781,6 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             &mut node_modules_warned,
         );
 
-        // Same dep-key vs fetched-name policy as the tarball arms
-        // (umbrella— locked as warn-not-reject).
         if local_name != real_name && !json_output {
             let local_name = lpm_common::sanitize_terminal_inline(&local_name);
             let real_name = lpm_common::sanitize_terminal_inline(&real_name);
@@ -1535,11 +1792,6 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             ));
         }
 
-        // Wire-format source: `directory+<raw-path>`. Path is stored
-        // RELATIVE to the consumer's project dir (lockfile-portable
-        // across machines that share the same project layout).
-        // Canonicalization happens at install time, not at lockfile
-        // load time.
         install_pkgs.push(InstallPackage {
             instance_id: None,
             dependency_targets: HashMap::new(),
@@ -1547,18 +1799,11 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             name: real_name,
             version: real_version,
             source: format!("directory+{raw_path}"),
-            // Populated by the post-resolve fix-up after the resolver
-            // produces concrete versions for every registry dep
-            // referenced by this source.
             dependencies: Vec::new(),
             aliases: HashMap::new(),
             root_link_names: Some(vec![local_name]),
             is_direct: true,
             is_lpm: false,
-            // Directory deps have mutable content — no integrity SRI
-            // applies (any value would invalidate on the next edit).
-            // 's install-hash extension folds in the source's
-            // package.json content as the freshness signal instead.
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -1574,16 +1819,6 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
     }
 
     // ── Arm 4: link: deps ─────────────────────────
-    //
-    // Structurally identical to the directory arm with one
-    // difference: source kind is `Source::Link` (wrapper_id picks up
-    // the `l-` prefix via `Source::Link.source_id()`). The linker
-    // materializes per-file symlinks. Link deps are always wrapper-routed;
-    // they never use the `--no-symlink` copy fallback that file: allows.
-    //
-    // -transitive (day 5) folds in transitive resolution for
-    // both file: directory AND link: deps in a single pass.
-    // + (day 6) apply identically to link: as to directory.
     for (local_name, raw_path) in link_specs {
         let abs_path = project_dir.join(&raw_path);
         let realpath = abs_path.canonicalize().map_err(|e| {
@@ -1597,15 +1832,16 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         let real_name = semantics.name;
         let real_version = semantics.version;
 
-        // : workspace overlap detection — same logic as the
-        // directory arm.
-        match detect_workspace_overlap(
-            &realpath,
-            &real_version,
-            workspace_members,
-            &local_name,
-            &format!("link:{raw_path}"),
-        )? {
+        let overlap = match workspace_overlap_index.as_ref() {
+            Some(index) => index.detect_overlap(
+                &realpath,
+                &real_version,
+                &local_name,
+                &format!("link:{raw_path}"),
+            )?,
+            None => WorkspaceOverlap::NoOverlap,
+        };
+        match overlap {
             WorkspaceOverlap::DedupeWith(member) => {
                 if !json_output {
                     let local_name = lpm_common::sanitize_terminal_inline(&local_name);
@@ -1617,10 +1853,6 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                         raw_path,
                     ));
                 }
-                // Invariant invariant — see file: arm above for
-                // the rationale. Same fix: push the matched member
-                // under the consumer's local_name so the caller
-                // creates `node_modules/<local>` at the project root.
                 additional_workspace_links.push(WorkspaceMemberLink {
                     name: member.name.clone(),
                     link_name: local_name.clone(),
@@ -1634,7 +1866,6 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             WorkspaceOverlap::NoOverlap => {}
         }
 
-        // finalization — warn-once per realpath.
         maybe_warn_pkg_node_modules(
             &realpath,
             &local_name,
@@ -1642,7 +1873,6 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             &mut node_modules_warned,
         );
 
-        // Same dep-key vs fetched-name policy as every other arm.
         if local_name != real_name && !json_output {
             let local_name = lpm_common::sanitize_terminal_inline(&local_name);
             let real_name = lpm_common::sanitize_terminal_inline(&real_name);
@@ -1654,10 +1884,6 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             ));
         }
 
-        // Wire-format source: `link+<raw-path>` (per `crates/lpm-
-        // lockfile/src/source.rs` module docs). The user-typed path
-        // is preserved verbatim; canonicalization happens at install
-        // time.
         install_pkgs.push(InstallPackage {
             instance_id: None,
             dependency_targets: HashMap::new(),
@@ -1665,17 +1891,11 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             name: real_name,
             version: real_version,
             source: format!("link+{raw_path}"),
-            // Populated by the post-resolve fix-up after the resolver
-            // produces concrete versions for every registry dep
-            // referenced by this source.
             dependencies: Vec::new(),
             aliases: HashMap::new(),
             root_link_names: Some(vec![local_name]),
             is_direct: true,
             is_lpm: false,
-            // Link deps share directory deps' mutable-content posture
-            // — no integrity SRI; folds the source's package.json
-            // content into the install-hash freshness signal.
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -1690,22 +1910,10 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         });
     }
 
-    // ── (-transitive) ────────────────────────────────
-    //
-    // For each immediate directory/link InstallPackage, recursively
-    // walk its source's package.json:
-    // - Append registry-style transitive deps to `deps` (the
-    // consumer's resolver-input map) so pubgrub/fusion picks them
-    // up.
-    // - Build nested InstallPackages for transitive file: directory
-    // and link: deps. Bounded at depth 3, realpath cycle-detect.
-    // - Stash per-source-string dep specs in `source_deps_out` for
-    // the post-resolve fix-up at install.rs:2663+.
-    //
     mark_direct_root_optionality(&mut install_pkgs, inherited_optional_registry_roots);
     let LocalSourceExpansionResult {
         source_deps: mut source_deps_out,
-        additional_workspace_links,
+        additional_workspace_links: expanded_workspace_links,
         promoted_git_root_names: _,
     } = expand_local_source_install_packages(
         project_dir,
@@ -1716,6 +1924,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         WorkspaceTransitiveMode::RootSymlinkOnly,
         auto_install_peers,
     )?;
+    additional_workspace_links.extend(expanded_workspace_links);
     source_deps_out.extend(archive_source_deps);
     let optional_registry_roots = merge_optional_registry_roots(
         &dependency_names_before_expansion,
@@ -1729,6 +1938,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         additional_workspace_links,
         optional_registry_roots,
         resolved_git_sources,
+        fresh_non_registry_materialized,
     })
 }
 
@@ -1786,6 +1996,15 @@ pub(super) fn partition_non_registry_dependency_specs(
             _ => true,
         },
     );
+    specs
+        .tarball_url_specs
+        .sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    specs
+        .file_tarball_specs
+        .sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    specs.directory_specs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    specs.link_specs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    specs.git_specs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     specs
 }
 
@@ -1850,29 +2069,109 @@ pub(super) fn validate_local_tarball_raw_path(raw_path: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// Read a local file with a hard byte ceiling, returning the bytes.
-///
-/// Streams via `tokio::fs::File` + `take(limit)` so an oversized file
-/// fails before allocating the full buffer. Returns an error when the
-/// file exceeds `limit` bytes — distinguished from a generic I/O
-/// error for a clearer manifest-boundary message.
-pub(super) async fn read_local_tarball_bounded(
-    path: &Path,
+/// Stream-hash a local `.tgz` file with a hard byte ceiling (64 KiB buffer)
+/// and extract it into the active store without buffering the archive in RAM.
+pub(super) fn materialize_local_tarball_streaming(
+    abs_path: &Path,
     limit: u64,
-) -> Result<Vec<u8>, std::io::Error> {
-    use tokio::io::AsyncReadExt;
+    store: &PackageStore,
+    store_v2: Option<&lpm_store::v2::Store>,
+) -> Result<(PathBuf, String), LpmError> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
 
-    let f = tokio::fs::File::open(path).await?;
-    let len = f.metadata().await?.len();
-    if len > limit {
-        return Err(std::io::Error::new(
+    let (mut file, metadata) =
+        lpm_common::open_regular_file_nonblocking(abs_path).map_err(LpmError::Io)?;
+    let declared_len = metadata.len();
+    if declared_len > limit {
+        return Err(LpmError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("file is {len} bytes; exceeds local-tarball ceiling of {limit} bytes"),
-        ));
+            format!("file is {declared_len} bytes; exceeds local-tarball ceiling of {limit} bytes"),
+        )));
     }
-    let mut buf = Vec::with_capacity(len as usize);
-    f.take(limit).read_to_end(&mut buf).await?;
-    Ok(buf)
+
+    // Small/medium archives that fit the buffered libdeflate fast path are read once
+    // into memory so a store miss hashes and extracts in a single pass with zero re-reads.
+    if let Some(store_v2) = store_v2
+        && lpm_extractor::file_fits_buffered_extraction(&file)
+    {
+        let mut bytes = Vec::with_capacity(declared_len as usize);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(LpmError::Io)?;
+            if n == 0 {
+                break;
+            }
+            if (bytes.len() as u64).saturating_add(n as u64) > limit {
+                return Err(LpmError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("file exceeds local-tarball ceiling of {limit} bytes while reading"),
+                )));
+            }
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        let digest = sha2::Sha256::digest(&bytes).to_vec();
+        let integrity = lpm_common::integrity::Integrity {
+            algorithm: lpm_common::integrity::HashAlgorithm::Sha256,
+            hash: digest,
+        };
+        let integrity_sri = integrity.to_string();
+        let cas_path = if let Some(reusable_dir) = store_v2.reusable_object_dir(&integrity_sri)? {
+            reusable_dir
+        } else {
+            store_v2.extract_object(&integrity_sri, &bytes)?
+        };
+        return Ok((cas_path, integrity_sri));
+    }
+
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_read = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(LpmError::Io)?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > limit {
+            return Err(LpmError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("file exceeds local-tarball ceiling of {limit} bytes while reading"),
+            )));
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    let digest = hasher.finalize().to_vec();
+    let integrity = lpm_common::integrity::Integrity {
+        algorithm: lpm_common::integrity::HashAlgorithm::Sha256,
+        hash: digest,
+    };
+    let integrity_sri = integrity.to_string();
+
+    let cas_path = if let Some(store_v2) = store_v2 {
+        if let Some(reusable_dir) = store_v2.reusable_object_dir(&integrity_sri)? {
+            reusable_dir
+        } else {
+            store_v2
+                .extract_object_from_verified_file(file, &integrity_sri, Some(limit))?
+                .0
+        }
+    } else {
+        let content_hash = hex::encode(&integrity.hash);
+        if store.has_local_tarball(&content_hash) {
+            store.tarball_local_store_path(&content_hash)?
+        } else {
+            store.store_local_tarball_at_cas_path_from_file_handle(
+                &content_hash,
+                file,
+                &integrity_sri,
+                limit,
+            )?
+        }
+    };
+
+    Ok((cas_path, integrity_sri))
 }
 
 /// Read `package.json` from an extracted package directory and
@@ -2019,10 +2318,10 @@ fn package_json_node_engine(pkg_json: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn project_relative_source_path(project_dir: &Path, source_realpath: &Path) -> String {
-    let project_realpath = project_dir
-        .canonicalize()
-        .unwrap_or_else(|_| project_dir.to_path_buf());
+fn project_relative_source_path_with_root(
+    project_realpath: &Path,
+    source_realpath: &Path,
+) -> String {
     let path = pathdiff::diff_paths(source_realpath, project_realpath)
         .unwrap_or_else(|| source_realpath.to_path_buf());
     if path.as_os_str().is_empty() {
@@ -2478,6 +2777,7 @@ pub(super) enum WorkspaceOverlap<'a> {
 /// Returns `WorkspaceOverlap::NoOverlap` if no member matches, or
 /// `DedupeWith(member)` on a clean match. Errors are reserved for
 /// the version-mismatch case.
+#[cfg(test)]
 pub(super) fn detect_workspace_overlap<'a>(
     source_realpath: &Path,
     source_version: &str,
@@ -2532,6 +2832,7 @@ pub(super) fn detect_workspace_overlap<'a>(
 /// string representation and compare. The lossy form is acceptable
 /// here because the comparison is for filesystem-level identity,
 /// not display.
+#[cfg(test)]
 pub(super) fn path_equal_with_case_fold(a: &Path, b: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -2585,6 +2886,7 @@ pub(super) fn maybe_warn_pkg_node_modules(
 #[allow(clippy::too_many_arguments)]
 fn promote_workspace_member_source_graph(
     project_dir: &Path,
+    project_realpath: &Path,
     spec: &mut SourceDep,
     matched_member: &WorkspaceMemberLink,
     root_link_name: Option<&str>,
@@ -2594,7 +2896,7 @@ fn promote_workspace_member_source_graph(
     visited: &mut HashMap<PathBuf, String>,
     current_depth: u32,
     max_depth: u32,
-    workspace_members: &[WorkspaceMemberLink],
+    workspace_index: &WorkspaceOverlapIndex<'_>,
     json_output: bool,
     node_modules_warned: &mut std::collections::HashSet<PathBuf>,
     additional_workspace_links: &mut Vec<WorkspaceMemberLink>,
@@ -2603,7 +2905,9 @@ fn promote_workspace_member_source_graph(
     inherited_optional: bool,
     auto_install_peers: bool,
 ) -> Result<(), LpmError> {
-    let realpath = match matched_member.resolution_dir().canonicalize() {
+    let realpath = match crate::workspace_discovery_cache::canonicalize_cached(
+        matched_member.resolution_dir(),
+    ) {
         Ok(path) => path,
         Err(_) => return Ok(()),
     };
@@ -2649,8 +2953,9 @@ fn promote_workspace_member_source_graph(
         metadata_checked_for_tarball: false,
         manifest_fingerprint: Some(semantics.fingerprint),
     });
-    recurse_local_source_deps(
+    recurse_local_source_deps_with_index(
         project_dir,
+        project_realpath,
         &realpath,
         &source_string,
         consumer_deps_map,
@@ -2659,7 +2964,7 @@ fn promote_workspace_member_source_graph(
         visited,
         current_depth + 1,
         max_depth,
-        workspace_members,
+        workspace_index,
         json_output,
         node_modules_warned,
         additional_workspace_links,
@@ -2670,34 +2975,10 @@ fn promote_workspace_member_source_graph(
     )
 }
 
-/// recursively pre-resolve a
-/// directory/link source's transitive deps.
-///
-/// For each immediate file:/link: dep produced by
-/// [`pre_resolve_non_registry_deps`], this walks the source's
-/// `package.json` and:
-///
-/// - **Stashes the source's dep specs** in `source_deps_out` keyed
-///   by the parent's `source` string for the post-resolve fix-up.
-/// - **Appends registry-style transitive deps to `consumer_deps_map`**
-///   — pubgrub/fusion will pick them up. Existing entries take
-///   precedence (consumer's own declaration or earlier-walked
-///   transitive wins). This is the simple/lossy approach: foo's
-///   `lodash@^4` and consumer's `lodash@^5` collapse to a single
-///   resolved version (umbrella).
-/// - **Recursively pre-resolves transitive `file:`/`link:` directory
-///   deps** as new InstallPackages. Bounded at `max_depth` levels
-///   from the consumer (default 3 — matches 's depth bound and
-///   umbrella prepare-runner posture). Realpath cycle-detect via
-///   `visited` so `A → B → A` doesn't infinite-loop.
-///
-/// `current_depth` is the depth of the deps we're ABOUT TO process.
-/// Starts at 1 for an IMMEDIATE-level call (the consumer is depth 0,
-/// and we're walking the deps an immediate dep declares). At depth
-/// >= max_depth, the function early-returns without processing.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn recurse_local_source_deps(
+fn recurse_local_source_deps_with_index(
     project_dir: &Path,
+    project_realpath: &Path,
     source_dir: &Path,
     parent_source_string: &str,
     consumer_deps_map: &mut HashMap<String, String>,
@@ -2706,17 +2987,9 @@ pub(super) fn recurse_local_source_deps(
     visited: &mut HashMap<PathBuf, String>,
     current_depth: u32,
     max_depth: u32,
-    // ( + ): workspace overlap detection +
-    // node_modules-warn dedupe propagated from the immediate arms
-    // so transitive directory/link deps get the same treatment.
-    workspace_members: &[WorkspaceMemberLink],
+    workspace_index: &WorkspaceOverlapIndex<'_>,
     json_output: bool,
     node_modules_warned: &mut std::collections::HashSet<PathBuf>,
-    // the invariant invariant: transitive dedupe + the
-    // the invariant transitive `workspace:` arm push the matched member
-    // here so the install-pipeline caller can merge it into the slice
-    // that drives `link_workspace_members`. Pre-the invariant these branches
-    // silently dropped the member from the root-symlink set.
     additional_workspace_links: &mut Vec<WorkspaceMemberLink>,
     workspace_transitives: WorkspaceTransitiveMode,
     promoted_git_root_names: &mut HashSet<String>,
@@ -2741,10 +3014,6 @@ pub(super) fn recurse_local_source_deps(
                 if !spec.auto_install {
                     continue;
                 }
-                // First-come-first-serve: consumer's own decl wins,
-                // and the FIRST transitive dep encountered for a
-                // given local_name wins over later ones. Acceptable
-                // First match wins for deterministic resolver input.
                 consumer_deps_map
                     .entry(spec.local_name.clone())
                     .or_insert_with(|| spec.raw_spec.clone());
@@ -2771,10 +3040,13 @@ pub(super) fn recurse_local_source_deps(
                 }
             }
             DepKind::Workspace => {
-                let matched_member = workspace_members.iter().find(|m| m.name == spec.local_name);
+                let matched_member = workspace_index.get_by_name(&spec.local_name);
                 let Some(matched_member) = matched_member else {
-                    let mut available: Vec<&str> =
-                        workspace_members.iter().map(|m| m.name.as_str()).collect();
+                    let mut available: Vec<&str> = workspace_index
+                        .members
+                        .iter()
+                        .map(|m| m.name.as_str())
+                        .collect();
                     available.sort();
                     let available_str = if available.is_empty() {
                         "(this project is not a workspace)".to_string()
@@ -2826,6 +3098,7 @@ pub(super) fn recurse_local_source_deps(
 
                 promote_workspace_member_source_graph(
                     project_dir,
+                    project_realpath,
                     spec,
                     matched_member,
                     root_link_name.as_deref(),
@@ -2835,7 +3108,7 @@ pub(super) fn recurse_local_source_deps(
                     visited,
                     current_depth,
                     max_depth,
-                    workspace_members,
+                    workspace_index,
                     json_output,
                     node_modules_warned,
                     additional_workspace_links,
@@ -2851,13 +3124,12 @@ pub(super) fn recurse_local_source_deps(
                 } else if let Some(p) = spec.raw_spec.strip_prefix("link:") {
                     p
                 } else {
-                    // Unreachable per classify_source_dep contract.
                     continue;
                 };
                 let abs = source_dir.join(path_str);
                 let realpath = match abs.canonicalize() {
                     Ok(p) => p,
-                    Err(_) => continue, // skipped — install pipeline surfaces real errors
+                    Err(_) => continue,
                 };
                 if let Some(existing_source) = visited.get(&realpath) {
                     spec.target_source = Some(existing_source.clone());
@@ -2866,13 +3138,9 @@ pub(super) fn recurse_local_source_deps(
                 let semantics = read_local_manifest_semantics(&realpath)?;
                 let real_name = semantics.name;
                 let real_version = semantics.version;
-                // (): workspace overlap on
-                // transitive deps too. Same dedupe-or-error logic
-                // as the immediate arms.
-                match detect_workspace_overlap(
+                match workspace_index.detect_overlap(
                     &realpath,
                     &real_version,
-                    workspace_members,
                     &spec.local_name,
                     &spec.raw_spec,
                 )? {
@@ -2911,6 +3179,7 @@ pub(super) fn recurse_local_source_deps(
                                 graph_backed_root_link.then(|| spec.local_name.clone());
                             promote_workspace_member_source_graph(
                                 project_dir,
+                                project_realpath,
                                 spec,
                                 member,
                                 root_link_name.as_deref(),
@@ -2920,7 +3189,7 @@ pub(super) fn recurse_local_source_deps(
                                 visited,
                                 current_depth,
                                 max_depth,
-                                workspace_members,
+                                workspace_index,
                                 json_output,
                                 node_modules_warned,
                                 additional_workspace_links,
@@ -2934,16 +3203,14 @@ pub(super) fn recurse_local_source_deps(
                     }
                     WorkspaceOverlap::NoOverlap => {}
                 }
-                // (): warn-once on top-level
-                // node_modules/ for transitives too — the dedupe set
-                // is shared with the immediate arms above.
                 maybe_warn_pkg_node_modules(
                     &realpath,
                     &spec.local_name,
                     json_output,
                     node_modules_warned,
                 );
-                let source_path = project_relative_source_path(project_dir, &realpath);
+                let source_path =
+                    project_relative_source_path_with_root(project_realpath, &realpath);
                 let source_string = match spec.kind {
                     DepKind::FileDir => format!("directory+{source_path}"),
                     DepKind::Link => format!("link+{source_path}"),
@@ -2958,15 +3225,8 @@ pub(super) fn recurse_local_source_deps(
                     name: real_name,
                     version: real_version,
                     source: source_string.clone(),
-                    // Populated by the post-resolve fix-up after the
-                    // resolver has produced concrete versions for
-                    // every registry dep referenced from this
-                    // source.
                     dependencies: Vec::new(),
                     aliases: HashMap::new(),
-                    // TRANSITIVE — not at the project root. This is
-                    // what differentiates a transitive directory/
-                    // link InstallPackage from an immediate one.
                     root_link_names: Some(Vec::new()),
                     is_direct: false,
                     is_lpm: false,
@@ -2982,9 +3242,9 @@ pub(super) fn recurse_local_source_deps(
                     metadata_checked_for_tarball: false,
                     manifest_fingerprint: Some(semantics.fingerprint),
                 });
-                // Recurse into THIS dep's source at depth + 1.
-                recurse_local_source_deps(
+                recurse_local_source_deps_with_index(
                     project_dir,
+                    project_realpath,
                     &realpath,
                     &source_string,
                     consumer_deps_map,
@@ -2993,7 +3253,7 @@ pub(super) fn recurse_local_source_deps(
                     visited,
                     current_depth + 1,
                     max_depth,
-                    workspace_members,
+                    workspace_index,
                     json_output,
                     node_modules_warned,
                     additional_workspace_links,

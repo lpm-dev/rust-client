@@ -2959,3 +2959,148 @@ fn platform_filter_prunes_unreachable_transitive_optional_before_engine_overlap(
     let remaining: Vec<&str> = packages.iter().map(|pkg| pkg.name.as_str()).collect();
     assert_eq!(remaining, vec!["app-dep"]);
 }
+
+#[test]
+fn local_source_replay_validates_transitive_file_chain_and_tracks_verified_local_archives() {
+    use lpm_common::integrity::{HashAlgorithm, Integrity};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let leaf_dir = root.join("local-leaf");
+    let mid_dir = root.join("local-mid");
+    std::fs::create_dir_all(&leaf_dir).unwrap();
+    std::fs::create_dir_all(&mid_dir).unwrap();
+    std::fs::write(
+        leaf_dir.join("package.json"),
+        r#"{"name":"local-leaf","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mid_dir.join("package.json"),
+        r#"{"name":"local-mid","version":"1.0.0","dependencies":{"local-leaf":"file:../local-leaf"}}"#,
+    )
+    .unwrap();
+    let archive_path = root.join("vendor.tgz");
+    let archive_bytes = b"synthetic-local-archive-bytes";
+    std::fs::write(&archive_path, archive_bytes).unwrap();
+    let archive_sri = Integrity::from_bytes(HashAlgorithm::Sha256, archive_bytes).to_string();
+
+    let mid_sem = read_local_manifest_semantics(&mid_dir).unwrap();
+    let leaf_sem = read_local_manifest_semantics(&leaf_dir).unwrap();
+
+    let mid_id = lpm_common::PackageInstanceId::derive(
+        "local-mid",
+        "1.0.0",
+        "directory+./local-mid",
+        "test",
+    );
+    let leaf_id = lpm_common::PackageInstanceId::derive(
+        "local-leaf",
+        "1.0.0",
+        "directory+./local-leaf",
+        "test",
+    );
+    let archive_id = lpm_common::PackageInstanceId::derive(
+        "vendor-pkg",
+        "1.0.0",
+        "tarball+file:./vendor.tgz",
+        "test",
+    );
+
+    let leaf_source_id = lpm_lockfile::Source::parse("directory+./local-leaf")
+        .unwrap()
+        .source_id();
+
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    lockfile.set_packages(vec![
+        lpm_lockfile::LockedPackage {
+            instance_id: Some(mid_id),
+            name: "local-mid".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("directory+./local-mid".to_string()),
+            dependencies: vec![format!("local-leaf@{leaf_source_id}")],
+            dependency_targets: std::collections::BTreeMap::from([(
+                "local-leaf".to_string(),
+                leaf_id,
+            )]),
+            manifest_fingerprint: Some(mid_sem.fingerprint),
+            ..Default::default()
+        },
+        lpm_lockfile::LockedPackage {
+            instance_id: Some(leaf_id),
+            name: "local-leaf".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("directory+./local-leaf".to_string()),
+            manifest_fingerprint: Some(leaf_sem.fingerprint),
+            ..Default::default()
+        },
+        lpm_lockfile::LockedPackage {
+            instance_id: Some(archive_id),
+            name: "vendor-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("tarball+file:./vendor.tgz".to_string()),
+            integrity: Some(archive_sri),
+            ..Default::default()
+        },
+    ]);
+    lockfile.root_resolutions.insert(
+        "local-mid".to_string(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(mid_id),
+            package: "local-mid".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("directory+./local-mid".to_string()),
+        },
+    );
+    lockfile.root_resolutions.insert(
+        "vendor-pkg".to_string(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(archive_id),
+            package: "vendor-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("tarball+file:./vendor.tgz".to_string()),
+        },
+    );
+    let lockfile_path = root.join(lpm_lockfile::LOCKFILE_NAME);
+    lockfile.write_to_file(&lockfile_path).unwrap();
+
+    let deps = HashMap::from([
+        ("local-mid".to_string(), "file:./local-mid".to_string()),
+        ("vendor-pkg".to_string(), "file:./vendor.tgz".to_string()),
+    ]);
+    let client = RegistryClient::new();
+    let gate_stats = GateStats::default();
+    let fast_path = try_lockfile_fast_path(
+        &lockfile_path,
+        &deps,
+        &[],
+        None,
+        &client,
+        &gate_stats,
+        false,
+    )
+    .expect("valid local chain + archive must hit lockfile fast path");
+    let canonical_archive = archive_path.canonicalize().unwrap();
+    assert!(
+        fast_path
+            .verified_local_archives
+            .contains_key(&canonical_archive),
+        "fast path must record verified local archive stamp for fetch reuse"
+    );
+
+    // Tamper the local archive and confirm lockfile fast path rejects replay.
+    std::fs::write(&archive_path, b"tampered-local-archive-bytes").unwrap();
+    assert!(
+        try_lockfile_fast_path(
+            &lockfile_path,
+            &deps,
+            &[],
+            None,
+            &client,
+            &gate_stats,
+            false,
+        )
+        .is_none(),
+        "tampered local archive must invalidate lockfile replay"
+    );
+}

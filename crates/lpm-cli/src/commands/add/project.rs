@@ -129,30 +129,47 @@ pub(super) fn detect_buyer_alias(project_dir: &Path, target_dir: &Path) -> Optio
             .unwrap_or(".");
         // TypeScript tries a key's targets in order, so only the first can
         // stand behind an import LPM CLI writes.
-        let entries: Vec<(&str, Option<&str>)> = paths
+        let entries: Vec<ParsedPathEntry<'_>> = paths
             .iter()
             .map(|(key, targets)| {
                 let first = targets
                     .as_array()
                     .and_then(|targets| targets.first())
                     .and_then(serde_json::Value::as_str);
-                (key.as_str(), first)
+                let key = key.as_str();
+                let literal = key.split('*').next().unwrap_or(key);
+                let key_prefix = suffix_wildcard_prefix(key);
+                let target_prefix = first.and_then(suffix_wildcard_prefix);
+                let mapped_base =
+                    target_prefix.and_then(|prefix| normalize_relative_mapping(base_url, prefix));
+                let maps_dir = target_prefix.is_some_and(maps_a_directory);
+                ParsedPathEntry {
+                    key,
+                    literal,
+                    has_wildcard: key.contains('*'),
+                    key_prefix,
+                    target_prefix,
+                    mapped_base,
+                    maps_dir,
+                }
             })
             .collect();
+        let mut by_literal: Vec<usize> = (0..entries.len()).collect();
+        by_literal
+            .sort_unstable_by(|&left, &right| entries[left].literal.cmp(entries[right].literal));
         let mut best: Option<(usize, String)> = None;
-        for &(key, first_target) in &entries {
+        for entry in &entries {
             // A catch-all `*` key maps bare specifiers, so it names no alias.
-            let Some(key_prefix) = suffix_wildcard_prefix(key).filter(|prefix| !prefix.is_empty())
-            else {
+            let Some(key_prefix) = entry.key_prefix.filter(|prefix| !prefix.is_empty()) else {
                 continue;
             };
-            let Some(target_prefix) = first_target.and_then(suffix_wildcard_prefix) else {
+            let Some(target_prefix) = entry.target_prefix else {
                 continue;
             };
-            let Some(mapped_base) = normalize_relative_mapping(base_url, target_prefix) else {
+            let Some(mapped_base) = entry.mapped_base.as_deref() else {
                 continue;
             };
-            let Ok(alias_suffix) = target_relative.strip_prefix(&mapped_base) else {
+            let Ok(alias_suffix) = target_relative.strip_prefix(mapped_base) else {
                 continue;
             };
             // `K*` → `M*` imports the file `M<rest>` as `K<rest>`. Under a
@@ -160,7 +177,7 @@ pub(super) fn detect_buyer_alias(project_dir: &Path, target_dir: &Path) -> Optio
             // `#components/`. Under a prefix such as `./src/ui` it starts with
             // `/`, so `@ui*` gives `@ui/buttons/`.
             let mut alias = key_prefix.to_string();
-            let mut separator = !maps_a_directory(target_prefix);
+            let mut separator = !entry.maps_dir;
             for component in alias_suffix.components() {
                 let std::path::Component::Normal(segment) = component else {
                     continue;
@@ -174,7 +191,15 @@ pub(super) fn detect_buyer_alias(project_dir: &Path, target_dir: &Path) -> Optio
             if separator {
                 alias.push('/');
             }
-            if is_shadowed(&alias, key, key_prefix, target_prefix, &entries, base_url) {
+            if is_shadowed(
+                &alias,
+                entry.key,
+                key_prefix,
+                target_prefix,
+                &entries,
+                &by_literal,
+                base_url,
+            ) {
                 continue;
             }
             let depth = mapped_base.components().count();
@@ -190,6 +215,16 @@ pub(super) fn detect_buyer_alias(project_dir: &Path, target_dir: &Path) -> Optio
         }
     }
     None
+}
+
+struct ParsedPathEntry<'a> {
+    key: &'a str,
+    literal: &'a str,
+    has_wildcard: bool,
+    key_prefix: Option<&'a str>,
+    target_prefix: Option<&'a str>,
+    mapped_base: Option<PathBuf>,
+    maps_dir: bool,
 }
 
 /// The text before a `paths` pattern's only `*`, when the `*` ends it.
@@ -216,32 +251,40 @@ fn is_shadowed(
     key: &str,
     key_prefix: &str,
     target_prefix: &str,
-    entries: &[(&str, Option<&str>)],
+    entries: &[ParsedPathEntry<'_>],
+    by_literal: &[usize],
     base_url: &str,
 ) -> bool {
-    entries.iter().any(|&(other_key, other_target)| {
-        let literal = other_key.split('*').next().unwrap_or(other_key);
+    let start = by_literal.partition_point(|&idx| entries[idx].literal < key_prefix);
+    let mut expected = String::new();
+    for &idx in &by_literal[start..] {
+        let other = &entries[idx];
+        if !other.literal.starts_with(key_prefix) {
+            break;
+        }
         // TypeScript takes the key declared first on an equal prefix. Counting
         // a tie in either order is conservative and keeps the check simple.
-        let ties = literal.len() == key_prefix.len() && other_key.contains('*');
-        if other_key == key
-            || (literal.len() <= key_prefix.len() && !ties)
-            || !literal.starts_with(key_prefix)
-            || !(alias.starts_with(literal) || literal.starts_with(alias))
+        let ties = other.literal.len() == key_prefix.len() && other.has_wildcard;
+        if other.key == key
+            || (other.literal.len() <= key_prefix.len() && !ties)
+            || !(alias.starts_with(other.literal) || other.literal.starts_with(alias))
         {
-            return false;
+            continue;
         }
-        let expected = format!("{target_prefix}{}", &literal[key_prefix.len()..]);
-        let consistent = suffix_wildcard_prefix(other_key).is_some()
-            && other_target
-                .and_then(suffix_wildcard_prefix)
-                .is_some_and(|other_target| {
-                    maps_a_directory(&expected) == maps_a_directory(other_target)
-                        && normalize_relative_mapping(base_url, &expected)
-                            == normalize_relative_mapping(base_url, other_target)
-                });
-        !consistent
-    })
+        let consistent = if other.key_prefix.is_some() && other.target_prefix.is_some() {
+            expected.clear();
+            expected.push_str(target_prefix);
+            expected.push_str(&other.literal[key_prefix.len()..]);
+            maps_a_directory(&expected) == other.maps_dir
+                && normalize_relative_mapping(base_url, &expected) == other.mapped_base
+        } else {
+            false
+        };
+        if !consistent {
+            return true;
+        }
+    }
+    false
 }
 
 /// The prompt answer that asks for relative imports. An empty answer takes the
@@ -708,6 +751,52 @@ mod tests {
         assert!(
             detect_buyer_alias(project.path(), &project.path().join("outside"))
                 .is_some_and(|alias| alias == "root/outside/")
+        );
+    }
+
+    #[test]
+    fn buyer_alias_sorted_prefix_index_handles_large_path_maps_and_shadowing() {
+        let project = tempfile::tempdir().unwrap();
+        let mut paths = serde_json::Map::new();
+        for i in 0..200 {
+            paths.insert(
+                format!("@pkg{i:03}/*"),
+                serde_json::json!([format!("./packages/pkg{i:03}/*")]),
+            );
+        }
+        paths.insert("@/*".into(), serde_json::json!(["./src/*"]));
+        paths.insert(
+            "@/components/special".into(),
+            serde_json::json!(["./vendor/special.ts"]),
+        );
+        paths.insert("@ui/*".into(), serde_json::json!(["./src/ui/*"]));
+
+        std::fs::write(
+            project.path().join("tsconfig.json"),
+            serde_json::to_string(&serde_json::json!({
+                "compilerOptions": { "paths": paths }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // `@/*` for `src/components` is shadowed by exact key `@/components/special`.
+        assert!(
+            detect_buyer_alias(project.path(), &project.path().join("src/components")).is_none()
+        );
+        // `@ui/*` is unshadowed and more specific than `@/*`.
+        assert_eq!(
+            detect_buyer_alias(project.path(), &project.path().join("src/ui/buttons")).as_deref(),
+            Some("@ui/buttons/")
+        );
+        // Arbitrary entry in the 200-entry map resolves cleanly.
+        assert_eq!(
+            detect_buyer_alias(
+                project.path(),
+                &project.path().join("packages/pkg142/widgets")
+            )
+            .as_deref(),
+            Some("@pkg142/widgets/")
         );
     }
 }

@@ -240,6 +240,67 @@ pub(super) fn validate_store_graph_compatibility(
     Ok(())
 }
 
+pub(super) fn build_materialized_baseline_index(
+    packages: &[InstallPackage],
+    materialized: &[MaterializedPackage],
+    store_v2: Option<&lpm_store::v2::Store>,
+) -> lpm_store::V2BaselineIndex {
+    let pkg_by_instance: HashMap<&lpm_common::PackageInstanceId, &InstallPackage> = packages
+        .iter()
+        .filter_map(|pkg| pkg.instance_id.as_ref().map(|id| (id, pkg)))
+        .collect();
+    let mut pkg_by_coords: HashMap<(&str, &str), &InstallPackage> =
+        HashMap::with_capacity(packages.len());
+    for pkg in packages {
+        let key = (pkg.name.as_str(), pkg.version.as_str());
+        pkg_by_coords
+            .entry(key)
+            .and_modify(|existing| {
+                if pkg.is_direct && !existing.is_direct {
+                    *existing = pkg;
+                }
+            })
+            .or_insert(pkg);
+    }
+    let mut ordered: Vec<(bool, String, String, PathBuf, PathBuf, String)> =
+        Vec::with_capacity(materialized.len());
+    for entry in materialized {
+        let matched_pkg = entry
+            .instance_id
+            .as_ref()
+            .and_then(|id| pkg_by_instance.get(id).copied())
+            .or_else(|| {
+                pkg_by_coords
+                    .get(&(entry.name.as_str(), entry.version.as_str()))
+                    .copied()
+            });
+        let is_direct = matched_pkg.is_some_and(|pkg| pkg.is_direct);
+        let integrity = matched_pkg
+            .and_then(|pkg| pkg.integrity.clone())
+            .unwrap_or_default();
+        let pristine_dir = store_v2
+            .filter(|_| !integrity.is_empty())
+            .and_then(|store_v2| store_v2.paths().object_dir(&integrity).ok())
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(|| entry.destination.clone());
+        ordered.push((
+            is_direct,
+            entry.name.clone(),
+            entry.version.clone(),
+            entry.destination.clone(),
+            pristine_dir,
+            integrity,
+        ));
+    }
+    ordered.sort_by_key(|(is_direct, ..)| !*is_direct);
+    lpm_store::V2BaselineIndex::from_materialized_coords(ordered.into_iter().map(
+        |(_, name, version, package_dir, pristine_dir, integrity)| {
+            (name, version, package_dir, pristine_dir, integrity)
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn refresh_links_after_patches(
     project_dir: &Path,
     packages: &[InstallPackage],
@@ -248,7 +309,17 @@ pub(super) fn refresh_links_after_patches(
     linker_mode: lpm_linker::LinkerMode,
     compatibility_bin_names: &[String],
     plan: Option<&lpm_linker::v2::LinkPlanV2>,
-) -> Result<usize, LpmError> {
+    applied_patches: &[patch_engine::AppliedPatch],
+) -> Result<Option<usize>, LpmError> {
+    let mutated_dirs: HashSet<&Path> = applied_patches
+        .iter()
+        .filter(|applied| applied.touched_anything())
+        .flat_map(|applied| applied.locations_patched.iter().map(PathBuf::as_path))
+        .collect();
+    if mutated_dirs.is_empty() {
+        return Ok(None);
+    }
+
     let prepared;
     let plan = if let Some(plan) = plan {
         plan
@@ -262,7 +333,7 @@ pub(super) fn refresh_links_after_patches(
         )?;
         &prepared
     };
-    lpm_linker::v2::refresh_links_after_package_mutation(project_dir, plan, store)
+    lpm_linker::v2::refresh_links_after_mutated_packages(project_dir, plan, store, &mutated_dirs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -686,14 +757,13 @@ pub(super) async fn run_link_and_finish(
     // path; the underlying clone is one HashMap and patches are rare,
     // so the cost is negligible.
     let current_patches = current_patches_for_link;
-    let baseline_index = if store_version.uses_virtual_store() {
-        Some(lpm_store::V2BaselineIndex::for_project(
-            project_dir,
+    let store_v2_for_offline = store_version.uses_virtual_store().then(|| {
+        lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
             lpm_root,
-        ))
-    } else {
-        None
-    };
+            store_version,
+            object_integrity_policy,
+        )
+    });
     let applied_patches = apply_patches_for_install(
         &current_patches,
         current_lockfile_patches,
@@ -701,31 +771,32 @@ pub(super) async fn run_link_and_finish(
         &store,
         project_dir,
         omitted_patch_targets,
-        baseline_index.as_ref(),
+        store_version.uses_virtual_store(),
+        lpm_root,
     )?;
 
-    let mut baseline_index = baseline_index;
-    if !applied_patches.is_empty() && store_version.uses_virtual_store() {
-        let store_v2 = lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
-            lpm_root,
-            store_version,
-            object_integrity_policy,
-        );
-        link_result.bin_linked = refresh_links_after_patches(
+    if !applied_patches.is_empty()
+        && let Some(store_v2) = store_v2_for_offline.as_ref()
+        && let Some(bin_linked) = refresh_links_after_patches(
             project_dir,
             &packages,
             &link_targets,
-            &store_v2,
+            store_v2,
             linker_mode,
             compatibility_bin_names,
             None,
-        )?;
-        // Refreshed links can replace the entries the index recorded.
-        baseline_index = Some(lpm_store::V2BaselineIndex::for_project(
-            project_dir,
-            lpm_root,
-        ));
+            &applied_patches,
+        )?
+    {
+        link_result.bin_linked = bin_linked;
     }
+    let baseline_index = store_version.uses_virtual_store().then(|| {
+        build_materialized_baseline_index(
+            &packages,
+            &link_result.materialized,
+            store_v2_for_offline.as_ref(),
+        )
+    });
 
     let policy = lpm_security::SecurityPolicy::from_package_json(&project_dir.join("package.json"));
     let script_policy_cfg =
@@ -1085,6 +1156,7 @@ pub(super) async fn run_link_and_finish(
         &offline_requested_capabilities,
         &offline_user_bound,
         &blocked_capture,
+        baseline_index.as_ref(),
         json_output,
     )?;
 

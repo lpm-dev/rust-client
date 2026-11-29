@@ -66,9 +66,25 @@ pub(super) fn json_value_to_config_string(value: &serde_json::Value) -> Option<S
     }
 }
 
+#[cfg(test)]
 pub(super) fn resolve_noninteractive_required_config(
     config: &serde_json::Value,
     values: &mut HashMap<String, String>,
+) -> Result<(), LpmError> {
+    resolve_noninteractive_required_config_inner(config, values, false)
+}
+
+pub(super) fn resolve_noninteractive_required_config_after_validation(
+    config: &serde_json::Value,
+    values: &mut HashMap<String, String>,
+) -> Result<(), LpmError> {
+    resolve_noninteractive_required_config_inner(config, values, true)
+}
+
+fn resolve_noninteractive_required_config_inner(
+    config: &serde_json::Value,
+    values: &mut HashMap<String, String>,
+    already_validated: bool,
 ) -> Result<(), LpmError> {
     let Some(schema) = config
         .get("configSchema")
@@ -76,6 +92,7 @@ pub(super) fn resolve_noninteractive_required_config(
     else {
         return Ok(());
     };
+    let mut inserted_any = false;
     for (key, field) in schema {
         if values.contains_key(key) {
             continue;
@@ -117,13 +134,17 @@ pub(super) fn resolve_noninteractive_required_config(
             && !required;
         if let Some(value) = resolved.filter(|value| !value.is_empty() || empty_selection) {
             values.insert(key.clone(), value);
+            inserted_any = true;
         } else if required {
             return Err(LpmError::Registry(format!(
                 "required configuration '{key}' has no default; provide it in the package spec as '?{key}=value'"
             )));
         }
     }
-    validate_declared_config_values(config, values)
+    if !already_validated || inserted_any {
+        validate_declared_config_values(config, values)?;
+    }
+    Ok(())
 }
 
 pub(super) fn validate_declared_config_values(
@@ -230,7 +251,7 @@ pub(super) fn filter_config_files(
 ) -> Result<Vec<(String, String)>, LpmError> {
     let provided_params: HashSet<&str> = config.keys().map(|k| k.as_str()).collect();
     let mut result = Vec::new();
-    let source_index = index_source_files(extract_dir)?;
+    let mut dir_cache = ScopedSourceIndex::new(extract_dir);
 
     for rule in files_rules {
         let src_pattern = rule.get("src").and_then(|v| v.as_str()).unwrap_or("");
@@ -280,7 +301,7 @@ pub(super) fn filter_config_files(
         // Expand src pattern to actual file paths
         validate_source_selector(src_pattern)?;
         let src_pattern = normalize_logical_path(src_pattern);
-        let expanded = expand_src_pattern(&source_index, &src_pattern);
+        let expanded = dir_cache.expand_pattern(&src_pattern)?;
 
         // Compute the base directory of the src pattern (strip trailing /** or /*)
         let pattern_base = src_pattern
@@ -316,6 +337,186 @@ pub(super) fn filter_config_files(
     Ok(result)
 }
 
+struct ScopedSourceIndex<'a> {
+    extract_dir: &'a Path,
+    dir_entries: HashMap<String, Option<Vec<(String, PathBuf)>>>,
+    subtree_files: HashMap<String, Vec<(PathBuf, String)>>,
+    full_index: Option<BTreeMap<String, PathBuf>>,
+}
+
+impl<'a> ScopedSourceIndex<'a> {
+    fn new(extract_dir: &'a Path) -> Self {
+        Self {
+            extract_dir,
+            dir_entries: HashMap::new(),
+            subtree_files: HashMap::new(),
+            full_index: None,
+        }
+    }
+
+    /// Resolve a normalized relative directory path inside `extract_dir` ensuring no
+    /// component along the path is a symlink and each component matches its exact on-disk name.
+    fn resolve_real_dir(&mut self, dir_rel: &str) -> Result<Option<PathBuf>, LpmError> {
+        let trimmed = dir_rel.trim_matches('/');
+        if trimmed.is_empty() || trimmed == "." {
+            return Ok(Some(self.extract_dir.to_path_buf()));
+        }
+        let mut current_path = self.extract_dir.to_path_buf();
+        let mut current_rel = String::new();
+        for segment in trimmed.split('/') {
+            if segment.is_empty() || segment == "." {
+                continue;
+            }
+            let next_path = current_path.join(segment);
+            let metadata = match std::fs::symlink_metadata(&next_path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(LpmError::Io(error)),
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Ok(None);
+            }
+            // On case-insensitive filesystems, verify the exact entry name exists in parent.
+            #[cfg(any(target_os = "macos", windows))]
+            {
+                let exact_match = std::fs::read_dir(&current_path)?
+                    .filter_map(Result::ok)
+                    .any(|entry| entry.file_name().to_str() == Some(segment));
+                if !exact_match {
+                    return Ok(None);
+                }
+            }
+            if !current_rel.is_empty() {
+                current_rel.push('/');
+            }
+            current_rel.push_str(segment);
+            current_path = next_path;
+        }
+        Ok(Some(current_path))
+    }
+
+    fn read_dir_regular_files(
+        &mut self,
+        dir_rel: &str,
+    ) -> Result<Option<&[(String, PathBuf)]>, LpmError> {
+        let normalized_dir = dir_rel.trim_matches('/');
+        let key = if normalized_dir == "." {
+            String::new()
+        } else {
+            normalized_dir.to_string()
+        };
+        if !self.dir_entries.contains_key(&key) {
+            let loaded = match self.resolve_real_dir(&key)? {
+                Some(abs_dir) => {
+                    let mut entries =
+                        std::fs::read_dir(&abs_dir)?.collect::<Result<Vec<_>, _>>()?;
+                    entries.sort_unstable_by_key(std::fs::DirEntry::file_name);
+                    let mut files = Vec::new();
+                    for entry in entries {
+                        let path = entry.path();
+                        let metadata = std::fs::symlink_metadata(&path)?;
+                        if metadata.file_type().is_symlink() || !metadata.is_file() {
+                            continue;
+                        }
+                        let file_name = entry.file_name().to_string_lossy().into_owned();
+                        files.push((file_name, path));
+                    }
+                    files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+                    Some(files)
+                }
+                None => None,
+            };
+            self.dir_entries.insert(key.clone(), loaded);
+        }
+        Ok(self.dir_entries.get(&key).and_then(Option::as_deref))
+    }
+
+    fn expand_pattern(&mut self, pattern: &str) -> Result<Vec<(PathBuf, String)>, LpmError> {
+        if !pattern.contains('*') {
+            let trimmed = pattern.trim_start_matches("./");
+            let (dir_part, file_part) = match trimmed.rfind('/') {
+                Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
+                None => ("", trimmed),
+            };
+            if file_part.is_empty() {
+                return Ok(Vec::new());
+            }
+            let Some(files) = self.read_dir_regular_files(dir_part)? else {
+                return Ok(Vec::new());
+            };
+            if let Ok(idx) = files.binary_search_by(|(name, _)| name.as_str().cmp(file_part)) {
+                let (_, abs_path) = &files[idx];
+                let logical = if dir_part.is_empty() {
+                    file_part.to_string()
+                } else {
+                    format!("{dir_part}/{file_part}")
+                };
+                return Ok(vec![(abs_path.clone(), logical)]);
+            }
+            return Ok(Vec::new());
+        }
+
+        if let Some(base) = pattern.strip_suffix("/**") {
+            let trimmed_base = base.trim_end_matches('/');
+            if !trimmed_base.contains('*') {
+                if !self.subtree_files.contains_key(trimmed_base) {
+                    let collected = match self.resolve_real_dir(trimmed_base)? {
+                        Some(abs_dir) => {
+                            let files = index_source_files_under(self.extract_dir, &abs_dir)?;
+                            files
+                                .into_iter()
+                                .map(|(logical, absolute)| (absolute, logical))
+                                .collect()
+                        }
+                        None => Vec::new(),
+                    };
+                    self.subtree_files
+                        .insert(trimmed_base.to_string(), collected);
+                }
+                return Ok(self
+                    .subtree_files
+                    .get(trimmed_base)
+                    .cloned()
+                    .unwrap_or_default());
+            }
+        } else {
+            let last_slash = pattern.rfind('/');
+            let (dir_part, file_part) = match last_slash {
+                Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
+                None => (".", pattern),
+            };
+            if file_part.contains('*') && !dir_part.contains('*') {
+                let dir_key = if dir_part == "." { "" } else { dir_part };
+                let Some(files) = self.read_dir_regular_files(dir_key)? else {
+                    return Ok(Vec::new());
+                };
+                let prefix = if dir_key.is_empty() {
+                    String::new()
+                } else {
+                    format!("{dir_key}/")
+                };
+                return Ok(files
+                    .iter()
+                    .filter(|(name, _)| glob_simple_match(file_part, name))
+                    .map(|(name, abs_path)| (abs_path.clone(), format!("{prefix}{name}")))
+                    .collect());
+            }
+        }
+
+        if self.full_index.is_none() {
+            self.full_index = Some(index_source_files_under(
+                self.extract_dir,
+                self.extract_dir,
+            )?);
+        }
+        let full = self.full_index.as_ref().expect("populated above");
+        Ok(expand_src_pattern(full, pattern)
+            .into_iter()
+            .map(|(path, logical)| (path.to_path_buf(), logical))
+            .collect())
+    }
+}
+
 fn normalize_logical_path(path: &str) -> String {
     path.replace('\\', "/")
 }
@@ -342,7 +543,10 @@ fn validate_source_selector(pattern: &str) -> Result<(), LpmError> {
     Ok(())
 }
 
-fn index_source_files(extract_dir: &Path) -> Result<BTreeMap<String, PathBuf>, LpmError> {
+fn index_source_files_under(
+    extract_dir: &Path,
+    start_dir: &Path,
+) -> Result<BTreeMap<String, PathBuf>, LpmError> {
     fn visit(
         extract_dir: &Path,
         dir: &Path,
@@ -369,7 +573,7 @@ fn index_source_files(extract_dir: &Path) -> Result<BTreeMap<String, PathBuf>, L
     }
 
     let mut files = BTreeMap::new();
-    visit(extract_dir, extract_dir, &mut files)?;
+    visit(extract_dir, start_dir, &mut files)?;
     Ok(files)
 }
 
@@ -1025,6 +1229,41 @@ mod tests {
                 out.len(),
                 1,
                 "missing param must include the file (all-by-default): {out:?}",
+            );
+        }
+
+        #[test]
+        fn scoped_filter_config_files_matches_exact_single_dir_glob_and_subtree_rules() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("src/ui")).unwrap();
+            std::fs::create_dir_all(dir.path().join("src/nested/deep")).unwrap();
+            std::fs::create_dir_all(dir.path().join("unrelated/sub")).unwrap();
+            std::fs::write(dir.path().join("src/index.ts"), "export {};").unwrap();
+            std::fs::write(dir.path().join("src/ui/a.tsx"), "export const A = 1;").unwrap();
+            std::fs::write(dir.path().join("src/ui/b.css"), ".b {}").unwrap();
+            std::fs::write(
+                dir.path().join("src/nested/deep/c.ts"),
+                "export const c = 1;",
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("unrelated/sub/ignored.ts"), "x").unwrap();
+
+            let rules = vec![
+                json!({"src": "src/index.ts", "dest": "index.ts"}),
+                json!({"src": "src/ui/*.tsx", "dest": "ui"}),
+                json!({"src": "src/nested/**", "dest": "nested"}),
+            ];
+            let out = filter_config_files(dir.path(), &rules, &HashMap::new()).unwrap();
+            assert_eq!(
+                out,
+                vec![
+                    ("src/index.ts".to_string(), "index.ts".to_string()),
+                    ("src/ui/a.tsx".to_string(), "ui/a.tsx".to_string()),
+                    (
+                        "src/nested/deep/c.ts".to_string(),
+                        "nested/deep/c.ts".to_string()
+                    ),
+                ]
             );
         }
     }

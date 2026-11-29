@@ -63,13 +63,98 @@ fn remove_from_manifest(doc: &mut Value, packages: &[String]) -> UninstallResult
     UninstallResult { removed, not_found }
 }
 
+#[derive(serde::Deserialize)]
+struct InstalledPackageManifest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    bin: Option<lpm_workspace::BinConfig>,
+}
+
+struct InstalledManifestCache {
+    node_modules: PathBuf,
+    entries: HashMap<String, Option<InstalledPackageManifest>>,
+}
+
+impl InstalledManifestCache {
+    fn new(project_dir: &Path) -> Self {
+        Self {
+            node_modules: project_dir.join("node_modules"),
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, package: &str) -> Option<&InstalledPackageManifest> {
+        if !self.entries.contains_key(package) {
+            let manifest = read_installed_package_manifest(&self.node_modules, package);
+            self.entries.insert(package.to_string(), manifest);
+        }
+        self.entries.get(package).and_then(Option::as_ref)
+    }
+
+    fn version(&mut self, package: &str) -> Option<String> {
+        self.get(package)
+            .and_then(|manifest| manifest.version.clone())
+    }
+
+    fn name(&mut self, package: &str) -> Option<String> {
+        self.get(package).and_then(|manifest| manifest.name.clone())
+    }
+}
+
+fn read_installed_package_manifest(
+    node_modules: &Path,
+    package: &str,
+) -> Option<InstalledPackageManifest> {
+    let manifest_path = node_modules.join(package).join("package.json");
+    let content =
+        lpm_common::read_text_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            .ok()?;
+    serde_json::from_str(lpm_common::strip_utf8_bom_str(&content)).ok()
+}
+
 pub(crate) fn cleanup_removed_packages(
     project_dir: &Path,
     removed: &[String],
     direct_versions: &HashMap<String, String>,
 ) -> Result<CleanupReport, LpmError> {
-    validate_cleanup_paths(project_dir, removed)?;
-    let pruned = prune_lockfile_to_current_manifest(project_dir, removed)?;
+    let lockfile = workspace_lockfile::read_project(project_dir).ok();
+    let mut manifest_cache = InstalledManifestCache::new(project_dir);
+    cleanup_removed_packages_with_state(
+        project_dir,
+        removed,
+        direct_versions,
+        None,
+        lockfile,
+        &mut manifest_cache,
+        true,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cleanup_removed_packages_with_state(
+    project_dir: &Path,
+    removed: &[String],
+    direct_versions: &HashMap<String, String>,
+    updated_manifest: Option<&Value>,
+    lockfile: Option<lpm_lockfile::Lockfile>,
+    manifest_cache: &mut InstalledManifestCache,
+    track_freed_bytes: bool,
+    validate_paths: bool,
+) -> Result<CleanupReport, LpmError> {
+    if validate_paths {
+        validate_cleanup_paths(project_dir, removed)?;
+    }
+    let pruned = prune_lockfile_with_state(
+        project_dir,
+        removed,
+        updated_manifest,
+        lockfile,
+        manifest_cache,
+    )?;
     let orphaned: Vec<PackageVersion> = pruned
         .removed_packages
         .into_iter()
@@ -91,29 +176,70 @@ pub(crate) fn cleanup_removed_packages(
             crate::editor_skills::remove_editor_skills(project_dir, &package.short());
         }
     }
-    let mut gone: Vec<&str> = Vec::with_capacity(removed.len());
+    let bin_directory =
+        crate::project_fs::open_directory(project_dir, Path::new("node_modules/.bin"))?;
+    let bin_dir = node_modules.join(".bin");
+    let node_modules_dir =
+        crate::project_fs::open_directory(project_dir, Path::new("node_modules"))?;
+    let mut scope_dirs: HashMap<&str, Option<cap_std::fs::Dir>> = HashMap::new();
+    let mut gone: Vec<&str> = Vec::with_capacity(removed.len() + orphaned.len());
     for name in removed {
         if pruned.retained_roots.contains(name) {
             continue;
         }
-        freed_bytes =
-            freed_bytes.saturating_add(cleanup_bin_shims_for_package(&node_modules, name)?);
-        freed_bytes = freed_bytes.saturating_add(remove_node_modules_entry(&node_modules, name)?);
+        if let Some(bin_directory) = bin_directory.as_ref() {
+            freed_bytes = freed_bytes.saturating_add(cleanup_bin_shims_for_package(
+                bin_directory,
+                &bin_dir,
+                &node_modules,
+                name,
+                manifest_cache,
+                track_freed_bytes,
+            )?);
+        }
+        freed_bytes = freed_bytes.saturating_add(remove_node_modules_entry_cached(
+            project_dir,
+            node_modules_dir.as_ref(),
+            &mut scope_dirs,
+            name,
+            track_freed_bytes,
+        )?);
         gone.push(name);
     }
     for package in &orphaned {
         if pruned.retained_roots.contains(&package.name)
-            || node_modules_package_version(project_dir, &package.name)
+            || manifest_cache
+                .get(&package.name)
+                .and_then(|manifest| manifest.version.as_deref())
                 .is_some_and(|version| version != package.version)
         {
             continue;
         }
-        freed_bytes = freed_bytes
-            .saturating_add(cleanup_bin_shims_for_package(&node_modules, &package.name)?);
-        freed_bytes =
-            freed_bytes.saturating_add(remove_node_modules_entry(&node_modules, &package.name)?);
+        if let Some(bin_directory) = bin_directory.as_ref() {
+            freed_bytes = freed_bytes.saturating_add(cleanup_bin_shims_for_package(
+                bin_directory,
+                &bin_dir,
+                &node_modules,
+                &package.name,
+                manifest_cache,
+                track_freed_bytes,
+            )?);
+        }
+        freed_bytes = freed_bytes.saturating_add(remove_node_modules_entry_cached(
+            project_dir,
+            node_modules_dir.as_ref(),
+            &mut scope_dirs,
+            &package.name,
+            track_freed_bytes,
+        )?);
         gone.push(&package.name);
     }
+    // Close cached directory handles before removing empty scope folders so
+    // Windows does not hold a handle open on a directory about to be unlinked.
+    drop(scope_dirs);
+    drop(node_modules_dir);
+    drop(bin_directory);
+
     for name in gone {
         release_sandbox_identity(project_dir, name);
     }
@@ -159,44 +285,44 @@ fn validate_uninstall_name(name: &str) -> Result<(), LpmError> {
         .map_err(|error| LpmError::InvalidPackageName(error.to_string()))
 }
 
-fn cleanup_bin_shims_for_package(node_modules: &Path, name: &str) -> Result<u64, LpmError> {
-    let Some(bin_directory) = crate::project_fs::open_directory(
-        node_modules.parent().unwrap_or(node_modules),
-        Path::new("node_modules/.bin"),
-    )?
-    else {
+fn cleanup_bin_shims_for_package(
+    bin_directory: &cap_std::fs::Dir,
+    bin_dir: &Path,
+    node_modules: &Path,
+    name: &str,
+    manifest_cache: &mut InstalledManifestCache,
+    track_freed_bytes: bool,
+) -> Result<u64, LpmError> {
+    let Some(manifest) = manifest_cache.get(name) else {
         return Ok(0);
     };
-    let package_dir = node_modules.join(name);
-    let manifest_path = package_dir.join("package.json");
-    let Ok(pkg_json) = lpm_workspace::read_package_json(&manifest_path) else {
-        return Ok(0);
-    };
-    let Some(bin_config) = pkg_json.bin.as_ref() else {
+    let Some(bin_config) = manifest.bin.as_ref() else {
         return Ok(0);
     };
 
-    let package_name = pkg_json.name.as_deref().unwrap_or(name);
-    let bin_dir = node_modules.join(".bin");
+    let package_name = manifest.name.as_deref().unwrap_or(name);
+    let package_dir = node_modules.join(name);
     let mut freed_bytes = 0u64;
     for (cmd_name, script_path) in bin_config.entries(package_name) {
-        let Some(shim_path) = safe_bin_shim_path(&bin_dir, &cmd_name) else {
+        let Some(shim_path) = safe_bin_shim_path(bin_dir, &cmd_name) else {
             continue;
         };
         let expected_target = package_dir.join(script_path);
         freed_bytes = freed_bytes.saturating_add(remove_owned_bin_shim(
-            &bin_directory,
+            bin_directory,
             &shim_path,
             &expected_target,
+            track_freed_bytes,
         )?);
 
         #[cfg(windows)]
         {
             let cmd_path = shim_path.with_extension("cmd");
             freed_bytes = freed_bytes.saturating_add(remove_owned_cmd_shim(
-                &bin_directory,
+                bin_directory,
                 &cmd_path,
                 &expected_target,
+                track_freed_bytes,
             )?);
         }
     }
@@ -220,6 +346,7 @@ fn remove_owned_bin_shim(
     directory: &cap_std::fs::Dir,
     shim_path: &Path,
     expected_target: &Path,
+    track_freed_bytes: bool,
 ) -> Result<u64, LpmError> {
     let Ok(metadata) = shim_path.symlink_metadata() else {
         return Ok(0);
@@ -252,7 +379,7 @@ fn remove_owned_bin_shim(
         return Ok(0);
     }
 
-    let freed_bytes = removable_path_size(shim_path, &metadata);
+    let freed_bytes = if track_freed_bytes { metadata.len() } else { 0 };
     directory.remove_file_or_symlink(shim_path.file_name().unwrap_or_default())?;
     Ok(freed_bytes)
 }
@@ -262,6 +389,7 @@ fn remove_owned_cmd_shim(
     directory: &cap_std::fs::Dir,
     shim_path: &Path,
     expected_target: &Path,
+    track_freed_bytes: bool,
 ) -> Result<u64, LpmError> {
     let Ok(metadata) = shim_path.symlink_metadata() else {
         return Ok(0);
@@ -297,7 +425,7 @@ fn remove_owned_cmd_shim(
     if actual_canonical != expected_canonical {
         return Ok(0);
     }
-    let freed_bytes = removable_path_size(shim_path, &metadata);
+    let freed_bytes = if track_freed_bytes { metadata.len() } else { 0 };
     directory.remove_file(shim_path.file_name().unwrap_or_default())?;
     Ok(freed_bytes)
 }
@@ -316,38 +444,38 @@ fn generated_cmd_shim_target(content: &str) -> Option<&str> {
     }
 }
 
-fn remove_node_modules_entry(node_modules: &Path, name: &str) -> Result<u64, LpmError> {
+fn remove_node_modules_entry_cached<'a>(
+    project_dir: &Path,
+    node_modules_dir: Option<&cap_std::fs::Dir>,
+    scope_dirs: &mut HashMap<&'a str, Option<cap_std::fs::Dir>>,
+    name: &'a str,
+    track_freed_bytes: bool,
+) -> Result<u64, LpmError> {
     validate_uninstall_name(name)?;
-    let relative_parent =
-        Path::new("node_modules").join(Path::new(name).parent().unwrap_or(Path::new("")));
-    let Some(directory) = crate::project_fs::open_directory(
-        node_modules.parent().unwrap_or(node_modules),
-        &relative_parent,
-    )?
-    else {
+    let Some(node_modules_dir) = node_modules_dir else {
         return Ok(0);
     };
-    let link = node_modules.join(name);
-    let Ok(metadata) = link.symlink_metadata() else {
-        return Ok(0);
+    let directory = if let Some(scope) = npm_scope_name(name) {
+        if !scope_dirs.contains_key(scope) {
+            let opened = crate::project_fs::open_directory(
+                project_dir,
+                &Path::new("node_modules").join(scope),
+            )?;
+            scope_dirs.insert(scope, opened);
+        }
+        match scope_dirs.get(scope).and_then(Option::as_ref) {
+            Some(directory) => directory,
+            None => return Ok(0),
+        }
+    } else {
+        node_modules_dir
     };
-    let freed_bytes = removable_path_size(&link, &metadata);
-
-    crate::project_fs::remove_entry(
-        &directory,
-        Path::new(name).file_name().map_or(Path::new(""), Path::new),
-    )?;
-    Ok(freed_bytes)
-}
-
-fn removable_path_size(path: &Path, metadata: &std::fs::Metadata) -> u64 {
-    if metadata.file_type().is_symlink() || metadata.is_file() {
-        return metadata.len();
-    }
-    if metadata.is_dir() {
-        return crate::commands::cache::dir_size(path).unwrap_or(0);
-    }
-    0
+    let entry_name = Path::new(name).file_name().map_or(Path::new(""), Path::new);
+    Ok(crate::project_fs::remove_entry_counting_bytes(
+        directory,
+        entry_name,
+        track_freed_bytes,
+    )?)
 }
 
 fn cleanup_empty_scope_dirs(
@@ -440,8 +568,7 @@ fn requested_range_for_locked_lookup(requested_spec: &str) -> Option<String> {
 }
 
 fn select_locked_package_for_requested_spec<'a>(
-    lockfile: &'a lpm_lockfile::Lockfile,
-    target: &str,
+    candidates: &[&'a lpm_lockfile::LockedPackage],
     requested_spec: &str,
 ) -> Option<&'a lpm_lockfile::LockedPackage> {
     let requested_range = requested_range_for_locked_lookup(requested_spec)
@@ -451,7 +578,7 @@ fn select_locked_package_for_requested_spec<'a>(
         None;
     let mut best_any: Option<(lpm_resolver::NpmVersion, &lpm_lockfile::LockedPackage)> = None;
 
-    for candidate in lockfile.packages.iter().filter(|pkg| pkg.name == target) {
+    for &candidate in candidates {
         if first_match.is_none() {
             first_match = Some(candidate);
         }
@@ -488,15 +615,19 @@ fn split_locked_dependency(entry: &str) -> Option<(&str, &str)> {
     (at > 0).then(|| (&entry[..at], &entry[at + 1..]))
 }
 
-fn locked_package_versions(project_dir: &Path, packages: &[String]) -> HashMap<String, String> {
+fn locked_package_versions_from_lockfile(
+    lockfile: Option<&lpm_lockfile::Lockfile>,
+    packages: &[String],
+    manifest_cache: &mut InstalledManifestCache,
+) -> HashMap<String, String> {
     let mut versions = HashMap::with_capacity(packages.len());
-    if let Ok(lockfile) = workspace_lockfile::read_project(project_dir) {
+    if let Some(lockfile) = lockfile {
         for name in packages {
             if let Some(root) = lockfile.root_resolutions.get(name) {
                 versions.insert(name.clone(), root.version.clone());
                 continue;
             }
-            if let Some(version) = node_modules_package_version(project_dir, name) {
+            if let Some(version) = manifest_cache.version(name) {
                 versions.insert(name.clone(), version);
                 continue;
             }
@@ -517,7 +648,7 @@ fn locked_package_versions(project_dir: &Path, packages: &[String]) -> HashMap<S
         if versions.contains_key(name) {
             continue;
         }
-        if let Some(version) = node_modules_package_version(project_dir, name) {
+        if let Some(version) = manifest_cache.version(name) {
             versions.insert(name.clone(), version);
         }
     }
@@ -525,10 +656,7 @@ fn locked_package_versions(project_dir: &Path, packages: &[String]) -> HashMap<S
     versions
 }
 
-fn node_modules_package_version(project_dir: &Path, package: &str) -> Option<String> {
-    node_modules_package_field(project_dir, package, "version")
-}
-
+#[cfg(test)]
 fn node_modules_package_field(project_dir: &Path, package: &str, field: &str) -> Option<String> {
     let manifest_path = project_dir
         .join("node_modules")
@@ -551,19 +679,41 @@ struct LockfilePruneReport {
     removed_skill_packages: HashSet<String>,
 }
 
+#[cfg(test)]
 fn prune_lockfile_to_current_manifest(
     project_dir: &Path,
     removed: &[String],
 ) -> Result<LockfilePruneReport, LpmError> {
-    let manifest_path = project_dir.join("package.json");
-    let manifest_content =
-        lpm_common::read_text_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)?;
-    let manifest: Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&manifest_content))
-        .map_err(|e| LpmError::Registry(e.to_string()))?;
-    let direct_specs = collect_manifest_dependency_specs(&manifest);
+    let lockfile = workspace_lockfile::read_project(project_dir).ok();
+    let mut manifest_cache = InstalledManifestCache::new(project_dir);
+    prune_lockfile_with_state(project_dir, removed, None, lockfile, &mut manifest_cache)
+}
+
+fn prune_lockfile_with_state(
+    project_dir: &Path,
+    removed: &[String],
+    updated_manifest: Option<&Value>,
+    lockfile: Option<lpm_lockfile::Lockfile>,
+    manifest_cache: &mut InstalledManifestCache,
+) -> Result<LockfilePruneReport, LpmError> {
+    let loaded_manifest;
+    let manifest = match updated_manifest {
+        Some(manifest) => manifest,
+        None => {
+            let manifest_path = project_dir.join("package.json");
+            let manifest_content = lpm_common::read_text_file_capped(
+                &manifest_path,
+                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            )?;
+            loaded_manifest =
+                serde_json::from_str(lpm_common::strip_utf8_bom_str(&manifest_content))
+                    .map_err(|e| LpmError::Registry(e.to_string()))?;
+            &loaded_manifest
+        }
+    };
+    let direct_specs = collect_manifest_dependency_specs(manifest);
     let mut retained_roots = direct_specs.keys().cloned().collect::<HashSet<_>>();
 
-    let lockfile = workspace_lockfile::read_project(project_dir).ok();
     let retained_skill_packages = direct_specs
         .iter()
         .map(|(name, spec)| {
@@ -576,7 +726,7 @@ fn prune_lockfile_to_current_manifest(
                                 .as_ref()
                                 .and_then(|lockfile| lockfile.root_aliases.get(name))
                                 .cloned()
-                                .or_else(|| node_modules_package_field(project_dir, name, "name"))
+                                .or_else(|| manifest_cache.name(name))
                         })
                         .flatten()
                 })
@@ -590,7 +740,7 @@ fn prune_lockfile_to_current_manifest(
                 .as_ref()
                 .and_then(|lockfile| lockfile.root_aliases.get(name))
                 .cloned()
-                .or_else(|| node_modules_package_field(project_dir, name, "name"))
+                .or_else(|| manifest_cache.name(name))
                 .unwrap_or_else(|| name.clone())
         })
         .filter(|name| name.starts_with("@lpm.dev/") && !retained_skill_packages.contains(name))
@@ -602,7 +752,7 @@ fn prune_lockfile_to_current_manifest(
             ..LockfilePruneReport::default()
         });
     };
-    reconcile_importer_dependencies(&mut lockfile, &manifest);
+    reconcile_importer_dependencies(&mut lockfile, manifest);
 
     if direct_specs.is_empty() {
         let removed_packages = lockfile
@@ -633,7 +783,7 @@ fn prune_lockfile_to_current_manifest(
             exact_reachable_instances(
                 &lockfile,
                 &direct_specs,
-                &collect_manifest_section(&manifest, "optionalDependencies"),
+                &collect_manifest_section(manifest, "optionalDependencies"),
             )
             .ok_or_else(|| {
                 LpmError::Registry(
@@ -645,42 +795,33 @@ fn prune_lockfile_to_current_manifest(
     } else {
         None
     };
-    let reachable_artifacts = if exact_schema {
+    let legacy_keep_mask = if exact_schema {
         None
     } else {
-        Some(legacy_reachable_artifacts(&lockfile, &direct_specs))
+        Some(legacy_reachable_mask(&lockfile, &direct_specs))
     };
 
-    let removed_packages = lockfile
-        .packages
-        .iter()
-        .filter(|package| {
-            if let Some(reachable) = reachable_instances.as_ref() {
-                package
-                    .instance_id
-                    .is_none_or(|instance_id| !reachable.contains(&instance_id))
-            } else {
-                reachable_artifacts.as_ref().is_none_or(|reachable| {
-                    !reachable.contains(&(package.name.clone(), package.version.clone()))
-                })
-            }
-        })
-        .map(|pkg| PackageVersion {
-            name: pkg.name.clone(),
-            version: pkg.version.clone(),
-        })
-        .collect();
-
+    let mut removed_packages = Vec::new();
+    let mut keep_index = 0usize;
     lockfile.packages.retain(|package| {
-        if let Some(reachable) = reachable_instances.as_ref() {
+        let index = keep_index;
+        keep_index += 1;
+        let keep = if let Some(reachable) = reachable_instances.as_ref() {
             package
                 .instance_id
                 .is_some_and(|instance_id| reachable.contains(&instance_id))
         } else {
-            reachable_artifacts.as_ref().is_some_and(|reachable| {
-                reachable.contains(&(package.name.clone(), package.version.clone()))
-            })
+            legacy_keep_mask
+                .as_ref()
+                .is_some_and(|mask| mask.get(index).copied().unwrap_or(false))
+        };
+        if !keep {
+            removed_packages.push(PackageVersion {
+                name: package.name.clone(),
+                version: package.version.clone(),
+            });
         }
+        keep
     });
     lockfile
         .root_aliases
@@ -751,31 +892,41 @@ fn exact_reachable_instances(
     Some(reachable)
 }
 
-fn legacy_reachable_artifacts(
+fn legacy_reachable_mask(
     lockfile: &lpm_lockfile::Lockfile,
     direct_specs: &HashMap<String, String>,
-) -> HashSet<(String, String)> {
-    let package_index = lockfile
-        .packages
-        .iter()
-        .map(|package| ((package.name.clone(), package.version.clone()), package))
-        .collect::<HashMap<_, _>>();
-    let mut queue = std::collections::VecDeque::new();
+) -> Vec<bool> {
+    let package_count = lockfile.packages.len();
+    let mut package_index: HashMap<(&str, &str), &lpm_lockfile::LockedPackage> =
+        HashMap::with_capacity(package_count);
+    let mut by_name: HashMap<&str, Vec<&lpm_lockfile::LockedPackage>> =
+        HashMap::with_capacity(package_count);
+    for package in &lockfile.packages {
+        package_index.insert((package.name.as_str(), package.version.as_str()), package);
+        by_name
+            .entry(package.name.as_str())
+            .or_default()
+            .push(package);
+    }
+
+    let mut queue: std::collections::VecDeque<(&str, &str)> =
+        std::collections::VecDeque::with_capacity(direct_specs.len());
     for (local, requested_spec) in direct_specs {
         let target = lockfile
             .root_aliases
             .get(local)
             .map_or(local.as_str(), String::as_str);
-        if let Some(candidate) =
-            select_locked_package_for_requested_spec(lockfile, target, requested_spec)
+        if let Some(candidates) = by_name.get(target)
+            && let Some(candidate) =
+                select_locked_package_for_requested_spec(candidates, requested_spec)
         {
-            queue.push_back((candidate.name.clone(), candidate.version.clone()));
+            queue.push_back((candidate.name.as_str(), candidate.version.as_str()));
         }
     }
 
-    let mut reachable = HashSet::new();
+    let mut reachable: HashSet<(&str, &str)> = HashSet::with_capacity(package_count);
     while let Some(next) = queue.pop_front() {
-        if !reachable.insert(next.clone()) {
+        if !reachable.insert(next) {
             continue;
         }
         let Some(package) = package_index.get(&next) else {
@@ -790,13 +941,18 @@ fn legacy_reachable_artifacts(
                 .iter()
                 .find(|pair| pair[0] == local_name)
                 .map_or(local_name, |pair| pair[1].as_str());
-            let key = (target.to_string(), version.to_string());
+            let key = (target, version);
             if package_index.contains_key(&key) {
                 queue.push_back(key);
             }
         }
     }
-    reachable
+
+    lockfile
+        .packages
+        .iter()
+        .map(|package| reachable.contains(&(package.name.as_str(), package.version.as_str())))
+        .collect()
 }
 
 /// per-manifest uninstall helper.
@@ -809,7 +965,7 @@ fn uninstall_from_manifest(
     pkg_json_path: &Path,
     packages: &[String],
     _json_output: bool,
-) -> Result<UninstallResult, LpmError> {
+) -> Result<(UninstallResult, Option<Value>), LpmError> {
     let content = match lpm_common::read_text_file_capped(
         pkg_json_path,
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
@@ -828,17 +984,17 @@ fn uninstall_from_manifest(
 
     let result = remove_from_manifest(&mut doc, packages);
     if result.removed.is_empty() {
-        return Ok(result);
+        return Ok((result, None));
     }
 
     let updated =
         serde_json::to_string_pretty(&doc).map_err(|e| LpmError::Registry(e.to_string()))?;
     lpm_common::write_file_atomic(pkg_json_path, format!("{updated}\n"))?;
-    Ok(result)
+    Ok((result, Some(doc)))
 }
 
 /// Legacy single-project uninstall — thin wrapper around
-/// [`uninstall_from_manifest`] + [`cleanup_removed_packages`]. Production
+/// [`uninstall_from_manifest`] + [`cleanup_removed_packages_with_state`]. Production
 /// callers go through [`run`] which uses the per-target helpers directly.
 /// Kept as a stable internal helper that the existing pre-existing test
 /// suite exercises end-to-end.
@@ -849,10 +1005,25 @@ fn uninstall_from_project(
     json_output: bool,
 ) -> Result<UninstallResult, LpmError> {
     let pkg_json_path = project_dir.join("package.json");
-    let result = uninstall_from_manifest(&pkg_json_path, packages, json_output)?;
+    let (result, updated_doc) = uninstall_from_manifest(&pkg_json_path, packages, json_output)?;
     if !result.removed.is_empty() {
-        let direct_versions = locked_package_versions(project_dir, &result.removed);
-        cleanup_removed_packages(project_dir, &result.removed, &direct_versions)?;
+        let lockfile = workspace_lockfile::read_project(project_dir).ok();
+        let mut manifest_cache = InstalledManifestCache::new(project_dir);
+        let direct_versions = locked_package_versions_from_lockfile(
+            lockfile.as_ref(),
+            &result.removed,
+            &mut manifest_cache,
+        );
+        cleanup_removed_packages_with_state(
+            project_dir,
+            &result.removed,
+            &direct_versions,
+            updated_doc.as_ref(),
+            lockfile,
+            &mut manifest_cache,
+            !json_output,
+            true,
+        )?;
     }
     Ok(result)
 }
@@ -870,14 +1041,29 @@ fn uninstall_selected_targets(
     let mut freed_bytes = 0u64;
 
     for manifest_path in member_manifests {
-        let per_member = uninstall_from_manifest(manifest_path, packages, json_output)?;
+        let (per_member, updated_doc) =
+            uninstall_from_manifest(manifest_path, packages, json_output)?;
 
         if !per_member.removed.is_empty() {
             let member_dir = crate::commands::install_targets::install_root_for(manifest_path);
-            let per_member_versions = locked_package_versions(member_dir, &per_member.removed);
+            let lockfile = workspace_lockfile::read_project(member_dir).ok();
+            let mut manifest_cache = InstalledManifestCache::new(member_dir);
+            let per_member_versions = locked_package_versions_from_lockfile(
+                lockfile.as_ref(),
+                &per_member.removed,
+                &mut manifest_cache,
+            );
             removed_versions.extend(per_member_versions.clone());
-            let cleanup =
-                cleanup_removed_packages(member_dir, &per_member.removed, &per_member_versions)?;
+            let cleanup = cleanup_removed_packages_with_state(
+                member_dir,
+                &per_member.removed,
+                &per_member_versions,
+                updated_doc.as_ref(),
+                lockfile,
+                &mut manifest_cache,
+                !json_output,
+                false,
+            )?;
             orphaned.extend(cleanup.orphaned);
             cleaned_empty_dirs += cleanup.cleaned_empty_dirs;
             freed_bytes = freed_bytes.saturating_add(cleanup.freed_bytes);
@@ -1328,7 +1514,8 @@ mod tests {
 
         let directory =
             cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
-        remove_owned_cmd_shim(&directory, &shim, &target).unwrap();
+        let freed = remove_owned_cmd_shim(&directory, &shim, &target, true).unwrap();
+        assert!(freed > 0);
 
         assert!(
             shim.symlink_metadata().is_err(),
@@ -1402,7 +1589,10 @@ mod tests {
         let directory =
             cap_std::fs::Dir::open_ambient_dir(&bin, cap_std::ambient_authority()).unwrap();
         for path in [&shim, &other] {
-            remove_owned_cmd_shim(&directory, path, &target).unwrap();
+            assert_eq!(
+                remove_owned_cmd_shim(&directory, path, &target, false).unwrap(),
+                0
+            );
         }
 
         assert!(shim.symlink_metadata().is_err());
@@ -1431,7 +1621,10 @@ mod tests {
 
         let directory =
             cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
-        remove_owned_cmd_shim(&directory, &shim, &expected_target).unwrap();
+        assert_eq!(
+            remove_owned_cmd_shim(&directory, &shim, &expected_target, true).unwrap(),
+            0
+        );
 
         assert!(
             shim.is_file(),
@@ -2489,5 +2682,63 @@ mod tests {
         let projection = union.project_importer("packages/foo").unwrap();
         assert!(projection.packages.is_empty());
         assert!(projection.importers["."].dependencies.is_empty());
+    }
+
+    #[test]
+    fn legacy_reachable_mask_indexes_aliases_multiple_versions_and_unparsable_versions() {
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.metadata.lockfile_version =
+            lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES - 1;
+        lockfile
+            .root_aliases
+            .insert("lodash-alias".to_string(), "lodash".to_string());
+        lockfile.packages = vec![
+            lpm_lockfile::LockedPackage {
+                name: "lodash".to_string(),
+                version: "4.17.20".to_string(),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                name: "lodash".to_string(),
+                version: "4.17.21".to_string(),
+                dependencies: vec!["helper-alias@1.0.0".to_string()],
+                alias_dependencies: vec![["helper-alias".to_string(), "real-helper".to_string()]],
+                peers: vec!["peer-dep@2.0.0".to_string()],
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                name: "lodash".to_string(),
+                version: "5.0.0".to_string(),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                name: "real-helper".to_string(),
+                version: "1.0.0".to_string(),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                name: "peer-dep".to_string(),
+                version: "2.0.0".to_string(),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                name: "custom-nonsemver".to_string(),
+                version: "git-abc123".to_string(),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                name: "orphan".to_string(),
+                version: "0.1.0".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let direct_specs = HashMap::from([
+            ("lodash-alias".to_string(), "npm:lodash@^4.17.0".to_string()),
+            ("custom-nonsemver".to_string(), "^1.0.0".to_string()),
+        ]);
+
+        let mask = legacy_reachable_mask(&lockfile, &direct_specs);
+        assert_eq!(mask, vec![false, true, false, true, true, true, false]);
     }
 }

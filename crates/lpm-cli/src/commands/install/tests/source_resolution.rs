@@ -3903,3 +3903,184 @@ async fn pre_resolve_passes_through_supported_specifier_variants() {
     assert!(install_pkgs.is_empty(), "no tarball deps to extract");
     assert_eq!(deps.len(), 4, "all 4 supported deps must remain in the map");
 }
+
+#[tokio::test]
+async fn pre_resolve_tarball_url_extracts_directly_into_v2_store_without_populating_v1_cas() {
+    use lpm_common::integrity::{HashAlgorithm, Integrity};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let body = build_test_tarball();
+    let expected_sri = Integrity::from_bytes(HashAlgorithm::Sha512, &body).to_string();
+
+    Mock::given(method("GET"))
+        .and(path("/direct-v2.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let url = format!("{}/direct-v2.tgz", server.uri());
+
+    let store_root = tempfile::tempdir().unwrap();
+    let store = PackageStore::at(store_root.path());
+    let store_v2 = lpm_store::v2::Store::at(store_root.path().join("v2"));
+    let client = Arc::new(RegistryClient::new());
+
+    let mut deps = HashMap::from([
+        ("alpha".to_string(), url.clone()),
+        ("beta".to_string(), url.clone()),
+    ]);
+    let result = pre_resolve_non_registry_deps_with_optional_registry_roots(
+        &client,
+        &store,
+        Some(&store_v2),
+        store_root.path(),
+        &mut deps,
+        true,
+        false,
+        &[],
+        &HashSet::new(),
+        &HashSet::new(),
+        true,
+        None,
+    )
+    .await
+    .expect("pre_resolve with v2 store must succeed");
+
+    assert_eq!(result.install_pkgs.len(), 2);
+    assert!(
+        store_v2
+            .reusable_object_dir(&expected_sri)
+            .unwrap()
+            .is_some(),
+        "tarball must be extracted directly into the v2 store"
+    );
+    assert!(
+        !store.has_tarball(&expected_sri),
+        "v1 CAS must not be populated when v2 store is active"
+    );
+    for pkg in &result.install_pkgs {
+        assert!(
+            result
+                .fresh_non_registry_materialized
+                .contains(&install_pkg_key(pkg))
+        );
+    }
+}
+
+#[tokio::test]
+async fn pre_resolve_github_coalesces_duplicate_refs_and_commits_into_single_fetch() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const COMMIT: &str = "779219540f66cecaa159da32b3b8936697ba10a7";
+    let api_server = MockServer::start().await;
+    let codeload_server = MockServer::start().await;
+    let archive = build_test_tarball();
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/shared/commits/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "sha": COMMIT,
+        })))
+        .expect(1)
+        .mount(&api_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/acme/shared/tar.gz/{COMMIT}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+        .expect(1)
+        .mount(&codeload_server)
+        .await;
+
+    let _env = crate::test_env::ScopedEnv::set([
+        (
+            "LPM_GITHUB_API_BASE_URL",
+            format!("{}/", api_server.uri()).into(),
+        ),
+        (
+            "LPM_GITHUB_CODELOAD_BASE_URL",
+            format!("{}/", codeload_server.uri()).into(),
+        ),
+    ]);
+
+    let store_root = tempfile::tempdir().unwrap();
+    let store = PackageStore::at(store_root.path());
+    let store_v2 = lpm_store::v2::Store::at(store_root.path().join("v2"));
+    let client = Arc::new(RegistryClient::new());
+
+    let mut deps = HashMap::from([
+        ("first".to_string(), "github:acme/shared#main".to_string()),
+        ("second".to_string(), format!("github:acme/shared#{COMMIT}")),
+        ("third".to_string(), "github:acme/shared#main".to_string()),
+    ]);
+    let result = pre_resolve_non_registry_deps_with_optional_registry_roots(
+        &client,
+        &store,
+        Some(&store_v2),
+        store_root.path(),
+        &mut deps,
+        true,
+        false,
+        &[],
+        &HashSet::new(),
+        &HashSet::new(),
+        true,
+        None,
+    )
+    .await
+    .expect("coalesced GitHub pre_resolve must succeed");
+
+    assert_eq!(result.install_pkgs.len(), 3);
+    assert_eq!(
+        result
+            .install_pkgs
+            .iter()
+            .filter_map(|pkg| pkg.root_link_names.as_deref())
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec!["first", "second", "third"]
+    );
+}
+
+#[tokio::test]
+async fn pre_resolve_local_tarball_streams_into_v2_store_and_reuses_cached_object() {
+    let project = tempfile::tempdir().unwrap();
+    let archive_path = project.path().join("local.tgz");
+    let body = build_test_tarball();
+    std::fs::write(&archive_path, &body).unwrap();
+
+    let store_root = tempfile::tempdir().unwrap();
+    let store = PackageStore::at(store_root.path());
+    let store_v2 = lpm_store::v2::Store::at(store_root.path().join("v2"));
+    let client = Arc::new(RegistryClient::new());
+
+    for _ in 0..2 {
+        let mut deps = HashMap::from([("local-pkg".to_string(), "file:./local.tgz".to_string())]);
+        let result = pre_resolve_non_registry_deps_with_optional_registry_roots(
+            &client,
+            &store,
+            Some(&store_v2),
+            project.path(),
+            &mut deps,
+            true,
+            false,
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+            true,
+            None,
+        )
+        .await
+        .expect("streaming local tarball pre_resolve must succeed");
+        assert_eq!(result.install_pkgs.len(), 1);
+        let integrity = result.install_pkgs[0]
+            .integrity
+            .as_deref()
+            .expect("local tarball must carry sha256 integrity");
+        assert!(integrity.starts_with("sha256-"));
+        assert!(store_v2.reusable_object_dir(integrity).unwrap().is_some());
+    }
+}

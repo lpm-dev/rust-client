@@ -831,10 +831,18 @@ fn import_path_for(
             let droppable = TYPESCRIPT_SOURCE_EXTENSIONS.contains(&resolved_extension)
                 && behind_alias
                 && !dest_files.contains(stem)
-                && lookup_extensions().all(|extension| {
-                    extension == resolved_extension
-                        || !dest_files.contains(format!("{stem}{extension}").as_str())
-                });
+                && {
+                    let mut candidate = String::with_capacity(stem.len() + 6);
+                    lookup_extensions().all(|extension| {
+                        if extension == resolved_extension {
+                            return true;
+                        }
+                        candidate.clear();
+                        candidate.push_str(stem);
+                        candidate.push_str(extension);
+                        !dest_files.contains(candidate.as_str())
+                    })
+                };
             if !droppable {
                 return resolved.to_owned();
             }

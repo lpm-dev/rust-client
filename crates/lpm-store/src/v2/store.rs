@@ -128,6 +128,11 @@ fn file_takes_pipelined_decoder(reader: &std::io::BufReader<std::fs::File>) -> b
 enum TarballInput<'a> {
     Bytes(&'a [u8]),
     File(std::io::BufReader<std::fs::File>),
+    LocalFile {
+        reader: &'a mut (dyn StreamingIntegrityReader + Send),
+        expected_integrity: Option<&'a str>,
+        use_hybrid_buffered: bool,
+    },
     Streaming {
         reader: &'a mut dyn StreamingIntegrityReader,
         expected_integrity: Option<&'a str>,
@@ -1249,22 +1254,104 @@ impl Store {
         self.extract_object_with_timings_and_policy(sri, tarball_data, self.object_integrity_policy)
     }
 
-    /// Extract a verified tarball file without materializing its compressed
-    /// bytes in memory.
+    /// Extract a tarball file while verifying its integrity in a single pass
+    /// without materializing the compressed bytes in memory.
     pub fn extract_object_from_file(
         &self,
         tarball_path: &Path,
         expected_integrity: &str,
     ) -> Result<(PathBuf, StageTimings), LpmError> {
-        let expected = Integrity::parse(expected_integrity)?;
-        expected.verify_file(tarball_path)?;
-        let file = std::fs::File::open(tarball_path).map_err(LpmError::Io)?;
-        self.extract_object_from_input_with_policy(
+        let (file, _) =
+            lpm_common::open_regular_file_nonblocking(tarball_path).map_err(LpmError::Io)?;
+        self.extract_object_from_file_handle(file, expected_integrity, None)
+    }
+
+    /// Extract a tarball from an already-open regular file while verifying
+    /// `expected_integrity` over the exact bytes read into extraction (or on a
+    /// store hit, verifying the open file handle in a single streaming pass).
+    pub fn extract_object_from_file_handle(
+        &self,
+        mut file: std::fs::File,
+        expected_integrity: &str,
+        max_compressed_size: Option<u64>,
+    ) -> Result<(PathBuf, StageTimings), LpmError> {
+        use std::io::Seek as _;
+
+        let metadata = file.metadata().map_err(LpmError::Io)?;
+        if !metadata.is_file() {
+            return Err(LpmError::Store(
+                "tarball input must be a regular file".into(),
+            ));
+        }
+        if let Some(limit) = max_compressed_size
+            && metadata.len() > limit
+        {
+            return Err(LpmError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "file is {} bytes; exceeds local-tarball ceiling of {limit} bytes",
+                    metadata.len(),
+                ),
+            )));
+        }
+        file.rewind().map_err(LpmError::Io)?;
+
+        // Validate expected integrity format up front before creating any staging directory.
+        let _expected = Integrity::parse(expected_integrity)?;
+        let object_dir = self.paths.object_dir(expected_integrity)?;
+        let size_limit = max_compressed_size.unwrap_or(u64::MAX);
+
+        if let Some(object) = self.reusable_object_for_extraction(
+            &object_dir,
             expected_integrity,
-            TarballInput::File(std::io::BufReader::new(file)),
             self.object_integrity_policy,
+        )? {
+            let size_limited = SizeLimitedReader::new(std::io::BufReader::new(file), size_limit);
+            let mut hashing_reader =
+                HashingReader::for_expected_integrity(size_limited, Some(expected_integrity))?;
+            std::io::copy(&mut hashing_reader, &mut std::io::sink()).map_err(LpmError::Io)?;
+            Self::verify_streamed_integrity(Some(expected_integrity), &hashing_reader)?;
+            return Ok((object.path, StageTimings::default()));
+        }
+
+        let use_hybrid_buffered = lpm_extractor::file_fits_buffered_extraction(&file);
+        let tmp_dir = self.create_object_staging_dir(&object_dir)?;
+        let _cleanup = RemoveStagingOnDrop(tmp_dir.clone());
+        let size_limited = SizeLimitedReader::new(std::io::BufReader::new(file), size_limit);
+        let mut hashing_reader =
+            HashingReader::for_expected_integrity(size_limited, Some(expected_integrity))?;
+        let tarball_input = TarballInput::LocalFile {
+            reader: &mut hashing_reader,
+            expected_integrity: Some(expected_integrity),
+            use_hybrid_buffered,
+        };
+        let (streamed_integrities, prepared_cas, timings, _) = self.extract_input_into_staging(
+            tarball_input,
+            &tmp_dir,
+            Some((&object_dir, expected_integrity)),
+        )?;
+        self.publish_staged_object(
+            &tmp_dir,
+            object_dir,
+            expected_integrity,
+            self.object_integrity_policy,
+            streamed_integrities,
+            prepared_cas,
+            timings,
         )
         .map(|(object, timings)| (object.path, timings))
+    }
+
+    /// Extract a tarball from an already-open regular file whose integrity was
+    /// computed by the caller on the same file descriptor, re-verifying the
+    /// extracted bytes inline so concurrent in-place writes cannot poison the store.
+    pub fn extract_object_from_verified_file(
+        &self,
+        file: std::fs::File,
+        verified_sri: &str,
+        max_compressed_size: Option<u64>,
+    ) -> Result<(PathBuf, StageTimings), LpmError> {
+        self.extract_object_from_file_handle(file, verified_sri, max_compressed_size)
     }
 
     /// Extract a downloaded file-backed tarball and return the fresh object
@@ -1592,6 +1679,23 @@ impl Store {
                 TarballInput::File(reader) => {
                     lpm_extractor::extract_tarball_from_reader_hybrid_digests(reader, tmp_dir)
                 }
+                TarballInput::LocalFile {
+                    reader,
+                    use_hybrid_buffered: true,
+                    ..
+                } => lpm_extractor::extract_tarball_from_reader_hybrid_digests(
+                    &mut **reader,
+                    tmp_dir,
+                ),
+                TarballInput::LocalFile {
+                    reader,
+                    use_hybrid_buffered: false,
+                    ..
+                } => lpm_extractor::extract_tarball_from_reader_pipelined_digests(
+                    &mut **reader,
+                    tmp_dir,
+                    || {},
+                ),
                 TarballInput::Streaming { reader, .. } => {
                     lpm_extractor::extract_tarball_from_reader_streaming_digests(
                         &mut **reader,
@@ -1634,6 +1738,27 @@ impl Store {
                         inspect_entry,
                     )
                 }
+                TarballInput::LocalFile {
+                    reader,
+                    use_hybrid_buffered: true,
+                    ..
+                } => lpm_extractor::extract_tarball_from_reader_hybrid_with_entry_digests(
+                    &mut **reader,
+                    tmp_dir,
+                    buffer_predicate,
+                    inspect_entry,
+                ),
+                TarballInput::LocalFile {
+                    reader,
+                    use_hybrid_buffered: false,
+                    ..
+                } => lpm_extractor::extract_tarball_from_reader_pipelined_with_entry_digests(
+                    &mut **reader,
+                    tmp_dir,
+                    buffer_predicate,
+                    inspect_entry,
+                    || {},
+                ),
                 TarballInput::Streaming { reader, .. } => {
                     lpm_extractor::extract_tarball_from_reader_streaming_with_entry_digests(
                         &mut **reader,
@@ -1655,9 +1780,37 @@ impl Store {
                 ),
             }
         };
-        let extracted_files = extract_result?;
+        let extracted_files = match extract_result {
+            Ok(files) => files,
+            Err(extract_err) => {
+                // Only drain bounded local files to distinguish tampered archives from
+                // gzip/tar decode failures. Never drain network/pipelined streams whose
+                // `cancel_input` injects `Interrupted` + EOF and would misreport disk-full,
+                // size-cap, or unsafe-path errors as `IntegrityMismatch`.
+                if let TarballInput::LocalFile {
+                    reader,
+                    expected_integrity: Some(expected),
+                    ..
+                } = &mut tarball_input
+                    && std::io::copy(&mut **reader, &mut std::io::sink()).is_ok()
+                {
+                    Self::verify_streamed_integrity(Some(*expected), &**reader)?;
+                }
+                return Err(extract_err);
+            }
+        };
 
         let computed_sri = match &mut tarball_input {
+            TarballInput::LocalFile {
+                reader,
+                expected_integrity,
+                ..
+            } => {
+                std::io::copy(&mut **reader, &mut std::io::sink()).map_err(LpmError::Io)?;
+                let sha512 = reader.canonical_sha512_sri();
+                Self::verify_streamed_integrity(*expected_integrity, &**reader)?;
+                Some(sha512)
+            }
             TarballInput::Streaming {
                 reader,
                 expected_integrity,

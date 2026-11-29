@@ -8,6 +8,14 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use super::{InstallOmitPolicy, InstallPackage, LpmError, PeerWarning, install_pkg_key};
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct IncrementalDeltaKey {
+    pub(super) route: lpm_registry::WorkspaceResolutionKey,
+    pub(super) auto_install_peers: bool,
+    pub(super) deps: Vec<(String, String)>,
+    pub(super) optional_roots: Vec<String>,
+}
+
 pub(super) struct WorkspaceResolutionCoordinator {
     resolution_permits: Arc<Semaphore>,
     reserved_root_permit: std::sync::Mutex<Option<OwnedSemaphorePermit>>,
@@ -17,6 +25,11 @@ pub(super) struct WorkspaceResolutionCoordinator {
     fetch_overlap_hub: OnceLock<Arc<super::fetch_overlap::WorkspaceFetchOverlapHub>>,
     resolver_fact_cache: lpm_resolver::SharedCache,
     resolver_metadata_concurrency: OnceLock<lpm_resolver::SharedMetadataConcurrency>,
+    delta_resolve_flight: super::workspace_materialization::SingleFlight<
+        IncrementalDeltaKey,
+        Arc<lpm_resolver::ResolveResult>,
+        (),
+    >,
     root_index: Option<usize>,
     root_provider_state: RootProviderState,
     union: Option<WorkspaceUnionState>,
@@ -48,6 +61,7 @@ impl WorkspaceResolutionCoordinator {
             fetch_overlap_hub: OnceLock::new(),
             resolver_fact_cache: Arc::new(dashmap::DashMap::new()),
             resolver_metadata_concurrency: OnceLock::new(),
+            delta_resolve_flight: super::workspace_materialization::SingleFlight::default(),
             root_index: None,
             root_provider_state: RootProviderState::new(),
             union: None,
@@ -444,6 +458,40 @@ where
 
 pub(super) fn active() -> bool {
     ACTIVE_TASK.try_with(|_| ()).is_ok() || ACTIVE_ROOT_PROVIDER_TASK.try_with(|_| ()).is_ok()
+}
+
+pub(super) fn union_active() -> bool {
+    ACTIVE_TASK
+        .try_with(|task| task.coordinator.union.is_some())
+        .unwrap_or(false)
+}
+
+pub(super) fn root_provider_coordination_active() -> bool {
+    ACTIVE_TASK
+        .try_with(|task| task.coordinator.root_index.is_some())
+        .unwrap_or(false)
+        || ACTIVE_ROOT_PROVIDER_TASK.try_with(|_| ()).is_ok()
+}
+
+pub(super) async fn coalesce_incremental_delta_resolve<F, Fut>(
+    key: Option<IncrementalDeltaKey>,
+    resolve: F,
+) -> Result<Arc<lpm_resolver::ResolveResult>, ()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<lpm_resolver::ResolveResult, ()>>,
+{
+    let Some(key) = key else {
+        return resolve().await.map(Arc::new);
+    };
+    let Ok(coordinator) = ACTIVE_TASK.try_with(|task| Arc::clone(&task.coordinator)) else {
+        return resolve().await.map(Arc::new);
+    };
+    coordinator
+        .delta_resolve_flight
+        .run(key, || async move { resolve().await.map(Arc::new) })
+        .await
+        .map(|coordinated| coordinated.value)
 }
 
 pub(super) fn root_provider_snapshot_required() -> bool {

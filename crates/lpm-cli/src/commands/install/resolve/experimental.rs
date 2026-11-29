@@ -731,9 +731,6 @@ pub(in crate::commands::install) async fn run(
         ));
     }
     retain_omitted_patch_targets(&mut omitted_patch_targets, install_packages.iter());
-    let baseline_index = store_v2_handle
-        .is_some()
-        .then(|| lpm_store::V2BaselineIndex::for_project(project_dir, lpm_root));
     let applied_patches = apply_patches_for_install(
         current_patches,
         current_lockfile_patches,
@@ -741,12 +738,12 @@ pub(in crate::commands::install) async fn run(
         &store,
         project_dir,
         &omitted_patch_targets,
-        baseline_index.as_ref(),
+        store_v2_handle.is_some(),
+        lpm_root,
     )?;
     if !applied_patches.is_empty()
         && let Some(store_v2) = store_v2_handle.as_deref()
-    {
-        link_result.bin_linked = refresh_links_after_patches(
+        && let Some(bin_linked) = refresh_links_after_patches(
             project_dir,
             &install_packages,
             &link_targets,
@@ -754,7 +751,10 @@ pub(in crate::commands::install) async fn run(
             linker_mode,
             compatibility_bin_names,
             v2_event_plan.as_ref().map(|(plan, _)| plan.as_ref()),
-        )?;
+            &applied_patches,
+        )?
+    {
+        link_result.bin_linked = bin_linked;
     }
     persist_patch_state(
         project_dir,

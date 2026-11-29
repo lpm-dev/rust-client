@@ -345,106 +345,53 @@ pub(super) async fn handle_dependencies(
         install_ui::phase("Installing declared dependencies");
     }
 
-    let resolver_policy = crate::release_age_selection::resolver_policy_for_project(
-        project_dir,
-        None,
-        false,
-        json_output,
-    )?;
-
-    // Bounded routed fetches retain per-package registry policy without
-    // serializing metadata latency or retaining unbounded responses.
-    const METADATA_CONCURRENCY: usize = 8;
-    let resolver_policy = &resolver_policy;
-    let resolved_pairs = futures::stream::iter(entries.iter().filter_map(|(name, intent)| {
-        let tag = match intent {
-            crate::save_spec::UserSaveIntent::DistTag(tag) => tag.as_str(),
-            crate::save_spec::UserSaveIntent::Bare => "latest",
-            _ => return None,
-        };
-        Some((name.as_str(), intent, tag))
-    }))
-    .map(|(name, intent, tag)| async move {
-        let package_metadata = if name.starts_with("@lpm.dev/") {
-            let package = PackageName::parse(name).map_err(|error| {
-                LpmError::Registry(format!(
-                    "invalid @lpm.dev/* dependency name '{name}': {error}"
-                ))
-            })?;
-            client.get_package_metadata(&package).await.map_err(|error| {
-                LpmError::Registry(format!(
-                    "could not resolve '{name}' against lpm.dev: {error}. Pin an explicit version \
-                     (for example, \"{name}@^1.0\") in lpm.config.json#dependencies, or run \
-                     `lpm login` to authenticate."
-                ))
-            })?
-        } else {
-            let route = route_table.route_for_package(name);
-            fetch_npm_source_dependency_metadata(client, name, &route, resolver_policy).await?
-        };
-        let resolved_version =
-            resolve_source_dependency_version(&package_metadata, intent, resolver_policy).map_err(
-                |error| {
-                    LpmError::Registry(format!(
-                        "resolving '{name}@{tag}' against registry: {error}"
-                    ))
-                },
-            )?;
-        let version = lpm_semver::Version::parse(&resolved_version).map_err(|error| {
-            LpmError::Registry(format!(
-                "registry returned non-semver version '{resolved_version}' for '{name}': {error}"
-            ))
-        })?;
-        Ok::<_, LpmError>((name.to_string(), version))
-    })
-    .buffer_unordered(METADATA_CONCURRENCY)
-    .try_collect::<Vec<_>>()
-    .await?;
-    let resolved = HashMap::from_iter(resolved_pairs);
-
-    // Build the (name, spec_to_write) list using the shared save-spec
-    // decision helper. Honors `~/.lpm/config.toml` + `./lpm.toml` save
-    // policy — same precedence chain `lpm install <pkg>` uses.
-    let save_config = crate::save_config::SaveConfigLoader::load_for_project(project_dir)?;
-    let decisions = build_save_decisions(entries, &resolved, save_config)?;
-
     let pkg_json_path = project_dir.join("package.json");
+    let content = match lpm_common::read_text_file_capped(
+        &pkg_json_path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(content) => content,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+            output::warn(
+                "no package.json found -- dependencies not installed. Run `lpm install` manually.",
+            );
+            return Ok(DependencyOutcome {
+                requirements: Vec::new(),
+                inserted: Vec::new(),
+            });
+        }
+        Err(e) => {
+            return Err(LpmError::Registry(format!(
+                "failed to read package.json: {e}"
+            )));
+        }
+    };
+    let mut doc: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| LpmError::Registry(format!("failed to parse package.json: {e}")))?;
 
-    // No `package.json` ⇒ no manifest to mutate. The caller's tx
-    // already snapshotted the manifest as `optional` (records `None`
-    // for missing files), so this early-return is purely the user-
-    // facing warning surface.
-    if !pkg_json_path.exists() {
-        output::warn(
-            "no package.json found -- dependencies not installed. Run `lpm install` manually.",
-        );
-        return Ok(DependencyOutcome {
-            requirements: Vec::new(),
-            inserted: Vec::new(),
-        });
+    enum PlannedEntry {
+        RetainExisting {
+            name: String,
+            section: String,
+            spec: String,
+        },
+        UpdateOwned {
+            decision_index: usize,
+            section: String,
+            previous_spec: String,
+        },
+        InsertNew {
+            decision_index: usize,
+        },
     }
 
-    // Mutate `package.json` with the resolved specs. The caller's
-    // [`ManifestTransaction`] owns the rollback boundary — any `?`
-    // error from here on propagates up and the caller's `tx` drops
-    // without `commit()`, restoring every snapshotted path (manifest,
-    // LPM lockfiles, the selected PM's lockfile, every Step-8 dest
-    // file) and invalidating `.lpm/install-hash`.
-    let mut requirements = Vec::with_capacity(decisions.len());
-    let mut inserted = Vec::with_capacity(decisions.len());
+    let mut planned = Vec::with_capacity(entries.len());
+    let mut entries_needing_spec = Vec::with_capacity(entries.len());
     {
-        let content = lpm_common::read_text_file_capped(
-            &pkg_json_path,
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-        )
-        .map_err(|e| LpmError::Registry(format!("failed to read package.json: {e}")))?;
-        let mut doc: serde_json::Value = serde_json::from_str(&content)
-            .map_err(|e| LpmError::Registry(format!("failed to parse package.json: {e}")))?;
-
-        let object = doc.as_object_mut().ok_or_else(|| {
+        let object = doc.as_object().ok_or_else(|| {
             LpmError::Registry("package.json root must be a JSON object".to_string())
         })?;
-        for (name, desired_spec) in &decisions {
+        for (name, intent) in entries {
             let existing = [
                 "dependencies",
                 "devDependencies",
@@ -460,20 +407,160 @@ pub(super) async fn handle_dependencies(
                     .and_then(serde_json::Value::as_str)
                     .map(|spec| (section.to_string(), spec.to_string()))
             });
-            if let Some((section, spec)) = existing {
-                if exclusively_owned
-                    .get(name)
-                    .is_some_and(|previous| previous.section == section && previous.spec == spec)
-                {
-                    object
-                        .get_mut(&section)
-                        .and_then(serde_json::Value::as_object_mut)
-                        .expect("existing dependency section was validated above")
-                        .insert(
-                            name.clone(),
-                            serde_json::Value::String(desired_spec.clone()),
-                        );
-                    if spec != *desired_spec {
+            match existing {
+                Some((section, spec)) => {
+                    if exclusively_owned.get(name).is_some_and(|previous| {
+                        previous.section == section && previous.spec == spec
+                    }) {
+                        let decision_index = entries_needing_spec.len();
+                        entries_needing_spec.push((name.clone(), intent.clone()));
+                        planned.push(PlannedEntry::UpdateOwned {
+                            decision_index,
+                            section,
+                            previous_spec: spec,
+                        });
+                    } else {
+                        planned.push(PlannedEntry::RetainExisting {
+                            name: name.clone(),
+                            section,
+                            spec,
+                        });
+                    }
+                }
+                None => {
+                    let decision_index = entries_needing_spec.len();
+                    entries_needing_spec.push((name.clone(), intent.clone()));
+                    planned.push(PlannedEntry::InsertNew { decision_index });
+                }
+            }
+        }
+    }
+
+    let decisions = if entries_needing_spec.is_empty() {
+        Vec::new()
+    } else {
+        let needs_metadata_fetch = entries_needing_spec.iter().any(|(_, intent)| {
+            matches!(
+                intent,
+                crate::save_spec::UserSaveIntent::DistTag(_)
+                    | crate::save_spec::UserSaveIntent::Bare
+            )
+        });
+        let resolved = if needs_metadata_fetch {
+            let resolver_policy = crate::release_age_selection::resolver_policy_for_project(
+                project_dir,
+                None,
+                false,
+                json_output,
+            )?;
+
+            // Bounded routed fetches retain per-package registry policy without
+            // serializing metadata latency or retaining unbounded responses.
+            const METADATA_CONCURRENCY: usize = 8;
+            let resolver_policy = &resolver_policy;
+            let resolved_pairs =
+                futures::stream::iter(entries_needing_spec.iter().filter_map(|(name, intent)| {
+                    let tag = match intent {
+                        crate::save_spec::UserSaveIntent::DistTag(tag) => tag.as_str(),
+                        crate::save_spec::UserSaveIntent::Bare => "latest",
+                        _ => return None,
+                    };
+                    Some((name.as_str(), intent, tag))
+                }))
+                .map(|(name, intent, tag)| async move {
+                    let package_metadata = if name.starts_with("@lpm.dev/") {
+                        let package = PackageName::parse(name).map_err(|error| {
+                            LpmError::Registry(format!(
+                                "invalid @lpm.dev/* dependency name '{name}': {error}"
+                            ))
+                        })?;
+                        client.get_package_metadata(&package).await.map_err(|error| {
+                            LpmError::Registry(format!(
+                                "could not resolve '{name}' against lpm.dev: {error}. Pin an explicit version \
+                                 (for example, \"{name}@^1.0\") in lpm.config.json#dependencies, or run \
+                                 `lpm login` to authenticate."
+                            ))
+                        })?
+                    } else {
+                        let route = route_table.route_for_package(name);
+                        fetch_npm_source_dependency_metadata(client, name, &route, resolver_policy)
+                            .await?
+                    };
+                    let resolved_version = resolve_source_dependency_version(
+                        &package_metadata,
+                        intent,
+                        resolver_policy,
+                    )
+                    .map_err(|error| {
+                        LpmError::Registry(format!(
+                            "resolving '{name}@{tag}' against registry: {error}"
+                        ))
+                    })?;
+                    let version = lpm_semver::Version::parse(&resolved_version).map_err(|error| {
+                        LpmError::Registry(format!(
+                            "registry returned non-semver version '{resolved_version}' for '{name}': {error}"
+                        ))
+                    })?;
+                    Ok::<_, LpmError>((name.to_string(), version))
+                })
+                .buffer_unordered(METADATA_CONCURRENCY)
+                .try_collect::<Vec<_>>()
+                .await?;
+            HashMap::from_iter(resolved_pairs)
+        } else {
+            HashMap::new()
+        };
+
+        // Build the (name, spec_to_write) list using the shared save-spec
+        // decision helper. Honors `~/.lpm/config.toml` + `./lpm.toml` save
+        // policy — same precedence chain `lpm install <pkg>` uses.
+        let save_config = crate::save_config::SaveConfigLoader::load_for_project(project_dir)?;
+        build_save_decisions(&entries_needing_spec, &resolved, save_config)?
+    };
+
+    // Mutate `package.json` with the resolved specs. The caller's
+    // [`ManifestTransaction`] owns the rollback boundary — any `?`
+    // error from here on propagates up and the caller's `tx` drops
+    // without `commit()`, restoring every snapshotted path (manifest,
+    // LPM lockfiles, the selected PM's lockfile, every Step-8 dest
+    // file) and invalidating `.lpm/install-hash`.
+    let mut requirements = Vec::with_capacity(planned.len());
+    let mut inserted = Vec::with_capacity(entries_needing_spec.len());
+    {
+        let object = doc.as_object_mut().ok_or_else(|| {
+            LpmError::Registry("package.json root must be a JSON object".to_string())
+        })?;
+        let mut doc_mutated = false;
+        for entry in planned {
+            match entry {
+                PlannedEntry::RetainExisting {
+                    name,
+                    section,
+                    spec,
+                } => {
+                    requirements.push(DependencyRequirement {
+                        name,
+                        spec,
+                        section,
+                        inserted: false,
+                    });
+                }
+                PlannedEntry::UpdateOwned {
+                    decision_index,
+                    section,
+                    previous_spec,
+                } => {
+                    let (name, desired_spec) = &decisions[decision_index];
+                    if previous_spec != *desired_spec {
+                        object
+                            .get_mut(&section)
+                            .and_then(serde_json::Value::as_object_mut)
+                            .expect("existing dependency section was validated above")
+                            .insert(
+                                name.clone(),
+                                serde_json::Value::String(desired_spec.clone()),
+                            );
+                        doc_mutated = true;
                         inserted.push((name.clone(), desired_spec.clone()));
                     }
                     requirements.push(DependencyRequirement {
@@ -482,48 +569,52 @@ pub(super) async fn handle_dependencies(
                         section,
                         inserted: true,
                     });
-                    continue;
                 }
-                requirements.push(DependencyRequirement {
-                    name: name.clone(),
-                    spec,
-                    section,
-                    inserted: false,
-                });
-                continue;
+                PlannedEntry::InsertNew { decision_index } => {
+                    let (name, desired_spec) = &decisions[decision_index];
+                    object
+                        .entry("dependencies")
+                        .or_insert_with(|| serde_json::json!({}))
+                        .as_object_mut()
+                        .ok_or_else(|| {
+                            LpmError::Registry(
+                                "package.json dependencies must be an object".to_string(),
+                            )
+                        })?
+                        .insert(
+                            name.clone(),
+                            serde_json::Value::String(desired_spec.clone()),
+                        );
+                    doc_mutated = true;
+                    inserted.push((name.clone(), desired_spec.clone()));
+                    requirements.push(DependencyRequirement {
+                        name: name.clone(),
+                        spec: desired_spec.clone(),
+                        section: "dependencies".to_string(),
+                        inserted: true,
+                    });
+                }
             }
-
-            object
-                .entry("dependencies")
-                .or_insert_with(|| serde_json::json!({}))
-                .as_object_mut()
-                .ok_or_else(|| {
-                    LpmError::Registry("package.json dependencies must be an object".to_string())
-                })?
-                .insert(
-                    name.clone(),
-                    serde_json::Value::String(desired_spec.clone()),
-                );
-            inserted.push((name.clone(), desired_spec.clone()));
-            requirements.push(DependencyRequirement {
-                name: name.clone(),
-                spec: desired_spec.clone(),
-                section: "dependencies".to_string(),
-                inserted: true,
-            });
         }
 
-        let updated = serde_json::to_string_pretty(&doc)
-            .map_err(|e| LpmError::Registry(format!("failed to serialize package.json: {e}")))?;
-        crate::install_recovery::write_manifest(&pkg_json_path, &content, format!("{updated}\n"))
-            .map_err(|e| LpmError::Registry(format!("failed to write package.json: {e}")))?;
-        transaction
-            .restore_only_if_current(&pkg_json_path)
-            .map_err(|error| {
-                LpmError::Registry(format!(
-                    "failed to protect package.json from concurrent edits: {error}"
-                ))
+        if doc_mutated {
+            let updated = serde_json::to_string_pretty(&doc).map_err(|e| {
+                LpmError::Registry(format!("failed to serialize package.json: {e}"))
             })?;
+            crate::install_recovery::write_manifest(
+                &pkg_json_path,
+                &content,
+                format!("{updated}\n"),
+            )
+            .map_err(|e| LpmError::Registry(format!("failed to write package.json: {e}")))?;
+            transaction
+                .restore_only_if_current(&pkg_json_path)
+                .map_err(|error| {
+                    LpmError::Registry(format!(
+                        "failed to protect package.json from concurrent edits: {error}"
+                    ))
+                })?;
+        }
     }
 
     // Dispatch to the selected package manager. EVERY failure path

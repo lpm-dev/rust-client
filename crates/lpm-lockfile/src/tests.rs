@@ -4648,6 +4648,8 @@ fn read_for_project_returns_the_nearest_workspace_importer_projection() {
         projected.content,
         std::fs::read_to_string(directory.path().join(LOCKFILE_NAME)).unwrap()
     );
+    let view_only = Lockfile::read_project_view(&member).unwrap();
+    assert_eq!(view_only, projected.lockfile);
 }
 
 #[test]

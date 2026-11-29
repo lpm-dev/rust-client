@@ -3395,3 +3395,170 @@ fn link_v2_finalize_rejects_symlinked_node_modules_before_reconciliation() {
         "rejected project node_modules symlink must not be reconciled: {error}",
     );
 }
+
+#[test]
+fn refresh_links_after_mutated_packages_skips_untouched_compat_island_and_refreshes_mutated_entry()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let tool_sri = synthetic_sri(b"v2/mutated_refresh/tool");
+    let dep_sri = synthetic_sri(b"v2/mutated_refresh/dep");
+    let unrelated_sri = synthetic_sri(b"v2/mutated_refresh/unrelated");
+
+    write_object(
+        &store,
+        &tool_sri,
+        &[
+            (
+                "package.json",
+                br#"{"name":"tool","version":"1.0.0","bin":{"tool":"cli.js"},"dependencies":{"dep":"1.0.0"}}"#,
+            ),
+            ("cli.js", b"#!/usr/bin/env node\nconsole.log('tool');\n"),
+        ],
+    );
+    write_object(
+        &store,
+        &dep_sri,
+        &[
+            ("package.json", br#"{"name":"dep","version":"1.0.0"}"#),
+            ("index.js", b"module.exports = 'before';\n"),
+        ],
+    );
+    write_object(
+        &store,
+        &unrelated_sri,
+        &[
+            ("package.json", br#"{"name":"unrelated","version":"1.0.0"}"#),
+            ("index.js", b"module.exports = 'unrelated';\n"),
+        ],
+    );
+
+    let mut tool_target = target("tool", "1.0.0", &tool_sri, true);
+    Arc::make_mut(&mut tool_target.target)
+        .dependencies
+        .push(LinkDependency {
+            local: "dep".into(),
+            target_name: "dep".into(),
+            target_version: "1.0.0".into(),
+            target_wrapper_id: None,
+        });
+    let dep_target = target("dep", "1.0.0", &dep_sri, false);
+    let unrelated_target = target("unrelated", "1.0.0", &unrelated_sri, false);
+
+    let plan = link_v2_prepare_with_compatibility_bin_names(
+        &project,
+        vec![tool_target, dep_target, unrelated_target],
+        &store,
+        LinkerMode::Isolated,
+        &["tool".to_string()],
+    )
+    .unwrap();
+    for v2t in &plan.augmented_targets {
+        link_v2_one(&plan, v2t, &store).unwrap();
+    }
+    link_v2_finalize(&project, &plan, &store, None).unwrap();
+
+    let dep_key = plan
+        .key_map
+        .get_for(
+            plan.augmented_targets
+                .iter()
+                .find(|t| t.target.name == "dep")
+                .unwrap(),
+        )
+        .unwrap();
+    let unrelated_key = plan
+        .key_map
+        .get_for(
+            plan.augmented_targets
+                .iter()
+                .find(|t| t.target.name == "unrelated")
+                .unwrap(),
+        )
+        .unwrap();
+    let dep_link_dir = store.paths().link_package_dir(dep_key);
+    let unrelated_link_dir = store.paths().link_package_dir(unrelated_key);
+    let compat_dep_file = project
+        .join("node_modules/.lpm/compat")
+        .join(dep_key.dir_name())
+        .join("node_modules/dep/index.js");
+    assert_eq!(
+        std::fs::read_to_string(&compat_dep_file).unwrap(),
+        "module.exports = 'before';\n"
+    );
+
+    // Mutating a package outside the compatibility island must be a no-op for compat & bins.
+    let sentinel = project.join("node_modules/.lpm/compat/.untouched-sentinel");
+    std::fs::write(&sentinel, b"keep").unwrap();
+    let untouched_set = HashSet::from([unrelated_link_dir.as_path()]);
+    let refreshed_bins =
+        refresh_links_after_mutated_packages(&project, &plan, &store, &untouched_set).unwrap();
+    assert!(
+        refreshed_bins.is_none(),
+        "mutating a transitive package outside the compat island must skip compat and bin refresh"
+    );
+    assert!(
+        sentinel.exists(),
+        "untouched compat island must not be rebuilt when mutation is outside the island"
+    );
+
+    // Mutating a package inside the compatibility island must propagate its new bytes.
+    std::fs::write(
+        dep_link_dir.join("index.js"),
+        b"module.exports = 'after';\n",
+    )
+    .unwrap();
+    let mutated_set = HashSet::from([dep_link_dir.as_path()]);
+    let refreshed_bins =
+        refresh_links_after_mutated_packages(&project, &plan, &store, &mutated_set).unwrap();
+    assert_eq!(
+        refreshed_bins,
+        Some(1),
+        "mutating a package inside the compat island must refresh compat links and bins"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&compat_dep_file).unwrap(),
+        "module.exports = 'after';\n",
+        "compat island copy must reflect post-patch bytes"
+    );
+
+    // Mutating through a canonicalized path whose prefix differs from the raw store path
+    // must still match without per-target canonicalization.
+    std::fs::write(
+        dep_link_dir.join("index.js"),
+        b"module.exports = 'after-canonical';\n",
+    )
+    .unwrap();
+    let canonical_dep_dir = dep_link_dir.canonicalize().unwrap();
+    let canonical_set = HashSet::from([canonical_dep_dir.as_path()]);
+    let refreshed_bins =
+        refresh_links_after_mutated_packages(&project, &plan, &store, &canonical_set).unwrap();
+    assert_eq!(refreshed_bins, Some(1));
+    assert_eq!(
+        std::fs::read_to_string(&compat_dep_file).unwrap(),
+        "module.exports = 'after-canonical';\n",
+        "compat island copy must refresh when matched through canonical path"
+    );
+
+    // Mutating through a symlink/junction alias placed inside `links_root` itself
+    // must still match via unconditional canonicalization of mutated paths.
+    let in_tree_alias = store.paths().links_root().join("in-tree-alias-dep");
+    lpm_common::create_dir_symlink_or_junction(&dep_link_dir, &in_tree_alias).unwrap();
+    std::fs::write(
+        dep_link_dir.join("index.js"),
+        b"module.exports = 'after-in-tree-alias';\n",
+    )
+    .unwrap();
+    let alias_set = HashSet::from([in_tree_alias.as_path()]);
+    let refreshed_bins =
+        refresh_links_after_mutated_packages(&project, &plan, &store, &alias_set).unwrap();
+    assert_eq!(refreshed_bins, Some(1));
+    assert_eq!(
+        std::fs::read_to_string(&compat_dep_file).unwrap(),
+        "module.exports = 'after-in-tree-alias';\n",
+        "compat island copy must refresh when matched through an in-tree alias"
+    );
+}

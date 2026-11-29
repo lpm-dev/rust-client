@@ -864,6 +864,58 @@ where
         .await
 }
 
+/// Captured workspace-lockfile task-local state so spawned multi-member worker
+/// tasks inherit the active transaction/importer scope without re-acquiring
+/// `.install.lock`.
+pub(super) struct SpawnedMemberScope {
+    target: Option<(Arc<WorkspaceLockfileCoordinator>, Arc<str>)>,
+    project_install_root: Option<PathBuf>,
+}
+
+pub(super) fn capture_spawned_member_scope(
+    project_dir: &Path,
+) -> Result<SpawnedMemberScope, LpmError> {
+    let target = if let Ok((coordinator, importer)) = ACTIVE_TARGET.try_with(|target| {
+        (
+            Arc::clone(&target.coordinator),
+            Arc::clone(&target.importer),
+        )
+    }) {
+        Some((coordinator, importer))
+    } else if let Ok((root, coordinator)) = ACTIVE_TRANSACTION.try_with(|transaction| {
+        (
+            transaction.root.clone(),
+            Arc::clone(&transaction.coordinator),
+        )
+    }) {
+        let importer = importer_key(&root, project_dir)?;
+        Some((coordinator, Arc::<str>::from(importer)))
+    } else {
+        None
+    };
+    let project_install_root = ACTIVE_PROJECT_INSTALL_ROOT.try_with(Clone::clone).ok();
+    Ok(SpawnedMemberScope {
+        target,
+        project_install_root,
+    })
+}
+
+pub(super) async fn with_spawned_member_scope<F, T>(scope_ctx: SpawnedMemberScope, future: F) -> T
+where
+    F: Future<Output = T>,
+{
+    let inner = async move {
+        match scope_ctx.target {
+            Some((coordinator, importer)) => scope(coordinator, importer, future).await,
+            None => future.await,
+        }
+    };
+    match scope_ctx.project_install_root {
+        Some(root) => ACTIVE_PROJECT_INSTALL_ROOT.scope(root, inner).await,
+        None => inner.await,
+    }
+}
+
 pub(crate) async fn scope_member_install<F, T>(project_dir: &Path, future: F) -> Result<T, LpmError>
 where
     F: Future<Output = Result<T, LpmError>>,
@@ -1315,7 +1367,7 @@ pub(crate) fn read_project(
     }) {
         return result;
     }
-    lpm_lockfile::Lockfile::read_for_project(project_dir).map(|project| project.lockfile)
+    lpm_lockfile::Lockfile::read_project_view(project_dir)
 }
 
 pub(crate) fn read_project_metadata_shared(
@@ -1337,7 +1389,58 @@ pub(crate) fn read_project_metadata_shared(
     }) {
         return result;
     }
-    lpm_lockfile::Lockfile::read_for_project(project_dir).map(|project| Arc::new(project.lockfile))
+    lpm_lockfile::Lockfile::read_project_view(project_dir).map(Arc::new)
+}
+
+fn lockfiles_equal_ignoring_version(
+    left: &lpm_lockfile::Lockfile,
+    right: &lpm_lockfile::Lockfile,
+) -> bool {
+    let lpm_lockfile::Lockfile {
+        metadata:
+            lpm_lockfile::LockfileMetadata {
+                lockfile_version: _,
+                resolved_with: left_resolved_with,
+                auto_isolated_peer_conflicts: left_auto_isolated,
+            },
+        importers: left_importers,
+        patches: left_patches,
+        catalogs: left_catalogs,
+        provenance: left_provenance,
+        packages: left_packages,
+        workspace_packages: left_workspace_packages,
+        root_aliases: left_root_aliases,
+        root_resolutions: left_root_resolutions,
+        ambient_peer_installs: left_ambient_peer_installs,
+    } = left;
+    let lpm_lockfile::Lockfile {
+        metadata:
+            lpm_lockfile::LockfileMetadata {
+                lockfile_version: _,
+                resolved_with: right_resolved_with,
+                auto_isolated_peer_conflicts: right_auto_isolated,
+            },
+        importers: right_importers,
+        patches: right_patches,
+        catalogs: right_catalogs,
+        provenance: right_provenance,
+        packages: right_packages,
+        workspace_packages: right_workspace_packages,
+        root_aliases: right_root_aliases,
+        root_resolutions: right_root_resolutions,
+        ambient_peer_installs: right_ambient_peer_installs,
+    } = right;
+    left_resolved_with == right_resolved_with
+        && left_auto_isolated == right_auto_isolated
+        && left_importers == right_importers
+        && left_patches == right_patches
+        && left_catalogs == right_catalogs
+        && left_provenance == right_provenance
+        && left_packages == right_packages
+        && left_workspace_packages == right_workspace_packages
+        && left_root_aliases == right_root_aliases
+        && left_root_resolutions == right_root_resolutions
+        && left_ambient_peer_installs == right_ambient_peer_installs
 }
 
 pub(crate) fn project_lockfile_unchanged(
@@ -1349,12 +1452,8 @@ pub(crate) fn project_lockfile_unchanged(
         Err(lpm_lockfile::LockfileError::NotFound(_)) => None,
         Err(error) => return Err(error),
     };
-    match (current, expected.cloned()) {
-        (Some(mut current), Some(mut expected)) => {
-            current.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
-            expected.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
-            Ok(current == expected)
-        }
+    match (current.as_ref(), expected) {
+        (Some(current), Some(expected)) => Ok(lockfiles_equal_ignoring_version(current, expected)),
         (None, None) => Ok(true),
         _ => Ok(false),
     }
