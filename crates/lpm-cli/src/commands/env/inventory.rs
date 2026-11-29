@@ -453,7 +453,7 @@ pub(super) fn vars_ls(project_dir: &std::path::Path, json_output: bool) -> Resul
     }
 
     let validator = schema.map(lpm_env::EnvValidator::new);
-    let mut dotenv_cache = lpm_runner::dotenv::DotenvFileCache::default();
+    let mut dotenv_cache = lpm_runner::dotenv::DotenvFileCache::new(project_dir);
     let mut rows: Vec<EnvRow> = Vec::with_capacity(all_envs.len());
     for env in &all_envs {
         // Replicate the actual loader fallback behavior from dotenv.rs:79-88:

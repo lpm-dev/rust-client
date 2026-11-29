@@ -299,7 +299,7 @@ pub async fn prepare_org_ci_escrow(
             caller_user_id: current.caller_user_id,
             version: current.version,
             content_key_version: current.content_key_version,
-            content_key_hex: Zeroizing::new(hex::encode(*current.content_key)),
+            content_key_hex: Zeroizing::new(hex::encode(current.content_key.as_slice())),
         }
     });
     result.map_err(SyncError::from)
@@ -617,8 +617,8 @@ async fn push_org_with_member_access(
     } else {
         1
     };
-    let aes_key = zeroize::Zeroizing::new(crypto::generate_aes_key());
-    let wrapped_keys = wrap_keys_for_members(&aes_key, &recipients)?;
+    let aes_key = std::sync::Arc::new(zeroize::Zeroizing::new(crypto::generate_aes_key()));
+    let wrapped_keys = wrap_keys_for_members_async(&aes_key, &recipients).await?;
 
     for attempt in 0..attempt_limit {
         let attempt_request = OrgPushRequest {
@@ -783,8 +783,48 @@ async fn post_org_update(
 
 const PARALLEL_RECIPIENT_WRAP_THRESHOLD: usize = 64;
 
-fn wrap_keys_for_members<'recipient>(
-    aes_key: &[u8; 32],
+type WrapJob = Box<dyn FnOnce() + Send + 'static>;
+
+fn org_wrap_pool_sender() -> Option<&'static std::sync::mpsc::Sender<WrapJob>> {
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+    static POOL: OnceLock<Option<mpsc::Sender<WrapJob>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let worker_count = lpm_common::resources::effective_cpu_count().clamp(1, 8);
+        if worker_count <= 1 {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel::<WrapJob>();
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let mut spawned = 0usize;
+        for index in 0..worker_count {
+            let rx = Arc::clone(&shared_rx);
+            if std::thread::Builder::new()
+                .name(format!("lpm-org-wrap-{index}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let guard =
+                                rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(run) => run(),
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        (spawned > 0).then_some(tx)
+    })
+    .as_ref()
+}
+
+async fn wrap_keys_for_members_async<'recipient>(
+    aes_key: &std::sync::Arc<zeroize::Zeroizing<[u8; 32]>>,
     recipients: &'recipient [PreparedRecipient],
 ) -> Result<Vec<WrappedMemberKey<'recipient>>, String> {
     if recipients.is_empty() {
@@ -801,10 +841,11 @@ fn wrap_keys_for_members<'recipient>(
         recipients.len()
     );
 
-    let wrap_slice = |slice: &'recipient [PreparedRecipient]| -> Result<Vec<WrappedMemberKey<'recipient>>, String> {
-        let mut out = Vec::with_capacity(slice.len());
-        for recipient in slice {
-            let wrapped = crypto::wrap_key_for_recipient(aes_key, &recipient.public_key)?;
+    let worker_count = lpm_common::resources::effective_cpu_count().clamp(1, 8);
+    if recipients.len() < PARALLEL_RECIPIENT_WRAP_THRESHOLD || worker_count <= 1 {
+        let mut out = Vec::with_capacity(recipients.len());
+        for recipient in recipients {
+            let wrapped = crypto::wrap_key_for_recipient(aes_key.as_ref(), &recipient.public_key)?;
             out.push(WrappedMemberKey {
                 user_id: &recipient.binding.user_id,
                 wrapped_key: wrapped,
@@ -812,36 +853,71 @@ fn wrap_keys_for_members<'recipient>(
                 public_key_fingerprint: &recipient.binding.public_key_fingerprint,
             });
         }
-        Ok(out)
+        return Ok(out);
+    }
+
+    let Some(pool_tx) = org_wrap_pool_sender() else {
+        let mut out = Vec::with_capacity(recipients.len());
+        for recipient in recipients {
+            let wrapped = crypto::wrap_key_for_recipient(aes_key.as_ref(), &recipient.public_key)?;
+            out.push(WrappedMemberKey {
+                user_id: &recipient.binding.user_id,
+                wrapped_key: wrapped,
+                public_key_version: recipient.binding.public_key_version,
+                public_key_fingerprint: &recipient.binding.public_key_fingerprint,
+            });
+        }
+        return Ok(out);
     };
 
-    let worker_count = lpm_common::resources::effective_cpu_count().clamp(1, 8);
-    if recipients.len() < PARALLEL_RECIPIENT_WRAP_THRESHOLD || worker_count <= 1 {
-        return wrap_slice(recipients);
+    let chunk_size = recipients.len().div_ceil(worker_count);
+    let mut receivers = Vec::with_capacity(worker_count);
+    for chunk in recipients.chunks(chunk_size) {
+        let keys: Vec<[u8; 32]> = chunk.iter().map(|r| r.public_key).collect();
+        let aes_key = std::sync::Arc::clone(aes_key);
+        let (done_tx, done_rx) =
+            futures::channel::oneshot::channel::<Result<Vec<String>, String>>();
+        let job: WrapJob = Box::new(move || {
+            let res = keys
+                .iter()
+                .map(|pub_key| crypto::wrap_key_for_recipient(aes_key.as_ref(), pub_key))
+                .collect::<Result<Vec<_>, _>>();
+            let _ = done_tx.send(res);
+        });
+        pool_tx
+            .send(job)
+            .map_err(|_| "org member key wrapping worker pool shut down".to_string())?;
+        receivers.push(done_rx);
     }
 
-    let chunk_size = recipients.len().div_ceil(worker_count);
-    let chunk_results: Vec<Result<Vec<WrappedMemberKey<'recipient>>, String>> =
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for chunk in recipients.chunks(chunk_size) {
-                handles.push(scope.spawn(move || wrap_slice(chunk)));
-            }
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err("org member key wrapping worker panicked".into()))
-                })
-                .collect()
-        });
-
+    let chunk_results = futures::future::join_all(receivers).await;
     let mut wrapped_keys = Vec::with_capacity(recipients.len());
+    let mut recipient_iter = recipients.iter();
     for chunk in chunk_results {
-        wrapped_keys.extend(chunk?);
+        let wrapped_strings =
+            chunk.map_err(|_| "org member key wrapping worker panicked".to_string())??;
+        for wrapped in wrapped_strings {
+            let recipient = recipient_iter
+                .next()
+                .expect("wrapped key count matches recipient count");
+            wrapped_keys.push(WrappedMemberKey {
+                user_id: &recipient.binding.user_id,
+                wrapped_key: wrapped,
+                public_key_version: recipient.binding.public_key_version,
+                public_key_fingerprint: &recipient.binding.public_key_fingerprint,
+            });
+        }
     }
     Ok(wrapped_keys)
+}
+
+#[cfg(test)]
+fn wrap_keys_for_members<'recipient>(
+    aes_key: &[u8; 32],
+    recipients: &'recipient [PreparedRecipient],
+) -> Result<Vec<WrappedMemberKey<'recipient>>, String> {
+    let key = std::sync::Arc::new(zeroize::Zeroizing::new(*aes_key));
+    futures::executor::block_on(wrap_keys_for_members_async(&key, recipients))
 }
 #[cfg(test)]
 #[expect(

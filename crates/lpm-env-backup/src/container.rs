@@ -238,15 +238,16 @@ struct ZeroizingBlockBuffer {
 
 impl ZeroizingBlockBuffer {
     fn new_zeroed(count: usize) -> Result<Self, ContainerError> {
+        use std::alloc::{GlobalAlloc as _, System};
         if count == 0 {
             return Err(ContainerError::OutOfMemory);
         }
         let layout =
             std::alloc::Layout::array::<Block>(count).map_err(|_| ContainerError::OutOfMemory)?;
         // SAFETY: `count > 0` and `size_of::<Block>() == 1024 > 0`, so `layout.size() > 0`.
-        // `alloc_zeroed` lets the OS supply demand-zeroed pages instead of faulting and
-        // memsetting 256 MiB up front before Argon2 writes them.
-        let raw = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Block>();
+        // Allocate directly through `System` so `Drop`'s explicit zeroize is the
+        // sole wipe even when a caller installs `WipingAllocator` as the global allocator.
+        let raw = unsafe { System.alloc_zeroed(layout) }.cast::<Block>();
         let ptr = std::ptr::NonNull::new(raw).ok_or(ContainerError::OutOfMemory)?;
         Ok(Self {
             ptr,
@@ -264,11 +265,12 @@ impl ZeroizingBlockBuffer {
 
 impl Drop for ZeroizingBlockBuffer {
     fn drop(&mut self) {
+        use std::alloc::{GlobalAlloc as _, System};
         for block in self.as_mut_slice() {
             block.zeroize();
         }
-        // SAFETY: `ptr` was allocated via the global allocator with `self.layout`.
-        unsafe { std::alloc::dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout) };
+        // SAFETY: `ptr` was allocated via `System` with `self.layout`.
+        unsafe { System.dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout) };
     }
 }
 

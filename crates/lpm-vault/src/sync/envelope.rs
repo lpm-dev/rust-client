@@ -685,6 +685,9 @@ fn parse_wire_envelope<'a>(
     expected_operation: &str,
     expected_request_nonce: &str,
 ) -> Result<WireEnvelope<'a>, String> {
+    // `serde_json::value::RawValue` requires direct `serde_json::Deserializer`
+    // access and cannot run through a wrapper `Deserializer`, so duplicate-key
+    // rejection runs as a zero-DOM byte scan before borrowing `data`.
     let _: RejectDuplicateKeys =
         serde_json::from_slice(body).map_err(|error| format!("response parse error: {error}"))?;
     let envelope: WireEnvelope<'a> =

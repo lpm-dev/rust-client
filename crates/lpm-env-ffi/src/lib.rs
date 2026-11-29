@@ -765,16 +765,17 @@ pub unsafe extern "C" fn lpm_env_clear_output(result: *mut LPMEnvResult) {
     }
 }
 
-/// Frees an output buffer, letting the global `WipingAllocator` zero it once
-/// with word-sized volatile stores before returning the block to the system
-/// allocator.
+/// Wipes an output buffer explicitly before freeing it so secret release never
+/// depends solely on the global allocator configuration.
 ///
 /// # Safety
 /// `data` and `length` must be an unchanged boxed slice this ABI returned.
 unsafe fn wipe_output(data: *mut u8, length: usize) {
-    // SAFETY: Guaranteed by the caller. Both production (`WipingAllocator`)
-    // and tests (`allocation_probe::Tracking`) wipe every allocation on dealloc.
-    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(data, length)) });
+    use zeroize::Zeroize as _;
+    // SAFETY: Guaranteed by the caller.
+    let mut boxed = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(data, length)) };
+    boxed.zeroize();
+    drop(boxed);
 }
 
 /// # Safety

@@ -802,14 +802,19 @@ pub(crate) fn load_project_env_layers(
     };
     let read = crate::env_access::read_vault(read_key, || {
         match policy {
-            OverridePolicy::Apply => match lpm_config.and_then(|config| config.vault.as_deref()) {
-                Some(vault_id) => lpm_vault::try_get_run_environment_for_project_vault(
-                    project_dir,
-                    Some(vault_id),
-                    env_name,
-                ),
-                None => lpm_vault::try_get_run_environment(project_dir, env_name),
-            },
+            OverridePolicy::Apply => {
+                if !crate::env_access::vault_reads_are_fresh()
+                    && let Some(config) = lpm_config
+                {
+                    lpm_vault::try_get_run_environment_for_project_vault(
+                        project_dir,
+                        config.vault.as_deref(),
+                        env_name,
+                    )
+                } else {
+                    lpm_vault::try_get_run_environment(project_dir, env_name)
+                }
+            }
             OverridePolicy::Exclude => match env_name {
                 Some(env_name) => {
                     lpm_vault::try_get_all_env_with_default_fallback(project_dir, env_name)
@@ -849,20 +854,72 @@ pub(crate) fn load_project_env_layers(
 }
 
 /// Caches canonicalized paths and parsed `.env` file contents across repeated
-/// environment evaluations (such as `lpm env ls`), so shared files like `.env`
-/// and `.env.local` are read and parsed once per project.
+/// environment evaluations for a single project directory (such as `lpm env ls`),
+/// so shared files like `.env` and `.env.local` are read and parsed once per project.
+///
+/// Attempting to reuse a cache instance across a different project directory
+/// returns an error rather than serving stale values from the first project.
 #[derive(Default)]
 pub struct DotenvFileCache {
+    bound_project_dir: Option<PathBuf>,
     project_root: Option<Result<PathBuf, String>>,
     files: HashMap<String, Result<HashMap<String, String>, String>>,
 }
 
 impl DotenvFileCache {
+    /// Create a cache bound to `project_dir`.
+    pub fn new(project_dir: &Path) -> Self {
+        Self {
+            bound_project_dir: Some(project_dir.to_path_buf()),
+            project_root: None,
+            files: HashMap::new(),
+        }
+    }
+
+    fn verify_bound_project(&mut self, project_dir: &Path) -> Result<(), LpmError> {
+        match self.bound_project_dir.as_deref() {
+            None => {
+                self.bound_project_dir = Some(project_dir.to_path_buf());
+                Ok(())
+            }
+            Some(bound) if bound == project_dir => Ok(()),
+            Some(bound) => {
+                let bound_canonical = self
+                    .project_root
+                    .get_or_insert_with(|| {
+                        bound.canonicalize().map_err(|error| {
+                            format!(
+                                "could not resolve project directory '{}': {error}",
+                                bound.display()
+                            )
+                        })
+                    })
+                    .as_ref()
+                    .map_err(|msg| LpmError::EnvValidation(msg.clone()))?;
+                let incoming_canonical = project_dir.canonicalize().map_err(|error| {
+                    LpmError::EnvValidation(format!(
+                        "could not resolve project directory '{}': {error}",
+                        project_dir.display()
+                    ))
+                })?;
+                if &incoming_canonical != bound_canonical {
+                    return Err(LpmError::EnvValidation(format!(
+                        "dotenv file cache bound to '{}' cannot be reused for '{}'",
+                        bound_canonical.display(),
+                        incoming_canonical.display()
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn load_file(
         &mut self,
         project_dir: &Path,
         file_path: &str,
     ) -> Result<&HashMap<String, String>, LpmError> {
+        self.verify_bound_project(project_dir)?;
         if !self.files.contains_key(file_path) {
             let parsed = self
                 .contained_path(project_dir, file_path)
@@ -2344,5 +2401,45 @@ mod tests {
         assert!(cache.files.contains_key(".env.local"));
         assert!(cache.files.contains_key(".env.staging"));
         assert!(cache.files.contains_key(".env.production"));
+    }
+
+    #[test]
+    fn dotenv_file_cache_rejects_reuse_across_different_project_directories() {
+        let project_a = tempfile::tempdir().expect("create project A");
+        let project_b = tempfile::tempdir().expect("create project B");
+        fs::write(project_a.path().join(".env"), "SECRET=from_project_a\n").unwrap();
+        fs::write(project_b.path().join(".env"), "SECRET=from_project_b\n").unwrap();
+
+        let mut cache = DotenvFileCache::default();
+        let a_vars = load_project_env_files_with_config_cached(
+            project_a.path(),
+            None,
+            None,
+            None,
+            &mut cache,
+        )
+        .expect("project A load");
+        assert_eq!(
+            a_vars.get("SECRET").map(String::as_str),
+            Some("from_project_a")
+        );
+
+        let b_result = load_project_env_files_with_config_cached(
+            project_b.path(),
+            None,
+            None,
+            None,
+            &mut cache,
+        );
+        assert!(
+            b_result.is_err()
+                || b_result
+                    .as_ref()
+                    .ok()
+                    .and_then(|vars| vars.get("SECRET"))
+                    .map(String::as_str)
+                    == Some("from_project_b"),
+            "reusing DotenvFileCache for a second project must never leak project A's secrets"
+        );
     }
 }
