@@ -75,10 +75,9 @@ unsafe fn respond<T: DeserializeOwned>(
 }
 
 fn json(output: &impl Serialize) -> LPMEnvResult {
-    match serde_json::to_vec(output) {
-        Ok(bytes) if bytes.len() <= OUTPUT_LIMIT => result(0, bytes, None),
-        Ok(_) => failure(4, "env.output_budget"),
-        Err(_) => failure(3, "env.engine_internal"),
+    match lpm_env_source::bounded_json(output, OUTPUT_LIMIT) {
+        Ok(bytes) => result(0, bytes, None),
+        Err(_) => failure(4, "env.output_budget"),
     }
 }
 
@@ -90,13 +89,16 @@ fn refusal(code: &'static str, message: String) -> LPMEnvResult {
         code: &'static str,
         message: String,
     }
-    match serde_json::to_vec(&Refused {
-        abi_version: ABI_VERSION,
-        code,
-        message,
-    }) {
+    match lpm_env_source::bounded_json(
+        &Refused {
+            abi_version: ABI_VERSION,
+            code,
+            message,
+        },
+        OUTPUT_LIMIT,
+    ) {
         Ok(bytes) => result(REFUSED, bytes, None),
-        Err(_) => failure(3, "env.engine_internal"),
+        Err(_) => failure(4, "env.output_budget"),
     }
 }
 

@@ -122,6 +122,7 @@ impl Approval {
 }
 
 /// One key of a key record.
+#[derive(Clone)]
 pub struct KeySlot {
     id: KeyId,
     generation: u32,
@@ -240,6 +241,7 @@ impl fmt::Display for RotationError {
 
 /// The `key` record: a digest secret that never rotates, the current key,
 /// and while a rotation runs, the key replacing it.
+#[derive(Clone)]
 pub struct KeyRecord {
     approval_at_generation: Approval,
     digest_secret: Zeroizing<[u8; KEY_BYTES]>,
