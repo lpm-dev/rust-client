@@ -51,9 +51,9 @@ pub async fn get_request(
 
     // Load persisted tags from SQLite (tags are DB-only, not in the in-memory buffer).
     if let Some(db) = state.db()
-        && let Ok(Some(stored)) = db.get_request(&id).await
+        && let Ok(tags) = db.get_request_tags(&id).await
     {
-        detail.tags = crate::export::parse_tags(stored.tags.as_deref());
+        detail.tags = crate::export::parse_tags(tags.as_deref());
     }
 
     Ok(Json(detail))
@@ -233,7 +233,7 @@ pub async fn diagnose_request(
 pub async fn failure_patterns(
     State(state): State<InspectorState>,
 ) -> Result<Json<Vec<crate::failure::FailurePattern>>, StatusCode> {
-    let requests = state.get_all_persisted().await.map_err(database_error)?;
+    let requests = state.get_failed_persisted().await.map_err(database_error)?;
     let patterns = crate::failure::detect_patterns(&requests);
     Ok(Json(patterns))
 }
@@ -409,51 +409,7 @@ pub struct ImportSnapshotResponse {
 pub async fn list_ws_connections(
     State(state): State<InspectorState>,
 ) -> Json<Vec<WsConnectionSummary>> {
-    let events = state.get_ws_events().await;
-
-    // Group by connection_id
-    let mut connections: std::collections::HashMap<String, WsConnectionSummary> =
-        std::collections::HashMap::new();
-
-    for event in &events {
-        let id = event.connection_id().to_string();
-        let entry = connections
-            .entry(id.clone())
-            .or_insert_with(|| WsConnectionSummary {
-                connection_id: id,
-                url: String::new(),
-                started_at: String::new(),
-                ended_at: None,
-                frame_count: 0,
-                inbound_frames: 0,
-                outbound_frames: 0,
-                total_bytes: 0,
-            });
-
-        match event {
-            lpm_tunnel::ws_capture::WsEvent::Connected { url, timestamp, .. } => {
-                entry.url = url.clone();
-                entry.started_at = timestamp.clone();
-            }
-            lpm_tunnel::ws_capture::WsEvent::Frame {
-                direction, size, ..
-            } => {
-                entry.frame_count += 1;
-                entry.total_bytes += size;
-                match direction {
-                    lpm_tunnel::ws_capture::FrameDirection::Inbound => entry.inbound_frames += 1,
-                    lpm_tunnel::ws_capture::FrameDirection::Outbound => entry.outbound_frames += 1,
-                }
-            }
-            lpm_tunnel::ws_capture::WsEvent::Closed { timestamp, .. } => {
-                entry.ended_at = Some(timestamp.clone());
-            }
-        }
-    }
-
-    let mut result: Vec<WsConnectionSummary> = connections.into_values().collect();
-    result.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-    Json(result)
+    Json(state.ws_connection_summaries().await)
 }
 
 /// `GET /api/ws/connections/:id` — list frames for a specific WebSocket connection.
@@ -551,15 +507,10 @@ pub async fn get_session(
     let duration_display =
         compute_session_duration(&session.started_at, session.ended_at.as_deref());
 
-    // Collect provider names for this session's requests
-    let requests = db
-        .list_session_requests(&id, 500, 0)
+    let providers = db
+        .list_session_providers(&id)
         .await
         .map_err(database_error)?;
-
-    let mut providers: Vec<String> = requests.iter().filter_map(|r| r.provider.clone()).collect();
-    providers.sort();
-    providers.dedup();
 
     Ok(Json(SessionDetailResponse {
         id: session.id,

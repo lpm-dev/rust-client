@@ -16,9 +16,9 @@ use lpm_tunnel::webhook::{CapturedWebhook, WebhookProvider};
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
+use tokio::sync::mpsc;
 
 /// Batch flush interval — writes are buffered and flushed together.
 const FLUSH_INTERVAL_MS: u64 = 100;
@@ -27,6 +27,8 @@ const FLUSH_INTERVAL_MS: u64 = 100;
 const FLUSH_BATCH_SIZE: usize = 50;
 const WRITE_QUEUE_CAPACITY: usize = 256;
 const WRITE_QUEUE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const FTS_BODY_INDEX_CAP_BYTES: usize = 64 * 1024;
+const FAILURE_RESPONSE_BODY_CAP_BYTES: i64 = 64 * 1024;
 
 /// Handle to the inspector database.
 ///
@@ -34,10 +36,10 @@ const WRITE_QUEUE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 /// Reads happen directly on a separate connection (WAL mode allows this).
 #[derive(Clone)]
 pub struct InspectorDb {
-    /// Read-only connection (shared across API handlers via Arc<Mutex>).
-    read_conn: Arc<Mutex<Connection>>,
+    /// Read-only connection (shared across API handlers via Arc<Mutex>, accessed on blocking pool).
+    read_conn: Arc<SyncMutex<Connection>>,
     /// Session lifecycle writes bypass the lossy capture queue.
-    control_conn: Arc<std::sync::Mutex<Connection>>,
+    control_conn: Arc<SyncMutex<Connection>>,
     /// Channel for sending writes to the background flush task.
     write_tx: mpsc::Sender<DbWrite>,
     queued_capture_bytes: Arc<AtomicUsize>,
@@ -54,7 +56,7 @@ pub struct InspectorDb {
     _temp_dir: Option<Arc<tempfile::TempDir>>,
     /// The flush task's connection, for tests to look at.
     #[cfg(test)]
-    write_conn: Arc<Mutex<Connection>>,
+    write_conn: Arc<SyncMutex<Connection>>,
 }
 
 /// A count as SQL takes it, the largest one where it's past `i64`'s range,
@@ -157,7 +159,7 @@ impl InspectorDb {
     ) -> Self {
         let (write_tx, write_rx) = mpsc::channel(WRITE_QUEUE_CAPACITY);
         let queued_capture_bytes = Arc::new(AtomicUsize::new(0));
-        let write_conn = Arc::new(Mutex::new(write_conn));
+        let write_conn = Arc::new(SyncMutex::new(write_conn));
         #[cfg(test)]
         let kept_write_conn = Arc::clone(&write_conn);
         tokio::spawn(flush_task(
@@ -167,8 +169,8 @@ impl InspectorDb {
         ));
 
         Self {
-            read_conn: Arc::new(Mutex::new(read_conn)),
-            control_conn: Arc::new(std::sync::Mutex::new(control_conn)),
+            read_conn: Arc::new(SyncMutex::new(read_conn)),
+            control_conn: Arc::new(SyncMutex::new(control_conn)),
             write_tx,
             queued_capture_bytes,
             db_path,
@@ -459,41 +461,61 @@ impl InspectorDb {
             })?
     }
 
+    async fn with_read_conn<T, F>(&self, op: F) -> Result<T, rusqlite::Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, rusqlite::Error> + Send + 'static,
+    {
+        let conn = Arc::clone(&self.read_conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            op(&conn)
+        })
+        .await
+        .map_err(|error| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+                "inspector database read task failed: {error}"
+            ))))
+        })?
+    }
+
     /// Query recent requests, newest first.
     pub async fn list_requests(
         &self,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<StoredRequest>, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, session_id, timestamp, method, path, status, duration_ms,
-                    provider, summary, req_size, res_size, signature_diagnostic IS NOT NULL as has_sig,
-                    auto_acked
-             FROM requests
-             ORDER BY timestamp DESC, id DESC
-             LIMIT ?1 OFFSET ?2",
-        )?;
+        self.with_read_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, session_id, timestamp, method, path, status, duration_ms,
+                        provider, summary, req_size, res_size, signature_diagnostic IS NOT NULL as has_sig,
+                        auto_acked
+                 FROM requests
+                 ORDER BY timestamp DESC, id DESC
+                 LIMIT ?1 OFFSET ?2",
+            )?;
 
-        let rows = stmt.query_map(params![sql_count(limit), sql_count(offset)], |row| {
-            Ok(StoredRequest {
-                id: row.get(0)?,
-                session_id: row.get(1)?,
-                timestamp: row.get(2)?,
-                method: row.get(3)?,
-                path: row.get(4)?,
-                status: row.get(5)?,
-                duration_ms: row.get(6)?,
-                provider: row.get(7)?,
-                summary: row.get(8)?,
-                req_size: row.get(9)?,
-                res_size: row.get(10)?,
-                has_signature_issue: row.get(11)?,
-                auto_acked: row.get(12)?,
-            })
-        })?;
+            let rows = stmt.query_map(params![sql_count(limit), sql_count(offset)], |row| {
+                Ok(StoredRequest {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    timestamp: row.get(2)?,
+                    method: row.get(3)?,
+                    path: row.get(4)?,
+                    status: row.get(5)?,
+                    duration_ms: row.get(6)?,
+                    provider: row.get(7)?,
+                    summary: row.get(8)?,
+                    req_size: row.get(9)?,
+                    res_size: row.get(10)?,
+                    has_signature_issue: row.get(11)?,
+                    auto_acked: row.get(12)?,
+                })
+            })?;
 
-        rows.collect()
+            rows.collect()
+        })
+        .await
     }
 
     /// Get full detail for a single request by ID.
@@ -501,38 +523,58 @@ impl InspectorDb {
         &self,
         id: &str,
     ) -> Result<Option<StoredRequestDetail>, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, session_id, timestamp, method, path, status, duration_ms,
-                    provider, summary, signature_diagnostic,
-                    request_headers, request_body, response_headers, response_body,
-                    tags, auto_acked, req_size, res_size, response_body_incomplete
-             FROM requests WHERE id = ?1",
-        )?;
+        let id = id.to_owned();
+        self.with_read_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, session_id, timestamp, method, path, status, duration_ms,
+                        provider, summary, signature_diagnostic,
+                        request_headers, request_body, response_headers, response_body,
+                        tags, auto_acked, req_size, res_size, response_body_incomplete
+                 FROM requests WHERE id = ?1",
+            )?;
 
-        let result = stmt.query_row(params![id], stored_detail_from_row);
+            let result = stmt.query_row(params![id], stored_detail_from_row);
 
-        match result {
-            Ok(r) => Ok(Some(r)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e),
-        }
+            match result {
+                Ok(r) => Ok(Some(r)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(e),
+            }
+        })
+        .await
+    }
+
+    /// Fetch only the serialized tags column for a single request without reading bodies.
+    pub async fn get_request_tags(&self, id: &str) -> Result<Option<String>, rusqlite::Error> {
+        let id = id.to_owned();
+        self.with_read_conn(move |conn| {
+            let mut stmt = conn.prepare_cached("SELECT tags FROM requests WHERE id = ?1")?;
+            match stmt.query_row(params![id], |row| row.get::<_, Option<String>>(0)) {
+                Ok(tags) => Ok(tags),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
+        .await
     }
 
     /// The local port the session that captured request `id` forwarded to.
     pub async fn request_local_port(&self, id: &str) -> Result<Option<u16>, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        let port = conn.query_row(
-            "SELECT s.local_port FROM requests r JOIN sessions s ON s.id = r.session_id
-             WHERE r.id = ?1",
-            params![id],
-            |row| row.get::<_, Option<u16>>(0),
-        );
-        match port {
-            Ok(port) => Ok(port.filter(|port| *port != 0)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(error) => Err(error),
-        }
+        let id = id.to_owned();
+        self.with_read_conn(move |conn| {
+            let port = conn.query_row(
+                "SELECT s.local_port FROM requests r JOIN sessions s ON s.id = r.session_id
+                 WHERE r.id = ?1",
+                params![id],
+                |row| row.get::<_, Option<u16>>(0),
+            );
+            match port {
+                Ok(port) => Ok(port.filter(|port| *port != 0)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
+        .await
     }
 
     /// Get a full captured webhook by ID for detail views and replay.
@@ -549,23 +591,73 @@ impl InspectorDb {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<CapturedWebhook>, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, session_id, timestamp, method, path, status, duration_ms,
-                    provider, summary, signature_diagnostic,
-                    request_headers, request_body, response_headers, response_body,
-                    tags, auto_acked, req_size, res_size, response_body_incomplete
-             FROM requests
-             ORDER BY timestamp DESC, id DESC
-             LIMIT ?1 OFFSET ?2",
-        )?;
-        let rows = stmt.query_map(
-            params![sql_count(limit), sql_count(offset)],
-            stored_detail_from_row,
-        )?;
+        self.with_read_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, session_id, timestamp, method, path, status, duration_ms,
+                        provider, summary, signature_diagnostic,
+                        request_headers, request_body, response_headers, response_body,
+                        tags, auto_acked, req_size, res_size, response_body_incomplete
+                 FROM requests
+                 ORDER BY timestamp DESC, id DESC
+                 LIMIT ?1 OFFSET ?2",
+            )?;
+            let rows = stmt.query_map(
+                params![sql_count(limit), sql_count(offset)],
+                stored_detail_from_row,
+            )?;
 
-        rows.map(|row| row.and_then(stored_detail_to_webhook))
-            .collect()
+            rows.map(|row| row.and_then(stored_detail_to_webhook))
+                .collect()
+        })
+        .await
+    }
+
+    /// Query failed requests (status >= 400) for failure pattern clustering without
+    /// fetching request bodies or headers, capping response bodies to avoid OOM on large dumps.
+    pub async fn list_failed_webhooks(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<CapturedWebhook>, rusqlite::Error> {
+        self.with_read_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, timestamp, method, path, status, duration_ms,
+                        provider, summary, signature_diagnostic,
+                        SUBSTR(response_body, 1, ?2), auto_acked, response_body_incomplete
+                 FROM requests
+                 WHERE status >= 400
+                 ORDER BY timestamp DESC, id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(
+                params![sql_count(limit), FAILURE_RESPONSE_BODY_CAP_BYTES],
+                |row| {
+                    let provider_raw: Option<String> = row.get(6)?;
+                    let provider = provider_raw
+                        .as_deref()
+                        .map(parse_stored_provider)
+                        .transpose()?;
+                    Ok(CapturedWebhook {
+                        id: row.get(0)?,
+                        timestamp: row.get(1)?,
+                        method: row.get(2)?,
+                        path: row.get(3)?,
+                        request_headers: HashMap::new(),
+                        request_body: Vec::new(),
+                        response_status: row.get(4)?,
+                        response_headers: HashMap::new(),
+                        response_body: row.get::<_, Option<Vec<u8>>>(9)?.unwrap_or_default(),
+                        duration_ms: row.get(5)?,
+                        provider,
+                        summary: row.get(7)?,
+                        signature_diagnostic: row.get(8)?,
+                        auto_acked: row.get(10)?,
+                        response_body_incomplete: row.get(11)?,
+                    })
+                },
+            )?;
+            rows.collect()
+        })
+        .await
     }
 
     /// Full-text search across request paths, summaries, and bodies.
@@ -577,148 +669,129 @@ impl InspectorDb {
         method: Option<&MethodQuery>,
         limit: usize,
     ) -> Result<Vec<StoredRequest>, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-
-        // Build dynamic query based on filters
-        let mut sql = String::from(
-            "SELECT r.id, r.session_id, r.timestamp, r.method, r.path, r.status,
-                    r.duration_ms, r.provider, r.summary, r.req_size, r.res_size,
-                    r.signature_diagnostic IS NOT NULL, r.auto_acked
-             FROM requests r",
-        );
-
-        let mut conditions: Vec<String> = Vec::new();
-
-        if !query.is_empty() {
-            sql.push_str(" JOIN requests_fts fts ON r.rowid = fts.rowid");
-            conditions.push("requests_fts MATCH ?1".to_string());
-        }
-
-        if provider.is_some() {
-            conditions.push("LOWER(r.provider) = LOWER(?2)".to_string());
-        }
-
-        match &status {
-            Some(StatusQuery::Exact(code)) => {
-                conditions.push(format!("r.status = {code}"));
-            }
-            Some(StatusQuery::Class(class)) => {
-                let lo = class * 100;
-                let hi = lo + 99;
-                conditions.push(format!("r.status BETWEEN {lo} AND {hi}"));
-            }
-            Some(StatusQuery::Error) => {
-                conditions.push("r.status >= 400".to_string());
-            }
-            None => {}
-        }
-
-        match method {
-            Some(MethodQuery::Exact(_)) => conditions.push("r.method = ?3".to_string()),
-            Some(MethodQuery::Other) => conditions.push(format!(
-                "r.method NOT IN ({})",
-                COMMON_METHODS
-                    .map(|method| format!("'{method}'"))
-                    .join(", ")
-            )),
-            None => {}
-        }
-
-        if !conditions.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&conditions.join(" AND "));
-        }
-
-        sql.push_str(" ORDER BY r.timestamp DESC, r.id DESC LIMIT ?4");
-
-        let mut stmt = conn.prepare(&sql)?;
-
-        // Bind parameters — FTS query and provider are optional
-        let fts_query = if query.is_empty() {
-            String::new()
-        } else {
-            // Escape FTS5 special characters and use prefix matching
+        let has_query = !query.is_empty();
+        let fts_query = if has_query {
             sanitize_fts_query(query)
+        } else {
+            String::new()
         };
+        let provider = provider.map(str::to_owned);
+        let method = method.cloned();
 
-        let provider_str = provider.unwrap_or("");
-        let method_str = match method {
-            Some(MethodQuery::Exact(method)) => method.as_str(),
-            _ => "",
-        };
+        self.with_read_conn(move |conn| {
+            let mut sql = String::from(
+                "SELECT r.id, r.session_id, r.timestamp, r.method, r.path, r.status,
+                        r.duration_ms, r.provider, r.summary, r.req_size, r.res_size,
+                        r.signature_diagnostic IS NOT NULL, r.auto_acked
+                 FROM requests r",
+            );
 
-        let rows = stmt.query_map(
-            params![fts_query, provider_str, method_str, sql_count(limit)],
-            |row| {
-                Ok(StoredRequest {
-                    id: row.get(0)?,
-                    session_id: row.get(1)?,
-                    timestamp: row.get(2)?,
-                    method: row.get(3)?,
-                    path: row.get(4)?,
-                    status: row.get(5)?,
-                    duration_ms: row.get(6)?,
-                    provider: row.get(7)?,
-                    summary: row.get(8)?,
-                    req_size: row.get(9)?,
-                    res_size: row.get(10)?,
-                    has_signature_issue: row.get(11)?,
-                    auto_acked: row.get(12)?,
-                })
-            },
-        )?;
+            let mut conditions: Vec<String> = Vec::new();
 
-        rows.collect()
+            if has_query {
+                sql.push_str(" JOIN requests_fts fts ON r.rowid = fts.rowid");
+                conditions.push("requests_fts MATCH ?1".to_string());
+            }
+
+            if provider.is_some() {
+                conditions.push("LOWER(r.provider) = LOWER(?2)".to_string());
+            }
+
+            match &status {
+                Some(StatusQuery::Exact(code)) => {
+                    conditions.push(format!("r.status = {code}"));
+                }
+                Some(StatusQuery::Class(class)) => {
+                    let lo = class * 100;
+                    let hi = lo + 99;
+                    conditions.push(format!("r.status BETWEEN {lo} AND {hi}"));
+                }
+                Some(StatusQuery::Error) => {
+                    conditions.push("r.status >= 400".to_string());
+                }
+                None => {}
+            }
+
+            match &method {
+                Some(MethodQuery::Exact(_)) => conditions.push("r.method = ?3".to_string()),
+                Some(MethodQuery::Other) => conditions.push(format!(
+                    "r.method NOT IN ({})",
+                    COMMON_METHODS
+                        .map(|method| format!("'{method}'"))
+                        .join(", ")
+                )),
+                None => {}
+            }
+
+            if !conditions.is_empty() {
+                sql.push_str(" WHERE ");
+                sql.push_str(&conditions.join(" AND "));
+            }
+
+            sql.push_str(" ORDER BY r.timestamp DESC, r.id DESC LIMIT ?4");
+
+            let mut stmt = conn.prepare(&sql)?;
+            let provider_str = provider.as_deref().unwrap_or("");
+            let method_str = match &method {
+                Some(MethodQuery::Exact(method)) => method.as_str(),
+                _ => "",
+            };
+
+            let rows = stmt.query_map(
+                params![fts_query, provider_str, method_str, sql_count(limit)],
+                |row| {
+                    Ok(StoredRequest {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        timestamp: row.get(2)?,
+                        method: row.get(3)?,
+                        path: row.get(4)?,
+                        status: row.get(5)?,
+                        duration_ms: row.get(6)?,
+                        provider: row.get(7)?,
+                        summary: row.get(8)?,
+                        req_size: row.get(9)?,
+                        res_size: row.get(10)?,
+                        has_signature_issue: row.get(11)?,
+                        auto_acked: row.get(12)?,
+                    })
+                },
+            )?;
+
+            rows.collect()
+        })
+        .await
     }
 
     /// Get total count of stored requests.
     pub async fn count(&self) -> Result<usize, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        conn.query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))
+        self.with_read_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))
+        })
+        .await
     }
 
     /// List sessions, newest first.
     pub async fn list_sessions(&self, limit: usize) -> Result<Vec<StoredSession>, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        self.end_abandoned_sessions_on(&conn);
-        let mut stmt = conn.prepare_cached(
-            "SELECT s.id, s.name, s.domain, s.local_port, s.started_at, s.ended_at,
-                    (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id) as request_count
-             FROM sessions s
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM pending_sessions pending WHERE pending.session_id = s.id
-             )
-             ORDER BY s.started_at DESC
-             LIMIT ?1",
-        )?;
+        let session_owners = self.session_owners.clone();
+        self.with_read_conn(move |conn| {
+            if let Some(ownership) = &session_owners
+                && let Err(error) = end_abandoned_sessions(conn, ownership)
+            {
+                tracing::warn!("failed to end abandoned inspector sessions: {error}");
+            }
+            let mut stmt = conn.prepare_cached(
+                "SELECT s.id, s.name, s.domain, s.local_port, s.started_at, s.ended_at,
+                        (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id) as request_count
+                 FROM sessions s
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM pending_sessions pending WHERE pending.session_id = s.id
+                 )
+                 ORDER BY s.started_at DESC
+                 LIMIT ?1",
+            )?;
 
-        let rows = stmt.query_map(params![sql_count(limit)], |row| {
-            Ok(StoredSession {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                domain: row.get(2)?,
-                local_port: row.get(3)?,
-                started_at: row.get(4)?,
-                ended_at: row.get(5)?,
-                request_count: row.get(6)?,
-            })
-        })?;
-
-        rows.collect()
-    }
-
-    pub(crate) async fn get_stored_session_including_pending(
-        &self,
-        id: &str,
-    ) -> Result<Option<StoredSession>, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        let session = conn.query_row(
-            "SELECT s.id, s.name, s.domain, s.local_port, s.started_at, s.ended_at,
-                    (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id)
-             FROM sessions s
-             WHERE s.id = ?1",
-            params![id],
-            |row| {
+            let rows = stmt.query_map(params![sql_count(limit)], |row| {
                 Ok(StoredSession {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -728,23 +801,58 @@ impl InspectorDb {
                     ended_at: row.get(5)?,
                     request_count: row.get(6)?,
                 })
-            },
-        );
-        match session {
-            Ok(session) => Ok(Some(session)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(error) => Err(error),
-        }
+            })?;
+
+            rows.collect()
+        })
+        .await
+    }
+
+    pub(crate) async fn get_stored_session_including_pending(
+        &self,
+        id: &str,
+    ) -> Result<Option<StoredSession>, rusqlite::Error> {
+        let id = id.to_owned();
+        self.with_read_conn(move |conn| {
+            let session = conn.query_row(
+                "SELECT s.id, s.name, s.domain, s.local_port, s.started_at, s.ended_at,
+                        (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id)
+                 FROM sessions s
+                 WHERE s.id = ?1",
+                params![id],
+                |row| {
+                    Ok(StoredSession {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        domain: row.get(2)?,
+                        local_port: row.get(3)?,
+                        started_at: row.get(4)?,
+                        ended_at: row.get(5)?,
+                        request_count: row.get(6)?,
+                    })
+                },
+            );
+            match session {
+                Ok(session) => Ok(Some(session)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
+        .await
     }
 
     /// Rename a session.
     pub async fn rename_session(&self, id: &str, name: &str) -> Result<bool, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        let updated = conn.execute(
-            "UPDATE sessions SET name = ?1 WHERE id = ?2",
-            params![name, id],
-        )?;
-        Ok(updated > 0)
+        let id = id.to_owned();
+        let name = name.to_owned();
+        self.with_read_conn(move |conn| {
+            let updated = conn.execute(
+                "UPDATE sessions SET name = ?1 WHERE id = ?2",
+                params![name, id],
+            )?;
+            Ok(updated > 0)
+        })
+        .await
     }
 
     /// Get a single session with summary statistics.
@@ -764,41 +872,41 @@ impl InspectorDb {
         id: &str,
         include_pending: bool,
     ) -> Result<Option<SessionDetail>, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        let pending_filter = if include_pending {
-            ""
-        } else {
-            "AND NOT EXISTS (SELECT 1 FROM pending_sessions pending WHERE pending.session_id = s.id)"
-        };
-        let query = format!(
-            "SELECT s.id, s.name, s.domain, s.local_port, s.started_at, s.ended_at,
-                    (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id),
-                    (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id AND r.status >= 400),
-                    (SELECT COUNT(DISTINCT r.provider) FROM requests r WHERE r.session_id = s.id AND r.provider IS NOT NULL)
-             FROM sessions s WHERE s.id = ?1 {pending_filter}"
-        );
-        let session = conn.query_row(&query, params![id], |row| {
-            Ok(SessionDetail {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                domain: row.get(2)?,
-                local_port: row.get(3)?,
-                started_at: row.get(4)?,
-                ended_at: row.get(5)?,
-                request_count: row.get(6)?,
-                failure_count: row.get(7)?,
-                provider_count: row.get(8)?,
-            })
-        });
+        let id = id.to_owned();
+        self.with_read_conn(move |conn| {
+            let pending_filter = if include_pending {
+                ""
+            } else {
+                "AND NOT EXISTS (SELECT 1 FROM pending_sessions pending WHERE pending.session_id = s.id)"
+            };
+            let query = format!(
+                "SELECT s.id, s.name, s.domain, s.local_port, s.started_at, s.ended_at,
+                        (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id),
+                        (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id AND r.status >= 400),
+                        (SELECT COUNT(DISTINCT r.provider) FROM requests r WHERE r.session_id = s.id AND r.provider IS NOT NULL)
+                 FROM sessions s WHERE s.id = ?1 {pending_filter}"
+            );
+            let session = conn.query_row(&query, params![id], |row| {
+                Ok(SessionDetail {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    domain: row.get(2)?,
+                    local_port: row.get(3)?,
+                    started_at: row.get(4)?,
+                    ended_at: row.get(5)?,
+                    request_count: row.get(6)?,
+                    failure_count: row.get(7)?,
+                    provider_count: row.get(8)?,
+                })
+            });
 
-        match session {
-            Ok(s) => {
-                // Compute duration from timestamps
-                Ok(Some(s))
+            match session {
+                Ok(s) => Ok(Some(s)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(e),
             }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e),
-        }
+        })
+        .await
     }
 
     /// List requests for a specific session, newest first.
@@ -808,81 +916,100 @@ impl InspectorDb {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<StoredRequest>, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, session_id, timestamp, method, path, status, duration_ms,
-                    provider, summary, req_size, res_size, signature_diagnostic IS NOT NULL as has_sig,
-                    auto_acked
-             FROM requests
-             WHERE session_id = ?1
-             ORDER BY timestamp DESC, id DESC
-             LIMIT ?2 OFFSET ?3",
-        )?;
+        let session_id = session_id.to_owned();
+        self.with_read_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, session_id, timestamp, method, path, status, duration_ms,
+                        provider, summary, req_size, res_size, signature_diagnostic IS NOT NULL as has_sig,
+                        auto_acked
+                 FROM requests
+                 WHERE session_id = ?1
+                 ORDER BY timestamp DESC, id DESC
+                 LIMIT ?2 OFFSET ?3",
+            )?;
 
-        let rows = stmt.query_map(
-            params![session_id, sql_count(limit), sql_count(offset)],
-            |row| {
-                Ok(StoredRequest {
-                    id: row.get(0)?,
-                    session_id: row.get(1)?,
-                    timestamp: row.get(2)?,
-                    method: row.get(3)?,
-                    path: row.get(4)?,
-                    status: row.get(5)?,
-                    duration_ms: row.get(6)?,
-                    provider: row.get(7)?,
-                    summary: row.get(8)?,
-                    req_size: row.get(9)?,
-                    res_size: row.get(10)?,
-                    has_signature_issue: row.get(11)?,
-                    auto_acked: row.get(12)?,
-                })
-            },
-        )?;
+            let rows = stmt.query_map(
+                params![session_id, sql_count(limit), sql_count(offset)],
+                |row| {
+                    Ok(StoredRequest {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        timestamp: row.get(2)?,
+                        method: row.get(3)?,
+                        path: row.get(4)?,
+                        status: row.get(5)?,
+                        duration_ms: row.get(6)?,
+                        provider: row.get(7)?,
+                        summary: row.get(8)?,
+                        req_size: row.get(9)?,
+                        res_size: row.get(10)?,
+                        has_signature_issue: row.get(11)?,
+                        auto_acked: row.get(12)?,
+                    })
+                },
+            )?;
 
-        rows.collect()
+            rows.collect()
+        })
+        .await
+    }
+
+    /// List distinct non-null webhook providers recorded for a session, sorted ascending.
+    pub async fn list_session_providers(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<String>, rusqlite::Error> {
+        let session_id = session_id.to_owned();
+        self.with_read_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT provider
+                 FROM requests
+                 WHERE session_id = ?1 AND provider IS NOT NULL
+                 ORDER BY provider ASC",
+            )?;
+            let rows = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
+            rows.collect()
+        })
+        .await
     }
 
     /// Update the tags for a request.
     pub async fn update_tags(&self, id: &str, tags: &[String]) -> Result<bool, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
+        let id = id.to_owned();
         let tags_json = crate::export::serialize_tags(tags);
-        let updated = conn.execute(
-            "UPDATE requests SET tags = ?1 WHERE id = ?2",
-            params![tags_json, id],
-        )?;
-        Ok(updated > 0)
+        self.with_read_conn(move |conn| {
+            let updated = conn.execute(
+                "UPDATE requests SET tags = ?1 WHERE id = ?2",
+                params![tags_json, id],
+            )?;
+            Ok(updated > 0)
+        })
+        .await
     }
 
     /// Delete requests older than `days` days and clean up FTS index.
     pub async fn cleanup(&self, days: i64) -> Result<usize, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-
-        // Collect rowids to delete from FTS before removing from requests
         let cutoff = format!("-{days} days");
-        let rowids: Vec<i64> = {
-            let mut stmt =
-                conn.prepare("SELECT rowid FROM requests WHERE created_at < datetime('now', ?1)")?;
-            let rows = stmt.query_map(params![cutoff], |row| row.get(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-
-        if rowids.is_empty() {
-            return Ok(0);
-        }
-
-        // Delete FTS entries first (standalone table, standard DELETE works)
-        for rowid in &rowids {
-            conn.execute("DELETE FROM requests_fts WHERE rowid = ?1", params![rowid])?;
-        }
-
-        // Then delete from the requests table
-        let deleted = conn.execute(
-            "DELETE FROM requests WHERE created_at < datetime('now', ?1)",
-            params![cutoff],
-        )?;
-
-        Ok(deleted)
+        self.with_read_conn(move |conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            tx.execute(
+                "DELETE FROM requests_fts
+                 WHERE rowid IN (
+                     SELECT rowid FROM requests WHERE created_at < datetime('now', ?1)
+                 )",
+                params![&cutoff],
+            )?;
+            let deleted = tx.execute(
+                "DELETE FROM requests WHERE created_at < datetime('now', ?1)",
+                params![&cutoff],
+            )?;
+            tx.commit()?;
+            Ok(deleted)
+        })
+        .await
     }
 
     /// Remove captured requests and completed sessions from the inspector database.
@@ -895,22 +1022,31 @@ impl InspectorDb {
     /// which still holds the captures' earlier pages, is checkpointed and
     /// truncated, unless another connection is reading at that moment.
     pub async fn clear_history(&self) -> Result<(), rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        self.end_abandoned_sessions_on(&conn);
-        // Immediate: a deferred transaction that reads before it writes gets
-        // SQLITE_BUSY at once, without waiting, if another connection
-        // commits in between.
-        let tx =
-            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM requests_fts", [])?;
-        tx.execute(
-            "INSERT INTO requests_fts(requests_fts) VALUES ('rebuild')",
-            [],
-        )?;
-        tx.execute("DELETE FROM requests", [])?;
-        tx.execute("DELETE FROM sessions WHERE ended_at IS NOT NULL", [])?;
-        tx.commit()?;
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        let session_owners = self.session_owners.clone();
+        self.with_read_conn(move |conn| {
+            if let Some(ownership) = &session_owners
+                && let Err(error) = end_abandoned_sessions(conn, ownership)
+            {
+                tracing::warn!("failed to end abandoned inspector sessions: {error}");
+            }
+            // Immediate: a deferred transaction that reads before it writes gets
+            // SQLITE_BUSY at once, without waiting, if another connection
+            // commits in between.
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            tx.execute("DELETE FROM requests_fts", [])?;
+            tx.execute(
+                "INSERT INTO requests_fts(requests_fts) VALUES ('rebuild')",
+                [],
+            )?;
+            tx.execute("DELETE FROM requests", [])?;
+            tx.execute("DELETE FROM sessions WHERE ended_at IS NOT NULL", [])?;
+            tx.commit()?;
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        })
+        .await
     }
 
     /// Delete an ended session and every request it captured.
@@ -921,53 +1057,72 @@ impl InspectorDb {
     /// drops their terms, `secure_delete` zeroes the freed pages, and the WAL
     /// is truncated unless another connection is reading.
     pub async fn delete_session(&self, id: &str) -> Result<SessionDeletion, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        self.end_abandoned_sessions_on(&conn);
-        let tx =
-            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
-        let ended = tx.query_row(
-            "SELECT ended_at IS NOT NULL FROM sessions WHERE id = ?1",
-            params![id],
-            |row| row.get::<_, bool>(0),
-        );
-        match ended {
-            Ok(true) => {}
-            Ok(false) => return Ok(SessionDeletion::Open),
-            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(SessionDeletion::NotFound),
-            Err(error) => return Err(error),
-        }
-        let request_ids = delete_session_requests(
-            &tx,
-            "SELECT id, rowid FROM requests WHERE session_id = ?1",
-            params![id],
-        )?;
-        tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
-        tx.commit()?;
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        Ok(SessionDeletion::Deleted(request_ids))
+        let id = id.to_owned();
+        let session_owners = self.session_owners.clone();
+        self.with_read_conn(move |conn| {
+            if let Some(ownership) = &session_owners
+                && let Err(error) = end_abandoned_sessions(conn, ownership)
+            {
+                tracing::warn!("failed to end abandoned inspector sessions: {error}");
+            }
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let ended = tx.query_row(
+                "SELECT ended_at IS NOT NULL FROM sessions WHERE id = ?1",
+                params![&id],
+                |row| row.get::<_, bool>(0),
+            );
+            match ended {
+                Ok(true) => {}
+                Ok(false) => return Ok(SessionDeletion::Open),
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(SessionDeletion::NotFound),
+                Err(error) => return Err(error),
+            }
+            let request_ids = delete_session_requests(
+                &tx,
+                "SELECT id, rowid FROM requests WHERE session_id = ?1",
+                params![&id],
+            )?;
+            tx.execute("DELETE FROM sessions WHERE id = ?1", params![&id])?;
+            tx.commit()?;
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            Ok(SessionDeletion::Deleted(request_ids))
+        })
+        .await
     }
 
     /// Delete every ended session and the requests they captured, leaving no
     /// trace of them as [`delete_session`](Self::delete_session) does.
     pub async fn delete_ended_sessions(&self) -> Result<DeletedSessions, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        self.end_abandoned_sessions_on(&conn);
-        let tx =
-            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
-        let request_ids = delete_session_requests(
-            &tx,
-            "SELECT r.id, r.rowid FROM requests r
-             JOIN sessions s ON s.id = r.session_id
-             WHERE s.ended_at IS NOT NULL",
-            [],
-        )?;
-        let sessions = tx.execute("DELETE FROM sessions WHERE ended_at IS NOT NULL", [])?;
-        tx.commit()?;
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        Ok(DeletedSessions {
-            sessions,
-            request_ids,
+        let session_owners = self.session_owners.clone();
+        self.with_read_conn(move |conn| {
+            if let Some(ownership) = &session_owners
+                && let Err(error) = end_abandoned_sessions(conn, ownership)
+            {
+                tracing::warn!("failed to end abandoned inspector sessions: {error}");
+            }
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let request_ids = delete_session_requests(
+                &tx,
+                "SELECT r.id, r.rowid FROM requests r
+                 JOIN sessions s ON s.id = r.session_id
+                 WHERE s.ended_at IS NOT NULL",
+                [],
+            )?;
+            let sessions = tx.execute("DELETE FROM sessions WHERE ended_at IS NOT NULL", [])?;
+            tx.commit()?;
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            Ok(DeletedSessions {
+                sessions,
+                request_ids,
+            })
         })
+        .await
     }
 
     /// Return SQLite's connection-local external-write revision.
@@ -976,8 +1131,8 @@ impl InspectorDb {
     /// request, session, and tag mutations. That makes it a better observer
     /// signal than a request-only row-count fingerprint.
     pub async fn revision(&self) -> Result<i64, rusqlite::Error> {
-        let conn = self.read_conn.lock().await;
-        conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+        self.with_read_conn(|conn| conn.query_row("PRAGMA data_version", [], |row| row.get(0)))
+            .await
     }
 }
 
@@ -2299,7 +2454,11 @@ fn schema_objects(connection: &Connection) -> Result<Vec<SchemaObject>, rusqlite
 /// memory, with the statistics tables `ANALYZE` adds, which run nothing.
 /// Anything else, whatever its name, is unknown: SQLite loads an object
 /// named like its own from a schema it didn't write.
-fn lpm_schema() -> Result<std::collections::HashSet<SchemaObject>, rusqlite::Error> {
+fn lpm_schema() -> Result<&'static std::collections::HashSet<SchemaObject>, rusqlite::Error> {
+    static KNOWN: OnceLock<std::collections::HashSet<SchemaObject>> = OnceLock::new();
+    if let Some(known) = KNOWN.get() {
+        return Ok(known);
+    }
     let connection = Connection::open_in_memory()?;
     connection.execute_batch(CAPTURE_SCHEMA)?;
     let mut objects: std::collections::HashSet<_> =
@@ -2307,7 +2466,8 @@ fn lpm_schema() -> Result<std::collections::HashSet<SchemaObject>, rusqlite::Err
     ensure_capture_schema(&connection)?;
     connection.execute_batch("ANALYZE")?;
     objects.extend(schema_objects(&connection)?);
-    Ok(objects)
+    let _ = KNOWN.set(objects);
+    Ok(KNOWN.get().expect("LPM schema cache initialized"))
 }
 
 /// Refuses a database holding a schema object LPM never creates. One from
@@ -2458,6 +2618,7 @@ const CAPTURE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sessions (
 
 fn ensure_capture_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let mut request_columns: Vec<String> = Vec::new();
     for (table, column, definition) in [
         (
             "requests",
@@ -2477,6 +2638,30 @@ fn ensure_capture_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
                 [],
             )?;
         }
+        if table == "requests" {
+            request_columns = columns;
+        }
+    }
+    if request_columns.iter().any(|name| name == "created_at") {
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_requests_created_at ON requests(created_at)",
+            [],
+        )?;
+    }
+    if ["session_id", "timestamp", "id"]
+        .iter()
+        .all(|col| request_columns.iter().any(|name| name == col))
+    {
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_requests_session_ts ON requests(session_id, timestamp DESC, id DESC)",
+            [],
+        )?;
+    }
+    if request_columns.iter().any(|name| name == "provider") {
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_requests_provider_lower ON requests(LOWER(provider))",
+            [],
+        )?;
     }
     tx.commit()
 }
@@ -2484,7 +2669,7 @@ fn ensure_capture_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
 // ── Background flush task ─────────────────────────────────────────────
 
 async fn flush_task(
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<SyncMutex<Connection>>,
     mut rx: mpsc::Receiver<DbWrite>,
     queued_capture_bytes: Arc<AtomicUsize>,
 ) {
@@ -2492,13 +2677,11 @@ async fn flush_task(
     let mut pending_error: Option<String> = None;
 
     loop {
-        // Wait for the first write or channel close
         match rx.recv().await {
             Some(write) => batch.push(write),
-            None => break, // Channel closed — shutdown
+            None => break,
         }
 
-        // Drain any additional buffered writes (non-blocking)
         while batch.len() < FLUSH_BATCH_SIZE {
             match rx.try_recv() {
                 Ok(write) => batch.push(write),
@@ -2506,13 +2689,22 @@ async fn flush_task(
             }
         }
 
-        // If we didn't hit batch size, wait briefly for more writes
-        if batch.len() < FLUSH_BATCH_SIZE {
-            tokio::time::sleep(std::time::Duration::from_millis(FLUSH_INTERVAL_MS)).await;
-            while batch.len() < FLUSH_BATCH_SIZE {
-                match rx.try_recv() {
-                    Ok(write) => batch.push(write),
-                    Err(_) => break,
+        // Wait briefly for more writes unless a flush barrier is already queued
+        // or arrives during the window.
+        let mut has_flush = batch.iter().any(|write| matches!(write, DbWrite::Flush(_)));
+        if batch.len() < FLUSH_BATCH_SIZE && !has_flush {
+            let deadline = tokio::time::sleep(std::time::Duration::from_millis(FLUSH_INTERVAL_MS));
+            tokio::pin!(deadline);
+            while batch.len() < FLUSH_BATCH_SIZE && !has_flush {
+                tokio::select! {
+                    () = &mut deadline => break,
+                    next = rx.recv() => match next {
+                        Some(write) => {
+                            has_flush = matches!(write, DbWrite::Flush(_));
+                            batch.push(write);
+                        }
+                        None => break,
+                    }
                 }
             }
         }
@@ -2520,7 +2712,6 @@ async fn flush_task(
         flush_pending_batch(&conn, &mut batch, &mut pending_error, &queued_capture_bytes).await;
     }
 
-    // Drain remaining writes on shutdown
     while let Ok(write) = rx.try_recv() {
         batch.push(write);
     }
@@ -2528,7 +2719,7 @@ async fn flush_task(
 }
 
 async fn flush_pending_batch(
-    conn: &Arc<Mutex<Connection>>,
+    conn: &Arc<SyncMutex<Connection>>,
     batch: &mut Vec<DbWrite>,
     pending_error: &mut Option<String>,
     queued_capture_bytes: &AtomicUsize,
@@ -2537,16 +2728,32 @@ async fn flush_pending_batch(
         return;
     }
 
-    let current_result = {
-        let conn = conn.lock().await;
-        match flush_batch(&conn, batch) {
+    let taken = std::mem::take(batch);
+    let conn = Arc::clone(conn);
+    let (current_result, returned_batch) = match tokio::task::spawn_blocking(move || {
+        let conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let res = match flush_batch(&conn, &taken) {
             Ok(()) => Ok(()),
             Err(error) => {
                 tracing::warn!("inspector db flush error: {error}");
                 Err(error.to_string())
             }
+        };
+        (res, taken)
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(error) => {
+            tracing::warn!("inspector db flush task panicked or cancelled: {error}");
+            if pending_error.is_none() {
+                *pending_error = Some(error.to_string());
+            }
+            return;
         }
     };
+    *batch = returned_batch;
+
     if let Err(error) = current_result
         && pending_error.is_none()
     {
@@ -2602,6 +2809,17 @@ fn flush_batch(conn: &Connection, batch: &[DbWrite]) -> Result<(), rusqlite::Err
     tx.commit()
 }
 
+fn fts_body_slice(bytes: &[u8]) -> &str {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return "";
+    };
+    if text.len() <= FTS_BODY_INDEX_CAP_BYTES {
+        text
+    } else {
+        &text[..text.floor_char_boundary(FTS_BODY_INDEX_CAP_BYTES)]
+    }
+}
+
 fn insert_request_row(
     conn: &Connection,
     webhook: &CapturedWebhook,
@@ -2610,36 +2828,31 @@ fn insert_request_row(
     let headers_json = serde_json::to_string(&webhook.request_headers).unwrap_or_default();
     let resp_headers_json = serde_json::to_string(&webhook.response_headers).unwrap_or_default();
 
-    // Extract text for FTS indexing (only index UTF-8 content)
-    let req_body_text = std::str::from_utf8(&webhook.request_body)
-        .unwrap_or("")
-        .to_string();
-    let res_body_text = std::str::from_utf8(&webhook.response_body)
-        .unwrap_or("")
-        .to_string();
+    let req_body_text = fts_body_slice(&webhook.request_body);
+    let res_body_text = fts_body_slice(&webhook.response_body);
 
     // Before INSERT OR REPLACE: if this ID already exists, delete its FTS entry.
     // INSERT OR REPLACE deletes the old row (and its rowid) then inserts a new one
     // with a new rowid, which would orphan the old FTS entry.
-    let old_rowid: Option<i64> = conn
-        .query_row(
-            "SELECT rowid FROM requests WHERE id = ?1",
-            params![webhook.id],
-            |row| row.get(0),
-        )
-        .ok();
+    let old_rowid: Option<i64> = {
+        let mut stmt = conn.prepare_cached("SELECT rowid FROM requests WHERE id = ?1")?;
+        stmt.query_row(params![webhook.id], |row| row.get(0)).ok()
+    };
     if let Some(old) = old_rowid {
-        conn.execute("DELETE FROM requests_fts WHERE rowid = ?1", params![old])?;
+        let mut stmt = conn.prepare_cached("DELETE FROM requests_fts WHERE rowid = ?1")?;
+        stmt.execute(params![old])?;
     }
 
-    conn.execute(
-        "INSERT OR REPLACE INTO requests
-         (id, session_id, timestamp, method, path, status, duration_ms,
-          provider, summary, signature_diagnostic,
-          request_headers, request_body, response_headers, response_body,
-          req_size, res_size, auto_acked, response_body_incomplete)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-        params![
+    {
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR REPLACE INTO requests
+             (id, session_id, timestamp, method, path, status, duration_ms,
+              provider, summary, signature_diagnostic,
+              request_headers, request_body, response_headers, response_body,
+              req_size, res_size, auto_acked, response_body_incomplete)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        )?;
+        stmt.execute(params![
             webhook.id,
             session_id,
             webhook.timestamp,
@@ -2658,26 +2871,23 @@ fn insert_request_row(
             webhook.response_body.len(),
             webhook.auto_acked,
             webhook.response_body_incomplete,
-        ],
-    )?;
+        ])?;
+    }
 
-    // Get the new rowid and insert into FTS
-    let new_rowid: i64 = conn.query_row(
-        "SELECT rowid FROM requests WHERE id = ?1",
-        params![webhook.id],
-        |row| row.get(0),
-    )?;
-    conn.execute(
-        "INSERT INTO requests_fts (rowid, path, summary, request_body, response_body)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
+    let new_rowid = conn.last_insert_rowid();
+    {
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO requests_fts (rowid, path, summary, request_body, response_body)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        stmt.execute(params![
             new_rowid,
             webhook.path,
             webhook.summary,
             req_body_text,
             res_body_text
-        ],
-    )?;
+        ])?;
+    }
 
     Ok(())
 }
@@ -3937,8 +4147,8 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let db = InspectorDb::open(project.path()).unwrap();
-            assert!(!keeps_wal_files(&*db.write_conn.lock().await));
-            assert!(!keeps_wal_files(&*db.read_conn.lock().await));
+            assert!(!keeps_wal_files(&db.write_conn.lock().unwrap()));
+            assert!(!keeps_wal_files(&db.read_conn.lock().unwrap()));
             assert!(!keeps_wal_files(&db.control_conn.lock().unwrap()));
         });
         drop(runtime);
@@ -4139,8 +4349,8 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let db = InspectorDb::open(&project).unwrap();
-            assert!(keeps_wal_files(&*db.write_conn.lock().await));
-            assert!(keeps_wal_files(&*db.read_conn.lock().await));
+            assert!(keeps_wal_files(&db.write_conn.lock().unwrap()));
+            assert!(keeps_wal_files(&db.read_conn.lock().unwrap()));
             assert!(keeps_wal_files(&db.control_conn.lock().unwrap()));
             drop(db);
             drop(InspectorDb::open_for_review(&project).unwrap());
@@ -5753,10 +5963,10 @@ mod tests {
         let control_conn = open_control_connection(&db_path).unwrap();
         let (write_tx, write_rx) = mpsc::channel(1);
         let queued_capture_bytes = Arc::new(AtomicUsize::new(0));
-        let write_conn = Arc::new(Mutex::new(write_conn));
+        let write_conn = Arc::new(SyncMutex::new(write_conn));
         let db = InspectorDb {
-            read_conn: Arc::new(Mutex::new(read_conn)),
-            control_conn: Arc::new(std::sync::Mutex::new(control_conn)),
+            read_conn: Arc::new(SyncMutex::new(read_conn)),
+            control_conn: Arc::new(SyncMutex::new(control_conn)),
             write_tx,
             queued_capture_bytes: Arc::clone(&queued_capture_bytes),
             db_path,
@@ -6058,7 +6268,7 @@ mod tests {
     async fn explicit_flush_reports_a_failure_from_an_earlier_batch() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
-        let conn = Arc::new(Mutex::new(conn));
+        let conn = Arc::new(SyncMutex::new(conn));
         let mut pending_error = None;
         let queued_capture_bytes = AtomicUsize::new(0);
         let webhook = Arc::new(make_webhook("orphaned-request", 200));
@@ -6198,7 +6408,7 @@ mod tests {
         // Simulate a raw delete (e.g., external tool, manual cleanup)
         // This leaves an orphaned FTS entry — but our search uses a JOIN
         {
-            let conn = db.read_conn.lock().await;
+            let conn = db.read_conn.lock().unwrap();
             conn.execute("DELETE FROM requests WHERE id = 'phantom-test'", [])
                 .unwrap();
         }
@@ -6237,7 +6447,7 @@ mod tests {
 
         // Old value must NOT be in FTS index (direct query, no JOIN masking)
         {
-            let conn = db.read_conn.lock().await;
+            let conn = db.read_conn.lock().unwrap();
             let old_fts: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM requests_fts WHERE requests_fts MATCH '\"original_value_abc\"'",
@@ -6253,7 +6463,7 @@ mod tests {
 
         // New value must exist exactly once in FTS
         {
-            let conn = db.read_conn.lock().await;
+            let conn = db.read_conn.lock().unwrap();
             let new_fts: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM requests_fts WHERE requests_fts MATCH '\"replaced_value_def\"'",
@@ -6445,6 +6655,107 @@ mod tests {
             assert!(matches!(error, OpenError::Damaged { .. }), "{error}");
             assert!(error.to_string().ends_with(ADVICE), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn targeted_queries_and_indexes_cover_tags_providers_failures_and_cleanup() {
+        let db = InspectorDb::open_temp().unwrap();
+        db.start_session("sess-1".to_string(), None, 3000).unwrap();
+
+        let mut ok_req = make_webhook("ok-1", 200);
+        ok_req.provider = Some(WebhookProvider::Stripe);
+        ok_req.request_body = vec![b'x'; 2048];
+        db.insert_request(ok_req, Some("sess-1".to_string()));
+
+        let mut fail_req = make_webhook("fail-1", 500);
+        fail_req.provider = Some(WebhookProvider::GitHub);
+        fail_req.request_body = vec![b'r'; 4096];
+        fail_req.response_body = br#"{"error":"boom_failure_canary"}"#.to_vec();
+        db.insert_request(fail_req, Some("sess-1".to_string()));
+        db.flush_pending_writes().await.unwrap();
+
+        db.update_tags("ok-1", &["alpha".to_string(), "beta".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_request_tags("ok-1").await.unwrap().as_deref(),
+            Some(r#"["alpha","beta"]"#)
+        );
+        assert_eq!(db.get_request_tags("missing").await.unwrap(), None);
+
+        assert_eq!(
+            db.list_session_providers("sess-1").await.unwrap(),
+            vec!["GitHub".to_string(), "Stripe".to_string()]
+        );
+
+        let failed = db.list_failed_webhooks(10).await.unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].id, "fail-1");
+        assert!(failed[0].request_body.is_empty());
+        assert_eq!(
+            failed[0].response_body,
+            br#"{"error":"boom_failure_canary"}"#
+        );
+
+        // Verify the three new indexes exist and are recognized by SQLite.
+        {
+            let conn = db.read_conn.lock().unwrap();
+            for index_name in [
+                "idx_requests_created_at",
+                "idx_requests_session_ts",
+                "idx_requests_provider_lower",
+            ] {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                        params![index_name],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(exists, 1, "missing expected index {index_name}");
+            }
+            conn.execute(
+                "UPDATE requests SET created_at = datetime('now', '-10 days') WHERE id = 'fail-1'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let deleted = db.cleanup(5).await.unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(db.count().await.unwrap(), 1);
+        assert!(
+            db.search("boom_failure_canary", None, None, None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn fts_body_indexing_caps_oversized_payloads_on_utf8_boundaries() {
+        let db = InspectorDb::open_temp().unwrap();
+        let mut webhook = make_webhook("big-fts", 200);
+        let mut body = format!("early_token_visible {}", "é".repeat(40_000));
+        body.push_str(" tail_token_beyond_cap");
+        webhook.request_body = body.as_bytes().to_vec();
+        db.insert_request(webhook, None);
+        db.flush_pending_writes().await.unwrap();
+
+        let early = db
+            .search("early_token_visible", None, None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(early.len(), 1);
+        let tail = db
+            .search("tail_token_beyond_cap", None, None, None, 10)
+            .await
+            .unwrap();
+        assert!(tail.is_empty());
+
+        // Full raw body remains intact in SQLite for inspection and replay.
+        let stored = db.get_webhook("big-fts").await.unwrap().unwrap();
+        assert_eq!(stored.request_body, body.as_bytes());
     }
 }
 

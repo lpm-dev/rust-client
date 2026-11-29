@@ -364,9 +364,8 @@ fn compute_fingerprint(webhook: &CapturedWebhook) -> String {
         .map(|e| e.message)
         .unwrap_or_default();
 
-    // Truncate the error message to avoid fingerprint explosion from dynamic data
     let error_prefix = if error_key.len() > 80 {
-        &error_key[..80]
+        &error_key[..error_key.floor_char_boundary(80)]
     } else {
         &error_key
     };
@@ -750,5 +749,15 @@ mod tests {
         let mut w2 = make_webhook(500, br#"{"error":"boom"}"#);
         w2.path = "/api/other".to_string();
         assert_ne!(compute_fingerprint(&w1), compute_fingerprint(&w2));
+    }
+
+    #[test]
+    fn fingerprint_truncates_multibyte_utf8_errors_without_panicking() {
+        let message = format!("{}ééé", "a".repeat(79));
+        let body = serde_json::json!({ "error": message }).to_string();
+        let wh = make_webhook(500, body.as_bytes());
+        let fp = compute_fingerprint(&wh);
+        assert!(fp.starts_with("500:/api/webhook:"));
+        assert!(fp.len() <= "500:/api/webhook:".len() + 80);
     }
 }

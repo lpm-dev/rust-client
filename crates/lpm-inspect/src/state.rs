@@ -9,8 +9,15 @@ use lpm_tunnel::webhook::CapturedWebhook;
 use lpm_tunnel::webhook_buffer::WebhookBuffer;
 use lpm_tunnel::ws_capture::WsEvent;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock as SyncRwLock};
 use tokio::sync::{RwLock, broadcast};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DbRefreshEvent {
+    Refresh,
+    StorageError,
+}
 
 /// Maximum number of requests held in the in-memory ring buffer.
 const DEFAULT_BUFFER_CAPACITY: usize = 1000;
@@ -121,6 +128,10 @@ struct Inner {
     db: Option<InspectorDb>,
     /// Whether SSE should watch SQLite for captures written by another process.
     observe_database: bool,
+    /// Shared broadcast channel for external-database revision notifications.
+    db_refresh_tx: broadcast::Sender<DbRefreshEvent>,
+    /// Whether a single shared observer task is currently polling `db_refresh_tx`.
+    db_watcher_running: AtomicBool,
     /// WebSocket events ring buffer (bounded, FIFO eviction).
     ws_events: RwLock<WsEventBuffer>,
     /// Broadcast channel for real-time WS event streaming to browser.
@@ -166,6 +177,7 @@ impl InspectorState {
     pub fn new_for_target(local_target: lpm_common::LocalTarget) -> Self {
         let (sse_tx, _) = broadcast::channel(SSE_BROADCAST_CAPACITY);
         let (ws_sse_tx, _) = broadcast::channel(SSE_BROADCAST_CAPACITY);
+        let (db_refresh_tx, _) = broadcast::channel(16);
         Self {
             inner: Arc::new(Inner {
                 buffer: RwLock::new(WebhookBuffer::with_limits(
@@ -175,6 +187,8 @@ impl InspectorState {
                 sse_tx,
                 db: None,
                 observe_database: false,
+                db_refresh_tx,
+                db_watcher_running: AtomicBool::new(false),
                 ws_events: RwLock::new(WsEventBuffer::new()),
                 ws_sse_tx,
                 session_id: SyncRwLock::new(None),
@@ -226,6 +240,7 @@ impl InspectorState {
     ) -> Self {
         let (sse_tx, _) = broadcast::channel(SSE_BROADCAST_CAPACITY);
         let (ws_sse_tx, _) = broadcast::channel(SSE_BROADCAST_CAPACITY);
+        let (db_refresh_tx, _) = broadcast::channel(16);
         Self {
             inner: Arc::new(Inner {
                 buffer: RwLock::new(WebhookBuffer::with_limits(
@@ -235,6 +250,8 @@ impl InspectorState {
                 sse_tx,
                 db: Some(db),
                 observe_database,
+                db_refresh_tx,
+                db_watcher_running: AtomicBool::new(false),
                 ws_events: RwLock::new(WsEventBuffer::new()),
                 ws_sse_tx,
                 session_id: SyncRwLock::new(None),
@@ -350,6 +367,22 @@ impl InspectorState {
         Ok(requests)
     }
 
+    /// Get failed requests (status >= 400) for failure pattern analysis without
+    /// loading unrelated 2xx/3xx captures or request bodies from SQLite.
+    pub async fn get_failed_persisted(&self) -> Result<Vec<CapturedWebhook>, rusqlite::Error> {
+        if let Some(ref db) = self.inner.db {
+            return db.list_failed_webhooks(DEFAULT_BUFFER_CAPACITY).await;
+        }
+        let buf = self.inner.buffer.read().await;
+        let mut requests: Vec<CapturedWebhook> = buf
+            .iter()
+            .filter(|w| w.response_status >= 400)
+            .cloned()
+            .collect();
+        requests.reverse();
+        Ok(requests)
+    }
+
     /// Get the number of requests in the buffer.
     pub async fn count(&self) -> usize {
         let buf = self.inner.buffer.read().await;
@@ -446,9 +479,129 @@ impl InspectorState {
             .collect()
     }
 
+    /// Aggregate WebSocket connection summaries without cloning buffered frame payloads.
+    pub async fn ws_connection_summaries(&self) -> Vec<crate::api::WsConnectionSummary> {
+        let buf = self.inner.ws_events.read().await;
+        let mut connections: std::collections::HashMap<&str, crate::api::WsConnectionSummary> =
+            std::collections::HashMap::new();
+
+        for event in &buf.events {
+            let conn_id = event.connection_id();
+            let entry = if let Some(entry) = connections.get_mut(conn_id) {
+                entry
+            } else {
+                connections
+                    .entry(conn_id)
+                    .or_insert_with(|| crate::api::WsConnectionSummary {
+                        connection_id: conn_id.to_owned(),
+                        url: String::new(),
+                        started_at: String::new(),
+                        ended_at: None,
+                        frame_count: 0,
+                        inbound_frames: 0,
+                        outbound_frames: 0,
+                        total_bytes: 0,
+                    })
+            };
+
+            match event.as_ref() {
+                WsEvent::Connected { url, timestamp, .. } => {
+                    entry.url.clone_from(url);
+                    entry.started_at.clone_from(timestamp);
+                }
+                WsEvent::Frame {
+                    direction, size, ..
+                } => {
+                    entry.frame_count += 1;
+                    entry.total_bytes += size;
+                    match direction {
+                        lpm_tunnel::ws_capture::FrameDirection::Inbound => {
+                            entry.inbound_frames += 1;
+                        }
+                        lpm_tunnel::ws_capture::FrameDirection::Outbound => {
+                            entry.outbound_frames += 1;
+                        }
+                    }
+                }
+                WsEvent::Closed { timestamp, .. } => {
+                    entry.ended_at = Some(timestamp.clone());
+                }
+            }
+        }
+
+        let mut result: Vec<crate::api::WsConnectionSummary> = connections.into_values().collect();
+        result.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        result
+    }
+
     /// Subscribe to the WS SSE broadcast channel.
     pub fn subscribe_ws(&self) -> broadcast::Receiver<Arc<WsEvent>> {
         self.inner.ws_sse_tx.subscribe()
+    }
+
+    /// Subscribe to shared external-database revision notifications, lazily
+    /// starting a single polling task shared across all connected SSE tabs.
+    pub(crate) async fn subscribe_db_refresh(&self) -> broadcast::Receiver<DbRefreshEvent> {
+        let rx = self.inner.db_refresh_tx.subscribe();
+        if self.inner.observe_database
+            && self.inner.db.is_some()
+            && !self.inner.db_watcher_running.load(Ordering::Acquire)
+        {
+            let initial_revision = self.database_revision().await.ok().flatten();
+            if self
+                .inner
+                .db_watcher_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let weak = Arc::downgrade(&self.inner);
+                tokio::spawn(async move {
+                    let mut revision = initial_revision;
+                    let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        let Some(inner) = weak.upgrade() else {
+                            break;
+                        };
+                        if inner.db_refresh_tx.receiver_count() == 0 {
+                            inner.db_watcher_running.store(false, Ordering::Release);
+                            if inner.db_refresh_tx.receiver_count() > 0
+                                && inner
+                                    .db_watcher_running
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        let Some(db) = inner.db.as_ref() else {
+                            inner.db_watcher_running.store(false, Ordering::Release);
+                            break;
+                        };
+                        match db.revision().await {
+                            Ok(next) if Some(next) != revision => {
+                                revision = Some(next);
+                                let _ = inner.db_refresh_tx.send(DbRefreshEvent::Refresh);
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::warn!("inspector database refresh failed: {error}");
+                                let _ = inner.db_refresh_tx.send(DbRefreshEvent::StorageError);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        rx
     }
 
     /// Get a reference to the database (if persistence is enabled).
@@ -963,5 +1116,82 @@ mod inspector_state_tests {
             state.get_tunnel_url().await.as_deref(),
             Some("https://new.lpm.fyi")
         );
+    }
+
+    #[tokio::test]
+    async fn ws_connection_summaries_aggregate_without_dropping_counts_or_ordering() {
+        use lpm_tunnel::ws_capture::FrameDirection;
+
+        let state = InspectorState::new(3000);
+        state
+            .push_ws_event(WsEvent::Connected {
+                connection_id: "c1".to_string(),
+                url: "ws://localhost:3000/a".to_string(),
+                headers: std::collections::HashMap::new(),
+                timestamp: "2026-04-06T12:00:00Z".to_string(),
+            })
+            .await;
+        state
+            .push_ws_event(WsEvent::captured_frame(
+                "c1".to_string(),
+                FrameDirection::Inbound,
+                b"hello",
+                false,
+                "2026-04-06T12:00:01Z".to_string(),
+            ))
+            .await;
+        state
+            .push_ws_event(WsEvent::captured_frame(
+                "c1".to_string(),
+                FrameDirection::Outbound,
+                b"world!",
+                false,
+                "2026-04-06T12:00:02Z".to_string(),
+            ))
+            .await;
+        state
+            .push_ws_event(WsEvent::Connected {
+                connection_id: "c2".to_string(),
+                url: "ws://localhost:3000/b".to_string(),
+                headers: std::collections::HashMap::new(),
+                timestamp: "2026-04-06T12:05:00Z".to_string(),
+            })
+            .await;
+
+        let summaries = state.ws_connection_summaries().await;
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].connection_id, "c2");
+        assert_eq!(summaries[1].connection_id, "c1");
+        assert_eq!(summaries[1].frame_count, 2);
+        assert_eq!(summaries[1].inbound_frames, 1);
+        assert_eq!(summaries[1].outbound_frames, 1);
+        assert_eq!(summaries[1].total_bytes, 11);
+    }
+
+    #[tokio::test]
+    async fn observer_db_refresh_broadcasts_external_commits_to_all_subscribers() {
+        let project = tempfile::tempdir().unwrap();
+        let writer = InspectorDb::open(project.path()).unwrap();
+        let observer_db = InspectorDb::open_for_review(project.path()).unwrap();
+        let state = InspectorState::with_db_observer(3000, observer_db);
+
+        let mut rx1 = state.subscribe_db_refresh().await;
+        let mut rx2 = state.subscribe_db_refresh().await;
+        assert!(state.inner.db_watcher_running.load(Ordering::Acquire));
+
+        writer
+            .start_session("ext-session".to_string(), None, 3000)
+            .unwrap();
+
+        let ev1 = tokio::time::timeout(std::time::Duration::from_secs(3), rx1.recv())
+            .await
+            .expect("first subscriber timed out")
+            .unwrap();
+        let ev2 = tokio::time::timeout(std::time::Duration::from_secs(3), rx2.recv())
+            .await
+            .expect("second subscriber timed out")
+            .unwrap();
+        assert_eq!(ev1, DbRefreshEvent::Refresh);
+        assert_eq!(ev2, DbRefreshEvent::Refresh);
     }
 }

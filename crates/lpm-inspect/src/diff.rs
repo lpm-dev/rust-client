@@ -14,6 +14,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use std::fmt::Write as _;
 
 /// A single diff entry representing one change between two JSON values.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -66,66 +67,60 @@ pub enum DiffKind {
 /// ```
 pub fn diff_json(old: &Value, new: &Value) -> Vec<DiffEntry> {
     let mut entries = Vec::new();
-    diff_recursive(old, new, String::new(), &mut entries);
+    let mut path = String::new();
+    diff_recursive(old, new, &mut path, &mut entries);
     entries
 }
 
-fn diff_recursive(old: &Value, new: &Value, path: String, entries: &mut Vec<DiffEntry>) {
-    // Same value — no diff
-    if old == new {
-        return;
-    }
-
+fn diff_recursive(old: &Value, new: &Value, path: &mut String, entries: &mut Vec<DiffEntry>) {
     match (old, new) {
-        // Both objects — compare keys structurally
         (Value::Object(old_map), Value::Object(new_map)) => {
-            // Keys removed (in old but not in new)
-            for key in old_map.keys() {
-                if !new_map.contains_key(key) {
-                    let child_path = format!("{path}/{}", escape_json_pointer(key));
+            let base_len = path.len();
+
+            for (key, old_val) in old_map {
+                path.push('/');
+                push_escaped_json_pointer(path, key);
+                if let Some(new_val) = new_map.get(key) {
+                    diff_recursive(old_val, new_val, path, entries);
+                } else {
                     entries.push(DiffEntry {
-                        path: child_path,
+                        path: path.clone(),
                         kind: DiffKind::Removed,
-                        old: Some(old_map[key].clone()),
+                        old: Some(old_val.clone()),
                         new: None,
                     });
                 }
+                path.truncate(base_len);
             }
 
-            // Keys added (in new but not in old)
-            for key in new_map.keys() {
+            for (key, new_val) in new_map {
                 if !old_map.contains_key(key) {
-                    let child_path = format!("{path}/{}", escape_json_pointer(key));
+                    path.push('/');
+                    push_escaped_json_pointer(path, key);
                     entries.push(DiffEntry {
-                        path: child_path,
+                        path: path.clone(),
                         kind: DiffKind::Added,
                         old: None,
-                        new: Some(new_map[key].clone()),
+                        new: Some(new_val.clone()),
                     });
-                }
-            }
-
-            // Keys in both — recurse to find nested changes
-            for key in old_map.keys() {
-                if let Some(new_val) = new_map.get(key) {
-                    let child_path = format!("{path}/{}", escape_json_pointer(key));
-                    diff_recursive(&old_map[key], new_val, child_path, entries);
+                    path.truncate(base_len);
                 }
             }
         }
 
-        // Both arrays — positional element comparison
         (Value::Array(old_arr), Value::Array(new_arr)) => {
+            let base_len = path.len();
             let max_len = old_arr.len().max(new_arr.len());
             for i in 0..max_len {
-                let child_path = format!("{path}/{i}");
+                path.push('/');
+                let _ = write!(path, "{i}");
                 match (old_arr.get(i), new_arr.get(i)) {
                     (Some(old_elem), Some(new_elem)) => {
-                        diff_recursive(old_elem, new_elem, child_path, entries);
+                        diff_recursive(old_elem, new_elem, path, entries);
                     }
                     (Some(old_elem), None) => {
                         entries.push(DiffEntry {
-                            path: child_path,
+                            path: path.clone(),
                             kind: DiffKind::Removed,
                             old: Some(old_elem.clone()),
                             new: None,
@@ -133,7 +128,7 @@ fn diff_recursive(old: &Value, new: &Value, path: String, entries: &mut Vec<Diff
                     }
                     (None, Some(new_elem)) => {
                         entries.push(DiffEntry {
-                            path: child_path,
+                            path: path.clone(),
                             kind: DiffKind::Added,
                             old: None,
                             new: Some(new_elem.clone()),
@@ -141,25 +136,43 @@ fn diff_recursive(old: &Value, new: &Value, path: String, entries: &mut Vec<Diff
                     }
                     (None, None) => unreachable!(),
                 }
+                path.truncate(base_len);
             }
         }
 
-        // Different types or different primitive values
         _ => {
-            entries.push(DiffEntry {
-                path,
-                kind: DiffKind::Changed,
-                old: Some(old.clone()),
-                new: Some(new.clone()),
-            });
+            if old != new {
+                entries.push(DiffEntry {
+                    path: path.clone(),
+                    kind: DiffKind::Changed,
+                    old: Some(old.clone()),
+                    new: Some(new.clone()),
+                });
+            }
         }
     }
 }
 
-/// Escape a JSON Pointer token per RFC 6901.
-/// `~` → `~0`, `/` → `~1`
+/// Append a JSON Pointer token escaped per RFC 6901 (`~` → `~0`, `/` → `~1`).
+fn push_escaped_json_pointer(buf: &mut String, token: &str) {
+    if !token.as_bytes().iter().any(|&b| b == b'~' || b == b'/') {
+        buf.push_str(token);
+        return;
+    }
+    for ch in token.chars() {
+        match ch {
+            '~' => buf.push_str("~0"),
+            '/' => buf.push_str("~1"),
+            other => buf.push(other),
+        }
+    }
+}
+
+#[cfg(test)]
 fn escape_json_pointer(token: &str) -> String {
-    token.replace('~', "~0").replace('/', "~1")
+    let mut out = String::with_capacity(token.len());
+    push_escaped_json_pointer(&mut out, token);
+    out
 }
 
 /// Compute a diff summary for display purposes.
@@ -446,5 +459,35 @@ mod tests {
         assert_eq!(diffs.len(), 1);
         assert_eq!(diffs[0].old, Some(json!(false)));
         assert_eq!(diffs[0].new, Some(json!(true)));
+    }
+
+    #[test]
+    fn nested_escaped_keys_and_arrays_produce_exact_rfc6901_paths() {
+        let old = json!({
+            "a/b": { "c~d": [ { "x": 1 }, { "x": 2 } ] },
+            "unchanged": { "deep": [1, 2, 3] }
+        });
+        let new = json!({
+            "a/b": { "c~d": [ { "x": 1 }, { "x": 3 }, { "x": 4 } ] },
+            "unchanged": { "deep": [1, 2, 3] },
+            "k~1/2": true
+        });
+        let diffs = diff_json(&old, &new);
+        assert_eq!(diffs.len(), 3);
+        assert!(
+            diffs
+                .iter()
+                .any(|d| d.path == "/a~1b/c~0d/1/x" && d.kind == DiffKind::Changed)
+        );
+        assert!(
+            diffs
+                .iter()
+                .any(|d| d.path == "/a~1b/c~0d/2" && d.kind == DiffKind::Added)
+        );
+        assert!(
+            diffs
+                .iter()
+                .any(|d| d.path == "/k~01~12" && d.kind == DiffKind::Added)
+        );
     }
 }

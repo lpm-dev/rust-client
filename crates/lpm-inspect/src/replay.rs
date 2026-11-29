@@ -12,6 +12,22 @@ use lpm_common::LpmError;
 use lpm_tunnel::webhook::CapturedWebhook;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::OnceLock;
+
+static REPLAY_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn replay_http_client() -> Result<&'static reqwest::Client, LpmError> {
+    REPLAY_HTTP_CLIENT
+        .get_or_init(|| {
+            lpm_http::client_builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .no_proxy()
+                .build()
+                .map_err(|e| format!("failed to create replay client: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| LpmError::Tunnel(e.clone()))
+}
 
 /// Options for replaying a single request with modifications.
 #[derive(Debug, Deserialize)]
@@ -101,17 +117,10 @@ pub async fn replay_with_options(
 ) -> Result<ReplayStudioResult, LpmError> {
     let target = replay_target(default_target, options.port)?;
 
-    // Build the modified webhook for replay
     let modified = apply_modifications(webhook, options);
+    let client = replay_http_client()?;
 
-    // Create a reqwest client for this replay
-    let client = lpm_http::client_builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .no_proxy()
-        .build()
-        .map_err(|e| LpmError::Tunnel(format!("failed to create replay client: {e}")))?;
-
-    let result = lpm_tunnel::webhook_replay::replay_webhook(&client, &modified, &target).await?;
+    let result = lpm_tunnel::webhook_replay::replay_webhook(client, &modified, &target).await?;
 
     // Diff the original and new response bodies
     let response_diff = diff_response_bodies(&webhook.response_body, &result.response_body);
