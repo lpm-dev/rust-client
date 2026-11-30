@@ -3282,6 +3282,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let directory = tempfile::tempdir().unwrap();
+        let _home = swiftpm_home(directory.path());
         let program = directory.path().join("swift-fails");
         std::fs::write(
             &program,
@@ -3302,6 +3303,16 @@ mod tests {
         );
     }
 
+    /// Holds HOME at `directory` while a test runs `swift`, whose SwiftPM
+    /// paths come from HOME, which other tests change.
+    #[cfg(unix)]
+    fn swiftpm_home(directory: &Path) -> crate::test_env::ScopedEnv {
+        crate::test_env::ScopedEnv::update([
+            ("HOME", Some(directory.as_os_str().to_owned())),
+            ("XDG_CONFIG_HOME", None),
+        ])
+    }
+
     #[cfg(unix)]
     fn failing_swift(directory: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3320,6 +3331,7 @@ mod tests {
     #[test]
     fn a_failed_dump_package_leaves_out_url_credentials_swift_printed() {
         let directory = tempfile::tempdir().unwrap();
+        let _home = swiftpm_home(directory.path());
         let program = failing_swift(directory.path());
 
         let error = spm_targets_with_program(directory.path(), program.as_os_str()).unwrap_err();
@@ -3337,6 +3349,7 @@ mod tests {
     #[test]
     fn a_failed_dependency_validation_leaves_out_url_credentials_swift_printed() {
         let directory = tempfile::tempdir().unwrap();
+        let _home = swiftpm_home(directory.path());
         let program = failing_swift(directory.path());
 
         let error =
@@ -4983,6 +4996,13 @@ let package = Package(
     #[cfg(unix)]
     #[test]
     fn waitid_error_under_ignored_sigchld_unregisters_child_and_leaves_no_stale_pid() {
+        // An ignored SIGCHLD reaps every child of the process, so other
+        // tests' waits would fail with ECHILD while this one runs.
+        if !crate::test_env::alone_in_a_process(
+            "swift_manifest::tests::waitid_error_under_ignored_sigchld_unregisters_child_and_leaves_no_stale_pid",
+        ) {
+            return;
+        }
         struct RestoreSigchld(libc::sighandler_t);
         impl Drop for RestoreSigchld {
             fn drop(&mut self) {
@@ -4993,8 +5013,8 @@ let package = Package(
             }
         }
 
-        // SAFETY: Setting SIGCHLD to SIG_IGN for this single-threaded unit test
-        // and restoring it unconditionally on drop.
+        // SAFETY: Setting SIGCHLD to SIG_IGN in a process that runs only this
+        // test, and restoring it unconditionally on drop.
         let prev = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
         let _restore = RestoreSigchld(prev);
 
