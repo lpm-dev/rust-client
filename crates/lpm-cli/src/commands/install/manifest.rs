@@ -71,7 +71,7 @@ pub(super) fn normalize_jsr_manifest_deps(
     for (name, spec) in deps.iter_mut() {
         if let Some(normalized) =
             lpm_resolver::normalize_jsr_dependency(name, spec).map_err(|err| {
-                LpmError::Registry(format!(
+                LpmError::PackageJson(format!(
                     "dep '{name}' in package.json has invalid spec '{spec}': {err}"
                 ))
             })?
@@ -171,7 +171,7 @@ impl StagedManifest {
 /// install rolls the manifest bytes back to their pre-stage state.
 ///
 /// Returns `Err(LpmError::NotFound)` if the manifest is missing,
-/// `Err(LpmError::Registry)` for parse/serialize failures.
+/// `Err(LpmError::PackageJson)` for parse/serialize failures.
 #[cfg(test)]
 pub(crate) fn stage_packages_to_manifest(
     pkg_json_path: &Path,
@@ -199,7 +199,7 @@ fn stage_packages_with_catalog_policy(
 
     let content = read_manifest_text(pkg_json_path)?;
     let mut doc: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| LpmError::Registry(e.to_string()))?;
+        serde_json::from_str(&content).map_err(|e| LpmError::PackageJson(e.to_string()))?;
 
     let dep_key = if save_dev {
         "devDependencies"
@@ -312,7 +312,7 @@ fn stage_packages_with_catalog_policy(
     // byte-for-byte.
     if doc_mutated {
         let updated =
-            serde_json::to_string_pretty(&doc).map_err(|e| LpmError::Registry(e.to_string()))?;
+            serde_json::to_string_pretty(&doc).map_err(|e| LpmError::PackageJson(e.to_string()))?;
         crate::install_recovery::write_manifest(pkg_json_path, &content, format!("{updated}\n"))?;
     }
 
@@ -602,7 +602,7 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
 
     let content = read_manifest_text(&staged.pkg_json_path)?;
     let mut doc: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| LpmError::Registry(e.to_string()))?;
+        serde_json::from_str(&content).map_err(|e| LpmError::PackageJson(e.to_string()))?;
 
     let dep_key = if staged.save_dev {
         "devDependencies"
@@ -733,7 +733,7 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
 
     if doc_mutated {
         let updated =
-            serde_json::to_string_pretty(&doc).map_err(|e| LpmError::Registry(e.to_string()))?;
+            serde_json::to_string_pretty(&doc).map_err(|e| LpmError::PackageJson(e.to_string()))?;
         crate::install_recovery::write_manifest(
             &staged.pkg_json_path,
             &content,
@@ -825,9 +825,9 @@ pub(super) fn resolve_catalog_policy_manifest_spec(
 
 fn parse_manifest_spec(package: &str, spec: &str) -> Result<lpm_resolver::Specifier, LpmError> {
     let normalized = lpm_resolver::normalize_jsr_dependency(package, spec)
-        .map_err(|error| LpmError::Registry(error.to_string()))?;
+        .map_err(|error| LpmError::PackageJson(error.to_string()))?;
     lpm_resolver::Specifier::parse(normalized.as_deref().unwrap_or(spec))
-        .map_err(|error| LpmError::Registry(error.to_string()))
+        .map_err(|error| LpmError::PackageJson(error.to_string()))
 }
 
 fn manifest_spec_has_source(package: &str, spec: &str) -> Result<bool, LpmError> {
@@ -918,7 +918,7 @@ async fn preflight_catalog_policy_rejection_cached(
 
     let content = read_manifest_text(&staged.pkg_json_path)?;
     let doc: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| LpmError::Registry(e.to_string()))?;
+        serde_json::from_str(&content).map_err(|e| LpmError::PackageJson(e.to_string()))?;
     let dep_key = if staged.save_dev {
         "devDependencies"
     } else {
@@ -1064,7 +1064,7 @@ async fn pin_staged_dist_tags_for_resolution_cached(
 
     let content = read_manifest_text(&staged.pkg_json_path)?;
     let mut doc: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| LpmError::Registry(e.to_string()))?;
+        serde_json::from_str(&content).map_err(|e| LpmError::PackageJson(e.to_string()))?;
 
     let dep_key = if staged.save_dev {
         "devDependencies"
@@ -1094,7 +1094,7 @@ async fn pin_staged_dist_tags_for_resolution_cached(
     }
 
     let updated =
-        serde_json::to_string_pretty(&doc).map_err(|e| LpmError::Registry(e.to_string()))?;
+        serde_json::to_string_pretty(&doc).map_err(|e| LpmError::PackageJson(e.to_string()))?;
     crate::install_recovery::write_manifest(
         &staged.pkg_json_path,
         &content,
@@ -1279,7 +1279,7 @@ fn preserved_source_targets(
             if let Some(text) = text {
                 let package: lpm_workspace::PackageJson =
                     serde_json::from_str(lpm_common::strip_utf8_bom_str(&text))
-                        .map_err(|error| LpmError::Registry(error.to_string()))?;
+                        .map_err(|error| LpmError::PackageJson(error.to_string()))?;
                 let workspace = crate::workspace_discovery_cache::discover_workspace(
                     path.parent().unwrap_or(Path::new(".")),
                 )
@@ -1872,7 +1872,7 @@ pub async fn run_install_filtered_add(
 
         if fail_if_no_match {
             let base = "no workspace packages matched the filter (--fail-if-no-match)";
-            return Err(LpmError::Script(match hint {
+            return Err(LpmError::Workspace(match hint {
                 Some(h) => format!("{base}\n\n{h}"),
                 None => base.to_string(),
             }));
@@ -1936,7 +1936,7 @@ pub async fn run_install_filtered_add(
     // halts BEFORE any `package.json` is touched.
     if targets.multi_member {
         confirm_multi_member_mutation(
-            "Adding",
+            MemberMutation::Add,
             requested_packages.len(),
             &targets.member_manifests,
             yes,
@@ -2650,13 +2650,13 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
     .map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::PackageJson(format!(
             "failed to read finalized {}: {e}",
             package_json_path.display(),
         ))
     })?;
     let package: lpm_workspace::PackageJson = serde_json::from_str(&package_json).map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::PackageJson(format!(
             "failed to parse finalized {}: {e}",
             package_json_path.display(),
         ))
@@ -2746,20 +2746,20 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
     .map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::PackageJson(format!(
             "failed to read finalized {}: {e}",
             package_json_path.display(),
         ))
     })?;
     let package: lpm_workspace::PackageJson = serde_json::from_str(&package_json).map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::PackageJson(format!(
             "failed to parse finalized {}: {e}",
             package_json_path.display(),
         ))
     })?;
 
     let mut lockfile = workspace_lockfile::read_project(project_dir).map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::Lockfile(format!(
             "failed to read lpm.lock after finalizing {}: {e}",
             project_dir.display(),
         ))
@@ -2788,7 +2788,7 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
 
     lockfile.importers.insert(".".to_string(), importer);
     workspace_lockfile::write(project_dir, lockfile).map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::Lockfile(format!(
             "failed to reconcile lpm.lock with finalized {}: {e}",
             project_dir.display(),
         ))

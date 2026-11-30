@@ -77,7 +77,7 @@ pub async fn run(
     }
 
     let pkg = lpm_workspace::read_package_json(&pkg_json_path)
-        .map_err(|e| LpmError::Registry(format!("failed to read package.json: {e}")))?;
+        .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
     let mut dep_entries = effective_manifest_dependencies(&pkg);
 
     if dep_entries.is_empty() {
@@ -117,8 +117,8 @@ pub async fn run(
     let mut skipped_non_registry: BTreeSet<String> = BTreeSet::new();
     for dependency in dep_entries {
         let resolved_range = resolved_ranges.remove(&dependency.name).ok_or_else(|| {
-            LpmError::Script(format!(
-                "internal outdated planner error: no resolved manifest range for {}",
+            LpmError::Internal(format!(
+                "outdated planner error: no resolved manifest range for {}",
                 dependency.name
             ))
         })?;
@@ -127,7 +127,7 @@ pub async fn run(
             continue;
         }
         let parsed_specifier = Specifier::parse(&resolved_range).map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::PackageJson(format!(
                 "dependency `{}` uses invalid package specifier `{}`: {error}",
                 dependency.name, dependency.range
             ))
@@ -505,7 +505,9 @@ async fn fetch_metadata(
     match route {
         MetadataRoute::Lpm => {
             let package = PackageName::parse(name).map_err(|error| {
-                LpmError::Script(format!("invalid LPM dependency name `{name}`: {error}"))
+                LpmError::InvalidPackageName(format!(
+                    "invalid LPM dependency name `{name}`: {error}"
+                ))
             })?;
             client
                 .revalidate_package_metadata_with_timings(&package)
@@ -534,13 +536,13 @@ fn plan_outdated_result(
     let installed = roots
         .root_package(&dependency.name, &dependency.lookup_name)
         .ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::NotFound(format!(
                 "no installed root resolution for '{}' targeting '{}'; run `lpm install`, then re-run `lpm outdated`",
                 dependency.name, dependency.lookup_name
             ))
         })?;
     let current = Version::parse(&installed.version).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Lockfile(format!(
             "installed root '{}' has invalid version '{}': {error}",
             dependency.name, installed.version
         ))

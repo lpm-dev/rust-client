@@ -1,4 +1,4 @@
-use lpm_common::LpmError;
+use lpm_common::{LpmError, ResolutionErrorContext, ResolutionFailureKind};
 use lpm_registry::PackageMetadata;
 use lpm_resolver::{CanonicalKey, ReleaseTimeStatus, ResolverPolicy, TrustPolicyMode};
 use lpm_semver::{Version, VersionReq};
@@ -188,12 +188,14 @@ fn resolve_direct_tag_or_exact(
             {
                 Ok(version.clone())
             } else if !metadata.versions.contains_key(version) {
-                Err(LpmError::Script(format!(
+                Err(LpmError::Registry(format!(
                     "registry tag '{spec}' for '{}' points to missing version '{version}'",
                     metadata.name
                 )))
             } else {
-                Err(policy_blocked_error(&canonical, metadata, version, policy))
+                Err(policy_blocked_error(
+                    &canonical, metadata, spec, version, policy,
+                ))
             },
         );
     }
@@ -203,7 +205,9 @@ fn resolve_direct_tag_or_exact(
             if version_allowed_by_policy(&canonical, metadata, spec, policy) {
                 Ok(spec.to_string())
             } else {
-                Err(policy_blocked_error(&canonical, metadata, spec, policy))
+                Err(policy_blocked_error(
+                    &canonical, metadata, spec, spec, policy,
+                ))
             },
         );
     }
@@ -216,15 +220,16 @@ fn resolve_range_against_versions(
     spec: &str,
     versions: &[Version],
 ) -> Result<String, LpmError> {
-    let req = VersionReq::parse(spec)
-        .map_err(|e| LpmError::Script(format!("could not parse version token '{spec}': {e}")))?;
+    let req = VersionReq::parse(spec).map_err(|e| {
+        LpmError::InvalidVersionRange(format!("could not parse version token '{spec}': {e}"))
+    })?;
     if let Some(version) = versions.iter().rev().find(|version| req.matches(version)) {
         return Ok(version.to_string());
     }
 
     let mut available = parse_versions(metadata);
     available.sort();
-    Err(LpmError::Script(format!(
+    let reason = format!(
         "no version of '{}' satisfies '{}'. Available: {}",
         metadata.name,
         spec,
@@ -235,7 +240,36 @@ fn resolve_range_against_versions(
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ")
-    )))
+    );
+    Err(resolution_error(
+        metadata,
+        spec,
+        ResolutionFailureKind::NoMatchingVersion,
+        reason,
+        Some(&available),
+    ))
+}
+
+fn resolution_error(
+    metadata: &PackageMetadata,
+    requested: &str,
+    kind: ResolutionFailureKind,
+    reason: String,
+    sorted_available: Option<&[Version]>,
+) -> LpmError {
+    LpmError::Resolution(Box::new(ResolutionErrorContext {
+        package: metadata.name.clone(),
+        requested: requested.to_string(),
+        dependency: metadata.name.clone(),
+        required_by: None,
+        kind,
+        reason,
+        available_versions: sorted_available.map(<[Version]>::len),
+        newest_version: sorted_available
+            .and_then(<[Version]>::last)
+            .map(ToString::to_string),
+        derivation: None,
+    }))
 }
 
 pub(crate) fn allowed_version_index(
@@ -245,13 +279,13 @@ pub(crate) fn allowed_version_index(
     let canonical = CanonicalKey::from_dep_name(&metadata.name);
     let parsed_latest = if let Some(latest) = metadata.latest_version_tag() {
         if !metadata.versions.contains_key(latest) {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Registry(format!(
                 "registry tag 'latest' for '{}' points to missing version '{latest}'",
                 metadata.name
             )));
         }
         Some(Version::parse(latest).map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Registry(format!(
                 "registry tag 'latest' for '{}' contains invalid version '{latest}': {error}",
                 metadata.name
             ))
@@ -296,14 +330,14 @@ pub(crate) fn allowed_version_index(
         .and_then(|version| Version::parse(version).ok())
         .or_else(|| parse_versions(metadata).into_iter().max());
     let Some(candidate) = candidate else {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Registry(format!(
             "registry returned no parseable versions for '{}'",
             metadata.name
         )));
     };
     let candidate = candidate.to_string();
     Err(policy_blocked_error(
-        &canonical, metadata, &candidate, policy,
+        &canonical, metadata, &candidate, &candidate, policy,
     ))
 }
 
@@ -424,7 +458,9 @@ pub(crate) fn resolve_version_spec_with_policy(
         return if version_allowed_by_policy(&canonical, metadata, version, policy) {
             Ok(version.clone())
         } else {
-            Err(policy_blocked_error(&canonical, metadata, version, policy))
+            Err(policy_blocked_error(
+                &canonical, metadata, spec, version, policy,
+            ))
         };
     }
     if metadata.versions.contains_key(spec) {
@@ -432,7 +468,9 @@ pub(crate) fn resolve_version_spec_with_policy(
         return if version_allowed_by_policy(&canonical, metadata, spec, policy) {
             Ok(spec.to_string())
         } else {
-            Err(policy_blocked_error(&canonical, metadata, spec, policy))
+            Err(policy_blocked_error(
+                &canonical, metadata, spec, spec, policy,
+            ))
         };
     }
     allowed_version_index(metadata, policy)?.resolve_spec(metadata, spec, policy)
@@ -468,6 +506,7 @@ fn version_allowed_by_policy(
 fn policy_blocked_error(
     canonical: &CanonicalKey,
     metadata: &PackageMetadata,
+    requested: &str,
     version: &str,
     policy: &ResolverPolicy,
 ) -> LpmError {
@@ -497,7 +536,13 @@ fn policy_blocked_error(
             policy.minimum_release_age_secs()
         ),
     };
-    LpmError::Script(format!("{}@{version} is blocked: {detail}", metadata.name))
+    resolution_error(
+        metadata,
+        requested,
+        ResolutionFailureKind::PolicyBlocked,
+        format!("{}@{version} is blocked: {detail}", metadata.name),
+        None,
+    )
 }
 
 #[cfg(test)]

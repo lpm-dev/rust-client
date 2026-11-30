@@ -95,7 +95,7 @@ pub(super) async fn handle_swift_lpm_deps(
     no_install_deps: bool,
     skills: crate::lpm_skills_config::LpmSkillsPreference,
     no_engine_strict: bool,
-    pm: &str,
+    pm: super::PackageManagerChoice,
     traversal: &mut SwiftTraversal,
 ) -> Result<(), LpmError> {
     // Check versionMeta for swift manifest dependencies

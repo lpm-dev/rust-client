@@ -126,8 +126,8 @@ pub(crate) use validation::{FrozenLockfileMode, install_running_in_ci};
 use validation::{
     LockfileValidationInput, LockfileValidationState, validate_install_lockfile_state,
 };
-pub(crate) use workspace::confirm_multi_member_mutation;
 use workspace::*;
+pub(crate) use workspace::{MemberMutation, confirm_multi_member_mutation};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct InstallOmitPolicy {
@@ -1131,7 +1131,7 @@ async fn run_install_pipeline(
         // member; one that finds them itself covers only part of the
         // workspace and couldn't replace the lockfile without dropping them.
         if expectations.locked_integrities.is_some() && workspace_root.is_some() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Lockfile(format!(
                 "{} was written by `lpm migrate`, and every workspace member must be checked \
                  against the integrities it recorded before it's replaced. Run `lpm install` \
                  from the workspace root, which installs every member.",
@@ -1480,7 +1480,7 @@ async fn run_with_options_under_store_lock(
     {
         Some(
             lpm_workspace::read_package_json(&policy_project_dir.join("package.json")).map_err(
-                |error| LpmError::Registry(format!("failed to read caller policy: {error}")),
+                |error| LpmError::PackageJson(format!("failed to read caller policy: {error}")),
             )?,
         )
     } else {
@@ -1720,7 +1720,7 @@ async fn run_with_options_under_store_lock(
 
     if deps.is_empty() && workspace_member_deps.is_empty() {
         if let Some(key) = current_patches.keys().min() {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::NotFound(format!(
                 "{key} declared in lpm.patchedDependencies but this project has no dependencies — remove the stale registration with `lpm patch-remove {key}`"
             )));
         }
@@ -2301,7 +2301,7 @@ async fn run_with_options_under_store_lock(
                     .is_none_or(|integrity| package.integrity.as_ref() == Some(integrity))
         });
         if !matches {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Exec(format!(
                 "dlx installation of '{}' differs from the project lockfile version, source, or integrity",
                 expected.name
             )));

@@ -178,7 +178,7 @@ pub(crate) async fn run_recursive_workspace_install(
             post_discovery_root_stamp,
         );
         if workspace.root != workspace_root {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Workspace(format!(
                 "workspace root changed while waiting for the install transaction ({} -> {}); \
                  retry the command",
                 workspace_root.display(),
@@ -203,7 +203,7 @@ pub(crate) async fn run_recursive_workspace_install(
             .collect::<Result<Vec<_>, _>>()?;
         if targets.is_empty() {
             if fail_if_no_match {
-                return Err(LpmError::Script(
+                return Err(LpmError::Workspace(
                     "no workspace packages matched the filter (--fail-if-no-match)".into(),
                 ));
             }
@@ -623,7 +623,7 @@ pub(crate) async fn run_recursive_workspace_install(
                     }
                     Err(join_error) => {
                         if first_error.is_none() && !join_error.is_cancelled() {
-                            first_error = Some(LpmError::Script(format!(
+                            first_error = Some(LpmError::Internal(format!(
                                 "workspace install worker failed: {join_error}"
                             )));
                         }
@@ -774,21 +774,20 @@ fn rollback_workspace_project_state(
     error: LpmError,
 ) -> LpmError {
     let rollback_errors = coordinator.rollback();
-    if rollback_errors.is_empty() {
-        error
-    } else {
-        LpmError::Script(format!(
-            "{error}; workspace project-state rollback incomplete: {}",
+    if !rollback_errors.is_empty() {
+        crate::output::warn(&format!(
+            "workspace project-state rollback incomplete: {}",
             rollback_errors.join("; ")
-        ))
+        ));
     }
+    error
 }
 
 fn find_recursive_workspace_root(cwd: &Path) -> Result<PathBuf, LpmError> {
     lpm_workspace::find_workspace_root(cwd)
-        .map_err(|error| LpmError::Script(format!("workspace discovery failed: {error}")))?
+        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?
         .ok_or_else(|| {
-            LpmError::Script(
+            LpmError::Workspace(
                 "`--recursive` requires a workspace. Run `lpm install` without `--recursive` \
                  for a standalone project."
                     .into(),
@@ -798,9 +797,9 @@ fn find_recursive_workspace_root(cwd: &Path) -> Result<PathBuf, LpmError> {
 
 fn discover_recursive_workspace(cwd: &Path) -> Result<lpm_workspace::Workspace, LpmError> {
     lpm_workspace::discover_workspace(cwd)
-        .map_err(|error| LpmError::Script(format!("workspace discovery failed: {error}")))?
+        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?
         .ok_or_else(|| {
-            LpmError::Script(
+            LpmError::Workspace(
                 "`--recursive` requires a workspace. Run `lpm install` without `--recursive` \
                  for a standalone project."
                     .into(),
@@ -1001,7 +1000,7 @@ async fn run_workspace_target_install(
         let mut refreshed = (*base_workspace).clone();
         crate::workspace_discovery_cache::refresh_target(&mut refreshed, &plan.path).map_err(
             |error| {
-                LpmError::Script(format!(
+                LpmError::Workspace(format!(
                     "failed to refresh workspace package {}: {error}",
                     plan.path.display()
                 ))

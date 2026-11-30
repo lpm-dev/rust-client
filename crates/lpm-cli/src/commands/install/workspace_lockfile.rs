@@ -43,7 +43,7 @@ impl WorkspaceLockfileCoordinator {
         let path = root.join(lpm_lockfile::LOCKFILE_NAME);
         let root_lockfile = if path.exists() {
             let lockfile = lpm_lockfile::ValidatedLockfile::read_fast(&path).map_err(|error| {
-                LpmError::Registry(format!(
+                LpmError::Lockfile(format!(
                     "failed to read workspace lockfile {}: {error}",
                     path.display()
                 ))
@@ -107,7 +107,7 @@ impl WorkspaceLockfileCoordinator {
             }
             let lockfile =
                 lpm_lockfile::ValidatedLockfile::read_fast(&importer_path).map_err(|error| {
-                    LpmError::Registry(format!(
+                    LpmError::Lockfile(format!(
                         "failed to read importer lockfile {}: {error}",
                         importer_path.display()
                     ))
@@ -383,13 +383,13 @@ impl WorkspaceLockfileCoordinator {
         importer: Option<&str>,
     ) -> Result<(), LpmError> {
         if self.exact_graph_migration_pending {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Lockfile(
                 "workspace lockfile requires an exact-graph upgrade; cannot modify lpm.lock in frozen mode. Run `lpm install` first."
                     .to_string(),
             ));
         }
         if self.migration_pending {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Lockfile(
                 "workspace lockfile requires migration (legacy member lockfiles or older schema version); cannot modify lockfiles in frozen mode. Run `lpm install` first."
                     .to_string(),
             ));
@@ -401,7 +401,7 @@ impl WorkspaceLockfileCoordinator {
                 .keys()
                 .find(|existing_importer| !self.valid_importers.contains(*existing_importer))
             {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Lockfile(format!(
                     "workspace lockfile contains removed importer {obsolete:?} and cannot be modified in frozen mode. Run `lpm install` to update lpm.lock."
                 )));
             }
@@ -413,7 +413,7 @@ impl WorkspaceLockfileCoordinator {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .contains(importer)
             {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Lockfile(format!(
                     "workspace importer {importer:?} is missing from lpm.lock in frozen mode. Run `lpm install` to update lpm.lock."
                 )));
             }
@@ -424,7 +424,7 @@ impl WorkspaceLockfileCoordinator {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(importer)
         {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Lockfile(
                 "workspace lockfile is missing and cannot be created in frozen mode. Run `lpm install` first."
                     .to_string(),
             ));
@@ -451,7 +451,7 @@ impl WorkspaceLockfileCoordinator {
                 .iter()
                 .any(|(importer, _)| !non_persisting.contains(*importer))
             {
-                return Err(LpmError::Registry(
+                return Err(LpmError::Lockfile(
                     "workspace lockfile is missing and cannot be created in frozen mode. Run `lpm install` first."
                         .to_string(),
                 ));
@@ -464,7 +464,7 @@ impl WorkspaceLockfileCoordinator {
                 continue;
             }
             let Some(locked) = lockfile.importers.get(importer) else {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Lockfile(format!(
                     "workspace importer {importer:?} is missing from lpm.lock in frozen mode. Run `lpm install` to update lpm.lock."
                 )));
             };
@@ -511,7 +511,7 @@ impl WorkspaceLockfileCoordinator {
             {
                 return Ok(());
             }
-            return Err(LpmError::Registry(
+            return Err(LpmError::Lockfile(
                 "workspace lockfile is missing and cannot be created in frozen mode. Run `lpm install` first."
                     .to_string(),
             ));
@@ -520,7 +520,7 @@ impl WorkspaceLockfileCoordinator {
             if !existing.as_lockfile().importers.contains_key(importer)
                 && !non_persisting_importers.contains(importer)
             {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Lockfile(format!(
                     "workspace importer {importer:?} is missing from lpm.lock in frozen mode. Run `lpm install` to update lpm.lock."
                 )));
             }
@@ -528,7 +528,7 @@ impl WorkspaceLockfileCoordinator {
         if !staged.is_empty() {
             for importer in staged.keys() {
                 if !self.valid_importers.contains(importer) {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Lockfile(format!(
                         "workspace importer {importer:?} is no longer a member and cannot be modified in frozen mode. Run `lpm install` to update lpm.lock."
                     )));
                 }
@@ -544,7 +544,7 @@ impl WorkspaceLockfileCoordinator {
                 .update_workspace_importers(&self.valid_importers, replacements)
                 .map_err(lockfile_error)?;
             if existing.as_lockfile() != &union {
-                return Err(LpmError::Registry(
+                return Err(LpmError::Lockfile(
                     "workspace lockfile is out of date and cannot be modified in frozen mode. Run `lpm install` to update lpm.lock."
                         .to_string(),
                 ));
@@ -611,7 +611,7 @@ impl WorkspaceLockfileCoordinator {
                 !staged.contains_key(*importer) && !non_persisting_importers.contains(*importer)
             })
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Lockfile(format!(
                 "{} was written by `lpm migrate`, and this install doesn't cover workspace \
                  importer {importer:?}, so replacing the lockfile now would drop the integrities \
                  recorded for it before it's checked. Run `lpm install --recursive` from the \
@@ -630,7 +630,7 @@ impl WorkspaceLockfileCoordinator {
                     !staged.contains_key(*importer) && !non_persisting_importers.contains(*importer)
                 })
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Lockfile(format!(
                 "workspace lockfile upgrade requires a fresh projection for importer {importer:?}; run `lpm install --recursive` from the workspace root"
             )));
         }
@@ -746,7 +746,7 @@ fn drop_unrecordable_tarball_hints(
 }
 
 fn lockfile_error(error: lpm_lockfile::LockfileError) -> LpmError {
-    LpmError::Registry(format!("workspace lockfile transaction failed: {error}"))
+    LpmError::Lockfile(format!("workspace lockfile transaction failed: {error}"))
 }
 
 struct WorkspaceLockfileTarget {
@@ -809,7 +809,7 @@ where
     })?;
     if let Ok(active_root) = ACTIVE_PROJECT_INSTALL_ROOT.try_with(Clone::clone) {
         if active_root != canonical_root {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Workspace(format!(
                 "nested install transaction changed project root ({} -> {}); retry the command",
                 active_root.display(),
                 canonical_root.display(),
@@ -974,7 +974,7 @@ where
                     || lpm_workspace::workspace_declares_member(&root, project_dir)
                         .map_err(|error| LpmError::Workspace(error.to_string()))?)
             {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Workspace(format!(
                     "a workspace rooted at {} appeared while waiting for the install transaction; retry the command",
                     root.display(),
                 )));
@@ -1115,7 +1115,7 @@ where
     let Some(workspace_root) = find_workspace_root(cwd)? else {
         let transaction = async {
             if let Some(root) = find_workspace_root(cwd)? {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Workspace(format!(
                     "a workspace rooted at {} appeared while waiting for the install transaction; retry the command",
                     root.display(),
                 )));
@@ -1178,17 +1178,17 @@ where
 
 fn find_workspace_root(project_dir: &Path) -> Result<Option<PathBuf>, LpmError> {
     lpm_workspace::find_workspace_root(project_dir)
-        .map_err(|error| LpmError::Script(format!("workspace discovery failed: {error}")))
+        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))
 }
 
 fn discover_workspace(project_dir: &Path) -> Result<Option<lpm_workspace::Workspace>, LpmError> {
     lpm_workspace::discover_workspace(project_dir)
-        .map_err(|error| LpmError::Script(format!("workspace discovery failed: {error}")))
+        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))
 }
 
 fn workspace_changed_while_waiting(expected: &Path, actual: Option<&Path>) -> LpmError {
     let actual = actual.map_or_else(|| "none".to_string(), |root| root.display().to_string());
-    LpmError::Script(format!(
+    LpmError::Workspace(format!(
         "workspace root changed while waiting for the install transaction ({} -> {actual}); retry the command",
         expected.display(),
     ))
@@ -1229,7 +1229,7 @@ pub(crate) fn commit_manifest_transaction_checked(
         .is_ok();
     if !staged && let Some(transaction) = transaction {
         transaction.verify_guarded_paths().map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::ProjectFile(format!(
                 "project files changed during the transaction: {error}"
             ))
         })?;
@@ -1248,7 +1248,7 @@ fn commit_pending_manifest_transactions() -> Result<(), LpmError> {
         );
         for transaction in &transactions {
             transaction.verify_guarded_paths().map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::ProjectFile(format!(
                     "project files changed during the transaction: {error}"
                 ))
             })?;
@@ -1262,7 +1262,7 @@ fn commit_pending_manifest_transactions() -> Result<(), LpmError> {
 
 pub(super) fn importer_key(root: &Path, target: &Path) -> Result<String, LpmError> {
     let relative = target.strip_prefix(root).map_err(|_| {
-        LpmError::Script(format!(
+        LpmError::Internal(format!(
             "workspace target {} is outside root {}",
             target.display(),
             root.display()
@@ -1271,7 +1271,7 @@ pub(super) fn importer_key(root: &Path, target: &Path) -> Result<String, LpmErro
     let mut importer = String::new();
     for component in relative.components() {
         let value = component.as_os_str().to_str().ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Workspace(format!(
                 "workspace target {} is not valid UTF-8",
                 target.display()
             ))

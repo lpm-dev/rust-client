@@ -74,13 +74,15 @@ pub fn install_root_for(manifest: &Path) -> &Path {
 /// | Workspace? | `-w`? | `--filter`? | cwd location | Result |
 /// |---|---|---|---|---|
 /// | no  | -   | -   | anywhere       | `members = [cwd/package.json]` (standalone) |
-/// | no  | yes | any | anywhere       | error: `-w` requires workspace |
+/// | no  | yes | -   | anywhere       | error: `-w` requires workspace |
 /// | no  | -   | yes | anywhere       | error: `--filter` requires workspace |
-/// | yes | yes | yes | anywhere       | error: `-w` and `--filter` are contradictory |
 /// | yes | yes | -   | anywhere       | `members = [workspace_root/package.json]` |
 /// | yes | -   | yes | anywhere       | `members = FilterEngine` result (may be 0..N) |
 /// | yes | -   | -   | inside member  | `members = [current_member/package.json]` |
 /// | yes | -   | -   | at root        | error: ambiguous (only when `has_packages == true`) |
+///
+/// The argument parser rejects `-w` together with a filter, so no caller
+/// passes both.
 ///
 /// **Special case:** the "ambiguous workspace root" error only fires when
 /// the user is adding/removing packages. Bare `lpm install` (refresh from
@@ -99,29 +101,23 @@ pub fn resolve_install_targets(
     workspace_root_flag: bool,
     has_packages: bool,
 ) -> Result<InstallTargets, LpmError> {
-    // ── Mutual exclusion: -w and --filter never compose ──────────────────
-    if workspace_root_flag
-        && (!filters.is_empty()
-            || !filter_prod.is_empty()
-            || !changed_files_ignore_pattern.is_empty()
-            || !test_pattern.is_empty())
-    {
-        return Err(LpmError::Script(
-            "`-w` (workspace root) and `--filter` cannot be used together. \
-             This also applies to `--filter-prod`, `--changed-files-ignore-pattern`, and `--test-pattern`. \
-             Pick one: `-w` to target the workspace root, or a filter to target specific members."
-                .into(),
-        ));
-    }
+    debug_assert!(
+        !workspace_root_flag
+            || (filters.is_empty()
+                && filter_prod.is_empty()
+                && changed_files_ignore_pattern.is_empty()
+                && test_pattern.is_empty()),
+        "the argument parser rejects `-w` with a workspace filter"
+    );
 
     // ── Detect workspace ─────────────────────────────────────────────────
     let workspace = lpm_workspace::discover_workspace(cwd)
-        .map_err(|e| LpmError::Script(format!("workspace discovery failed: {e}")))?;
+        .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?;
 
     // ── Branch A: not in a workspace ─────────────────────────────────────
     let Some(workspace) = workspace else {
         if workspace_root_flag {
-            return Err(LpmError::Script(
+            return Err(LpmError::Workspace(
                 "`-w` requires a workspace. The current directory is a standalone project — \
                  just run `lpm install` without `-w` to operate on the local package.json."
                     .into(),
@@ -132,7 +128,7 @@ pub fn resolve_install_targets(
             || !changed_files_ignore_pattern.is_empty()
             || !test_pattern.is_empty()
         {
-            return Err(LpmError::Script(
+            return Err(LpmError::Workspace(
                 "`--filter` requires a workspace. This also applies to `--filter-prod`, \
                  `--changed-files-ignore-pattern`, and `--test-pattern`. The current directory \
                  is a standalone project. Run from inside a workspace, or omit filters for a regular install."
@@ -213,7 +209,7 @@ pub fn resolve_install_targets(
     // packages → bare refresh, target = root.
     if cwd_canonical == workspace_root_canonical {
         if has_packages {
-            return Err(LpmError::Script(
+            return Err(LpmError::Ambiguous(
                 "ambiguous workspace root: `lpm install <pkg>` (or uninstall) at the workspace root \
                  needs to know WHERE to add the package. Use one of:\n  \
                  - `-w` to add to the root package.json itself\n  \
@@ -234,7 +230,7 @@ pub fn resolve_install_targets(
     // (e.g., a tools/ subdir, or .git/). Treat this like the workspace root
     // case: ambiguous when packages are passed, otherwise refresh from root.
     if has_packages {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Workspace(format!(
             "the current directory {cwd:?} is inside the workspace but not in any member package. \
              Use `-w` to target the workspace root, `--filter <member>` to target a specific member, \
              or `cd` into a member directory."
@@ -383,22 +379,6 @@ mod tests {
         assert!(
             msg.contains("`--filter` requires a workspace"),
             "expected --filter workspace error, got: {msg}"
-        );
-    }
-
-    // ── Decision matrix cell 4: workspace + -w + --filter → error ─────────
-
-    #[test]
-    fn workspace_with_w_and_filter_together_hard_errors() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_workspace(tmp.path(), &[("foo", "packages/foo")]);
-
-        let err =
-            resolve_install_targets(tmp.path(), &["foo".to_string()], true, true).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("`-w` (workspace root) and `--filter` cannot be used together"),
-            "expected mutual-exclusion error, got: {msg}"
         );
     }
 

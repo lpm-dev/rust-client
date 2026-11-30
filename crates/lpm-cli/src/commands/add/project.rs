@@ -80,22 +80,67 @@ pub(super) fn detect_framework(project_dir: &Path) -> String {
 // Package manager detection (for --pm=auto)
 // ---------------------------------------------------------------------------
 
+/// The package manager `lpm add --pm` installs a source package's
+/// dependencies with; `auto` picks one from the project's lockfiles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub enum PackageManagerChoice {
+    Lpm,
+    Npm,
+    Pnpm,
+    Yarn,
+    Bun,
+    Auto,
+}
+
+/// A package manager `lpm add` can run, with `auto` already resolved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PackageManager {
+    Lpm,
+    Npm,
+    Pnpm,
+    Yarn,
+    Bun,
+}
+
+impl PackageManager {
+    pub(super) fn resolve(choice: PackageManagerChoice, project_dir: &Path) -> Self {
+        match choice {
+            PackageManagerChoice::Lpm => Self::Lpm,
+            PackageManagerChoice::Npm => Self::Npm,
+            PackageManagerChoice::Pnpm => Self::Pnpm,
+            PackageManagerChoice::Yarn => Self::Yarn,
+            PackageManagerChoice::Bun => Self::Bun,
+            PackageManagerChoice::Auto => detect_package_manager(project_dir),
+        }
+    }
+
+    /// The executable this package manager runs as.
+    pub(super) const fn command(self) -> &'static str {
+        match self {
+            Self::Lpm => "lpm",
+            Self::Npm => "npm",
+            Self::Pnpm => "pnpm",
+            Self::Yarn => "yarn",
+            Self::Bun => "bun",
+        }
+    }
+}
+
 /// Detect the package manager from lockfile presence in the project directory.
-pub(super) fn detect_package_manager(project_dir: &Path) -> String {
+pub(super) fn detect_package_manager(project_dir: &Path) -> PackageManager {
     if project_dir.join("pnpm-lock.yaml").exists() {
-        "pnpm"
+        PackageManager::Pnpm
     } else if project_dir.join("yarn.lock").exists() {
-        "yarn"
+        PackageManager::Yarn
     } else if project_dir.join("bun.lockb").exists() || project_dir.join("bun.lock").exists() {
-        "bun"
+        PackageManager::Bun
     } else if project_dir.join("package-lock.json").exists()
         || project_dir.join("npm-shrinkwrap.json").exists()
     {
-        "npm"
+        PackageManager::Npm
     } else {
-        "lpm"
+        PackageManager::Lpm
     }
-    .to_string()
 }
 
 pub(super) fn detect_buyer_alias(project_dir: &Path, target_dir: &Path) -> Option<String> {
@@ -515,7 +560,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join("npm-shrinkwrap.json"), "{}").unwrap();
 
-        assert_eq!(detect_package_manager(project.path()), "npm");
+        assert_eq!(detect_package_manager(project.path()), PackageManager::Npm);
     }
 
     #[test]

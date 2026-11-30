@@ -482,6 +482,70 @@ async fn install_global_min_release_age_cli_override_blocks_fresh_package() {
 }
 
 #[tokio::test]
+async fn install_global_cooldown_block_reports_a_policy_blocked_resolution_failure() {
+    let project = TempProject::empty(r#"{ "name": "global-security-test", "version": "0.0.0" }"#);
+    let mock = MockRegistry::start().await;
+    mount_global_tool_version(
+        &mock,
+        GLOBAL_E2E_CANDIDATE_VERSION,
+        &iso8601_n_secs_ago(3_600),
+    )
+    .await;
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "--json",
+            "install",
+            "-g",
+            GLOBAL_E2E_PKG,
+            "--min-release-age=72h",
+        ])
+        .output()
+        .expect("spawn lpm install -g --json with min-release-age override");
+
+    assert_eq!(out.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON error envelope");
+    assert_eq!(envelope["error_code"], "resolution_failed", "{envelope}");
+    assert_eq!(envelope["error"]["kind"], "policy_blocked", "{envelope}");
+    assert_eq!(envelope["error"]["package"], GLOBAL_E2E_PKG, "{envelope}");
+    assert!(
+        envelope["error"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("published too recently")),
+        "{envelope}"
+    );
+}
+
+#[tokio::test]
+async fn install_global_range_without_a_matching_version_reports_a_resolution_failure() {
+    let project = TempProject::empty(r#"{ "name": "global-security-test", "version": "0.0.0" }"#);
+    let mock = MockRegistry::start().await;
+    mount_global_tool_version(
+        &mock,
+        GLOBAL_E2E_CANDIDATE_VERSION,
+        &iso8601_n_secs_ago(30 * 24 * 3_600),
+    )
+    .await;
+
+    let spec = format!("{GLOBAL_E2E_PKG}@^9.0.0");
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install", "-g", &spec])
+        .output()
+        .expect("spawn lpm install -g --json with an unsatisfiable range");
+
+    assert_eq!(out.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON error envelope");
+    assert_eq!(envelope["error_code"], "resolution_failed", "{envelope}");
+    assert_eq!(
+        envelope["error"]["kind"], "no_matching_version",
+        "{envelope}"
+    );
+    insta::assert_json_snapshot!("install_global_range_without_a_matching_version", envelope);
+}
+
+#[tokio::test]
 async fn install_global_shows_firewall_active_badge_when_public_npm_verdicts_are_checked() {
     let project = TempProject::empty(r#"{ "name": "global-firewall-test", "version": "0.0.0" }"#);
     let mock = MockRegistry::start().await;

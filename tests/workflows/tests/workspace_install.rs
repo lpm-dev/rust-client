@@ -1236,6 +1236,51 @@ fn recursive_install_rejects_standalone_project() {
 }
 
 #[test]
+fn install_of_a_package_at_the_workspace_root_without_a_target_is_ambiguous() {
+    let project = workspace_project();
+    let output = lpm(&project)
+        .args(["--json", "install", "left-pad"])
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run targetless install at the workspace root");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON error envelope");
+    assert_eq!(envelope["error_code"], "ambiguous", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("`-w`") && error.contains("`--filter <member>`")),
+        "the error must name both ways to pick a target: {envelope}"
+    );
+    assert!(!project.path().join("lpm.lock").exists());
+}
+
+#[test]
+fn install_rejects_workspace_root_with_a_filter_as_a_usage_error() {
+    let project = workspace_project();
+    let output = lpm(&project)
+        .args([
+            "--json",
+            "install",
+            "left-pad",
+            "-w",
+            "--filter",
+            "@fixture/web",
+        ])
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run install with -w and --filter");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON error envelope");
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "argument_conflict", "{envelope}");
+}
+
+#[test]
 fn recursive_install_json_emits_one_workspace_envelope() {
     let project = workspace_project();
     let output = lpm(&project)
