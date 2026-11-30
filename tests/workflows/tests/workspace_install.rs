@@ -2336,6 +2336,45 @@ async fn cold_recursive_install_runs_one_union_resolution_for_compatible_importe
     );
 }
 
+#[tokio::test]
+async fn json_union_workspace_install_reports_the_member_dependency_the_registry_lacks() {
+    let mock = MockRegistry::start().await;
+    mount_registry_packages(&mock, &[("web-dep", "1.0.0")]).await;
+    let project =
+        TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"core","version":"1.0.0","dependencies":{"missing-core-dep":"1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","dependencies":{"web-dep":"1.0.0"}}"#,
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install", "--recursive"])
+        .args(INSTALL_FLAGS)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .expect("run a cold union workspace install with a missing dependency");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("one JSON envelope: {error}\n{stdout}\n{stderr}"));
+    assert_eq!(json["error_code"], "resolution_failed", "{json}");
+    assert_eq!(json["error"]["package"], "missing-core-dep", "{json}");
+    assert!(
+        json["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("was not found"),
+        "{json}"
+    );
+    assert!(!project.path().join("lpm.lock").exists());
+}
+
 #[derive(Clone, Copy)]
 enum WorkspaceUnionFixtureMode {
     DefaultUnion,

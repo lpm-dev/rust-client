@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::task::JoinSet;
 
 const ENV_WORKSPACE_CONCURRENCY: &str = "LPM_WORKSPACE_CONCURRENCY";
 const WORKSPACE_INSTALL_DEFAULT_CONCURRENCY: usize = 1;
@@ -514,8 +513,8 @@ pub(crate) async fn run_recursive_workspace_install(
             let mut started_at = vec![None::<Instant>; target_count];
             let mut outcomes: Vec<Option<WorkspaceInstallOutcome>> =
                 (0..target_count).map(|_| None).collect();
-            let mut in_flight: JoinSet<(usize, Result<TargetTaskResult, LpmError>)> =
-                JoinSet::new();
+            let mut in_flight =
+                workspace_resolution::ImporterTasks::<TargetTaskResult>::new();
             let mut deferred_root_after_install: Option<(
                 usize,
                 PathBuf,
@@ -596,7 +595,7 @@ pub(crate) async fn run_recursive_workspace_install(
                     break;
                 };
                 match joined {
-                    Ok((index, Ok(result))) => {
+                    (index, Ok(result)) => {
                         done[index] = true;
                         if let Some(refreshed) = result.refreshed_workspace {
                             active_workspace = refreshed;
@@ -612,7 +611,7 @@ pub(crate) async fn run_recursive_workspace_install(
                             .unwrap_or_default();
                         outcome.report = result.report;
                     }
-                    Ok((index, Err(error))) => {
+                    (index, Err(error)) => {
                         match resolution_coordinator
                             .as_deref()
                             .zip(resolution_task_indices[index])
@@ -627,13 +626,6 @@ pub(crate) async fn run_recursive_workspace_install(
                         outcomes[index] = None;
                         if resolution_coordinator.is_some() {
                             in_flight.abort_all();
-                        }
-                    }
-                    Err(join_error) => {
-                        if first_error.is_none() && !join_error.is_cancelled() {
-                            first_error = Some(LpmError::Internal(format!(
-                                "workspace install worker failed: {join_error}"
-                            )));
                         }
                     }
                 }
@@ -886,7 +878,7 @@ fn should_refresh_workspace_target(
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_workspace_target_install(
-    in_flight: &mut JoinSet<(usize, Result<TargetTaskResult, LpmError>)>,
+    in_flight: &mut workspace_resolution::ImporterTasks<TargetTaskResult>,
     index: usize,
     plan: WorkspaceInstallTarget,
     defer_after_install: bool,
@@ -925,49 +917,60 @@ fn spawn_workspace_target_install(
     });
     let client = client.clone_with_config();
     let lpm_root = lpm_root.clone();
-    in_flight.spawn(assert_send(async move {
-        let is_root = plan.kind == "root";
-        let importer = Arc::<str>::from(plan.importer.as_str());
-        let install = run_workspace_target_install(
-            plan,
-            defer_after_install,
-            client,
-            lpm_root,
-            base_workspace,
-            options,
-            locked_integrities,
-            workspace_freshness_cache,
-            root_provider_fingerprint,
-            root_manifest_stamp,
-            any_script_ran,
-        );
-        let install = crate::engine_check::scope_shared_node_versions(
-            shared_node_versions,
-            crate::security_approval::scope_managed_policy_cache(shared_managed_policy, install),
-        );
-        let install = async {
-            match root_provider_coordinator {
-                Some(coordinator) => {
-                    workspace_resolution::root_provider_scope(coordinator, is_root, install).await
+    let recorded_resolution = resolution_task
+        .as_ref()
+        .map(|(coordinator, task_index)| (Arc::clone(coordinator), *task_index));
+    in_flight.spawn(
+        index,
+        recorded_resolution,
+        assert_send(async move {
+            let is_root = plan.kind == "root";
+            let importer = Arc::<str>::from(plan.importer.as_str());
+            let install = run_workspace_target_install(
+                plan,
+                defer_after_install,
+                client,
+                lpm_root,
+                base_workspace,
+                options,
+                locked_integrities,
+                workspace_freshness_cache,
+                root_provider_fingerprint,
+                root_manifest_stamp,
+                any_script_ran,
+            );
+            let install = crate::engine_check::scope_shared_node_versions(
+                shared_node_versions,
+                crate::security_approval::scope_managed_policy_cache(
+                    shared_managed_policy,
+                    install,
+                ),
+            );
+            let install = async {
+                match root_provider_coordinator {
+                    Some(coordinator) => {
+                        workspace_resolution::root_provider_scope(coordinator, is_root, install)
+                            .await
+                    }
+                    None => install.await,
+                }
+            };
+            let install = workspace_materialization::scope(materialization_coordinator, install);
+            let install =
+                workspace_lockfile::scope(workspace_lockfile_coordinator, importer, install);
+            let install = workspace_project_state::scope(
+                workspace_project_state_coordinator,
+                index,
+                Box::pin(install),
+            );
+            match resolution_task {
+                Some((coordinator, task_index)) => {
+                    workspace_resolution::scope(coordinator, task_index, install).await
                 }
                 None => install.await,
             }
-        };
-        let install = workspace_materialization::scope(materialization_coordinator, install);
-        let install = workspace_lockfile::scope(workspace_lockfile_coordinator, importer, install);
-        let install = workspace_project_state::scope(
-            workspace_project_state_coordinator,
-            index,
-            Box::pin(install),
-        );
-        let result = match resolution_task {
-            Some((coordinator, task_index)) => {
-                workspace_resolution::scope(coordinator, task_index, install).await
-            }
-            None => install.await,
-        };
-        (index, result)
-    }));
+        }),
+    );
 }
 
 fn assert_send<F>(future: F) -> F

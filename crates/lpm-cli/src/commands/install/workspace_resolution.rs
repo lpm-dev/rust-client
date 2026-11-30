@@ -295,6 +295,17 @@ impl WorkspaceResolutionCoordinator {
         }
     }
 
+    /// Records that the importer at `index` failed, as the first failure
+    /// unless another came before it, and wakes every importer waiting on
+    /// the union or the root's peer providers it will never deliver.
+    fn importer_failed(&self, index: usize) {
+        let _ = self.first_failure.set(index);
+        self.fail_union();
+        if self.root_index == Some(index) && !self.root_provider_state.has_snapshot() {
+            self.root_provider_state.fail();
+        }
+    }
+
     fn fail_union(&self) {
         let Some(union) = self.union.as_ref() else {
             return;
@@ -579,15 +590,91 @@ where
         // An importer that was already up to date returns without entering
         // commit, and the importer ordered after it waits for that commit.
         task.enter_commit();
+        if task.is_root() && !task.coordinator.root_provider_state.has_snapshot() {
+            task.coordinator.root_provider_state.fail();
+        }
     } else {
-        let _ = task.coordinator.first_failure.set(task.index);
         task.finish_resolution();
-        task.coordinator.fail_union();
-    }
-    if task.is_root() && !task.coordinator.root_provider_state.has_snapshot() {
-        task.coordinator.root_provider_state.fail();
+        task.coordinator.importer_failed(task.index);
     }
     result
+}
+
+/// The importers of one workspace install that run at once, each task known
+/// by its importer, so a task that panicked is reported as its importer's
+/// failure: recorded with its resolution coordinator as that importer's own
+/// error would be, which wakes the importers waiting on it, and returned
+/// like one, so the scheduler keeps it by the same rule as any failure.
+pub(super) struct ImporterTasks<T> {
+    tasks: tokio::task::JoinSet<(usize, Result<T, LpmError>)>,
+    importers: HashMap<tokio::task::Id, SpawnedImporter>,
+}
+
+struct SpawnedImporter {
+    index: usize,
+    resolution: Option<(Arc<WorkspaceResolutionCoordinator>, usize)>,
+}
+
+impl<T: Send + 'static> ImporterTasks<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            tasks: tokio::task::JoinSet::new(),
+            importers: HashMap::new(),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.tasks.len()
+    }
+
+    pub(super) fn abort_all(&mut self) {
+        self.tasks.abort_all();
+    }
+
+    /// Runs `install` for the importer at `index`. `resolution` is the
+    /// coordinator its install runs under and its index there, if any.
+    pub(super) fn spawn<F>(
+        &mut self,
+        index: usize,
+        resolution: Option<(Arc<WorkspaceResolutionCoordinator>, usize)>,
+        install: F,
+    ) where
+        F: Future<Output = Result<T, LpmError>> + Send + 'static,
+    {
+        let task = self.tasks.spawn(async move { (index, install.await) });
+        self.importers
+            .insert(task.id(), SpawnedImporter { index, resolution });
+    }
+
+    /// The next importer to finish and its result, or `None` once none is
+    /// left. Aborted tasks are skipped.
+    pub(super) async fn join_next(&mut self) -> Option<(usize, Result<T, LpmError>)> {
+        loop {
+            match self.tasks.join_next_with_id().await? {
+                Ok((id, finished)) => {
+                    self.importers.remove(&id);
+                    return Some(finished);
+                }
+                Err(join_error) => {
+                    let importer = self.importers.remove(&join_error.id());
+                    if join_error.is_cancelled() {
+                        continue;
+                    }
+                    let importer =
+                        importer.expect("every importer task is recorded when it is spawned");
+                    if let Some((coordinator, task_index)) = &importer.resolution {
+                        coordinator.importer_failed(*task_index);
+                    }
+                    return Some((
+                        importer.index,
+                        Err(LpmError::Internal(format!(
+                            "workspace install worker failed: {join_error}"
+                        ))),
+                    ));
+                }
+            }
+        }
+    }
 }
 
 pub(super) async fn root_provider_scope<F, T, E>(
@@ -2898,6 +2985,56 @@ mod tests {
             failed.unwrap().unwrap_err(),
             waiter.unwrap().unwrap_err(),
         )
+    }
+
+    async fn panics_before_submitting() -> Result<(), LpmError> {
+        panic!("importer panicked before submitting to the union")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_importer_that_panics_before_submitting_is_the_failure_and_wakes_its_siblings() {
+        let coordinator = Arc::new(WorkspaceResolutionCoordinator::new_union_at_unix(
+            2,
+            None,
+            current_unix_timestamp(),
+        ));
+        let mut importers = ImporterTasks::new();
+        importers.spawn(
+            0,
+            Some((Arc::clone(&coordinator), 0)),
+            scope(Arc::clone(&coordinator), 0, panics_before_submitting()),
+        );
+        importers.spawn(
+            1,
+            Some((Arc::clone(&coordinator), 1)),
+            scope(Arc::clone(&coordinator), 1, async {
+                resolve_workspace_union(workspace_union_request())
+                    .await
+                    .map(|_| ())
+            }),
+        );
+
+        let mut kept = None;
+        let mut failed = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while let Some((index, result)) = importers.join_next().await {
+                if let Err(error) = result {
+                    failed.push(index);
+                    coordinator.keep_failure(&mut kept, index, error);
+                }
+            }
+        })
+        .await
+        .expect("the importer waiting on the union is woken and finishes");
+
+        failed.sort_unstable();
+        assert_eq!(failed, [0, 1]);
+        let kept = kept.expect("the panic is reported");
+        assert_eq!(kept.error_code(), "internal", "{kept}");
+        assert!(
+            kept.to_string().contains("workspace install worker failed"),
+            "the sibling's follow-on must not replace the panic: {kept}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

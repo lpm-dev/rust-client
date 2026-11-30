@@ -2371,7 +2371,7 @@ pub async fn run_install_filtered_add(
                     crate::security_approval::current_or_new_managed_policy_cache();
                 let shared_node_versions =
                     crate::engine_check::capture_shared_node_versions().unwrap_or_default();
-                let mut in_flight = tokio::task::JoinSet::new();
+                let mut in_flight = super::workspace_resolution::ImporterTasks::new();
                 let mut outcomes = Vec::with_capacity(staged_manifests.len());
                 let mut next_idx = 0usize;
                 let mut first_err: Option<LpmError> = None;
@@ -2405,7 +2405,7 @@ pub async fn run_install_filtered_add(
                         let materialization_shared = Arc::clone(&materialization);
                         let resolution_shared = Arc::clone(&resolution);
 
-                        in_flight.spawn(async move {
+                        in_flight.spawn(idx, Some((Arc::clone(&resolution), idx)), async move {
                             let mut direct_versions: HashMap<String, lpm_semver::Version> =
                                 HashMap::new();
                             let capture = json_output.then(report_capture::new_capture);
@@ -2491,30 +2491,24 @@ pub async fn run_install_filtered_add(
                                     ),
                                 ),
                             );
-                            scoped.await.map_err(|error| (idx, error))?;
+                            scoped.await?;
                             let report = capture.as_ref().and_then(report_capture::take);
-                            Ok::<_, (usize, LpmError)>((idx, report, direct_versions))
+                            Ok((report, direct_versions))
                         });
                     }
 
-                    let Some(joined) = in_flight.join_next().await else {
+                    let Some((idx, joined)) = in_flight.join_next().await else {
                         break;
                     };
                     match joined {
-                        Ok(Ok(outcome)) => outcomes.push(outcome),
-                        Ok(Err((idx, error))) => {
+                        Ok((report, direct_versions)) => {
+                            outcomes.push((idx, report, direct_versions));
+                        }
+                        Err(error) => {
                             if first_err.is_none() {
                                 in_flight.abort_all();
                             }
                             resolution.keep_failure(&mut first_err, idx, error);
-                        }
-                        Err(join_error) => {
-                            if first_err.is_none() && !join_error.is_cancelled() {
-                                first_err = Some(LpmError::Internal(format!(
-                                    "workspace member install task failed: {join_error}"
-                                )));
-                                in_flight.abort_all();
-                            }
                         }
                     }
                 }
