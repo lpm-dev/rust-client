@@ -36,7 +36,7 @@ pub(crate) async fn prepare_npm_target_artifact(
                     &sha512_hex,
                 );
                 let slsa_json = serde_json::to_vec(&slsa).map_err(|e| {
-                    LpmError::Registry(format!("failed to serialize SLSA statement: {e}"))
+                    LpmError::Internal(format!("failed to serialize SLSA statement: {e}"))
                 })?;
 
                 let bundle = sigstore::sign_and_record(&context.jwt, &slsa_json)
@@ -50,10 +50,10 @@ pub(crate) async fn prepare_npm_target_artifact(
                     ));
                 }
                 let bundle_data = serde_json::to_string(&bundle).map_err(|e| {
-                    LpmError::Registry(format!("failed to serialize Sigstore bundle: {e}"))
+                    LpmError::Internal(format!("failed to serialize Sigstore bundle: {e}"))
                 })?;
                 let bundle_json = serde_json::to_value(&bundle).map_err(|e| {
-                    LpmError::Registry(format!("failed to encode Sigstore bundle: {e}"))
+                    LpmError::Internal(format!("failed to encode Sigstore bundle: {e}"))
                 })?;
                 version_data["_provenance"] = bundle_json.clone();
                 version_data["_npmProvenanceAttestations"] = bundle_json;
@@ -107,7 +107,7 @@ pub(super) fn read_open_provenance_file(
 ) -> Result<Vec<u8>, LpmError> {
     let metadata = file.metadata().map_err(LpmError::Io)?;
     if !metadata.is_file() || provenance_metadata_is_link_or_reparse(&metadata) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "provenance file {} must be a regular file",
             path.display()
         )));
@@ -127,7 +127,7 @@ pub(super) fn read_open_provenance_file_with_known_size(
     let mut bytes = Vec::with_capacity(known_size.min(PROVENANCE_FILE_MAX_BYTES) as usize);
     limited.read_to_end(&mut bytes).map_err(LpmError::Io)?;
     if bytes.len() as u64 > PROVENANCE_FILE_MAX_BYTES {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "provenance file {} is too large (read more than {PROVENANCE_FILE_MAX_BYTES} bytes)",
             path.display()
         )));
@@ -136,7 +136,7 @@ pub(super) fn read_open_provenance_file_with_known_size(
 }
 
 fn provenance_file_too_large(path: &Path, size: u64) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::ProvenanceSigning(format!(
         "provenance file {} is too large ({size} bytes, max {PROVENANCE_FILE_MAX_BYTES})",
         path.display()
     ))
@@ -148,14 +148,14 @@ async fn parse_provenance_file_bytes(
 ) -> Result<LoadedProvenanceFile, LpmError> {
     let data: std::sync::Arc<str> = String::from_utf8(bytes)
         .map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::ProvenanceSigning(format!(
                 "invalid provenance file {}: expected UTF-8 Sigstore bundle JSON: {e}",
                 path.display()
             ))
         })?
         .into();
     let bundle: serde_json::Value = serde_json::from_str(&data).map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::ProvenanceSigning(format!(
             "invalid provenance file {}: expected Sigstore bundle JSON: {e}",
             path.display()
         ))
@@ -172,7 +172,7 @@ async fn parse_provenance_file_bytes(
     )
     .await
     .map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::ProvenanceSigning(format!(
             "provenance file {} failed Sigstore verification: {e}",
             path.display()
         ))
@@ -241,12 +241,14 @@ fn validate_provenance_bundle_media_type(bundle: &serde_json::Value) -> Result<&
     let media_type = bundle
         .get("mediaType")
         .and_then(|value| value.as_str())
-        .ok_or_else(|| LpmError::Registry("provenance bundle is missing mediaType".into()))?;
+        .ok_or_else(|| {
+            LpmError::ProvenanceSigning("provenance bundle is missing mediaType".into())
+        })?;
     if !matches!(
         media_type,
         sigstore::SIGSTORE_BUNDLE_MEDIA_TYPE | SIGSTORE_BUNDLE_V03_MEDIA_TYPE
     ) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "provenance bundle mediaType {media_type:?} is not supported (expected {:?} or {SIGSTORE_BUNDLE_V03_MEDIA_TYPE:?})",
             sigstore::SIGSTORE_BUNDLE_MEDIA_TYPE
         )));
@@ -262,10 +264,10 @@ fn provenance_statement_from_bundle(
         .and_then(|envelope| envelope.get("payloadType"))
         .and_then(|value| value.as_str())
         .ok_or_else(|| {
-            LpmError::Registry("provenance bundle missing dsseEnvelope.payloadType".into())
+            LpmError::ProvenanceSigning("provenance bundle missing dsseEnvelope.payloadType".into())
         })?;
     if payload_type != IN_TOTO_PAYLOAD_TYPE {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "provenance bundle payloadType {payload_type:?} is not supported (expected {IN_TOTO_PAYLOAD_TYPE:?})"
         )));
     }
@@ -274,13 +276,13 @@ fn provenance_statement_from_bundle(
         .and_then(|envelope| envelope.get("payload"))
         .and_then(|value| value.as_str())
         .ok_or_else(|| {
-            LpmError::Registry("provenance bundle missing dsseEnvelope.payload".into())
+            LpmError::ProvenanceSigning("provenance bundle missing dsseEnvelope.payload".into())
         })?;
-    let payload_bytes = BASE64
-        .decode(payload.as_bytes())
-        .map_err(|e| LpmError::Registry(format!("provenance bundle payload is not base64: {e}")))?;
+    let payload_bytes = BASE64.decode(payload.as_bytes()).map_err(|e| {
+        LpmError::ProvenanceSigning(format!("provenance bundle payload is not base64: {e}"))
+    })?;
     serde_json::from_slice(&payload_bytes).map_err(|e| {
-        LpmError::Registry(format!("provenance bundle payload is not valid JSON: {e}"))
+        LpmError::ProvenanceSigning(format!("provenance bundle payload is not valid JSON: {e}"))
     })
 }
 
@@ -288,9 +290,11 @@ fn validate_slsa_provenance_statement(statement: &serde_json::Value) -> Result<(
     let statement_type = statement
         .get("_type")
         .and_then(|value| value.as_str())
-        .ok_or_else(|| LpmError::Registry("provenance statement is missing _type".into()))?;
+        .ok_or_else(|| {
+            LpmError::ProvenanceSigning("provenance statement is missing _type".into())
+        })?;
     if !matches!(statement_type, IN_TOTO_STATEMENT_V1 | IN_TOTO_STATEMENT_V01) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "provenance statement _type {statement_type:?} is not supported (expected {IN_TOTO_STATEMENT_V1:?} or {IN_TOTO_STATEMENT_V01:?})"
         )));
     }
@@ -298,21 +302,25 @@ fn validate_slsa_provenance_statement(statement: &serde_json::Value) -> Result<(
         .get("predicateType")
         .and_then(|value| value.as_str())
         .ok_or_else(|| {
-            LpmError::Registry("provenance statement is missing predicateType".into())
+            LpmError::ProvenanceSigning("provenance statement is missing predicateType".into())
         })?;
     if !matches!(predicate_type, SLSA_PROVENANCE_V1 | SLSA_PROVENANCE_V02) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "provenance statement predicateType {predicate_type:?} is not supported (expected {SLSA_PROVENANCE_V1:?} or {SLSA_PROVENANCE_V02:?})"
         )));
     }
     statement
         .get("predicate")
         .and_then(|value| value.as_object())
-        .ok_or_else(|| LpmError::Registry("provenance statement is missing predicate".into()))?;
+        .ok_or_else(|| {
+            LpmError::ProvenanceSigning("provenance statement is missing predicate".into())
+        })?;
     source_repository_from_statement(statement)
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| {
-            LpmError::Registry("provenance statement is missing source repository metadata".into())
+            LpmError::ProvenanceSigning(
+                "provenance statement is missing source repository metadata".into(),
+            )
         })?;
     Ok(())
 }
@@ -322,13 +330,13 @@ fn validate_identity_matches_predicate(
     verified: &crate::sigstore_verify::VerifiedProvenance,
 ) -> Result<(), LpmError> {
     let publisher = verified.snapshot.publisher.as_deref().ok_or_else(|| {
-        LpmError::Registry(
+        LpmError::ProvenanceSigning(
             "provenance signing identity is not supported and cannot be bound to the statement"
                 .into(),
         )
     })?;
     let repo = publisher.strip_prefix("github:").ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::ProvenanceSigning(format!(
             "provenance signing identity {publisher:?} is not supported and cannot be bound to the statement"
         ))
     })?;
@@ -336,10 +344,12 @@ fn validate_identity_matches_predicate(
     let actual_repository = source_repository_from_statement(statement)
         .map(normalize_source_repository)
         .ok_or_else(|| {
-            LpmError::Registry("provenance statement is missing source repository metadata".into())
+            LpmError::ProvenanceSigning(
+                "provenance statement is missing source repository metadata".into(),
+            )
         })?;
     if actual_repository != expected_repository {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "provenance statement workflow repository {actual_repository:?} does not match signing identity {expected_repository:?}"
         )));
     }
@@ -347,7 +357,7 @@ fn validate_identity_matches_predicate(
         && let Some(actual_path) = workflow_path_from_statement(statement)
         && actual_path != expected_path
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "provenance statement workflow path {actual_path:?} does not match signing identity {expected_path:?}"
         )));
     }
@@ -355,7 +365,7 @@ fn validate_identity_matches_predicate(
         && let Some(actual_ref) = workflow_ref_from_statement(statement)
         && actual_ref != expected_ref
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "provenance statement workflow ref {actual_ref:?} does not match signing identity {expected_ref:?}"
         )));
     }
@@ -403,9 +413,11 @@ fn validate_provenance_statement_subject(
     let subjects = statement
         .get("subject")
         .and_then(|value| value.as_array())
-        .ok_or_else(|| LpmError::Registry("provenance statement has no subject array".into()))?;
+        .ok_or_else(|| {
+            LpmError::ProvenanceSigning("provenance statement has no subject array".into())
+        })?;
     if subjects.len() != 1 {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "provenance statement must contain exactly one subject, got {}",
             subjects.len()
         )));
@@ -414,9 +426,9 @@ fn validate_provenance_statement_subject(
     let actual_subject = subject
         .get("name")
         .and_then(|value| value.as_str())
-        .ok_or_else(|| LpmError::Registry("provenance subject is missing name".into()))?;
+        .ok_or_else(|| LpmError::ProvenanceSigning("provenance subject is missing name".into()))?;
     if actual_subject != expected_subject {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "provenance subject {actual_subject:?} does not match package {expected_subject:?}"
         )));
     }
@@ -424,9 +436,11 @@ fn validate_provenance_statement_subject(
         .get("digest")
         .and_then(|digest| digest.get("sha512"))
         .and_then(|value| value.as_str())
-        .ok_or_else(|| LpmError::Registry("provenance subject is missing digest.sha512".into()))?;
+        .ok_or_else(|| {
+            LpmError::ProvenanceSigning("provenance subject is missing digest.sha512".into())
+        })?;
     if actual_digest != expected_sha512_hex {
-        return Err(LpmError::Registry(
+        return Err(LpmError::ProvenanceSigning(
             "provenance subject digest does not match the final tarball".into(),
         ));
     }
@@ -457,6 +471,13 @@ mod tests {
             ),
             "{message}"
         );
+    }
+
+    #[test]
+    fn an_unreadable_provenance_bundle_reports_provenance_signing() {
+        let error = provenance_statement_from_bundle(&serde_json::json!({})).unwrap_err();
+
+        assert_eq!(error.error_code(), "provenance_signing");
     }
 
     fn statement_with_subject(subject: &str, sha512: &str) -> serde_json::Value {

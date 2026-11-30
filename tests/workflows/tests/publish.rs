@@ -5772,7 +5772,7 @@ async fn publish_check_provenance_file_invalid_json_fails_before_success() {
     );
     let envelope = parse_json_output(&output.stdout);
     assert_eq!(envelope["success"], serde_json::json!(false));
-    assert_eq!(envelope["error_code"], serde_json::json!("registry"));
+    assert_eq!(envelope["error_code"], serde_json::json!("provenance_signing"));
     assert!(
         envelope["error"]
             .as_str()
@@ -6029,6 +6029,31 @@ fn publish_lpm_json_targets_without_lpm_refuse_min_score_as_a_publish_error() {
         envelope["error"].as_str().is_some_and(
             |error| error.contains("--min-score requires publishing to the LPM registry")
         ),
+        "{envelope:#}"
+    );
+}
+
+#[test]
+fn publish_check_reports_conflicting_npm_provenance_environment_as_a_config_error() {
+    let project = TempProject::empty(
+        r#"{"name":"npm-provenance-env-conflict","version":"1.0.0","main":"index.js","license":"MIT"}"#,
+    );
+    project.write_file("index.js", "module.exports = {}");
+
+    let output = lpm(&project)
+        .env("NPM_CONFIG_PROVENANCE", "true")
+        .env("NPM_CONFIG_PROVENANCE_FILE", "bundle.sigstore")
+        .args(["--json", "publish", "--check", "--npm"])
+        .output()
+        .unwrap();
+
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+    assert_eq!(envelope["error_code"], "config", "{envelope:#}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("mutually exclusive")),
         "{envelope:#}"
     );
 }
