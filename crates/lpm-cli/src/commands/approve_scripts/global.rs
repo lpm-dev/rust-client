@@ -315,7 +315,7 @@ async fn run_global_under_store_lock(
 }
 
 pub(super) fn global_blocked_set_incomplete_error(unreadable_origins: &[String]) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Global(format!(
         "global blocked set is incomplete: missing or unreadable build-state for {}. \
          Reinstall those globals before approving scripts.",
         unreadable_origins.join(", ")

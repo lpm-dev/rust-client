@@ -267,6 +267,22 @@ async fn init_npm_yes_writes_npm_name_publish_config_and_agents_hint() {
     );
 }
 
+#[test]
+fn init_with_an_owner_for_an_npm_package_is_a_usage_error_that_writes_nothing() {
+    let project = blank_project_dir();
+
+    let output = support::lpm(&project)
+        .args(["init", "--npm", "-y", "--owner", "acme", "--json"])
+        .output()
+        .expect("failed to run lpm init --npm --owner --json");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "argument_conflict", "{envelope}");
+    assert!(!project.file_exists("package.json"));
+}
+
 #[tokio::test]
 async fn init_lpm_yes_honors_owner_and_package_name_flags() {
     let project = blank_project_dir();

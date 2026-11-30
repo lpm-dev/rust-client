@@ -127,8 +127,7 @@ pub(crate) async fn run(
         pkg["description"] = serde_json::json!(answers.description);
     }
 
-    let content =
-        serde_json::to_string_pretty(&pkg).map_err(|e| LpmError::Registry(e.to_string()))?;
+    let content = serde_json::to_string_pretty(&pkg)?;
 
     let (agents_status, agents_update) = if options.write_agents {
         prepare_agents_snippet(project_dir)?
@@ -160,10 +159,7 @@ pub(crate) async fn run(
             "lpm_json_path": lpm_json_path_for_json(project_dir, lpm_json_status),
             "lpm_json_status": lpm_json_status.as_str(),
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json).map_err(|e| LpmError::Registry(e.to_string()))?
-        );
+        println!("{}", serde_json::to_string_pretty(&json)?);
     } else {
         install_ui::done("Wrote package.json");
         if lpm_json_status != FileWriteStatus::Skipped {
@@ -187,9 +183,10 @@ fn collect_init_answers(
     resolved_owner: Option<&str>,
 ) -> Result<InitAnswers, LpmError> {
     if target == InitPackageTarget::Npm && options.owner.is_some() {
-        return Err(LpmError::Registry(
-            "`--owner` only applies to lpm.dev packages; remove it or use `--lpm`".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "`--owner` only applies to lpm.dev packages; remove it or use `--lpm`".into(),
+        });
     }
 
     let (name, owner) = match target {
@@ -217,9 +214,8 @@ fn collect_init_answers(
         )?
     };
 
-    super::publish::validate_publish_version(&version).map_err(|error| {
-        LpmError::Registry(format!("invalid package version '{version}': {error}"))
-    })?;
+    super::publish::validate_publish_version(&version)
+        .map_err(|error| LpmError::InvalidVersion(format!("'{version}': {error}")))?;
 
     let description = if options.yes {
         String::new()
@@ -254,18 +250,20 @@ fn resolve_init_target(options: &InitOptions<'_>) -> Result<InitPackageTarget, L
     if options.yes {
         return Ok(InitPackageTarget::Lpm);
     }
-    let choice: &str = cliclack::select("Package target?")
-        .item("lpm", "lpm.dev package", "@lpm.dev/<owner>.<name>")
-        .item("npm", "npm-compatible package", "publish target: npm")
-        .initial_value("lpm")
+    cliclack::select("Package target?")
+        .item(
+            InitPackageTarget::Lpm,
+            "lpm.dev package",
+            "@lpm.dev/<owner>.<name>",
+        )
+        .item(
+            InitPackageTarget::Npm,
+            "npm-compatible package",
+            "publish target: npm",
+        )
+        .initial_value(InitPackageTarget::Lpm)
         .interact()
-        .map_prompt_err(|e| LpmError::Registry(e.to_string()))?;
-
-    match choice {
-        "lpm" => Ok(InitPackageTarget::Lpm),
-        "npm" => Ok(InitPackageTarget::Npm),
-        _ => Err(LpmError::Registry("invalid init package target".into())),
-    }
+        .map_prompt_err(LpmError::Io)
 }
 
 fn resolve_lpm_name_inputs(
@@ -365,9 +363,7 @@ fn prompt_string(
     if !required {
         prompt = prompt.required(false);
     }
-    prompt
-        .interact()
-        .map_prompt_err(|e| LpmError::Registry(e.to_string()))
+    prompt.interact().map_prompt_err(LpmError::Io)
 }
 
 fn validate_lpm_owner(owner: &str) -> Result<(), LpmError> {
@@ -461,7 +457,7 @@ fn ensure_npm_publish_config(
         )
     })
     .map(lpm_common::LpmJsonMutation::into_inner)
-    .map_err(|error| LpmError::Registry(error.to_string()))
+    .map_err(|error| LpmError::Config(error.to_string()))
 }
 
 #[cfg(all(test, unix))]
@@ -540,7 +536,7 @@ struct AgentsUpdate {
 fn read_agents(path: &Path) -> Result<Option<String>, LpmError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() => {
-            return Err(LpmError::Registry(
+            return Err(LpmError::ProjectFile(
                 "AGENTS.md must be a regular file, not a link or special file".into(),
             ));
         }
@@ -550,7 +546,7 @@ fn read_agents(path: &Path) -> Result<Option<String>, LpmError> {
     }
     lpm_common::read_text_file_capped_nofollow(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
         .map(Some)
-        .map_err(|error| LpmError::Registry(error.to_string()))
+        .map_err(LpmError::from)
 }
 
 fn prepare_agents_snippet(
@@ -574,7 +570,7 @@ fn prepare_agents_snippet(
         return Ok((FileWriteStatus::Unchanged, None));
     }
     if updated.len() as u64 > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
-        return Err(LpmError::Registry(
+        return Err(LpmError::ProjectFile(
             "updated AGENTS.md exceeds the configuration file size limit".into(),
         ));
     }
@@ -591,7 +587,7 @@ fn apply_agents_update(
 ) -> Result<(), LpmError> {
     let path = project_dir.join("AGENTS.md");
     if read_agents(&path)? != update.original {
-        return Err(LpmError::Registry(
+        return Err(LpmError::ProjectFile(
             "AGENTS.md changed during initialization; retry the command".into(),
         ));
     }
@@ -620,7 +616,7 @@ fn replace_or_append_agents_snippet(current: &str) -> Result<String, LpmError> {
         .find(AGENTS_END_MARKER)
         .map(|end| start + end + AGENTS_END_MARKER.len())
         .ok_or_else(|| {
-            LpmError::Registry(
+            LpmError::ProjectFile(
                 "AGENTS.md has an lpm init start marker without a matching end marker".into(),
             )
         })?;

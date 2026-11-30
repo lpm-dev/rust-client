@@ -171,7 +171,7 @@ pub(super) fn authorize(
     )?;
     let capabilities =
         crate::capability::CapabilitySet::from_project(&project_dir.join("package.json"))
-            .map_err(|error| LpmError::Registry(error.to_string()))?;
+            .map_err(|error| LpmError::PackageJson(error.to_string()))?;
     let mut posture =
         serde_json::to_value(security_approval::load_effective_authorized_posture()?)?;
     if let Some(object) = posture

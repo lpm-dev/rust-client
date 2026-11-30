@@ -132,12 +132,17 @@ fn edit_scopes(
     operation: LifecycleScopeOperation<'_>,
 ) -> Result<EditResult, LpmError> {
     let mut scopes =
-        validate_scope_selectors("package.json > lpm > scripts > trustedScopes", &existing)?;
+        validate_scope_selectors("package.json > lpm > scripts > trustedScopes", &existing)
+            .map_err(LpmError::PackageJson)?;
     let normalized = operation.mutates() && scopes != existing;
     let selector = operation
         .selector()
         .map(|selector| normalize_scope_selector("lifecycle scope selector", selector))
-        .transpose()?;
+        .transpose()
+        .map_err(|message| LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message,
+        })?;
     let changed = match operation {
         LifecycleScopeOperation::Add(_) => {
             let selector = selector.as_ref().expect("add has a selector");
@@ -164,7 +169,7 @@ fn edit_scopes(
     })
 }
 
-fn validate_scope_selectors(source: &str, scopes: &[String]) -> Result<Vec<String>, LpmError> {
+fn validate_scope_selectors(source: &str, scopes: &[String]) -> Result<Vec<String>, String> {
     let mut seen = HashSet::with_capacity(scopes.len());
     let mut normalized = Vec::with_capacity(scopes.len());
     for scope in scopes {
@@ -176,7 +181,7 @@ fn validate_scope_selectors(source: &str, scopes: &[String]) -> Result<Vec<Strin
     Ok(normalized)
 }
 
-fn normalize_scope_selector(source: &str, raw: &str) -> Result<String, LpmError> {
+fn normalize_scope_selector(source: &str, raw: &str) -> Result<String, String> {
     let Some(scope) = raw
         .strip_prefix('@')
         .and_then(|value| value.strip_suffix("/*"))
@@ -208,10 +213,10 @@ fn is_valid_npm_scope(scope: &str) -> bool {
     })
 }
 
-fn invalid_scope(source: &str, raw: &str) -> LpmError {
-    LpmError::Registry(format!(
+fn invalid_scope(source: &str, raw: &str) -> String {
+    format!(
         "{source} `{raw}` is invalid; expected one lowercase npm scope wildcard such as `@company/*`. Use `lpm approve-scripts <package>` for one package"
-    ))
+    )
 }
 
 fn project_scopes(manifest: &serde_json::Value) -> Result<Vec<String>, LpmError> {
@@ -425,6 +430,22 @@ mod tests {
         for selector in ["@Company/*", "@company-evil/pkg/*", "@company/\n*"] {
             assert!(normalize_scope_selector("test", selector).is_err());
         }
+    }
+
+    #[test]
+    fn an_invalid_selector_argument_is_usage_and_an_invalid_stored_scope_is_package_json() {
+        let argument = edit_scopes(Vec::new(), LifecycleScopeOperation::Add("react")).unwrap_err();
+        let stored =
+            edit_scopes(vec!["react".to_string()], LifecycleScopeOperation::List).unwrap_err();
+
+        assert_eq!(argument.error_code(), "usage");
+        assert!(
+            argument
+                .to_string()
+                .contains("lifecycle scope selector `react` is invalid"),
+            "{argument}"
+        );
+        assert_eq!(stored.error_code(), "package_json");
     }
 
     #[test]

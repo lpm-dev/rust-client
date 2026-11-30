@@ -363,12 +363,10 @@ async fn run_diff(project_dir: &Path, json: bool, assert_none: bool) -> Result<(
     }
 
     if assertion_failed {
-        if json {
-            return Err(LpmError::ExitCode(1));
+        if !json {
+            install_ui::failed_untrusted(&assert_none_failure_message(entries.len()));
         }
-        return Err(LpmError::Registry(assert_none_failure_message(
-            entries.len(),
-        )));
+        return Err(LpmError::ExitCode(1));
     }
 
     Ok(())

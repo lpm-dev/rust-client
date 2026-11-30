@@ -358,8 +358,17 @@ fn write_json(
             missing: summary.missing_count,
         },
     };
-    serde_json::to_writer_pretty(&mut writer, &payload)
-        .map_err(|e| LpmError::Registry(format!("failed to serialize licenses JSON: {e}")))?;
+    serde_json::to_writer_pretty(&mut writer, &payload).map_err(|error| {
+        if error.is_io() {
+            let error = std::io::Error::from(error);
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to serialize licenses JSON: {error}"),
+            ))
+        } else {
+            LpmError::Json(error)
+        }
+    })?;
     writer.write_all(b"\n").map_err(LpmError::Io)?;
     writer.flush().map_err(LpmError::Io)
 }

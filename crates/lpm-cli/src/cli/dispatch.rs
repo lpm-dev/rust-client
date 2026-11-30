@@ -1705,9 +1705,10 @@ async fn async_main(cli: Cli) -> Result<()> {
         Commands::Stage(args) => {
             let registry_args::StageArgs { command } = args;
             if argv_has_global_registry_flag(std::env::args_os()) {
-                return Err(lpm_common::LpmError::Registry(
-                    "`lpm stage` uses npm registries; use --npm-registry instead of global --registry.".into(),
-                ));
+                return Err(lpm_common::LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message: "`lpm stage` uses npm registries; use --npm-registry instead of global --registry.".into(),
+                });
             }
             if !cli.json {
                 for warning in auth::check_token_expiry_warnings() {

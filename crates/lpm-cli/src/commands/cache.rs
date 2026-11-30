@@ -173,9 +173,12 @@ fn run_clean(
                     )? {
                         Some(lock) => Some(lock),
                         None if category.is_some() => {
-                            return Err(LpmError::Registry(format!(
-                                "{} cache is in use; stop active sessions and retry",
-                                name.to_ascii_uppercase()
+                            return Err(LpmError::Io(std::io::Error::new(
+                                std::io::ErrorKind::ResourceBusy,
+                                format!(
+                                    "{} cache is in use; stop active sessions and retry",
+                                    name.to_ascii_uppercase()
+                                ),
                             )));
                         }
                         None => {
