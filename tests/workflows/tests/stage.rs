@@ -1511,6 +1511,55 @@ async fn stage_list_reports_each_npm_refusal_under_the_code_its_status_means() {
 }
 
 #[tokio::test]
+async fn stage_list_rate_limit_without_retry_after_reports_http_429_with_its_context() {
+    let mock = MockRegistry::start().await;
+    Mock::given(method("GET"))
+        .and(path("/-/stage"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({})))
+        .mount(mock.server())
+        .await;
+    let project = TempProject::empty(r#"{"name":"stage-list-rate-limit","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .env("NPM_TOKEN", NPM_TOKEN)
+        .args(["--json", "stage", "list", "--npm-registry", &mock.url()])
+        .output()
+        .expect("failed to run lpm stage list");
+
+    let envelope = parse_json(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+    assert_eq!(envelope["error_code"], "http", "{envelope:#}");
+    let error = envelope["error"].as_str().unwrap_or_default();
+    assert!(error.contains("npm rate limit exceeded"), "{envelope:#}");
+    assert!(!error.contains("retry after"), "{envelope:#}");
+}
+
+#[tokio::test]
+async fn stage_list_rate_limit_with_retry_after_warns_the_context_its_code_cannot_carry() {
+    let mock = MockRegistry::start().await;
+    Mock::given(method("GET"))
+        .and(path("/-/stage"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "30"))
+        .mount(mock.server())
+        .await;
+    let project = TempProject::empty(r#"{"name":"stage-list-rate-limit","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .env("NPM_TOKEN", NPM_TOKEN)
+        .args(["--json", "stage", "list", "--npm-registry", &mock.url()])
+        .output()
+        .expect("failed to run lpm stage list");
+
+    let envelope = parse_json(&output.stdout);
+    assert_eq!(envelope["error_code"], "rate_limited", "{envelope:#}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("npm stage list failed: npm rate limit exceeded"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
 async fn stage_approve_leaves_a_reflected_bearer_and_otp_out_of_its_output() {
     let otp = "246813";
     for json in [true, false] {

@@ -310,9 +310,8 @@ enum NpmRefusalKind {
     Forbidden,
     /// 404, which npm answers for a missing or unusable credential too.
     NotFound,
-    RateLimited {
-        retry_after_secs: u64,
-    },
+    /// 429, with the wait npm's `Retry-After` gave, if it gave one.
+    RateLimited { retry_after_secs: Option<u64> },
     /// A 5xx: the registry failed, and may or may not have published.
     RegistryFailed,
     /// Any other refusal of the package, such as a 400 or 402.
@@ -325,6 +324,26 @@ impl NpmPublishRefusal {
         &self.message
     }
 
+    /// The refusal a registry's `status`, `headers` and `body` make.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        status: u16,
+        headers: &reqwest::header::HeaderMap,
+        body: serde_json::Value,
+    ) -> Self {
+        handle_npm_response_body(
+            reqwest::StatusCode::from_u16(status).expect("a valid status"),
+            headers,
+            body,
+            &[],
+            "plain-pkg",
+            "1.0.0",
+            std::time::Instant::now(),
+        )
+        .refusal
+        .expect("a non-success status is a refusal")
+    }
+
     /// The refusal as the error a publish reports, under the code its
     /// status means.
     pub(crate) fn to_error(&self) -> LpmError {
@@ -332,7 +351,8 @@ impl NpmPublishRefusal {
     }
 
     /// The refusal under the code its status means, described by
-    /// `message`. A rate limit has no message of its own.
+    /// `message`, which a rate limit with a wait shows as a warning, since
+    /// its error carries no message.
     pub(crate) fn error_with_message(&self, message: String) -> LpmError {
         match self.kind {
             NpmRefusalKind::VersionExists => LpmError::VersionExists(message),
@@ -340,7 +360,7 @@ impl NpmPublishRefusal {
             NpmRefusalKind::Forbidden => LpmError::Forbidden(message),
             NpmRefusalKind::NotFound => LpmError::NotFound(message),
             NpmRefusalKind::RateLimited { retry_after_secs } => {
-                LpmError::RateLimited { retry_after_secs }
+                crate::outbound_http::rate_limit_error(retry_after_secs, message)
             }
             NpmRefusalKind::RegistryFailed => LpmError::Registry(message),
             NpmRefusalKind::Refused => LpmError::Publish(message),
@@ -2511,6 +2531,29 @@ mod tests {
         assert!(
             policy.contains("must be published with provenance"),
             "{policy}"
+        );
+    }
+
+    #[test]
+    fn npm_publish_rate_limit_without_retry_after_is_http_429_with_its_message() {
+        let refused = handle_npm_response_body(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            &reqwest::header::HeaderMap::new(),
+            serde_json::json!({}),
+            &[],
+            "plain-pkg",
+            "1.0.0",
+            std::time::Instant::now(),
+        )
+        .refusal
+        .expect("a 429 is a refusal")
+        .to_error();
+
+        assert_eq!(refused.error_code(), "http", "{refused:?}");
+        assert_eq!(refused.http_status(), Some(429), "{refused:?}");
+        assert!(
+            refused.to_string().contains("npm rate limit exceeded"),
+            "{refused}"
         );
     }
 

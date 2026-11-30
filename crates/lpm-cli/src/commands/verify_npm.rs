@@ -106,10 +106,7 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
     )
     .await?;
     if let Some(refusal) = published.refusal {
-        let reason = refusal.message();
-        return Err(refusal.error_with_message(format!(
-            "could not publish {package_name} to npm: {reason}. npm refuses to publish a package again for 24 hours after it was unpublished; if that's the reason, try again tomorrow."
-        )));
+        return Err(proof_publish_refused(&package_name, &refusal));
     }
 
     if !json_output {
@@ -182,6 +179,15 @@ fn say_after_proof(advice: &str, json_output: bool) {
     } else {
         install_ui::warn_untrusted(advice);
     }
+}
+
+/// npm's refusal to publish the proof, under the code its status means,
+/// with the reason to try again tomorrow that npm doesn't say.
+fn proof_publish_refused(package_name: &str, refusal: &publish_npm::NpmPublishRefusal) -> LpmError {
+    let reason = refusal.message().trim_end_matches('.');
+    refusal.error_with_message(format!(
+        "could not publish {package_name} to npm: {reason}. npm refuses to publish a package again for 24 hours after it was unpublished; if that's the reason, try again tomorrow."
+    ))
 }
 
 /// What became of the proof package, from how removing it went. A prompt
@@ -1028,6 +1034,39 @@ mod tests {
         }
         assert!(kept.contains("Check npm"));
         assert_eq!(removed, "Removed @me/lpm-verify@1.0.7 from npm.");
+    }
+
+    #[test]
+    fn a_proof_npm_rate_limits_keeps_its_context_and_invents_no_wait() {
+        let refused = |headers: &[(&str, &str)]| {
+            let mut map = reqwest::header::HeaderMap::new();
+            for (name, value) in headers {
+                map.insert(
+                    reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    value.parse().unwrap(),
+                );
+            }
+            proof_publish_refused(
+                "@me/lpm-verify",
+                &publish_npm::NpmPublishRefusal::for_test(429, &map, serde_json::json!({})),
+            )
+        };
+
+        let without_wait = refused(&[]);
+        assert_eq!(without_wait.error_code(), "http", "{without_wait:?}");
+        let message = without_wait.to_string();
+        assert!(
+            message.contains(
+                "could not publish @me/lpm-verify to npm: npm rate limit exceeded. Wait and try again. npm refuses"
+            ),
+            "{message}"
+        );
+        assert!(matches!(
+            refused(&[("retry-after", "30")]),
+            LpmError::RateLimited {
+                retry_after_secs: 30
+            }
+        ));
     }
 
     #[test]

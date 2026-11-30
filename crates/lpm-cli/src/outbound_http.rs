@@ -38,8 +38,8 @@ pub(crate) fn body_error(prefix: &str, error: &lpm_http::ResponseBodyError) -> L
 
 /// A registry's refusal, under the code its status means: a 401 is a
 /// credential the registry didn't take, a 403 one that may not do this, a
-/// 404 something the registry doesn't have, a 429 a rate limit with the
-/// wait `Retry-After` asks for, and any other status the registry's own.
+/// 404 something the registry doesn't have, a 429 the rate limit
+/// [`rate_limit_error`] describes, and any other status the registry's own.
 pub(crate) fn refusal_error(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
@@ -49,30 +49,43 @@ pub(crate) fn refusal_error(
         401 => LpmError::CredentialRequired(message),
         403 => LpmError::Forbidden(message),
         404 => LpmError::NotFound(message),
-        429 => LpmError::RateLimited {
-            retry_after_secs: retry_after_secs(headers),
-        },
+        429 => rate_limit_error(retry_after_secs(headers), message),
         _ => LpmError::Registry(message),
     }
 }
 
+/// A 429 that `message` describes. With the wait a `Retry-After` gave, it's
+/// a rate limit, whose error carries the wait and no message, so `message`
+/// is shown as a warning; without one it's an HTTP 429 that says
+/// `message`, since LPM can't name a wait the server didn't.
+pub(crate) fn rate_limit_error(retry_after_secs: Option<u64>, message: String) -> LpmError {
+    match retry_after_secs {
+        Some(retry_after_secs) => {
+            crate::output::warn(&message);
+            LpmError::RateLimited { retry_after_secs }
+        }
+        None => LpmError::Http {
+            status: 429,
+            message,
+        },
+    }
+}
+
 /// The seconds a 429's `Retry-After` asks to wait, given in seconds or as
-/// an HTTP date, and 1 when it says neither.
-pub(crate) fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> u64 {
-    headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            let value = value.trim();
-            value.parse::<u64>().ok().or_else(|| {
-                let at = httpdate::parse_http_date(value).ok()?;
-                Some(
-                    at.duration_since(std::time::SystemTime::now())
-                        .map_or(1, |wait| wait.as_secs().max(1)),
-                )
-            })
-        })
-        .unwrap_or(1)
+/// an HTTP date, or None when it has neither.
+pub(crate) fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    value.parse::<u64>().ok().or_else(|| {
+        let at = httpdate::parse_http_date(value).ok()?;
+        Some(
+            at.duration_since(std::time::SystemTime::now())
+                .map_or(1, |wait| wait.as_secs().max(1)),
+        )
+    })
 }
 
 /// What a server said about a request, fit for an error message: without
@@ -362,17 +375,49 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_reads_seconds_or_an_http_date_and_defaults_to_one() {
+    fn a_rate_limit_without_retry_after_is_http_429_with_its_context() {
+        let error = refusal_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            &reqwest::header::HeaderMap::new(),
+            "npm stage list failed: npm rate limit exceeded. Wait and try again.".into(),
+        );
+
+        assert_eq!(error.error_code(), "http", "{error:?}");
+        assert_eq!(error.http_status(), Some(429), "{error:?}");
+        assert!(
+            error.to_string().contains("npm rate limit exceeded"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_whose_retry_after_is_unreadable_invents_no_wait() {
         let mut headers = reqwest::header::HeaderMap::new();
-        assert_eq!(retry_after_secs(&headers), 1);
+        headers.insert(reqwest::header::RETRY_AFTER, "soon".parse().unwrap());
+
+        let error = refusal_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+            "npm metadata preflight failed with HTTP 429".into(),
+        );
+
+        assert_eq!(error.error_code(), "http", "{error:?}");
+    }
+
+    #[test]
+    fn retry_after_reads_seconds_or_an_http_date_and_nothing_else() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(retry_after_secs(&headers), None);
+        headers.insert(reqwest::header::RETRY_AFTER, "soon".parse().unwrap());
+        assert_eq!(retry_after_secs(&headers), None);
         headers.insert(reqwest::header::RETRY_AFTER, "42".parse().unwrap());
-        assert_eq!(retry_after_secs(&headers), 42);
+        assert_eq!(retry_after_secs(&headers), Some(42));
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
         headers.insert(
             reqwest::header::RETRY_AFTER,
             httpdate::fmt_http_date(later).parse().unwrap(),
         );
-        assert!((100..=120).contains(&retry_after_secs(&headers)));
+        assert!(retry_after_secs(&headers).is_some_and(|secs| (100..=120).contains(&secs)));
     }
 
     #[test]

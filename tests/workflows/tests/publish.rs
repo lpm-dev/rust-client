@@ -5901,6 +5901,58 @@ async fn publish_npm_reports_each_refusal_under_the_code_its_status_means() {
 }
 
 #[tokio::test]
+async fn publish_npm_rate_limit_without_retry_after_reports_http_429_with_its_context() {
+    let package = "npm-rate-limit-no-wait";
+    let mock = MockRegistry::start().await;
+    mount_npm_publish_answer(
+        &mock,
+        package,
+        ResponseTemplate::new(429).set_body_json(serde_json::json!({ "error": "slow down" })),
+    )
+    .await;
+    let project = custom_npm_registry_project(&mock, package);
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--npm", "--yes"])
+        .output()
+        .expect("run lpm publish --npm");
+
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+    let result = &envelope["results"][0];
+    assert_eq!(result["error_code"], "http", "{envelope:#}");
+    let error = result["error"].as_str().unwrap_or_default();
+    assert!(error.contains("npm rate limit exceeded"), "{envelope:#}");
+    assert!(!error.contains("retry after"), "{envelope:#}");
+}
+
+#[tokio::test]
+async fn publish_npm_rate_limit_with_retry_after_warns_the_context_its_code_cannot_carry() {
+    let package = "npm-rate-limit-wait";
+    let mock = MockRegistry::start().await;
+    mount_npm_publish_answer(
+        &mock,
+        package,
+        ResponseTemplate::new(429).insert_header("retry-after", "30"),
+    )
+    .await;
+    let project = custom_npm_registry_project(&mock, package);
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--npm", "--yes"])
+        .output()
+        .expect("run lpm publish --npm");
+
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(
+        envelope["results"][0]["error_code"], "rate_limited",
+        "{envelope:#}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("npm rate limit exceeded"), "{stderr}");
+}
+
+#[tokio::test]
 async fn publish_npm_json_reports_npm_s_second_factor_request_with_help_for_npm() {
     let package = "npm-second-factor";
     for (code, browser, help) in [
