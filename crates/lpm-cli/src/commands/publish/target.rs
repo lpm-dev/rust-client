@@ -47,7 +47,7 @@ pub fn resolve_targets(
         let mut targets = Vec::new();
         let mut unknown = Vec::new();
 
-        for r in &publish_config.registries {
+        for (index, r) in publish_config.registries.iter().enumerate() {
             match r.as_str() {
                 "lpm" => targets.push(PublishTarget::Lpm),
                 "npm" => targets.push(PublishTarget::Npm),
@@ -57,12 +57,12 @@ pub fn resolve_targets(
                     validate_custom_publish_registry_url(url, "publish.registries")?;
                     targets.push(PublishTarget::Custom(url.to_string()));
                 }
-                other => unknown.push(other.to_string()),
+                other => unknown.push(unknown_registry_label(index, other)),
             }
         }
 
         if !unknown.is_empty() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Publish(format!(
                 "unknown publish registries in lpm.json: {}. \
                  Valid values: lpm, npm, github, gitlab, or an https:// URL",
                 unknown.join(", ")
@@ -80,6 +80,23 @@ pub fn resolve_targets(
 
     // Default: LPM only
     Ok(vec![PublishTarget::Lpm])
+}
+
+/// How an unknown `publish.registries` entry is named in the error: as it
+/// is when it reads as a mistyped registry name, and otherwise by its place
+/// in the list, since an entry that isn't a name can be a URL or token whose
+/// secret an error mustn't repeat.
+fn unknown_registry_label(index: usize, entry: &str) -> String {
+    const MAX_NAME_LEN: usize = 16;
+    let reads_as_name = (1..=MAX_NAME_LEN).contains(&entry.len())
+        && entry
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    if reads_as_name {
+        entry.to_owned()
+    } else {
+        format!("publish.registries[{index}]")
+    }
 }
 
 pub(super) fn validate_custom_publish_registry_url(

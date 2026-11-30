@@ -820,6 +820,59 @@ async fn publish_publishes_no_target_when_lpm_dev_refuses_the_token() {
     assert_eq!(uploads(&mock).await, (0, 0), "{stdout}");
 }
 
+#[test]
+fn publish_leaves_the_registry_url_s_credentials_out_of_its_output() {
+    let project = TempProject::empty(
+        r#"{"name":"@lpm.dev/testuser.registry-secrets","version":"1.0.0","description":"Registry URL secrets","license":"MIT"}"#,
+    );
+    project.write_file("index.js", "module.exports = 1;\n");
+    for registry in [
+        "http://publish-url-user:publish-url-secret@registry.example.invalid/?token=publish-query-secret",
+        "https://publish-url-user:publish-url-secret@registry.example.invalid/?token=publish-query-secret",
+    ] {
+        for json in [true, false] {
+            let mut command = lpm(&project);
+            if json {
+                command.arg("--json");
+            }
+            let output = command
+                .args([
+                    "--registry",
+                    registry,
+                    "--insecure",
+                    "publish",
+                    "--yes",
+                    "--ignore-scripts",
+                    "--token",
+                    "test-token",
+                ])
+                .output()
+                .unwrap();
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{registry}: {stdout}\n{stderr}");
+            for secret in [
+                "publish-url-user",
+                "publish-url-secret",
+                "publish-query-secret",
+            ] {
+                assert!(
+                    !stdout.contains(secret) && !stderr.contains(secret),
+                    "{registry} (json: {json}) repeated {secret}:\n{stdout}\n{stderr}"
+                );
+            }
+            if registry.starts_with("http://") {
+                assert!(
+                    stdout.contains("refusing to publish over HTTP")
+                        || stderr.contains("refusing to publish over HTTP"),
+                    "{stdout}\n{stderr}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn publish_asks_no_second_factor_for_a_version_lpm_dev_already_has() {
     let mock = MockRegistry::start().await;

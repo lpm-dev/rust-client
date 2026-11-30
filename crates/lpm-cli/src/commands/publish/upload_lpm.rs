@@ -166,8 +166,9 @@ pub(super) async fn publish_to_lpm(
     // Credentials must not travel over plain HTTP for LPM publish.
     let registry_url = client.base_url();
     if !lpm_publish_transport_is_allowed(registry_url) {
-        return Err(LpmError::Registry(format!(
-            "refusing to publish over HTTP to {registry_url} — credentials require HTTPS"
+        return Err(LpmError::Publish(format!(
+            "refusing to publish over HTTP to {} — credentials require HTTPS",
+            install_ui::safe_url_origin(registry_url)
         )));
     }
 
@@ -176,7 +177,7 @@ pub(super) async fn publish_to_lpm(
         install_ui::detail("");
         install_ui::warn_line(crate::install_ui::terminal_line!(
             "Publishing to non-default registry: {}",
-            install_ui::url(registry_url)
+            install_ui::url(&install_ui::safe_url_origin(registry_url))
         ));
     }
 
@@ -220,7 +221,7 @@ pub(super) async fn publish_to_lpm(
             if inline.len() > max {
                 return Err(LpmError::Registry(format!(
                     "{} doesn't take tarball uploads, and a publish request carrying the tarball would be {} (max {})",
-                    lpm_common::sanitize_terminal_inline(registry_url),
+                    install_ui::safe_url_origin(registry_url),
                     lpm_common::format_bytes_past(inline.len()),
                     lpm_common::format_bytes(max),
                 )));

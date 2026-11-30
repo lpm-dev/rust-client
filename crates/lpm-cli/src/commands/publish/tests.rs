@@ -502,6 +502,35 @@ fn resolve_targets_rejects_unknown_entries() {
 }
 
 #[test]
+fn unknown_publish_registries_leave_credential_shaped_entries_out_of_the_error() {
+    let config = lpm_json::PublishConfig {
+        registries: vec![
+            "nmm".into(),
+            "//registry.corp.test/:_authToken=publish-entry-token".into(),
+            "registry.corp.test/?token=publish-entry-query".into(),
+            "npm_publishentrybaretoken".into(),
+        ],
+        lpm: None,
+        npm: None,
+        github: None,
+        gitlab: None,
+    };
+
+    let error = resolve_targets(false, false, false, false, None, Some(&config)).unwrap_err();
+
+    let message = error.to_string();
+    for secret in [
+        "publish-entry-token",
+        "publish-entry-query",
+        "publishentrybaretoken",
+    ] {
+        assert!(!message.contains(secret), "{message}");
+    }
+    assert!(message.contains("nmm"), "{message}");
+    assert_eq!(error.error_code(), "publish");
+}
+
+#[test]
 fn resolve_targets_rejects_http_urls() {
     let config = lpm_json::PublishConfig {
         registries: vec!["http://insecure.com".into()],
