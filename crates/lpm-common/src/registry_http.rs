@@ -167,12 +167,23 @@ impl RegistryHttpError {
 /// bounded terminal row, for callers that read an answer outside the
 /// registry client.
 pub fn registry_error_body_message(body: &str) -> Option<String> {
+    registry_error_body_text(body)
+        .map(|text| crate::sanitize_server_text(&text, REGISTRY_MESSAGE_MAX_CHARS))
+        .filter(|text| !text.is_empty())
+}
+
+/// The longest registry message [`registry_error_body_message`] keeps.
+pub const REGISTRY_MESSAGE_MAX_CHARS: usize = 600;
+
+/// The message [`registry_error_body_message`] reads, as the registry
+/// wrote it, for a caller that must remove secrets before the text is
+/// sanitized and bounded, where the bound could cut one in two.
+pub fn registry_error_body_text(body: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
     ["error", "message", "detail", "reason"]
         .into_iter()
         .find_map(|field| value.get(field)?.as_str())
-        .map(|text| crate::sanitize_server_text(text, 600))
-        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 /// The refusal on one line, as `--json`'s `error` and nested reports carry

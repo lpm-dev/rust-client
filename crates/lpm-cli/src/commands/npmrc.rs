@@ -424,19 +424,18 @@ pub async fn run(
             serde_json::Value::String(hex::encode(Sha256::digest(previous_bearer.as_bytes())));
     }
     let url = registry.token_url("replace-project");
-    let mut response = send_token_replacement(client, &url, &body, rollback).await?;
+    let (mut response, mut sent) = send_token_replacement(client, &url, &body, rollback).await?;
     let mut warnings = ignore_warnings;
     if response.status() == reqwest::StatusCode::NOT_FOUND && pending.previous_bearer.is_some() {
         let status = response.status();
         let parsed =
             lpm_registry::parse_capped_api_json(response, "project token replacement error").await;
         if !refused_inactive_predecessor(parsed.as_ref().ok()) {
-            return Err(replacement_client_error(
-                status,
-                parsed,
-                &pending.token,
-                rollback,
-            ));
+            let secrets = ReplacementSecrets {
+                pending_token: &pending.token,
+                sent: &sent,
+            };
+            return Err(replacement_client_error(status, parsed, &secrets, rollback));
         }
         // A token revoked in the dashboard, or one that isn't this account's
         // setup token, leaves nothing to retire: set up a new one instead.
@@ -444,8 +443,12 @@ pub async fn run(
             fields.remove("previousTokenHash");
         }
         warnings.push(INACTIVE_PREDECESSOR_WARNING.to_string());
-        response = send_token_replacement(client, &url, &body, rollback).await?;
+        (response, sent) = send_token_replacement(client, &url, &body, rollback).await?;
     }
+    let secrets = ReplacementSecrets {
+        pending_token: &pending.token,
+        sent: &sent,
+    };
 
     if !response.status().is_success() {
         let status = response.status();
@@ -458,7 +461,7 @@ pub async fn run(
                     value
                         .get("error")
                         .and_then(serde_json::Value::as_str)
-                        .map(|message| sanitize_registry_message(message, &pending.token))
+                        .map(|message| secrets.sanitize(message))
                 })
                 .unwrap_or_else(|| "Registry returned an ambiguous failure".to_string());
             return Err(pending_recovery_error(LpmError::Http {
@@ -466,12 +469,7 @@ pub async fn run(
                 message: format!("{detail} ({status})"),
             }));
         }
-        return Err(replacement_client_error(
-            status,
-            parsed,
-            &pending.token,
-            rollback,
-        ));
+        return Err(replacement_client_error(status, parsed, &secrets, rollback));
     }
 
     let replaced_value: serde_json::Value =
@@ -480,10 +478,7 @@ pub async fn run(
         {
             Ok(value) => value,
             Err(error) => {
-                return Err(pending_recovery_error(without_secret(
-                    error,
-                    &pending.token,
-                )));
+                return Err(pending_recovery_error(secrets.remove_from(error)));
             }
         };
     let replaced: TokenReplaceResponse = match serde_json::from_value(replaced_value) {
@@ -1003,9 +998,9 @@ async fn send_token_replacement(
     url: &str,
     body: &serde_json::Value,
     rollback: SetupRollback<'_>,
-) -> Result<reqwest::Response, LpmError> {
+) -> Result<(reqwest::Response, lpm_registry::SentCredentials), LpmError> {
     match client.post_json_raw_status_with_recovery(url, body).await {
-        Ok(response) => Ok(response),
+        Ok(answer) => Ok(answer),
         Err(error @ (LpmError::AuthRequired | LpmError::SessionExpired)) => {
             Err(rollback_files(error, rollback))
         }
@@ -1029,7 +1024,7 @@ fn refused_inactive_predecessor(error: Option<&serde_json::Value>) -> bool {
 fn replacement_client_error(
     status: reqwest::StatusCode,
     parsed: Result<serde_json::Value, LpmError>,
-    pending_token: &str,
+    secrets: &ReplacementSecrets<'_>,
     rollback: SetupRollback<'_>,
 ) -> LpmError {
     let Ok(error) = parsed else {
@@ -1045,7 +1040,7 @@ fn replacement_client_error(
         .get("error")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("project token replacement failed");
-    let message = sanitize_registry_message(message, pending_token);
+    let message = secrets.sanitize(message);
     rollback_files(
         LpmError::Http {
             status: status.as_u16(),
@@ -1072,22 +1067,36 @@ fn pending_recovery_error_after(primary: LpmError, step: &str) -> LpmError {
     report_note(primary.with_note(format!("{step}; {PENDING_RECOVERY_NOTE}")))
 }
 
-/// `error`, a failure reading the Registry's answer, without `secret`,
-/// which the answer may have echoed.
-fn without_secret(error: LpmError, secret: &str) -> LpmError {
-    match error {
-        LpmError::Registry(message) => {
-            LpmError::Registry(sanitize_registry_message(&message, secret))
+/// What a setup-token replacement carried that the Registry's answer must
+/// not repeat: the pending token in its body, and the credentials it was
+/// sent with.
+struct ReplacementSecrets<'a> {
+    pending_token: &'a str,
+    sent: &'a lpm_registry::SentCredentials,
+}
+
+impl ReplacementSecrets<'_> {
+    /// `message`, from the Registry, on one line and without the secrets.
+    fn sanitize(&self, message: &str) -> String {
+        let mut text = lpm_common::redact_exact_secret(message, self.pending_token).into_owned();
+        self.sent.redact(&mut text);
+        lpm_common::sanitize_terminal_inline(&text).into_owned()
+    }
+
+    /// `error`, a failure reading the Registry's answer, without the
+    /// secrets, which the answer may have echoed.
+    fn remove_from(&self, error: LpmError) -> LpmError {
+        match error {
+            LpmError::Registry(message) => LpmError::Registry(self.sanitize(&message)),
+            LpmError::Network(message) => LpmError::Network(self.sanitize(&message)),
+            other => other,
         }
-        LpmError::Network(message) => {
-            LpmError::Network(sanitize_registry_message(&message, secret))
-        }
-        other => other,
     }
 }
 
 fn sanitize_registry_message(message: &str, secret: &str) -> String {
-    lpm_common::sanitize_terminal_inline(message).replace(secret, "<redacted>")
+    lpm_common::sanitize_terminal_inline(&lpm_common::redact_exact_secret(message, secret))
+        .into_owned()
 }
 
 pub(super) struct SelfRevokeError {

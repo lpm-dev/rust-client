@@ -1183,31 +1183,57 @@ async fn setup_local_rejection_preserves_an_existing_empty_npmrc() {
 }
 
 #[tokio::test]
-async fn setup_local_redacts_a_generated_token_echoed_by_a_registry_error() {
+async fn setup_local_redacts_the_generated_token_and_its_own_bearer_echoed_by_a_registry_error() {
     let project = TempProject::empty(r#"{"name":"setup","version":"1.0.0"}"#);
     let mock = MockRegistry::start().await;
-    mock.with_npmrc_token_replace_echoed_token_error().await;
-
-    let output = lpm_with_registry(&project, &mock.url())
-        .args(["setup", "local"])
-        .output()
-        .expect("run setup local with a Registry error that echoes the token");
-
-    assert!(!output.status.success());
-    let requests = mock.server().received_requests().await.unwrap();
-    let body: serde_json::Value =
-        serde_json::from_slice(&requests[0].body).expect("replacement body must be JSON");
-    let generated_token = body["token"].as_str().expect("request must contain token");
-    let rendered = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: Some("session-bearer-6b0e2f9d4c1a"),
+            refresh_token: Some("refresh-token"),
+            session_access_expires_at: Some("2030-01-01T00:00:00Z"),
+        }],
     );
-    assert!(
-        !rendered.contains(generated_token),
-        "Registry-controlled errors must not disclose the generated bearer"
-    );
-    assert!(rendered.contains("<redacted>"));
+    mock.with_npmrc_token_replace_echoed_token_error(2).await;
+
+    for json in [false, true] {
+        let mut command = lpm_with_registry(&project, &mock.url());
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args(["setup", "local"])
+            .output()
+            .expect("run setup local with a Registry error that echoes the token");
+
+        assert!(!output.status.success());
+        let requests = mock.server().received_requests().await.unwrap();
+        let request = requests.last().expect("setup local sends the replacement");
+        let body: serde_json::Value =
+            serde_json::from_slice(&request.body).expect("replacement body must be JSON");
+        let generated_token = body["token"].as_str().expect("request must contain token");
+        let bearer = request
+            .headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .expect("the replacement is sent with a bearer");
+        let rendered = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !rendered.contains(generated_token),
+            "Registry-controlled errors must not disclose the generated token (json: {json}):\n{rendered}"
+        );
+        assert!(
+            !rendered.contains(bearer),
+            "Registry-controlled errors must not disclose the request's bearer (json: {json}):\n{rendered}"
+        );
+        assert!(rendered.contains("<redacted>"), "json: {json}:\n{rendered}");
+    }
 }
 
 #[tokio::test]

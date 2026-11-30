@@ -281,9 +281,7 @@ async fn exchange_authorization_code(
             tokio::time::sleep(wait).await;
             continue;
         }
-        let detail = serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|json| json["error"].as_str().map(str::to_string))
+        let detail = super::web_auth::refusal_reason(&body, &[code, code_verifier])
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
         return Err(LpmError::Http {
             status: status.as_u16(),
@@ -983,6 +981,43 @@ mod tests {
         assert_eq!(error.error_code(), "http");
         assert_eq!(error.http_status(), Some(401));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_exchange_refusal_that_echoes_the_code_or_verifier_leaves_both_out() {
+        use wiremock::ResponseTemplate;
+        const CODE: &str = "code-a7d3f0c2e9b14d58";
+        const VERIFIER: &str = "verifier-5c1e8b0f3a9d7e24";
+        let server = exchange_server(vec![ResponseTemplate::new(400).set_body_json(
+            serde_json::json!({
+                "error": format!(
+                    "code {CODE} does not match verifier {VERIFIER} at https://user:url-s3cret@lpm.example.test/x"
+                )
+            }),
+        )])
+        .await;
+        let client = exchange_client(
+            lpm_http::client_builder(),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let error = exchange_authorization_code(
+            &client,
+            &server.uri(),
+            CODE,
+            VERIFIER,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+
+        let message = error.to_string();
+        for secret in [CODE, VERIFIER, "url-s3cret"] {
+            assert!(!message.contains(secret), "{message}");
+        }
+        assert!(message.contains("does not match verifier"), "{message}");
+        assert_eq!(error.http_status(), Some(400));
     }
 
     #[test]

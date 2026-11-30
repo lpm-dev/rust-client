@@ -3,6 +3,7 @@ use super::*;
 use lpm_common::RegistryKind;
 
 mod error_redaction;
+pub use error_redaction::SentCredentials;
 use error_redaction::{
     answer_facts, read_error_text_redacting, read_request_error_text, redact_credentials,
 };
@@ -289,12 +290,14 @@ impl RegistryClient {
     }
 
     /// POST JSON once, refresh on a bearer 401, then retry the operation once.
-    /// Every non-401 HTTP status remains available to the caller.
+    /// Every non-401 HTTP status remains available to the caller, with the
+    /// credentials the request carried, for the caller to keep out of
+    /// anything it shows from the answer.
     pub async fn post_json_raw_status_with_recovery(
         &self,
         url: &str,
         body: &serde_json::Value,
-    ) -> Result<reqwest::Response, LpmError> {
+    ) -> Result<(reqwest::Response, SentCredentials), LpmError> {
         self.execute_with_recovery(AuthPosture::AuthRequired, || async {
             let request = self.post_json_request(url, body).await?;
             let sent = request.headers().clone();
@@ -305,7 +308,7 @@ impl RegistryClient {
                 let body = read_error_text_redacting(response, &sent).await;
                 return Err(unauthorized(&facts, &body, &origin));
             }
-            Ok(response)
+            Ok((response, SentCredentials::of(&sent)))
         })
         .await
     }

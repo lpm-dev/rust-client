@@ -147,7 +147,8 @@ pub use project_state::{
 };
 pub use provenance::{ProvenanceSnapshot, ProvenanceStatus, npm_package_purl};
 pub use registry_http::{
-    RegistryBodyKind, RegistryHttpError, RegistryKind, registry_error_body_message,
+    REGISTRY_MESSAGE_MAX_CHARS, RegistryBodyKind, RegistryHttpError, RegistryKind,
+    registry_error_body_message, registry_error_body_text,
 };
 pub use symlink::{
     cap_remove_file_counting_freed_bytes, create_dir_symlink_or_junction, create_symlink,

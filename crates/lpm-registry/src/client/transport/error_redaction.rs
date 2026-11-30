@@ -26,6 +26,38 @@ pub(super) async fn read_error_text_redacting(
     text
 }
 
+/// The credentials a request carried, for its caller to keep out of what
+/// it shows from the answer, which may echo them.
+pub struct SentCredentials(HeaderMap);
+
+impl SentCredentials {
+    pub(super) fn of(headers: &HeaderMap) -> Self {
+        let mut credentials = HeaderMap::new();
+        for name in [AUTHORIZATION, PROXY_AUTHORIZATION] {
+            if let Some(value) = headers.get(&name) {
+                credentials.insert(name, value.clone());
+            }
+        }
+        for name in lpm_http::SENSITIVE_PROOF_HEADERS {
+            if let Some(value) = headers.get(name) {
+                credentials.insert(name, value.clone());
+            }
+        }
+        Self(credentials)
+    }
+
+    /// `text` without the credentials, in plain or JSON-escaped form.
+    pub fn redact(&self, text: &mut String) {
+        redact_credentials(text, &self.0);
+    }
+}
+
+impl std::fmt::Debug for SentCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SentCredentials(..)")
+    }
+}
+
 pub(super) fn redact_credentials(text: &mut String, headers: &HeaderMap) {
     for name in [AUTHORIZATION, PROXY_AUTHORIZATION] {
         let Some(header) = headers.get(name).and_then(|value| value.to_str().ok()) else {
