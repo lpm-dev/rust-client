@@ -42,6 +42,13 @@ const FINAL_CODES: [&str; 4] = [
 /// The dist-tag of a proof in a package the person already had, so its
 /// `latest` stays where it was.
 const PROOF_TAG: &str = "lpm-verify";
+const COMMAND: &str = "lpm verify-npm";
+const SECOND_FACTOR_HELP: &str = "Run `lpm verify-npm` in an interactive terminal, without `--json`, to confirm with npm's second factor.";
+const PROOF_PUBLISH_COMMAND: publish_npm::NpmPublishCommand = publish_npm::NpmPublishCommand {
+    name: COMMAND,
+    otp_help: "Run `lpm verify-npm` in an interactive terminal, without `--json`, to enter npm's one-time password, or sign in to npm with a token that needs none: `lpm login --npm --token <TOKEN>`.",
+    browser_approval_help: "Run `lpm verify-npm` in an interactive terminal, without `--json`, to approve the publish in the browser.",
+};
 
 /// What became of the proof package after the proof.
 enum Cleanup {
@@ -95,11 +102,12 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
         false,
         json_output,
         false,
+        PROOF_PUBLISH_COMMAND,
     )
     .await?;
-    if !published.success {
-        let reason = published.error.unwrap_or_else(|| "npm refused it".into());
-        return Err(LpmError::Registry(format!(
+    if let Some(refusal) = published.refusal {
+        let reason = refusal.message();
+        return Err(refusal.error_with_message(format!(
             "could not publish {package_name} to npm: {reason}. npm refuses to publish a package again for 24 hours after it was unpublished; if that's the reason, try again tomorrow."
         )));
     }
@@ -168,7 +176,7 @@ fn npm_http_client(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, L
         .timeout(NPM_REQUEST_TIMEOUT)
         .user_agent(format!("lpm-rs/{}", crate::build_version::version()))
         .build()
-        .map_err(|e| LpmError::Registry(format!("failed to create HTTP client: {e}")))
+        .map_err(|e| LpmError::Network(format!("failed to create HTTP client: {e}")))
 }
 
 /// Tells the person which username they wait for, and warns when the npm
@@ -236,7 +244,7 @@ fn proof_manifest(
 /// A package holding only its `package.json`, as npm expects it.
 fn proof_tarball(manifest: &serde_json::Value) -> Result<Vec<u8>, LpmError> {
     let contents = serde_json::to_vec_pretty(manifest)
-        .map_err(|e| LpmError::Registry(format!("failed to write package.json: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("failed to write package.json: {e}")))?;
     let mut archive = Vec::new();
     {
         let mut builder = tar::Builder::new(&mut archive);
@@ -269,7 +277,7 @@ async fn npm_whoami(
         .map_err(|e| LpmError::Network(format!("npm whoami failed: {e}")))?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(LpmError::Registry(
+        return Err(LpmError::CredentialRequired(
             "npm doesn't accept your npm token. Run `lpm login --npm`, then try again.".into(),
         ));
     }
@@ -287,13 +295,18 @@ async fn npm_whoami(
 }
 
 async fn read_capped_json(response: reqwest::Response) -> Result<serde_json::Value, LpmError> {
-    let bytes = response
-        .bytes()
+    let bytes = lpm_http::read_body_capped(response, NPM_RESPONSE_MAX_BYTES)
         .await
-        .map_err(|e| LpmError::Network(format!("failed to read npm's answer: {e}")))?;
-    if bytes.len() > NPM_RESPONSE_MAX_BYTES {
-        return Err(LpmError::Registry("npm's answer is too large".into()));
-    }
+        .map_err(|error| match error {
+            lpm_http::ResponseBodyError::Read(error) => LpmError::Network(format!(
+                "failed to read npm's answer: {}",
+                lpm_http::display_error(&error)
+            )),
+            lpm_http::ResponseBodyError::DeclaredTooLarge { .. }
+            | lpm_http::ResponseBodyError::StreamedTooLarge { .. } => {
+                LpmError::Registry("npm's answer is too large".into())
+            }
+        })?;
     serde_json::from_slice(&bytes)
         .map_err(|e| LpmError::Registry(format!("npm sent an unexpected answer: {e}")))
 }
@@ -422,14 +435,22 @@ async fn send_npm_write(
         .unwrap_or(serde_json::Value::Null);
     let challenge = web_auth::parse_web_auth_challenge_from_body(&body, registry_url);
     if challenge.is_none() && !asks_for_otp {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Forbidden(format!(
             "npm refused to change {package_name}: the token may lack permission"
         )));
     }
     if json_output || !web_auth::terminal_is_interactive() {
-        return Err(LpmError::Registry(format!(
-            "npm asks for your second factor to change {package_name}, and this command isn't interactive"
-        )));
+        return Err(if challenge.is_some() {
+            LpmError::BrowserApprovalUnavailable {
+                action: format!("npm unpublish of {package_name}"),
+                help: SECOND_FACTOR_HELP,
+            }
+        } else {
+            LpmError::OtpRequired {
+                command: COMMAND,
+                help: SECOND_FACTOR_HELP,
+            }
+        });
     }
     let code = match challenge {
         Some(challenge) => {
@@ -601,7 +622,7 @@ fn validate_cleanup_tarball_url(
     version: &str,
 ) -> Result<(reqwest::Url, String), LpmError> {
     let registry_base = reqwest::Url::parse(registry_url).map_err(|_| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "invalid npm registry URL for {package_name}@{version} cleanup"
         ))
     })?;
@@ -1100,7 +1121,52 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("second factor"));
+        assert!(
+            matches!(
+                error,
+                LpmError::OtpRequired {
+                    command: "lpm verify-npm",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unpublish_that_needs_a_browser_approval_fails_without_a_terminal() {
+        let npm = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/@me%2Flpm-verify"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "_rev": "1-a"
+            })))
+            .mount(&npm)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "authUrl": format!("{}/auth/start", npm.uri()),
+                "doneUrl": format!("{}/auth/done", npm.uri()),
+            })))
+            .mount(&npm)
+            .await;
+
+        let error = unpublish_npm_package(
+            &npm_http_client(lpm_http::client_builder()).unwrap(),
+            &RegistryClient::new(),
+            &npm.uri(),
+            "@me/lpm-verify",
+            "npm_token",
+            true,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.error_code(), "browser_approval_required", "{error}");
+        assert_eq!(
+            error.to_string(),
+            "npm unpublish of @me/lpm-verify needs your approval in the browser"
+        );
     }
 
     fn verify_answer(status: u16, body: serde_json::Value) -> ResponseTemplate {

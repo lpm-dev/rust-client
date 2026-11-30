@@ -152,7 +152,7 @@ async fn resolve_publish_auth_with_policy_and_oidc_client(
 
 pub(crate) fn resolve_token_auth() -> Result<NpmAuth, LpmError> {
     auth::try_get_npm_token()
-        .map_err(LpmError::Registry)?
+        .map_err(LpmError::Config)?
         .map(|token| NpmAuth {
             token,
             source: NpmAuthSource::Token,
@@ -180,14 +180,14 @@ pub(crate) fn resolve_token_auth_for_registry(
 }
 
 pub(crate) fn missing_npm_token_error() -> LpmError {
-    LpmError::Registry(
+    LpmError::CredentialRequired(
         "no npm token found. Run `lpm login --npm` for browser login, pass `lpm login --npm --token <token>`, or set NPM_TOKEN.".into(),
     )
 }
 
 fn missing_custom_registry_token_error(registry_url: &str) -> LpmError {
     let registry = crate::install_ui::safe_url_origin(registry_url);
-    LpmError::Registry(format!(
+    LpmError::CredentialRequired(format!(
         "no registry-scoped token found for {registry}. Run `lpm login --login-registry <configured-registry-url> --token <token>`. Generic NPM_TOKEN and `lpm login --npm` credentials are only used for {NPM_REGISTRY_URL}."
     ))
 }
@@ -221,7 +221,7 @@ pub(crate) fn build_npm_oidc_exchange_client(
         .timeout(Duration::from_secs(30))
         .user_agent(format!("lpm-rs/{}", crate::build_version::version()))
         .build()
-        .map_err(|error| LpmError::Registry(format!("npm OIDC client build failed: {error}")))
+        .map_err(|error| LpmError::Network(format!("npm OIDC client build failed: {error}")))
 }
 
 async fn exchange_trusted_publish_token(
@@ -256,7 +256,7 @@ async fn exchange_trusted_publish_token(
         .send()
         .await
         .map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::Network(format!(
                 "npm OIDC token exchange failed: {}",
                 lpm_http::display_error(&e)
             ))
@@ -360,7 +360,7 @@ async fn read_response_body_capped(
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::Network(format!(
                 "{label} body read failed: {}",
                 lpm_http::display_error(&e)
             ))

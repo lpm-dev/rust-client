@@ -1,4 +1,6 @@
-use super::parsers::parse_version_bump;
+use super::parsers::{
+    parse_npm_dist_tag, parse_stage_id, parse_stage_list_filter, parse_version_bump,
+};
 use clap::{Args, Subcommand};
 
 #[derive(Args)]
@@ -306,7 +308,7 @@ pub(crate) enum StageCommands {
     /// Stage the current package on the npm registry.
     Publish {
         /// npm dist-tag for the staged version.
-        #[arg(long)]
+        #[arg(long, value_parser = parse_npm_dist_tag)]
         tag: Option<String>,
 
         /// npm package access.
@@ -350,65 +352,94 @@ pub(crate) enum StageCommands {
         ignore_scripts: bool,
 
         /// Override the npm registry URL.
-        #[arg(long = "npm-registry", value_name = "URL")]
+        #[arg(
+            long = "npm-registry",
+            value_name = "URL",
+            value_parser = crate::commands::npm_stage::NpmStageRegistryArg
+        )]
         npm_registry: Option<String>,
     },
 
     /// List staged npm package versions.
     List {
         /// Optional package-name filter.
+        #[arg(value_parser = parse_stage_list_filter)]
         package: Option<String>,
 
         /// Override the npm registry URL.
-        #[arg(long = "npm-registry", value_name = "URL")]
+        #[arg(
+            long = "npm-registry",
+            value_name = "URL",
+            value_parser = crate::commands::npm_stage::NpmStageRegistryArg
+        )]
         npm_registry: Option<String>,
     },
 
     /// View one staged npm package version.
     View {
         /// Staged package UUID.
-        stage_id: String,
+        #[arg(value_parser = parse_stage_id)]
+        stage_id: crate::commands::npm_stage::StageId,
 
         /// Override the npm registry URL.
-        #[arg(long = "npm-registry", value_name = "URL")]
+        #[arg(
+            long = "npm-registry",
+            value_name = "URL",
+            value_parser = crate::commands::npm_stage::NpmStageRegistryArg
+        )]
         npm_registry: Option<String>,
     },
 
     /// Approve a staged npm package version.
     Approve {
         /// Staged package UUID.
-        stage_id: String,
+        #[arg(value_parser = parse_stage_id)]
+        stage_id: crate::commands::npm_stage::StageId,
 
         /// One-time password for npm 2FA.
         #[arg(long)]
         otp: Option<String>,
 
         /// Override the npm registry URL.
-        #[arg(long = "npm-registry", value_name = "URL")]
+        #[arg(
+            long = "npm-registry",
+            value_name = "URL",
+            value_parser = crate::commands::npm_stage::NpmStageRegistryArg
+        )]
         npm_registry: Option<String>,
     },
 
     /// Reject a staged npm package version.
     Reject {
         /// Staged package UUID.
-        stage_id: String,
+        #[arg(value_parser = parse_stage_id)]
+        stage_id: crate::commands::npm_stage::StageId,
 
         /// One-time password for npm 2FA.
         #[arg(long)]
         otp: Option<String>,
 
         /// Override the npm registry URL.
-        #[arg(long = "npm-registry", value_name = "URL")]
+        #[arg(
+            long = "npm-registry",
+            value_name = "URL",
+            value_parser = crate::commands::npm_stage::NpmStageRegistryArg
+        )]
         npm_registry: Option<String>,
     },
 
     /// Download a staged npm package tarball for inspection.
     Download {
         /// Staged package UUID.
-        stage_id: String,
+        #[arg(value_parser = parse_stage_id)]
+        stage_id: crate::commands::npm_stage::StageId,
 
         /// Override the npm registry URL.
-        #[arg(long = "npm-registry", value_name = "URL")]
+        #[arg(
+            long = "npm-registry",
+            value_name = "URL",
+            value_parser = crate::commands::npm_stage::NpmStageRegistryArg
+        )]
         npm_registry: Option<String>,
     },
 }

@@ -70,6 +70,24 @@ pub(super) fn parse_canonical_release_version(raw: &str) -> Result<String, Strin
     Ok(canonical)
 }
 
+/// clap `value_parser` for `lpm stage publish --tag`: a dist-tag npm takes.
+pub(super) fn parse_npm_dist_tag(raw: &str) -> Result<String, String> {
+    match crate::commands::publish_npm::npm_dist_tag_problem(raw) {
+        Some(problem) => Err(problem.to_owned()),
+        None => Ok(raw.to_owned()),
+    }
+}
+
+/// clap `value_parser` for a staged package's id.
+pub(super) fn parse_stage_id(raw: &str) -> Result<crate::commands::npm_stage::StageId, String> {
+    crate::commands::npm_stage::StageId::parse(raw)
+}
+
+/// clap `value_parser` for the `lpm stage list` package filter.
+pub(super) fn parse_stage_list_filter(raw: &str) -> Result<String, String> {
+    crate::commands::npm_stage::parse_stage_list_filter(raw)
+}
+
 /// clap `value_parser` for a workspace filter expression (`--filter`,
 /// `--filter-prod`, `lpm filter <expr>`).
 pub(super) fn parse_workspace_filter(raw: &str) -> Result<String, String> {

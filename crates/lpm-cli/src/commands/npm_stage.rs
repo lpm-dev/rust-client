@@ -101,11 +101,6 @@ pub(crate) fn resolve_npm_stage_registry_with_source(
     cli_registry: Option<&str>,
 ) -> Result<NpmStageRegistry, LpmError> {
     let (registry, source) = match cli_registry {
-        Some(raw) if raw.trim().is_empty() => {
-            return Err(LpmError::Registry(
-                "--npm-registry must not be empty".into(),
-            ));
-        }
         Some(raw) => (
             raw.trim_end_matches('/').to_string(),
             NpmStageRegistrySource::Cli,
@@ -136,58 +131,119 @@ pub(crate) fn resolve_npm_stage_registry_with_source(
     })
 }
 
+/// A registry a stage request may go to, from `lpm.json` or a command line
+/// clap already checked.
 pub(crate) fn validate_npm_stage_registry(registry_url: &str) -> Result<(), LpmError> {
+    npm_stage_registry_problem(registry_url).map_err(LpmError::Config)
+}
+
+/// Why a stage request may not go to `registry_url`, naming it by origin
+/// alone, if it may not.
+fn npm_stage_registry_problem(registry_url: &str) -> Result<(), String> {
     let safe_origin = lpm_common::safe_url_origin(registry_url);
-    let parsed = reqwest::Url::parse(registry_url).map_err(|_| {
-        LpmError::Registry(format!(
-            "refusing invalid npm staged publish registry {safe_origin:?}"
-        ))
-    })?;
+    let parsed = reqwest::Url::parse(registry_url)
+        .map_err(|_| format!("refusing invalid npm staged publish registry {safe_origin:?}"))?;
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(LpmError::Registry(format!(
+        return Err(format!(
             "refusing npm staged publish registry {safe_origin:?}: query and fragment components are not allowed"
-        )));
+        ));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(LpmError::Registry(format!(
+        return Err(format!(
             "refusing npm staged publish registry {safe_origin:?}: embedded credentials are not allowed"
-        )));
+        ));
     }
     if lpm_common::lpm_registry_url_is_accepted(registry_url) {
         return Ok(());
     }
 
-    Err(LpmError::Registry(format!(
+    Err(format!(
         "refusing npm staged publish registry {safe_origin:?}: use HTTPS, or HTTP loopback for local testing"
-    )))
+    ))
 }
 
-pub(crate) fn validate_stage_id(stage_id: &str) -> Result<(), LpmError> {
-    let bytes = stage_id.as_bytes();
-    if bytes.len() != 36 {
-        return Err(invalid_stage_id(stage_id));
-    }
+/// The `--npm-registry` parser: the value must be a registry a stage
+/// request may go to. Its rejection names the registry by origin alone and
+/// never repeats the value, as clap's own value errors do, since a URL with
+/// a password or token in it would otherwise reach the terminal, the JSON
+/// `value` field and CI logs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NpmStageRegistryArg;
 
-    for (index, byte) in bytes.iter().copied().enumerate() {
-        let valid = matches!(index, 8 | 13 | 18 | 23)
-            .then_some(byte == b'-')
-            .unwrap_or_else(|| byte.is_ascii_hexdigit());
-        if !valid {
-            return Err(invalid_stage_id(stage_id));
+impl clap::builder::TypedValueParser for NpmStageRegistryArg {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<String, clap::Error> {
+        let raw = clap::builder::StringValueParser::new().parse_ref(cmd, arg, value)?;
+        let problem = if raw.trim().is_empty() {
+            Err("must not be empty".to_owned())
+        } else {
+            npm_stage_registry_problem(raw.trim_end_matches('/'))
+        };
+        let Err(reason) = problem else {
+            return Ok(raw);
+        };
+        let argument = arg.map_or_else(|| "--npm-registry".to_owned(), ToString::to_string);
+        let mut error = clap::Error::raw(
+            clap::error::ErrorKind::ValueValidation,
+            format!("invalid value for '{argument}': {reason}"),
+        )
+        .with_cmd(cmd);
+        error.insert(
+            clap::error::ContextKind::InvalidArg,
+            clap::error::ContextValue::String(argument),
+        );
+        Err(error)
+    }
+}
+
+/// A staged package's id. npm's are UUIDs, which keeps one to a single
+/// segment of the stage routes it's sent in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StageId(String);
+
+impl StageId {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        let bytes = raw.as_bytes();
+        let is_uuid = bytes.len() == 36
+            && bytes.iter().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    *byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            });
+        if is_uuid {
+            Ok(Self(raw.to_owned()))
+        } else {
+            Err("expected a UUID".to_owned())
         }
     }
 
-    Ok(())
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-fn invalid_stage_id(stage_id: &str) -> LpmError {
-    LpmError::Registry(format!("invalid stage id {stage_id:?}: expected a UUID"))
+impl std::fmt::Display for StageId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
 }
 
-pub(crate) fn parse_stage_list_filter(package: Option<&str>) -> Result<Option<String>, LpmError> {
-    let Some(raw) = package.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(None);
-    };
+/// The `lpm stage list <package>` filter as npm takes it: a package name,
+/// with `@*` (any version) allowed and dropped. A blank one is empty, and
+/// filters nothing.
+pub(crate) fn parse_stage_list_filter(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
 
     let name = raw.strip_suffix("@*").unwrap_or(raw);
     let version_delimiter = if name.starts_with('@') {
@@ -196,29 +252,19 @@ pub(crate) fn parse_stage_list_filter(package: Option<&str>) -> Result<Option<St
         name.find('@')
     };
     if version_delimiter.is_some() {
-        return Err(LpmError::Registry(
-            "version specifiers are not supported for listing staged packages".into(),
+        return Err("version specifiers are not supported for listing staged packages".into());
+    }
+    if name.contains(char::is_whitespace) {
+        return Err(format!(
+            "invalid package filter {name:?}: package names cannot contain whitespace"
         ));
     }
-
-    validate_package_filter_name(name)?;
-    Ok(Some(name.to_string()))
-}
-
-fn validate_package_filter_name(name: &str) -> Result<(), LpmError> {
-    if name.contains(char::is_whitespace) {
-        return Err(LpmError::Registry(format!(
-            "invalid package filter {name:?}: package names cannot contain whitespace"
-        )));
-    }
-
     if name.starts_with('@') && !name.contains('/') {
-        return Err(LpmError::Registry(format!(
+        return Err(format!(
             "invalid package filter {name:?}: scoped package names must include /"
-        )));
+        ));
     }
-
-    Ok(())
+    Ok(name.to_owned())
 }
 
 pub(crate) async fn fetch_package_metadata(
@@ -243,9 +289,10 @@ pub(crate) async fn fetch_package_metadata(
         timeout,
     )
     .await
-    .map_err(|e| LpmError::Registry(format!("npm package metadata request failed: {e}")))?;
+    .map_err(|e| crate::outbound_http::request_error("npm package metadata request failed", e))?;
 
     let status = response.status();
+    let headers = response.headers().clone();
     let bytes = read_stage_response_body_with_limit(
         response,
         "npm package metadata",
@@ -263,17 +310,18 @@ pub(crate) async fn fetch_package_metadata(
     let body = parse_json_response_or_empty(&bytes);
 
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::NotFound(format!(
             "npm staged publish requires {npm_name} to already exist on the registry"
         )));
     }
 
-    Err(LpmError::Registry(stage_error_message(
+    Err(stage_error(
         "npm package metadata request",
         status,
+        &headers,
         &body,
         &[token],
-    )))
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -353,7 +401,12 @@ async fn stage_publish_impl(
         .body(payload.request_body())
         .bearer_auth(token)
         .build()
-        .map_err(|e| LpmError::Registry(format!("failed to build npm stage request: {e}")))?;
+        .map_err(|e| {
+            LpmError::Network(format!(
+                "failed to build npm stage request: {}",
+                lpm_http::display_error(&e)
+            ))
+        })?;
     let authorization_allowed = stage_authorization_allowed(registry_url);
     let response = lpm_http::send_with_replayable_redirects_and_authorization_scope(
         &hop_clients,
@@ -362,9 +415,10 @@ async fn stage_publish_impl(
         Some(&authorization_allowed),
     )
     .await
-    .map_err(|e| LpmError::Registry(format!("npm stage publish request failed: {e}")))?;
+    .map_err(|e| crate::outbound_http::request_error("npm stage publish request failed", e))?;
 
     let status = response.status();
+    let headers = response.headers().clone();
     let body = response_json_or_empty(response, "npm stage publish").await?;
     if status.is_success() {
         let stage_id = body
@@ -382,12 +436,13 @@ async fn stage_publish_impl(
         });
     }
 
-    Err(LpmError::Registry(stage_error_message(
+    Err(stage_error(
         "npm stage publish",
         status,
+        &headers,
         &body,
         &[token],
-    )))
+    ))
 }
 
 pub(crate) async fn list_staged_packages(
@@ -423,17 +478,19 @@ pub(crate) async fn list_staged_packages(
             timeout,
         )
         .await
-        .map_err(|e| LpmError::Registry(format!("npm stage list request failed: {e}")))?;
+        .map_err(|e| crate::outbound_http::request_error("npm stage list request failed", e))?;
 
         let status = response.status();
+        let headers = response.headers().clone();
         let body = response_json_or_empty(response, "npm stage list").await?;
         if !status.is_success() {
-            return Err(LpmError::Registry(stage_error_message(
+            return Err(stage_error(
                 "npm stage list",
                 status,
+                &headers,
                 &body,
                 &[token],
-            )));
+            ));
         }
 
         let page_items = body
@@ -468,7 +525,7 @@ pub(crate) async fn list_staged_packages(
         }
         page = page
             .checked_add(1)
-            .ok_or_else(|| LpmError::Registry("npm stage list page overflow".into()))?;
+            .ok_or_else(|| LpmError::Internal("npm stage list page overflow".into()))?;
         if page >= MAX_STAGE_LIST_PAGES {
             return Err(LpmError::Registry(format!(
                 "npm stage list exceeds the {MAX_STAGE_LIST_PAGES}-page limit"
@@ -481,9 +538,8 @@ pub(crate) async fn view_staged_package(
     tls: &lpm_registry::RegistryClient,
     token: &str,
     registry_url: &str,
-    stage_id: &str,
+    stage_id: &StageId,
 ) -> Result<serde_json::Value, LpmError> {
-    validate_stage_id(stage_id)?;
     stage_json_get(
         tls,
         token,
@@ -498,19 +554,18 @@ pub(crate) async fn approve_staged_package(
     tls: &lpm_registry::RegistryClient,
     token: &str,
     registry_url: &str,
-    stage_id: &str,
+    stage_id: &StageId,
     otp: Option<&str>,
     json_output: bool,
     yes: bool,
 ) -> Result<serde_json::Value, LpmError> {
-    validate_stage_id(stage_id)?;
     stage_otp_mutation(
         tls,
         token,
         registry_url,
         &format!("-/stage/{stage_id}/approve"),
         Method::POST,
-        "approve staged package",
+        StageMutation::APPROVE,
         otp,
         json_output,
         yes,
@@ -523,19 +578,18 @@ pub(crate) async fn reject_staged_package(
     tls: &lpm_registry::RegistryClient,
     token: &str,
     registry_url: &str,
-    stage_id: &str,
+    stage_id: &StageId,
     otp: Option<&str>,
     json_output: bool,
     yes: bool,
 ) -> Result<serde_json::Value, LpmError> {
-    validate_stage_id(stage_id)?;
     stage_otp_mutation(
         tls,
         token,
         registry_url,
         &format!("-/stage/{stage_id}"),
         Method::DELETE,
-        "reject staged package",
+        StageMutation::REJECT,
         otp,
         json_output,
         yes,
@@ -548,10 +602,9 @@ pub(crate) async fn download_staged_package(
     tls: &lpm_registry::RegistryClient,
     token: &str,
     registry_url: &str,
-    stage_id: &str,
+    stage_id: &StageId,
     output_dir: &Path,
 ) -> Result<StageDownloadResult, LpmError> {
-    validate_stage_id(stage_id)?;
     validate_npm_stage_registry(registry_url)?;
     let timeout = Duration::from_secs(10 * 60);
     let clients = stage_hop_clients(tls, timeout);
@@ -570,17 +623,19 @@ pub(crate) async fn download_staged_package(
         timeout,
     )
     .await
-    .map_err(|e| LpmError::Registry(format!("npm stage download request failed: {e}")))?;
+    .map_err(|e| crate::outbound_http::request_error("npm stage download request failed", e))?;
 
     let status = response.status();
     if !status.is_success() {
+        let headers = response.headers().clone();
         let body = response_json_or_empty(response, "npm stage download error").await?;
-        return Err(LpmError::Registry(stage_error_message(
+        return Err(stage_error(
             "npm stage download",
             status,
+            &headers,
             &body,
             &[token],
-        )));
+        ));
     }
 
     if let Some(content_length) = response.content_length()
@@ -600,14 +655,14 @@ pub(crate) async fn download_staged_package(
     use tokio::io::AsyncWriteExt as _;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Network(format!(
                 "npm stage download body failed: {}",
                 lpm_http::display_error(&error)
             ))
         })?;
         bytes = bytes
             .checked_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX))
-            .ok_or_else(|| LpmError::Registry("staged tarball size overflow".into()))?;
+            .ok_or_else(|| LpmError::Internal("staged tarball size overflow".into()))?;
         if bytes > lpm_registry::MAX_COMPRESSED_TARBALL_SIZE {
             return Err(LpmError::Registry(format!(
                 "staged tarball exceeds maximum compressed size of {} bytes",
@@ -636,9 +691,9 @@ pub(crate) async fn download_staged_package(
         .ok_or_else(|| {
             LpmError::Registry("downloaded staged tarball missing package version".into())
         })?;
-    crate::commands::publish_npm::validate_npm_name(name).map_err(|error| {
+    crate::commands::publish_npm::npm_name_problem(name).map_err(|reason| {
         LpmError::Registry(format!(
-            "downloaded staged tarball has an invalid package name: {error}"
+            "downloaded staged tarball has an invalid package name: {reason}"
         ))
     })?;
     crate::commands::publish::validate_publish_version(version).map_err(|error| {
@@ -652,7 +707,7 @@ pub(crate) async fn download_staged_package(
     filename.push_str(&suffix);
     let path = output_dir.join(filename);
     if path.parent() != Some(output_dir) {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Internal(
             "downloaded staged tarball identity did not produce a contained filename".into(),
         ));
     }
@@ -689,21 +744,38 @@ async fn stage_json_get(
         timeout,
     )
     .await
-    .map_err(|e| LpmError::Registry(format!("{action} request failed: {e}")))?;
+    .map_err(|e| crate::outbound_http::request_error(&format!("{action} request failed"), e))?;
 
     let status = response.status();
+    let headers = response.headers().clone();
     let body = response_json_or_empty(response, action).await?;
     if status.is_success() {
         return Ok(body);
     }
 
-    Err(LpmError::Registry(stage_error_message(
-        action,
-        status,
-        &body,
-        &[token],
-    )))
+    Err(stage_error(action, status, &headers, &body, &[token]))
 }
+
+/// A change to a staged package: the command that asks for it, and the
+/// action its messages name.
+#[derive(Clone, Copy)]
+struct StageMutation {
+    command: &'static str,
+    action: &'static str,
+}
+
+impl StageMutation {
+    const APPROVE: Self = Self {
+        command: "lpm stage approve",
+        action: "approve staged package",
+    };
+    const REJECT: Self = Self {
+        command: "lpm stage reject",
+        action: "reject staged package",
+    };
+}
+
+const STAGE_BROWSER_APPROVAL_HELP: &str = "Run the command in an interactive terminal, without `--json`, to approve it in the browser. With an authenticator app, you can pass a 6-digit code with `--otp <CODE>` instead.";
 
 #[allow(clippy::too_many_arguments)]
 async fn stage_otp_mutation(
@@ -712,12 +784,13 @@ async fn stage_otp_mutation(
     registry_url: &str,
     route: &str,
     method: Method,
-    action: &str,
+    mutation: StageMutation,
     otp: Option<&str>,
     json_output: bool,
     yes: bool,
     runtime: NpmStageRuntime,
 ) -> Result<serde_json::Value, LpmError> {
+    let action = mutation.action;
     validate_npm_stage_registry(registry_url)?;
     let timeout = Duration::from_secs(60);
     let mutation_clients = stage_hop_clients(tls, timeout);
@@ -731,7 +804,7 @@ async fn stage_otp_mutation(
         timeout,
     )
     .await
-    .map_err(|e| LpmError::Registry(format!("{action} request failed: {e}")))?;
+    .map_err(|e| crate::outbound_http::request_error(&format!("{action} request failed"), e))?;
     if !stage_authorization_allowed(registry_url)(response.url()) {
         return Err(LpmError::Registry(format!(
             "refused {action} response redirected outside configured registry scope ({})",
@@ -749,9 +822,10 @@ async fn stage_otp_mutation(
         let body = response_json_or_empty(response, action).await?;
         if let Some(challenge) = web_auth::parse_web_auth_challenge_from_body(&body, registry_url) {
             if !can_prompt(json_output, yes, runtime) {
-                return Err(LpmError::Registry(format!(
-                    "npm requires browser authentication to {action}, but this command is running in non-interactive mode"
-                )));
+                return Err(LpmError::BrowserApprovalUnavailable {
+                    action: mutation.command.into(),
+                    help: STAGE_BROWSER_APPROVAL_HELP,
+                });
             }
 
             let retry_otp = web_auth::complete_web_auth_challenge(
@@ -774,16 +848,19 @@ async fn stage_otp_mutation(
                 timeout,
             )
             .await
-            .map_err(|e| LpmError::Registry(format!("{action} retry failed: {e}")))?;
+            .map_err(|e| {
+                crate::outbound_http::request_error(&format!("{action} retry failed"), e)
+            })?;
             let secrets = [token, otp.unwrap_or(""), retry_otp.as_str()];
             return stage_mutation_response(action, registry_url, retry, &secrets).await;
         }
 
         if is_otp_required(&headers) {
             if !can_prompt(json_output, yes, runtime) {
-                return Err(LpmError::Registry(format!(
-                    "npm OTP required to {action}. Pass --otp <code> or rerun in an interactive TTY."
-                )));
+                return Err(LpmError::OtpRequired {
+                    command: mutation.command,
+                    help: lpm_common::OTP_REQUIRED_HELP,
+                });
             }
 
             if !json_output {
@@ -801,15 +878,15 @@ async fn stage_otp_mutation(
                 timeout,
             )
             .await
-            .map_err(|e| LpmError::Registry(format!("{action} retry failed: {e}")))?;
+            .map_err(|e| {
+                crate::outbound_http::request_error(&format!("{action} retry failed"), e)
+            })?;
             let secrets = [token, otp.unwrap_or(""), retry_otp.as_str()];
             return stage_mutation_response(action, registry_url, retry, &secrets).await;
         }
 
         let secrets = [token, otp.unwrap_or("")];
-        return Err(LpmError::Registry(stage_error_message(
-            action, status, &body, &secrets,
-        )));
+        return Err(stage_error(action, status, &headers, &body, &secrets));
     }
 
     let secrets = [token, otp.unwrap_or("")];
@@ -864,14 +941,13 @@ async fn stage_mutation_response(
         )));
     }
     let status = response.status();
+    let headers = response.headers().clone();
     let body = response_json_or_empty(response, action).await?;
     if status.is_success() {
         return Ok(body);
     }
 
-    Err(LpmError::Registry(stage_error_message(
-        action, status, &body, secrets,
-    )))
+    Err(stage_error(action, status, &headers, &body, secrets))
 }
 
 /// The clients a stage request follows redirects with: each hop gets the
@@ -923,7 +999,7 @@ fn stage_manual_redirect_http_client(
         .timeout(timeout)
         .user_agent(format!("lpm-rs/{}", crate::build_version::version()))
         .build()
-        .map_err(|e| LpmError::Registry(format!("failed to create HTTP client: {e}")))
+        .map_err(|e| LpmError::Network(format!("failed to create HTTP client: {e}")))
 }
 
 pub(crate) fn endpoint_url(registry_url: &str, route: &str) -> String {
@@ -955,7 +1031,7 @@ fn is_otp_required(headers: &reqwest::header::HeaderMap) -> bool {
 fn prompt_npm_otp() -> Result<String, LpmError> {
     cliclack::input("Enter npm one-time password")
         .interact()
-        .map_prompt_err(|e| LpmError::Registry(e.to_string()))
+        .map_prompt_err(LpmError::Io)
 }
 
 async fn response_json_or_empty(
@@ -981,9 +1057,10 @@ async fn read_stage_response_body_with_limit(
     lpm_http::read_body_capped(response, limit)
         .await
         .map_err(|error| {
-            LpmError::Registry(format!(
-                "{label} response body limit exceeded or could not be read: {error}"
-            ))
+            crate::outbound_http::body_error(
+                &format!("{label} response body limit exceeded or could not be read: "),
+                &error,
+            )
         })
 }
 
@@ -995,19 +1072,22 @@ fn parse_json_response_or_empty(bytes: &[u8]) -> serde_json::Value {
         .unwrap_or_else(|_| serde_json::json!({ "error": String::from_utf8_lossy(bytes) }))
 }
 
-fn stage_error_message(
+/// npm's refusal of a stage request, under the code its status means, with
+/// what npm said shown without the credentials the request carried.
+fn stage_error(
     action: &str,
     status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
     body: &serde_json::Value,
     secrets: &[&str],
-) -> String {
+) -> LpmError {
     let error = body
         .get("error")
         .or_else(|| body.get("message"))
         .and_then(|value| value.as_str())
         .unwrap_or("");
     let error = crate::outbound_http::server_text(error, secrets);
-    match status.as_u16() {
+    let message = match status.as_u16() {
         401 => format!(
             "{action} failed: authentication failed. For public npm, run `lpm login --npm` or set NPM_TOKEN. For a custom registry, run `lpm login --login-registry <configured-registry-url> --token <token>`."
         ),
@@ -1020,7 +1100,8 @@ fn stage_error_message(
         ),
         429 => format!("{action} failed: npm rate limit exceeded. Wait and try again."),
         _ => format!("{action} failed (HTTP {status}): {error}"),
-    }
+    };
+    crate::outbound_http::refusal_error(status, headers, message)
 }
 
 #[cfg(test)]
@@ -1052,7 +1133,12 @@ fn read_manifest_from_tarball_reader(
                 .by_ref()
                 .take(lpm_common::CONFIG_FILE_SIZE_CAP_BYTES.saturating_add(1))
                 .read_to_end(&mut content)
-                .map_err(|e| LpmError::Registry(format!("failed to read staged manifest: {e}")))?;
+                .map_err(|e| {
+                    LpmError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("failed to read staged manifest: {e}"),
+                    ))
+                })?;
             if content.len() as u64 > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
                 return Err(LpmError::Registry(format!(
                     "staged manifest exceeds the {}-byte limit",
@@ -1181,30 +1267,40 @@ mod tests {
     }
 
     #[test]
-    fn validate_stage_id_accepts_uuid_shape() {
-        assert!(validate_stage_id("123e4567-e89b-12d3-a456-426614174000").is_ok());
+    fn stage_id_accepts_uuid_shape() {
+        assert_eq!(
+            StageId::parse("123e4567-e89b-12d3-a456-426614174000")
+                .unwrap()
+                .as_str(),
+            "123e4567-e89b-12d3-a456-426614174000"
+        );
     }
 
     #[test]
-    fn validate_stage_id_rejects_non_uuid_shape() {
-        let err = validate_stage_id("not-a-stage-id").unwrap_err().to_string();
-        assert!(err.contains("expected a UUID"));
+    fn stage_id_rejects_what_could_leave_its_route_segment() {
+        for raw in [
+            "not-a-stage-id",
+            "123e4567-e89b-12d3-a456-42661417400/",
+            "../e4567-e89b-12d3-a456-426614174000",
+            "123e4567-e89b-12d3-a456-4266141740000",
+        ] {
+            assert_eq!(StageId::parse(raw).unwrap_err(), "expected a UUID", "{raw}");
+        }
     }
 
     #[test]
     fn parse_stage_list_filter_rejects_version_specifiers() {
-        let err = parse_stage_list_filter(Some("@scope/pkg@1.0.0"))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("Version specifiers") || err.contains("version specifiers"));
+        let err = parse_stage_list_filter("@scope/pkg@1.0.0").unwrap_err();
+        assert!(err.contains("version specifiers"), "{err}");
     }
 
     #[test]
     fn parse_stage_list_filter_accepts_scoped_star_filter() {
         assert_eq!(
-            parse_stage_list_filter(Some("@scope/pkg@*")).unwrap(),
-            Some("@scope/pkg".to_string())
+            parse_stage_list_filter("@scope/pkg@*").unwrap(),
+            "@scope/pkg"
         );
+        assert_eq!(parse_stage_list_filter("  ").unwrap(), "");
     }
 
     #[test]
@@ -1433,7 +1529,7 @@ mod tests {
             &lpm_registry::RegistryClient::new(),
             "npm-token",
             &server.uri(),
-            stage_id,
+            &StageId::parse(stage_id).unwrap(),
             &output,
         )
         .await
@@ -1516,6 +1612,7 @@ mod tests {
         );
         assert!(!message.contains('\n'), "{message}");
         assert!(message.len() < 2048, "the whole body was echoed: {message}");
+        assert_eq!(error.error_code(), "forbidden", "{error}");
     }
 
     #[tokio::test]
@@ -1547,7 +1644,7 @@ mod tests {
             &lpm_registry::RegistryClient::new(),
             "npm-token",
             &format!("http://{address}"),
-            "123e4567-e89b-12d3-a456-426614174000",
+            &StageId::parse("123e4567-e89b-12d3-a456-426614174000").unwrap(),
             output.path(),
         )
         .await
@@ -1643,7 +1740,7 @@ mod tests {
             &redirector.uri(),
             "-/stage/stage-id/approve",
             Method::POST,
-            "approve staged package",
+            StageMutation::APPROVE,
             Some("123456"),
             false,
             false,
@@ -1692,7 +1789,7 @@ mod tests {
             &registry_url,
             "-/stage/stage-id/approve",
             Method::POST,
-            "approve staged package",
+            StageMutation::APPROVE,
             Some("123456"),
             false,
             false,
@@ -1743,7 +1840,7 @@ mod tests {
             &registry_url,
             "-/stage/stage-id/approve",
             Method::POST,
-            "approve staged package",
+            StageMutation::APPROVE,
             Some("123456"),
             false,
             false,
@@ -1793,7 +1890,7 @@ mod tests {
             &server.uri(),
             "-/stage/stage-id/approve",
             Method::POST,
-            "approve staged package",
+            StageMutation::APPROVE,
             Some(otp_secret),
             false,
             false,
@@ -1852,7 +1949,7 @@ mod tests {
             &server.uri(),
             "-/stage/stage-id/approve",
             Method::POST,
-            "approve staged package",
+            StageMutation::APPROVE,
             None,
             false,
             false,

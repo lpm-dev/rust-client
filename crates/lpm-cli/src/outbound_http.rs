@@ -2,12 +2,79 @@
 //! `lpm_registry::RegistryClient`: npm publishing and staging, OIDC
 //! exchanges and Sigstore signing.
 
+use lpm_common::LpmError;
 use std::borrow::Cow;
 
 /// The most of a server's answer a message looks at. A message shows at
 /// most [`SERVER_TEXT_MAX_CHARS`] of it, so the rest is never needed.
 const SERVER_TEXT_SCANNED_BYTES: usize = 64 * 1024;
 const SERVER_TEXT_MAX_CHARS: usize = 600;
+
+/// A request that got no answer, as the error a command reports. A client
+/// LPM couldn't prepare, such as one whose `.npmrc` certificate doesn't
+/// load, keeps its own error; anything else is the network's, with
+/// `context` naming what was sent.
+pub(crate) fn request_error(
+    context: &str,
+    error: lpm_http::ReplayableRequestError<LpmError>,
+) -> LpmError {
+    match error {
+        lpm_http::ReplayableRequestError::Client(error) => error,
+        other => LpmError::Network(format!("{context}: {other}")),
+    }
+}
+
+/// A capped read of an answer that failed, as `{prefix}` and what went
+/// wrong. An answer over its cap is the server's, and one LPM can't use;
+/// a read that broke off is the network's.
+pub(crate) fn body_error(prefix: &str, error: &lpm_http::ResponseBodyError) -> LpmError {
+    match error {
+        lpm_http::ResponseBodyError::Read(read) => LpmError::Network(format!(
+            "{prefix}body read error: {}",
+            lpm_http::display_error(read)
+        )),
+        too_large => LpmError::Registry(format!("{prefix}{too_large}")),
+    }
+}
+
+/// A registry's refusal, under the code its status means: a 401 is a
+/// credential the registry didn't take, a 403 one that may not do this, a
+/// 404 something the registry doesn't have, a 429 a rate limit with the
+/// wait `Retry-After` asks for, and any other status the registry's own.
+pub(crate) fn refusal_error(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    message: String,
+) -> LpmError {
+    match status.as_u16() {
+        401 => LpmError::CredentialRequired(message),
+        403 => LpmError::Forbidden(message),
+        404 => LpmError::NotFound(message),
+        429 => LpmError::RateLimited {
+            retry_after_secs: retry_after_secs(headers),
+        },
+        _ => LpmError::Registry(message),
+    }
+}
+
+/// The seconds a 429's `Retry-After` asks to wait, given in seconds or as
+/// an HTTP date, and 1 when it says neither.
+pub(crate) fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> u64 {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            let value = value.trim();
+            value.parse::<u64>().ok().or_else(|| {
+                let at = httpdate::parse_http_date(value).ok()?;
+                Some(
+                    at.duration_since(std::time::SystemTime::now())
+                        .map_or(1, |wait| wait.as_secs().max(1)),
+                )
+            })
+        })
+        .unwrap_or(1)
+}
 
 /// What a server said about a request, fit for an error message: without
 /// the credentials the request carried (`secrets`), as sent or as a server
@@ -120,5 +187,76 @@ mod tests {
         let shown = server_text(&raw, &[secret]);
 
         assert!(!shown.contains("npm_01"), "{shown}");
+    }
+
+    #[test]
+    fn a_refusal_takes_the_code_its_status_means() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
+        let code = |status: u16| {
+            refusal_error(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                &headers,
+                "refused".into(),
+            )
+        };
+
+        assert_eq!(code(401).error_code(), "auth_required");
+        assert_eq!(code(403).error_code(), "forbidden");
+        assert_eq!(code(404).error_code(), "not_found");
+        assert!(matches!(
+            code(429),
+            LpmError::RateLimited {
+                retry_after_secs: 7
+            }
+        ));
+        assert_eq!(code(409).error_code(), "registry");
+        assert_eq!(code(500).error_code(), "registry");
+    }
+
+    #[test]
+    fn retry_after_reads_seconds_or_an_http_date_and_defaults_to_one() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(retry_after_secs(&headers), 1);
+        headers.insert(reqwest::header::RETRY_AFTER, "42".parse().unwrap());
+        assert_eq!(retry_after_secs(&headers), 42);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            httpdate::fmt_http_date(later).parse().unwrap(),
+        );
+        assert!((100..=120).contains(&retry_after_secs(&headers)));
+    }
+
+    #[test]
+    fn a_body_over_its_cap_is_the_servers_and_keeps_its_prefix() {
+        let error = body_error(
+            "npm publish response ",
+            &lpm_http::ResponseBodyError::StreamedTooLarge { cap: 10 },
+        );
+
+        assert!(matches!(&error, LpmError::Registry(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "registry error: npm publish response streamed body exceeds cap 10"
+        );
+    }
+
+    #[test]
+    fn a_request_whose_client_failed_keeps_the_clients_error() {
+        let error = request_error(
+            "npm publish request failed",
+            lpm_http::ReplayableRequestError::Client(LpmError::Cert("bad CA".into())),
+        );
+        assert!(matches!(error, LpmError::Cert(_)), "{error:?}");
+
+        let error = request_error(
+            "npm publish request failed",
+            lpm_http::ReplayableRequestError::<LpmError>::Timeout,
+        );
+        assert_eq!(
+            error.to_string(),
+            "network error: npm publish request failed: request timed out"
+        );
     }
 }

@@ -5792,6 +5792,142 @@ async fn publish_npm_allows_a_lower_version_with_an_explicit_tag() {
     );
 }
 
+/// A package whose npm target is `mock`, with the registry's own token
+/// stored for it.
+fn custom_npm_registry_project(mock: &MockRegistry, package: &str) -> TempProject {
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"{package}","version":"1.0.0","main":"index.js","license":"MIT"}}"#
+    ));
+    project.write_file("index.js", "module.exports = {}");
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{"publish":{{"npm":{{"registry":"{}","access":"public"}}}}}}"#,
+            mock.url()
+        ),
+    );
+    let login = lpm(&project)
+        .args([
+            "--json",
+            "login",
+            "--login-registry",
+            &mock.url(),
+            "--token",
+            CUSTOM_REGISTRY_TOKEN,
+        ])
+        .output()
+        .expect("store custom registry token");
+    assert!(login.status.success(), "{login:?}");
+    project
+}
+
+async fn mount_npm_publish_answer(mock: &MockRegistry, package: &str, answer: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(format!("/{package}")))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(mock.server())
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/{package}")))
+        .respond_with(answer)
+        .expect(1)
+        .mount(mock.server())
+        .await;
+}
+
+#[tokio::test]
+async fn publish_npm_reports_each_refusal_under_the_code_its_status_means() {
+    let package = "npm-refusal-codes";
+    for (status, error, code) in [
+        (401, "", "auth_required"),
+        (403, "You do not have permission to publish", "forbidden"),
+        (
+            403,
+            "You cannot publish over the previously published versions: 1.0.0",
+            "version_exists",
+        ),
+        (404, "", "not_found"),
+        (409, "", "version_exists"),
+        (429, "", "rate_limited"),
+        (400, "invalid package", "publish"),
+        (503, "unavailable", "registry"),
+    ] {
+        let mock = MockRegistry::start().await;
+        mount_npm_publish_answer(
+            &mock,
+            package,
+            ResponseTemplate::new(status)
+                .insert_header("retry-after", "30")
+                .set_body_json(serde_json::json!({ "error": error })),
+        )
+        .await;
+        let project = custom_npm_registry_project(&mock, package);
+
+        let output = lpm(&project)
+            .args(["--json", "publish", "--npm", "--yes"])
+            .output()
+            .expect("run lpm publish --npm");
+
+        let envelope = parse_json_output(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{status}: {envelope:#}");
+        let result = &envelope["results"][0];
+        assert_eq!(result["registry"], "npm", "{envelope:#}");
+        assert_eq!(
+            result["error_code"], code,
+            "{status} {error:?}: {envelope:#}"
+        );
+        if status == 429 {
+            assert!(
+                result["error"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("retry after 30s")),
+                "{envelope:#}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn publish_npm_json_reports_npm_s_second_factor_request_with_help_for_npm() {
+    let package = "npm-second-factor";
+    for (code, browser, help) in [
+        ("otp_required", false, "`--otp` codes go to lpm.dev only"),
+        (
+            "browser_approval_required",
+            true,
+            "approve the publish in the browser",
+        ),
+    ] {
+        let mock = MockRegistry::start().await;
+        let refusal = if browser {
+            ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "authUrl": format!("{}/auth/start", mock.url()),
+                "doneUrl": format!("{}/auth/done", mock.url()),
+            }))
+        } else {
+            ResponseTemplate::new(401).insert_header("www-authenticate", "OTP")
+        };
+        mount_npm_publish_answer(&mock, package, refusal).await;
+        let project = custom_npm_registry_project(&mock, package);
+
+        let output = lpm(&project)
+            .args(["--json", "publish", "--npm", "--yes"])
+            .output()
+            .expect("run lpm publish --npm");
+
+        let envelope = parse_json_output(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+        let result = &envelope["results"][0];
+        assert_eq!(result["error_code"], code, "{envelope:#}");
+        assert!(
+            result["help"]
+                .as_str()
+                .is_some_and(|text| text.contains(help)),
+            "{envelope:#}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn publish_npm_repo_configured_custom_registry_refuses_ambient_npm_token() {
     let mock = MockRegistry::start().await;

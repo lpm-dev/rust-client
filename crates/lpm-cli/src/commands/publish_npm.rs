@@ -287,10 +287,91 @@ impl<'de> Visitor<'de> for NpmPublishVersionsVisitor<'_> {
 /// Result of a single registry publish attempt.
 #[derive(Debug)]
 pub struct NpmPublishResult {
-    pub success: bool,
-    pub error: Option<String>,
+    /// Why the registry refused the publish; `None` when it took it.
+    pub refusal: Option<NpmPublishRefusal>,
     pub duration: std::time::Duration,
 }
+
+/// An npm-compatible registry's refusal of a publish: what it means, by
+/// the status the registry answered with, and what LPM says about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NpmPublishRefusal {
+    kind: NpmRefusalKind,
+    message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NpmRefusalKind {
+    /// The version is already published.
+    VersionExists,
+    /// 401: the registry didn't take the credential.
+    AuthRequired,
+    /// 403: the credential may not publish this package.
+    Forbidden,
+    /// 404, which npm answers for a missing or unusable credential too.
+    NotFound,
+    RateLimited {
+        retry_after_secs: u64,
+    },
+    /// A 5xx: the registry failed, and may or may not have published.
+    RegistryFailed,
+    /// Any other refusal of the package, such as a 400 or 402.
+    Refused,
+}
+
+impl NpmPublishRefusal {
+    /// What LPM says about the refusal.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The refusal as the error a publish reports, under the code its
+    /// status means.
+    pub(crate) fn to_error(&self) -> LpmError {
+        self.error_with_message(self.message.clone())
+    }
+
+    /// The refusal under the code its status means, described by
+    /// `message`. A rate limit has no message of its own.
+    pub(crate) fn error_with_message(&self, message: String) -> LpmError {
+        match self.kind {
+            NpmRefusalKind::VersionExists => LpmError::VersionExists(message),
+            NpmRefusalKind::AuthRequired => LpmError::CredentialRequired(message),
+            NpmRefusalKind::Forbidden => LpmError::Forbidden(message),
+            NpmRefusalKind::NotFound => LpmError::NotFound(message),
+            NpmRefusalKind::RateLimited { retry_after_secs } => {
+                LpmError::RateLimited { retry_after_secs }
+            }
+            NpmRefusalKind::RegistryFailed => LpmError::Registry(message),
+            NpmRefusalKind::Refused => LpmError::Publish(message),
+        }
+    }
+}
+
+/// The command an npm publish runs for, as its second-factor errors name
+/// it, with what to do when npm asks for a second factor the run can't ask
+/// for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NpmPublishCommand {
+    pub(crate) name: &'static str,
+    pub(crate) otp_help: &'static str,
+    pub(crate) browser_approval_help: &'static str,
+}
+
+const PUBLISH_OTP_HELP: &str = "Run the command in an interactive terminal, without `--json` or `--yes`, to enter npm's one-time password, or publish with an npm automation or granular access token that needs none. `--otp` codes go to lpm.dev only.";
+const PUBLISH_BROWSER_APPROVAL_HELP: &str = "Run the command in an interactive terminal, without `--json` or `--yes`, to approve the publish in the browser, or publish with an npm automation or granular access token that needs no second factor.";
+
+pub(crate) const NPM_PUBLISH_COMMAND: NpmPublishCommand = NpmPublishCommand {
+    name: "lpm publish",
+    otp_help: PUBLISH_OTP_HELP,
+    browser_approval_help: PUBLISH_BROWSER_APPROVAL_HELP,
+};
+
+pub(crate) const NPM_RELEASE_PUBLISH_COMMAND: NpmPublishCommand = NpmPublishCommand {
+    name: "lpm release publish",
+    otp_help: PUBLISH_OTP_HELP,
+    browser_approval_help: PUBLISH_BROWSER_APPROVAL_HELP,
+};
 
 /// Resolve the npm package name for publishing.
 ///
@@ -309,7 +390,7 @@ pub fn resolve_npm_name(
 
     // 2. Use package.json name if it's npm-compatible
     if pkg_json_name.starts_with("@lpm.dev/") {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "cannot publish @lpm.dev/ name to npm. Set publish.npm.name in lpm.json.\n  \
 				 Example: {\"publish\": {\"npm\": {\"name\": \"@scope/pkg\"}}}"
                 .to_string(),
@@ -324,44 +405,43 @@ pub fn resolve_npm_name(
 
 /// Validate that a package name is valid for npm.
 pub(crate) fn validate_npm_name(name: &str) -> Result<(), LpmError> {
+    npm_name_problem(name).map_err(LpmError::InvalidPackageName)
+}
+
+/// Why `name` isn't a name npm takes for a new package, if it isn't.
+pub(crate) fn npm_name_problem(name: &str) -> Result<(), String> {
     if name.is_empty() {
-        return Err(LpmError::Registry(
-            "npm package name cannot be empty".into(),
-        ));
+        return Err("npm package name cannot be empty".into());
     }
     if name.len() > 214 {
-        return Err(LpmError::Registry(format!(
+        return Err(format!(
             "npm package name too long ({} chars, max 214)",
             name.len()
-        )));
-    }
-    if name.starts_with("@lpm.dev/") {
-        return Err(LpmError::Registry(
-            "npm package names cannot use the reserved @lpm.dev/ scope".into(),
         ));
     }
+    if name.starts_with("@lpm.dev/") {
+        return Err("npm package names cannot use the reserved @lpm.dev/ scope".into());
+    }
     if matches!(name, "node_modules" | "favicon.ico") {
-        return Err(LpmError::Registry(format!(
-            "npm package name is reserved: \"{name}\""
-        )));
+        return Err(format!("npm package name is reserved: \"{name}\""));
     }
 
     let (scope, package_name) = if let Some(scoped) = name.strip_prefix('@') {
         let Some((scope, package_name)) = scoped.split_once('/') else {
-            return Err(LpmError::Registry(format!(
+            return Err(format!(
                 "npm scoped package name must contain one slash: \"{name}\""
-            )));
+            ));
         };
         if package_name.contains('/') {
-            return Err(LpmError::Registry(format!(
+            return Err(format!(
                 "npm scoped package name must contain one slash: \"{name}\""
-            )));
+            ));
         }
         (Some(scope), package_name)
     } else if name.contains('/') {
-        return Err(LpmError::Registry(format!(
+        return Err(format!(
             "unscoped npm package name must not contain a slash: \"{name}\""
-        )));
+        ));
     } else {
         (None, name)
     };
@@ -372,11 +452,11 @@ pub(crate) fn validate_npm_name(name: &str) -> Result<(), LpmError> {
     validate_npm_package_component(package_name, name, scope.is_some())
 }
 
-fn validate_npm_scope(scope: &str, full_name: &str) -> Result<(), LpmError> {
+fn validate_npm_scope(scope: &str, full_name: &str) -> Result<(), String> {
     if scope.is_empty() {
-        return Err(LpmError::Registry(format!(
+        return Err(format!(
             "npm package scope cannot be empty: \"{full_name}\""
-        )));
+        ));
     }
     validate_npm_name_case(scope, full_name)?;
     if !scope.bytes().all(|byte| {
@@ -386,9 +466,9 @@ fn validate_npm_scope(scope: &str, full_name: &str) -> Result<(), LpmError> {
                 b'-' | b'.' | b'_' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
             )
     }) {
-        return Err(LpmError::Registry(format!(
+        return Err(format!(
             "npm package scope contains characters that are not URL-safe: \"{full_name}\""
-        )));
+        ));
     }
     Ok(())
 }
@@ -397,38 +477,36 @@ fn validate_npm_package_component(
     component: &str,
     full_name: &str,
     is_scoped: bool,
-) -> Result<(), LpmError> {
+) -> Result<(), String> {
     if component.is_empty() {
-        return Err(LpmError::Registry(format!(
-            "npm package name cannot be empty: \"{full_name}\""
-        )));
+        return Err(format!("npm package name cannot be empty: \"{full_name}\""));
     }
     let invalid_leading_character = component
         .as_bytes()
         .first()
         .is_some_and(|byte| *byte == b'.' || !is_scoped && matches!(byte, b'-' | b'_'));
     if invalid_leading_character {
-        return Err(LpmError::Registry(format!(
+        return Err(format!(
             "npm package name has an invalid leading character: \"{full_name}\""
-        )));
+        ));
     }
     validate_npm_name_case(component, full_name)?;
     if !component
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
     {
-        return Err(LpmError::Registry(format!(
+        return Err(format!(
             "npm package name contains characters that are invalid for new packages: \"{full_name}\""
-        )));
+        ));
     }
     Ok(())
 }
 
-fn validate_npm_name_case(component: &str, full_name: &str) -> Result<(), LpmError> {
+fn validate_npm_name_case(component: &str, full_name: &str) -> Result<(), String> {
     if component.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        return Err(LpmError::Registry(format!(
+        return Err(format!(
             "npm package name must be lowercase: \"{full_name}\""
-        )));
+        ));
     }
     Ok(())
 }
@@ -437,12 +515,22 @@ pub(crate) fn validate_npm_access(access: &str, source: &str) -> Result<(), LpmE
     if matches!(access, "public" | "restricted") {
         return Ok(());
     }
-    Err(LpmError::Registry(format!(
+    Err(LpmError::Config(format!(
         "{source} must be \"public\" or \"restricted\""
     )))
 }
 
 pub(crate) fn validate_npm_tag(tag: &str) -> Result<(), LpmError> {
+    match npm_dist_tag_problem(tag) {
+        Some(problem) => Err(LpmError::Config(format!(
+            "publish.npm.tag {problem} (got \"{tag}\")"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Why `tag` isn't a dist-tag npm takes, if it isn't.
+pub(crate) fn npm_dist_tag_problem(tag: &str) -> Option<&'static str> {
     let characters_are_url_safe = !tag.is_empty()
         && tag.bytes().all(|byte| {
             byte.is_ascii_alphanumeric()
@@ -452,16 +540,12 @@ pub(crate) fn validate_npm_tag(tag: &str) -> Result<(), LpmError> {
                 )
         });
     if !characters_are_url_safe {
-        return Err(LpmError::Registry(format!(
-            "publish.npm.tag must be a non-empty URL-safe dist-tag (got \"{tag}\")"
-        )));
+        return Some("must be a non-empty URL-safe dist-tag");
     }
     if lpm_semver::Version::parse(tag).is_ok() || lpm_semver::VersionReq::parse(tag).is_ok() {
-        return Err(LpmError::Registry(format!(
-            "publish.npm.tag must not be a semantic version or range (got \"{tag}\")"
-        )));
+        return Some("must not be a semantic version or range");
     }
-    Ok(())
+    None
 }
 
 pub(crate) fn validate_npm_registry(registry: &str) -> Result<(), LpmError> {
@@ -470,7 +554,7 @@ pub(crate) fn validate_npm_registry(registry: &str) -> Result<(), LpmError> {
 
 pub(crate) fn validate_npm_registry_setting(registry: &str, source: &str) -> Result<(), LpmError> {
     let parsed = reqwest::Url::parse(registry).map_err(|_| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "{source} must be a valid HTTPS URL (got \"remote-url\")"
         ))
     })?;
@@ -481,12 +565,12 @@ pub(crate) fn validate_npm_registry_setting(registry: &str, source: &str) -> Res
         &safe_origin
     };
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{source} must not contain credentials: \"{safe_origin}\""
         )));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{source} must not contain a query or fragment: \"{safe_origin}\""
         )));
     }
@@ -495,7 +579,7 @@ pub(crate) fn validate_npm_registry_setting(registry: &str, source: &str) -> Res
     {
         return Ok(());
     }
-    Err(LpmError::Registry(format!(
+    Err(LpmError::Config(format!(
         "{source} requires HTTPS except for loopback development registries (got \"{safe_origin}\")"
     )))
 }
@@ -568,7 +652,7 @@ pub(crate) fn build_npm_publish_preflight_client(
         .user_agent(format!("lpm-rs/{}", crate::build_version::version()))
         .build()
         .map_err(|error| {
-            LpmError::Registry(format!("failed to create npm metadata client: {error}"))
+            LpmError::Network(format!("failed to create npm metadata client: {error}"))
         })
 }
 
@@ -582,9 +666,7 @@ pub(crate) async fn preflight_npm_publish_version_with_client(
 ) -> Result<NpmPublishVersionPreflight, LpmError> {
     let current = lpm_semver::Version::parse(version)?;
     if current.is_prerelease() && !tag_explicit {
-        return Err(LpmError::Registry(
-            "You must specify a tag when publishing a prerelease version. Set publish.npm.tag, or use --tag with `lpm stage publish`.".into(),
-        ));
+        return Err(prerelease_needs_a_tag());
     }
 
     validate_npm_publish_credential(token)?;
@@ -610,7 +692,7 @@ pub(crate) async fn preflight_npm_publish_version_with_client(
     .send()
     .await
     .map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Network(format!(
             "npm metadata preflight failed: {}",
             lpm_http::display_error(&error)
         ))
@@ -619,6 +701,7 @@ pub(crate) async fn preflight_npm_publish_version_with_client(
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(NpmPublishVersionPreflight::Available);
     }
+    let headers = response.headers().clone();
     let response_cap = if tag_explicit {
         NPM_VERSION_DOCUMENT_RESPONSE_MAX_BYTES
     } else {
@@ -626,11 +709,13 @@ pub(crate) async fn preflight_npm_publish_version_with_client(
     };
     let body = lpm_http::read_body_capped(response, response_cap)
         .await
-        .map_err(|error| LpmError::Registry(format!("npm metadata preflight {error}")))?;
+        .map_err(|error| crate::outbound_http::body_error("npm metadata preflight ", &error))?;
     if !status.is_success() {
-        return Err(LpmError::Registry(format!(
-            "npm metadata preflight failed with HTTP {status}"
-        )));
+        return Err(crate::outbound_http::refusal_error(
+            status,
+            &headers,
+            format!("npm metadata preflight failed with HTTP {status}"),
+        ));
     }
     let body = lpm_common::strip_utf8_bom_bytes(&body);
     if tag_explicit {
@@ -684,7 +769,7 @@ fn evaluate_npm_publish_packument(
 
 fn validate_npm_publish_credential(token: &str) -> Result<(), LpmError> {
     if token.starts_with("lpm_") {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "refusing an LPM credential for an npm-compatible registry".into(),
         ));
     }
@@ -750,16 +835,14 @@ pub(crate) fn enforce_npm_version_policy(
                 "npm metadata returned an unexpected version identity for {npm_name}@{version}"
             )));
         }
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::VersionExists(format!(
             "version {version} already exists on npm for {npm_name}"
         )));
     }
 
     let current = lpm_semver::Version::parse(version)?;
     if current.is_prerelease() && !tag_explicit {
-        return Err(LpmError::Registry(
-            "You must specify a tag when publishing a prerelease version. Set publish.npm.tag, or use --tag with `lpm stage publish`.".into(),
-        ));
+        return Err(prerelease_needs_a_tag());
     }
     if tag_explicit {
         return Ok(());
@@ -790,11 +873,17 @@ fn reject_implicit_latest_downgrade(
         .max()
         && highest >= current
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Publish(format!(
             "Cannot implicitly apply the \"latest\" tag because previously published version {highest} is higher than the new version {version}. Set publish.npm.tag, or use --tag with `lpm stage publish`."
         )));
     }
     Ok(())
+}
+
+fn prerelease_needs_a_tag() -> LpmError {
+    LpmError::Publish(
+        "You must specify a tag when publishing a prerelease version. Set publish.npm.tag, or use --tag with `lpm stage publish`.".into(),
+    )
 }
 
 /// Publish a package to the npm registry, over a client with `tls`'s
@@ -817,6 +906,7 @@ pub async fn publish_to_npm(
     otp_preempt: bool,
     json_output: bool,
     yes: bool,
+    command: NpmPublishCommand,
 ) -> Result<NpmPublishResult, LpmError> {
     publish_to_npm_impl(
         token,
@@ -832,6 +922,7 @@ pub async fn publish_to_npm(
         otp_preempt,
         json_output,
         yes,
+        command,
         NpmPublishRuntime::production(),
         NpmPublishClientSource::Build(tls),
     )
@@ -854,6 +945,7 @@ pub(crate) async fn publish_to_npm_with_clients(
     otp_preempt: bool,
     json_output: bool,
     yes: bool,
+    command: NpmPublishCommand,
 ) -> Result<NpmPublishResult, LpmError> {
     publish_to_npm_impl(
         token,
@@ -869,6 +961,7 @@ pub(crate) async fn publish_to_npm_with_clients(
         otp_preempt,
         json_output,
         yes,
+        command,
         NpmPublishRuntime::production(),
         NpmPublishClientSource::Shared(clients),
     )
@@ -1011,6 +1104,7 @@ async fn publish_to_npm_impl(
     otp_preempt: bool,
     json_output: bool,
     yes: bool,
+    command: NpmPublishCommand,
     runtime: NpmPublishRuntime,
     clients: NpmPublishClientSource<'_>,
 ) -> Result<NpmPublishResult, LpmError> {
@@ -1019,7 +1113,7 @@ async fn publish_to_npm_impl(
     validate_npm_publish_credential(token)?;
 
     if !lpm_common::lpm_registry_url_is_accepted(registry_url) && !runtime.allow_http {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Internal(format!(
             "refusing to publish to {} — credentials require HTTPS or HTTP loopback",
             crate::install_ui::safe_url_origin(registry_url)
         )));
@@ -1079,7 +1173,7 @@ async fn publish_to_npm_impl(
 
     let response = execute_npm_publish_request(hop_clients, registry_url, req, &payload)
         .await
-        .map_err(|e| LpmError::Registry(format!("npm publish request failed: {e}")))?;
+        .map_err(|e| crate::outbound_http::request_error("npm publish request failed", e))?;
 
     let status = response.status();
     let headers = response.headers().clone();
@@ -1089,9 +1183,10 @@ async fn publish_to_npm_impl(
         let body = response_json_or_empty(response).await?;
         if let Some(challenge) = web_auth::parse_web_auth_challenge_from_body(&body, registry_url) {
             if !can_handle_interactive_challenge(json_output, yes, runtime) {
-                return Err(LpmError::Registry(
-                    "npm requires browser authentication to finish publishing, but this command is running in non-interactive mode. Re-run in a TTY or use an automation token.".into(),
-                ));
+                return Err(LpmError::BrowserApprovalUnavailable {
+                    action: format!("npm publish of {npm_name}@{version}"),
+                    help: command.browser_approval_help,
+                });
             }
 
             let otp = web_auth::complete_web_auth_challenge(
@@ -1111,7 +1206,9 @@ async fn publish_to_npm_impl(
             let retry_response =
                 execute_npm_publish_request(hop_clients, registry_url, retry_req, &payload)
                     .await
-                    .map_err(|e| LpmError::Registry(format!("npm publish retry failed: {e}")))?;
+                    .map_err(|e| {
+                        crate::outbound_http::request_error("npm publish retry failed", e)
+                    })?;
 
             let secrets = [token, otp_code.as_deref().unwrap_or(""), otp.as_str()];
             return handle_npm_response(retry_response, &secrets, npm_name, version, start).await;
@@ -1119,11 +1216,10 @@ async fn publish_to_npm_impl(
 
         if is_otp_required(status, &headers) {
             if !can_handle_interactive_challenge(json_output, yes, runtime) {
-                return Err(LpmError::Registry(
-                    "npm OTP required but running in non-interactive mode. \
-					 Use an automation token (no OTP required)."
-                        .into(),
-                ));
+                return Err(LpmError::OtpRequired {
+                    command: command.name,
+                    help: command.otp_help,
+                });
             }
 
             if !json_output {
@@ -1139,7 +1235,9 @@ async fn publish_to_npm_impl(
             let retry_response =
                 execute_npm_publish_request(hop_clients, registry_url, retry_req, &payload)
                     .await
-                    .map_err(|e| LpmError::Registry(format!("npm publish retry failed: {e}")))?;
+                    .map_err(|e| {
+                        crate::outbound_http::request_error("npm publish retry failed", e)
+                    })?;
 
             let secrets = [token, otp_code.as_deref().unwrap_or(""), otp.as_str()];
             return handle_npm_response(retry_response, &secrets, npm_name, version, start).await;
@@ -1147,7 +1245,7 @@ async fn publish_to_npm_impl(
 
         let secrets = [token, otp_code.as_deref().unwrap_or("")];
         return Ok(handle_npm_response_body(
-            status, body, &secrets, npm_name, version, start,
+            status, &headers, body, &secrets, npm_name, version, start,
         ));
     }
 
@@ -1174,7 +1272,7 @@ fn build_npm_publish_request_client(
         .timeout(timeout)
         .user_agent(format!("lpm-rs/{}", crate::build_version::version()))
         .build()
-        .map_err(|e| LpmError::Registry(format!("failed to create HTTP client: {e}")))
+        .map_err(|e| LpmError::Network(format!("failed to create HTTP client: {e}")))
 }
 
 fn npm_publish_request(
@@ -1224,15 +1322,17 @@ async fn handle_npm_response(
     start: std::time::Instant,
 ) -> Result<NpmPublishResult, LpmError> {
     let status = response.status();
+    let headers = response.headers().clone();
     let body = response_json_or_empty(response).await?;
 
     Ok(handle_npm_response_body(
-        status, body, secrets, npm_name, version, start,
+        status, &headers, body, secrets, npm_name, version, start,
     ))
 }
 
 fn handle_npm_response_body(
     status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
     body: serde_json::Value,
     secrets: &[&str],
     npm_name: &str,
@@ -1240,44 +1340,59 @@ fn handle_npm_response_body(
     start: std::time::Instant,
 ) -> NpmPublishResult {
     let duration = start.elapsed();
-
-    let error_msg = body.get("error").and_then(|e| e.as_str()).unwrap_or("");
-    let error_msg = crate::outbound_http::server_text(error_msg, secrets);
-
     if status.is_success() {
         return NpmPublishResult {
-            success: true,
-            error: None,
+            refusal: None,
             duration,
         };
     }
 
-    // Map npm-specific status codes to clear error messages
-    let detailed_error = match status.as_u16() {
-		401 => "authentication failed — check token permissions. Run `lpm login --npm`".to_string(),
-		404 => "not found — this usually means the auth token is missing or invalid. Run `lpm login --npm`".to_string(),
-		402 => "npm requires a paid plan for private packages. Publish with `access: \"public\"` or upgrade your npm plan.".to_string(),
-		403 if error_msg.contains("version") || error_msg.contains("exists") => format!(
-			"version {version} already exists on npm for {npm_name}"
-		),
-		403 => format!(
-			"npm forbidden — token may lack publish permission. Create a granular token at npmjs.com/settings/tokens.\n  npm says: {error_msg}"
-		),
-		409 => format!(
-			"version {version} already exists on npm for {npm_name}"
-		),
-		429 => "npm rate limit exceeded. Wait and try again.".to_string(),
-		400 => format!(
-			"bad request: {error_msg}"
-		),
-		_ => format!(
-			"publish failed (HTTP {status}): {error_msg}"
-		),
-	};
+    let error_msg = body.get("error").and_then(|e| e.as_str()).unwrap_or("");
+    let error_msg = crate::outbound_http::server_text(error_msg, secrets);
+    let version_exists = || format!("version {version} already exists on npm for {npm_name}");
+    let (kind, message) = match status.as_u16() {
+        401 => (
+            NpmRefusalKind::AuthRequired,
+            "check token permissions. Run `lpm login --npm`".to_string(),
+        ),
+        404 => (
+            NpmRefusalKind::NotFound,
+            "this usually means the auth token is missing or invalid. Run `lpm login --npm`"
+                .to_string(),
+        ),
+        402 => (
+            NpmRefusalKind::Refused,
+            "npm requires a paid plan for private packages. Publish with `access: \"public\"` or upgrade your npm plan.".to_string(),
+        ),
+        403 if error_msg.contains("version") || error_msg.contains("exists") => {
+            (NpmRefusalKind::VersionExists, version_exists())
+        }
+        403 => (
+            NpmRefusalKind::Forbidden,
+            format!(
+                "token may lack publish permission. Create a granular token at npmjs.com/settings/tokens.\n  npm says: {error_msg}"
+            ),
+        ),
+        409 => (NpmRefusalKind::VersionExists, version_exists()),
+        429 => (
+            NpmRefusalKind::RateLimited {
+                retry_after_secs: crate::outbound_http::retry_after_secs(headers),
+            },
+            "npm rate limit exceeded. Wait and try again.".to_string(),
+        ),
+        400 => (NpmRefusalKind::Refused, format!("bad request: {error_msg}")),
+        500..=599 => (
+            NpmRefusalKind::RegistryFailed,
+            format!("publish failed (HTTP {status}): {error_msg}"),
+        ),
+        _ => (
+            NpmRefusalKind::Refused,
+            format!("publish failed (HTTP {status}): {error_msg}"),
+        ),
+    };
 
     NpmPublishResult {
-        success: false,
-        error: Some(detailed_error),
+        refusal: Some(NpmPublishRefusal { kind, message }),
         duration,
     }
 }
@@ -1287,7 +1402,7 @@ async fn response_json_or_empty(
 ) -> Result<serde_json::Value, LpmError> {
     let body = lpm_http::read_body_capped(response, NPM_PUBLISH_RESPONSE_MAX_BYTES)
         .await
-        .map_err(|error| LpmError::Registry(format!("npm publish response {error}")))?;
+        .map_err(|error| crate::outbound_http::body_error("npm publish response ", &error))?;
     Ok(
         serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(&body))
             .unwrap_or_else(|_| serde_json::json!({})),
@@ -1318,7 +1433,7 @@ pub(crate) fn prompt_npm_otp() -> Result<String, LpmError> {
             }
         })
         .interact()
-        .map_prompt_err(|e| LpmError::Registry(e.to_string()))?;
+        .map_prompt_err(LpmError::Io)?;
     Ok(code)
 }
 
@@ -1459,6 +1574,7 @@ mod tests {
                 && message.contains("\"restricted\""),
             "{message}"
         );
+        assert_eq!(error.error_code(), "config", "{error}");
     }
 
     #[test]
@@ -1497,6 +1613,7 @@ mod tests {
             false,
             false,
             false,
+            NPM_PUBLISH_COMMAND,
             NpmPublishRuntime::test(),
             NpmPublishClientSource::Build(&lpm_registry::RegistryClient::new()),
         )
@@ -1641,13 +1758,14 @@ mod tests {
             false,
             false,
             false,
+            NPM_PUBLISH_COMMAND,
             NpmPublishRuntime::test(),
             NpmPublishClientSource::Build(&lpm_registry::RegistryClient::new()),
         )
         .await
         .expect("publish should succeed");
 
-        assert!(result.success);
+        assert!(result.refusal.is_none(), "{:?}", result.refusal);
         let requests = server.received_requests().await.unwrap();
         let publish_request = requests
             .iter()
@@ -1698,14 +1816,16 @@ mod tests {
             false,
             false,
             false,
+            NPM_PUBLISH_COMMAND,
             NpmPublishRuntime::test(),
             NpmPublishClientSource::Build(&lpm_registry::RegistryClient::new()),
         )
         .await
         .expect("registry rejection is represented in the publish result");
-        let error = result
-            .error
+        let refusal = result
+            .refusal
             .expect("registry rejection must include an error");
+        let error = refusal.message();
 
         assert!(
             !error.contains(token),
@@ -1748,13 +1868,14 @@ mod tests {
             false,
             false,
             false,
+            NPM_PUBLISH_COMMAND,
             NpmPublishRuntime::test(),
             NpmPublishClientSource::Build(&lpm_registry::RegistryClient::new()),
         )
         .await
         .expect("same-origin 307 should replay npm publish");
 
-        assert!(result.success);
+        assert!(result.refusal.is_none(), "{:?}", result.refusal);
         let requests = server.received_requests().await.unwrap();
         let publish_requests = requests
             .iter()
@@ -1825,13 +1946,14 @@ mod tests {
             false,
             false,
             false,
+            NPM_PUBLISH_COMMAND,
             NpmPublishRuntime::test(),
             NpmPublishClientSource::Build(&lpm_registry::RegistryClient::new()),
         )
         .await
         .expect("cross-origin 303 should complete without forwarding credentials");
 
-        assert!(result.success);
+        assert!(result.refusal.is_none(), "{:?}", result.refusal);
         let requests = target.received_requests().await.unwrap();
         let redirected = requests.first().expect("redirect target request");
         assert!(redirected.headers.get("authorization").is_none());
@@ -1871,6 +1993,7 @@ mod tests {
             false,
             false,
             false,
+            NPM_PUBLISH_COMMAND,
             NpmPublishRuntime::test(),
             NpmPublishClientSource::Build(&lpm_registry::RegistryClient::new()),
         )
@@ -1909,13 +2032,14 @@ mod tests {
             false,
             false,
             false,
+            NPM_PUBLISH_COMMAND,
             NpmPublishRuntime::test(),
             NpmPublishClientSource::Build(&lpm_registry::RegistryClient::new()),
         )
         .await
         .expect("publish should succeed");
 
-        assert!(result.success);
+        assert!(result.refusal.is_none(), "{:?}", result.refusal);
         let requests = server.received_requests().await.unwrap();
         let publish_request = requests
             .iter()
@@ -1971,13 +2095,14 @@ mod tests {
             false,
             false,
             false,
+            NPM_PUBLISH_COMMAND,
             NpmPublishRuntime::test(),
             NpmPublishClientSource::Build(&lpm_registry::RegistryClient::new()),
         )
         .await
         .expect("publish should complete after web-auth OTP retry");
 
-        assert!(result.success);
+        assert!(result.refusal.is_none(), "{:?}", result.refusal);
         let requests = server.received_requests().await.unwrap();
         let publish_requests: Vec<_> = requests
             .iter()
@@ -2049,6 +2174,7 @@ mod tests {
             false,
             true,
             false,
+            NPM_PUBLISH_COMMAND,
             NpmPublishRuntime::test(),
             NpmPublishClientSource::Build(&lpm_registry::RegistryClient::new()),
         )
@@ -2056,8 +2182,19 @@ mod tests {
         .unwrap_err();
 
         assert!(
-            err.to_string().contains("npm OTP required"),
-            "unexpected error: {err}"
+            matches!(
+                err,
+                LpmError::OtpRequired {
+                    command: "lpm publish",
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+        let help = miette::Diagnostic::help(&err).unwrap().to_string();
+        assert!(
+            help.contains("`--otp` codes go to lpm.dev only"),
+            "help must not send the npm code to --otp: {help}"
         );
     }
 
@@ -2112,14 +2249,15 @@ mod tests {
             false,
             false,
             false,
+            NPM_PUBLISH_COMMAND,
             NpmPublishRuntime::test(),
             NpmPublishClientSource::Build(&lpm_registry::RegistryClient::new()),
         )
         .await
         .expect("403 returns structured publish failure");
 
-        assert!(!result.success);
-        let error = result.error.expect("403 must carry error text");
+        let refusal = result.refusal.expect("403 must carry error text");
+        let error = refusal.message();
         assert!(!error.contains(web_proof), "web-auth proof leaked: {error}");
         assert!(!error.contains(token_secret), "token leaked: {error}");
         assert!(
@@ -2129,17 +2267,69 @@ mod tests {
 
         let direct = handle_npm_response_body(
             reqwest::StatusCode::BAD_REQUEST,
+            &reqwest::header::HeaderMap::new(),
             serde_json::json!({ "error": "invalid otp 123456 for npm-publish-secret-token" }),
             &[token_secret, "123456"],
             "plain-pkg",
             "1.0.0",
             std::time::Instant::now(),
         );
-        let direct_err = direct.error.expect("400 must carry error text");
+        let direct_refusal = direct.refusal.expect("400 must carry error text");
+        let direct_err = direct_refusal.message();
         assert!(!direct_err.contains("123456"), "OTP leaked: {direct_err}");
         assert!(
             !direct_err.contains(token_secret),
             "token leaked: {direct_err}"
+        );
+    }
+
+    #[test]
+    fn npm_publish_refusals_report_the_code_their_status_means() {
+        let refusal = |status: u16, error: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::RETRY_AFTER, "30".parse().unwrap());
+            handle_npm_response_body(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                &headers,
+                serde_json::json!({ "error": error }),
+                &[],
+                "plain-pkg",
+                "1.0.0",
+                std::time::Instant::now(),
+            )
+            .refusal
+            .expect("a non-success status is a refusal")
+            .to_error()
+        };
+
+        let cases = [
+            (401, "", "auth_required"),
+            (403, "You do not have permission", "forbidden"),
+            (
+                403,
+                "You cannot publish over the previously published versions",
+                "version_exists",
+            ),
+            (404, "", "not_found"),
+            (409, "", "version_exists"),
+            (429, "", "rate_limited"),
+            (400, "invalid package", "publish"),
+            (402, "", "publish"),
+            (503, "unavailable", "registry"),
+        ];
+        for (status, error, code) in cases {
+            let refused = refusal(status, error);
+            assert_eq!(refused.error_code(), code, "{status}: {refused}");
+        }
+        assert!(matches!(
+            refusal(429, ""),
+            LpmError::RateLimited {
+                retry_after_secs: 30
+            }
+        ));
+        assert_eq!(
+            refusal(409, "").to_string(),
+            "version 1.0.0 already exists on npm for plain-pkg"
         );
     }
 

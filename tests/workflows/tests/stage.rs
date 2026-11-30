@@ -1395,6 +1395,209 @@ async fn stage_list_requires_npm_token_when_npm_id_token_is_present() {
     );
 }
 
+#[test]
+fn stage_arguments_npm_would_refuse_are_usage_errors() {
+    let project = stage_project();
+    for args in [
+        &["stage", "view", "not-a-uuid"][..],
+        &["stage", "approve", "../123e4567-e89b-12d3-a456-4266141740"][..],
+        &["stage", "list", "@scope/pkg@1.0.0"][..],
+        &["stage", "list", "--npm-registry", " "][..],
+        &["stage", "publish", "--dry-run", "--tag", "1.2.3"][..],
+    ] {
+        let output = lpm(&project)
+            .arg("--json")
+            .args(args)
+            .output()
+            .expect("failed to run lpm stage");
+
+        let json = parse_json(&output.stdout);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {json}");
+        assert_eq!(json["error_code"], "usage", "{args:?}: {json}");
+        assert_eq!(json["kind"], "value_validation", "{args:?}: {json}");
+    }
+}
+
+#[test]
+fn stage_npm_registry_flag_with_credentials_is_refused_without_printing_them() {
+    let project = stage_project();
+    for json in [true, false] {
+        let mut command = lpm(&project);
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args(["stage", "list", "--npm-registry", CREDENTIAL_URL])
+            .output()
+            .expect("failed to run lpm stage list");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stdout}\n{stderr}");
+        for secret in LPM_JSON_SECRETS {
+            assert!(
+                !stdout.contains(secret) && !stderr.contains(secret),
+                "{secret} leaked:\n{stdout}\n{stderr}"
+            );
+        }
+        if json {
+            let envelope = parse_json(&output.stdout);
+            assert_eq!(envelope["error_code"], "usage", "{envelope:#}");
+            assert!(
+                envelope["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("--npm-registry")),
+                "{envelope:#}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn stage_list_without_an_npm_token_reports_auth_required() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(r#"{"name":"stage-list-auth","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "stage", "list", "--npm-registry", &mock.url()])
+        .output()
+        .expect("failed to run lpm stage list without a token");
+
+    let envelope = parse_json(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+    assert_eq!(envelope["error_code"], "auth_required", "{envelope:#}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("no npm token found")),
+        "{envelope:#}"
+    );
+}
+
+#[tokio::test]
+async fn stage_list_reports_each_npm_refusal_under_the_code_its_status_means() {
+    for (status, code) in [
+        (401, "auth_required"),
+        (403, "forbidden"),
+        (404, "not_found"),
+        (429, "rate_limited"),
+        (409, "registry"),
+    ] {
+        let mock = MockRegistry::start().await;
+        Mock::given(method("GET"))
+            .and(path("/-/stage"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("retry-after", "30")
+                    .set_body_json(serde_json::json!({ "error": "refused" })),
+            )
+            .mount(mock.server())
+            .await;
+        let project = TempProject::empty(r#"{"name":"stage-list-refused","version":"1.0.0"}"#);
+
+        let output = lpm(&project)
+            .env("NPM_TOKEN", NPM_TOKEN)
+            .args(["--json", "stage", "list", "--npm-registry", &mock.url()])
+            .output()
+            .expect("failed to run lpm stage list");
+
+        let envelope = parse_json(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{status}: {envelope:#}");
+        assert_eq!(envelope["error_code"], code, "{status}: {envelope:#}");
+        if status == 429 {
+            assert_eq!(envelope["retry_after_secs"], 30, "{envelope:#}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn stage_publish_reports_a_version_npm_has_as_version_exists_and_a_downgrade_as_publish() {
+    for (versions, code, text) in [
+        (
+            serde_json::json!({"1.0.0": {"name": "@scope/staged-pkg", "version": "1.0.0"}}),
+            "version_exists",
+            "version 1.0.0 already exists on npm for @scope/staged-pkg",
+        ),
+        (
+            serde_json::json!({"2.0.0": {}}),
+            "publish",
+            "Cannot implicitly apply the \"latest\" tag",
+        ),
+    ] {
+        let mock = MockRegistry::start().await;
+        mount_package_metadata(&mock, "@scope/staged-pkg", versions).await;
+        let project = stage_project();
+
+        let output = lpm(&project)
+            .env("NPM_TOKEN", NPM_TOKEN)
+            .args([
+                "--json",
+                "stage",
+                "publish",
+                "--yes",
+                "--npm-registry",
+                &mock.url(),
+            ])
+            .output()
+            .expect("failed to run lpm stage publish");
+
+        let envelope = parse_json(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+        assert_eq!(envelope["error_code"], code, "{envelope:#}");
+        assert!(
+            envelope["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(text)),
+            "{envelope:#}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stage_approve_json_reports_npm_s_second_factor_requests_under_their_codes() {
+    for (code, browser) in [("otp_required", false), ("browser_approval_required", true)] {
+        let mock = MockRegistry::start().await;
+        let refusal = if browser {
+            ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "authUrl": format!("{}/auth/start", mock.url()),
+                "doneUrl": format!("{}/auth/done", mock.url()),
+            }))
+        } else {
+            ResponseTemplate::new(401).insert_header("www-authenticate", "OTP")
+        };
+        Mock::given(method("POST"))
+            .and(path(format!("/-/stage/{STAGE_ID}/approve")))
+            .respond_with(refusal)
+            .expect(1)
+            .mount(mock.server())
+            .await;
+        let project = TempProject::empty(r#"{"name":"stage-approve","version":"1.0.0"}"#);
+
+        let output = lpm(&project)
+            .env("NPM_TOKEN", NPM_TOKEN)
+            .args([
+                "--json",
+                "stage",
+                "approve",
+                STAGE_ID,
+                "--npm-registry",
+                &mock.url(),
+            ])
+            .output()
+            .expect("failed to run lpm stage approve");
+
+        let envelope = parse_json(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+        assert_eq!(envelope["error_code"], code, "{envelope:#}");
+        let named = if browser {
+            &envelope["error"]["action"]
+        } else {
+            &envelope["error"]["command"]
+        };
+        assert_eq!(named, "lpm stage approve", "{envelope:#}");
+    }
+}
+
 fn stage_project() -> TempProject {
     let project = TempProject::empty(
         r#"{
