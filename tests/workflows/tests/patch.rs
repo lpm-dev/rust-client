@@ -2035,6 +2035,39 @@ fn patch_remove_dry_run_with_malformed_package_json_reports_the_package_json_err
 }
 
 #[test]
+fn patch_remove_dry_run_with_a_non_object_patch_registration_reports_the_package_json_error_code() {
+    let manifest =
+        r#"{"name":"patch-remove-wrong-type","version":"0.0.0","lpm":{"patchedDependencies":[]}}"#;
+    let project = TempProject::empty(manifest);
+
+    let (status, envelope) =
+        json_failure(&project, &["patch-remove", "--dry-run", "lodash@4.17.21"]);
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "package_json", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("`lpm.patchedDependencies` is not an object"),
+        "{envelope}"
+    );
+    assert_eq!(project.read_file("package.json"), manifest);
+}
+
+#[test]
+fn patch_remove_without_patch_registrations_reports_not_found() {
+    let project = TempProject::empty(
+        r#"{"name":"patch-remove-none","version":"0.0.0","lpm":{"patchedDependencies":{}}}"#,
+    );
+
+    let (status, envelope) = json_failure(&project, &["patch-remove", "lodash@4.17.21"]);
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
+}
+
+#[test]
 fn patch_with_an_unparseable_lockfile_reports_the_lockfile_error_code() {
     let project = TempProject::empty(r#"{"name":"patch-bad-lockfile","version":"0.0.0"}"#);
     seed_store_package(&project, "lodash", "4.17.21", &[("index.js", "x\n")]);

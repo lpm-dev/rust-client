@@ -768,18 +768,25 @@ fn plan_package_json_patch_removal(
     let mut value: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(raw))
         .map_err(|e| LpmError::PackageJson(format!("package.json malformed: {e}")))?;
 
+    let no_registrations =
+        || LpmError::NotFound("package.json has no `lpm.patchedDependencies` entries".into());
     let patches_obj = value
+        .as_object()
+        .ok_or_else(|| LpmError::PackageJson("package.json root is not an object".into()))?
         .get("lpm")
-        .and_then(|l| l.get("patchedDependencies"))
-        .and_then(serde_json::Value::as_object)
+        .map(|lpm| {
+            lpm.as_object()
+                .ok_or_else(|| LpmError::PackageJson("package.json `lpm` is not an object".into()))
+        })
+        .transpose()?
+        .and_then(|lpm| lpm.get("patchedDependencies"))
+        .ok_or_else(no_registrations)?
+        .as_object()
         .ok_or_else(|| {
-            LpmError::NotFound("package.json has no `lpm.patchedDependencies` entries".into())
+            LpmError::PackageJson("package.json `lpm.patchedDependencies` is not an object".into())
         })?;
-
     if patches_obj.is_empty() {
-        return Err(LpmError::NotFound(
-            "package.json has no `lpm.patchedDependencies` entries".into(),
-        ));
+        return Err(no_registrations());
     }
 
     let mut normalized_paths = BTreeMap::new();
@@ -996,7 +1003,7 @@ fn remove_patch_entries_from_value(
         return Ok(());
     };
     let patches_obj = patches.as_object_mut().ok_or_else(|| {
-        LpmError::Patch("package.json `lpm.patchedDependencies` is not an object".into())
+        LpmError::PackageJson("package.json `lpm.patchedDependencies` is not an object".into())
     })?;
     for key in removed_keys {
         patches_obj.remove(key);
@@ -1053,7 +1060,7 @@ fn plan_package_json_patch_update(
         .entry("patchedDependencies".to_string())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     let patches_obj = patches.as_object_mut().ok_or_else(|| {
-        LpmError::Patch("package.json `lpm.patchedDependencies` is not an object".into())
+        LpmError::PackageJson("package.json `lpm.patchedDependencies` is not an object".into())
     })?;
 
     for (other_key, entry) in patches_obj
@@ -1414,6 +1421,29 @@ mod tests {
     }
 
     #[test]
+    fn patch_commit_reports_a_wrongly_typed_registration_as_a_package_json_error() {
+        let dir = tempfile::tempdir().unwrap();
+        write_pkg(
+            dir.path(),
+            r#"{"name":"x","lpm":{"patchedDependencies":[]}}"#,
+        );
+
+        let error = update_package_json_patches(
+            dir.path(),
+            "lodash@4.17.21",
+            "patches/lodash@4.17.21.patch",
+            "sha512-aa",
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, LpmError::PackageJson(message)
+                if message == "package.json `lpm.patchedDependencies` is not an object"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn patch_remove_exact_key_removes_manifest_entry_and_deletes_file() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("patches")).unwrap();
@@ -1595,6 +1625,65 @@ mod tests {
             changed
         );
         assert!(dir.path().join("patches/a.patch").exists());
+    }
+
+    #[test]
+    fn patch_remove_reports_a_wrongly_typed_registration_as_a_package_json_error() {
+        for (manifest, expected) in [
+            (
+                r#"{"name":"x","lpm":{"patchedDependencies":[]}}"#,
+                "package.json `lpm.patchedDependencies` is not an object",
+            ),
+            (
+                r#"{"name":"x","lpm":"patches"}"#,
+                "package.json `lpm` is not an object",
+            ),
+            (r#"["x"]"#, "package.json root is not an object"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_pkg(dir.path(), manifest);
+
+            let error = plan_package_json_patch_removal(
+                dir.path(),
+                &remove_selectors(&["a@1.0.0"]),
+                true,
+                false,
+            )
+            .map(drop)
+            .unwrap_err();
+
+            assert!(
+                matches!(&error, LpmError::PackageJson(message) if message == expected),
+                "{manifest}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_remove_reports_a_missing_or_empty_registration_as_not_found() {
+        for manifest in [
+            r#"{"name":"x"}"#,
+            r#"{"name":"x","lpm":{}}"#,
+            r#"{"name":"x","lpm":{"patchedDependencies":{}}}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_pkg(dir.path(), manifest);
+
+            let error = plan_package_json_patch_removal(
+                dir.path(),
+                &remove_selectors(&["a@1.0.0"]),
+                true,
+                false,
+            )
+            .map(drop)
+            .unwrap_err();
+
+            assert!(
+                matches!(&error, LpmError::NotFound(message)
+                    if message == "package.json has no `lpm.patchedDependencies` entries"),
+                "{manifest}: {error:?}"
+            );
+        }
     }
 
     /// **Slice A structural contract.** `read_lockfile_for_patch_selector`
