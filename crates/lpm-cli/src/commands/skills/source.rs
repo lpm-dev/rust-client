@@ -614,9 +614,15 @@ async fn load_github(location: GithubLocation) -> Result<SourceTree, LpmError> {
         ));
     }
     let archive_url = format!("https://api.github.com/repos/{repository}/tarball/{commit}");
-    let location =
-        github_archive_location(&api_client, &archive_url, authentication.as_ref()).await?;
-    let archive = download_github_archive(&archive_client, &location).await?;
+    let subject = format!("`{repository}` at `{reference}`");
+    let location = github_archive_location(
+        &api_client,
+        &archive_url,
+        authentication.as_ref(),
+        &subject,
+    )
+    .await?;
+    let archive = download_github_archive(&archive_client, &location, &subject).await?;
     let extracted = extract_github_archive(&archive)?;
     let extracted = if subpath.as_os_str().is_empty() {
         extracted
@@ -636,11 +642,13 @@ async fn load_github(location: GithubLocation) -> Result<SourceTree, LpmError> {
 }
 
 /// Where GitHub's archive of a commit can be downloaded: the codeload URL
-/// the API's tarball request redirects to.
+/// the API's tarball request redirects to. `subject` names the repository
+/// and reference for errors.
 async fn github_archive_location(
     client: &reqwest::Client,
     archive_url: &str,
     authentication: Option<&reqwest::header::HeaderValue>,
+    subject: &str,
 ) -> Result<String, LpmError> {
     let response = github_api_get(client, archive_url, authentication)
         .send()
@@ -655,7 +663,7 @@ async fn github_archive_location(
     if !status.is_success() && !status.is_redirection() {
         return Err(github_refusal(
             &response,
-            "GitHub archive request failed".into(),
+            &format!("GitHub archive request for {subject} failed"),
         ));
     }
     let location = response
@@ -674,10 +682,12 @@ async fn github_archive_location(
 }
 
 /// Downloads the archive GitHub redirected to. For a private repository,
-/// `location` carries a temporary token in its query.
+/// `location` carries a temporary token in its query. `subject` names the
+/// repository and reference for errors.
 async fn download_github_archive(
     client: &reqwest::Client,
     location: &str,
+    subject: &str,
 ) -> Result<Vec<u8>, LpmError> {
     let response = client.get(location).send().await.map_err(|error| {
         LpmError::Network(format!(
@@ -688,32 +698,62 @@ async fn download_github_archive(
     if !response.status().is_success() {
         return Err(github_refusal(
             &response,
-            "GitHub archive download failed".into(),
+            &format!("GitHub archive download for {subject} failed"),
         ));
     }
     read_limited_response(response).await
 }
 
-/// How long GitHub asks a client it rate limited to wait when its answer
-/// doesn't say: GitHub's guidance is at least a minute.
-const GITHUB_RATE_LIMIT_WAIT_SECS: u64 = 60;
-
-/// GitHub's refusal of a request: `rate_limited` for a 429, waiting as long
-/// as its `Retry-After` asks, and an HTTP error with `message` otherwise.
-fn github_refusal(response: &reqwest::Response, message: String) -> LpmError {
-    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        let retry_after_secs = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(GITHUB_RATE_LIMIT_WAIT_SECS);
-        return LpmError::RateLimited { retry_after_secs };
+/// GitHub's refusal of the request `context` describes. A 403 or 429 is
+/// `rate_limited` when GitHub said how long to wait: in `Retry-After`, or,
+/// for a used-up rate limit, in `x-ratelimit-reset`; `context` then goes to
+/// a warning, since that error carries only the wait. Any other refusal is
+/// an HTTP error with GitHub's status and `context`.
+fn github_refusal(response: &reqwest::Response, context: &str) -> LpmError {
+    let status = response.status().as_u16();
+    let headers = response.headers();
+    let used_up = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|remaining| remaining.trim() == "0");
+    let rate_limited = status == 429 || (status == 403 && used_up);
+    if matches!(status, 403 | 429) {
+        let wait = crate::outbound_http::retry_after_secs(headers).or_else(|| {
+            used_up
+                .then(|| github_rate_limit_reset_wait(headers))
+                .flatten()
+        });
+        if let Some(retry_after_secs) = wait {
+            let (error, unreported) = LpmError::RateLimited { retry_after_secs }
+                .with_note(format!("{context}: GitHub rate limited the request"));
+            if let Some(note) = unreported {
+                crate::output::warn(&note);
+            }
+            return error;
+        }
     }
     LpmError::Http {
-        status: response.status().as_u16(),
-        message,
+        status,
+        message: if rate_limited {
+            format!("{context}: GitHub rate limited the request without saying when to retry")
+        } else {
+            context.to_owned()
+        },
     }
+}
+
+/// The seconds until the time `x-ratelimit-reset` gives, in seconds since
+/// the Unix epoch, when GitHub's rate limit allows requests again.
+fn github_rate_limit_reset_wait(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let reset_at = headers
+        .get("x-ratelimit-reset")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    Some(reset_at.saturating_sub(now).max(1))
 }
 
 fn github_authentication_header() -> Result<Option<reqwest::header::HeaderValue>, LpmError> {
@@ -807,7 +847,7 @@ async fn resolve_github_location(
             }
             return Err(github_refusal(
                 &response,
-                format!("GitHub could not resolve `{repository}` at `{reference}`"),
+                &format!("GitHub could not resolve `{repository}` at `{reference}`"),
             ));
         }
         let value: serde_json::Value = response.json().await.map_err(|error| {
@@ -1167,7 +1207,7 @@ mod tests {
             format!("http://{address}/owner/repo/legacy.tar.gz/abc?token=ARCHIVE-TOKEN-SECRET");
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let error = download_github_archive(&client, &location)
+        let error = download_github_archive(&client, &location, "`owner/repo` at `main`")
             .await
             .unwrap_err();
         hang_up.join().unwrap();
@@ -1194,11 +1234,19 @@ mod tests {
             .mount(&server)
             .await;
         let client = build_github_client().unwrap();
-        github_archive_location(&client, &server.uri(), None).await
+        github_archive_location(&client, &server.uri(), None, "`org/repo` at `main`").await
+    }
+
+    fn seconds_from_now(seconds: u64) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + seconds
     }
 
     #[tokio::test]
-    async fn a_refused_archive_request_keeps_its_http_status() {
+    async fn a_refused_github_request_keeps_its_status_or_waits_as_long_as_github_said() {
         let unavailable = archive_location_answered_with(wiremock::ResponseTemplate::new(503))
             .await
             .unwrap_err();
@@ -1207,10 +1255,36 @@ mod tests {
         )
         .await
         .unwrap_err();
+        let limited_until =
+            archive_location_answered_with(wiremock::ResponseTemplate::new(429).insert_header(
+                "retry-after",
+                httpdate::fmt_http_date(
+                    std::time::SystemTime::now() + std::time::Duration::from_secs(90),
+                ),
+            ))
+            .await
+            .unwrap_err();
         let limited_without_a_wait =
             archive_location_answered_with(wiremock::ResponseTemplate::new(429))
                 .await
                 .unwrap_err();
+        let out_of_requests = archive_location_answered_with(
+            wiremock::ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-reset", seconds_from_now(120).to_string()),
+        )
+        .await
+        .unwrap_err();
+        let out_of_requests_without_a_reset = archive_location_answered_with(
+            wiremock::ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0"),
+        )
+        .await
+        .unwrap_err();
+        let forbidden = archive_location_answered_with(
+            wiremock::ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "41"),
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(unavailable.error_code(), "http", "{unavailable}");
         assert_eq!(unavailable.http_status(), Some(503), "{unavailable}");
@@ -1225,13 +1299,44 @@ mod tests {
         );
         assert!(
             matches!(
-                limited_without_a_wait,
+                limited_until,
                 LpmError::RateLimited {
-                    retry_after_secs: GITHUB_RATE_LIMIT_WAIT_SECS
+                    retry_after_secs: 80..=90
                 }
+            ),
+            "{limited_until:?}"
+        );
+        assert_eq!(
+            limited_without_a_wait.error_code(),
+            "http",
+            "{limited_without_a_wait}"
+        );
+        assert_eq!(limited_without_a_wait.http_status(), Some(429));
+        assert!(
+            limited_without_a_wait.to_string().contains(
+                "GitHub archive request for `org/repo` at `main` failed: GitHub rate limited the request without saying when to retry"
             ),
             "{limited_without_a_wait}"
         );
+        assert!(
+            matches!(
+                out_of_requests,
+                LpmError::RateLimited {
+                    retry_after_secs: 110..=120
+                }
+            ),
+            "{out_of_requests:?}"
+        );
+        for refused in [out_of_requests_without_a_reset, forbidden] {
+            assert_eq!(refused.error_code(), "http", "{refused}");
+            assert_eq!(refused.http_status(), Some(403), "{refused}");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("GitHub archive request for `org/repo` at `main` failed"),
+                "{refused}"
+            );
+        }
     }
 
     #[tokio::test]
