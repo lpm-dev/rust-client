@@ -66,6 +66,7 @@ pub(crate) mod workspace_materialization;
 mod workspace_project_state;
 mod workspace_resolution;
 
+pub(crate) use accounting::install_finished;
 use accounting::*;
 use catalog::*;
 use concurrency::*;

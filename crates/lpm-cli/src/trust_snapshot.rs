@@ -239,7 +239,7 @@ where
             PENDING_INSTALL_SNAPSHOTS.scope(std::sync::Arc::clone(&pending), future),
         )
         .await;
-        if result.is_ok() {
+        if crate::commands::install::install_finished(&result) {
             let snapshots = std::mem::take(
                 &mut *pending
                     .lock()

@@ -142,6 +142,23 @@ pub(super) async fn report_pool_install_attribution(
     Ok(pool_limit_warning(report, listed))
 }
 
+/// Whether `error` came after the install finished: only the report that
+/// credits its Pool use failed. The install keeps its packages, lockfile and
+/// manifest edits, and running the same command again sends the report
+/// again.
+pub(crate) fn only_pool_attribution_failed(error: &LpmError) -> bool {
+    matches!(error, LpmError::PoolAttributionUnconfirmed { .. })
+}
+
+/// Whether the install `result` came from finished, so what it wrote is
+/// kept: it succeeded, or [only its Pool attribution
+/// failed](only_pool_attribution_failed).
+pub(crate) fn install_finished<T>(result: &Result<T, LpmError>) -> bool {
+    result
+        .as_ref()
+        .map_or_else(only_pool_attribution_failed, |_| true)
+}
+
 /// `error`, a failed Pool attribution report of a finished install, as the
 /// attribution it leaves unconfirmed.
 pub(super) fn pool_attribution_unconfirmed(error: LpmError) -> LpmError {

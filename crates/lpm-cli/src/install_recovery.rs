@@ -841,7 +841,7 @@ where
             recovery
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .finish(result.is_ok())
+                .finish(crate::commands::install::install_finished(&result))
         })?;
         result
     })).await

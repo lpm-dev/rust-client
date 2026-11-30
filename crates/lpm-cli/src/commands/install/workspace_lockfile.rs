@@ -1013,12 +1013,14 @@ where
                     manifest_transactions: Mutex::new(Vec::new()),
                 },
                 async {
-                    let result = scope(
-                        Arc::clone(&coordinator),
-                        Arc::<str>::from(importer.as_str()),
-                        future,
-                    )
-                    .await?;
+                    let result = finished_install(
+                        scope(
+                            Arc::clone(&coordinator),
+                            Arc::<str>::from(importer.as_str()),
+                            future,
+                        )
+                        .await,
+                    )?;
                     let has_staged_projection = !coordinator
                         .staged
                         .lock()
@@ -1037,9 +1039,20 @@ where
         if remove_legacy_importers {
             remove_member_lockfiles(&legacy_importers);
         }
-        Ok(result)
+        result
     };
     with_project_install_lock(&workspace_root, transaction).await
+}
+
+/// `result`, an install's, split by what its failure leaves behind: the
+/// outer `Err` undoes the install, and an inner one came after the install
+/// finished, so its lockfile projection and manifest edits are committed as
+/// a success's are before it's reported.
+fn finished_install<T>(result: Result<T, LpmError>) -> Result<Result<T, LpmError>, LpmError> {
+    match result {
+        Err(error) if !super::accounting::only_pool_attribution_failed(&error) => Err(error),
+        result => Ok(result),
+    }
 }
 
 pub(crate) async fn scope_member_project_mutation<F, T>(
@@ -1161,17 +1174,17 @@ where
                     manifest_transactions: Mutex::new(Vec::new()),
                 },
                 async {
-                    let result = future.await?;
+                    let result = finished_install(future.await)?;
                     let remove_legacy_importers = coordinator.commit(&required_importers)?;
                     commit_pending_manifest_transactions()?;
-                    Ok::<(T, bool), LpmError>((result, remove_legacy_importers))
+                    Ok::<_, LpmError>((result, remove_legacy_importers))
                 },
             )
             .await?;
         if remove_legacy_importers {
             remove_member_lockfiles(&legacy_importers);
         }
-        Ok(result)
+        result
     };
     with_project_install_lock(&workspace_root, transaction).await
 }

@@ -19299,6 +19299,141 @@ async fn install_over_the_pool_accounting_limit_succeeds_and_warns_that_its_pool
     assert_eq!(reports, 0, "a graph over the limit is never sent");
 }
 
+/// Answers the Pool install report with the status the test sets.
+struct PoolReportStatus(std::sync::Arc<std::sync::atomic::AtomicU16>);
+
+impl wiremock::Respond for PoolReportStatus {
+    fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+        ResponseTemplate::new(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+#[tokio::test]
+async fn json_install_of_a_package_keeps_its_manifest_edit_when_only_pool_attribution_fails() {
+    for workspace in [false, true] {
+        let mock = MockRegistry::start().await;
+        let name = "@lpm.dev/alice.pool-keep";
+        mock.with_package(name, "1.0.0", &make_tarball(name, "1.0.0"))
+            .await;
+        let report_status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(503));
+        Mock::given(method("POST"))
+            .and(path("/api/registry/pool/install-report"))
+            .respond_with(PoolReportStatus(std::sync::Arc::clone(&report_status)))
+            .with_priority(1)
+            .mount(mock.server())
+            .await;
+        let (project, member) = if workspace {
+            let project = TempProject::empty(
+                r#"{"name":"pool-keep-root","private":true,"workspaces":["packages/*"]}"#,
+            );
+            project.write_file(
+                "packages/app/package.json",
+                r#"{"name":"pool-keep-app","version":"1.0.0"}"#,
+            );
+            (project, "packages/app/")
+        } else {
+            (
+                TempProject::empty(r#"{"name":"pool-keep-consumer","version":"1.0.0"}"#),
+                "",
+            )
+        };
+        let manifest_path = format!("{member}package.json");
+        let install = || {
+            lpm_with_registry(&project, &mock.url())
+                .current_dir(project.path().join(member))
+                .env("LPM_TOKEN", "pool-keep-fixture")
+                .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+                .args([
+                    "--json",
+                    "install",
+                    name,
+                    "--no-skills",
+                    "--no-security-summary",
+                ])
+                .output()
+                .expect("install a package whose Pool report fails")
+        };
+
+        let output = install();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "workspace={workspace}: {stdout}\n{stderr}"
+        );
+        let envelope = assertions::parse_json_output(&output.stdout);
+        assert_eq!(
+            envelope["error_code"], "pool_attribution_unconfirmed",
+            "workspace={workspace}: {envelope}"
+        );
+        assert_eq!(envelope["installed"], true, "{envelope}");
+        let manifest = project.read_file(&manifest_path);
+        let manifest_json: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(
+            manifest_json["dependencies"][name], "^1.0.0",
+            "workspace={workspace}: the dependency stays in package.json: {manifest}"
+        );
+        let lockfile = project.read_file("lpm.lock");
+        assert!(lockfile.contains(name), "workspace={workspace}: {lockfile}");
+
+        report_status.store(200, std::sync::atomic::Ordering::SeqCst);
+        let output = install();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "workspace={workspace}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(project.read_file(&manifest_path), manifest, "{workspace}");
+        assert_eq!(project.read_file("lpm.lock"), lockfile, "{workspace}");
+        let tarball_requests = mock
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == MockRegistry::tarball_path(name, "1.0.0"))
+            .count();
+        assert_eq!(
+            tarball_requests, 1,
+            "workspace={workspace}: the rerun reuses the installed package"
+        );
+    }
+}
+
+#[tokio::test]
+async fn json_install_of_a_package_that_does_not_resolve_leaves_the_manifest_as_it_was() {
+    let mock = MockRegistry::start().await;
+    let manifest = r#"{"name":"pool-rollback-consumer","version":"1.0.0"}"#;
+    let project = TempProject::empty(manifest);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TOKEN", "pool-rollback-fixture")
+        .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+        .args([
+            "--json",
+            "install",
+            "@lpm.dev/alice.pool-missing",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("install a package the registry lacks");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope = assertions::parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
+    assert_eq!(project.read_file("package.json"), manifest);
+    assert!(!project.path().join("lpm.lock").exists());
+}
+
 #[test]
 fn install_rejects_malformed_runtime_configuration_instead_of_ignoring_it() {
     for config in [
