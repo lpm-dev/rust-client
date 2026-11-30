@@ -591,7 +591,8 @@ async fn finish_swift_batch(
         options
             .client
             .report_managed_pool_install(&resolved, lpm_registry::ManagedInstallAccounting)
-            .await?;
+            .await
+            .map_err(super::accounting::pool_attribution_unconfirmed)?;
     }
 
     let package_reports = packages

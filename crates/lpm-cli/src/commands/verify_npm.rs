@@ -1320,6 +1320,7 @@ mod tests {
                 retry_after_secs: None,
                 notice: None,
                 subject: None,
+                note: None,
             }))
         };
         for code in ["WRONG_PUBLISHER", "NO_TOKEN"] {
@@ -1421,6 +1422,7 @@ mod tests {
             retry_after_secs: None,
             notice: None,
             subject: None,
+            note: None,
         }));
         assert_eq!(registry_code(&refusal), Some("PACKAGE_NOT_FOUND"));
         assert_eq!(registry_code(&LpmError::AuthRequired), None);

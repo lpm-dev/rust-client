@@ -1573,6 +1573,7 @@ mod tests {
             retry_after_secs: None,
             notice: None,
             subject: None,
+            note: None,
         };
         assert_eq!(
             update_failure_reason(&LpmError::RegistryHttp(Box::new(answer))),

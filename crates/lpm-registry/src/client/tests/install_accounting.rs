@@ -330,12 +330,12 @@ async fn pool_reports_do_not_downgrade_unrelated_rejections() {
 }
 
 #[tokio::test]
-async fn a_graph_past_the_pool_accounting_limit_is_refused_before_any_request_and_not_as_retryable()
-{
+async fn a_graph_past_the_pool_accounting_limit_is_unconfirmed_before_any_request_and_no_rerun_confirms_it()
+ {
     use wiremock::MockServer;
 
     let server = MockServer::start().await;
-    let roots: Vec<ManagedInstallRoot> = (0..=MAX_MANAGED_POOL_INSTALL_NODES)
+    let roots: Vec<ManagedInstallRoot> = (0..=MAX_MANAGED_POOL_INSTALL_LPM_NODES)
         .map(|index| ManagedInstallRoot::new(format!("@lpm.dev/alice.root-{index}"), "1.0.0"))
         .collect();
 
@@ -346,10 +346,20 @@ async fn a_graph_past_the_pool_accounting_limit_is_refused_before_any_request_an
         .await
         .unwrap_err();
 
-    assert_eq!(error.error_code(), "registry");
+    let LpmError::PoolAttributionUnconfirmed {
+        reason,
+        rerun_can_confirm,
+    } = &error
+    else {
+        panic!("the limit is an unconfirmed attribution: {error:?}");
+    };
+    assert!(!rerun_can_confirm);
     assert_eq!(
-        error.to_string(),
-        "registry error: The installed dependency graph exceeds the Pool accounting limit"
+        reason,
+        &format!(
+            "the installed dependency graph has {} LPM packages, over the Pool accounting limit of {MAX_MANAGED_POOL_INSTALL_LPM_NODES}",
+            MAX_MANAGED_POOL_INSTALL_LPM_NODES + 1
+        )
     );
     assert!(server.received_requests().await.unwrap().is_empty());
 }

@@ -63,6 +63,10 @@ pub struct RegistryHttpError {
     /// The package or `package@version` the request was for, when the
     /// caller knows it.
     pub subject: Option<String>,
+    /// What LPM adds about the refusal, such as the step it interrupted,
+    /// shown after the registry's words and never as them. `None` for a
+    /// refusal read from an answer.
+    pub note: Option<String>,
 }
 
 impl RegistryHttpError {
@@ -210,11 +214,15 @@ impl fmt::Display for RegistryHttpError {
         } else {
             f.write_str(&self.message)?;
         }
-        match self.retry_after_secs {
-            Some(wait) if matches!(self.status, 429 | 503) => {
-                write!(f, " (retry after {wait}s)")
-            }
-            _ => Ok(()),
+        if let Some(wait) = self
+            .retry_after_secs
+            .filter(|_| matches!(self.status, 429 | 503))
+        {
+            write!(f, " (retry after {wait}s)")?;
+        }
+        match &self.note {
+            Some(note) => write!(f, "; {note}"),
+            None => Ok(()),
         }
     }
 }
@@ -240,6 +248,7 @@ mod tests {
             retry_after_secs: None,
             notice: None,
             subject: None,
+            note: None,
         }
     }
 

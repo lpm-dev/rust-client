@@ -562,7 +562,10 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "bypass_unavailable_reason": blocked.bypass_unavailable_reason,
             }
         }),
-        lpm_common::LpmError::PoolAttributionUnconfirmed { reason } => serde_json::json!({
+        lpm_common::LpmError::PoolAttributionUnconfirmed {
+            reason,
+            rerun_can_confirm,
+        } => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
             "installed": true,
@@ -572,8 +575,12 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "code": "POOL_ATTRIBUTION_UNCONFIRMED",
                 "message": error.to_string(),
                 "reason": reason,
-                "retry_safe": true,
-                "suggested_action": "Run the same lpm install command again.",
+                "retry_safe": rerun_can_confirm,
+                "suggested_action": if *rerun_can_confirm {
+                    "Run the same lpm install command again."
+                } else {
+                    lpm_common::pool_attribution_help(false)
+                },
             }
         }),
         lpm_common::LpmError::SudoNotSupported => serde_json::json!({
@@ -603,6 +610,7 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 ("request_id", answer.request_id.as_deref()),
                 ("notice", answer.notice.as_deref()),
                 ("package", answer.subject.as_deref()),
+                ("note", answer.note.as_deref()),
             ] {
                 if let Some(value) = value {
                     json[key] = serde_json::json!(value);
@@ -882,16 +890,27 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::PublicationUnavailable(reason) => {
             diagnostic_lines("Publication unavailable", Some(reason), error)
         }
-        lpm_common::LpmError::PoolAttributionUnconfirmed { reason } => {
+        lpm_common::LpmError::PoolAttributionUnconfirmed {
+            reason,
+            rerun_can_confirm,
+        } => {
             let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
                 "Installed, but Pool attribution is unconfirmed",
             ))];
             push_untrusted_detail(&mut lines, "reason", reason);
-            push_detail(
-                &mut lines,
-                "retry",
-                install_ui::yellow("run the same lpm install command again"),
-            );
+            if *rerun_can_confirm {
+                push_detail(
+                    &mut lines,
+                    "retry",
+                    install_ui::yellow("run the same lpm install command again"),
+                );
+            } else {
+                push_dimmed_multiline_detail(
+                    &mut lines,
+                    "hint",
+                    lpm_common::pool_attribution_help(false),
+                );
+            }
             lines
         }
         lpm_common::LpmError::Resolution(context) => resolution_error_lines(context, error),
@@ -1434,6 +1453,9 @@ fn registry_http_lines(answer: &lpm_common::RegistryHttpError) -> Vec<SlimErrorL
         push_detail(&mut lines, "package", install_ui::yellow(subject));
     }
     push_untrusted_detail(&mut lines, "reason", &answer.message);
+    if let Some(note) = &answer.note {
+        push_untrusted_detail(&mut lines, "note", note);
+    }
     if let Some(code) = &answer.code {
         push_detail(&mut lines, "code", install_ui::field(code));
     }
@@ -2886,6 +2908,7 @@ mod tests {
     fn pool_attribution_failure_json_is_truthful_about_installed_state() {
         let error = lpm_common::LpmError::PoolAttributionUnconfirmed {
             reason: "HTTP 503: temporary outage".into(),
+            rerun_can_confirm: true,
         };
 
         let envelope = json_error_value(&error);
@@ -2923,6 +2946,7 @@ mod tests {
     fn pool_attribution_failure_human_output_reports_partial_success() {
         let error = lpm_common::LpmError::PoolAttributionUnconfirmed {
             reason: "HTTP 503: temporary outage".into(),
+            rerun_can_confirm: true,
         };
 
         let lines = slim_error_lines(&error);
@@ -2935,6 +2959,83 @@ mod tests {
                 "  reason HTTP 503: temporary outage",
                 "  retry run the same lpm install command again",
             ]
+        );
+    }
+
+    #[test]
+    fn a_pool_graph_over_the_limit_is_not_reported_as_retryable() {
+        let error = lpm_common::LpmError::PoolAttributionUnconfirmed {
+            reason: "the installed dependency graph has 1001 LPM packages".into(),
+            rerun_can_confirm: false,
+        };
+
+        let envelope = json_error_value(&error);
+        assert_eq!(envelope["installed"], serde_json::json!(true));
+        assert_eq!(envelope["error"]["retry_safe"], serde_json::json!(false));
+        let action = envelope["error"]["suggested_action"].as_str().unwrap();
+        assert!(action.contains("Pool accounting limit"), "{action}");
+        assert!(!action.contains("again"), "{action}");
+
+        let plain: Vec<_> = slim_error_lines(&error)
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert_eq!(plain[0], "Installed, but Pool attribution is unconfirmed");
+        assert!(
+            plain
+                .iter()
+                .any(|line| line.contains("Pool accounting limit")),
+            "{plain:?}"
+        );
+        assert!(
+            !plain.iter().any(|line| line.contains("again")),
+            "{plain:?}"
+        );
+    }
+
+    fn lpm_refusal_with_note() -> lpm_common::LpmError {
+        let answer = lpm_common::RegistryHttpError {
+            status: 503,
+            registry: "https://lpm.dev".into(),
+            registry_kind: lpm_common::RegistryKind::Lpm,
+            code: None,
+            message: "replacement is paused".into(),
+            message_from_registry: true,
+            body_kind: lpm_common::RegistryBodyKind::Json,
+            request_id: None,
+            retry_after_secs: None,
+            notice: None,
+            subject: None,
+            note: None,
+        };
+        lpm_common::LpmError::RegistryHttp(Box::new(answer))
+            .with_note("rerun `lpm setup local` to finish")
+            .0
+    }
+
+    #[test]
+    fn an_lpm_note_on_a_registry_refusal_is_shown_apart_from_the_registry_message() {
+        let error = lpm_refusal_with_note();
+
+        let envelope = json_error_value(&error);
+        assert_eq!(
+            envelope["error"],
+            "lpm.dev answered 503 Service Unavailable: replacement is paused; rerun `lpm setup local` to finish"
+        );
+        assert_eq!(envelope["registry_message"], serde_json::json!(true));
+        assert_eq!(envelope["note"], "rerun `lpm setup local` to finish");
+
+        let plain: Vec<_> = slim_error_lines(&error)
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert!(
+            plain.contains(&"  reason replacement is paused".to_owned()),
+            "{plain:?}"
+        );
+        assert!(
+            plain.contains(&"  note rerun `lpm setup local` to finish".to_owned()),
+            "{plain:?}"
         );
     }
 

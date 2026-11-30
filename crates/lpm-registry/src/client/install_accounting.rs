@@ -64,23 +64,11 @@ impl RegistryClient {
         if graph.nodes.is_empty() {
             return Ok(());
         }
-        if graph.nodes.len() > MAX_MANAGED_POOL_INSTALL_NODES
-            || graph
-                .nodes
-                .iter()
-                .map(|node| node.dependencies.len())
-                .sum::<usize>()
-                > MAX_MANAGED_POOL_INSTALL_EDGES
-            || graph
-                .nodes
-                .iter()
-                .filter(|node| lpm_common::package_name::is_lpm_package(&node.name))
-                .count()
-                > MAX_MANAGED_POOL_INSTALL_LPM_NODES
-        {
-            return Err(LpmError::Registry(
-                "The installed dependency graph exceeds the Pool accounting limit".into(),
-            ));
+        if let Some(reason) = pool_accounting_limit_exceeded(graph) {
+            return Err(LpmError::PoolAttributionUnconfirmed {
+                reason,
+                rerun_can_confirm: false,
+            });
         }
         let url = format!("{}/api/registry/pool/install-report", self.base_url);
         let body = serde_json::json!({ "graph": graph });
@@ -105,6 +93,49 @@ impl RegistryClient {
         tracing::warn!("Registry uses legacy Pool accounting; dependency credit may be incomplete");
         Ok(())
     }
+}
+
+/// Which Pool accounting limit `graph` is over, said as the reason its
+/// attribution can't be reported, or `None` when it fits them all.
+fn pool_accounting_limit_exceeded(graph: &ManagedInstallGraph) -> Option<String> {
+    let edges = || {
+        graph
+            .nodes
+            .iter()
+            .map(|node| node.dependencies.len())
+            .sum::<usize>()
+    };
+    let lpm_nodes = || {
+        graph
+            .nodes
+            .iter()
+            .filter(|node| lpm_common::package_name::is_lpm_package(&node.name))
+            .count()
+    };
+    let (count, limit, counted) = if graph.nodes.len() > MAX_MANAGED_POOL_INSTALL_NODES {
+        (
+            graph.nodes.len(),
+            MAX_MANAGED_POOL_INSTALL_NODES,
+            "packages",
+        )
+    } else if let edges = edges()
+        && edges > MAX_MANAGED_POOL_INSTALL_EDGES
+    {
+        (edges, MAX_MANAGED_POOL_INSTALL_EDGES, "dependency links")
+    } else if let lpm_nodes = lpm_nodes()
+        && lpm_nodes > MAX_MANAGED_POOL_INSTALL_LPM_NODES
+    {
+        (
+            lpm_nodes,
+            MAX_MANAGED_POOL_INSTALL_LPM_NODES,
+            "LPM packages",
+        )
+    } else {
+        return None;
+    };
+    Some(format!(
+        "the installed dependency graph has {count} {counted}, over the Pool accounting limit of {limit}"
+    ))
 }
 
 fn legacy_pool_roots(graph: &ManagedInstallGraph) -> Result<Vec<ManagedInstallRoot>, LpmError> {

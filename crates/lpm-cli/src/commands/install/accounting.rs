@@ -131,9 +131,20 @@ pub(super) async fn report_pool_install_attribution(
         .request_client()?
         .report_managed_pool_install(&graph, accounting)
         .await
-        .map_err(|error| LpmError::PoolAttributionUnconfirmed {
+        .map_err(pool_attribution_unconfirmed)
+}
+
+/// `error`, a failed Pool attribution report of a finished install, as the
+/// attribution it leaves unconfirmed. One the registry client found no rerun
+/// can confirm, as for a graph over the limit, keeps saying so.
+pub(super) fn pool_attribution_unconfirmed(error: LpmError) -> LpmError {
+    match error {
+        error @ LpmError::PoolAttributionUnconfirmed { .. } => error,
+        error => LpmError::PoolAttributionUnconfirmed {
             reason: error.to_string(),
-        })
+            rerun_can_confirm: true,
+        },
+    }
 }
 
 pub(super) async fn verify_lpm_install_access(

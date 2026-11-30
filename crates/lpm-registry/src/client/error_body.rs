@@ -291,6 +291,7 @@ pub(super) fn decode_registry_error(
             .filter(|_| matches!(status, 429 | 503)),
         notice: facts.notice.clone(),
         subject: None,
+        note: None,
     }
 }
 

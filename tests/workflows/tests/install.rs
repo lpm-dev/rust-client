@@ -18896,6 +18896,86 @@ async fn install_retries_legacy_pool_roots_after_an_old_registry_rejects_graphs(
     assert_eq!(reports[1].body, reports[3].body);
 }
 
+#[tokio::test]
+async fn install_over_the_pool_accounting_limit_stays_installed_and_says_a_rerun_cannot_confirm_it()
+{
+    let mock = MockRegistry::start().await;
+    let names: Vec<String> = (0..=1000)
+        .map(|index| format!("@lpm.dev/alice.limit-{index:04}"))
+        .collect();
+    for name in &names {
+        mock.with_package(name, "1.0.0", &make_tarball(name, "1.0.0"))
+            .await;
+    }
+    let dependencies: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|name| (name.clone(), serde_json::json!("1.0.0")))
+        .collect();
+    let project = TempProject::empty(
+        &serde_json::json!({"name": "pool-limit-consumer", "dependencies": dependencies})
+            .to_string(),
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TOKEN", "pool-limit-fixture")
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("install a graph over the Pool accounting limit");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("one JSON envelope: {error}\n{stdout}"));
+    assert_eq!(envelope["error_code"], "pool_attribution_unconfirmed");
+    assert_eq!(envelope["installed"], true);
+    assert_eq!(envelope["error"]["retry_safe"], false, "{envelope}");
+    let action = envelope["error"]["suggested_action"].as_str().unwrap();
+    assert!(action.contains("Pool accounting limit"), "{action}");
+    assert!(
+        envelope["error"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("1001 LPM packages")),
+        "{envelope}"
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules/@lpm.dev/alice.limit-1000/index.js")
+            .exists()
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TOKEN", "pool-limit-fixture")
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("install the same graph again");
+
+    let rendered = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(1), "{rendered}");
+    assert!(
+        rendered.contains("Installed, but Pool attribution is unconfirmed"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Pool accounting limit"), "{rendered}");
+    assert!(
+        !rendered.contains("run the same lpm install command again"),
+        "{rendered}"
+    );
+    let reports = mock
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == "/api/registry/pool/install-report")
+        .count();
+    assert_eq!(reports, 0, "a graph over the limit is never sent");
+}
+
 #[test]
 fn install_rejects_malformed_runtime_configuration_instead_of_ignoring_it() {
     for config in [
