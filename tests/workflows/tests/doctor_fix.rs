@@ -401,8 +401,12 @@ fn doctor_fix_json_envelope_carries_fix_outcome_arrays() {
     );
 }
 
+/// A corrupt `lpm.lock` hides the leftover `lpm.lockb`, so doctor never
+/// schedules its removal: what reaches the user is the corrupt diagnosis.
+/// How a failed lookup during that removal is coded is pinned by the
+/// `fix_obsolete_binary_lockfile` unit tests.
 #[test]
-fn doctor_fix_json_reports_a_corrupt_lockfile_beside_lpm_lockb_as_corrupt_not_missing() {
+fn doctor_fix_diagnoses_a_corrupt_lockfile_beside_lpm_lockb_and_attempts_no_removal() {
     let project = TempProject::empty(r#"{"name":"doctor-corrupt-lock","version":"1.0.0"}"#);
     seed_healthy_hoisted_install(&project);
     project.write_file("lpm.lock", "this is = not [ a lockfile\n");
@@ -429,13 +433,19 @@ fn doctor_fix_json_reports_a_corrupt_lockfile_beside_lpm_lockb_as_corrupt_not_mi
             .all(|check| check["code"] != "lockfile_missing"),
         "a corrupt lpm.lock must not be reported as missing: {envelope:#}"
     );
+    let removal = "remove lpm.lockb";
     assert!(
-        envelope["fixes_failed"]
+        envelope["fixes_applied"]
             .as_array()
-            .expect("fixes_failed")
+            .expect("fixes_applied")
             .iter()
-            .all(|failure| failure["error_code"] != "not_found"),
-        "no fix may call the corrupt lockfile missing: {envelope:#}"
+            .all(|fix| fix != removal)
+            && envelope["fixes_failed"]
+                .as_array()
+                .expect("fixes_failed")
+                .iter()
+                .all(|failure| failure["action"] != removal),
+        "no lpm.lockb removal may run beside a corrupt lpm.lock: {envelope:#}"
     );
     assert!(
         project.file_exists("lpm.lockb"),
