@@ -5,6 +5,8 @@ expression: envelope
 {
   "schema_version": 1,
   "success": false,
-  "error": "script error: `--oidc` does not apply to `lpm setup ci github-actions`. Use it only with npmrc.",
-  "error_code": "script"
+  "error_code": "usage",
+  "kind": "argument_conflict",
+  "error": "`--oidc` does not apply to `lpm setup ci github-actions`. Use it only with npmrc.",
+  "hint": "Run `lpm setup --help` for command usage."
 }

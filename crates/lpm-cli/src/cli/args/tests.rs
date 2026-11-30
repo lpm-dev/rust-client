@@ -180,6 +180,69 @@ fn setup_ci_env_distinguishes_default_from_explicit_production() {
 }
 
 #[test]
+fn setup_ci_target_aliases_parse_to_their_setup_target() {
+    use commands::setup::{CiSetupTarget, CiWorkflowTarget};
+    for (typed, expected) in [
+        ("npmrc", CiSetupTarget::Npmrc),
+        (
+            "github",
+            CiSetupTarget::Workflow(CiWorkflowTarget::GithubActions),
+        ),
+        (
+            "gha",
+            CiSetupTarget::Workflow(CiWorkflowTarget::GithubActions),
+        ),
+        (
+            "gitlab-ci",
+            CiSetupTarget::Workflow(CiWorkflowTarget::Gitlab),
+        ),
+    ] {
+        let cli = Cli::try_parse_from(["lpm", "setup", "ci", typed])
+            .unwrap_or_else(|error| panic!("`setup ci {typed}` must parse: {error}"));
+        let Some(Commands::Setup(registry::SetupArgs {
+            action: registry::SetupAction::Ci { target, .. },
+        })) = cli.command
+        else {
+            panic!("expected setup ci command");
+        };
+        assert_eq!(
+            CiSetupTarget::parse(target.as_deref().unwrap()).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn setup_ci_rejects_an_unknown_target_bad_env_name_and_bad_registry_while_parsing() {
+    for (argv, kind) in [
+        (
+            &["lpm", "setup", "ci", "circleci"][..],
+            clap::error::ErrorKind::InvalidValue,
+        ),
+        (
+            &["lpm", "setup", "ci", "gitlab", "--env", "../prod"],
+            clap::error::ErrorKind::ValueValidation,
+        ),
+        (
+            &[
+                "lpm",
+                "setup",
+                "ci",
+                "npmrc",
+                "-r",
+                "http://registry.example",
+            ],
+            clap::error::ErrorKind::ValueValidation,
+        ),
+    ] {
+        let error = Cli::try_parse_from(argv)
+            .err()
+            .unwrap_or_else(|| panic!("`{}` must not parse", argv.join(" ")));
+        assert_eq!(error.kind(), kind, "{}", argv.join(" "));
+    }
+}
+
+#[test]
 fn use_pin_and_remove_require_a_spec() {
     for flag in ["--pin", "--remove"] {
         let error = Cli::try_parse_from(["lpm", "use", flag])

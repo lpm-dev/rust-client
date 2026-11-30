@@ -1450,9 +1450,10 @@ fn setup_ci_npmrc_rejects_explicit_env_without_writing_dot_npmrc() {
         .output()
         .expect("failed to run lpm setup ci npmrc with --env");
 
-    assert!(
-        !output.status.success(),
-        "setup ci npmrc must reject explicit --env"
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "setup ci npmrc must reject explicit --env as a usage error"
     );
     assert!(
         !project.file_exists(".npmrc"),
@@ -1463,7 +1464,8 @@ fn setup_ci_npmrc_rejects_explicit_env_without_writing_dot_npmrc() {
     let envelope: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|error| {
         panic!("setup ci npmrc error must be JSON: {error}\n---\n{stdout}")
     });
-    assert_eq!(envelope["error_code"], serde_json::json!("script"));
+    assert_eq!(envelope["error_code"], serde_json::json!("usage"));
+    assert_eq!(envelope["kind"], serde_json::json!("argument_conflict"));
     assert!(
         envelope["error"]
             .as_str()

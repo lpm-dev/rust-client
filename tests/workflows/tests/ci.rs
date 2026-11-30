@@ -326,15 +326,17 @@ fn ci_setup_unknown_platform_under_json_emits_error_envelope_on_stdout() {
         .output()
         .expect("failed to run lpm --json setup ci bitbucket");
 
+    assert_eq!(output.status.code(), Some(2));
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let envelope: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
         panic!("--json setup ci unknown error path must emit JSON: {e}\n---\n{stdout}")
     });
     assert_eq!(envelope["success"], serde_json::json!(false));
-    assert!(
-        envelope["error"]
-            .as_str()
-            .is_some_and(|s| s.contains("github-actions") && s.contains("gitlab")),
+    assert_eq!(envelope["error_code"], serde_json::json!("usage"));
+    assert_eq!(envelope["kind"], serde_json::json!("invalid_value"));
+    assert_eq!(
+        envelope["valid_values"],
+        serde_json::json!(["npmrc", "github-actions", "gitlab"]),
         "error must list valid platforms, got: {envelope}",
     );
 }
@@ -443,12 +445,17 @@ fn ci_setup_workflow_flag_rejection_under_json_emits_stable_error() {
         .output()
         .expect("failed to run JSON GitHub Actions setup with --oidc");
 
-    assert!(!output.status.success(), "irrelevant --oidc must fail");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "irrelevant --oidc is a usage error"
+    );
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let envelope: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|error| {
         panic!("workflow flag rejection must emit JSON: {error}\n---\n{stdout}")
     });
-    assert_eq!(envelope["error_code"], serde_json::json!("script"));
+    assert_eq!(envelope["error_code"], serde_json::json!("usage"));
+    assert_eq!(envelope["kind"], serde_json::json!("argument_conflict"));
     assert!(
         envelope["error"]
             .as_str()

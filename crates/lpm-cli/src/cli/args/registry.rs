@@ -414,14 +414,19 @@ pub(crate) enum SetupAction {
     /// Generate `.npmrc` for CI/CD.
     Ci {
         /// Setup target: npmrc, github-actions, gitlab.
+        #[arg(value_parser = crate::commands::setup::ci_target_parser())]
         target: Option<String>,
 
         /// Environment name for workflow snippets (default: production).
-        #[arg(long)]
+        #[arg(long, value_parser = crate::commands::setup::parse_ci_environment)]
         env: Option<String>,
 
         /// Override the registry URL for `.npmrc` (default: current `--registry` or `LPM_REGISTRY_URL`).
-        #[arg(short = 'r', long)]
+        #[arg(
+            short = 'r',
+            long,
+            value_parser = crate::commands::npmrc::parse_setup_registry_arg
+        )]
         registry: Option<String>,
 
         /// Use OIDC token exchange instead of stored token.
