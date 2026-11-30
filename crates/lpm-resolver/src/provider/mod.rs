@@ -19,6 +19,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use error::ProviderError;
 pub(crate) use manifest_core::ManifestProjection;
 pub use manifest_core::{
     CachedDistInfo, CachedPackageInfo, ManifestDependency, ManifestDependencyIter,
@@ -55,7 +56,7 @@ mod prelude {
     #[allow(unused_imports)]
     pub(super) use super::cache::activate_workspace_fallback;
     #[allow(unused_imports)]
-    pub(super) use super::error::{ProviderError, classify_registry_error};
+    pub(super) use super::error::{ProviderError, classify_registry_error, fetch_error};
     #[allow(unused_imports)]
     pub(super) use super::manifest_core::{CachedDistInfo, CachedPackageInfo, PlatformMeta};
     #[allow(unused_imports)]

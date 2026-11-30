@@ -8,6 +8,14 @@ pub(super) fn map_pubgrub_error(e: pubgrub::PubGrubError<LpmDependencyProvider>)
             no_solution_error(DefaultStringReporter::report(&dt))
         }
         pubgrub::PubGrubError::ErrorRetrievingDependencies {
+            source: crate::provider::ProviderError::Fetch { package, failure },
+            ..
+        }
+        | pubgrub::PubGrubError::ErrorChoosingVersion {
+            source: crate::provider::ProviderError::Fetch { package, failure },
+            ..
+        } => ResolveError::Registry { package, failure },
+        pubgrub::PubGrubError::ErrorRetrievingDependencies {
             package,
             version,
             source,

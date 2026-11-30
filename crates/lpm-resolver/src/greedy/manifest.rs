@@ -2205,7 +2205,28 @@ pub(super) fn propagate_fetch_error(
     }
     // A registry's refusal isn't about the dependency's range: it keeps its
     // kind, so the user is told to sign in, wait, or what the registry said.
-    if let ResolveError::Registry { .. } = err {
+    // A network failure keeps `network`, which a CI job retries on, and names
+    // the edge that needed the fetch.
+    if let ResolveError::Registry { failure, .. } = err {
+        if let crate::RegistryFetchFailure::Network(_) = failure {
+            let context = state.edge_resolution_context(
+                edge,
+                ResolutionFailureKind::FetchFailed,
+                String::new(),
+                None,
+                None,
+            );
+            let package = match &context.required_by {
+                Some(required_by) => {
+                    format!("{} (required by {required_by})", context.package_request())
+                }
+                None => context.package_request(),
+            };
+            return Err(ResolveError::Registry {
+                package,
+                failure: failure.clone(),
+            });
+        }
         return Err(err.clone());
     }
     let detail = match err {
@@ -2279,6 +2300,53 @@ mod tests {
             ),
             ResolveError::DependencyFetch { version, .. } if version == "32.8.2"
         ));
+    }
+
+    #[test]
+    fn a_required_transitive_fetch_that_failed_on_the_network_names_its_edge() {
+        let mut state = ResolveState::new(HashMap::new(), OverrideSet::empty());
+        for (canonical, version) in [
+            (CanonicalKey::Root, "0.0.0"),
+            (CanonicalKey::npm("ui-kit"), "2.1.0"),
+        ] {
+            state.nodes.push(super::super::state::ResolvedNodeBuilder {
+                canonical,
+                version: NpmVersion::parse(version).unwrap(),
+                optional: false,
+                self_platform_compatible: true,
+                host_materializable: true,
+                deferred_selected_event: None,
+                children: Vec::new(),
+            });
+        }
+        let edge = Edge {
+            parent: 1,
+            local_name: "react-dom".to_string(),
+            canonical: CanonicalKey::npm("react-dom"),
+            range: NpmRange::parse("^18").unwrap(),
+            behavior: super::super::types::DepBehavior {
+                required: true,
+                peer: false,
+                optional: false,
+            },
+        };
+        let fetch_error = metadata_fetch_error(
+            &CanonicalKey::npm("react-dom"),
+            lpm_common::LpmError::Network("connection reset".into()),
+        );
+
+        let ResolveError::Registry { package, failure } =
+            propagate_fetch_error(&edge, &fetch_error, &mut state).unwrap_err()
+        else {
+            panic!("a network failure stays a registry fetch failure");
+        };
+
+        let error = failure.into_lpm_error(&package);
+        assert_eq!(error.error_code(), "network", "{error}");
+        assert_eq!(
+            error.to_string(),
+            "network error: react-dom@^18 (required by ui-kit@2.1.0): connection reset"
+        );
     }
 
     #[test]

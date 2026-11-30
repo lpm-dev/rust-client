@@ -1654,46 +1654,74 @@ fn get_dependencies_transitive_skips_workspace_specifier() {
 // Classifier round-trip.
 //
 // The optional-dep-skip path differentiates auth/entitlement
-// failures from everything else by matching on
-// `ProviderError::AuthRequired`. These tests pin the
-// `LpmError → ProviderError` translation so future refactors
-// can't accidentally swallow auth signals back into
-// `Registry(String)`.
+// failures from everything else with `ProviderError::is_auth_failure`,
+// and the resolver keeps a typed fetch failure's code. These tests pin
+// the `LpmError → ProviderError` translation so future refactors can't
+// swallow either signal back into `Registry(String)`.
 
 #[test]
-fn classify_registry_error_auth_required_maps_to_auth_required() {
-    let p = classify_registry_error(lpm_common::LpmError::AuthRequired);
+fn classify_registry_error_keeps_auth_required_typed_and_an_auth_failure() {
+    let p = classify_registry_error("@lpm.dev/acme.kit", lpm_common::LpmError::AuthRequired);
     assert!(
-        matches!(p, ProviderError::AuthRequired(_)),
-        "AuthRequired must round-trip to ProviderError::AuthRequired so the \
-         optional-dep skip path can warn-and-skip"
+        matches!(
+            &p,
+            ProviderError::Fetch {
+                failure: crate::RegistryFetchFailure::AuthRequired,
+                ..
+            }
+        ),
+        "{p:?}"
+    );
+    assert!(
+        p.is_auth_failure(),
+        "AuthRequired must stay an auth failure so the optional-dep skip path can warn-and-skip"
     );
 }
 
 #[test]
-fn classify_registry_error_session_expired_maps_to_auth_required() {
-    let p = classify_registry_error(lpm_common::LpmError::SessionExpired);
-    assert!(matches!(p, ProviderError::AuthRequired(_)));
+fn classify_registry_error_keeps_session_expired_an_auth_failure() {
+    let p = classify_registry_error("@lpm.dev/acme.kit", lpm_common::LpmError::SessionExpired);
+    assert!(p.is_auth_failure(), "{p:?}");
 }
 
 #[test]
 fn classify_registry_error_forbidden_maps_to_auth_required() {
-    let p = classify_registry_error(lpm_common::LpmError::Forbidden("nope".into()));
+    let p = classify_registry_error(
+        "@lpm.dev/acme.kit",
+        lpm_common::LpmError::Forbidden("nope".into()),
+    );
     assert!(matches!(p, ProviderError::AuthRequired(_)));
+    assert!(p.is_auth_failure());
 }
 
 #[test]
-fn classify_registry_error_network_maps_to_registry() {
-    let p = classify_registry_error(lpm_common::LpmError::Network("ETIMEDOUT".into()));
+fn classify_registry_error_keeps_a_network_failure_typed_and_silent() {
+    let p = classify_registry_error(
+        "@lpm.dev/acme.kit",
+        lpm_common::LpmError::Network("ETIMEDOUT".into()),
+    );
     assert!(
-        matches!(p, ProviderError::Registry(_)),
-        "non-auth failures must stay as Registry so they remain silent debug skips"
+        matches!(
+            &p,
+            ProviderError::Fetch {
+                package,
+                failure: crate::RegistryFetchFailure::Network(_),
+            } if package == "@lpm.dev/acme.kit"
+        ),
+        "a network failure must keep its kind for the resolver's error: {p:?}"
+    );
+    assert!(
+        !p.is_auth_failure(),
+        "non-auth failures must stay silent debug skips"
     );
 }
 
 #[test]
 fn classify_registry_error_not_found_maps_to_registry() {
-    let p = classify_registry_error(lpm_common::LpmError::NotFound("missing".into()));
+    let p = classify_registry_error(
+        "@lpm.dev/acme.kit",
+        lpm_common::LpmError::NotFound("missing".into()),
+    );
     assert!(matches!(p, ProviderError::Registry(_)));
 }
 

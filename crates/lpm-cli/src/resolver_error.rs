@@ -41,10 +41,12 @@ fn no_solution_context(derivation: String) -> ResolutionErrorContext {
     }
 }
 
+/// A failure to choose a version, where the resolver doesn't say which
+/// range it was choosing for, so the context claims none.
 fn version_choice_context(package: String, detail: String) -> ResolutionErrorContext {
     ResolutionErrorContext {
         package: package.clone(),
-        requested: "*".to_string(),
+        requested: String::new(),
         dependency: package,
         required_by: None,
         kind: ResolutionFailureKind::FetchFailed,
@@ -158,12 +160,30 @@ mod tests {
                 },
                 "registry",
             ),
+            (
+                ResolveError::Registry {
+                    package: "widget".into(),
+                    failure: lpm_resolver::RegistryFetchFailure::Network("connection reset".into()),
+                },
+                "network",
+            ),
+            (
+                ResolveError::Registry {
+                    package: "widget".into(),
+                    failure: lpm_resolver::RegistryFetchFailure::AuthRequired,
+                },
+                "auth_required",
+            ),
         ];
 
         for (error, code) in cases {
             let message = error.to_string();
+            let typed_fetch_failure = matches!(error, ResolveError::Registry { .. });
             let converted = resolver_error_to_lpm(error);
             assert_eq!(converted.error_code(), code, "{converted}");
+            if typed_fetch_failure {
+                continue;
+            }
             if let LpmError::Resolution(context) = &converted {
                 assert!(
                     message.contains(&context.reason)
@@ -177,6 +197,19 @@ mod tests {
                 assert!(converted.to_string().contains(&message), "{converted}");
             }
         }
+    }
+
+    #[test]
+    fn a_version_choice_failure_claims_no_requested_range() {
+        let LpmError::Resolution(context) = resolver_error_to_lpm(ResolveError::VersionChoice {
+            package: "widget".into(),
+            detail: "metadata unavailable".into(),
+        }) else {
+            panic!("a version choice failure is a resolution failure");
+        };
+
+        assert_eq!(context.requested, "");
+        assert_eq!(context.package_request(), "widget");
     }
 
     #[test]

@@ -612,7 +612,7 @@ impl DependencyProvider for LpmDependencyProvider {
             match self.ensure_cached_for_range(&pkg, &npm_range) {
                 Ok(()) => {}
                 Err(e) => {
-                    let warn_auth = pkg.is_lpm() && matches!(&e, ProviderError::AuthRequired(_));
+                    let warn_auth = pkg.is_lpm() && e.is_auth_failure();
                     let detail = format!("failed to resolve {pkg}@{dep_range_str}: {e}");
                     tracing::debug!("provisionally skipping dep {dep_name}: {e}");
                     self.record_skipped_dependency(SkippedDependency::new(

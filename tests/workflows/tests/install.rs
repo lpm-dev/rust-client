@@ -5722,6 +5722,33 @@ async fn json_install_offline_firewall_enforce_fails_closed_as_an_install_policy
     assert!(!project.path().join("node_modules").exists());
 }
 
+#[test]
+fn json_install_with_the_fallback_resolver_reports_an_unreachable_registry_as_a_network_error() {
+    let project = TempProject::empty(
+        r#"{"name":"fallback-resolver-offline","version":"1.0.0","dependencies":{"fallback-dep":"^1.0.0"}}"#,
+    );
+
+    let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+        .env("LPM_RESOLVER", "pubgrub")
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("failed to run the fallback resolver against an unreachable registry");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = assertions::parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "network", "{json}");
+    assert!(
+        json["error"].as_str().unwrap().contains("fallback-dep"),
+        "{json}"
+    );
+    assert!(!project.path().join("node_modules").exists());
+}
+
 #[tokio::test]
 async fn install_firewall_enforce_reports_unreadable_saved_login_as_credential_storage_json() {
     let project = warm_public_npm_lockfile_project_for_offline_firewall("enforce").await;
