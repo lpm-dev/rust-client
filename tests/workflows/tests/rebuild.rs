@@ -861,6 +861,39 @@ fn rebuild_named_missing_package_fails_in_json_mode() {
 }
 
 #[test]
+fn rebuild_json_leaves_credentials_in_a_requested_selector_out_of_its_error() {
+    let project = TempProject::empty("");
+    write_policy_manifest(&project, "rebuild-credential-selector", None, &[]);
+    seed_scripted_package(&project, "present-pkg", "1.0.0", "echo lifecycle-ok");
+    write_lockfile_for_packages(&project, &[("present-pkg", "1.0.0")]);
+
+    let out = lpm(&project)
+        .args([
+            "--json",
+            "rebuild",
+            "https://deploy:rebuild-secret-pass@example.com/pkg.tgz?token=rebuild-secret-token",
+            "--dry-run",
+        ])
+        .output()
+        .expect("spawn lpm rebuild --json");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout.contains("rebuild-secret") && !stderr.contains("rebuild-secret"),
+        "the selector's credentials were echoed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let envelope = assertions::parse_json_output(&out.stdout);
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("https://example.com/pkg.tgz")),
+        "the error must still name the request without its credentials: {envelope}"
+    );
+}
+
+#[test]
 fn rebuild_fails_when_an_installed_manifest_is_malformed() {
     let project = TempProject::empty("");
     write_policy_manifest(&project, "rebuild-malformed-installed-manifest", None, &[]);

@@ -514,7 +514,9 @@ pub(super) fn select_named_packages<'a>(
             }
             matches.iter().next().copied().unwrap_or_default()
         } else {
-            missing.push(lpm_common::sanitize_for_terminal(request));
+            missing.push(lpm_common::sanitize_for_terminal(
+                &lpm_http::redact_urls_in_text(request),
+            ));
             continue;
         };
         if let Some(indices) = names.get(canonical) {

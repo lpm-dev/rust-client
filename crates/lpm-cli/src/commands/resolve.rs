@@ -22,18 +22,29 @@ pub async fn run(
     json_output: bool,
 ) -> Result<(), LpmError> {
     debug_assert!(!packages.is_empty(), "clap requires at least one package");
-    let mut deps = HashMap::with_capacity(packages.len());
+    let mut deps: HashMap<String, String> = HashMap::with_capacity(packages.len());
     let mut requested_roots = Vec::with_capacity(packages.len());
     let mut top_level_specs = Vec::with_capacity(packages.len());
     for input in packages {
         let (name, range) = normalize_package_version_input("resolve", input, None)?;
+        // An unscoped name ends at the first `@`, so a URL's userinfo would
+        // land in it.
+        if name.contains("://") {
+            return Err(LpmError::InvalidPackageName(format!(
+                "'{}' is a URL, not a package name; lpm resolve takes package names, each with \
+                 an optional range after '@'",
+                lpm_http::redact_urls_in_text(input)
+            )));
+        }
         let range = range.unwrap_or("*");
         if let Some(previous) = deps.get(name) {
             if previous != range {
                 return Err(LpmError::Usage {
                     kind: lpm_common::UsageKind::ArgumentConflict,
                     message: format!(
-                        "conflicting requests for {name}: '{previous}' and '{range}'; specify one range per local package name"
+                        "conflicting requests for {name}: '{}' and '{}'; specify one range per local package name",
+                        lpm_http::redact_urls_in_text(previous),
+                        lpm_http::redact_urls_in_text(range)
                     ),
                 });
             }

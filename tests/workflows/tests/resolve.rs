@@ -102,6 +102,50 @@ fn json_resolve_with_two_ranges_for_one_name_is_a_usage_error() {
     );
 }
 
+#[test]
+fn json_resolve_leaves_credentials_in_a_rejected_selector_out_of_its_error() {
+    let project = TempProject::empty(r#"{"name":"resolve-test","version":"1.0.0"}"#);
+
+    for (requests, error_code) in [
+        (
+            [
+                "left-pad@https://deploy:resolve-secret-pass@example.com/left-pad.tgz?token=resolve-secret-token",
+                "left-pad@^1.0.0",
+            ],
+            "usage",
+        ),
+        (
+            [
+                "https://deploy:resolve-secret-pass@example.com/a.tgz?token=resolve-secret-token",
+                "https://deploy:resolve-secret-pass@example.com/b.tgz",
+            ],
+            "invalid_package_name",
+        ),
+    ] {
+        let output = lpm(&project)
+            .arg("resolve")
+            .args(requests)
+            .arg("--json")
+            .output()
+            .expect("failed to run lpm resolve --json");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stdout.contains("resolve-secret") && !stderr.contains("resolve-secret"),
+            "{requests:?} echoed a credential:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], error_code, "{envelope}");
+        assert!(
+            envelope["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("example.com")),
+            "the error must still show which selector it rejected: {envelope}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn resolve_bare_scoped_package_defaults_to_latest_version_in_human_output() {
     let package = "@lpm.dev/owner.latest";
