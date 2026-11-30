@@ -492,3 +492,36 @@ fn adding_several_skills_without_a_selection_names_each_candidate() {
     );
     assert!(!project.path().join(".lpm/managed-skills").exists());
 }
+
+#[test]
+fn viewing_an_external_skill_two_agents_have_names_each_agent_and_path() {
+    let project = TempProject::empty(r#"{"name":"skills","version":"1.0.0"}"#);
+    for directory in [".claude/skills", ".cursor/skills"] {
+        project.write_file(
+            &format!("{directory}/manual/SKILL.md"),
+            "---\nname: manual\ndescription: A manually maintained external skill\n---\n\nUse the documented release checklist.\n",
+        );
+    }
+
+    let (status, envelope) = json_failure(&project, &["skills", "view", "manual"]);
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "ambiguous", "{envelope}");
+    let error = envelope["error"].as_str().unwrap_or_default();
+    let path = |agent_directory: &str| {
+        std::path::Path::new(agent_directory)
+            .join("skills")
+            .join("manual")
+            .display()
+            .to_string()
+    };
+    for expected in [
+        "claude-code at ".to_string(),
+        "cursor at ".to_string(),
+        path(".claude"),
+        path(".cursor"),
+        "lpm skills list --kind external".to_string(),
+    ] {
+        assert!(error.contains(&expected), "{expected}: {envelope}");
+    }
+}
