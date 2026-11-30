@@ -499,12 +499,13 @@ fn is_plain_code(code: &str) -> bool {
 
 /// The values a web-auth request's URLs carry that a refusal's code must
 /// not repeat, each as its ASCII letters and digits alone, lowercased: every
-/// percent-decoded path segment and query value holding 8 or more of them,
-/// every run of 8 or more letters and digits in one, as the groups of a
-/// UUID, and the login id npm's `doneUrl` names in `authId`, whatever its
-/// length. A part of lowercase letters alone, such as `registry`, names a
-/// place rather than a secret. A URL that isn't absolute is split on `/`,
-/// `?`, `&` and `=` into its parts.
+/// percent-decoded path segment, query value and fragment part holding 8 or
+/// more of them, every run of 8 or more letters and digits in one, as the
+/// groups of a UUID, and the login id npm's `doneUrl` names in `authId`,
+/// whatever its length. A part whose letters and digits are lowercase
+/// letters alone, such as `registry` or `cli-approvals`, names a place
+/// rather than a secret. A fragment, and a URL that isn't absolute, is
+/// split on `/`, `?`, `&` and `=` into its parts.
 #[derive(Default)]
 struct RequestSecrets(Vec<String>);
 
@@ -529,19 +530,13 @@ fn request_secrets<'a>(urls: impl IntoIterator<Item = &'a str>) -> RequestSecret
                     }
                     secrets.add(&value);
                 }
-            }
-            Err(_) => {
-                let mut parts = url.split(['/', '?', '&', '=']).map(percent_decoded);
-                while let Some(part) = parts.next() {
-                    if part.eq_ignore_ascii_case("authId") {
-                        let Some(id) = parts.next() else {
-                            break;
-                        };
-                        secrets.add_login_id(&id);
-                    }
-                    secrets.add(&part);
+                // A page reads its fragment as its own query or path.
+                if let Some(fragment) = url.fragment() {
+                    secrets.add_parts(fragment);
+                    secrets.add(&percent_decoded(fragment));
                 }
             }
+            Err(_) => secrets.add_parts(url),
         }
     }
     secrets
@@ -562,10 +557,30 @@ fn letters_and_digits(text: &str) -> String {
 }
 
 impl RequestSecrets {
-    /// Adds `part` of a URL, unless it's lowercase letters alone.
+    /// Adds `part` of a URL, unless its letters and digits are lowercase
+    /// letters alone.
     fn add(&mut self, part: &str) {
-        if !part.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        if !part
+            .bytes()
+            .filter(u8::is_ascii_alphanumeric)
+            .all(|byte| byte.is_ascii_lowercase())
+        {
             self.add_with(part, SHORTEST_URL_SECRET);
+        }
+    }
+
+    /// Adds the parts of `text` split on `/`, `?`, `&` and `=`, each
+    /// percent-decoded, and the login id an `authId` part names.
+    fn add_parts(&mut self, text: &str) {
+        let mut parts = text.split(['/', '?', '&', '=']).map(percent_decoded);
+        while let Some(part) = parts.next() {
+            if part.eq_ignore_ascii_case("authId") {
+                let Some(id) = parts.next() else {
+                    break;
+                };
+                self.add_login_id(&id);
+            }
+            self.add(&part);
         }
     }
 
@@ -1017,6 +1032,42 @@ mod tests {
             error.to_string(),
             "HTTP 403: browser approval failed: the registry refused it with code ARTIFACTORY_REGISTRY_OFFLINE (HTTP 403)"
         );
+    }
+
+    #[tokio::test]
+    async fn a_poll_refusal_whose_code_repeats_a_fragment_value_of_the_login_url_shows_only_its_status()
+     {
+        for (login_url, code) in [
+            (
+                "https://login.example.test/approve#token=ABC123XYZ",
+                "DENIED_ABC123XYZ",
+            ),
+            (
+                "https://login.example.test/approve#/session/ABC123XYZ",
+                "DENIED_ABC123XYZ",
+            ),
+            ("https://login.example.test/approve#ABC123XYZ", "ABC123XYZ"),
+        ] {
+            let error = poll_after_login_refused_with_code(login_url, "/-/v1/done", "", code).await;
+
+            assert_eq!(error.to_string(), REFUSED_WITHOUT_CODE, "{login_url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poll_refusal_shows_a_code_that_names_a_hyphenated_lowercase_word_of_its_path() {
+        for code in ["CLI_APPROVALS_DISABLED", "CLI_APPROVAL_SESSION_EXPIRED"] {
+            let error =
+                poll_refused_with_code("/api/auth/cli-approvals/request-1/pl-5f1d0c9a", "", code)
+                    .await;
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "HTTP 403: browser approval failed: the registry refused it with code {code} (HTTP 403)"
+                )
+            );
+        }
     }
 
     #[tokio::test]
