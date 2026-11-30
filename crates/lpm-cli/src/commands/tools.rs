@@ -604,7 +604,7 @@ fn execute_package_script(
             stdout: output.stdout,
             stderr: output.stderr,
         },
-        error: None,
+        ..Default::default()
     })
 }
 
@@ -923,11 +923,8 @@ async fn member_tool_workspace(
         Some(Ok(plugins)) => Some(plugins),
         Some(Err(prewarm_err)) => {
             let elapsed = std::time::Duration::from_millis(0);
-            let failed_members = synthesize_prewarm_failure_members(
-                &ws_graph,
-                &target_set,
-                &prewarm_err.to_string(),
-            );
+            let failed_members =
+                synthesize_prewarm_failure_members(&ws_graph, &target_set, &prewarm_err);
             let total = failed_members.len();
             let succeeded = 0;
             let failed = total;
@@ -965,11 +962,11 @@ async fn member_tool_workspace(
                 RunnerTool::Test => detect_test_runner_from_package(&member.package),
                 RunnerTool::Bench => detect_bench_runner_from_package(&member.package),
             }
-            .map_err(|error| error.to_string());
+            .map_err(PreparationFailure::from);
             let runtime_hint = if target_set.contains(&index) && runner.is_ok() {
                 prepare_runner_runtime(&member.path, &workspace.root, &root_hint, json_output)
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_err(PreparationFailure::from)
             } else {
                 Ok(lpm_runner::bin_path::ManagedRuntimeHint::Absent)
             };
@@ -1054,31 +1051,61 @@ async fn prepare_member_plugins(
     targets: &HashSet<usize>,
     plugin: &str,
     quiet: bool,
-) -> Result<Vec<Result<PathBuf, String>>, LpmError> {
+) -> Result<Vec<Option<PreparedPlugin>>, LpmError> {
     let root_version = read_tool_version(root, plugin)?;
     let mut resolved = HashMap::new();
     let mut members = Vec::with_capacity(graph.len());
     for (index, member) in graph.members.iter().enumerate() {
         if !targets.contains(&index) {
-            members.push(Err("member was not selected".into()));
+            members.push(None);
             continue;
         }
         let version = match read_tool_version(&member.path, plugin) {
             Ok(version) => version.or_else(|| root_version.clone()),
             Err(error) => {
-                members.push(Err(error.to_string()));
+                members.push(Some(Err(error.into())));
                 continue;
             }
         };
         if !resolved.contains_key(&version) {
             let result = lpm_plugin::ensure_plugin(plugin, version.as_deref(), quiet)
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(PreparationFailure::from);
             resolved.insert(version.clone(), result);
         }
-        members.push(resolved[&version].clone());
+        members.push(Some(resolved[&version].clone()));
     }
     Ok(members)
+}
+
+/// A selected member's managed tool, or why it couldn't be prepared.
+type PreparedPlugin = Result<PathBuf, PreparationFailure>;
+
+/// Why LPM couldn't prepare a member's tool, kept as the error's text and
+/// code so one failure can be reported for every member that shares it.
+#[derive(Clone, Debug)]
+struct PreparationFailure {
+    message: String,
+    code: &'static str,
+}
+
+impl From<LpmError> for PreparationFailure {
+    fn from(error: LpmError) -> Self {
+        Self {
+            code: error.error_code(),
+            message: error.to_string(),
+        }
+    }
+}
+
+impl PreparationFailure {
+    fn into_outcome(self) -> ToolOutcome {
+        ToolOutcome {
+            error: Some(self.message),
+            error_code: Some(self.code),
+            ..Default::default()
+        }
+    }
 }
 
 /// Build per-member failure entries for the case where the root plugin
@@ -1090,7 +1117,7 @@ async fn prepare_member_plugins(
 fn synthesize_prewarm_failure_members(
     ws_graph: &lpm_task::graph::WorkspaceGraph,
     target_set: &std::collections::HashSet<usize>,
-    error_msg: &str,
+    error: &LpmError,
 ) -> Vec<MemberResult> {
     let mut indices: Vec<usize> = target_set.iter().copied().collect();
     indices.sort_unstable();
@@ -1102,7 +1129,8 @@ fn synthesize_prewarm_failure_members(
             exit_code: None,
             duration_ms: 0,
             captured: Captured::default(),
-            error: Some(format!("plugin prewarm failed: {error_msg}")),
+            error: Some(format!("plugin prewarm failed: {error}")),
+            error_code: Some(error.error_code()),
         })
         .collect()
 }
@@ -1111,8 +1139,8 @@ fn synthesize_prewarm_failure_members(
 struct RunnerTask {
     stage: lpm_env::EnvStage,
     boundary: Arc<PathBuf>,
-    runner: Result<DetectedRunner, String>,
-    runtime_hint: Result<lpm_runner::bin_path::ManagedRuntimeHint, String>,
+    runner: Result<DetectedRunner, PreparationFailure>,
+    runtime_hint: Result<lpm_runner::bin_path::ManagedRuntimeHint, PreparationFailure>,
     signals: Arc<lpm_runner::execution::ExecutionSignals>,
 }
 
@@ -1124,7 +1152,7 @@ async fn run_selected_members(
     args: Arc<[String]>,
     check: bool,
     stdio: StdioMode,
-    prepared_plugins: &Option<Vec<Result<PathBuf, String>>>,
+    prepared_plugins: &Option<Vec<Option<PreparedPlugin>>>,
     runner_tasks: Option<&[RunnerTask]>,
     workspace_concurrency: usize,
     signals: Arc<lpm_runner::execution::ExecutionSignals>,
@@ -1181,7 +1209,7 @@ async fn run_indexed_member(
     args: Arc<[String]>,
     check: bool,
     stdio: StdioMode,
-    prepared_plugins: &Option<Vec<Result<PathBuf, String>>>,
+    prepared_plugins: &Option<Vec<Option<PreparedPlugin>>>,
     runner_task: Option<RunnerTask>,
     signals: Arc<lpm_runner::execution::ExecutionSignals>,
 ) -> (usize, MemberResult) {
@@ -1196,7 +1224,8 @@ async fn run_indexed_member(
         prepared_plugins
             .as_ref()
             .and_then(|members| members.get(index))
-            .cloned(),
+            .cloned()
+            .flatten(),
         runner_task,
         signals,
     )
@@ -1213,7 +1242,7 @@ async fn run_one_member(
     args: Arc<[String]>,
     check: bool,
     stdio: StdioMode,
-    prepared_plugin: Option<Result<PathBuf, String>>,
+    prepared_plugin: Option<PreparedPlugin>,
     runner_task: Option<RunnerTask>,
     signals: Arc<lpm_runner::execution::ExecutionSignals>,
 ) -> MemberResult {
@@ -1229,7 +1258,9 @@ async fn run_one_member(
 
     let outcome_result = match tool {
         MemberTool::Lint | MemberTool::Fmt => {
-            match prepared_plugin.unwrap_or_else(|| Err("tool was not prepared".into())) {
+            match prepared_plugin
+                .unwrap_or_else(|| Err(LpmError::Internal("tool was not prepared".into()).into()))
+            {
                 Ok(bin) => {
                     let tool_args = if tool == MemberTool::Fmt {
                         build_biome_args(&args, check)
@@ -1238,23 +1269,13 @@ async fn run_one_member(
                     };
                     run_tool_binary(&bin, &tool_args, member_dir, stdio, signals).await
                 }
-                // Already the preparing error's own text, code prefix included.
-                Err(error) => Ok(ToolOutcome {
-                    error: Some(error),
-                    ..Default::default()
-                }),
+                Err(failure) => Ok(failure.into_outcome()),
             }
         }
         MemberTool::Runner(_) => Ok(run_runner_member(member_dir, args, stdio, runner_task).await),
     };
 
-    let outcome = match outcome_result {
-        Ok(outcome) => outcome,
-        Err(error) => ToolOutcome {
-            error: Some(error.to_string()),
-            ..Default::default()
-        },
-    };
+    let outcome = outcome_result.unwrap_or_else(|error| ToolOutcome::failed(&error));
     let success = outcome.success();
     let exit_code = outcome.exit_code;
     let error = outcome.error.clone();
@@ -1277,10 +1298,9 @@ async fn run_runner_member(
     runner_task: Option<RunnerTask>,
 ) -> ToolOutcome {
     let Some(task) = runner_task else {
-        return ToolOutcome {
-            error: Some("runner metadata was not prepared for workspace member".into()),
-            ..Default::default()
-        };
+        return ToolOutcome::failed(&LpmError::Internal(
+            "runner metadata was not prepared for workspace member".into(),
+        ));
     };
     let member_dir = member_dir.to_path_buf();
     tokio::task::spawn_blocking(move || match (task.runner, task.runtime_hint) {
@@ -1294,15 +1314,13 @@ async fn run_runner_member(
             &task.signals,
             task.stage,
         ),
-        (Err(error), _) | (_, Err(error)) => ToolOutcome {
-            error: Some(error),
-            ..Default::default()
-        },
+        (Err(failure), _) | (_, Err(failure)) => failure.into_outcome(),
     })
     .await
-    .unwrap_or_else(|error| ToolOutcome {
-        error: Some(format!("workspace runner task panicked: {error}")),
-        ..Default::default()
+    .unwrap_or_else(|error| {
+        ToolOutcome::failed(&LpmError::Internal(format!(
+            "workspace runner task panicked: {error}"
+        )))
     })
 }
 
@@ -2131,8 +2149,11 @@ mod tests {
         };
         let target_set: HashSet<usize> = HashSet::from([0, 2]);
 
-        let results =
-            synthesize_prewarm_failure_members(&graph, &target_set, "plugin oxlint not found");
+        let results = synthesize_prewarm_failure_members(
+            &graph,
+            &target_set,
+            &LpmError::Plugin("plugin oxlint not found".into()),
+        );
 
         assert_eq!(results.len(), 2, "one entry per targeted member");
         let names: Vec<&str> = results.iter().map(|r| r.name.as_str()).collect();
@@ -2149,6 +2170,7 @@ mod tests {
                 err.contains("plugin prewarm failed") && err.contains("plugin oxlint not found"),
                 "error must carry both the wrapper and the original message, got: {err}"
             );
+            assert_eq!(r.error_code, Some("plugin"));
         }
     }
 
@@ -2183,7 +2205,8 @@ mod tests {
         };
         let target_set: HashSet<usize> = HashSet::from([0]); // only pkg-a
 
-        let results = synthesize_prewarm_failure_members(&graph, &target_set, "x");
+        let results =
+            synthesize_prewarm_failure_members(&graph, &target_set, &LpmError::Plugin("x".into()));
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "pkg-a");
     }

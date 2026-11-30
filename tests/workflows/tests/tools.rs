@@ -2480,6 +2480,7 @@ fn test_workspace_json_emits_valid_envelope_per_member() {
             err.contains("no test runner found"),
             "error must reference the missing-runner cause, got: {err}"
         );
+        assert_eq!(member["error_code"], "not_found", "{member}");
     }
 }
 
@@ -2522,6 +2523,7 @@ fn bench_workspace_json_emits_valid_envelope_per_member() {
             err.contains("no benchmark runner found"),
             "error must reference the missing-runner cause, got: {err}"
         );
+        assert_eq!(member["error_code"], "not_found", "{member}");
     }
 }
 
@@ -3250,6 +3252,48 @@ fn lint_workspace_inherits_root_pin_and_keeps_member_overrides_from_any_cwd() {
                 "wrong pin for {member}"
             );
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lint_workspace_json_gives_a_member_whose_tool_cannot_be_prepared_its_error_code() {
+    let project = TempProject::from_fixture("workspace-monorepo");
+    seed_workspace_tool_pin(&project, "oxlint", "1.0.0");
+    project.write_file("packages/core/lpm.json", "{ not json");
+    seed_fake_plugin(&project, "oxlint", "1.0.0", ".lint-ok");
+
+    let output = lpm(&project)
+        .args(["--json", "lint", "--all"])
+        .output()
+        .expect("failed to run lpm --json lint --all");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("workspace lint must emit one JSON document");
+    let members = envelope["members"].as_array().expect("members");
+    let core = members
+        .iter()
+        .find(|member| member["name"] == "@test/core")
+        .unwrap_or_else(|| panic!("core must be reported: {envelope:#}"));
+    assert_eq!(core["success"], false);
+    assert!(core["exit_code"].is_null());
+    assert_eq!(core["error_code"], "plugin", "{envelope:#}");
+    assert!(
+        core["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("lpm.json")),
+        "{envelope:#}"
+    );
+    for member in members
+        .iter()
+        .filter(|member| member["name"] != "@test/core")
+    {
+        assert_eq!(member["success"], true, "{envelope:#}");
+        assert!(
+            member.get("error_code").is_none(),
+            "a member that ran must not carry an error code: {envelope:#}"
+        );
     }
 }
 
