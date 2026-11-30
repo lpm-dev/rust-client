@@ -1511,6 +1511,65 @@ async fn stage_list_reports_each_npm_refusal_under_the_code_its_status_means() {
 }
 
 #[tokio::test]
+async fn stage_approve_leaves_a_reflected_bearer_and_otp_out_of_its_output() {
+    let otp = "246813";
+    for json in [true, false] {
+        let mock = MockRegistry::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/-/stage/{STAGE_ID}/approve")))
+            .and(header("npm-otp", otp))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "echo": {
+                    "authorization": format!("Bearer {NPM_TOKEN}"),
+                    "npm-otp": otp,
+                },
+            })))
+            .mount(mock.server())
+            .await;
+        let project = TempProject::empty(r#"{"name":"stage-approve-echo","version":"1.0.0"}"#);
+
+        let mut command = lpm(&project);
+        command.env("NPM_TOKEN", NPM_TOKEN);
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args([
+                "stage",
+                "approve",
+                STAGE_ID,
+                "--otp",
+                otp,
+                "--npm-registry",
+                &mock.url(),
+            ])
+            .output()
+            .expect("failed to run lpm stage approve");
+
+        assert!(output.status.success(), "json={json}: {output:?}");
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !shown.contains(NPM_TOKEN),
+            "json={json}: bearer leaked:\n{shown}"
+        );
+        assert!(!shown.contains(otp), "json={json}: OTP leaked:\n{shown}");
+        if json {
+            let envelope = parse_json(&output.stdout);
+            assert_eq!(envelope["data"]["ok"], true, "{envelope:#}");
+            assert_eq!(
+                envelope["data"]["echo"]["npm-otp"], "<redacted>",
+                "{envelope:#}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn stage_publish_reports_a_version_npm_has_as_version_exists_and_a_downgrade_as_publish() {
     for (versions, code, text) in [
         (

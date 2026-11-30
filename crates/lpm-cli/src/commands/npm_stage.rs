@@ -420,8 +420,9 @@ async fn stage_publish_impl(
 
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response_json_or_empty(response, "npm stage publish").await?;
+    let mut body = response_json_or_empty(response, "npm stage publish").await?;
     if status.is_success() {
+        crate::outbound_http::redact_secrets_in_json(&mut body, &[token]);
         let stage_id = body
             .get("stageId")
             .or_else(|| body.get("stage_id"))
@@ -483,7 +484,7 @@ pub(crate) async fn list_staged_packages(
 
         let status = response.status();
         let headers = response.headers().clone();
-        let body = response_json_or_empty(response, "npm stage list").await?;
+        let mut body = response_json_or_empty(response, "npm stage list").await?;
         if !status.is_success() {
             return Err(stage_error(
                 "npm stage list",
@@ -493,6 +494,7 @@ pub(crate) async fn list_staged_packages(
                 &[token],
             ));
         }
+        crate::outbound_http::redact_secrets_in_json(&mut body, &[token]);
 
         let page_items = body
             .get("items")
@@ -749,8 +751,9 @@ async fn stage_json_get(
 
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response_json_or_empty(response, action).await?;
+    let mut body = response_json_or_empty(response, action).await?;
     if status.is_success() {
+        crate::outbound_http::redact_secrets_in_json(&mut body, &[token]);
         return Ok(body);
     }
 
@@ -816,7 +819,9 @@ async fn stage_otp_mutation(
     let headers = response.headers().clone();
 
     if status.is_success() {
-        return response_json_or_empty(response, action).await;
+        let mut body = response_json_or_empty(response, action).await?;
+        crate::outbound_http::redact_secrets_in_json(&mut body, &[token, otp.unwrap_or("")]);
+        return Ok(body);
     }
 
     if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -943,8 +948,9 @@ async fn stage_mutation_response(
     }
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response_json_or_empty(response, action).await?;
+    let mut body = response_json_or_empty(response, action).await?;
     if status.is_success() {
+        crate::outbound_http::redact_secrets_in_json(&mut body, secrets);
         return Ok(body);
     }
 
@@ -1901,6 +1907,162 @@ mod tests {
             assert!(!error.contains(secret), "{body}: {error}");
             assert!(error.contains("was invalid"), "{body}: {error}");
         }
+    }
+
+    /// A reply that echoes what the request carried, as a debugging proxy
+    /// may.
+    fn reflecting_reply(token: &str, otps: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "ok": true,
+            "echo": {
+                "authorization": format!("Bearer {token}"),
+                "npm-otp": otps,
+                "url": format!("https://proxy.example/debug?otp={}", otps.join(",")),
+            },
+            format!("seen {token}"): [format!("token={}", urlencoding::encode(token))],
+        })
+    }
+
+    fn assert_reply_leaves_out(reply: &serde_json::Value, secrets: &[&str]) {
+        let rendered = reply.to_string();
+        for secret in secrets {
+            assert!(!rendered.contains(secret), "{secret} leaked: {rendered}");
+        }
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert_eq!(reply["ok"], true, "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn stage_mutation_reply_leaves_out_the_bearer_and_otp_it_reflects() {
+        let server = MockServer::start().await;
+        let token = "npm-stage-reply-token";
+        let otp = "246810";
+        Mock::given(method("POST"))
+            .and(path("/-/stage/stage-id/approve"))
+            .and(header("npm-otp", otp))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reflecting_reply(token, &[otp])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let reply = stage_otp_mutation(
+            &lpm_registry::RegistryClient::new(),
+            token,
+            &server.uri(),
+            "-/stage/stage-id/approve",
+            Method::POST,
+            StageMutation::APPROVE,
+            Some(otp),
+            true,
+            false,
+            NpmStageRuntime::production(),
+        )
+        .await
+        .expect("a 200 approves the stage");
+
+        assert_reply_leaves_out(&reply, &[token, otp]);
+    }
+
+    #[tokio::test]
+    async fn stage_mutation_retry_reply_leaves_out_the_bearer_and_both_otps_it_reflects() {
+        let server = MockServer::start().await;
+        let token = "npm-stage-retry-token";
+        let first_otp = "135791";
+        let web_proof = "web-auth-proof-reflected-777";
+        Mock::given(method("POST"))
+            .and(path("/-/stage/stage-id/approve"))
+            .and(header("npm-otp", web_proof))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(reflecting_reply(token, &[first_otp, web_proof])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/-/stage/stage-id/approve"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "authUrl": format!("{}/auth/start", server.uri()),
+                "doneUrl": format!("{}/auth/done", server.uri()),
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/auth/done"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "token": web_proof,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let reply = stage_otp_mutation(
+            &lpm_registry::RegistryClient::new(),
+            token,
+            &server.uri(),
+            "-/stage/stage-id/approve",
+            Method::POST,
+            StageMutation::APPROVE,
+            Some(first_otp),
+            false,
+            false,
+            NpmStageRuntime::test(),
+        )
+        .await
+        .expect("the retried approval succeeds");
+
+        assert_reply_leaves_out(&reply, &[token, first_otp, web_proof]);
+    }
+
+    #[tokio::test]
+    async fn stage_publish_and_view_replies_leave_out_the_bearer_they_reflect() {
+        let server = MockServer::start().await;
+        let token = "npm-stage-view-token";
+        let mut published = reflecting_reply(token, &[]);
+        published["stageId"] = serde_json::json!("stage-id");
+        Mock::given(method("POST"))
+            .and(path("/-/stage/package/plain-pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(published))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/-/stage/123e4567-e89b-12d3-a456-426614174000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reflecting_reply(token, &[])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tarball = std::sync::Arc::new(b"fake-tarball".to_vec());
+        let hashes = crate::commands::publish_common::compute_hashes(&tarball);
+
+        let staged = stage_publish(
+            &lpm_registry::RegistryClient::new(),
+            token,
+            "plain-pkg",
+            "1.0.0",
+            &serde_json::json!({ "name": "plain-pkg", "version": "1.0.0" }),
+            &tarball,
+            &hashes,
+            None,
+            "public",
+            "latest",
+            &server.uri(),
+        )
+        .await
+        .expect("the stage publish succeeds");
+        let viewed = view_staged_package(
+            &lpm_registry::RegistryClient::new(),
+            token,
+            &server.uri(),
+            &StageId::parse("123e4567-e89b-12d3-a456-426614174000").unwrap(),
+        )
+        .await
+        .expect("the stage view succeeds");
+
+        assert_eq!(staged.stage_id, "stage-id");
+        assert_reply_leaves_out(&staged.data, &[token]);
+        assert_reply_leaves_out(&viewed, &[token]);
     }
 
     #[tokio::test]

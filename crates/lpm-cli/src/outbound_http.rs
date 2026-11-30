@@ -6,9 +6,8 @@ use lpm_common::LpmError;
 use std::borrow::Cow;
 
 /// The most of a server's answer a message looks at. A message shows at
-/// most [`SERVER_TEXT_MAX_CHARS`] of it, so the rest is never needed.
+/// most 600 characters of it, so the rest is never needed.
 const SERVER_TEXT_SCANNED_BYTES: usize = 64 * 1024;
-const SERVER_TEXT_MAX_CHARS: usize = 600;
 
 /// A request that got no answer, as the error a command reports. A client
 /// LPM couldn't prepare, such as one whose `.npmrc` certificate doesn't
@@ -77,55 +76,135 @@ pub(crate) fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> u64 {
 }
 
 /// What a server said about a request, fit for an error message: without
-/// the credentials the request carried (`secrets`), as sent or as a server
-/// may quote them back (percent-encoded or JSON-escaped), without any URL's
-/// userinfo or query, and on one terminal row of at most 600 characters.
+/// the credentials the request carried (`secrets`) in any form
+/// [`SecretForms`] knows, without any URL's userinfo or query, and on one
+/// terminal row of at most 600 characters. The order is
+/// [`lpm_registry::registry_text_without_secrets`]'s, the one that can't
+/// leave part of a secret behind.
 pub(crate) fn server_text(raw: &str, secrets: &[&str]) -> String {
-    let scanned = scanned_prefix(raw);
-    let redacted = redact_secret_forms(scanned, secrets);
-    let redacted = lpm_http::redact_urls_in_text(&redacted);
-    let shown = lpm_common::sanitize_server_text(&redacted, SERVER_TEXT_MAX_CHARS);
-    // Sanitizing drops control characters, which can join a secret a
-    // server split with them.
-    redact_secret_forms(&shown, secrets).into_owned()
+    let forms = SecretForms::new(secrets);
+    let forms: Vec<&str> = forms.0.iter().map(String::as_str).collect();
+    lpm_registry::registry_text_without_secrets(scanned_prefix(raw), &forms)
 }
 
 /// The start of `raw` a message can show. A longer answer is cut where
-/// whitespace starts, never inside a token, so a secret that runs past the
-/// cut can't be left half there for the redaction to miss.
+/// whitespace starts, never inside a token, and one with no whitespace
+/// before the cut is dropped whole: what's left of a secret that runs past
+/// the cut is no longer one the redaction can find.
 fn scanned_prefix(raw: &str) -> &str {
     if raw.len() <= SERVER_TEXT_SCANNED_BYTES {
         return raw;
     }
     let cut = &raw[..raw.floor_char_boundary(SERVER_TEXT_SCANNED_BYTES)];
-    cut.rfind(char::is_whitespace)
-        .map_or(cut, |end| &cut[..end])
+    cut.rfind(char::is_whitespace).map_or("", |end| &cut[..end])
 }
 
-fn redact_secret_forms<'a>(text: &'a str, secrets: &[&str]) -> Cow<'a, str> {
-    let mut redacted = Cow::Borrowed(text);
-    for secret in secrets.iter().copied().filter(|secret| !secret.is_empty()) {
-        redacted = redact_owned(redacted, secret);
-        let percent_encoded = urlencoding::encode(secret);
-        if percent_encoded != secret {
-            redacted = redact_owned(redacted, &percent_encoded);
-        }
-        if secret
-            .bytes()
-            .any(|byte| byte == b'"' || byte == b'\\' || byte < 0x20)
-            && let Ok(quoted) = serde_json::to_string(secret)
-        {
-            redacted = redact_owned(redacted, &quoted[1..quoted.len() - 1]);
-        }
+/// `value`, a successful answer LPM shows as data, with the request's
+/// credentials (`secrets`) taken out of every string and key in it, in any
+/// form [`SecretForms`] knows.
+pub(crate) fn redact_secrets_in_json(value: &mut serde_json::Value, secrets: &[&str]) {
+    let forms = SecretForms::new(secrets);
+    if !forms.is_empty() {
+        forms.redact_json(value);
     }
-    redacted
 }
 
-fn redact_owned<'a>(text: Cow<'a, str>, secret: &str) -> Cow<'a, str> {
-    match lpm_common::redact_exact_secret(&text, secret) {
-        Cow::Borrowed(_) => text,
-        Cow::Owned(redacted) => Cow::Owned(redacted),
+/// The ways a server may quote a request's credentials back: as sent;
+/// percent-encoded with upper- or lowercase hex, a space as `%20` or `+`;
+/// and JSON-escaped, a `/` as is or as `\/`.
+struct SecretForms(Vec<String>);
+
+impl SecretForms {
+    fn new(secrets: &[&str]) -> Self {
+        let mut forms: Vec<String> = Vec::with_capacity(secrets.len() * 4);
+        let mut add = |form: String| {
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        };
+        for &secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+            add(secret.to_owned());
+            let upper = urlencoding::encode(secret);
+            if upper != secret {
+                let lower = lowercase_percent_hex(&upper);
+                for encoded in [upper.into_owned(), lower] {
+                    if encoded.contains("%20") {
+                        add(encoded.replace("%20", "+"));
+                    }
+                    add(encoded);
+                }
+            }
+            if let Ok(quoted) = serde_json::to_string(secret) {
+                let escaped = &quoted[1..quoted.len() - 1];
+                if escaped.contains('/') {
+                    add(escaped.replace('/', "\\/"));
+                }
+                add(escaped.to_owned());
+            }
+        }
+        Self(forms)
     }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut redacted = Cow::Borrowed(text);
+        for form in &self.0 {
+            if let Cow::Owned(replaced) = lpm_common::redact_exact_secret(&redacted, form) {
+                redacted = Cow::Owned(replaced);
+            }
+        }
+        redacted
+    }
+
+    fn redact_json(&self, value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => {
+                if let Cow::Owned(redacted) = self.redact(text) {
+                    *text = redacted;
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    self.redact_json(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if map
+                    .keys()
+                    .any(|key| matches!(self.redact(key), Cow::Owned(_)))
+                {
+                    *map = std::mem::take(map)
+                        .into_iter()
+                        .map(|(key, value)| (self.redact(&key).into_owned(), value))
+                        .collect();
+                }
+                for item in map.values_mut() {
+                    self.redact_json(item);
+                }
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            }
+        }
+    }
+}
+
+/// `encoded` with each `%XX` escape's hex digits in lowercase.
+fn lowercase_percent_hex(encoded: &str) -> String {
+    let mut lower = String::with_capacity(encoded.len());
+    let mut digits_left = 0_u8;
+    for ch in encoded.chars() {
+        if digits_left > 0 {
+            lower.push(ch.to_ascii_lowercase());
+            digits_left -= 1;
+        } else {
+            digits_left = if ch == '%' { 2 } else { 0 };
+            lower.push(ch);
+        }
+    }
+    lower
 }
 
 #[cfg(test)]
@@ -168,14 +247,82 @@ mod tests {
 
         assert!(!shown.contains('\n'), "{shown}");
         assert!(!shown.contains('\u{1b}'), "{shown}");
-        assert!(shown.chars().count() <= SERVER_TEXT_MAX_CHARS, "{shown}");
+        assert!(shown.chars().count() <= 600, "{shown}");
     }
 
     #[test]
-    fn server_text_redacts_a_secret_a_control_character_split() {
-        let shown = server_text("token npm_se\u{7}cret here", &["npm_secret"]);
+    fn server_text_leaves_out_a_secret_quoted_back_with_lowercase_hex_plus_for_space_or_escaped_slashes()
+     {
+        let secret = "tok/en with:space";
+        let upper = urlencoding::encode(secret).into_owned();
+        let lower = upper
+            .split('%')
+            .enumerate()
+            .map(|(index, part)| {
+                if index == 0 {
+                    part.to_owned()
+                } else {
+                    let (hex, rest) = part.split_at(2);
+                    format!("%{}{rest}", hex.to_ascii_lowercase())
+                }
+            })
+            .collect::<String>();
+        let plus = upper.replace("%20", "+");
+        let lower_plus = lower.replace("%20", "+");
+        let escaped_slash = secret.replace('/', "\\/");
+
+        for quoted in [lower, plus, lower_plus, escaped_slash] {
+            let shown = server_text(&format!("echo {quoted} end"), &[secret]);
+
+            assert_eq!(shown, "echo <redacted> end", "{quoted}");
+        }
+    }
+
+    #[test]
+    fn server_text_redacts_a_secret_split_by_a_zero_width_space() {
+        let shown = server_text("token npm_se\u{200b}cret here", &["npm_secret"]);
+
+        assert_eq!(shown, "token <redacted> here");
+    }
+
+    #[test]
+    fn server_text_never_shows_part_of_a_secret_an_escape_sequence_split_where_the_message_is_cut()
+    {
+        let secret = "npm_0123456789abcdef";
+        let (head, tail) = secret.split_at(9);
+        // 118 words put the secret at character 590, inside the 600 shown.
+        let padding = "word ".repeat(118);
+
+        let shown = server_text(&format!("{padding}{head}\u{1b}[31m{tail} end"), &[secret]);
+
+        assert!(!shown.contains("npm_0"), "{shown}");
+    }
+
+    #[test]
+    fn server_text_leaves_out_a_bearer_in_a_url_path_and_the_query_after_it() {
+        let shown = server_text(
+            "see https://proxy.example/debug/npm_secret?sig=abc123 now",
+            &["npm_secret"],
+        );
 
         assert!(!shown.contains("npm_secret"), "{shown}");
+        assert!(!shown.contains("abc123"), "{shown}");
+        assert!(shown.contains("https://proxy.example/debug/"), "{shown}");
+    }
+
+    #[test]
+    fn server_text_drops_a_token_the_scan_limit_cuts_when_no_whitespace_comes_before_it() {
+        let secret = "npm_0123456789abcdef";
+        let reset = "\u{1b}[0m";
+        let padding = reset.repeat((SERVER_TEXT_SCANNED_BYTES - 6) / reset.len());
+        let padding = format!(
+            "{padding}{}",
+            "x".repeat(SERVER_TEXT_SCANNED_BYTES - 6 - padding.len())
+        );
+
+        let shown = server_text(&format!("{padding}{secret} trailing"), &[secret]);
+
+        assert!(!shown.contains("npm_01"), "{shown}");
     }
 
     #[test]
