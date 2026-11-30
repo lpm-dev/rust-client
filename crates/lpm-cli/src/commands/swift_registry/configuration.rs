@@ -41,66 +41,68 @@ fn validate_string(path: &Path, value: &Value, key: &str, location: &str) -> Res
     Ok(())
 }
 
-/// How an error names the `authentication` entry at `index`, in file
-/// order: by its key when the key is a bare host, as SwiftPM keys these
-/// entries, and otherwise by its position, since a key that isn't one can
-/// be a pasted token or a URL with a credential in its userinfo, path or
-/// query.
-fn authentication_location(index: usize, authority: &str) -> String {
-    if is_bare_host(authority) {
-        format!("authentication.{authority}")
-    } else {
-        format!("authentication[{index}]")
+/// How an error names an `authentication` entry: by its key when that is
+/// the Swift registry LPM configures, `host` with or without a port, as LPM
+/// writes that key itself, and otherwise by its position in the file, since
+/// any other key can be a pasted token or a URL with a credential in it,
+/// however much it looks like a host.
+enum AuthenticationEntry<'a> {
+    Keyed(&'a str),
+    /// The entry's 0-based index in file order.
+    Position(usize),
+}
+
+impl<'a> AuthenticationEntry<'a> {
+    fn new(index: usize, authority: &'a str, host: &str) -> Self {
+        let is_lpm_registry = !host.is_empty()
+            && authority
+                .strip_prefix(host)
+                .is_some_and(|port| port.is_empty() || port.strip_prefix(':').is_some_and(is_port));
+        if is_lpm_registry {
+            Self::Keyed(authority)
+        } else {
+            Self::Position(index)
+        }
+    }
+
+    fn entry(&self) -> String {
+        match self {
+            Self::Keyed(authority) => format!("authentication.{authority}"),
+            Self::Position(index) => {
+                format!("the {} `authentication` entry", ordinal(index + 1))
+            }
+        }
+    }
+
+    fn field(&self, key: &str) -> String {
+        match self {
+            Self::Keyed(authority) => format!("authentication.{authority}.{key}"),
+            Self::Position(index) => {
+                format!(
+                    "`{key}` in the {} `authentication` entry",
+                    ordinal(index + 1)
+                )
+            }
+        }
     }
 }
 
-/// Whether `authority` is a host with an optional port: an IP address,
-/// `localhost`, or a domain name. A pasted token reads as none of these.
-fn is_bare_host(authority: &str) -> bool {
-    if authority.parse::<std::net::IpAddr>().is_ok() {
-        return true;
-    }
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        return bracketed.split_once(']').is_some_and(|(address, rest)| {
-            address.parse::<std::net::Ipv6Addr>().is_ok()
-                && (rest.is_empty() || rest.strip_prefix(':').is_some_and(is_port))
-        });
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
+/// `position` as an English ordinal, such as 1st, 2nd, 3rd, 11th or 21st.
+fn ordinal(position: usize) -> String {
+    let suffix = match (position % 10, position % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
     };
-    port.is_none_or(is_port)
-        && (host == "localhost"
-            || host.parse::<std::net::Ipv4Addr>().is_ok()
-            || is_domain_name(host))
+    format!("{position}{suffix}")
 }
 
 fn is_port(port: &str) -> bool {
     (1..=5).contains(&port.len())
         && port.bytes().all(|byte| byte.is_ascii_digit())
         && port.parse::<u16>().is_ok()
-}
-
-/// Whether `host` is a domain name of at least two labels, each of
-/// letters, digits and inner hyphens, under a top-level label that is
-/// alphabetic or an IDN label, as a top-level domain is.
-fn is_domain_name(host: &str) -> bool {
-    let is_label = |label: &str| {
-        (1..=63).contains(&label.len())
-            && label
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-    };
-    let Some((_, top_level)) = host.rsplit_once('.') else {
-        return false;
-    };
-    host.len() <= 253
-        && host.split('.').all(is_label)
-        && (top_level.bytes().all(|byte| byte.is_ascii_alphabetic())
-            || top_level.starts_with("xn--"))
 }
 
 fn validate(path: &Path, value: &Value, host: &str) -> Result<(), LpmError> {
@@ -115,12 +117,17 @@ fn validate(path: &Path, value: &Value, host: &str) -> Result<(), LpmError> {
         for (index, (authority, entry)) in
             authentication.as_object().into_iter().flatten().enumerate()
         {
-            let location = authentication_location(index, authority);
+            let name = AuthenticationEntry::new(index, authority, host);
             if !entry.is_object() {
-                return Err(invalid(path, format!("{location} must be an object")));
+                return Err(invalid(path, format!("{} must be an object", name.entry())));
             }
             for key in ["type", "loginAPIPath"] {
-                validate_string(path, entry, key, &location)?;
+                if entry.get(key).is_some_and(|field| !field.is_string()) {
+                    return Err(invalid(
+                        path,
+                        format!("{} must be a string", name.field(key)),
+                    ));
+                }
             }
         }
     }
@@ -575,7 +582,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_malformed_authentication_entry_not_keyed_by_a_bare_host_is_named_by_position() {
+    fn a_malformed_authentication_entry_not_keyed_by_the_lpm_swift_registry_is_named_by_position() {
         let path = Path::new("registries.json");
         for authority in [
             "https://x-access-token:SWIFT-AUTH-SECRET@registry.example.com/?token=SWIFT-QUERY-SECRET",
@@ -584,15 +591,21 @@ mod tests {
             "ghp_SWIFTBARETOKENSECRET",
             "registry.example.com/SWIFT-PATH-SECRET",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJTV0lGVCJ9.SWIFT4SIGNATURE9SECRET",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJMUE0ifQ.SIGNATUREsecretPART",
+            "registry.example.com",
+            "registry.example.com:8443",
+            "127.0.0.1:8080",
+            "lpm.dev.example.com",
+            "lpm.dev:SECRET",
         ] {
             for (entry, expected) in [
                 (
                     serde_json::json!("token"),
-                    "authentication[1] must be an object",
+                    "the 2nd `authentication` entry must be an object",
                 ),
                 (
                     serde_json::json!({"type": 7}),
-                    "authentication[1].type must be a string",
+                    "`type` in the 2nd `authentication` entry must be a string",
                 ),
             ] {
                 let config = serde_json::json!({
@@ -606,7 +619,14 @@ mod tests {
 
                 let message = error.to_string();
                 assert!(message.contains(expected), "{message}");
-                for secret in ["SECRET", "x-access-token", "registry.example.com", "eyJ"] {
+                assert!(!message.contains(authority), "{message}");
+                for secret in [
+                    "SECRET",
+                    "secret",
+                    "x-access-token",
+                    "registry.example",
+                    "eyJ",
+                ] {
                     assert!(!message.contains(secret), "{message}");
                 }
             }
@@ -614,24 +634,58 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_authentication_entry_keyed_by_a_bare_host_is_named_by_its_host() {
+    fn a_malformed_authentication_entry_for_the_lpm_swift_registry_is_named_by_its_key() {
         let path = Path::new("registries.json");
-        for host in [
-            "registry.example.com",
-            "registry.example.com:8443",
-            "localhost",
-            "127.0.0.1:8080",
-            "::1",
-            "[::1]:8443",
-            "xn--bcher-kva.example",
+        for (host, authority) in [
+            ("lpm.dev", "lpm.dev"),
+            ("lpm.dev", "lpm.dev:8443"),
+            ("localhost", "localhost:3000"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("::1", "::1:8443"),
         ] {
-            let config = serde_json::json!({ "authentication": { (host): {"type": 7} } });
+            let config = serde_json::json!({ "authentication": { (authority): {"type": 7} } });
 
-            let error = validate(path, &config, "lpm.dev").unwrap_err();
+            let error = validate(path, &config, host).unwrap_err();
 
             let message = error.to_string();
             assert!(
-                message.contains(&format!("authentication.{host}.type must be a string")),
+                message.contains(&format!("authentication.{authority}.type must be a string")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn authentication_entries_are_counted_in_english_ordinals() {
+        for (index, ordinal) in [
+            (0, "1st"),
+            (1, "2nd"),
+            (2, "3rd"),
+            (3, "4th"),
+            (10, "11th"),
+            (11, "12th"),
+            (12, "13th"),
+            (20, "21st"),
+            (21, "22nd"),
+            (22, "23rd"),
+            (100, "101st"),
+            (110, "111th"),
+            (111, "112th"),
+        ] {
+            let config = serde_json::json!({
+                "authentication": (0..index)
+                    .map(|position| (format!("entry{position}"), serde_json::json!({})))
+                    .chain([("malformed".to_owned(), serde_json::json!(7))])
+                    .collect::<serde_json::Map<_, _>>(),
+            });
+
+            let error = validate(Path::new("registries.json"), &config, "lpm.dev").unwrap_err();
+
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!(
+                    "the {ordinal} `authentication` entry must be an object"
+                )),
                 "{message}"
             );
         }
