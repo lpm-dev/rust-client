@@ -243,6 +243,38 @@ fn setup_ci_rejects_an_unknown_target_bad_env_name_and_bad_registry_while_parsin
 }
 
 #[test]
+fn setup_ci_registry_rejection_leaves_out_the_rejected_url() {
+    let credential_url =
+        "https://lpm-test-user:lpm-test-secret@example.invalid/?token=lpm-test-token";
+    for argv in [
+        ["lpm", "setup", "ci", "npmrc", "-r", credential_url],
+        ["lpm", "setup", "ci", "npmrc", "--registry", credential_url],
+    ] {
+        let error = Cli::try_parse_from(argv)
+            .err()
+            .unwrap_or_else(|| panic!("`{}` must not parse", argv.join(" ")));
+
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(
+            error.get(clap::error::ContextKind::InvalidValue).is_none(),
+            "the rejected URL must not be kept as the error's value"
+        );
+        assert!(matches!(
+            error.get(clap::error::ContextKind::InvalidArg),
+            Some(clap::error::ContextValue::String(argument)) if argument.starts_with("--registry")
+        ));
+        let rendered = error.render().to_string();
+        assert!(
+            rendered.contains("must not contain credentials"),
+            "{rendered}"
+        );
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+    }
+}
+
+#[test]
 fn hosts_and_internal_hosts_file_reject_bad_values_while_parsing() {
     for (argv, kind) in [
         (

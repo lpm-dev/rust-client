@@ -422,11 +422,7 @@ pub(crate) enum SetupAction {
         env: Option<String>,
 
         /// Override the registry URL for `.npmrc` (default: current `--registry` or `LPM_REGISTRY_URL`).
-        #[arg(
-            short = 'r',
-            long,
-            value_parser = crate::commands::npmrc::parse_setup_registry_arg
-        )]
+        #[arg(short = 'r', long, value_parser = crate::commands::npmrc::SetupRegistryArg)]
         registry: Option<String>,
 
         /// Use OIDC token exchange instead of stored token.

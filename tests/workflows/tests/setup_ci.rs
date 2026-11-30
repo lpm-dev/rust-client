@@ -595,6 +595,117 @@ fn setup_ci_rejects_unsafe_registry_urls_before_writing_credentials() {
     }
 }
 
+const CREDENTIAL_REGISTRY_URL: &str =
+    "https://lpm-test-user:lpm-test-secret@example.invalid/?token=lpm-test-token";
+
+/// Runs `args` in a terminal and under `--json`, asserts that neither run
+/// prints the user, password or query token of [`CREDENTIAL_REGISTRY_URL`],
+/// and returns the exit status the two runs share with the JSON envelope.
+fn reject_credential_registry_url(
+    args: &[&str],
+    registry_env: Option<&str>,
+) -> (Option<i32>, serde_json::Value) {
+    let project = TempProject::empty(r#"{"name":"setup","version":"1.0.0"}"#);
+    let run = |json: bool| {
+        let mut command = lpm(&project);
+        command.env("LPM_TOKEN", "ci-runtime-token");
+        if let Some(registry) = registry_env {
+            command.env("LPM_REGISTRY_URL", registry);
+        }
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args(args)
+            .output()
+            .expect("run lpm with a credential registry URL");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(
+                !stdout.contains(secret) && !stderr.contains(secret),
+                "`lpm {}{}` printed `{secret}`:\nstdout: {stdout}\nstderr: {stderr}",
+                if json { "--json " } else { "" },
+                args.join(" ")
+            );
+        }
+        output
+    };
+
+    let terminal = run(false);
+    let json = run(true);
+    assert_eq!(
+        terminal.status.code(),
+        json.status.code(),
+        "the terminal and JSON runs must fail alike"
+    );
+    assert!(
+        !project.file_exists(".npmrc"),
+        "a rejected registry URL must not write .npmrc"
+    );
+    let envelope = serde_json::from_slice(&json.stdout).unwrap_or_else(|error| {
+        panic!(
+            "the rejection must be one JSON document: {error}\nstdout: {}",
+            String::from_utf8_lossy(&json.stdout)
+        )
+    });
+    (json.status.code(), envelope)
+}
+
+#[test]
+fn setup_ci_registry_flag_rejects_a_credential_url_without_printing_its_secrets() {
+    for args in [
+        ["setup", "ci", "npmrc", "-r", CREDENTIAL_REGISTRY_URL].as_slice(),
+        [
+            "setup",
+            "ci",
+            "npmrc",
+            "--registry",
+            CREDENTIAL_REGISTRY_URL,
+        ]
+        .as_slice(),
+    ] {
+        let (status, envelope) = reject_credential_registry_url(args, None);
+
+        assert_eq!(status, Some(2), "{envelope}");
+        assert_eq!(envelope["error_code"], "usage");
+        assert_eq!(envelope["kind"], "value_validation");
+        assert!(
+            envelope["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("must not contain credentials")),
+            "the rejection must say why: {envelope}"
+        );
+    }
+}
+
+#[test]
+fn setup_rejects_a_global_credential_registry_url_without_printing_its_secrets() {
+    for command in [["setup", "ci", "npmrc"].as_slice(), &["setup", "local"]] {
+        let args: Vec<&str> = ["--registry", CREDENTIAL_REGISTRY_URL]
+            .into_iter()
+            .chain(command.iter().copied())
+            .collect();
+
+        let (status, envelope) = reject_credential_registry_url(&args, None);
+
+        assert_eq!(status, Some(2), "{envelope}");
+        assert_eq!(envelope["error_code"], "usage");
+        assert_eq!(envelope["kind"], "value_validation");
+    }
+}
+
+#[test]
+fn setup_rejects_a_credential_lpm_registry_url_as_config_without_printing_its_secrets() {
+    for command in [["setup", "ci", "npmrc"].as_slice(), &["setup", "local"]] {
+        let (status, envelope) =
+            reject_credential_registry_url(command, Some(CREDENTIAL_REGISTRY_URL));
+
+        assert_eq!(status, Some(1), "{envelope}");
+        assert_eq!(envelope["error_code"], "config");
+    }
+}
+
 #[test]
 fn setup_ci_does_not_duplicate_an_existing_registry_endpoint_suffix() {
     let project = TempProject::empty(r#"{"name":"setup","version":"1.0.0"}"#);

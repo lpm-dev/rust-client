@@ -39,11 +39,37 @@ pub(crate) fn setup_registry_service_base(raw: &str) -> Option<String> {
 }
 
 /// The `setup ci --registry` parser: the value must be a registry URL
-/// `lpm setup` can write for.
-pub(crate) fn parse_setup_registry_arg(raw: &str) -> Result<String, String> {
-    SetupRegistry::parse(raw)
-        .map(|_| raw.to_owned())
-        .map_err(|InvalidSetupRegistry(reason)| reason)
+/// `lpm setup` can write for. Its rejection never repeats the value, as
+/// clap's own value errors do, since a URL holding a password or token would
+/// otherwise reach the terminal, the JSON `value` field and CI logs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SetupRegistryArg;
+
+impl clap::builder::TypedValueParser for SetupRegistryArg {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<String, clap::Error> {
+        let raw = clap::builder::StringValueParser::new().parse_ref(cmd, arg, value)?;
+        let Err(InvalidSetupRegistry(reason)) = SetupRegistry::parse(&raw) else {
+            return Ok(raw);
+        };
+        let argument = arg.map_or_else(|| "--registry".to_owned(), ToString::to_string);
+        let mut error = clap::Error::raw(
+            clap::error::ErrorKind::ValueValidation,
+            format!("invalid value for '{argument}': {reason}"),
+        )
+        .with_cmd(cmd);
+        error.insert(
+            clap::error::ContextKind::InvalidArg,
+            clap::error::ContextValue::String(argument),
+        );
+        Err(error)
+    }
 }
 
 /// Why a registry URL can't be written by `lpm setup`.
