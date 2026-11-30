@@ -1211,6 +1211,41 @@ async fn setup_local_redacts_a_generated_token_echoed_by_a_registry_error() {
 }
 
 #[tokio::test]
+async fn setup_local_json_keeps_how_to_finish_in_the_error_when_the_replacement_fails_on_the_server()
+ {
+    let project = TempProject::empty(r#"{"name":"setup","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    mock.with_npmrc_token_replace_error(503).await;
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "setup", "local"])
+        .output()
+        .expect("run setup local --json with a Registry that answers 503");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "setup local --json must print one JSON error: {error}\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+    assert_eq!(envelope["error_code"], "http", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("rerun `lpm setup local`")),
+        "{envelope}"
+    );
+    assert!(
+        project
+            .read_file(".npmrc")
+            .contains("# LPM pending project token id: "),
+        "the pending token stays for the rerun"
+    );
+}
+
+#[tokio::test]
 async fn setup_local_stray_end_marker_does_not_extend_an_unterminated_generated_block() {
     let project = TempProject::empty(r#"{"name":"setup","version":"1.0.0"}"#);
     let mock = MockRegistry::start().await;

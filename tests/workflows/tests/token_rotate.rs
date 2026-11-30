@@ -514,7 +514,8 @@ async fn token_rotate_json_reports_otp_required_without_changing_credentials() {
       "error": {
         "code": "OTP_REQUIRED",
         "message": "one-time password required for `lpm token-rotate`",
-        "command": "lpm token-rotate"
+        "command": "lpm token-rotate",
+        "help": "Pass a fresh 6-digit authenticator code with `--otp <CODE>`, or run the command in an interactive terminal."
       }
     }
     "#);

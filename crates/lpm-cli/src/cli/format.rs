@@ -455,8 +455,7 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "source": auth_source,
             }
         }),
-        lpm_common::LpmError::BrowserApprovalRequired { action, .. }
-        | lpm_common::LpmError::BrowserApprovalUnavailable { action, .. } => serde_json::json!({
+        lpm_common::LpmError::BrowserApprovalRequired { action, .. } => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
             "error_code": error.error_code(),
@@ -466,8 +465,29 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "action": action,
             }
         }),
-        lpm_common::LpmError::OtpRequired { command, .. }
-        | lpm_common::LpmError::OtpInvalid { command } => serde_json::json!({
+        lpm_common::LpmError::BrowserApprovalUnavailable { action, help } => serde_json::json!({
+            "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+            "success": false,
+            "error_code": error.error_code(),
+            "error": {
+                "code": "BROWSER_APPROVAL_REQUIRED",
+                "message": error.to_string(),
+                "action": action,
+                "help": help,
+            }
+        }),
+        lpm_common::LpmError::OtpRequired { command, help } => serde_json::json!({
+            "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+            "success": false,
+            "error_code": error.error_code(),
+            "error": {
+                "code": error.error_code().to_ascii_uppercase(),
+                "message": error.to_string(),
+                "command": command,
+                "help": help,
+            }
+        }),
+        lpm_common::LpmError::OtpInvalid { command } => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
             "error_code": error.error_code(),
@@ -2646,6 +2666,36 @@ mod tests {
         assert_eq!(json["error_code"], "browser_approval_required");
         assert_eq!(json["error"]["code"], "BROWSER_APPROVAL_REQUIRED");
         assert_eq!(json["error"]["action"], "stage publish");
+        assert_eq!(
+            json["error"]["help"],
+            "Run the command again in a terminal without `--yes`."
+        );
+    }
+
+    #[test]
+    fn a_one_time_password_request_carries_its_own_help_in_json() {
+        let error = lpm_common::LpmError::OtpRequired {
+            command: "lpm stage publish",
+            help: "Pass `--otp <CODE>` to `lpm stage publish`.",
+        };
+
+        let json = json_error_value(&error);
+        assert_eq!(json["error_code"], "otp_required");
+        assert_eq!(json["error"]["command"], "lpm stage publish");
+        assert_eq!(
+            json["error"]["help"],
+            "Pass `--otp <CODE>` to `lpm stage publish`."
+        );
+        let plain: Vec<_> = slim_error_lines(&error)
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert!(
+            plain
+                .iter()
+                .any(|line| line.contains("Pass `--otp <CODE>` to `lpm stage publish`.")),
+            "{plain:?}"
+        );
     }
 
     #[test]

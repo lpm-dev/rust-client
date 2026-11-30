@@ -633,9 +633,11 @@ pub enum LpmError {
         help: &'static str,
     },
 
-    /// The user answered "no" at an interactive confirmation, and the command
-    /// stopped without making its change. No prompt runs under `--json` or
-    /// without a terminal, so this only ever shows as a "cancelled" line.
+    /// The user answered "no" at a confirmation, and the command stopped
+    /// without making its change. LPM asks only in a terminal and never under
+    /// `--json`, but the operating system's own prompt, such as Windows UAC
+    /// for an elevated helper, can be declined in any mode, so this also
+    /// reaches `--json` output.
     #[error("{0}")]
     #[diagnostic(code(lpm::confirmation_declined))]
     ConfirmationDeclined(String),
@@ -921,8 +923,9 @@ pub enum LpmError {
     #[diagnostic(code(lpm::package_json))]
     PackageJson(String),
 
-    /// An LPM setting in `~/.lpm/config.toml` or an `LPM_*` variable has an
-    /// invalid value, or can't be read or written.
+    /// A setting LPM reads has an invalid value, or can't be read or
+    /// written: `~/.lpm/config.toml`, an `LPM_*` variable, an `.npmrc`, a
+    /// configured registry URL, a managed policy, or `lpm.config.json`.
     #[error("config error: {0}")]
     #[diagnostic(code(lpm::config))]
     Config(String),
@@ -1294,6 +1297,19 @@ macro_rules! append_note {
                 LpmError::Io(std::io::Error::new(error.kind(), format!("{error}; {}", $note))),
                 None,
             ),
+            LpmError::Http { status, message } => (
+                LpmError::Http {
+                    status,
+                    message: format!("{message}; {}", $note),
+                },
+                None,
+            ),
+            // The terminal shows `message` as the refusal's reason and the
+            // JSON `error` quotes it, so the note reaches both.
+            LpmError::RegistryHttp(mut answer) => {
+                answer.message = format!("{}; {}", answer.message, $note);
+                (LpmError::RegistryHttp(answer), None)
+            }
             other => (other, Some($note.to_string())),
         }
     };
@@ -1303,10 +1319,11 @@ impl LpmError {
     /// Appends `note`, such as a cleanup that failed after this error or the
     /// step it interrupted, to the error's message, keeping its code: the
     /// error a command reports, and so its JSON `error_code`, stays the one
-    /// that happened first. An error whose message can't carry the note (a
-    /// child's exit status, a cancelled prompt, a declined confirmation, a
-    /// structured or classified error) comes back unchanged with the note,
-    /// for the caller to report some other way.
+    /// that happened first. An HTTP failure or registry refusal keeps its
+    /// status and the note joins its message. An error whose message can't
+    /// carry the note (a child's exit status, a cancelled prompt, a declined
+    /// confirmation, another structured or classified error) comes back
+    /// unchanged with the note, for the caller to report some other way.
     #[must_use]
     pub fn with_note(self, note: impl fmt::Display) -> (Self, Option<String>) {
         append_note!(
@@ -1453,8 +1470,6 @@ impl LpmError {
         }
     }
 
-    /// The same error naming what it was for, when it's a registry's
-    /// refusal that doesn't already.
     /// Names what an [`LpmError::IntegrityMismatch`] checked, unless it
     /// already names it. Any other error comes back unchanged.
     #[must_use]
@@ -1473,6 +1488,9 @@ impl LpmError {
         }
     }
 
+    /// The same error naming what it was for, when it's a registry's
+    /// refusal that doesn't already.
+    #[must_use]
     pub fn with_registry_subject(self, subject: impl Into<String>) -> Self {
         match self {
             LpmError::RegistryHttp(answer) if answer.subject.is_none() => {
@@ -2623,6 +2641,49 @@ mod tests {
             assert!(error.to_string().ends_with("x; cleanup also failed"));
             assert!(unreported.is_none(), "{code} must carry its note");
         }
+    }
+
+    #[test]
+    fn a_note_joins_an_http_failure_and_keeps_its_status() {
+        let (error, unreported) = LpmError::Http {
+            status: 503,
+            message: "replacement failed (503 Service Unavailable)".into(),
+        }
+        .with_note("rerun `lpm setup local`");
+
+        assert!(unreported.is_none());
+        assert_eq!(error.error_code(), "http");
+        assert_eq!(error.http_status(), Some(503));
+        assert!(
+            error
+                .to_string()
+                .ends_with("replacement failed (503 Service Unavailable); rerun `lpm setup local`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_note_joins_a_registry_refusal_and_keeps_what_the_registry_said() {
+        let mut answer = registry_http_error(503);
+        answer.retry_after_secs = Some(7);
+        let (error, unreported) =
+            LpmError::RegistryHttp(Box::new(answer)).with_note("rerun `lpm setup local`");
+
+        assert!(unreported.is_none());
+        assert_eq!(error.http_status(), Some(503));
+        let LpmError::RegistryHttp(answer) = &error else {
+            panic!("a registry refusal stays one: {error:?}");
+        };
+        assert_eq!(answer.code.as_deref(), Some("VERSION_EXISTS"));
+        assert_eq!(answer.retry_after_secs, Some(7));
+        assert_eq!(
+            answer.message,
+            "Version 1.0.0 already exists.; rerun `lpm setup local`"
+        );
+        assert_eq!(
+            error.to_string(),
+            "lpm.dev answered 503 Service Unavailable: Version 1.0.0 already exists.; rerun `lpm setup local` (retry after 7s)"
+        );
     }
 
     #[test]
