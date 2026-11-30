@@ -122,11 +122,20 @@ pub async fn fetch_npm_web_login_challenge(
         .await
         .map_err(web_auth_response_error)?;
     if !status.is_success() {
+        // The refusal may carry the challenge it withholds, whose URLs hold
+        // the login's secrets.
+        let challenge = serde_json::from_slice::<serde_json::Value>(&body).ok();
+        let challenge_urls = ["loginUrl", "doneUrl"].into_iter().filter_map(|field| {
+            challenge
+                .as_ref()
+                .and_then(|challenge| challenge.get(field))
+                .and_then(serde_json::Value::as_str)
+        });
         return Err(LpmError::Http {
             status: status.as_u16(),
             message: format!(
                 "npm web login failed: {}",
-                refusal_summary(status, Some(&body))
+                refusal_summary(status, Some(&body), &request_secrets(challenge_urls))
             ),
         });
     }
@@ -238,6 +247,7 @@ async fn poll_for_token(
     label: &str,
 ) -> Result<String, LpmError> {
     let expected_url = validate_web_auth_url(done_url, "doneUrl")?;
+    let secrets = request_secrets([done_url]);
     let client = build_web_auth_client(
         tls.tls_client_builder_for(expected_url.as_str()).await?,
         timeout,
@@ -294,7 +304,7 @@ async fn poll_for_token(
                         status: status.as_u16(),
                         message: format!(
                             "{label} failed: {}",
-                            refusal_summary(status, body.as_deref())
+                            refusal_summary(status, body.as_deref(), &secrets)
                         ),
                     });
                 } else if status.is_success() {
@@ -448,9 +458,13 @@ const MAX_POLL_WAIT: Duration = Duration::from_secs(60);
 /// A refusal, said without the words of its `body`, which may repeat what
 /// the request carried, as a poll's secret or a challenge's URLs: whether
 /// the registry answered with a JSON error, its machine-readable `code` when
-/// that is a plain identifier, and the HTTP status. `None` is a body that
-/// couldn't be read.
-fn refusal_summary(status: reqwest::StatusCode, body: Option<&[u8]>) -> String {
+/// that is a plain identifier repeating none of `secrets`, and the HTTP
+/// status. `None` is a body that couldn't be read.
+fn refusal_summary(
+    status: reqwest::StatusCode,
+    body: Option<&[u8]>,
+    secrets: &RequestSecrets,
+) -> String {
     let status = status.as_u16();
     let Some(body) = body else {
         return format!("the registry refused it (HTTP {status})");
@@ -459,7 +473,7 @@ fn refusal_summary(status: reqwest::StatusCode, body: Option<&[u8]>) -> String {
         Ok(serde_json::Value::Object(fields)) => match fields
             .get("code")
             .and_then(serde_json::Value::as_str)
-            .filter(|code| is_plain_code(code))
+            .filter(|code| is_plain_code(code) && !secrets.appear_in(code))
         {
             Some(code) => format!("the registry refused it with code {code} (HTTP {status})"),
             None => format!("the registry refused it (HTTP {status})"),
@@ -471,13 +485,63 @@ fn refusal_summary(status: reqwest::StatusCode, body: Option<&[u8]>) -> String {
     }
 }
 
-/// Whether `code` is an identifier a refusal may show as it came: capitals,
-/// digits and underscores, as in `WEB_LOGIN_DISABLED`.
+/// Whether `code` is an identifier a refusal may show as it came: a capital
+/// letter, then capitals, digits and underscores, as in
+/// `WEB_LOGIN_DISABLED`.
 fn is_plain_code(code: &str) -> bool {
-    (1..=64).contains(&code.len())
-        && code
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+    let mut bytes = code.bytes();
+    code.len() <= 64
+        && bytes.next().is_some_and(|first| first.is_ascii_uppercase())
+        && bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+/// The values a web-auth request's URLs carry that a refusal's code must
+/// not repeat, in lowercase: every path segment and query value of 8 or
+/// more characters, and the login id npm's `doneUrl` names in `authId`,
+/// whatever its length.
+struct RequestSecrets(Vec<String>);
+
+/// The shortest path segment or query value treated as a secret.
+const SHORTEST_URL_SECRET: usize = 8;
+
+fn request_secrets<'a>(urls: impl IntoIterator<Item = &'a str>) -> RequestSecrets {
+    let mut secrets = Vec::new();
+    for url in urls {
+        let Ok(url) = reqwest::Url::parse(url) else {
+            continue;
+        };
+        let segments = url.path_segments().into_iter().flatten();
+        let query = url.query_pairs().flat_map(|(key, value)| {
+            let login_id = key
+                .eq_ignore_ascii_case("authId")
+                .then(|| value.to_string());
+            // A value such as `next=/login/cli/<id>` is a path of its own.
+            let parts = value
+                .split('/')
+                .map(str::to_owned)
+                .chain(std::iter::once(value.to_string()))
+                .filter(|part| part.len() >= SHORTEST_URL_SECRET)
+                .collect::<Vec<_>>();
+            login_id.into_iter().chain(parts)
+        });
+        secrets.extend(
+            segments
+                .filter(|segment| segment.len() >= SHORTEST_URL_SECRET)
+                .map(str::to_owned)
+                .chain(query)
+                .filter(|secret| !secret.is_empty())
+                .map(|secret| secret.to_ascii_lowercase()),
+        );
+    }
+    RequestSecrets(secrets)
+}
+
+impl RequestSecrets {
+    /// Whether `code` repeats any of the secrets, in any case.
+    fn appear_in(&self, code: &str) -> bool {
+        let code = code.to_ascii_lowercase();
+        self.0.iter().any(|secret| code.contains(secret.as_str()))
+    }
 }
 
 #[cfg(test)]
@@ -787,6 +851,105 @@ mod tests {
             "HTTP 400: npm web login failed: the registry refused it with code WEB_LOGIN_UNAVAILABLE (HTTP 400)"
         );
         assert_eq!(error.http_status(), Some(400));
+    }
+
+    async fn poll_refused_with_code(done_path: &str, query: &str, code: &str) -> LpmError {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(done_path))
+            .respond_with(
+                ResponseTemplate::new(403).set_body_json(serde_json::json!({ "code": code })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        poll_for_token(
+            &lpm_registry::RegistryClient::new(),
+            &format!("{}{done_path}{query}", server.uri()),
+            Duration::from_secs(30),
+            Duration::from_millis(1),
+            "browser approval",
+        )
+        .await
+        .expect_err("a refused poll ends the wait")
+    }
+
+    #[tokio::test]
+    async fn a_poll_refusal_whose_code_repeats_the_poll_secret_in_capitals_shows_only_its_status() {
+        for (done_path, query, code) in [
+            (
+                "/api/auth/cli-approvals/request-1/pl5f1d0c9abe",
+                "",
+                "PL5F1D0C9ABE",
+            ),
+            (
+                "/api/auth/cli-approvals/request-1/pl5f1d0c9abe",
+                "",
+                "DENIED_PL5F1D0C9ABE",
+            ),
+            ("/-/v1/done", "?authId=f00d1e5", "F00D1E5"),
+            ("/-/v1/done", "?poll=q7c0ffee1234&x=1", "Q7C0FFEE1234"),
+        ] {
+            let error = poll_refused_with_code(done_path, query, code).await;
+
+            let shown = rendered(&error);
+            assert!(!shown.contains(code), "{code}: {shown}");
+            assert_eq!(
+                error.to_string(),
+                "HTTP 403: browser approval failed: the registry refused it (HTTP 403)",
+                "{code}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poll_refusal_shows_only_a_code_that_starts_with_a_capital_letter() {
+        for code in ["9LIVES", "_DENIED", "denied", "DENIED-NOW"] {
+            let error =
+                poll_refused_with_code("/api/auth/cli-approvals/request-1/pl-5f1d0c9a", "", code)
+                    .await;
+            assert_eq!(
+                error.to_string(),
+                "HTTP 403: browser approval failed: the registry refused it (HTTP 403)",
+                "{code}"
+            );
+        }
+        let error = poll_refused_with_code(
+            "/api/auth/cli-approvals/request-1/pl-5f1d0c9a",
+            "",
+            "APPROVAL_EXPIRED_2",
+        )
+        .await;
+        assert_eq!(
+            error.to_string(),
+            "HTTP 403: browser approval failed: the registry refused it with code APPROVAL_EXPIRED_2 (HTTP 403)"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_npm_web_login_refusal_whose_code_is_its_login_id_shows_only_its_status() {
+        let login_id = "f00d1e5";
+        let registry = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/-/v1/login"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "code": login_id.to_ascii_uppercase(),
+                "loginUrl": format!("https://www.npmjs.com/login?next=/login/cli/{login_id}"),
+                "doneUrl": format!("https://registry.npmjs.org/-/v1/done?authId={login_id}"),
+            })))
+            .mount(&registry)
+            .await;
+
+        let error = fetch_npm_web_login_challenge(&reqwest::Client::new(), &registry.uri())
+            .await
+            .expect_err("the registry refused the login");
+
+        let shown = rendered(&error);
+        assert!(!shown.to_ascii_lowercase().contains(login_id), "{shown}");
+        assert_eq!(
+            error.to_string(),
+            "HTTP 400: npm web login failed: the registry refused it (HTTP 400)"
+        );
     }
 
     #[tokio::test]
