@@ -790,7 +790,7 @@ fn evaluate_npm_publish_packument(
     version: &str,
 ) -> Result<NpmPublishVersionPreflight, LpmError> {
     if metadata.name != npm_name {
-        return Err(unexpected_npm_metadata_identity(npm_name, &metadata.name));
+        return Err(unexpected_npm_metadata_identity(npm_name));
     }
     if let Some(version_metadata) = metadata.requested_version {
         let version_metadata = version_metadata.ok_or_else(|| {
@@ -814,9 +814,11 @@ fn validate_npm_publish_credential(token: &str) -> Result<(), LpmError> {
     Ok(())
 }
 
-fn unexpected_npm_metadata_identity(expected: &str, actual: &str) -> LpmError {
+/// npm metadata for another package than `expected`, named without the
+/// name it gave, which is whatever the answer held.
+fn unexpected_npm_metadata_identity(expected: &str) -> LpmError {
     LpmError::Registry(format!(
-        "npm metadata returned an unexpected package (expected '{expected}', received '{actual}')"
+        "npm metadata returned an unexpected package (expected '{expected}')"
     ))
 }
 
@@ -857,7 +859,7 @@ pub(crate) fn enforce_npm_version_policy(
         .as_deref()
         .ok_or_else(|| LpmError::Registry("npm metadata is missing package identity".into()))?;
     if actual_name != npm_name {
-        return Err(unexpected_npm_metadata_identity(npm_name, actual_name));
+        return Err(unexpected_npm_metadata_identity(npm_name));
     }
     let versions = metadata.versions.as_ref().ok_or_else(|| {
         LpmError::Registry(format!(
@@ -2938,6 +2940,23 @@ mod tests {
                 message.contains("Cannot publish over existing version"),
                 "{message}"
             );
+        }
+    }
+
+    #[test]
+    fn a_metadata_identity_mismatch_names_the_expected_package_without_the_received_name() {
+        let answer = br#"{"name":"Bearer npm-secret-token","versions":{}}"#;
+        let packument = parse_npm_publish_packument(answer, "1.0.0").unwrap();
+        let policy: NpmVersionPolicyMetadata = serde_json::from_slice(answer).unwrap();
+
+        for error in [
+            evaluate_npm_publish_packument(packument, "plain-pkg", "1.0.0").unwrap_err(),
+            enforce_npm_version_policy(&policy, "plain-pkg", "1.0.0", false).unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(!message.contains("npm-secret-token"), "{message}");
+            assert!(!message.contains("Bearer"), "{message}");
+            assert!(message.contains("expected 'plain-pkg'"), "{message}");
         }
     }
 
