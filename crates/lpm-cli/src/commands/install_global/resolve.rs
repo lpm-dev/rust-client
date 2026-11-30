@@ -42,7 +42,6 @@ pub(super) async fn pre_resolve(
         reads,
     )?;
     let registry = &context.client;
-    let principal = registry.capture_command_cache_principal(&route);
     // Dispatch by name shape: `@lpm.dev/owner.tool` goes through the
     // first-party registry path (PackageName parser); everything else
     // (`eslint`, `@types/node`, `@scope/foo`) is fetched via the npm
@@ -56,6 +55,10 @@ pub(super) async fn pre_resolve(
             .get_npm_metadata_routed(&name, route.clone())
             .await?
     };
+    // A request the registry refused with 401 is retried once the transport
+    // refreshes the session, so the credential that authorized `metadata` is
+    // the one current after the fetch, not the one before it.
+    let principal = registry.capture_command_cache_principal(&route);
 
     // Pick a concrete version that satisfies `intent`.
     let version_str = pick_version_with_policy(
