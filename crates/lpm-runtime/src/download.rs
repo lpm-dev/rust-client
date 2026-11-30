@@ -59,10 +59,10 @@ fn remove_stale_runtime_staging_dirs(parent: &Path, version: &str) -> Result<(),
 pub(crate) fn runtime_install_lock_path(target_dir: &Path) -> Result<std::path::PathBuf, LpmError> {
     let parent = target_dir
         .parent()
-        .ok_or_else(|| LpmError::Script("invalid runtime path".into()))?;
+        .ok_or_else(|| LpmError::Internal("invalid runtime path".into()))?;
     let version = target_dir
         .file_name()
-        .ok_or_else(|| LpmError::Script("invalid runtime version path".into()))?;
+        .ok_or_else(|| LpmError::Internal("invalid runtime version path".into()))?;
     Ok(parent
         .join(".install-locks")
         .join(format!("{}.lock", version.to_string_lossy())))
@@ -118,7 +118,7 @@ pub async fn install_node_with_report(
     platform: &Platform,
 ) -> Result<RuntimeInstallReport, LpmError> {
     if let Some(reason) = platform.node_unavailable_reason() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Runtime(format!(
             "cannot install Node.js: {reason}"
         )));
     }
@@ -143,7 +143,7 @@ pub async fn install_node_with_report(
         lpm_common::acquire_single_file_exclusive_lock(lock_path)
     })
     .await
-    .map_err(|error| LpmError::Script(format!("runtime install lock task failed: {error}")))??;
+    .map_err(|error| LpmError::Internal(format!("runtime install lock task failed: {error}")))??;
     if runtime_is_complete(&target_dir, executable_relative_path) {
         return Ok(RuntimeInstallReport::already_installed(version));
     }
@@ -152,7 +152,7 @@ pub async fn install_node_with_report(
     }
     let parent = target_dir
         .parent()
-        .ok_or_else(|| LpmError::Script("invalid runtime path".into()))?;
+        .ok_or_else(|| LpmError::Internal("invalid runtime path".into()))?;
     remove_stale_runtime_staging_dirs(parent, version)?;
 
     let url = release.download_url(platform)?;
@@ -199,7 +199,7 @@ pub async fn install_node_with_report(
     // We need to move its contents to the final location.
     let inner_dir = find_single_subdir(temp_dir)?;
     if !runtime_is_complete(&inner_dir, executable_relative_path) {
-        return Err(LpmError::Script(
+        return Err(LpmError::Runtime(
             "Node archive does not contain a valid runtime executable".into(),
         ));
     }
@@ -260,7 +260,7 @@ pub async fn install_bun_with_report(
         lpm_common::acquire_single_file_exclusive_lock(lock_path)
     })
     .await
-    .map_err(|error| LpmError::Script(format!("runtime install lock task failed: {error}")))??;
+    .map_err(|error| LpmError::Internal(format!("runtime install lock task failed: {error}")))??;
     if runtime_is_complete(&target_dir, executable_relative_path) {
         return Ok(RuntimeInstallReport::already_installed(version));
     }
@@ -269,7 +269,7 @@ pub async fn install_bun_with_report(
     }
     let parent = target_dir
         .parent()
-        .ok_or_else(|| LpmError::Script("invalid runtime path".into()))?;
+        .ok_or_else(|| LpmError::Internal("invalid runtime path".into()))?;
     remove_stale_runtime_staging_dirs(parent, version)?;
 
     tracing::debug!(
@@ -316,7 +316,7 @@ pub async fn install_bun_with_report(
 
     let source_binary = inner_dir.join(binary_name);
     if !std::fs::symlink_metadata(&source_binary).is_ok_and(|metadata| metadata.is_file()) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Runtime(format!(
             "Bun archive {} did not contain {binary_name}",
             asset.name
         )));
@@ -372,7 +372,7 @@ async fn read_download_body(
 }
 
 fn checked_download_size(size: u64) -> Result<usize, LpmError> {
-    let size = usize::try_from(size).map_err(|_| LpmError::Script(download_too_large(size)))?;
+    let size = usize::try_from(size).map_err(|_| LpmError::Network(download_too_large(size)))?;
     validate_download_size(size)?;
     Ok(size)
 }
@@ -413,13 +413,13 @@ fn extract_tarball(data: &[u8], dest: &Path) -> Result<(), LpmError> {
     lpm_extractor::visit_tar_archive(decoder, archive_limits, |mut entry| {
         let entry_size = entry.size();
         if entry_size > MAX_ENTRY_BYTES {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Runtime(format!(
                 "tarball entry size {entry_size} exceeds per-entry cap of {MAX_ENTRY_BYTES} bytes"
             )));
         }
         total_bytes = total_bytes.saturating_add(entry_size);
         if total_bytes > MAX_EXTRACTED_BYTES {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Runtime(format!(
                 "tarball cumulative size {total_bytes} exceeds {MAX_EXTRACTED_BYTES} bytes"
             )));
         }
@@ -434,7 +434,7 @@ fn extract_tarball(data: &[u8], dest: &Path) -> Result<(), LpmError> {
                     | std::path::Component::Prefix(_)
             )
         }) {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Runtime(format!(
                 "path traversal detected in tarball entry: {}",
                 path.display()
             )));
@@ -445,23 +445,23 @@ fn extract_tarball(data: &[u8], dest: &Path) -> Result<(), LpmError> {
             ensure_runtime_archive_directory(dest, path)?;
             entry
                 .unpack(&output)
-                .map_err(|e| LpmError::Script(format!("failed to extract tarball entry: {e}")))?;
+                .map_err(|e| LpmError::Runtime(format!("failed to extract tarball entry: {e}")))?;
         } else if entry_type.is_file() {
             ensure_runtime_archive_parent(dest, path)?;
             entry
                 .unpack(&output)
-                .map_err(|e| LpmError::Script(format!("failed to extract tarball entry: {e}")))?;
+                .map_err(|e| LpmError::Runtime(format!("failed to extract tarball entry: {e}")))?;
         } else if entry_type.is_symlink() {
             ensure_runtime_archive_parent(dest, path)?;
             let target = entry.link_name().ok_or_else(|| {
-                LpmError::Script(format!("tarball symlink has no target: {}", path.display()))
+                LpmError::Runtime(format!("tarball symlink has no target: {}", path.display()))
             })?;
             validate_runtime_symlink_target(path, target)?;
             replace_runtime_symlink(target, &output)?;
         } else if entry_type.is_hard_link() {
             ensure_runtime_archive_parent(dest, path)?;
             let target = entry.link_name().ok_or_else(|| {
-                LpmError::Script(format!(
+                LpmError::Runtime(format!(
                     "tarball hard link has no target: {}",
                     path.display()
                 ))
@@ -469,7 +469,7 @@ fn extract_tarball(data: &[u8], dest: &Path) -> Result<(), LpmError> {
             let target = validate_runtime_hard_link_target(dest, target)?;
             replace_runtime_hard_link(&target, &output)?;
         } else {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Runtime(format!(
                 "unsupported tarball entry type {entry_type:?}: {}",
                 path.display()
             )));
@@ -495,21 +495,21 @@ fn ensure_runtime_archive_directory(root: &Path, path: &Path) -> Result<(), LpmE
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
             Ok(_) => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Runtime(format!(
                     "runtime archive entry traverses a non-directory path: {}",
                     current.display()
                 )));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir(&current).map_err(|error| {
-                    LpmError::Script(format!(
+                    LpmError::Runtime(format!(
                         "failed to create runtime archive directory {}: {error}",
                         current.display()
                     ))
                 })?;
             }
             Err(error) => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Runtime(format!(
                     "failed to inspect runtime archive directory {}: {error}",
                     current.display()
                 )));
@@ -539,7 +539,7 @@ fn validate_runtime_symlink_target(path: &Path, target: &Path) -> Result<(), Lpm
                 resolved_depth = resolved_depth.saturating_add(1);
             }
             std::path::Component::ParentDir if descended => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Runtime(format!(
                     "runtime archive symlink target uses `..` after another component, \
                      which can escape the extraction root through a linked directory: {} -> {}",
                     path.display(),
@@ -552,7 +552,7 @@ fn validate_runtime_symlink_target(path: &Path, target: &Path) -> Result<(), Lpm
             std::path::Component::ParentDir
             | std::path::Component::RootDir
             | std::path::Component::Prefix(_) => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Runtime(format!(
                     "runtime archive symlink escapes the extraction root: {} -> {}",
                     path.display(),
                     target.display()
@@ -561,13 +561,13 @@ fn validate_runtime_symlink_target(path: &Path, target: &Path) -> Result<(), Lpm
         }
     }
     if target.as_os_str().is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Runtime(format!(
             "runtime archive symlink has an empty target: {}",
             path.display()
         )));
     }
     if resolved_depth > lpm_extractor::DEFAULT_MAX_ARCHIVE_PATH_DEPTH {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Runtime(format!(
             "runtime archive symlink target exceeds the {}-component nesting limit: {} -> {}",
             lpm_extractor::DEFAULT_MAX_ARCHIVE_PATH_DEPTH,
             path.display(),
@@ -591,7 +591,7 @@ fn validate_runtime_hard_link_target(
             )
         })
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Runtime(format!(
             "tarball hard link has an unsafe target: {}",
             target.display()
         )));
@@ -605,7 +605,7 @@ fn validate_runtime_hard_link_target(
         };
         source.push(name);
         let metadata = std::fs::symlink_metadata(&source).map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Runtime(format!(
                 "failed to inspect tarball hard-link target {}: {error}",
                 source.display()
             ))
@@ -614,7 +614,7 @@ fn validate_runtime_hard_link_target(
             || (components.peek().is_some() && !metadata.is_dir())
             || (components.peek().is_none() && !metadata.is_file())
         {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Runtime(format!(
                 "tarball hard link has an unsafe target: {}",
                 target.display()
             )));
@@ -652,19 +652,19 @@ fn replace_runtime_entry<T>(
         Ok(created) => Ok(created),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             std::fs::remove_file(output).map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::Runtime(format!(
                     "failed to replace runtime archive {label} {}: {error}",
                     output.display()
                 ))
             })?;
             create().map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::Runtime(format!(
                     "failed to create runtime archive {label} {}: {error}",
                     output.display()
                 ))
             })
         }
-        Err(error) => Err(LpmError::Script(format!(
+        Err(error) => Err(LpmError::Runtime(format!(
             "failed to create runtime archive {label} {}: {error}",
             output.display()
         ))),
@@ -695,7 +695,7 @@ fn zip_entry_kind(
         0 | UNIX_REGULAR_FILE => Ok(ZipEntryKind::File),
         UNIX_DIRECTORY => Ok(ZipEntryKind::Directory),
         UNIX_SYMLINK if !named_as_directory => Ok(ZipEntryKind::Symlink),
-        file_type => Err(LpmError::Script(format!(
+        file_type => Err(LpmError::Runtime(format!(
             "unsupported zip entry type {file_type:o}: {}",
             path.display()
         ))),
@@ -713,25 +713,25 @@ fn read_zip_symlink_target(
         .take(MAX_ZIP_SYMLINK_TARGET_BYTES as u64 + 1)
         .read_to_end(&mut target)
         .map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Runtime(format!(
                 "failed to read zip symlink {}: {error}",
                 path.display()
             ))
         })?;
     if target.len() > MAX_ZIP_SYMLINK_TARGET_BYTES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Runtime(format!(
             "zip symlink target exceeds {MAX_ZIP_SYMLINK_TARGET_BYTES} bytes: {}",
             path.display()
         )));
     }
     let target = String::from_utf8(target).map_err(|_| {
-        LpmError::Script(format!(
+        LpmError::Runtime(format!(
             "zip symlink target is not valid UTF-8: {}",
             path.display()
         ))
     })?;
     if target.contains('\0') {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Runtime(format!(
             "zip symlink target contains a NUL byte: {}",
             path.display()
         )));
@@ -764,10 +764,10 @@ fn extract_zip(data: &[u8], dest: &Path) -> Result<(), LpmError> {
 
     let reader = Cursor::new(data);
     let mut archive = zip::ZipArchive::new(reader)
-        .map_err(|e| LpmError::Script(format!("failed to open zip archive: {e}")))?;
+        .map_err(|e| LpmError::Runtime(format!("failed to open zip archive: {e}")))?;
 
     if archive.len() > MAX_ENTRY_COUNT {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Runtime(format!(
             "zip entry count {} exceeds {MAX_ENTRY_COUNT}",
             archive.len()
         )));
@@ -778,30 +778,30 @@ fn extract_zip(data: &[u8], dest: &Path) -> Result<(), LpmError> {
     for i in 0..archive.len() {
         let mut file = archive
             .by_index(i)
-            .map_err(|e| LpmError::Script(format!("failed to read zip entry {i}: {e}")))?;
+            .map_err(|e| LpmError::Runtime(format!("failed to read zip entry {i}: {e}")))?;
 
         let declared = file.size();
         if declared > MAX_ENTRY_BYTES {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Runtime(format!(
                 "zip entry size {declared} exceeds per-entry cap of {MAX_ENTRY_BYTES} bytes"
             )));
         }
         total_bytes = total_bytes.saturating_add(declared);
         if total_bytes > MAX_EXTRACTED_BYTES {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Runtime(format!(
                 "zip cumulative size {total_bytes} exceeds {MAX_EXTRACTED_BYTES} bytes"
             )));
         }
 
         // enclosed_name() returns None for entries with path traversal
         let Some(path) = file.enclosed_name() else {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Runtime(format!(
                 "path traversal detected in zip entry: {}",
                 String::from_utf8_lossy(file.name_raw())
             )));
         };
         if path.components().count() > lpm_extractor::DEFAULT_MAX_ARCHIVE_PATH_DEPTH {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Runtime(format!(
                 "ZIP entry exceeds the {}-component nesting limit: {}",
                 lpm_extractor::DEFAULT_MAX_ARCHIVE_PATH_DEPTH,
                 path.display()
@@ -821,7 +821,7 @@ fn extract_zip(data: &[u8], dest: &Path) -> Result<(), LpmError> {
                 ensure_runtime_archive_parent(dest, &path)?;
                 let mut outfile = create_runtime_archive_file(&output)?;
                 std::io::copy(&mut file, &mut outfile)
-                    .map_err(|e| LpmError::Script(format!("failed to extract zip entry: {e}")))?;
+                    .map_err(|e| LpmError::Runtime(format!("failed to extract zip entry: {e}")))?;
 
                 // Entry modes come from a downloaded archive: keep only its execute bits, as
                 // package extraction does, so no entry can be setuid or group/world-writable.
@@ -844,13 +844,13 @@ fn find_single_subdir(dir: &Path) -> Result<std::path::PathBuf, LpmError> {
     let mut entries = std::fs::read_dir(dir)?;
     let first = entries
         .next()
-        .ok_or_else(|| LpmError::Script("extracted tarball is empty".into()))?
-        .map_err(|e| LpmError::Script(format!("failed to read extracted dir: {e}")))?;
+        .ok_or_else(|| LpmError::Runtime("extracted tarball is empty".into()))?
+        .map_err(|e| LpmError::Runtime(format!("failed to read extracted dir: {e}")))?;
 
     if first.file_type()?.is_dir() && entries.next().transpose()?.is_none() {
         Ok(first.path())
     } else {
-        Err(LpmError::Script(
+        Err(LpmError::Runtime(
             "runtime archive must contain exactly one real directory".into(),
         ))
     }
@@ -953,8 +953,8 @@ fn rename_with_fallback(source: &Path, target: &Path) -> Result<(), LpmError> {
             );
             Ok(())
         }
-        Err(e) => Err(LpmError::Script(format!(
-            "failed to move extracted node to {}: {e}",
+        Err(e) => Err(LpmError::Runtime(format!(
+            "failed to move extracted runtime to {}: {e}",
             target.display()
         ))),
     }
@@ -1406,7 +1406,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_tarball_rejects_path_traversal() {
+    fn extract_tarball_rejects_path_traversal_as_a_runtime_error() {
         let malicious_tar = build_tar_gz(&[("../escape.txt", b"pwned")]);
         let dest = TempDir::new().unwrap();
         let result = extract_tarball(&malicious_tar, dest.path());
@@ -1414,7 +1414,9 @@ mod tests {
             result.is_err(),
             "extract_tarball must reject path traversal entries"
         );
-        let err_msg = result.unwrap_err().to_string();
+        let err = result.unwrap_err();
+        assert_eq!(err.error_code(), "runtime");
+        let err_msg = err.to_string();
         assert!(
             err_msg.contains("path traversal"),
             "error should mention path traversal, got: {err_msg}"
@@ -1907,6 +1909,14 @@ mod tests {
         assert!(validate_download_size(100 * 1024 * 1024).is_ok());
         assert!(validate_download_size(0).is_ok());
         assert!(validate_download_size(MAX_DOWNLOAD_SIZE).is_ok());
+    }
+
+    #[test]
+    fn checked_download_size_reports_an_oversized_download_as_a_network_error() {
+        let error = checked_download_size(u64::MAX).unwrap_err();
+
+        assert_eq!(error.error_code(), "network");
+        assert!(error.to_string().contains("exceeds maximum allowed size"));
     }
 
     #[test]

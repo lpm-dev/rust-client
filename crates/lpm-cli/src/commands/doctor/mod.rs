@@ -89,6 +89,23 @@ struct DoctorOutputJson<'a> {
     security: Option<serde_json::Value>,
 }
 
+/// The `doctor list --code` parser. `--code` is an exact match, so a code
+/// that isn't in the catalog is almost always a typo, and automation gating
+/// on it must not pass silently.
+pub(crate) fn parse_catalog_code(code: &str) -> Result<String, String> {
+    if doctor_catalog::CLI_CATALOG
+        .iter()
+        .chain(doctor_catalog::MANIFEST_COMPAT_ENTRIES)
+        .any(|entry| entry.code == code)
+    {
+        Ok(code.to_owned())
+    } else {
+        Err(format!(
+            "no catalog entry matches code `{code}` — run `lpm doctor list` to see the full inventory"
+        ))
+    }
+}
+
 /// Render the canonical catalog inventory.
 ///
 /// `lpm doctor list` is the documentation surface — it enumerates
@@ -99,10 +116,8 @@ struct DoctorOutputJson<'a> {
 /// can match on.
 ///
 /// Filters:
-/// - `code` selects a single entry by exact code match. An empty
-///   result is treated as a user error (likely typo) and exits
-///   non-zero — automation gating on a code shouldn't silently pass
-///   when the code doesn't exist.
+/// - `code` selects a single entry by exact code match; the parser has
+///   already rejected a code that isn't in the catalog.
 /// - `category` is a case-insensitive substring filter against the
 ///   catalog category label. Empty result is benign (substring
 ///   semantics) and exits zero with a stderr note.
@@ -114,8 +129,11 @@ pub fn list(
     code_filter: Option<&str>,
     category_filter: Option<&str>,
 ) -> Result<(), LpmError> {
+    debug_assert!(
+        code_filter.is_none_or(|code| parse_catalog_code(code).is_ok()),
+        "the parser rejects a code that isn't in the catalog"
+    );
     let mut rows = doctor_catalog::all_entries();
-    let code_exists = code_filter.is_none_or(|code| rows.iter().any(|row| row.code == code));
 
     if let Some(code) = code_filter {
         rows.retain(|r| r.code == code);
@@ -123,21 +141,6 @@ pub fn list(
     if let Some(cat) = category_filter {
         let needle = cat.to_lowercase();
         rows.retain(|r| r.category.as_str().to_lowercase().contains(needle.as_str()));
-    }
-
-    // `--code` is exact-match — an empty result almost always means
-    // the user typo'd a code. Surface this as a hard error so
-    // automation doesn't silently pass when the gating code doesn't
-    // exist. The error propagates through the standard `LpmError`
-    // path; in `--json` mode the outer handler wraps it in the
-    // canonical `{success: false, error, error_code}` envelope, so
-    // stdout stays a single valid JSON document either way.
-    if let Some(code) = code_filter
-        && !code_exists
-    {
-        return Err(LpmError::Script(format!(
-            "no catalog entry matches code `{code}` — run `lpm doctor list` to see the full inventory",
-        )));
     }
 
     if json_output {
@@ -165,8 +168,7 @@ pub fn list(
             "success": true,
             "count": entries.len(),
             "entries": entries,
-        }))
-        .map_err(|e| LpmError::Script(format!("failed to serialize catalog: {e}")))?;
+        }))?;
         println!("{output}");
         return Ok(());
     }
@@ -1024,8 +1026,7 @@ async fn run_inner(
         let mut output = Vec::with_capacity(
             estimated_detail_bytes.saturating_add(checks.len().saturating_mul(160)),
         );
-        serde_json::to_writer_pretty(&mut output, &payload)
-            .map_err(|e| LpmError::Script(format!("failed to serialize doctor output: {e}")))?;
+        serde_json::to_writer_pretty(&mut output, &payload)?;
         output.push(b'\n');
         use std::io::Write as _;
         std::io::stdout().lock().write_all(&output)?;

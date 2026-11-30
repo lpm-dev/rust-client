@@ -1,6 +1,6 @@
 use super::use_ui;
 use crate::install_ui;
-use lpm_common::{LpmError, format_bytes};
+use lpm_common::{LpmError, UsageKind, format_bytes};
 use lpm_runtime::detect::RuntimeKind;
 use lpm_runtime::download::RuntimeInstallReport;
 use std::str::FromStr;
@@ -80,11 +80,9 @@ pub async fn run_cli(
             }
             Ok(())
         }
-        UseRequest::Pin(spec) => run("pin", Some(spec.as_str()), project_dir, json_output).await,
-        UseRequest::Remove(spec) => {
-            run("remove", Some(spec.as_str()), project_dir, json_output).await
-        }
-        UseRequest::List(spec) => run("list", spec.as_deref(), project_dir, json_output).await,
+        UseRequest::Pin(spec) => pin_project_runtime(&spec, project_dir, json_output),
+        UseRequest::Remove(spec) => remove_runtimes(&spec, project_dir, json_output),
+        UseRequest::List(spec) => list_runtimes(spec.as_deref(), json_output),
     }
 }
 
@@ -98,33 +96,35 @@ fn parse_cli_request(
         return match args {
             [] => Ok(UseRequest::List(None)),
             [runtime] => Ok(UseRequest::List(Some(runtime.clone()))),
-            _ => Err(LpmError::Script(
-                "too many arguments. Usage: lpm use --list [node|bun]".into(),
-            )),
+            _ => Err(LpmError::Usage {
+                kind: UsageKind::TooManyValues,
+                message: "too many arguments. Usage: lpm use --list [node|bun]".into(),
+            }),
         };
     }
 
+    debug_assert!(
+        !(pin || remove) || !args.is_empty(),
+        "the parser requires a spec after `--pin` and `--remove`"
+    );
     if pin {
         return match args {
             [spec] => Ok(UseRequest::Pin(spec.clone())),
-            [] => Err(LpmError::Script(
-                "missing version. Usage: lpm use --pin node@22.5.0 or bun@1.3.14".into(),
-            )),
-            _ => Err(LpmError::Script(
-                "too many arguments. Usage: lpm use --pin node@22.5.0 or bun@1.3.14".into(),
-            )),
+            _ => Err(LpmError::Usage {
+                kind: UsageKind::TooManyValues,
+                message: "too many arguments. Usage: lpm use --pin node@22.5.0 or bun@1.3.14"
+                    .into(),
+            }),
         };
     }
 
     if remove {
         return match args {
             [spec] => Ok(UseRequest::Remove(spec.clone())),
-            [] => Err(LpmError::Script(
-                "missing version. Usage: lpm use --remove node@20 or bun@1.3".into(),
-            )),
-            _ => Err(LpmError::Script(
-                "too many arguments. Usage: lpm use --remove node@20 or bun@1.3".into(),
-            )),
+            _ => Err(LpmError::Usage {
+                kind: UsageKind::TooManyValues,
+                message: "too many arguments. Usage: lpm use --remove node@20 or bun@1.3".into(),
+            }),
         };
     }
 
@@ -134,201 +134,175 @@ fn parse_cli_request(
         [action, runtime] if matches!(action.as_str(), "list" | "ls") => {
             Ok(UseRequest::List(Some(runtime.clone())))
         }
-        [action] if matches!(action.as_str(), "pin") => Err(LpmError::Script(
-            "missing version. Usage: lpm use pin node@22.5.0".into(),
-        )),
+        [action] if matches!(action.as_str(), "pin") => Err(LpmError::Usage {
+            kind: UsageKind::MissingRequiredArgument,
+            message: "missing version. Usage: lpm use pin node@22.5.0".into(),
+        }),
         [action, spec] if action == "pin" => Ok(UseRequest::Pin(spec.clone())),
-        [action] if matches!(action.as_str(), "remove" | "rm" | "uninstall") => Err(
-            LpmError::Script("missing version. Usage: lpm use remove node@20".into()),
-        ),
+        [action] if matches!(action.as_str(), "remove" | "rm" | "uninstall") => {
+            Err(LpmError::Usage {
+                kind: UsageKind::MissingRequiredArgument,
+                message: "missing version. Usage: lpm use remove node@20".into(),
+            })
+        }
         [action, spec] if matches!(action.as_str(), "remove" | "rm" | "uninstall") => {
             Ok(UseRequest::Remove(spec.clone()))
         }
-        [action] if matches!(action.as_str(), "install" | "i") => Err(LpmError::Script(
-            "missing version spec. Usage: lpm use install node@22".into(),
-        )),
+        [action] if matches!(action.as_str(), "install" | "i") => Err(LpmError::Usage {
+            kind: UsageKind::MissingRequiredArgument,
+            message: "missing version spec. Usage: lpm use install node@22".into(),
+        }),
         [action, spec] if matches!(action.as_str(), "install" | "i") => {
             Ok(UseRequest::InstallAndPin(spec.clone()))
         }
         [spec] => Ok(UseRequest::InstallAndPin(spec.clone())),
-        _ => Err(LpmError::Script(
-            "too many arguments. Usage: lpm use [install|pin|remove|list] [node@version|bun@version]".into(),
-        )),
+        _ => Err(LpmError::Usage {
+            kind: UsageKind::TooManyValues,
+            message: "too many arguments. Usage: lpm use [install|pin|remove|list] [node@version|bun@version]".into(),
+        }),
     }
 }
 
-/// Handle `lpm use` actions: install, list, pin, remove.
-///
-/// `lpm use` manages project runtime versions. Env-vars
-/// management was split into its own top-level command (`lpm env`) — see
-/// [`crate::commands::env`].
-pub async fn run(
-    action: &str,
-    spec: Option<&str>,
+/// `lpm use remove <spec>`: uninstall every managed runtime matching it.
+fn remove_runtimes(
+    spec: &str,
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    match action {
-        "install" | "i" => {
-            let spec = spec.ok_or_else(|| {
-                LpmError::Script("missing version spec. Usage: lpm use node@22".into())
-            })?;
-            let installed = install_runtime(spec, json_output).await?;
-            if json_output {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "success": true,
-                        "status": installed.status.as_str(),
-                        "runtime": installed.runtime.as_str(),
-                        "version": installed.version,
-                    })
-                );
-            }
-        }
+    let (runtime, version_spec) = parse_runtime_spec(spec)?;
 
-        "remove" | "rm" | "uninstall" => {
-            let spec = spec.ok_or_else(|| {
-                LpmError::Script("missing version. Usage: lpm use remove node@20".into())
-            })?;
-
-            let (runtime, version_spec) = parse_runtime_spec(spec)?;
-
-            validate_runtime_spec(runtime, &version_spec)?;
-            if lpm_runtime::node::is_channel_spec(&version_spec) {
-                return Err(LpmError::Script(
-                    "remove requires an explicit version, prefix, or semver range; `lts` and `latest` are not supported; named LTS channels are also excluded"
-                        .into(),
-                ));
-            }
-
-            let installed = list_installed(runtime)?;
-            let removed_versions = matching_installed_versions(runtime, &version_spec, &installed);
-            if removed_versions.is_empty() {
-                return Err(LpmError::Script(format!(
-                    "{}@{} is not currently installed. Run `lpm use --list {}` to see installed versions",
-                    runtime.as_str(),
-                    version_spec,
-                    runtime.as_str()
-                )));
-            }
-
-            let pin_warning = read_pinned_runtime_version(project_dir, runtime)?.filter(|pinned| {
-                (runtime == RuntimeKind::Node && lpm_runtime::node::is_channel_spec(pinned))
-                    || find_matching_installed(runtime, pinned, &removed_versions).is_some()
-            });
-
-            for version in &removed_versions {
-                uninstall_runtime(runtime, version)?;
-            }
-
-            if json_output {
-                let mut envelope = serde_json::json!({
-                    "success": true,
-                    "status": "removed",
-                    "runtime": runtime.as_str(),
-                    "versions": removed_versions,
-                });
-                if let Some(pinned) = pin_warning {
-                    envelope["warning"] = serde_json::Value::String(format!(
-                        "lpm.json still pins {}@{}; a later run may reinstall it",
-                        runtime.as_str(),
-                        pinned
-                    ));
-                }
-                println!("{}", serde_json::to_string_pretty(&envelope).unwrap());
-            } else {
-                if removed_versions.len() == 1 {
-                    use_ui::done_line(crate::install_ui::terminal_line!(
-                        "Removed {} {}",
-                        runtime.display_name(),
-                        install_ui::bold(&removed_versions[0])
-                    ));
-                } else {
-                    use_ui::done_line(crate::install_ui::terminal_line!(
-                        "Removed {} {} versions",
-                        install_ui::bold(&removed_versions.len().to_string()),
-                        runtime.display_name()
-                    ));
-                    for version in &removed_versions {
-                        use_ui::list_item(version);
-                    }
-                }
-                if let Some(pinned) = pin_warning {
-                    use_ui::warn(&format!(
-                        "lpm.json still pins {}@{}; a later run may reinstall it",
-                        runtime.as_str(),
-                        pinned
-                    ));
-                }
-            }
-        }
-
-        "list" | "ls" => {
-            let runtime = parse_runtime_filter(spec.unwrap_or("node"))?;
-            let versions = list_installed(runtime)?;
-
-            if json_output {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(
-                        &serde_json::json!({"success": true, "runtime": runtime.as_str(), "versions": versions})
-                    )
-                    .unwrap()
-                );
-            } else if versions.is_empty() {
-                use_ui::phase(&format!("No {} versions installed", runtime.display_name()));
-                use_ui::hint_line(&format!(
-                    "Run lpm use {}@{} to install one",
-                    runtime.as_str(),
-                    default_install_hint(runtime)
-                ));
-            } else {
-                use_ui::phase(&format!(
-                    "Installed {} versions ({})",
-                    runtime.display_name(),
-                    versions.len()
-                ));
-                for v in &versions {
-                    use_ui::list_item(v);
-                }
-            }
-        }
-
-        "pin" => {
-            let spec = spec.ok_or_else(|| {
-                LpmError::Script("missing version. Usage: lpm use pin node@22.5.0".into())
-            })?;
-            let (runtime, _) = parse_runtime_spec(spec)?;
-            let pin = pin_runtime(spec, project_dir, None)?;
-
-            if json_output {
-                let mut pinned = serde_json::Map::new();
-                pinned.insert(
-                    runtime.as_str().to_string(),
-                    serde_json::Value::String(pin.version.clone()),
-                );
-                let mut envelope = serde_json::json!({
-                    "success": true,
-                    "pinned": pinned,
-                    "installed": pin.installed,
-                });
-                if let Some(warning) = pin.warning {
-                    envelope["warning"] = serde_json::Value::String(warning);
-                }
-                println!("{envelope}");
-            } else {
-                print_pin_human(runtime, &pin.version, pin.warning.as_deref());
-            }
-        }
-
-        _ => {
-            return Err(LpmError::Script(format!(
-                "unknown action: '{action}'. Available: install, list, pin, remove"
-            )));
-        }
+    validate_runtime_spec(runtime, &version_spec)?;
+    if lpm_runtime::node::is_channel_spec(&version_spec) {
+        return Err(LpmError::Usage {
+            kind: UsageKind::ValueValidation,
+            message: "remove requires an explicit version, prefix, or semver range; `lts` and `latest` are not supported; named LTS channels are also excluded"
+                .into(),
+        });
     }
 
+    let installed = list_installed(runtime)?;
+    let removed_versions = matching_installed_versions(runtime, &version_spec, &installed);
+    if removed_versions.is_empty() {
+        return Err(LpmError::NotFound(format!(
+            "{}@{} is not currently installed. Run `lpm use --list {}` to see installed versions",
+            runtime.as_str(),
+            version_spec,
+            runtime.as_str()
+        )));
+    }
+
+    let pin_warning = read_pinned_runtime_version(project_dir, runtime)?.filter(|pinned| {
+        (runtime == RuntimeKind::Node && lpm_runtime::node::is_channel_spec(pinned))
+            || find_matching_installed(runtime, pinned, &removed_versions).is_some()
+    });
+
+    for version in &removed_versions {
+        uninstall_runtime(runtime, version)?;
+    }
+
+    if json_output {
+        let mut envelope = serde_json::json!({
+            "success": true,
+            "status": "removed",
+            "runtime": runtime.as_str(),
+            "versions": removed_versions,
+        });
+        if let Some(pinned) = pin_warning {
+            envelope["warning"] = serde_json::Value::String(format!(
+                "lpm.json still pins {}@{}; a later run may reinstall it",
+                runtime.as_str(),
+                pinned
+            ));
+        }
+        println!("{}", serde_json::to_string_pretty(&envelope).unwrap());
+    } else {
+        if removed_versions.len() == 1 {
+            use_ui::done_line(crate::install_ui::terminal_line!(
+                "Removed {} {}",
+                runtime.display_name(),
+                install_ui::bold(&removed_versions[0])
+            ));
+        } else {
+            use_ui::done_line(crate::install_ui::terminal_line!(
+                "Removed {} {} versions",
+                install_ui::bold(&removed_versions.len().to_string()),
+                runtime.display_name()
+            ));
+            for version in &removed_versions {
+                use_ui::list_item(version);
+            }
+        }
+        if let Some(pinned) = pin_warning {
+            use_ui::warn(&format!(
+                "lpm.json still pins {}@{}; a later run may reinstall it",
+                runtime.as_str(),
+                pinned
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `lpm use list [node|bun]`.
+fn list_runtimes(spec: Option<&str>, json_output: bool) -> Result<(), LpmError> {
+    let runtime = parse_runtime_filter(spec.unwrap_or("node"))?;
+    let versions = list_installed(runtime)?;
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({"success": true, "runtime": runtime.as_str(), "versions": versions})
+            )
+            .unwrap()
+        );
+    } else if versions.is_empty() {
+        use_ui::phase(&format!("No {} versions installed", runtime.display_name()));
+        use_ui::hint_line(&format!(
+            "Run lpm use {}@{} to install one",
+            runtime.as_str(),
+            default_install_hint(runtime)
+        ));
+    } else {
+        use_ui::phase(&format!(
+            "Installed {} versions ({})",
+            runtime.display_name(),
+            versions.len()
+        ));
+        for v in &versions {
+            use_ui::list_item(v);
+        }
+    }
+    Ok(())
+}
+
+/// `lpm use pin <spec>`: write the project pin without downloading.
+fn pin_project_runtime(
+    spec: &str,
+    project_dir: &std::path::Path,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let (runtime, _) = parse_runtime_spec(spec)?;
+    let pin = pin_runtime(spec, project_dir, None)?;
+
+    if json_output {
+        let mut pinned = serde_json::Map::new();
+        pinned.insert(
+            runtime.as_str().to_string(),
+            serde_json::Value::String(pin.version.clone()),
+        );
+        let mut envelope = serde_json::json!({
+            "success": true,
+            "pinned": pinned,
+            "installed": pin.installed,
+        });
+        if let Some(warning) = pin.warning {
+            envelope["warning"] = serde_json::Value::String(warning);
+        }
+        println!("{envelope}");
+    } else {
+        print_pin_human(runtime, &pin.version, pin.warning.as_deref());
+    }
     Ok(())
 }
 
@@ -359,7 +333,7 @@ async fn install_runtime(spec: &str, json_output: bool) -> Result<InstalledRunti
             let releases = lpm_runtime::node::fetch_index(&http_client).await?;
             let release =
                 lpm_runtime::node::resolve_version(&releases, &version_spec).ok_or_else(|| {
-                    LpmError::Script(format!(
+                    LpmError::NotFound(format!(
                         "no node.js release found matching '{version_spec}'"
                     ))
                 })?;
@@ -398,7 +372,7 @@ async fn install_runtime(spec: &str, json_output: bool) -> Result<InstalledRunti
             let releases = lpm_runtime::bun::fetch_releases(&http_client).await?;
             let release =
                 lpm_runtime::bun::resolve_version(&releases, &version_spec)?.ok_or_else(|| {
-                    LpmError::Script(format!("no Bun release found matching '{version_spec}'"))
+                    LpmError::NotFound(format!("no Bun release found matching '{version_spec}'"))
                 })?;
             let version = release.version_bare().to_string();
             if !json_output {
@@ -422,7 +396,7 @@ async fn install_runtime(spec: &str, json_output: bool) -> Result<InstalledRunti
             }
 
             let asset = release.asset_for_platform(&platform).ok_or_else(|| {
-                LpmError::Script(format!(
+                LpmError::Runtime(format!(
                     "no Bun asset found for platform {} in {}",
                     platform, release.tag_name
                 ))
@@ -538,11 +512,14 @@ fn parse_runtime_spec(spec: &str) -> Result<(RuntimeKind, String), LpmError> {
     if let Some((runtime, version)) = spec.split_once('@') {
         let runtime = parse_runtime_filter(runtime)?;
         if version.is_empty() {
-            return Err(LpmError::Script(format!(
-                "missing version. Usage: lpm use {}@{}",
-                runtime.as_str(),
-                default_install_hint(runtime)
-            )));
+            return Err(LpmError::Usage {
+                kind: UsageKind::ValueValidation,
+                message: format!(
+                    "missing version. Usage: lpm use {}@{}",
+                    runtime.as_str(),
+                    default_install_hint(runtime)
+                ),
+            });
         }
         Ok((runtime, version.to_string()))
     } else {
@@ -551,10 +528,9 @@ fn parse_runtime_spec(spec: &str) -> Result<(RuntimeKind, String), LpmError> {
 }
 
 fn parse_runtime_filter(runtime: &str) -> Result<RuntimeKind, LpmError> {
-    RuntimeKind::from_str(runtime).map_err(|()| {
-        LpmError::Script(format!(
-            "runtime '{runtime}' not supported. Currently supported: node, bun"
-        ))
+    RuntimeKind::from_str(runtime).map_err(|()| LpmError::Usage {
+        kind: UsageKind::InvalidValue,
+        message: format!("runtime '{runtime}' not supported. Currently supported: node, bun"),
     })
 }
 
@@ -734,10 +710,10 @@ fn read_pinned_runtime_version(
     ) {
         Ok(content) => content,
         Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(LpmError::Io(std::io::Error::new(error.kind(), error))),
     };
     let config: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
-        .map_err(|e| LpmError::Script(format!("failed to parse lpm.json: {e}")))?;
+        .map_err(|e| LpmError::ProjectFile(format!("failed to parse lpm.json: {e}")))?;
 
     Ok(config["runtime"][runtime.as_str()]
         .as_str()
@@ -764,7 +740,24 @@ fn write_runtime_pin(
         Ok(lpm_common::LpmJsonMutation::Changed(()))
     })
     .map(|_| ())
-    .map_err(|error| LpmError::Script(error.to_string()))
+    .map_err(lpm_json_update_error)
+}
+
+/// An lpm.json update failure under its own code: an I/O failure is `io`,
+/// and a refusal or a file that can't be updated is `project_file`.
+fn lpm_json_update_error(error: lpm_common::LpmJsonTransactionError) -> LpmError {
+    use lpm_common::LpmJsonTransactionError as Transaction;
+    let kind = match &error {
+        Transaction::ProjectDirectory { source, .. } | Transaction::Write { source, .. } => {
+            Some(source.kind())
+        }
+        Transaction::Read(read) | Transaction::ReadLocalState(read) => Some(read.kind()),
+        _ => None,
+    };
+    match kind {
+        Some(kind) => LpmError::Io(std::io::Error::new(kind, error.to_string())),
+        None => LpmError::ProjectFile(error.to_string()),
+    }
 }
 
 /// Validate a pin version string.
@@ -975,5 +968,51 @@ mod tests {
             assert!(error.to_string().contains("lpm.json"));
             assert_eq!(std::fs::read_to_string(path).unwrap(), input);
         }
+    }
+
+    #[test]
+    fn lpm_json_read_failures_keep_their_io_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lpm.json"), [0xff, 0xfe]).unwrap();
+        let denied = || lpm_common::BoundedReadError::Io {
+            path: dir.path().join("lpm.json"),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        };
+        let kind_of = |error: LpmError| match error {
+            LpmError::Io(error) => error.kind(),
+            other => panic!("expected an I/O error, got {other:?}"),
+        };
+
+        assert_eq!(
+            kind_of(read_pinned_runtime_version(dir.path(), RuntimeKind::Node).unwrap_err()),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            kind_of(write_runtime_pin(dir.path(), RuntimeKind::Node, "22.5.0").unwrap_err()),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            kind_of(lpm_json_update_error(
+                lpm_common::LpmJsonTransactionError::Read(denied())
+            )),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            kind_of(lpm_json_update_error(
+                lpm_common::LpmJsonTransactionError::ReadLocalState(denied())
+            )),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn read_pinned_runtime_version_reports_malformed_lpm_json_as_a_project_file_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lpm.json"), "{ malformed").unwrap();
+
+        let error = read_pinned_runtime_version(dir.path(), RuntimeKind::Node).unwrap_err();
+
+        assert_eq!(error.error_code(), "project_file", "{error}");
+        assert!(error.to_string().contains("failed to parse lpm.json"));
     }
 }

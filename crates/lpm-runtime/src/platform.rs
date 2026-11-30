@@ -14,17 +14,36 @@ pub struct Platform {
     pub arch: &'static str,
 }
 
+/// This host's OS or CPU has no pre-built binaries. Each caller reports it
+/// under its own error code: managed runtimes, plugins and engines all
+/// detect the platform the same way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedPlatform(String);
+
+impl std::fmt::Display for UnsupportedPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedPlatform {}
+
 impl Platform {
-    /// Detect the current platform.
+    /// Detect the current platform for a managed runtime download.
     ///
-    /// Returns an error with a clear message listing supported platforms
-    /// if the current OS or architecture is not recognized.
+    /// Returns [`LpmError::Runtime`] with a message listing supported
+    /// platforms if the current OS or architecture is not recognized.
     pub fn current() -> Result<Self, LpmError> {
+        Self::detect().map_err(|unsupported| LpmError::Runtime(unsupported.0))
+    }
+
+    /// Detect the current platform, leaving the error code to the caller.
+    pub fn detect() -> Result<Self, UnsupportedPlatform> {
         let os = detect_os();
         let arch = detect_arch();
 
         if os == "unknown" {
-            return Err(LpmError::Script(format!(
+            return Err(UnsupportedPlatform(format!(
                 "unsupported operating system (target_os = \"{}\"). \
 				 Supported platforms: {SUPPORTED_PLATFORMS}",
                 std::env::consts::OS
@@ -32,7 +51,7 @@ impl Platform {
         }
 
         if arch == "unknown" {
-            return Err(LpmError::Script(format!(
+            return Err(UnsupportedPlatform(format!(
                 "unsupported CPU architecture (target_arch = \"{}\"). \
 				 Supported platforms: {SUPPORTED_PLATFORMS}",
                 std::env::consts::ARCH

@@ -564,13 +564,10 @@ fn use_list_excludes_directories_at_runtime_binary_paths() {
     assert_eq!(envelope["versions"], serde_json::json!([]));
 }
 
-/// `lpm --json use --pin` without a spec must surface the missing-spec
-/// error as a parseable JSON envelope on stdout. The bare `lpm use
-/// node@<v>` install path is out of scope for the workflow tier (real
-/// nodejs.org download), but the validation error path is the cheapest
-/// contract that proves the surface is machine-readable under --json.
+/// `lpm --json use --pin` without a spec is rejected by the parser, so it
+/// exits 2 with a `usage` envelope on stdout like any other argument error.
 #[test]
-fn use_pin_without_spec_under_json_emits_error_envelope_on_stdout() {
+fn use_pin_without_spec_under_json_is_a_parser_usage_error() {
     let project = TempProject::empty(r#"{"name":"use-pin-no-spec","version":"1.0.0"}"#);
 
     let output = lpm(&project)
@@ -578,16 +575,64 @@ fn use_pin_without_spec_under_json_emits_error_envelope_on_stdout() {
         .output()
         .expect("failed to run lpm --json use --pin");
 
+    assert_eq!(output.status.code(), Some(2));
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let envelope: serde_json::Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|e| panic!("--json use --pin must emit JSON: {e}\n---\n{stdout}"));
     assert_eq!(envelope["success"], serde_json::json!(false));
-    assert!(
-        envelope["error"]
-            .as_str()
-            .is_some_and(|s| s.contains("missing version") || s.contains("Usage")),
-        "error must reference the missing-version condition, got: {envelope}",
+    assert_eq!(envelope["error_code"], "usage");
+    assert_eq!(envelope["kind"], "missing_required_argument");
+}
+
+#[test]
+fn use_action_word_without_spec_is_a_usage_error_with_status_2() {
+    let project = TempProject::empty(r#"{"name":"use-action-no-spec","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "use", "remove"])
+        .output()
+        .expect("failed to run lpm --json use remove");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("usage error must be one JSON document");
+    assert_eq!(envelope["error_code"], "usage");
+    assert_eq!(envelope["kind"], "missing_required_argument");
+    assert_eq!(
+        envelope["error"],
+        "missing version. Usage: lpm use remove node@20"
     );
+}
+
+#[test]
+fn use_unsupported_runtime_is_an_invalid_value_usage_error() {
+    let project = TempProject::empty(r#"{"name":"use-deno","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "use", "--list", "deno"])
+        .output()
+        .expect("failed to run lpm --json use --list deno");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("usage error must be one JSON document");
+    assert_eq!(envelope["error_code"], "usage");
+    assert_eq!(envelope["kind"], "invalid_value");
+}
+
+#[test]
+fn use_remove_of_a_runtime_that_is_not_installed_is_not_found() {
+    let project = TempProject::empty(r#"{"name":"use-remove-missing","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "use", "remove", "node@20"])
+        .output()
+        .expect("failed to run lpm --json use remove node@20");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("failure must be one JSON document");
+    assert_eq!(envelope["error_code"], "not_found");
 }
 
 #[test]
@@ -860,6 +905,102 @@ fn use_exact_installed_node_json_emits_one_install_and_pin_envelope() {
     );
 }
 
+/// A Node archive whose single top-level directory has no `node` binary.
+fn make_node_archive_without_executable(version: &str) -> Vec<u8> {
+    let root_dir = format!("node-v{version}-{}", current_node_dist_suffix());
+    let readme = b"no runtime here\n";
+    if cfg!(windows) {
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        let options = SimpleFileOptions::default();
+        writer
+            .add_directory(format!("{root_dir}/"), options)
+            .expect("add node zip root dir");
+        writer
+            .start_file(format!("{root_dir}/README.md"), options)
+            .expect("start README in node zip");
+        writer.write_all(readme).expect("write README in node zip");
+        writer.finish().expect("finish node zip").into_inner()
+    } else {
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = Builder::new(encoder);
+        let mut dir_header = tar::Header::new_gnu();
+        dir_header.set_entry_type(tar::EntryType::Directory);
+        dir_header.set_mode(0o755);
+        dir_header.set_size(0);
+        dir_header.set_cksum();
+        builder
+            .append_data(&mut dir_header, format!("{root_dir}/"), std::io::empty())
+            .expect("append node root dir to tarball");
+        let mut readme_header = tar::Header::new_gnu();
+        readme_header.set_mode(0o644);
+        readme_header.set_size(readme.len() as u64);
+        readme_header.set_cksum();
+        builder
+            .append_data(
+                &mut readme_header,
+                format!("{root_dir}/README.md"),
+                std::io::Cursor::new(readme),
+            )
+            .expect("append README to tarball");
+        let encoder = builder.into_inner().expect("finish node tar builder");
+        encoder.finish().expect("finish node tarball")
+    }
+}
+
+#[tokio::test]
+async fn use_install_node_archive_without_an_executable_is_a_runtime_error() {
+    let server = MockServer::start().await;
+    let version = "22.12.0";
+    let archive_name = current_node_archive_name(version);
+    let archive_bytes = make_node_archive_without_executable(version);
+    let archive_sha = sha256_hex(&archive_bytes);
+    let base_url = format!("{}/node-dist", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path(format!("/node-dist/v{version}/{archive_name}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive_bytes))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/node-dist/v{version}/SHASUMS256.txt")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(format!("{archive_sha}  {archive_name}\n")),
+        )
+        .mount(&server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"use-runtime-error","version":"1.0.0"}"#);
+    write_node_index_cache(
+        &project,
+        &serde_json::to_string(&serde_json::json!([{
+            "version": format!("v{version}"),
+            "date": "2026-04-15",
+            "lts": "Jod"
+        }]))
+        .unwrap(),
+    );
+
+    let output = lpm(&project)
+        .env("LPM_NODE_DIST_BASE_URL", base_url)
+        .args(["--json", "use", "node@22.12.0"])
+        .output()
+        .expect("install a Node archive that lacks its executable");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("failure output must be one JSON document");
+    assert_eq!(envelope["error_code"], "runtime");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("does not contain a valid runtime executable")),
+        "got: {envelope}"
+    );
+    assert!(!managed_node_dir(&project, version).exists());
+    assert!(!project.path().join("lpm.json").exists());
+}
+
 #[tokio::test]
 async fn use_json_reports_installed_runtime_when_project_pin_write_fails() {
     let server = MockServer::start().await;
@@ -1030,6 +1171,30 @@ fn use_pin_bun_lts_rejects_with_clear_message() {
         stderr.contains("bun@latest") && stderr.contains("bun@<version>"),
         "bun@lts rejection should point at the supported Bun spec forms, got:\n{stderr}"
     );
+}
+
+#[test]
+fn use_remove_reports_a_malformed_lpm_json_as_a_project_file_error_and_keeps_the_runtime() {
+    let project = TempProject::empty(r#"{"name":"use-remove-bad-config","version":"1.0.0"}"#);
+    seed_installed_node(&project, "20.18.0");
+    project.write_file("lpm.json", "{ malformed");
+
+    let output = lpm(&project)
+        .args(["--json", "use", "remove", "node@20.18.0"])
+        .output()
+        .expect("failed to run lpm use remove with a malformed lpm.json");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the failure must be one JSON document");
+    assert_eq!(envelope["error_code"], "project_file", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("failed to parse lpm.json")),
+        "{envelope}"
+    );
+    assert!(managed_node_dir(&project, "20.18.0").exists());
 }
 
 #[test]

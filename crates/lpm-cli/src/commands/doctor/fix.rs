@@ -54,12 +54,12 @@ impl RuntimeInstallContext {
     }
 
     fn platform(&mut self) -> Result<lpm_runtime::platform::Platform, LpmError> {
-        if self.platform.is_none() {
-            self.platform = Some(lpm_runtime::platform::Platform::current()?);
+        if let Some(platform) = &self.platform {
+            return Ok(platform.clone());
         }
-        self.platform
-            .clone()
-            .ok_or_else(|| LpmError::Script("runtime platform was not initialized".into()))
+        let platform = lpm_runtime::platform::Platform::current()?;
+        self.platform = Some(platform.clone());
+        Ok(platform)
     }
 }
 
@@ -100,7 +100,7 @@ pub(super) fn confirm_before_apply(
     if confirmed {
         Ok(true)
     } else {
-        Err(LpmError::Script(
+        Err(LpmError::ConfirmationDeclined(
             "Automatic fixes were declined. No changes were made.".into(),
         ))
     }
@@ -239,9 +239,7 @@ async fn apply_one(
         }
         DoctorFix::RemoveObsoleteBinaryLockfile => {
             phase(json_output, "fixing: removing lpm.lockb");
-            fix_obsolete_binary_lockfile(project_dir)
-                .map(|()| Some("removed lpm.lockb".into()))
-                .map_err(LpmError::Script)
+            fix_obsolete_binary_lockfile(project_dir).map(|()| Some("removed lpm.lockb".into()))
         }
         DoctorFix::InstallNodeSpec | DoctorFix::InstallNode22 => {
             let spec = target_node_spec(check)?;
@@ -328,7 +326,7 @@ async fn install_node(context: &mut RuntimeInstallContext, spec: &str) -> Result
     let platform = context.platform()?;
     let releases = lpm_runtime::node::fetch_index(&client).await?;
     let release = lpm_runtime::node::resolve_version(&releases, spec)
-        .ok_or_else(|| LpmError::Script(format!("no Node.js release found matching '{spec}'")))?;
+        .ok_or_else(|| LpmError::NotFound(format!("no Node.js release found matching '{spec}'")))?;
     lpm_runtime::download::install_node(&client, &release, &platform).await
 }
 
@@ -338,9 +336,9 @@ async fn install_bun(context: &mut RuntimeInstallContext, spec: &str) -> Result<
     let platform = context.platform()?;
     let releases = lpm_runtime::bun::fetch_releases(&client).await?;
     let release = lpm_runtime::bun::resolve_version(&releases, spec)?
-        .ok_or_else(|| LpmError::Script(format!("no Bun release found matching '{spec}'")))?;
+        .ok_or_else(|| LpmError::NotFound(format!("no Bun release found matching '{spec}'")))?;
     let asset = release.asset_for_platform(&platform).ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Runtime(format!(
             "no Bun asset found for platform {platform} in {}",
             release.tag_name
         ))
@@ -377,7 +375,7 @@ fn target_plugin_name(check: &Check) -> Result<&str, LpmError> {
 }
 
 fn missing_target(check: &Check, target: &str) -> LpmError {
-    LpmError::Script(format!(
+    LpmError::Internal(format!(
         "doctor catalog invariant failed: `{}` has no structured {target}",
         check.code()
     ))

@@ -391,13 +391,13 @@ fn run_generate(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let extra_permitted_dns = lpm_runner::lpm_json::read_lpm_json(project_dir)
-        .map_err(LpmError::Script)?
+        .map_err(LpmError::Cert)?
         .map(|config| {
             lpm_runner::lpm_json::validated_cert_extra_permitted_dns(&config)
                 .map(|entries| lpm_cert::name_constraints::dns_subtrees_from_entries(&entries))
         })
         .transpose()
-        .map_err(LpmError::Script)?
+        .map_err(LpmError::Cert)?
         .unwrap_or_default();
 
     let setup = lpm_cert::ensure_https_with_consent_and_permitted_dns(

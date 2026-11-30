@@ -162,7 +162,7 @@ fn scan_installed_packages(
             return Err(secret_scan_limit_error(limit));
         }
         if let Some(reason) = &result.incomplete_reason {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Audit(format!(
                 "secret scan incomplete for {}: {reason}; no clean result was reported",
                 package.name
             )));
@@ -188,7 +188,7 @@ fn secret_scan_limit_error(limit: SecretScanLimit) -> LpmError {
             lpm_security::behavioral::secrets::SECRET_SCAN_MAX_FINDINGS.to_string()
         }
     };
-    LpmError::Script(format!(
+    LpmError::Audit(format!(
         "secret scan stopped at the {maximum} {limit} limit; no clean result was reported"
     ))
 }
@@ -200,13 +200,13 @@ fn discover_installed_packages(
     let node_modules = project_dir.join("node_modules");
     let metadata = std::fs::symlink_metadata(&node_modules).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            LpmError::Script("no node_modules found. Run `lpm install` first.".into())
+            LpmError::NotFound("no node_modules found. Run `lpm install` first.".into())
         } else {
-            LpmError::Script(format!("failed to inspect node_modules: {error}"))
+            LpmError::Audit(format!("failed to inspect node_modules: {error}"))
         }
     })?;
     if !metadata.is_dir() || lpm_common::is_symlink_or_junction(&metadata) {
-        return Err(LpmError::Script(
+        return Err(LpmError::ProjectLayout(
             "project node_modules must be a real directory before secrets can be audited".into(),
         ));
     }
@@ -242,14 +242,14 @@ fn discover_installed_packages(
             continue;
         }
         let entries = std::fs::read_dir(&directory).map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Audit(format!(
                 "failed to read installed package directory {}: {error}",
                 directory.display()
             ))
         })?;
         for entry in entries {
             let entry = entry.map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::Audit(format!(
                     "failed to enumerate installed packages in {}: {error}",
                     lpm_common::sanitize_terminal_inline(&directory.display().to_string())
                 ))
@@ -295,14 +295,14 @@ fn collect_scope_packages(
         return Ok(());
     };
     let entries = std::fs::read_dir(&scope).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Audit(format!(
             "failed to read installed package scope {}: {error}",
             scope.display()
         ))
     })?;
     for entry in entries {
         let entry = entry.map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Audit(format!(
                 "failed to enumerate installed package scope {}: {error}",
                 lpm_common::sanitize_terminal_inline(&scope.display().to_string())
             ))
@@ -335,7 +335,7 @@ fn collect_package(
         return Ok(());
     }
     if packages.len() == AUDIT_SECRET_SCAN_MAX_PACKAGES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Audit(format!(
             "secret scan stopped at the {AUDIT_SECRET_SCAN_MAX_PACKAGES} package limit; no clean result was reported"
         )));
     }
@@ -366,7 +366,7 @@ fn canonicalize_scannable_directory(
             match std::fs::symlink_metadata(directory) {
                 Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 _ => {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Audit(format!(
                         "failed to resolve installed package path {}: {error}",
                         lpm_common::sanitize_terminal_inline(&directory.display().to_string())
                     )));
@@ -374,7 +374,7 @@ fn canonicalize_scannable_directory(
             }
         }
         Err(error) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Audit(format!(
                 "failed to resolve installed package path {}: {error}",
                 lpm_common::sanitize_terminal_inline(&directory.display().to_string())
             )));
@@ -389,7 +389,7 @@ fn canonicalize_scannable_directory(
     if canonical.starts_with(&roots.project) {
         return Ok(None);
     }
-    Err(LpmError::Script(format!(
+    Err(LpmError::Audit(format!(
         "refusing to scan an installed package link outside approved package roots: {}",
         lpm_common::sanitize_terminal_inline(&directory.display().to_string())
     )))

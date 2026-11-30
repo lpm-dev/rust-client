@@ -52,29 +52,57 @@ pub(super) fn check_lockfile_state(lockfile: &DiagnosticLockfile) -> Vec<Check> 
 }
 
 /// Fix: remove the obsolete `lpm.lockb` beside the project's `lpm.lock`.
-pub(super) fn fix_obsolete_binary_lockfile(project_dir: &Path) -> Result<(), String> {
-    let expected_lock_path = lpm_lockfile::Lockfile::locate_for_project(project_dir)
-        .map_err(|_| "lpm.lock not found — cannot locate lpm.lockb".to_string())?;
+pub(super) fn fix_obsolete_binary_lockfile(project_dir: &Path) -> Result<(), lpm_common::LpmError> {
+    use lpm_common::LpmError;
+    let expected_lock_path =
+        lpm_lockfile::Lockfile::locate_for_project(project_dir).map_err(|error| match error {
+            lpm_lockfile::LockfileError::NotFound(_) => {
+                LpmError::NotFound("lpm.lock not found — cannot locate lpm.lockb".into())
+            }
+            error => lockfile_read_failure(project_dir, error),
+        })?;
     let lock_root = expected_lock_path.parent().ok_or_else(|| {
-        format!(
+        LpmError::Internal(format!(
             "cannot determine the project root for {}",
             expected_lock_path.display()
-        )
+        ))
     })?;
     lpm_common::with_exclusive_lock(lpm_common::project_install_lock(lock_root), || {
         let lock_path = lpm_lockfile::Lockfile::locate_for_project(project_dir)
-            .map_err(|error| lpm_common::LpmError::Script(format!("read lpm.lock failed: {error}")))?;
+            .map_err(|error| lockfile_read_failure(project_dir, error))?;
         if lock_path != expected_lock_path {
-            return Err(lpm_common::LpmError::Script(format!(
+            return Err(LpmError::ProjectFile(format!(
                 "the owning lockfile changed from {} to {} while waiting for the install transaction; retry lpm doctor --fix",
                 expected_lock_path.display(),
                 lock_path.display(),
             )));
         }
         lpm_lockfile::remove_obsolete_binary_lockfile(&lock_path)
-            .map_err(|error| lpm_common::LpmError::Script(error.to_string()))
+            .map_err(|error| LpmError::Io(std::io::Error::other(error.to_string())))
     })
-    .map_err(|error| error.to_string())
+}
+
+/// A failure locating the project's `lpm.lock`, which reads and parses it: a
+/// missing lockfile is `not_found`, a filesystem failure `io`, with the
+/// operating system's kind when the read failed, and a file that isn't a
+/// valid lockfile `lockfile`.
+fn lockfile_read_failure(
+    project_dir: &Path,
+    error: lpm_lockfile::LockfileError,
+) -> lpm_common::LpmError {
+    use lpm_common::LpmError;
+    let message = format!(
+        "read lpm.lock for {} failed: {error}",
+        project_dir.display()
+    );
+    match error {
+        lpm_lockfile::LockfileError::NotFound(_) => LpmError::NotFound(message),
+        lpm_lockfile::LockfileError::Read { kind, .. } => {
+            LpmError::Io(std::io::Error::new(kind, message))
+        }
+        lpm_lockfile::LockfileError::Io(_) => LpmError::Io(std::io::Error::other(message)),
+        _ => LpmError::Lockfile(message),
+    }
 }
 
 pub(super) fn check_deps_in_sync(
@@ -552,8 +580,88 @@ mod tests {
     fn fix_obsolete_binary_lockfile_fails_without_a_lockfile() {
         let dir = tempfile::tempdir().unwrap();
 
-        let result = fix_obsolete_binary_lockfile(dir.path());
+        let error = fix_obsolete_binary_lockfile(dir.path()).unwrap_err();
 
-        assert!(result.unwrap_err().contains("not found"));
+        assert_eq!(error.error_code(), "not_found");
+        assert!(error.to_string().contains("not found"));
+    }
+
+    #[test]
+    fn fix_obsolete_binary_lockfile_keeps_the_kind_of_a_lockfile_read_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("lpm.lock");
+        std::fs::create_dir(&lock_path).unwrap();
+        std::fs::write(dir.path().join("lpm.lockb"), b"LPMB leftover").unwrap();
+        let read_failure = lpm_common::read_text_file_capped(
+            &lock_path,
+            lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
+        )
+        .expect_err("a directory is not a readable lockfile");
+        assert_ne!(read_failure.kind(), std::io::ErrorKind::Other);
+
+        let error = fix_obsolete_binary_lockfile(dir.path()).unwrap_err();
+
+        assert!(
+            matches!(&error, lpm_common::LpmError::Io(io) if io.kind() == read_failure.kind()),
+            "the read's kind must survive: {error:?}"
+        );
+        assert!(dir.path().join("lpm.lockb").exists());
+    }
+
+    #[test]
+    fn fix_obsolete_binary_lockfile_reports_a_corrupt_lockfile_as_a_lockfile_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lpm.lock"), "this is = not [ a lockfile\n").unwrap();
+        std::fs::write(dir.path().join("lpm.lockb"), b"LPMB leftover").unwrap();
+
+        let error = fix_obsolete_binary_lockfile(dir.path()).unwrap_err();
+
+        assert_eq!(error.error_code(), "lockfile", "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&dir.path().display().to_string()),
+            "the error must name the project: {error}"
+        );
+        assert!(dir.path().join("lpm.lockb").exists());
+    }
+
+    #[test]
+    fn fix_obsolete_binary_lockfile_reports_a_lockfile_corrupted_during_the_wait_as_a_lockfile_error()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().to_path_buf();
+        let lockfile_path = project_dir.join("lpm.lock");
+        lpm_lockfile::Lockfile::new()
+            .write_to_file(&lockfile_path)
+            .unwrap();
+        std::fs::write(project_dir.join("lpm.lockb"), b"LPMB leftover").unwrap();
+        let lock_path = lpm_common::project_install_lock(&project_dir);
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+
+        lpm_common::with_exclusive_lock(&lock_path, || {
+            let repair_project_dir = project_dir.clone();
+            std::thread::spawn(move || {
+                finished_tx
+                    .send(fix_obsolete_binary_lockfile(&repair_project_dir))
+                    .unwrap();
+            });
+            assert!(
+                finished_rx
+                    .recv_timeout(std::time::Duration::from_millis(200))
+                    .is_err(),
+                "the removal must wait for the active install transaction"
+            );
+            std::fs::write(&lockfile_path, "this is = not [ a lockfile\n").unwrap();
+            Ok::<_, lpm_common::LpmError>(())
+        })
+        .unwrap();
+
+        let error = finished_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the removal must finish after the install transaction releases its lock")
+            .unwrap_err();
+        assert_eq!(error.error_code(), "lockfile", "{error}");
+        assert!(project_dir.join("lpm.lockb").exists());
     }
 }

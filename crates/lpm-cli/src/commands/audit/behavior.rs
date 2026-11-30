@@ -352,7 +352,6 @@ mod tests {
                 dependencies: Vec::new(),
             }],
             lpm_lockfile: None,
-            lpm_lockfile_content: None,
             workspace_root: None,
         };
         let mut results = Vec::new();
@@ -418,7 +417,6 @@ mod tests {
                 dependencies: Vec::new(),
             }],
             lpm_lockfile: None,
-            lpm_lockfile_content: None,
             workspace_root: None,
         };
         std::fs::rename(&package_dir, project.path().join("detached-package")).unwrap();

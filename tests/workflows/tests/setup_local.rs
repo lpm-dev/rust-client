@@ -3,7 +3,7 @@ mod support;
 use sha2::{Digest, Sha256};
 use support::auth_state::{SessionSeed, seed_sessions};
 use support::mock_registry::MockRegistry;
-use support::{TempProject, lpm_spawnable_with_registry, lpm_with_registry};
+use support::{TempProject, lpm, lpm_spawnable_with_registry, lpm_with_registry};
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
@@ -1305,6 +1305,82 @@ async fn setup_local_rejects_invalid_days_and_removed_scoped_before_network_or_w
         assert!(!project.file_exists(".gitignore"));
         let requests = mock.server().received_requests().await.unwrap();
         assert!(requests.is_empty(), "rejected setup must be network-free");
+    }
+}
+
+/// A bad registry URL typed as `--registry` is a usage error, while the same
+/// value from `LPM_REGISTRY_URL` is a config error: no argument was wrong.
+#[test]
+fn setup_reports_a_bad_registry_url_by_where_it_came_from() {
+    let project = TempProject::empty(r#"{"name":"setup","version":"1.0.0"}"#);
+    let bad_registry = "ftp://registry.example";
+    let envelope_of = |output: &std::process::Output| -> serde_json::Value {
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "setup must emit one JSON document: {error}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    };
+
+    let typed = lpm(&project)
+        .args(["--json", "--registry", bad_registry, "setup", "local"])
+        .output()
+        .expect("run setup local with a typed registry");
+    assert_eq!(typed.status.code(), Some(2));
+    let envelope = envelope_of(&typed);
+    assert_eq!(envelope["error_code"], "usage");
+    assert_eq!(envelope["kind"], "value_validation");
+
+    let from_environment = lpm(&project)
+        .env("LPM_REGISTRY_URL", bad_registry)
+        .args(["--json", "setup", "local"])
+        .output()
+        .expect("run setup local with LPM_REGISTRY_URL");
+    assert_eq!(from_environment.status.code(), Some(1));
+    assert_eq!(envelope_of(&from_environment)["error_code"], "config");
+
+    let ci_flag = lpm(&project)
+        .args(["--json", "setup", "ci", "npmrc", "-r", bad_registry])
+        .output()
+        .expect("run setup ci npmrc with a bad -r");
+    assert_eq!(ci_flag.status.code(), Some(2));
+    let envelope = envelope_of(&ci_flag);
+    assert_eq!(envelope["error_code"], "usage");
+    assert_eq!(envelope["kind"], "value_validation");
+
+    assert!(!project.file_exists(".npmrc"));
+}
+
+#[test]
+fn setup_help_names_lpm_registry_url_without_printing_its_value() {
+    let project = TempProject::empty(r#"{"name":"setup","version":"1.0.0"}"#);
+    for command in [["setup", "local"].as_slice(), &["setup", "ci", "npmrc"]] {
+        let output = lpm(&project)
+            .env(
+                "LPM_REGISTRY_URL",
+                "https://lpm-test-user:lpm-test-secret@example.invalid/?token=lpm-test-token",
+            )
+            .args(command)
+            .arg("--help")
+            .output()
+            .expect("run setup --help");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stdout.contains("LPM_REGISTRY_URL"),
+            "help still names the variable: {stdout}"
+        );
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(
+                !stdout.contains(secret) && !stderr.contains(secret),
+                "`lpm {} --help` printed `{secret}`:\nstdout: {stdout}\nstderr: {stderr}",
+                command.join(" ")
+            );
+        }
     }
 }
 

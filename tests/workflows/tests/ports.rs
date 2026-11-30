@@ -949,6 +949,8 @@ fn ports_reset_rejects_unreadable_or_invalid_saved_state() {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["success"], false);
         assert!(value["error"].as_str().unwrap().contains("ports.toml"));
+        let expected_code = if directory { "io" } else { "ports" };
+        assert_eq!(value["error_code"], expected_code);
         if !directory {
             assert_eq!(std::fs::read_to_string(&state).unwrap(), "[broken state");
         }
@@ -987,9 +989,53 @@ fn ports_reset_reports_failed_state_replacement() {
     );
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["success"], false);
+    assert_eq!(value["error_code"], "io");
     assert!(
         value["error"].as_str().unwrap().contains("ports.toml"),
         "{value}"
     );
     assert_eq!(std::fs::read_to_string(&state).unwrap(), original);
+}
+
+#[test]
+fn ports_argument_mistakes_are_usage_errors_with_status_2() {
+    let project = TempProject::empty(r#"{"name":"ports-test","version":"1.0.0"}"#);
+    for (args, kind) in [
+        (
+            &["--json", "ports", "inspect"][..],
+            "missing_required_argument",
+        ),
+        (
+            &["--json", "ports", "kill", "3010-3000"],
+            "value_validation",
+        ),
+        (&["--json", "ports", "frobnicate", "3000"], "invalid_value"),
+        (&["--json", "ports", "kill", "--all"], "argument_conflict"),
+        (
+            &["--json", "ports", "kill", "3000", "--pid", "42"],
+            "argument_conflict",
+        ),
+    ] {
+        let output = lpm(&project).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{args:?} must emit one JSON document: {error}"));
+        assert_eq!(value["error_code"], "usage", "{args:?}");
+        assert_eq!(value["kind"], kind, "{args:?}");
+    }
+}
+
+#[test]
+fn ports_list_with_unreadable_services_config_is_a_ports_error() {
+    let project = TempProject::empty(r#"{"name":"ports-test","version":"1.0.0"}"#);
+    project.write_file("lpm.json", "{ malformed");
+
+    let output = lpm(&project)
+        .args(["--json", "ports", "list"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error_code"], "ports");
 }

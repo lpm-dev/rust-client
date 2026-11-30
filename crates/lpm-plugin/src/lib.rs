@@ -72,6 +72,11 @@ pub enum PluginInstallEvent {
     },
 }
 
+fn current_plugin_platform() -> Result<lpm_runtime::platform::Platform, LpmError> {
+    lpm_runtime::platform::Platform::detect()
+        .map_err(|unsupported| LpmError::Plugin(unsupported.to_string()))
+}
+
 /// Ensure a plugin is installed for the current platform and return
 /// the path to its binary.
 ///
@@ -103,7 +108,7 @@ pub async fn ensure_plugin(
         None => versions::get_latest_version(def).await,
     };
 
-    let platform = lpm_runtime::platform::Platform::current()?;
+    let platform = current_plugin_platform()?;
     let platform_str = platform.to_string();
 
     let force = std::env::var("LPM_FORCE_TOOL_INSTALL").is_ok_and(|v| v == "true" || v == "1");
@@ -354,7 +359,7 @@ async fn run_update_under_lock(
     } else {
         approved
     };
-    let platform = lpm_runtime::platform::Platform::current()?;
+    let platform = current_plugin_platform()?;
 
     install_locked(def, &target, &platform, def.name, false, true, observer).await?;
 
@@ -392,7 +397,7 @@ pub fn find_installed_for_current_platform(
     binary_name: &str,
 ) -> Option<(String, PathBuf)> {
     let plugins_root = store::plugins_dir().ok()?;
-    let platform = lpm_runtime::platform::Platform::current().ok()?.to_string();
+    let platform = lpm_runtime::platform::Platform::detect().ok()?.to_string();
     lpm_common::with_shared_lock(store::plugin_update_lock_path(plugin_name).ok()?, || {
         Ok(find_installed_for_current_platform_at(
             &plugins_root,

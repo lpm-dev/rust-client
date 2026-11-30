@@ -194,14 +194,22 @@ mod tty {
         let (status, transcript) = run_doctor_fix_in_pty(project.path(), lpm_home.path(), b"n\r");
         let transcript = common::strip_ansi(&transcript);
 
-        assert!(!status.success(), "declined doctor unexpectedly succeeded");
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "declined doctor must exit 1\n{transcript}"
+        );
         assert!(
             project.path().join("lpm.lockb").exists(),
             "declined confirmation must not apply the planned fix\n{transcript}"
         );
         assert!(
             transcript.contains("Automatic fixes were declined. No changes were made."),
-            "the decline error must state that no changes were made\n{transcript}"
+            "the decline must state that no changes were made\n{transcript}"
+        );
+        assert!(
+            !transcript.contains("Script error"),
+            "a decline is not a script failure\n{transcript}"
         );
         assert!(
             transcript.contains("Apply these automatic fixes?"),

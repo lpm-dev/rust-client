@@ -1444,6 +1444,44 @@ fn authoritative_toml_reader_accepts_exact_limit_and_rejects_one_byte_over() {
 }
 
 #[test]
+fn a_lockfile_that_cannot_be_read_keeps_the_io_kind_and_path_through_every_reader() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(LOCKFILE_NAME);
+    std::fs::create_dir(&path).unwrap();
+    let read_failure = lpm_common::read_text_file_capped(&path, TOML_LOCKFILE_SIZE_CAP_BYTES)
+        .expect_err("a directory is not a readable lockfile");
+    assert_ne!(read_failure.kind(), std::io::ErrorKind::Other);
+
+    for (reader, result) in [
+        ("read_from_file", Lockfile::read_from_file(&path).err()),
+        ("read_shared", Lockfile::read_shared(&path).err()),
+        (
+            "read_for_project",
+            Lockfile::read_for_project(directory.path()).err(),
+        ),
+        (
+            "locate_for_project",
+            Lockfile::locate_for_project(directory.path()).err(),
+        ),
+    ] {
+        let error = result.unwrap_or_else(|| panic!("{reader} must fail"));
+        assert!(
+            matches!(
+                &error,
+                LockfileError::Read { path: failed, kind, .. }
+                    if failed == &path && *kind == read_failure.kind()
+            ),
+            "{reader}: {error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("IO error: {read_failure}"),
+            "{reader} keeps the message"
+        );
+    }
+}
+
+#[test]
 fn write_to_file_refuses_content_over_limit_without_replacing_destination() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(LOCKFILE_NAME);

@@ -22,7 +22,7 @@ pub(in crate::commands) async fn run(
                     stdout: output.stdout,
                     stderr: output.stderr,
                 },
-                error: None,
+                ..Default::default()
             }),
         };
         result.unwrap_or_else(runner_error)

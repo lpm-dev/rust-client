@@ -761,7 +761,7 @@ fn flush_and_start_new(
         let name = match split_yarn_descriptor(first_spec) {
             Some((name, _)) => name.to_owned(),
             None => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Migrate(format!(
                     "yarn.lock: invalid specifier: {first_spec}"
                 )));
             }
@@ -825,7 +825,7 @@ fn parse_entries(content: &str) -> Result<Vec<YarnEntry>, LpmError> {
                     let name = match split_yarn_descriptor(first_spec) {
                         Some((name, _)) => name.to_owned(),
                         None => {
-                            return Err(LpmError::Registry(format!(
+                            return Err(LpmError::Migrate(format!(
                                 "yarn.lock: invalid specifier: {first_spec}"
                             )));
                         }
@@ -972,6 +972,24 @@ mod tests {
             .iter()
             .find(|package| package.name == name)
             .unwrap_or_else(|| panic!("{name} is missing from {packages:?}"))
+    }
+
+    #[test]
+    fn a_yarn_v1_specifier_without_a_name_and_range_is_a_migration_error() {
+        for input in [
+            "# yarn lockfile v1\n\n\nnotapackage:\n  version \"1.0.0\"\n",
+            "# yarn lockfile v1\n\n\nms@^2.1.3:\n  version \"2.1.3\"\nnotapackage:\n  version \"1.0.0\"\n",
+        ] {
+            let error = parse_str(input).expect_err("a specifier without @ must not parse");
+
+            assert!(
+                matches!(
+                    &error,
+                    LpmError::Migrate(message) if message == "yarn.lock: invalid specifier: notapackage"
+                ),
+                "{input:?}: {error:?}"
+            );
+        }
     }
 
     #[test]

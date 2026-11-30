@@ -145,8 +145,26 @@ pub struct DiscoveryResult {
     /// All discovered packages.
     pub packages: Vec<DiscoveredPackage>,
     pub(super) lpm_lockfile: Option<Arc<lpm_lockfile::Lockfile>>,
-    pub(super) lpm_lockfile_content: Option<Arc<[u8]>>,
     pub(crate) workspace_root: Option<WorkspaceRootDiscovery>,
+}
+
+/// An LPM-managed project's `lpm.lock` as discovery read it.
+pub(super) struct LpmLockfileSnapshot {
+    pub(super) path: PathBuf,
+    pub(super) lockfile: Arc<lpm_lockfile::Lockfile>,
+    /// The bytes read, so a later write can tell whether the file changed.
+    pub(super) content: Arc<[u8]>,
+}
+
+/// What [`discover_packages_retaining_lpm_lockfile`] found.
+pub(super) enum SnapshotDiscovery {
+    /// An LPM-managed project, with the `lpm.lock` its packages came from.
+    Lpm {
+        discovery: DiscoveryResult,
+        snapshot: LpmLockfileSnapshot,
+    },
+    /// A project another package manager installed.
+    Other(DiscoveryResult),
 }
 
 pub(crate) struct WorkspaceRootDiscovery {
@@ -180,7 +198,6 @@ impl DiscoveryResult {
             is_yarn_pnp: false,
             packages: Vec::new(),
             lpm_lockfile: None,
-            lpm_lockfile_content: None,
             workspace_root: None,
         }
     }
@@ -275,17 +292,22 @@ pub fn discover_packages(start_dir: &Path) -> Result<DiscoveryResult, LpmError> 
     discover_packages_with_options(start_dir, DiscoveryOptions::default())
 }
 
+/// [`discover_packages`] that keeps an LPM-managed project's `lpm.lock`
+/// snapshot, bytes included.
 pub(super) fn discover_packages_retaining_lpm_lockfile(
     start_dir: &Path,
-) -> Result<DiscoveryResult, LpmError> {
-    discover_packages_with_options(
-        start_dir,
-        DiscoveryOptions {
-            retain_lockfile: true,
-            retain_lockfile_content: true,
-            ..DiscoveryOptions::default()
-        },
-    )
+) -> Result<SnapshotDiscovery, LpmError> {
+    match locate_inventory(start_dir, None)? {
+        InventorySource::LpmLock { .. } => {
+            let (discovery, snapshot) = discover_lpm_snapshot(start_dir)?;
+            Ok(SnapshotDiscovery::Lpm {
+                discovery,
+                snapshot,
+            })
+        }
+        source => discover_from_source(start_dir, source, DiscoveryOptions::default())
+            .map(SnapshotDiscovery::Other),
+    }
 }
 
 pub(super) fn discover_packages_retaining_parsed_lpm_lockfile(
@@ -321,7 +343,6 @@ pub(super) fn discover_packages_within(
             boundary: Some(boundary),
             retain_lockfile: true,
             reachability: Reachability::Track,
-            ..DiscoveryOptions::default()
         },
     )
 }
@@ -331,7 +352,6 @@ struct DiscoveryOptions<'a> {
     /// The directory the lockfile search stops at.
     boundary: Option<&'a Path>,
     retain_lockfile: bool,
-    retain_lockfile_content: bool,
     reachability: Reachability,
 }
 
@@ -344,48 +364,88 @@ enum Reachability {
     Track,
 }
 
-fn discover_packages_with_options(
+/// Where a project's package inventory comes from.
+enum InventorySource {
+    LpmLock {
+        project_root: PathBuf,
+    },
+    Foreign {
+        root: PathBuf,
+        kind: lpm_migrate::SourceKind,
+        lockfile: PathBuf,
+    },
+    NodeModules,
+}
+
+/// Walk up from `start_dir`, no further than `boundary`, to the closest
+/// lockfile, else fall back to `start_dir/node_modules`.
+fn locate_inventory(
     start_dir: &Path,
-    options: DiscoveryOptions<'_>,
-) -> Result<DiscoveryResult, LpmError> {
-    // Walk up to find a lockfile
+    boundary: Option<&Path>,
+) -> Result<InventorySource, LpmError> {
     let mut current = start_dir.to_path_buf();
     loop {
         // 1. lpm.lock — always highest priority (LPM-managed project)
         if current.join("lpm.lock").exists() {
-            return discover_from_lpm_lock(start_dir, &current, options);
+            return Ok(InventorySource::LpmLock {
+                project_root: current,
+            });
         }
 
         // 2. Foreign lockfiles — use lpm-migrate's mtime-based detection.
         // This correctly handles projects with multiple lockfiles by
         // picking the most recently modified one.
         if let Some(source) = lpm_migrate::detect::detect_lockfile(&current)? {
-            return match source.kind {
-                lpm_migrate::SourceKind::Npm => discover_from_npm_lockfile(&current, &source.path),
-                lpm_migrate::SourceKind::Pnpm => {
-                    discover_from_pnpm_lockfile(&current, &source.path)
-                }
-                lpm_migrate::SourceKind::Yarn => {
-                    discover_from_yarn_lockfile(&current, &source.path)
-                }
-                lpm_migrate::SourceKind::Bun => discover_from_bun_lockfile(&current, &source.path),
-            };
+            return Ok(InventorySource::Foreign {
+                root: current,
+                kind: source.kind,
+                lockfile: source.path,
+            });
         }
 
-        if options.boundary.is_some_and(|boundary| current == boundary) || !current.pop() {
+        if boundary.is_some_and(|boundary| current == boundary) || !current.pop() {
             break;
         }
     }
 
-    // No lockfile found — try node_modules/ fallback from start_dir
-    let nm_dir = start_dir.join("node_modules");
-    if nm_dir.is_dir() {
-        return discover_from_node_modules(start_dir);
+    if start_dir.join("node_modules").is_dir() {
+        return Ok(InventorySource::NodeModules);
     }
 
     Err(LpmError::NotFound(
         "No lockfile or node_modules found. Nothing to audit.".into(),
     ))
+}
+
+fn discover_packages_with_options(
+    start_dir: &Path,
+    options: DiscoveryOptions<'_>,
+) -> Result<DiscoveryResult, LpmError> {
+    let source = locate_inventory(start_dir, options.boundary)?;
+    discover_from_source(start_dir, source, options)
+}
+
+fn discover_from_source(
+    start_dir: &Path,
+    source: InventorySource,
+    options: DiscoveryOptions<'_>,
+) -> Result<DiscoveryResult, LpmError> {
+    match source {
+        InventorySource::LpmLock { project_root } => {
+            discover_from_lpm_lock(start_dir, &project_root, options)
+        }
+        InventorySource::Foreign {
+            root,
+            kind,
+            lockfile,
+        } => match kind {
+            lpm_migrate::SourceKind::Npm => discover_from_npm_lockfile(&root, &lockfile),
+            lpm_migrate::SourceKind::Pnpm => discover_from_pnpm_lockfile(&root, &lockfile),
+            lpm_migrate::SourceKind::Yarn => discover_from_yarn_lockfile(&root, &lockfile),
+            lpm_migrate::SourceKind::Bun => discover_from_bun_lockfile(&root, &lockfile),
+        },
+        InventorySource::NodeModules => discover_from_node_modules(start_dir),
+    }
 }
 
 // ─── LPM lockfile ───────────────────────────────────────────────────────────
@@ -397,43 +457,24 @@ fn discover_from_lpm_lock(
 ) -> Result<DiscoveryResult, LpmError> {
     let DiscoveryOptions {
         retain_lockfile,
-        retain_lockfile_content,
         reachability,
         ..
     } = options;
-    let target_root =
-        lpm_workspace::find_project_root(start_dir).unwrap_or_else(|| start_dir.to_path_buf());
-    let (lockfile_path, lockfile, lpm_lockfile_content, workspace_root) = if retain_lockfile {
-        let project = lpm_lockfile::Lockfile::read_for_project(&target_root).map_err(|e| {
-            LpmError::Registry(format!(
-                "failed to read retained lpm.lock view for {}: {e}",
-                target_root.display()
-            ))
-        })?;
-        let workspace_root = project
-            .workspace_root
-            .map(|workspace| WorkspaceRootDiscovery {
-                project_root: workspace.root,
-                lockfile: Arc::new(workspace.lockfile),
-            });
-        (
-            project.path,
-            project.lockfile,
-            retain_lockfile_content.then(|| Arc::<[u8]>::from(project.content.into_bytes())),
-            workspace_root,
-        )
+    let target_root = lpm_target_root(start_dir);
+    let (lockfile_path, lockfile, workspace_root) = if retain_lockfile {
+        let project = read_retained_lpm_project(&target_root)?;
+        (project.path, project.lockfile, project.workspace_root)
     } else {
         (
             project_root.join("lpm.lock"),
             crate::commands::install::workspace_lockfile::read_project(&target_root).map_err(
                 |e| {
-                    LpmError::Registry(format!(
+                    LpmError::Lockfile(format!(
                         "failed to read active lpm.lock view for {}: {e}",
                         target_root.display()
                     ))
                 },
             )?,
-            None,
             None,
         )
     };
@@ -449,9 +490,66 @@ fn discover_from_lpm_lock(
         is_yarn_pnp: false,
         packages,
         lpm_lockfile,
-        lpm_lockfile_content,
         workspace_root,
     })
+}
+
+fn lpm_target_root(start_dir: &Path) -> PathBuf {
+    lpm_workspace::find_project_root(start_dir).unwrap_or_else(|| start_dir.to_path_buf())
+}
+
+struct RetainedLpmProject {
+    path: PathBuf,
+    lockfile: lpm_lockfile::Lockfile,
+    content: String,
+    workspace_root: Option<WorkspaceRootDiscovery>,
+}
+
+fn read_retained_lpm_project(target_root: &Path) -> Result<RetainedLpmProject, LpmError> {
+    let project = lpm_lockfile::Lockfile::read_for_project(target_root).map_err(|e| {
+        LpmError::Lockfile(format!(
+            "failed to read retained lpm.lock view for {}: {e}",
+            target_root.display()
+        ))
+    })?;
+    Ok(RetainedLpmProject {
+        path: project.path,
+        lockfile: project.lockfile,
+        content: project.content,
+        workspace_root: project
+            .workspace_root
+            .map(|workspace| WorkspaceRootDiscovery {
+                project_root: workspace.root,
+                lockfile: Arc::new(workspace.lockfile),
+            }),
+    })
+}
+
+/// The LPM-managed project at `start_dir` with the `lpm.lock` snapshot its
+/// packages came from.
+fn discover_lpm_snapshot(
+    start_dir: &Path,
+) -> Result<(DiscoveryResult, LpmLockfileSnapshot), LpmError> {
+    let target_root = lpm_target_root(start_dir);
+    let project = read_retained_lpm_project(&target_root)?;
+    let lockfile = Arc::new(project.lockfile);
+    let packages = lpm_discovered_packages(&target_root, &lockfile, Reachability::Skip);
+    let discovery = DiscoveryResult {
+        manager: ManagerKind::Lpm,
+        lockfile_path: Some(project.path.clone()),
+        project_root: target_root,
+        is_degraded: false,
+        is_yarn_pnp: false,
+        packages,
+        lpm_lockfile: Some(Arc::clone(&lockfile)),
+        workspace_root: project.workspace_root,
+    };
+    let snapshot = LpmLockfileSnapshot {
+        path: project.path,
+        lockfile,
+        content: Arc::from(project.content.into_bytes()),
+    };
+    Ok((discovery, snapshot))
 }
 
 fn lpm_discovered_packages(
@@ -1384,7 +1482,8 @@ fn discover_from_npm_lockfile(
 ) -> Result<DiscoveryResult, LpmError> {
     let parsed = {
         let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
-        lpm_migrate::npm::parse_snapshot(&snapshot)?
+        lpm_migrate::npm::parse_snapshot(&snapshot)
+            .map_err(foreign_lockfile_parse_error(lockfile_path))?
     };
     let packages = migrated_npm_to_discovered(project_root, parsed.packages)?;
 
@@ -1396,7 +1495,6 @@ fn discover_from_npm_lockfile(
         is_yarn_pnp: false,
         packages,
         lpm_lockfile: None,
-        lpm_lockfile_content: None,
         workspace_root: None,
     })
 }
@@ -1409,7 +1507,8 @@ fn discover_from_pnpm_lockfile(
 ) -> Result<DiscoveryResult, LpmError> {
     let migrated = {
         let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
-        lpm_migrate::pnpm::parse_str(&snapshot)?
+        lpm_migrate::pnpm::parse_str(&snapshot)
+            .map_err(foreign_lockfile_parse_error(lockfile_path))?
     };
     let installed_paths = installed_pnpm_package_paths(project_root, &migrated)?;
     let packages = migrated_to_discovered_pnpm(project_root, migrated, installed_paths)?;
@@ -1422,7 +1521,6 @@ fn discover_from_pnpm_lockfile(
         is_yarn_pnp: false,
         packages,
         lpm_lockfile: None,
-        lpm_lockfile_content: None,
         workspace_root: None,
     })
 }
@@ -1439,7 +1537,8 @@ fn discover_from_yarn_lockfile(
 
     let migrated = {
         let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
-        lpm_migrate::yarn::parse_str(&snapshot)?
+        lpm_migrate::yarn::parse_str(&snapshot)
+            .map_err(foreign_lockfile_parse_error(lockfile_path))?
     };
 
     let packages: Vec<DiscoveredPackage> = if is_yarn_pnp {
@@ -1478,7 +1577,6 @@ fn discover_from_yarn_lockfile(
         is_yarn_pnp,
         packages,
         lpm_lockfile: None,
-        lpm_lockfile_content: None,
         workspace_root: None,
     })
 }
@@ -1494,9 +1592,11 @@ fn discover_from_bun_lockfile(
         .is_some_and(|extension| extension == "lock")
     {
         let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
-        lpm_migrate::bun::parse_json_str(&snapshot)?
+        lpm_migrate::bun::parse_json_str(&snapshot)
+            .map_err(foreign_lockfile_parse_error(lockfile_path))?
     } else {
-        lpm_migrate::bun::parse_selected(lockfile_path)?
+        lpm_migrate::bun::parse_selected(lockfile_path)
+            .map_err(foreign_lockfile_parse_error(lockfile_path))?
     };
     let packages = migrated_to_discovered(project_root, migrated)?;
 
@@ -1508,7 +1608,6 @@ fn discover_from_bun_lockfile(
         is_yarn_pnp: false,
         packages,
         lpm_lockfile: None,
-        lpm_lockfile_content: None,
         workspace_root: None,
     })
 }
@@ -1554,7 +1653,6 @@ fn discover_from_node_modules(project_root: &Path) -> Result<DiscoveryResult, Lp
         is_yarn_pnp: false,
         packages,
         lpm_lockfile: None,
-        lpm_lockfile_content: None,
         workspace_root: None,
     })
 }
@@ -1575,7 +1673,7 @@ fn inspect_fallback_directory(path: &Path) -> Result<bool, LpmError> {
 }
 
 fn fallback_inventory_error(path: &Path, error: impl std::fmt::Display) -> LpmError {
-    LpmError::Script(format!(
+    LpmError::Audit(format!(
         "incomplete node_modules inventory at {}: {error}",
         path.display()
     ))
@@ -1817,7 +1915,39 @@ fn read_package_from_node_modules(
 fn read_foreign_lockfile_snapshot(path: &Path) -> Result<String, LpmError> {
     #[cfg(test)]
     FOREIGN_LOCKFILE_SNAPSHOT_READS.set(FOREIGN_LOCKFILE_SNAPSHOT_READS.get() + 1);
-    lpm_migrate::read_lockfile_snapshot(path)
+    lpm_migrate::read_lockfile_snapshot(path).map_err(foreign_lockfile_error)
+}
+
+/// A foreign lockfile failure as `lpm audit` reports it: lpm-migrate's own
+/// failure to read or parse the lockfile is an audit failure with the same
+/// message, while I/O and internal failures keep their codes.
+fn foreign_lockfile_error(error: LpmError) -> LpmError {
+    match error {
+        LpmError::Migrate(message) => LpmError::Audit(message),
+        error => error,
+    }
+}
+
+/// [`foreign_lockfile_error`] for a parser of `lockfile`, whose messages
+/// name the lockfile format but not the file: the audit failure starts with
+/// its path, unless the message has it already.
+fn foreign_lockfile_parse_error(lockfile: &Path) -> impl FnOnce(LpmError) -> LpmError + '_ {
+    move |error| match error {
+        LpmError::Migrate(message) => {
+            let path = lockfile.display().to_string();
+            if message.contains(&path) {
+                return LpmError::Audit(message);
+            }
+            let reason = lockfile
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| message.strip_prefix(name))
+                .and_then(|rest| rest.strip_prefix(": "))
+                .unwrap_or(&message);
+            LpmError::Audit(format!("{path}: {reason}"))
+        }
+        error => error,
+    }
 }
 
 fn migrated_to_discovered(
@@ -1839,7 +1969,7 @@ fn migrated_npm_to_discovered(
     let installed = npm_installed_paths(project_root);
     migrated_to_discovered_with(project_root, migrated, |package| {
         let path = package.lockfile_key.clone().ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Audit(format!(
                 "package-lock.json did not retain the exact package path for {}@{}",
                 package.name, package.version
             ))
@@ -1961,7 +2091,7 @@ fn migrated_to_discovered_pnpm(
             )));
         }
         let key = package.lockfile_key.as_deref().ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Audit(format!(
                 "pnpm lockfile did not retain the package instance key for {}@{}",
                 package.name, package.version
             ))
@@ -1969,7 +2099,8 @@ fn migrated_to_discovered_pnpm(
         if let Some(path) = installed.paths_by_lockfile_key.get(key) {
             return Ok(SelectedPackagePath::Probe(path.clone()));
         }
-        let directory = lpm_migrate::pnpm::virtual_store_directory_name(key)?;
+        let directory =
+            lpm_migrate::pnpm::virtual_store_directory_name(key).map_err(foreign_lockfile_error)?;
         Ok(SelectedPackagePath::Missing(format!(
             "node_modules/.pnpm/{directory}/node_modules/{}",
             package.name
@@ -2010,7 +2141,7 @@ fn package_presence(
             .components()
             .any(|component| !matches!(component, std::path::Component::Normal(_)))
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Audit(format!(
             "lockfile contains an unsafe package path: {relative_path}"
         )));
     }
@@ -2020,7 +2151,7 @@ fn package_presence(
         Ok(metadata) if metadata.is_dir() => {
             let canonical = absolute.canonicalize().map_err(LpmError::Io)?;
             if !canonical.starts_with(canonical_project_root) {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Audit(format!(
                     "lockfile package path resolves outside the project: {relative_path}"
                 )));
             }
@@ -2047,13 +2178,13 @@ fn validate_nearest_existing_ancestor(
                 if canonical.starts_with(canonical_project_root) {
                     return Ok(());
                 }
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Audit(format!(
                     "lockfile package path resolves outside the project: {relative_path}"
                 )));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 probe = probe.parent().ok_or_else(|| {
-                    LpmError::Script(format!(
+                    LpmError::Audit(format!(
                         "lockfile package path has no project ancestor: {relative_path}"
                     ))
                 })?;
@@ -2091,7 +2222,7 @@ fn installed_pnpm_package_paths(
             });
         }
         Err(error) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Audit(format!(
                 "pnpm virtual store is linked, invalid, or unreadable: {error}"
             )));
         }
@@ -2102,12 +2233,13 @@ fn installed_pnpm_package_paths(
         let Some(key) = package.lockfile_key.as_deref() else {
             continue;
         };
-        let store_directory = lpm_migrate::pnpm::virtual_store_directory_name(key)?;
+        let store_directory =
+            lpm_migrate::pnpm::virtual_store_directory_name(key).map_err(foreign_lockfile_error)?;
         let instance = match virtual_store.open_dir_nofollow(&store_directory) {
             Ok(directory) => directory,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Audit(format!(
                     "failed to open pnpm package instance {store_directory}: {error}"
                 )));
             }
@@ -2178,12 +2310,12 @@ fn pnpm_manifest_matches(
         metadata.len(),
     )
     .map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Audit(format!(
             "failed to read installed pnpm package metadata: {error}"
         ))
     })?;
     let manifest: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
-        LpmError::Script(format!("invalid installed pnpm package metadata: {error}"))
+        LpmError::Audit(format!("invalid installed pnpm package metadata: {error}"))
     })?;
     Ok(
         manifest.get("name").and_then(serde_json::Value::as_str) == Some(expected_name)
@@ -2208,6 +2340,94 @@ mod tests {
             instance_id: Some(instance(id)),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn foreign_lockfile_parser_failures_are_audit_errors_and_io_keeps_its_code() {
+        let parser = foreign_lockfile_error(LpmError::Migrate(
+            "unsupported pnpm lockfile version 4.0; supported major versions are 5, 6, and 9"
+                .into(),
+        ));
+        assert!(
+            matches!(
+                &parser,
+                LpmError::Audit(message) if message.starts_with("unsupported pnpm lockfile version 4.0")
+            ),
+            "{parser:?}"
+        );
+
+        let io = foreign_lockfile_error(LpmError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "failed to read foreign lockfile pnpm-lock.yaml",
+        )));
+        assert!(
+            matches!(&io, LpmError::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied),
+            "{io:?}"
+        );
+        let internal = foreign_lockfile_error(LpmError::Internal("join failed".into()));
+        assert_eq!(internal.error_code(), "internal");
+    }
+
+    #[test]
+    fn foreign_lockfile_parser_failures_name_the_lockfile_once() {
+        let pnpm = Path::new("/app").join("pnpm-lock.yaml");
+        let yarn = Path::new("/app").join("yarn.lock");
+        let bun = Path::new("/app").join("bun.lockb");
+        let named_read = format!(
+            "failed to read foreign lockfile {}: too large",
+            bun.display()
+        );
+        for (path, reason, expected) in [
+            (
+                &pnpm,
+                "unsupported pnpm lockfile version 4.0".to_owned(),
+                format!("{}: unsupported pnpm lockfile version 4.0", pnpm.display()),
+            ),
+            (
+                &yarn,
+                "yarn.lock: invalid specifier: notapackage".to_owned(),
+                format!("{}: invalid specifier: notapackage", yarn.display()),
+            ),
+            (&bun, named_read.clone(), named_read),
+        ] {
+            let error = foreign_lockfile_parse_error(path)(LpmError::Migrate(reason));
+
+            assert!(
+                matches!(&error, LpmError::Audit(message) if *message == expected),
+                "{}: {error:?}",
+                path.display()
+            );
+        }
+
+        let io = foreign_lockfile_parse_error(&pnpm)(LpmError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        )));
+        assert!(
+            matches!(&io, LpmError::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied),
+            "{io:?}"
+        );
+    }
+
+    #[test]
+    fn discover_packages_reports_an_unreadable_lpm_lock_as_a_lockfile_error_in_the_active_view() {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+        fs::write(
+            project.path().join("lpm.lock"),
+            "this is = not [ a lockfile\n",
+        )
+        .unwrap();
+
+        let Err(error) = discover_packages(project.path()) else {
+            panic!("a garbage lpm.lock must not be discovered");
+        };
+
+        assert_eq!(error.error_code(), "lockfile", "{error}");
+        assert!(
+            error.to_string().contains("active lpm.lock view"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3114,7 +3334,6 @@ mod tests {
             is_yarn_pnp: false,
             packages: lpm_discovered_packages(project.path(), &lockfile, Reachability::Skip),
             lpm_lockfile: Some(Arc::new(lockfile)),
-            lpm_lockfile_content: None,
             workspace_root: None,
         };
 
@@ -4095,7 +4314,6 @@ packages:
             is_yarn_pnp: false,
             packages: lpm_discovered_packages(member.path(), &member_lockfile, Reachability::Skip),
             lpm_lockfile: Some(Arc::new(member_lockfile)),
-            lpm_lockfile_content: None,
             workspace_root: Some(WorkspaceRootDiscovery {
                 project_root: root.path().to_path_buf(),
                 lockfile: Arc::new(root_lockfile),
@@ -4351,7 +4569,11 @@ version = "1.0.0"
             ),
         )
         .unwrap();
-        let discovery = discover_packages_retaining_lpm_lockfile(dir.path()).unwrap();
+        let SnapshotDiscovery::Lpm { snapshot, .. } =
+            discover_packages_retaining_lpm_lockfile(dir.path()).unwrap()
+        else {
+            panic!("an lpm.lock project must keep its snapshot");
+        };
         fs::write(
             &lockfile_path,
             format!(
@@ -4368,7 +4590,7 @@ version = "2.0.0"
         )
         .unwrap();
 
-        let retained = discovery.lpm_lockfile.as_ref().unwrap();
+        let retained = &snapshot.lockfile;
         assert_eq!(retained.packages[0].name, "before");
         assert!(
             !crate::commands::install::workspace_lockfile::project_lockfile_unchanged(

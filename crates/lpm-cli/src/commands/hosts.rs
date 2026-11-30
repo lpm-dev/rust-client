@@ -1,14 +1,71 @@
 use crate::install_ui;
-use lpm_common::LpmError;
 use lpm_common::color::Painted;
+use lpm_common::{LpmError, UsageKind};
 use std::io::IsTerminal;
 use std::path::Path;
 
+/// The parser limits `action` to `clean`.
 pub fn run(action: &str, json_output: bool, yes: bool) -> Result<(), LpmError> {
     match action {
         "clean" => run_clean(json_output, yes),
-        _ => Err(LpmError::Script(format!(
+        _ => Err(LpmError::Internal(format!(
             "unknown hosts action '{action}'. Available: clean"
+        ))),
+    }
+}
+
+/// What the privileged hosts-file helper was asked to do.
+#[derive(Debug, PartialEq, Eq)]
+enum InternalHostsAction<'a> {
+    Upsert {
+        block_id: &'a str,
+        hosts: &'a [String],
+    },
+    Remove {
+        block_id: &'a str,
+    },
+    Clean {
+        expected_blocks: usize,
+    },
+}
+
+/// The parser has already checked each block id and host, and limited
+/// `action` to `upsert`, `remove` and `clean`.
+fn internal_hosts_action<'a>(
+    action: &str,
+    block_id: Option<&'a str>,
+    hosts: &'a [String],
+    expected_blocks: Option<usize>,
+) -> Result<InternalHostsAction<'a>, LpmError> {
+    match (action, expected_blocks) {
+        ("clean", Some(expected_blocks)) => Ok(InternalHostsAction::Clean { expected_blocks }),
+        ("clean", None) => Err(LpmError::Usage {
+            kind: UsageKind::MissingRequiredArgument,
+            message: "internal hosts-file clean requires --expected-blocks".into(),
+        }),
+        (_, Some(_)) => Err(LpmError::Usage {
+            kind: UsageKind::ArgumentConflict,
+            message: "--expected-blocks is only valid for internal hosts-file clean".into(),
+        }),
+        ("upsert", None) => {
+            let block_id = required_block_id(block_id)?;
+            if hosts.is_empty() {
+                return Err(LpmError::Usage {
+                    kind: UsageKind::MissingRequiredArgument,
+                    message: "internal hosts-file helper requires at least one --host".into(),
+                });
+            }
+            debug_assert!(
+                hosts.iter().all(|host| parse_host(host).is_ok()),
+                "the parser checks each host before the helper writes it"
+            );
+            Ok(InternalHostsAction::Upsert { block_id, hosts })
+        }
+        ("remove", None) => Ok(InternalHostsAction::Remove {
+            block_id: required_block_id(block_id)?,
+        }),
+        (other, None) => Err(LpmError::Internal(format!(
+            "unknown internal hosts-file action '{other}'"
         ))),
     }
 }
@@ -19,13 +76,11 @@ pub fn run_internal_hosts_file(
     hosts: &[String],
     expected_blocks: Option<usize>,
 ) -> Result<(), LpmError> {
-    validate_clean_expectation(action, expected_blocks)?;
+    let action = internal_hosts_action(action, block_id, hosts, expected_blocks)?;
     crate::privilege::require_effective_root("hosts-file")?;
     let path = lpm_runner::local_domains::system_hosts_file_path();
     match action {
-        "upsert" => {
-            let block_id = validated_block_id(block_id)?;
-            validate_hosts(hosts)?;
+        InternalHostsAction::Upsert { block_id, hosts } => {
             let plan = lpm_runner::local_domains::HostsFilePlan {
                 path,
                 backup_path: std::path::PathBuf::new(),
@@ -33,26 +88,15 @@ pub fn run_internal_hosts_file(
                 hosts: hosts.to_vec(),
             };
             lpm_runner::local_domains::apply_hosts_file_plan_without_backup(&plan)
-                .map_err(LpmError::Script)?;
+                .map_err(LpmError::Hosts)?;
         }
-        "remove" => {
-            let block_id = validated_block_id(block_id)?;
+        InternalHostsAction::Remove { block_id } => {
             lpm_runner::local_domains::remove_hosts_file_block_without_backup(&path, block_id)
-                .map_err(LpmError::Script)?;
+                .map_err(LpmError::Hosts)?;
         }
-        "clean" => {
-            lpm_runner::local_domains::clean_hosts_file_without_backup(
-                &path,
-                expected_blocks.ok_or_else(|| {
-                    LpmError::Script("internal hosts-file clean requires --expected-blocks".into())
-                })?,
-            )
-            .map_err(|error| LpmError::Script(error.to_string()))?;
-        }
-        _ => {
-            return Err(LpmError::Script(format!(
-                "unknown internal hosts-file action '{action}'"
-            )));
+        InternalHostsAction::Clean { expected_blocks } => {
+            lpm_runner::local_domains::clean_hosts_file_without_backup(&path, expected_blocks)
+                .map_err(|error| LpmError::Hosts(error.to_string()))?;
         }
     }
     Ok(())
@@ -89,7 +133,7 @@ pub fn release_hosts_file_with_permission(
 
 fn run_clean(json_output: bool, yes: bool) -> Result<(), LpmError> {
     let plan = lpm_runner::local_domains::plan_hosts_file_clean().map_err(|err| {
-        LpmError::Script(format!("local hosts file cleanup planning failed: {err}"))
+        LpmError::Hosts(format!("local hosts file cleanup planning failed: {err}"))
     })?;
     if plan.block_count == 0 {
         if json_output {
@@ -102,7 +146,7 @@ fn run_clean(json_output: bool, yes: bool) -> Result<(), LpmError> {
 
     confirm_hosts_file_clean(&plan, yes, json_output)?;
     let outcome = apply_hosts_file_clean_plan_with_permission(&plan).map_err(|err| {
-        LpmError::Script(format!(
+        LpmError::Hosts(format!(
             "local hosts file cleanup failed for {}: {err}. Review the current block count and file access, then run `lpm hosts clean` again.",
             plan.path.display()
         ))
@@ -224,68 +268,50 @@ fn internal_hosts_file_args(
     args
 }
 
-fn validate_clean_expectation(
-    action: &str,
-    expected_blocks: Option<usize>,
-) -> Result<(), LpmError> {
-    match (action, expected_blocks) {
-        ("clean", None) => Err(LpmError::Script(
-            "internal hosts-file clean requires --expected-blocks".into(),
-        )),
-        ("clean", Some(_)) | (_, None) => Ok(()),
-        (_, Some(_)) => Err(LpmError::Script(
-            "--expected-blocks is only valid for internal hosts-file clean".into(),
-        )),
-    }
+fn required_block_id(block_id: Option<&str>) -> Result<&str, LpmError> {
+    debug_assert!(
+        block_id.is_none_or(|block_id| parse_block_id(block_id).is_ok()),
+        "the parser checks the block id before the helper writes it"
+    );
+    block_id.ok_or_else(|| LpmError::Usage {
+        kind: UsageKind::MissingRequiredArgument,
+        message: "internal hosts-file helper requires --block-id".into(),
+    })
 }
 
-fn validated_block_id(block_id: Option<&str>) -> Result<&str, LpmError> {
-    let Some(block_id) = block_id else {
-        return Err(LpmError::Script(
-            "internal hosts-file helper requires --block-id".into(),
-        ));
-    };
+/// The `internal-hosts-file --block-id` parser.
+pub(crate) fn parse_block_id(block_id: &str) -> Result<String, String> {
     if block_id.is_empty()
         || !block_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     {
-        return Err(LpmError::Script(
-            "internal hosts-file helper received an invalid block id".into(),
-        ));
+        return Err("internal hosts-file helper received an invalid block id".into());
     }
-    Ok(block_id)
+    Ok(block_id.to_owned())
 }
 
-fn validate_hosts(hosts: &[String]) -> Result<(), LpmError> {
-    if hosts.is_empty() {
-        return Err(LpmError::Script(
-            "internal hosts-file helper requires at least one --host".into(),
-        ));
+/// The `internal-hosts-file --host` parser.
+pub(crate) fn parse_host(host: &str) -> Result<String, String> {
+    let normalized = host.to_ascii_lowercase();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '#')
+        || !normalized.contains('.')
+        || normalized.contains('*')
+        || normalized.starts_with('.')
+        || normalized.ends_with('.')
+        || normalized.starts_with('-')
+        || normalized.ends_with('-')
+        || normalized.contains("..")
+        || !normalized
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+    {
+        return Err("internal hosts-file helper received an invalid host".into());
     }
-    for host in hosts {
-        let normalized = host.to_ascii_lowercase();
-        if host.is_empty()
-            || host
-                .chars()
-                .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '#')
-            || !normalized.contains('.')
-            || normalized.contains('*')
-            || normalized.starts_with('.')
-            || normalized.ends_with('.')
-            || normalized.starts_with('-')
-            || normalized.ends_with('-')
-            || normalized.contains("..")
-            || !normalized
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-        {
-            return Err(LpmError::Script(
-                "internal hosts-file helper received an invalid host".into(),
-            ));
-        }
-    }
-    Ok(())
+    Ok(host.to_owned())
 }
 
 fn confirm_hosts_file_clean(
@@ -328,7 +354,7 @@ fn confirm_hosts_file_clean(
         .interact()
         .map_err(crate::prompt::prompt_err)?;
     if !answer {
-        return Err(LpmError::Script(
+        return Err(LpmError::ConfirmationDeclined(
             "hosts file cleanup declined; no entries were removed.".into(),
         ));
     }
@@ -370,23 +396,44 @@ mod tests {
 
     #[test]
     fn internal_hosts_file_helper_rejects_block_id_with_line_syntax() {
-        let err = validated_block_id(Some("project-a\n127.0.0.1 bad")).unwrap_err();
+        let err = parse_block_id("project-a\n127.0.0.1 bad").unwrap_err();
 
-        assert!(err.to_string().contains("invalid block id"), "got {err}");
+        assert!(err.contains("invalid block id"), "got {err}");
     }
 
     #[test]
     fn internal_hosts_file_helper_rejects_host_with_whitespace() {
-        let err = validate_hosts(&["bad host.test".to_string()]).unwrap_err();
+        let err = parse_host("bad host.test").unwrap_err();
 
-        assert!(err.to_string().contains("invalid host"), "got {err}");
+        assert!(err.contains("invalid host"), "got {err}");
     }
 
     #[test]
     fn internal_hosts_file_helper_rejects_host_with_path_separator() {
-        let err = validate_hosts(&["bad/host.test".to_string()]).unwrap_err();
+        let err = parse_host("bad/host.test").unwrap_err();
 
-        assert!(err.to_string().contains("invalid host"), "got {err}");
+        assert!(err.contains("invalid host"), "got {err}");
+    }
+
+    #[test]
+    fn internal_hosts_file_helper_reports_missing_arguments_as_usage_errors() {
+        for (action, block_id, hosts) in [
+            ("upsert", None, &["app.test".to_string()][..]),
+            ("upsert", Some("block"), &[][..]),
+            ("remove", None, &[][..]),
+        ] {
+            let error = internal_hosts_action(action, block_id, hosts, None).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    LpmError::Usage {
+                        kind: UsageKind::MissingRequiredArgument,
+                        ..
+                    }
+                ),
+                "{action}: {error:?}"
+            );
+        }
     }
 
     #[test]
@@ -432,10 +479,26 @@ mod tests {
 
     #[test]
     fn privileged_cleanup_requires_and_transports_the_approved_count() {
-        assert!(validate_clean_expectation("clean", None).is_err());
-        assert!(validate_clean_expectation("remove", Some(2)).is_err());
-        assert!(validate_clean_expectation("upsert", Some(2)).is_err());
-        validate_clean_expectation("clean", Some(2)).unwrap();
+        assert!(matches!(
+            internal_hosts_action("clean", None, &[], None),
+            Err(LpmError::Usage {
+                kind: UsageKind::MissingRequiredArgument,
+                ..
+            })
+        ));
+        for action in ["remove", "upsert"] {
+            assert!(matches!(
+                internal_hosts_action(action, Some("block"), &[], Some(2)),
+                Err(LpmError::Usage {
+                    kind: UsageKind::ArgumentConflict,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(
+            internal_hosts_action("clean", None, &[], Some(2)).unwrap(),
+            InternalHostsAction::Clean { expected_blocks: 2 }
+        );
         assert_eq!(
             internal_hosts_file_args("clean", None, &[], Some(2)),
             ["internal-hosts-file", "clean", "--expected-blocks", "2"]

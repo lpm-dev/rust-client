@@ -54,7 +54,7 @@ pub(crate) struct Cli {
     pub(crate) token: Option<String>,
 
     /// Override the registry URL.
-    #[arg(long, global = true, env = "LPM_REGISTRY_URL")]
+    #[arg(long, global = true, env = "LPM_REGISTRY_URL", hide_env_values = true)]
     pub(crate) registry: Option<String>,
 
     /// Output as JSON (for CI/scripting).

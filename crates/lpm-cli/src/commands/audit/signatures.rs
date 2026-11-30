@@ -6,7 +6,7 @@ use lpm_registry::RegistryClient;
 
 use crate::install_ui;
 
-use super::discovery::{self, DiscoveryResult, ManagerKind};
+use super::discovery::{self, SnapshotDiscovery};
 
 pub async fn run_signatures(
     client: &RegistryClient,
@@ -14,7 +14,7 @@ pub async fn run_signatures(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let discovery = discovery::discover_packages_retaining_lpm_lockfile(project_dir)?;
-    let inputs = registry_signature_inputs_from_discovery(discovery)?;
+    let inputs = registry_signature_inputs_from_discovery(discovery);
     let route_table = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)
         .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
     let reads = crate::registry_signatures::registries_read(client, &route_table, &inputs);
@@ -50,38 +50,21 @@ pub async fn run_signatures(
 }
 
 fn registry_signature_inputs_from_discovery(
-    discovery: DiscoveryResult,
-) -> Result<Vec<crate::registry_signatures::RegistrySignatureInput>, LpmError> {
-    if discovery.manager == ManagerKind::Lpm {
-        let lockfile = discovery.lpm_lockfile.ok_or_else(|| {
-            LpmError::Script("signature discovery did not retain its LPM lockfile snapshot".into())
-        })?;
-        let lockfile = Arc::try_unwrap(lockfile).unwrap_or_else(|lockfile| (*lockfile).clone());
-        return Ok(lockfile
-            .packages
-            .into_iter()
-            .map(
-                |package| crate::registry_signatures::RegistrySignatureInput {
-                    name: package.name,
-                    version: package.version,
-                    source: package.source,
-                    resolved_url: None,
-                    integrity: package.integrity,
-                    signatures: package
-                        .registry_signatures
-                        .into_iter()
-                        .map(|signature| lpm_registry::RegistrySignature {
-                            keyid: signature.keyid,
-                            sig: signature.sig,
-                        })
-                        .collect(),
-                    published_at: package.registry_published_at,
-                },
-            )
-            .collect());
-    }
-
-    Ok(discovery
+    discovery: SnapshotDiscovery,
+) -> Vec<crate::registry_signatures::RegistrySignatureInput> {
+    let discovery = match discovery {
+        SnapshotDiscovery::Lpm {
+            discovery,
+            snapshot,
+        } => {
+            // Dropping the discovery's reference first lets the rows move
+            // out of the snapshot instead of being cloned.
+            drop(discovery);
+            return lpm_registry_signature_inputs(snapshot.lockfile);
+        }
+        SnapshotDiscovery::Other(discovery) => discovery,
+    };
+    discovery
         .packages
         .into_iter()
         .map(
@@ -95,7 +78,35 @@ fn registry_signature_inputs_from_discovery(
                 published_at: None,
             },
         )
-        .collect())
+        .collect()
+}
+
+fn lpm_registry_signature_inputs(
+    lockfile: Arc<lpm_lockfile::Lockfile>,
+) -> Vec<crate::registry_signatures::RegistrySignatureInput> {
+    let lockfile = Arc::try_unwrap(lockfile).unwrap_or_else(|lockfile| (*lockfile).clone());
+    lockfile
+        .packages
+        .into_iter()
+        .map(
+            |package| crate::registry_signatures::RegistrySignatureInput {
+                name: package.name,
+                version: package.version,
+                source: package.source,
+                resolved_url: None,
+                integrity: package.integrity,
+                signatures: package
+                    .registry_signatures
+                    .into_iter()
+                    .map(|signature| lpm_registry::RegistrySignature {
+                        keyid: signature.keyid,
+                        sig: signature.sig,
+                    })
+                    .collect(),
+                published_at: package.registry_published_at,
+            },
+        )
+        .collect()
 }
 
 fn print_registry_signature_report(report: &crate::registry_signatures::RegistrySignatureReport) {
@@ -130,7 +141,9 @@ fn print_registry_signature_report(report: &crate::registry_signatures::Registry
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::audit::discovery::{DiscoveredPackage, ScanMode};
+    use crate::commands::audit::discovery::{
+        DiscoveredPackage, DiscoveryResult, ManagerKind, ScanMode,
+    };
 
     #[test]
     fn lpm_signature_inputs_preserve_persisted_signature_evidence() {
@@ -164,7 +177,7 @@ sig = "MEQCIEvidence"
         .unwrap();
 
         let discovery = discovery::discover_packages_retaining_lpm_lockfile(dir.path()).unwrap();
-        let inputs = registry_signature_inputs_from_discovery(discovery).unwrap();
+        let inputs = registry_signature_inputs_from_discovery(discovery);
 
         assert_eq!(inputs.len(), 1);
         assert_eq!(
@@ -209,11 +222,10 @@ sig = "MEQCIEvidence"
                 dependencies: Vec::new(),
             }],
             lpm_lockfile: None,
-            lpm_lockfile_content: None,
             workspace_root: None,
         };
 
-        let inputs = registry_signature_inputs_from_discovery(discovery).unwrap();
+        let inputs = registry_signature_inputs_from_discovery(SnapshotDiscovery::Other(discovery));
 
         assert_eq!(inputs[0].source.as_deref(), None);
         assert_eq!(

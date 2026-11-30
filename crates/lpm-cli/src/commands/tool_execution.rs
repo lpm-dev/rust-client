@@ -52,6 +52,7 @@ pub(super) struct Captured {
 }
 
 pub(super) fn runner_error(error: LpmError) -> ToolOutcome {
+    let error_code = error.error_code();
     match error {
         LpmError::ExitCode(code) => ToolOutcome {
             exit_code: Some(code),
@@ -62,19 +63,17 @@ pub(super) fn runner_error(error: LpmError) -> ToolOutcome {
             code,
             stdout,
             stderr,
-        } => ToolOutcome {
-            exit_code: Some(code),
-            captured: Captured { stdout, stderr },
-            error: if matches!(phase.as_str(), "test" | "bench") {
-                None
-            } else {
-                Some(format!("script '{phase}' failed with exit code {code}"))
-            },
-        },
-        error => ToolOutcome {
-            error: Some(error.to_string()),
-            ..Default::default()
-        },
+        } => {
+            let failed_script = !matches!(phase.as_str(), "test" | "bench");
+            ToolOutcome {
+                exit_code: Some(code),
+                captured: Captured { stdout, stderr },
+                error: failed_script
+                    .then(|| format!("script '{phase}' failed with exit code {code}")),
+                error_code: failed_script.then_some(error_code),
+            }
+        }
+        error => ToolOutcome::failed(&error),
     }
 }
 
@@ -121,9 +120,20 @@ pub(super) struct ToolOutcome {
     /// exited non-zero." Surfaces in the JSON envelope as `error` with a
     /// `null` exit_code.
     pub(super) error: Option<String>,
+    /// The error code of `error`, which the JSON envelope reports beside it.
+    pub(super) error_code: Option<&'static str>,
 }
 
 impl ToolOutcome {
+    /// The outcome of a tool LPM couldn't run because of `error`.
+    pub(super) fn failed(error: &LpmError) -> Self {
+        Self {
+            error: Some(error.to_string()),
+            error_code: Some(error.error_code()),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn success(&self) -> bool {
         matches!(self.exit_code, Some(0)) && self.error.is_none()
     }
@@ -172,6 +182,7 @@ pub(super) struct MemberResult {
     pub(super) duration_ms: u64,
     pub(super) captured: Captured,
     pub(super) error: Option<String>,
+    pub(super) error_code: Option<&'static str>,
 }
 
 pub(super) fn member_result(
@@ -191,6 +202,7 @@ pub(super) fn member_result(
             outcome.captured
         },
         error: outcome.error,
+        error_code: outcome.error_code,
     }
 }
 
@@ -274,6 +286,9 @@ pub(super) fn emit_envelope(
             if !r.success {
                 if let Some(ref msg) = r.error {
                     obj.insert("error".into(), serde_json::Value::String(msg.clone()));
+                }
+                if let Some(code) = r.error_code {
+                    obj.insert("error_code".into(), serde_json::Value::from(code));
                 }
                 if !r.captured.stdout.is_empty() {
                     obj.insert(

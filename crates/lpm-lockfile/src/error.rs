@@ -12,6 +12,15 @@ pub enum LockfileError {
     #[error("IO error: {0}")]
     Io(String),
 
+    /// Reading the lockfile at `path` failed, as `kind` says: a caller that
+    /// reports it as an I/O error keeps the operating system's reason.
+    #[error("IO error: {message}")]
+    Read {
+        path: std::path::PathBuf,
+        kind: std::io::ErrorKind,
+        message: String,
+    },
+
     #[error("lockfile not found: {0}")]
     NotFound(String),
 

@@ -222,6 +222,17 @@ fn usage_hint(args: &[std::ffi::OsString]) -> String {
 }
 
 pub(crate) fn print_json_clap_error(error: &clap::Error, help_hint: Option<&str>) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&clap_error_json(error, help_hint)).unwrap()
+    );
+}
+
+/// The JSON envelope for a parser error. Every field comes from the
+/// helpers below, which leave out the userinfo and query of any URL the
+/// arguments held: a mistyped flag or value is echoed back, and it may be
+/// a registry URL with a password or token in it.
+fn clap_error_json(error: &clap::Error, help_hint: Option<&str>) -> serde_json::Value {
     let mut object = serde_json::Map::with_capacity(9);
     object.insert(
         "schema_version".to_owned(),
@@ -261,10 +272,7 @@ pub(crate) fn print_json_clap_error(error: &clap::Error, help_hint: Option<&str>
         serde_json::json!(clap_help_hint(error, help_hint)),
     );
 
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::Value::Object(object)).unwrap()
-    );
+    serde_json::Value::Object(object)
 }
 
 /// The error an env error's message names, when it's an env project's
@@ -1783,7 +1791,8 @@ fn one_non_empty(value: &str) -> Vec<String> {
 }
 
 fn non_empty_plain(value: &str) -> Option<String> {
-    let plain = console::strip_ansi_codes(value).trim().to_owned();
+    let plain = console::strip_ansi_codes(value);
+    let plain = lpm_http::redact_urls_in_text(plain.trim()).into_owned();
     (!plain.is_empty()).then_some(plain)
 }
 
@@ -1809,7 +1818,9 @@ fn normalize_clap_program_name(usage: &str) -> String {
 }
 
 fn clap_error_reason(error: &clap::Error) -> String {
-    let rendered = console::strip_ansi_codes(&error.render().to_string()).into_owned();
+    let rendered = error.render().to_string();
+    let rendered = console::strip_ansi_codes(&rendered);
+    let rendered = lpm_http::redact_urls_in_text(&rendered);
     for line in rendered.lines() {
         let trimmed = line.trim();
         if let Some(reason) = trimmed.strip_prefix("error: ") {
@@ -1868,8 +1879,12 @@ fn clap_error_kind_code(kind: clap::error::ErrorKind) -> &'static str {
 }
 
 fn clap_help_hint(error: &clap::Error, fallback: Option<&str>) -> String {
+    let fallback_hint = || {
+        lpm_http::redact_urls_in_text(fallback.unwrap_or("Run `lpm --help` for usage."))
+            .into_owned()
+    };
     let Some(usage) = clap_usage(error) else {
-        return fallback.unwrap_or("Run `lpm --help` for usage.").to_owned();
+        return fallback_hint();
     };
 
     let mut parts = usage.split_whitespace();
@@ -1883,7 +1898,7 @@ fn clap_help_hint(error: &clap::Error, fallback: Option<&str>) -> String {
     }
 
     if command_path.is_empty() {
-        fallback.unwrap_or("Run `lpm --help` for usage.").to_owned()
+        fallback_hint()
     } else {
         format!(
             "Run `lpm {} --help` for command usage.",
@@ -1949,6 +1964,84 @@ mod tests {
             | SlimErrorLine::Cancelled(message) => message,
         };
         console::strip_ansi_codes(raw).into_owned()
+    }
+
+    const CREDENTIAL_URL: &str =
+        "https://lpm-test-user:lpm-test-secret@example.invalid/?token=lpm-test-token";
+
+    /// The terminal rows and the JSON envelope `error` renders, after
+    /// asserting that neither repeats a part of [`CREDENTIAL_URL`] that
+    /// holds a secret.
+    fn clap_error_without_secrets(
+        error: &clap::Error,
+        help_hint: Option<&str>,
+    ) -> (String, serde_json::Value) {
+        let terminal = slim_clap_error_lines(error, help_hint)
+            .iter()
+            .map(plain_slim_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let json = clap_error_json(error, help_hint);
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(!terminal.contains(secret), "{secret} in:\n{terminal}");
+            assert!(!json.to_string().contains(secret), "{secret} in: {json:#}");
+        }
+        (terminal, json)
+    }
+
+    #[test]
+    fn a_mistyped_url_flag_is_reported_without_the_url_credentials() {
+        let typo = format!("--{CREDENTIAL_URL}");
+        let Err(error) = Cli::try_parse_from(["lpm", "setup", "ci", "--registry", &typo]) else {
+            panic!("a URL typed as a flag must not parse");
+        };
+        assert!(
+            error.render().to_string().contains("lpm-test-secret"),
+            "the parser's own error repeats the URL, so the redaction is under test"
+        );
+
+        let (terminal, json) = clap_error_without_secrets(&error, None);
+
+        assert_eq!(json["kind"], "unknown_argument", "{json:#}");
+        assert_eq!(json["argument"], "--https://example.invalid/", "{json:#}");
+        assert_eq!(
+            json["error"], "unexpected argument '--https://example.invalid/' found",
+            "{json:#}"
+        );
+        assert!(
+            terminal.contains("--https://example.invalid/"),
+            "{terminal}"
+        );
+    }
+
+    #[test]
+    fn a_url_given_to_a_flag_with_fixed_values_is_reported_without_its_credentials() {
+        let Err(error) = Cli::try_parse_from(["lpm", "--color", CREDENTIAL_URL, "install"]) else {
+            panic!("a URL is not a color mode");
+        };
+
+        let (terminal, json) = clap_error_without_secrets(&error, None);
+
+        assert_eq!(json["kind"], "invalid_value", "{json:#}");
+        assert_eq!(json["value"], "https://example.invalid/", "{json:#}");
+        assert!(json["valid_values"].is_array(), "{json:#}");
+        assert!(terminal.contains("https://example.invalid/"), "{terminal}");
+    }
+
+    #[test]
+    fn a_help_hint_built_from_a_url_argument_is_reported_without_its_credentials() {
+        let error = clap::Error::raw(
+            clap::error::ErrorKind::InvalidSubcommand,
+            format!("unrecognized subcommand '{CREDENTIAL_URL}'"),
+        );
+        let hint = format!("Run `lpm {CREDENTIAL_URL} --help` for command usage.");
+
+        let (_, json) = clap_error_without_secrets(&error, Some(&hint));
+
+        assert_eq!(
+            json["hint"], "Run `lpm https://example.invalid/ --help` for command usage.",
+            "{json:#}"
+        );
     }
 
     #[test]

@@ -401,6 +401,58 @@ fn doctor_fix_json_envelope_carries_fix_outcome_arrays() {
     );
 }
 
+/// A corrupt `lpm.lock` hides the leftover `lpm.lockb`, so doctor never
+/// schedules its removal: what reaches the user is the corrupt diagnosis.
+/// How a failed lookup during that removal is coded is pinned by the
+/// `fix_obsolete_binary_lockfile` unit tests.
+#[test]
+fn doctor_fix_diagnoses_a_corrupt_lockfile_beside_lpm_lockb_and_attempts_no_removal() {
+    let project = TempProject::empty(r#"{"name":"doctor-corrupt-lock","version":"1.0.0"}"#);
+    seed_healthy_hoisted_install(&project);
+    project.write_file("lpm.lock", "this is = not [ a lockfile\n");
+    seed_leftover_binary_lockfile(&project);
+
+    let output = lpm_doctor_offline(&project)
+        .args(["--json", "doctor", "--fix", "--yes"])
+        .output()
+        .expect("failed to run lpm doctor --fix --json");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let envelope: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("doctor must emit one JSON document: {error}\n{stdout}"));
+
+    let checks = envelope["checks"].as_array().expect("doctor checks");
+    assert!(
+        checks
+            .iter()
+            .any(|check| check["code"] == "lockfile_corrupt" && check["severity"] == "fail"),
+        "a corrupt lpm.lock must be reported as corrupt: {envelope:#}"
+    );
+    assert!(
+        checks
+            .iter()
+            .all(|check| check["code"] != "lockfile_missing"),
+        "a corrupt lpm.lock must not be reported as missing: {envelope:#}"
+    );
+    let removal = "remove lpm.lockb";
+    assert!(
+        envelope["fixes_applied"]
+            .as_array()
+            .expect("fixes_applied")
+            .iter()
+            .all(|fix| fix != removal)
+            && envelope["fixes_failed"]
+                .as_array()
+                .expect("fixes_failed")
+                .iter()
+                .all(|failure| failure["action"] != removal),
+        "no lpm.lockb removal may run beside a corrupt lpm.lock: {envelope:#}"
+    );
+    assert!(
+        project.file_exists("lpm.lockb"),
+        "lpm.lockb stays until lpm.lock can be read"
+    );
+}
+
 #[test]
 fn doctor_fix_json_reports_a_failed_action_and_exits_nonzero() {
     let project = TempProject::empty(r#"{"name":"doctor-lockb-failure","version":"1.0.0"}"#);

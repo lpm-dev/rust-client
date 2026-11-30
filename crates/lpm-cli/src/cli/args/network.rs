@@ -197,20 +197,20 @@ pub(crate) struct PortsArgs {
     /// Port, range, or other action target.
     pub(crate) target: Option<String>,
     /// Show all listening TCP ports, not just the current project.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["target", "pid"])]
     pub(crate) all: bool,
     /// Confirm destructive range kills without prompting.
     #[arg(long, short = 'y')]
     pub(crate) yes: bool,
     /// Kill this PID explicitly. Bare numeric kill targets are ports.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "target")]
     pub(crate) pid: Option<u32>,
 }
 
 #[derive(Args)]
 pub(crate) struct HostsArgs {
     /// Action: clean.
-    #[arg(default_value = "clean")]
+    #[arg(default_value = "clean", value_parser = ["clean"])]
     pub(crate) action: String,
     /// Confirm hosts-file cleanup without prompting.
     #[arg(long, short = 'y')]
@@ -369,12 +369,13 @@ impl TunnelArgs {
 #[derive(Args)]
 pub(crate) struct InternalHostsFileArgs {
     /// Action: upsert, remove, or clean.
+    #[arg(value_parser = ["upsert", "remove", "clean"])]
     pub(crate) action: String,
     /// Managed block id for upsert/remove.
-    #[arg(long = "block-id")]
+    #[arg(long = "block-id", value_parser = crate::commands::hosts::parse_block_id)]
     pub(crate) block_id: Option<String>,
     /// Hostname to place in the managed block. Repeat for multiple hosts.
-    #[arg(long = "host")]
+    #[arg(long = "host", value_parser = crate::commands::hosts::parse_host)]
     pub(crate) hosts: Vec<String>,
     /// Approved number of managed blocks for clean.
     #[arg(long)]

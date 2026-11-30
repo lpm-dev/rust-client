@@ -11,7 +11,7 @@ use crate::npm_public_source::{
     LockfileRootIndex, NpmMetadataSource, locked_package_npm_metadata_source,
 };
 
-use super::discovery::{self, ManagerKind};
+use super::discovery::{self, SnapshotDiscovery};
 use super::lpm_dependencies::{DependencyAdvisory, LpmDependencyAdvisories};
 use super::osv::{OsvVulnerability, run_osv_scan};
 
@@ -71,24 +71,26 @@ async fn run_fix_inner(
         Err(lpm_common::BoundedReadError::NotFound { .. }) => {
             return Err(LpmError::NotFound("no package.json found".into()));
         }
-        Err(error) => {
-            return Err(LpmError::Script(format!(
-                "failed to read package.json: {error}"
+        Err(error) => return Err(error.into()),
+    };
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(&original_content))?;
+
+    let (discovery, snapshot) = match discovery::discover_packages_retaining_lpm_lockfile(
+        project_dir,
+    )? {
+        SnapshotDiscovery::Lpm {
+            discovery,
+            snapshot,
+        } => (discovery, snapshot),
+        SnapshotDiscovery::Other(discovery) => {
+            return Err(LpmError::Audit(format!(
+                "`lpm audit fix` currently supports LPM-managed projects only (found {} inventory). \
+                     Run the native package manager's audit fix for this project, or migrate to LPM first.",
+                discovery.manager,
             )));
         }
     };
-    let mut doc: serde_json::Value =
-        serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(&original_content))
-            .map_err(|e| LpmError::Script(format!("failed to parse package.json: {e}")))?;
-
-    let discovery = discovery::discover_packages_retaining_lpm_lockfile(project_dir)?;
-    if discovery.manager != ManagerKind::Lpm {
-        return Err(LpmError::Script(format!(
-            "`lpm audit fix` currently supports LPM-managed projects only (found {} inventory). \
-             Run the native package manager's audit fix for this project, or migrate to LPM first.",
-            discovery.manager,
-        )));
-    }
 
     if discovery.packages.is_empty() {
         emit_audit_fix_report(
@@ -104,19 +106,13 @@ async fn run_fix_inner(
 
     let osv_outcome = run_osv_scan(&discovery.packages, true, None).await;
     if let Some(reason) = osv_outcome.degraded_reason {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Network(format!(
             "`lpm audit fix` cannot safely choose patched versions because the OSV scan degraded: {reason}"
         )));
     }
-    let lockfile = discovery.lpm_lockfile.as_ref().ok_or_else(|| {
-        LpmError::Script("audit fix discovery did not retain its LPM lockfile snapshot".into())
-    })?;
-    let lockfile_content = discovery.lpm_lockfile_content.as_ref().ok_or_else(|| {
-        LpmError::Script("audit fix discovery did not retain its LPM lockfile bytes".into())
-    })?;
-    let retained_lockfile_path = discovery.lockfile_path.as_ref().ok_or_else(|| {
-        LpmError::Script("audit fix discovery did not retain its LPM lockfile path".into())
-    })?;
+    let lockfile = &snapshot.lockfile;
+    let lockfile_content = &snapshot.content;
+    let retained_lockfile_path = &snapshot.path;
 
     let mut vulns_by_instance: HashMap<(String, String), Vec<&OsvVulnerability>> = HashMap::new();
     for vuln in &osv_outcome.vulns {
@@ -346,7 +342,7 @@ async fn run_fix_inner(
                 let lockfile_path =
                     crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
                 if lockfile_path != *retained_lockfile_path {
-                    return Err(LpmError::Script(
+                    return Err(LpmError::ProjectFile(
                         "the active lpm.lock changed while audit fixes were being planned; no changes were applied"
                             .to_string(),
                     ));
@@ -364,15 +360,13 @@ async fn run_fix_inner(
                         &[install_hash_path.as_path()],
                     )
                     .map_err(|error| {
-                        LpmError::Script(format!(
+                        LpmError::ProjectFile(format!(
                             "package.json or lpm.lock changed while audit fix was planning; no changes were applied: {error}"
                         ))
                     })?;
 
                 apply_audit_fixes_to_manifest(&mut doc, &planned)?;
-                let updated_content = serde_json::to_string_pretty(&doc).map_err(|e| {
-                    LpmError::Script(format!("failed to serialize package.json: {e}"))
-                })?;
+                let updated_content = serde_json::to_string_pretty(&doc)?;
                 lpm_common::write_file_atomic(&pkg_json_path, format!("{updated_content}\n"))
                     .map_err(LpmError::Io)?;
 
@@ -670,9 +664,9 @@ async fn fetch_audit_fix_metadata(
     npm_source: Option<NpmMetadataSource>,
 ) -> Result<PackageMetadata, LpmError> {
     if name.starts_with("@lpm.dev/") {
-        let package_name = PackageName::parse(name)
-            .map_err(|err| LpmError::Script(format!("invalid LPM package name '{name}': {err}")))?;
-        client.get_package_metadata(&package_name).await
+        client
+            .get_package_metadata(&PackageName::parse(name)?)
+            .await
     } else {
         match npm_source {
             Some(NpmMetadataSource::PublicNpm) => client
@@ -682,7 +676,7 @@ async fn fetch_audit_fix_metadata(
             Some(NpmMetadataSource::ConfiguredRegistry) => {
                 client.get_npm_package_metadata_proxy_only(name).await
             }
-            None => Err(LpmError::Script(format!(
+            None => Err(LpmError::Internal(format!(
                 "missing npm metadata source for '{name}'"
             ))),
         }
@@ -1129,7 +1123,7 @@ fn apply_audit_fixes_to_manifest(
             .get_mut(dep_key)
             .and_then(|value| value.as_object_mut())
             .ok_or_else(|| {
-                LpmError::Script(format!(
+                LpmError::ProjectFile(format!(
                     "package.json is missing `{dep_key}` while fixing {}",
                     fix.name
                 ))
@@ -1137,7 +1131,7 @@ fn apply_audit_fixes_to_manifest(
         match deps.get_mut(&fix.name) {
             Some(serde_json::Value::String(current)) => {
                 if current != &fix.current_range {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::ProjectFile(format!(
                         "package.json drifted before audit fix could write {}: expected `{}`, found `{}`",
                         fix.name, fix.current_range, current
                     )));
@@ -1145,7 +1139,7 @@ fn apply_audit_fixes_to_manifest(
                 *current = fix.new_range.clone();
             }
             _ => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::ProjectFile(format!(
                     "package.json is missing string dependency entry `{}` in `{dep_key}`",
                     fix.name
                 )));
@@ -1158,7 +1152,7 @@ fn apply_audit_fixes_to_manifest(
                 .and_then(|dependencies| dependencies.get_mut(&fix.name))
         {
             *duplicate_range =
-                audit_fix_range_for_target(duplicate_range, &fix.to).map_err(LpmError::Script)?;
+                audit_fix_range_for_target(duplicate_range, &fix.to).map_err(LpmError::Audit)?;
         }
     }
     Ok(())
@@ -1170,7 +1164,7 @@ async fn verify_audit_fixes(
     fixes: &[AuditFixPlan],
 ) -> Result<(), LpmError> {
     let lockfile = crate::commands::install::workspace_lockfile::read_project(project_dir)
-        .map_err(|error| LpmError::Script(format!("failed to verify updated lpm.lock: {error}")))?;
+        .map_err(|error| LpmError::Audit(format!("failed to verify updated lpm.lock: {error}")))?;
     let root_index = LockfileRootIndex::new(Some(&lockfile));
 
     let mut installed_fixes = Vec::with_capacity(fixes.len());
@@ -1183,13 +1177,13 @@ async fn verify_audit_fixes(
             &fix.target_name,
         )
         .map_err(|reason| {
-            LpmError::Script(format!(
+            LpmError::Audit(format!(
                 "audit fix verification could not identify direct dependency {}: {reason}",
                 fix.name
             ))
         })?;
         if installed.version != fix.to {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Audit(format!(
                 "audit fix verification expected {} at planned version {}, found {}",
                 fix.name, fix.to, installed.version
             )));
@@ -1200,7 +1194,7 @@ async fn verify_audit_fixes(
     let discovery = discovery::discover_packages(project_dir)?;
     let osv_outcome = run_osv_scan(&discovery.packages, true, None).await;
     if let Some(reason) = osv_outcome.degraded_reason {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Network(format!(
             "audit fix verification could not query OSV: {reason}"
         )));
     }
@@ -1221,7 +1215,7 @@ async fn verify_audit_fixes(
             let name = PackageName::parse(&fix.target_name)?;
             let metadata = client.refetch_package_metadata(&name).await?;
             let version = metadata.version(&fix.to).ok_or_else(|| {
-                LpmError::Script(format!(
+                LpmError::Audit(format!(
                     "audit fix verification metadata omitted {}@{}",
                     fix.target_name, fix.to
                 ))
@@ -1238,7 +1232,7 @@ async fn verify_audit_fixes(
                         )
                     })
                     .collect::<Vec<_>>();
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Audit(format!(
                     "audit fix verification found {}@{} still installs a vulnerable dependency: {}",
                     fix.target_name,
                     fix.to,
@@ -1246,7 +1240,7 @@ async fn verify_audit_fixes(
                 )));
             }
         } else if remaining_osv.contains(&(fix.target_name.as_str(), fix.to.as_str())) {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Audit(format!(
                 "audit fix verification found {}@{} still vulnerable according to OSV",
                 fix.target_name, fix.to
             )));
@@ -1346,9 +1340,9 @@ fn audit_fix_remove_optional_file(path: &Path) -> Result<(), LpmError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(LpmError::Script(format!(
-            "failed to remove {}: {err}",
-            path.display()
+        Err(err) => Err(LpmError::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to remove {}: {err}", path.display()),
         ))),
     }
 }
@@ -1675,6 +1669,30 @@ mod tests {
                 .unwrap();
 
         assert!(metadata.versions.contains_key("4.17.21"));
+        assert!(lpm.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_lpm_package_name_is_reported_once_without_a_request() {
+        use wiremock::MockServer;
+
+        let lpm = MockServer::start().await;
+        let client = RegistryClient::new()
+            .with_base_url(lpm.uri())
+            .with_cache_dir(None);
+
+        let name = "@lpm.dev/no-owner-separator";
+
+        let error = fetch_audit_fix_metadata(&client, name, None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.error_code(), "invalid_package_name");
+        assert_eq!(
+            error.to_string(),
+            PackageName::parse(name).unwrap_err().to_string(),
+            "the parser's error must pass through without a second label"
+        );
         assert!(lpm.received_requests().await.unwrap().is_empty());
     }
 }

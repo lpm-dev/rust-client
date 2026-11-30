@@ -1,5 +1,5 @@
 use crate::install_ui;
-use lpm_common::LpmError;
+use lpm_common::{LpmError, UsageKind};
 use lpm_registry::RegistryClient;
 use rand::TryRng;
 use serde::Deserialize;
@@ -38,32 +38,128 @@ pub(crate) fn setup_registry_service_base(raw: &str) -> Option<String> {
         .map(|registry| registry.service_base)
 }
 
+/// The `setup ci --registry` parser: the value must be a registry URL
+/// `lpm setup` can write for. Its rejection never repeats the value, as
+/// clap's own value errors do, since a URL holding a password or token would
+/// otherwise reach the terminal, the JSON `value` field and CI logs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SetupRegistryArg;
+
+impl clap::builder::TypedValueParser for SetupRegistryArg {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<String, clap::Error> {
+        let raw = clap::builder::StringValueParser::new().parse_ref(cmd, arg, value)?;
+        let Err(InvalidSetupRegistry(reason)) = SetupRegistry::parse(&raw) else {
+            return Ok(raw);
+        };
+        let argument = arg.map_or_else(|| "--registry".to_owned(), ToString::to_string);
+        let mut error = clap::Error::raw(
+            clap::error::ErrorKind::ValueValidation,
+            format!("invalid value for '{argument}': {reason}"),
+        )
+        .with_cmd(cmd);
+        error.insert(
+            clap::error::ContextKind::InvalidArg,
+            clap::error::ContextValue::String(argument),
+        );
+        Err(error)
+    }
+}
+
+/// Why a registry URL can't be written by `lpm setup`.
+#[derive(Debug)]
+pub(super) struct InvalidSetupRegistry(String);
+
+/// A registry URL an `.npmrc` names, as a refusal shows it. The file may
+/// hold a URL with a password or token in it, which must not reach the
+/// terminal or CI logs, and a rerun with such a URL would be refused too.
+struct StoredRegistryUrl {
+    /// The URL without its userinfo, query and fragment, fit for one line.
+    shown: String,
+    /// Whether `lpm setup` takes the URL as `--registry`, so a refusal may
+    /// suggest a rerun with it.
+    accepted: bool,
+}
+
+impl StoredRegistryUrl {
+    fn new(raw: &str) -> Self {
+        Self {
+            shown: lpm_common::sanitize_terminal_inline(&lpm_http::redact_url_secrets(raw))
+                .into_owned(),
+            accepted: SetupRegistry::parse(raw).is_ok(),
+        }
+    }
+}
+
+/// Whether the global `--registry` was typed on the command line, which
+/// clap prefers over `LPM_REGISTRY_URL`.
+fn registry_flag_on_command_line<I>(args: I) -> bool
+where
+    I: IntoIterator,
+    I::Item: Into<std::ffi::OsString>,
+{
+    args.into_iter()
+        .skip(1)
+        .map(Into::into)
+        .take_while(|arg| arg != "--")
+        .any(|arg| {
+            arg == "--registry"
+                || arg
+                    .to_str()
+                    .is_some_and(|arg| arg.starts_with("--registry="))
+        })
+}
+
 impl SetupRegistry {
-    pub(super) fn parse(raw: &str) -> Result<Self, LpmError> {
+    /// The registry an `lpm setup` command writes for: the `setup ci
+    /// --registry` value, which the parser has already checked, or else the
+    /// global registry URL. A bad global value is a usage error when it was
+    /// typed as `--registry`, and a config error when it came from
+    /// `LPM_REGISTRY_URL`.
+    pub(super) fn for_setup(raw: &str) -> Result<Self, LpmError> {
+        Self::parse(raw).map_err(|InvalidSetupRegistry(message)| {
+            if registry_flag_on_command_line(std::env::args_os()) {
+                LpmError::Usage {
+                    kind: UsageKind::ValueValidation,
+                    message,
+                }
+            } else {
+                LpmError::Config(message)
+            }
+        })
+    }
+
+    pub(super) fn parse(raw: &str) -> Result<Self, InvalidSetupRegistry> {
         if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_control) {
-            return Err(LpmError::Script(
+            return Err(InvalidSetupRegistry(
                 "the registry URL contains whitespace or control characters".into(),
             ));
         }
         let parsed = reqwest::Url::parse(raw)
-            .map_err(|error| LpmError::Script(format!("invalid registry URL: {error}")))?;
+            .map_err(|error| InvalidSetupRegistry(format!("invalid registry URL: {error}")))?;
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-            return Err(LpmError::Script(
+            return Err(InvalidSetupRegistry(
                 "the registry URL must use https://, or http:// for a loopback host".into(),
             ));
         }
         if parsed.scheme() == "http" && !lpm_registry::is_localhost_url(parsed.as_str()) {
-            return Err(LpmError::Script(
+            return Err(InvalidSetupRegistry(
                 "the registry URL must use https:// unless its host is loopback".into(),
             ));
         }
         if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(LpmError::Script(
+            return Err(InvalidSetupRegistry(
                 "the registry URL must not contain credentials".into(),
             ));
         }
         if parsed.query().is_some() || parsed.fragment().is_some() {
-            return Err(LpmError::Script(
+            return Err(InvalidSetupRegistry(
                 "the registry URL must not contain a query or fragment".into(),
             ));
         }
@@ -181,12 +277,11 @@ pub async fn run(
     days: u32,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    if !(1..=90).contains(&days) {
-        return Err(LpmError::Script(
-            "--days must be between 1 and 90".to_string(),
-        ));
-    }
-    let registry = SetupRegistry::parse(registry_url)?;
+    debug_assert!(
+        (1..=90).contains(&days),
+        "the parser limits `--days` to 1..=90"
+    );
+    let registry = SetupRegistry::for_setup(registry_url)?;
 
     let target = setup_npmrc_destination(project_dir, &registry, &NpmUserConfig::from_env())?;
     let _destination_lock = target.lock_shared_destination()?;
@@ -240,7 +335,11 @@ pub async fn run(
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| LpmError::Script(format!("system clock is before Unix epoch: {error}")))?
+        .map_err(|error| {
+            LpmError::Io(std::io::Error::other(format!(
+                "system clock is before Unix epoch: {error}"
+            )))
+        })?
         .as_secs();
     let days_since_epoch = now / 86400;
     let today = format!("{days_since_epoch}");
@@ -572,15 +671,26 @@ impl SetupNpmrc {
         existing_registry: &str,
         finish: &str,
     ) -> LpmError {
-        let existing_registry = lpm_common::sanitize_terminal_inline(existing_registry);
-        match self.destination {
-            NpmrcDestination::Project => LpmError::Script(format!(
-                "the {block} belongs to {existing_registry}; rerun with its registry to {finish}"
+        let existing = StoredRegistryUrl::new(existing_registry);
+        let shown = &existing.shown;
+        match (&self.destination, existing.accepted) {
+            (NpmrcDestination::Project, true) => LpmError::ProjectFile(format!(
+                "the {block} belongs to {shown}; rerun with its registry to {finish}"
             )),
-            NpmrcDestination::User { .. } => LpmError::Script(format!(
-                "npm's user configuration {} holds the {block} for {existing_registry}, and it has room for one generated block. Rerun with `--registry {existing_registry}`, or remove that block first",
-                lpm_common::sanitize_terminal_inline(&self.path.display().to_string())
+            (NpmrcDestination::Project, false) => LpmError::ProjectFile(format!(
+                "the {block} belongs to {shown}, a registry URL `lpm setup` can't write for; remove that block first"
             )),
+            (NpmrcDestination::User { .. }, accepted) => {
+                let remedy = if accepted {
+                    format!("Rerun with `--registry {shown}`, or remove that block first")
+                } else {
+                    "Remove that block first".to_owned()
+                };
+                LpmError::ProjectFile(format!(
+                    "npm's user configuration {} holds the {block} for {shown}, and it has room for one generated block. {remedy}",
+                    lpm_common::sanitize_terminal_inline(&self.path.display().to_string())
+                ))
+            }
         }
     }
 
@@ -782,10 +892,18 @@ fn tracked_npmrc_route(
             })
         }
         Some(routed) => {
-            let routed =
-                lpm_common::sanitize_terminal_inline(&normalize_registry_url(routed)).to_string();
+            let routed = StoredRegistryUrl::new(&normalize_registry_url(routed));
+            let remedy = if routed.accepted {
+                format!(
+                    "Run the command with `--registry {}`, or change that line",
+                    routed.shown
+                )
+            } else {
+                "Change that line".to_owned()
+            };
             Err(LpmError::ProjectFile(format!(
-                "Git tracks the project's .npmrc, and it routes @lpm.dev packages to {routed}, so a token for {} would never be sent. Run the command with `--registry {routed}`, or change that line",
+                "Git tracks the project's .npmrc, and it routes @lpm.dev packages to {}, so a token for {} would never be sent. {remedy}",
+                routed.shown,
                 registry.endpoint(),
             )))
         }
@@ -851,12 +969,20 @@ fn check_user_config(path: &Path, registry: &SetupRegistry) -> Result<(), LpmErr
     if let Some(routed) = scope_route(&settings)
         && normalize_registry_url(routed) != registry.endpoint()
     {
+        let routed = StoredRegistryUrl::new(&normalize_registry_url(routed));
+        let remedy = if routed.accepted {
+            format!(
+                "Remove that line, or run the command with `--registry {}`",
+                routed.shown
+            )
+        } else {
+            "Remove that line".to_owned()
+        };
         return Err(LpmError::ProjectFile(format!(
-            "npm's user configuration {} routes @lpm.dev packages to {}, and the generated block would send them to {} in every project. Remove that line, or run the command with `--registry {}`",
+            "npm's user configuration {} routes @lpm.dev packages to {}, and the generated block would send them to {} in every project. {remedy}",
             shown,
-            lpm_common::sanitize_terminal_inline(&normalize_registry_url(routed)),
+            routed.shown,
             registry.endpoint(),
-            lpm_common::sanitize_terminal_inline(&normalize_registry_url(routed)),
         )));
     }
     Ok(())
@@ -1027,7 +1153,7 @@ pub(super) fn write_npmrc_if_unchanged(
         Err(error) => return Err(error.into()),
     };
     if current != expected {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "{} changed concurrently; refusing to overwrite it",
             path.display()
         )));
@@ -1082,13 +1208,21 @@ pub(super) fn restore_file_if_unchanged(
 
 fn combine_rollback_error(primary: LpmError, rollback_errors: Vec<String>) -> LpmError {
     if rollback_errors.is_empty() {
-        primary
-    } else {
-        LpmError::Script(format!(
-            "{primary}; rollback incomplete: {}",
-            rollback_errors.join("; ")
-        ))
+        return primary;
     }
+    report_note(primary.with_note(format!(
+        "rollback incomplete: {}",
+        rollback_errors.join("; ")
+    )))
+}
+
+/// The error [`LpmError::with_note`] returns, after warning with a note its
+/// message couldn't carry.
+pub(super) fn report_note((error, unreported): (LpmError, Option<String>)) -> LpmError {
+    if let Some(note) = unreported {
+        crate::output::warn(&note);
+    }
+    error
 }
 
 fn pending_setup_token(
@@ -1101,26 +1235,26 @@ fn pending_setup_token(
         return Ok(None);
     };
     let token = auth_token_from_lines(&lines, expected_auth_scope)?.ok_or_else(|| {
-        LpmError::Script(
+        LpmError::ProjectFile(
             "the pending setup-token block is missing its protected bearer; restore the file or remove the generated block before retrying".into(),
         )
     })?;
     if !valid_generated_project_token(token) {
-        return Err(LpmError::Script(
+        return Err(LpmError::ProjectFile(
             "the pending setup-token block contains an invalid bearer".into(),
         ));
     }
     if lines.iter().any(|line| {
         line.starts_with(PREVIOUS_TOKEN_ID_PREFIX) || line.starts_with(PREVIOUS_TOKEN_HASH_PREFIX)
     }) {
-        return Err(LpmError::Script(
+        return Err(LpmError::ProjectFile(
             "the pending setup-token block uses legacy predecessor ID/hash markers that cannot prove possession. Revoke the pending and predecessor setup tokens in the LPM.dev dashboard, then remove the generated block before retrying".into(),
         ));
     }
     let previous_bearer =
         parse_single_marker(&lines, PREVIOUS_TOKEN_BEARER_PREFIX, valid_stored_bearer)?;
     if previous_bearer.as_deref() == Some(token) {
-        return Err(LpmError::Script(
+        return Err(LpmError::ProjectFile(
             "the pending setup-token block reuses the predecessor bearer".into(),
         ));
     }
@@ -1141,7 +1275,7 @@ fn local_project_token_bearer(
     }
     let bearer = auth_token_from_lines(&lines, expected_auth_scope)?;
     if bearer.is_some_and(|value| !valid_stored_bearer(value)) {
-        return Err(LpmError::Script(
+        return Err(LpmError::ProjectFile(
             "the generated setup-local block contains an invalid bearer".into(),
         ));
     }
@@ -1162,7 +1296,7 @@ pub(super) fn setup_ci_predecessor_bearer(
         .iter()
         .any(|line| line.starts_with(PENDING_TOKEN_ID_PREFIX))
     {
-        return Err(LpmError::Script(
+        return Err(LpmError::ProjectFile(
             "setup local has a pending token replacement. Run `lpm setup local` with the same registry to finish it before switching to `lpm setup ci npmrc`".into(),
         ));
     }
@@ -1179,12 +1313,12 @@ pub(super) fn setup_ci_pending_retirement(
         return Ok(None);
     };
     let replacement = auth_token_from_lines(&lines, expected_auth_scope)?.ok_or_else(|| {
-        LpmError::Script(
+        LpmError::ProjectFile(
             "the pending CI token-retirement block is missing its replacement bearer".into(),
         )
     })?;
     if !valid_stored_bearer(replacement) || replacement == predecessor {
-        return Err(LpmError::Script(
+        return Err(LpmError::ProjectFile(
             "the pending CI token-retirement block contains invalid recovery credentials".into(),
         ));
     }
@@ -1200,7 +1334,7 @@ fn reject_legacy_ci_retirement_state(existing: &str) -> Result<(), LpmError> {
     if ci_lines.iter().any(|line| {
         line.starts_with(RETIRE_TOKEN_ID_PREFIX) || line.starts_with(RETIRE_TOKEN_HASH_PREFIX)
     }) {
-        return Err(LpmError::Script(
+        return Err(LpmError::ProjectFile(
             "the generated CI block contains legacy pending token-retirement markers that cannot prove possession. Revoke the referenced setup token in the LPM.dev dashboard, then remove the generated block before retrying".into(),
         ));
     }
@@ -1242,13 +1376,13 @@ fn parse_single_marker(
     let mut found = None;
     for value in lines.iter().filter_map(|line| line.strip_prefix(prefix)) {
         if !validate(value) {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::ProjectFile(format!(
                 "the generated setup block contains an invalid `{}` marker",
                 prefix.trim()
             )));
         }
         if found.replace(value.to_string()).is_some() {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::ProjectFile(format!(
                 "the generated setup block contains duplicate `{}` markers",
                 prefix.trim()
             )));
@@ -1265,17 +1399,17 @@ fn auth_token_from_lines<'a>(
     let mut found = None;
     for line in lines.iter().filter(|line| line.contains("/:_authToken=")) {
         let Some(token) = line.strip_prefix(&expected_prefix) else {
-            return Err(LpmError::Script(
+            return Err(LpmError::ProjectFile(
                 "the generated setup block contains a bearer for a different registry scope".into(),
             ));
         };
         if token.is_empty() {
-            return Err(LpmError::Script(
+            return Err(LpmError::ProjectFile(
                 "the generated setup block contains an empty bearer".into(),
             ));
         }
         if found.replace(token).is_some() {
-            return Err(LpmError::Script(
+            return Err(LpmError::ProjectFile(
                 "the generated setup block contains duplicate bearer lines".into(),
             ));
         }
@@ -1298,9 +1432,9 @@ fn generate_project_token() -> Result<String, LpmError> {
     rand::rngs::SysRng
         .try_fill_bytes(&mut bytes)
         .map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Io(std::io::Error::other(format!(
                 "failed to generate project token securely: {error}"
-            ))
+            )))
         })?;
     Ok(format!("lpm_{}", hex::encode(bytes)))
 }
@@ -1310,9 +1444,9 @@ fn generate_uuid_v4() -> Result<String, LpmError> {
     rand::rngs::SysRng
         .try_fill_bytes(&mut bytes)
         .map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Io(std::io::Error::other(format!(
                 "failed to generate project token ID securely: {error}"
-            ))
+            )))
         })?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -1426,6 +1560,45 @@ fn format_days_label(days: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_typed_registry_flag_counts_as_a_command_line_registry() {
+        assert!(registry_flag_on_command_line([
+            "lpm",
+            "--registry",
+            "https://a.example",
+            "setup",
+            "local"
+        ]));
+        assert!(registry_flag_on_command_line([
+            "lpm",
+            "setup",
+            "local",
+            "--registry=https://a.example"
+        ]));
+        assert!(!registry_flag_on_command_line(["lpm", "setup", "local"]));
+        assert!(!registry_flag_on_command_line([
+            "lpm",
+            "setup",
+            "local",
+            "--",
+            "--registry"
+        ]));
+    }
+
+    #[test]
+    fn a_failed_rollback_joins_the_primary_error_and_keeps_its_code() {
+        let primary = LpmError::Registry("token replacement failed (500)".into());
+
+        let combined =
+            combine_rollback_error(primary, vec!["failed to restore .npmrc: denied".into()]);
+
+        assert_eq!(combined.error_code(), "registry");
+        assert_eq!(
+            combined.to_string(),
+            "registry error: token replacement failed (500); rollback incomplete: failed to restore .npmrc: denied"
+        );
+    }
 
     fn git(directory: &Path, args: &[&str]) {
         let output = std::process::Command::new("git")
@@ -1862,6 +2035,74 @@ mod tests {
                 && message.contains("--registry http://localhost:3000/api/registry"),
             "{message}"
         );
+    }
+
+    const SECRET_ROUTE: &str =
+        "https://lpm-test-user:lpm-test-secret@other.invalid/api/registry/?token=lpm-test-token";
+
+    fn assert_no_url_secret(message: &str) {
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(!message.contains(secret), "{secret} in: {message}");
+        }
+    }
+
+    #[test]
+    fn a_tracked_or_user_route_with_secrets_is_named_without_them_or_a_rerun_with_it() {
+        let route = format!("@lpm.dev:registry={SECRET_ROUTE}\n");
+        let tracked = tracked_npmrc(&route);
+        let user_config_home = tempfile::tempdir().unwrap();
+        std::fs::write(user_config_home.path().join(".npmrc"), &route).unwrap();
+        let routed_tracked = tracked_npmrc(ROUTED);
+
+        for message in [
+            refusal(tracked.path()),
+            refusal_with(
+                routed_tracked.path(),
+                &user_config_at(
+                    Some(&user_config_home.path().join(".npmrc")),
+                    Some(user_config_home.path()),
+                ),
+            ),
+        ] {
+            assert_no_url_secret(&message);
+            assert!(
+                message.contains("routes @lpm.dev packages to https://other.invalid/api/registry/"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("--registry"),
+                "a rerun with a URL setup refuses can't help: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_generated_block_for_a_registry_with_secrets_is_named_without_them_or_a_rerun_with_it() {
+        let project = tracked_npmrc(ROUTED);
+        let home = tempfile::tempdir().unwrap();
+        let user = destination_in_home(project.path(), home.path()).unwrap();
+        let untracked = tempfile::tempdir().unwrap();
+        let local = destination_in_home(untracked.path(), home.path()).unwrap();
+        assert!(user.is_user_config() && !local.is_user_config());
+
+        for target in [user, local] {
+            let message = target
+                .foreign_registry_error(
+                    "setup-local token",
+                    &normalize_registry_url(SECRET_ROUTE),
+                    "finish replacement safely",
+                )
+                .to_string();
+
+            assert_no_url_secret(&message);
+            assert!(
+                message.contains("https://other.invalid/api/registry/")
+                    && message.to_lowercase().contains("remove that block first")
+                    && !message.contains("--registry")
+                    && !message.contains("rerun with its registry"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
