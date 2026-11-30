@@ -5953,6 +5953,73 @@ async fn publish_npm_rate_limit_with_retry_after_warns_the_context_its_code_cann
 }
 
 #[tokio::test]
+async fn publish_npm_sends_to_a_loopback_registry_spelled_as_validation_reads_it() {
+    let package = "npm-registry-spellings";
+    for source in [
+        "npm-registry",
+        "publish-registries",
+        "publish-registry-flag",
+    ] {
+        let mock = MockRegistry::start().await;
+        mount_npm_publish_answer(
+            &mock,
+            package,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
+        )
+        .await;
+        let port = mock.server().address().port();
+        let registry = format!("http://127.1:{port}");
+        let project = TempProject::empty(&format!(
+            r#"{{"name":"{package}","version":"1.0.0","main":"index.js","license":"MIT"}}"#
+        ));
+        project.write_file("index.js", "module.exports = {}");
+        let lpm_json = match source {
+            "npm-registry" => {
+                format!(r#"{{"publish":{{"npm":{{"registry":"{registry}","access":"public"}}}}}}"#)
+            }
+            "publish-registries" => format!(r#"{{"publish":{{"registries":["{registry}"]}}}}"#),
+            _ => r#"{"publish":{"npm":{"access":"public"}}}"#.to_owned(),
+        };
+        project.write_file("lpm.json", &lpm_json);
+        let login = lpm(&project)
+            .args([
+                "--json",
+                "login",
+                "--login-registry",
+                &registry,
+                "--token",
+                CUSTOM_REGISTRY_TOKEN,
+            ])
+            .output()
+            .expect("store the loopback registry's token");
+        assert!(login.status.success(), "{source}: {login:?}");
+
+        let mut command = lpm(&project);
+        command.args(["--json", "publish", "--yes"]);
+        match source {
+            "npm-registry" => {
+                command.arg("--npm");
+            }
+            "publish-registry-flag" => {
+                command.args(["--publish-registry", &registry]);
+            }
+            _ => {}
+        }
+        let output = command.output().expect("run lpm publish");
+
+        let envelope = parse_json_output(&output.stdout);
+        assert!(output.status.success(), "{source}: {envelope:#}");
+        let requests = mock.server().received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.method.as_str() == "PUT"),
+            "{source}: the package must reach the registry"
+        );
+    }
+}
+
+#[tokio::test]
 async fn publish_npm_json_reports_npm_s_second_factor_request_with_help_for_npm() {
     let package = "npm-second-factor";
     for (code, browser, help) in [

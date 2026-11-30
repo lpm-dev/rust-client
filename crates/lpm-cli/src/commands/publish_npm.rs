@@ -594,14 +594,21 @@ pub(crate) fn validate_npm_registry_setting(registry: &str, source: &str) -> Res
             "{source} must not contain a query or fragment: \"{safe_origin}\""
         )));
     }
-    let host = parsed.host_str().unwrap_or_default();
-    if parsed.scheme() == "https" || parsed.scheme() == "http" && lpm_common::is_loopback_host(host)
-    {
+    if registry_may_receive_credentials(&parsed) {
         return Ok(());
     }
     Err(LpmError::Config(format!(
         "{source} requires HTTPS except for loopback development registries (got \"{safe_origin}\")"
     )))
+}
+
+/// Whether a registry at `url` may receive a publish credential: over
+/// HTTPS, or over HTTP to a loopback host. The host is the one the URL
+/// parser reads, as the request is sent, so `http://127.1:4873` is loopback
+/// and `https:/npm.example.com` is `https://npm.example.com`.
+fn registry_may_receive_credentials(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        || url.scheme() == "http" && url.host_str().is_some_and(lpm_common::is_loopback_host)
 }
 
 pub(crate) fn validate_npm_publish_config(
@@ -1135,7 +1142,10 @@ async fn publish_to_npm_impl(
 
     validate_npm_publish_credential(token)?;
 
-    if !lpm_common::lpm_registry_url_is_accepted(registry_url) && !runtime.allow_http {
+    if !runtime.allow_http
+        && !reqwest::Url::parse(registry_url)
+            .is_ok_and(|url| registry_may_receive_credentials(&url))
+    {
         return Err(LpmError::Internal(format!(
             "refusing to publish to {} — credentials require HTTPS or HTTP loopback",
             crate::install_ui::safe_url_origin(registry_url)
@@ -1663,6 +1673,54 @@ mod tests {
         assert!(validate_npm_registry("https://registry.example.test/npm").is_ok());
         assert!(validate_npm_registry("http://127.0.0.1:4873").is_ok());
         assert!(validate_npm_registry("http://registry.example.test/npm").is_err());
+    }
+
+    #[tokio::test]
+    async fn publish_to_npm_sends_to_every_registry_spelling_its_validation_accepts() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/plain-pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let port = server.address().port();
+        let tarball = Arc::new(b"fake-tarball".to_vec());
+        let hashes = crate::commands::publish_common::compute_hashes(&tarball);
+
+        for registry in [
+            format!("http://127.1:{port}"),
+            format!("http:/127.0.0.1:{port}"),
+            format!("http:127.0.0.1:{port}"),
+        ] {
+            validate_npm_registry(&registry).expect("the registry setting is accepted");
+
+            let published = publish_to_npm_impl(
+                "npm_token",
+                "plain-pkg",
+                "1.0.0",
+                &serde_json::json!({ "name": "plain-pkg", "version": "1.0.0" }),
+                &tarball,
+                &hashes,
+                None,
+                "public",
+                "latest",
+                &registry,
+                false,
+                false,
+                false,
+                NPM_PUBLISH_COMMAND,
+                NpmPublishRuntime::production(),
+                NpmPublishClientSource::Build(&lpm_registry::RegistryClient::new()),
+            )
+            .await;
+
+            assert!(
+                published
+                    .as_ref()
+                    .is_ok_and(|result| result.refusal.is_none()),
+                "{registry}: {published:?}"
+            );
+        }
     }
 
     #[tokio::test]
