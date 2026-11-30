@@ -134,15 +134,17 @@ pub(super) async fn run_scan(
         match registry_task {
             Some(task) => task
                 .await
-                .map_err(|error| LpmError::Script(format!("audit registry task failed: {error}")))?
+                .map_err(|error| {
+                    LpmError::Internal(format!("audit registry task failed: {error}"))
+                })?
                 .map(Some),
             None => Ok(None),
         }
     };
     let (metadata_map, osv_outcome) = tokio::join!(registry_result, osv_task);
     let metadata_map = metadata_map?;
-    let osv_outcome =
-        osv_outcome.map_err(|error| LpmError::Script(format!("audit OSV task failed: {error}")))?;
+    let osv_outcome = osv_outcome
+        .map_err(|error| LpmError::Internal(format!("audit OSV task failed: {error}")))?;
     let behavioral = behavioral?;
 
     let mut results = Vec::with_capacity(lpm_packages.len() + behavioral_results.len());

@@ -3170,6 +3170,29 @@ fn seed_eval_package(project: &TempProject, name: &str) {
     );
 }
 
+#[test]
+fn audit_fix_in_a_project_another_package_manager_installed_is_an_audit_error() {
+    let manifest = r#"{"name":"npm-host","version":"1.0.0","dependencies":{"left-pad":"1.0.0"}}"#;
+    let project = TempProject::empty(manifest);
+    project.write_file("package-lock.json", r#"{"name":"npm-host","lockfileVersion":3,"packages":{"":{"dependencies":{"left-pad":"1.0.0"}},"node_modules/left-pad":{"version":"1.0.0","resolved":"https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz"}}}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "audit", "fix"])
+        .output()
+        .expect("failed to run lpm --json audit fix");
+
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["error_code"], "audit");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("LPM-managed projects only")),
+        "{json}"
+    );
+    assert_eq!(project.read_file("package.json"), manifest);
+}
+
 #[tokio::test]
 async fn audit_missing_package_sources_report_incomplete_coverage() {
     let project = TempProject::empty(

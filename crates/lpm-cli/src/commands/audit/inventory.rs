@@ -1063,7 +1063,6 @@ mod tests {
             is_yarn_pnp: false,
             packages: vec![first, second],
             lpm_lockfile: None,
-            lpm_lockfile_content: None,
             workspace_root: None,
         };
 
@@ -1114,7 +1113,6 @@ mod tests {
                 },
             ],
             lpm_lockfile: None,
-            lpm_lockfile_content: None,
             workspace_root: None,
         };
 
@@ -1143,7 +1141,6 @@ mod tests {
                 ..discovered_package(None, None)
             }],
             lpm_lockfile: None,
-            lpm_lockfile_content: None,
             workspace_root: None,
         };
 
@@ -1224,7 +1221,6 @@ mod tests {
                 local,
             ],
             lpm_lockfile: None,
-            lpm_lockfile_content: None,
             workspace_root: None,
         };
 
@@ -1274,7 +1270,6 @@ mod tests {
             is_yarn_pnp: false,
             packages: vec![present, skipped],
             lpm_lockfile: None,
-            lpm_lockfile_content: None,
             workspace_root: None,
         };
 
@@ -1338,7 +1333,6 @@ mod tests {
             is_yarn_pnp: false,
             packages,
             lpm_lockfile: None,
-            lpm_lockfile_content: None,
             workspace_root: None,
         };
         let baseline_index = build_project_v2_baseline_index(
