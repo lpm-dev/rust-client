@@ -1132,6 +1132,37 @@ fn deploy_dry_run_reports_a_selection_the_deploy_would_refuse() {
     );
 }
 
+#[test]
+fn deploy_names_the_workspace_provider_whose_files_it_could_not_select() {
+    let project = workspace_with_refusable_main("index.js", "index.js");
+    let out = external_output_dir();
+
+    let output = lpm(&project)
+        .env("LPM_HOME", project.path().join("packages/util"))
+        .args([
+            "--json",
+            "deploy",
+            out.path().to_str().unwrap(),
+            "--filter",
+            "api",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run lpm deploy --dry-run");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "lpm_home", "{envelope}");
+    assert!(
+        envelope["error"].as_str().is_some_and(|error| {
+            error.contains("the package directory is the LPM home")
+                && error.contains("workspace provider \"util-pkg\"")
+        }),
+        "{envelope}"
+    );
+}
+
 #[tokio::test]
 async fn deploy_refuses_a_private_key_publish_would_refuse_and_writes_nothing() {
     use support::lpm_with_registry;
