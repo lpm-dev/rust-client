@@ -1,4 +1,4 @@
-use super::run_locked;
+use super::{AddRequest, run_locked};
 use crate::commands::install::FirewallBypassReport;
 use crate::output;
 use lpm_common::{LpmError, sanitize_terminal_inline};
@@ -134,11 +134,13 @@ pub(super) async fn handle_swift_lpm_deps(
                 sanitize_terminal_inline(dep_range)
             ));
         }
-        let dependency_spec = format!("{dep_name}@{dep_range}");
         let installed = Box::pin(run_locked(
             client,
             project_dir,
-            &dependency_spec,
+            AddRequest::SwiftDependency {
+                name: dep_name,
+                range: dep_range,
+            },
             None,
             yes,
             json_output,

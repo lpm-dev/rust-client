@@ -492,7 +492,15 @@ pub(super) async fn handle_dependencies(
                             .await?
                     };
                     let resolved_version =
-                        resolve_source_dependency_version(&package_metadata, tag, resolver_policy)?;
+                        resolve_source_dependency_version(&package_metadata, tag, resolver_policy)
+                            .map_err(|error| {
+                                let (error, unreported) =
+                                    error.with_note(format_args!("resolving '{name}@{tag}'"));
+                                if let Some(note) = unreported {
+                                    output::warn(&note);
+                                }
+                                error
+                            })?;
                     let version = lpm_semver::Version::parse(&resolved_version).map_err(|error| {
                         LpmError::Registry(format!(
                             "registry returned non-semver version '{resolved_version}' for '{name}': {error}"

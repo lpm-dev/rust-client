@@ -46,7 +46,7 @@ use source::{
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use swift::{SwiftTraversal, handle_swift_lpm_deps};
-use target::{AddTarget, resolve_add_target};
+use target::{AddTarget, add_target_for_name, parse_add_target, split_inline_configuration};
 
 #[derive(Serialize)]
 struct AddJsonPackage<'a> {
@@ -149,7 +149,8 @@ fn ensure_unique_destinations(files: &[(String, String)]) -> Result<(), LpmError
     for (_, destination) in files {
         if !destinations.insert(destination.as_str()) {
             return Err(LpmError::SourcePackage(format!(
-                "source package declares destination '{destination}' more than once"
+                "source package declares destination '{}' more than once",
+                destination_for_display(destination)
             )));
         }
     }
@@ -161,18 +162,68 @@ fn ensure_unique_destinations(files: &[(String, String)]) -> Result<(), LpmError
 /// whichever OS runs the add. Windows reads `\` as a separator.
 fn ensure_portable_destinations(files: &[(String, String)]) -> Result<(), LpmError> {
     for (_, destination) in files {
-        if let Some(name) = destination
+        if let Some(reason) = destination
             .split(['/', '\\'])
             .filter(|name| !matches!(*name, "" | "." | ".."))
-            .find(|name| !lpm_common::names::is_portable_file_name(name))
+            .find_map(unportable_name_reason)
         {
             return Err(LpmError::SourcePackage(format!(
-                "source package destination '{destination}' names '{name}', which Windows can't create; \
-                 a file lpm add writes into the project must check out on every OS"
+                "source package destination '{}' has a name Windows can't create: {reason}; \
+                 a file lpm add writes into the project must check out on every OS",
+                destination_for_display(destination)
             )));
         }
     }
     Ok(())
+}
+
+/// Why Windows can't create a file or folder named `name`, or `None` when
+/// it can. The reason quotes none of the name, which can hold a credential.
+fn unportable_name_reason(name: &str) -> Option<String> {
+    if lpm_common::names::is_portable_file_name(name) {
+        return None;
+    }
+    if lpm_common::names::is_windows_device_name(name) {
+        return Some("it is a device name Windows reserves".to_string());
+    }
+    let mut buffer = [0; 4];
+    if let Some(forbidden) = name
+        .chars()
+        .find(|ch| lpm_common::names::has_character_windows_forbids(ch.encode_utf8(&mut buffer)))
+    {
+        return Some(format!(
+            "it holds '{}', a character Windows forbids in a name",
+            forbidden.escape_default()
+        ));
+    }
+    Some("it ends in a dot or a space, which Windows drops".to_string())
+}
+
+/// `destination` as a diagnostic shows it, since a package can name a signed
+/// URL there: a URL's userinfo, query and fragment left out, and elsewhere a
+/// `user:password@` before a name and everything after a `?`, which no
+/// portable destination holds.
+fn destination_for_display(destination: &str) -> String {
+    let redacted = lpm_http::redact_urls_in_text(destination);
+    let (path, query) = match redacted.split_once('?') {
+        Some((path, _)) => (path, true),
+        None => (redacted.as_ref(), false),
+    };
+    let mut shown = String::with_capacity(path.len() + 4);
+    for segment in path.split_inclusive(['/', '\\']) {
+        let name = segment.trim_end_matches(['/', '\\']);
+        let separators = &segment[name.len()..];
+        let name = name
+            .rfind('@')
+            .filter(|&at| name[..at].contains(':'))
+            .map_or(name, |at| &name[at + 1..]);
+        shown.push_str(name);
+        shown.push_str(separators);
+    }
+    if query {
+        shown.push_str("?…");
+    }
+    shown
 }
 
 fn validate_destination_plan(
@@ -477,6 +528,14 @@ fn exclusively_owned_dependencies(
         .collect()
 }
 
+/// What `lpm add` adds: the argument typed on the command line, or a
+/// dependency a Swift source package's registry metadata declares, whose
+/// range is never read as command-line syntax.
+pub(super) enum AddRequest<'a> {
+    CommandLine(&'a str),
+    SwiftDependency { name: &'a str, range: &'a str },
+}
+
 /// Add source files from a package into your project (shadcn-style).
 ///
 /// Always does source delivery: download, extract, copy files.
@@ -510,7 +569,7 @@ pub async fn run(
         run_locked(
             client,
             project_dir,
-            package_spec,
+            AddRequest::CommandLine(package_spec),
             target_path,
             yes,
             json_output,
@@ -557,7 +616,7 @@ pub async fn run(
 async fn run_locked(
     client: &RegistryClient,
     project_dir: &Path,
-    package_spec: &str,
+    request: AddRequest<'_>,
     target_path: Option<&Path>,
     yes: bool,
     json_output: bool,
@@ -575,23 +634,34 @@ async fn run_locked(
     let add_started = std::time::Instant::now();
     let no_skills = !skills.resolve(&crate::commands::config::GlobalConfig::load_checked()?)?;
     let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let reviewed = crate::typosquat_guard::guard_explicit_package_specs(
-        project_dir,
-        &[package_spec.to_string()],
-        &[project_dir.to_path_buf()],
-        yes || dry_run,
-        json_output,
-    )?;
-    let package_spec = reviewed
+    let review = |spec: &str| {
+        crate::typosquat_guard::guard_explicit_package_specs(
+            project_dir,
+            &[spec.to_string()],
+            &[project_dir.to_path_buf()],
+            yes || dry_run,
+            json_output,
+        )?
         .specs
-        .first()
-        .map(String::as_str)
-        .ok_or_else(|| LpmError::Internal("typosquat guard returned no package".into()))?;
+        .into_iter()
+        .next()
+        .ok_or_else(|| LpmError::Internal("typosquat guard returned no package".into()))
+    };
 
-    // Resolve package reference into AddTarget.
     // `@lpm.dev/owner.name` → AddTarget::Lpm(PackageName); everything else
     // → AddTarget::Npm { spec } verbatim. No dotted-name auto-prepend.
-    let (target, version_spec, mut inline_config) = resolve_add_target(package_spec)?;
+    let (target, version_spec, mut inline_config) = match request {
+        AddRequest::CommandLine(argument) => {
+            let (requested, inline_config) = split_inline_configuration(argument)?;
+            let (target, version_spec) = parse_add_target(&review(requested)?)?;
+            (target, version_spec, inline_config)
+        }
+        AddRequest::SwiftDependency { name, range } => (
+            add_target_for_name(review(name)?)?,
+            Some(range.to_string()),
+            HashMap::new(),
+        ),
+    };
 
     // `.npmrc` setup before any network call.
     //
@@ -1971,4 +2041,45 @@ async fn run_locked(
     }
 
     Ok(completion)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_destination_is_shown_without_url_credentials_or_a_query() {
+        for (destination, shown) in [
+            (
+                "https://user:secret@cdn.example/lib/a.ts?sig=secret#frag",
+                "https://cdn.example/lib/a.ts",
+            ),
+            ("//user:secret@cdn.example/a.ts", "//cdn.example/a.ts"),
+            (
+                "lib\\user:secret@cdn.example\\a.ts?sig=secret",
+                "lib\\cdn.example\\a.ts?…",
+            ),
+            ("lib/what?.ts", "lib/what?…"),
+            ("lib/icon@2x.png", "lib/icon@2x.png"),
+        ] {
+            assert_eq!(destination_for_display(destination), shown);
+        }
+    }
+
+    #[test]
+    fn an_unportable_name_is_explained_without_quoting_it() {
+        assert_eq!(unportable_name_reason("index.ts"), None);
+        assert_eq!(
+            unportable_name_reason("aux.secret").as_deref(),
+            Some("it is a device name Windows reserves")
+        );
+        assert_eq!(
+            unportable_name_reason("secret\u{1}").as_deref(),
+            Some("it holds '\\u{1}', a character Windows forbids in a name")
+        );
+        assert_eq!(
+            unportable_name_reason("secret.").as_deref(),
+            Some("it ends in a dot or a space, which Windows drops")
+        );
+    }
 }

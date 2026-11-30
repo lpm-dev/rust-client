@@ -157,12 +157,17 @@ pub(super) fn validate_declared_config_values(
     else {
         return Ok(());
     };
-    for key in values.keys() {
-        if !schema.contains_key(key) {
-            return Err(LpmError::SourcePackage(format!(
-                "configuration '{key}' is not declared by this package"
-            )));
-        }
+    if values.keys().any(|key| !schema.contains_key(key)) {
+        let declared = schema.keys().map(String::as_str).collect::<Vec<_>>();
+        return Err(LpmError::SourcePackage(if declared.is_empty() {
+            "inline configuration names a key this package doesn't declare; it declares none"
+                .to_string()
+        } else {
+            format!(
+                "inline configuration names a key this package doesn't declare; it declares: {}",
+                declared.join(", ")
+            )
+        }));
     }
 
     let mut unset = Vec::new();
@@ -197,11 +202,11 @@ pub(super) fn validate_declared_config_values(
         match field_type {
             "boolean" if value != "true" && value != "false" => {
                 return Err(LpmError::SourcePackage(format!(
-                    "configuration '{key}' must be 'true' or 'false', got '{value}'"
+                    "configuration '{key}' must be 'true' or 'false'"
                 )));
             }
             "select" => {
-                let options = field
+                let declared_options = field
                     .get("options")
                     .and_then(serde_json::Value::as_array)
                     .into_iter()
@@ -211,7 +216,7 @@ pub(super) fn validate_declared_config_values(
                             .as_str()
                             .or_else(|| option.get("value").and_then(serde_json::Value::as_str))
                     })
-                    .collect::<HashSet<_>>();
+                    .collect::<Vec<_>>();
                 let multi = field
                     .get("multiSelect")
                     .and_then(serde_json::Value::as_bool)
@@ -222,12 +227,13 @@ pub(super) fn validate_declared_config_values(
                         "configuration '{key}' accepts one selection"
                     )));
                 }
-                if let Some(invalid) = selections
+                if selections
                     .iter()
-                    .find(|selection| selection.is_empty() || !options.contains(**selection))
+                    .any(|selection| selection.is_empty() || !declared_options.contains(selection))
                 {
                     return Err(LpmError::SourcePackage(format!(
-                        "configuration '{key}' has invalid selection '{invalid}'"
+                        "configuration '{key}' accepts only: {}",
+                        declared_options.join(", ")
                     )));
                 }
                 if multi {
@@ -954,16 +960,23 @@ mod tests {
                 "features": {"type": "select", "multiSelect": true, "options": ["x", "y"]}
             }
         });
-        for (key, value) in [
-            ("enabled", "maybe"),
-            ("variant", "unknown"),
-            ("features", "x,unknown"),
-            ("undeclared", "value"),
+        for (key, value, says) in [
+            ("enabled", "maybe", "'enabled' must be 'true' or 'false'"),
+            ("variant", "unknown", "'variant' accepts only: a, b"),
+            ("features", "x,unknown", "'features' accepts only: x, y"),
+            (
+                "undeclared",
+                "value",
+                "doesn't declare; it declares: enabled, variant, features",
+            ),
         ] {
             let mut values = HashMap::from([(key.to_string(), value.to_string())]);
             let error = resolve_noninteractive_required_config(&config, &mut values)
                 .expect_err("invalid inline configuration must fail");
-            assert!(error.to_string().contains(key), "unexpected error: {error}");
+            let message = error.to_string();
+            assert!(message.contains(says), "unexpected error: {message}");
+            assert!(!message.contains(value), "echoed the value: {message}");
+            assert!(!message.contains("undeclared"), "echoed the key: {message}");
         }
     }
 

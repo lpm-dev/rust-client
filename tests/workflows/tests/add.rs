@@ -1377,6 +1377,140 @@ async fn lpm_add_explicit_source_range_does_not_select_version_below_its_lower_b
     assert_eq!(project.read_file("package.json"), original_manifest);
 }
 
+/// A source package whose `?withDependencies=true` configuration declares
+/// `dependencies`.
+async fn mount_source_package_with_dependencies(
+    mock: &MockRegistry,
+    package: &str,
+    dependencies: &[&str],
+) {
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": { "withDependencies": { "type": "boolean" } },
+            "dependencies": { "withDependencies": { "true": dependencies } },
+            "files": [{ "src": "Source.jsx" }]
+        }),
+        &[("Source.jsx", b"export const Source = () => null;\n")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+}
+
+#[tokio::test]
+async fn lpm_add_names_the_source_dependency_whose_dist_tag_is_missing() {
+    let mock = MockRegistry::start().await;
+    let tagless =
+        make_tarball_from_pkg_json(json!({"name": "tagless-dep", "version": "1.0.0"}), &[]);
+    mock.with_package("tagless-dep", "1.0.0", &tagless).await;
+    let tagged = make_tarball_from_pkg_json(json!({"name": "tagged-dep", "version": "1.0.0"}), &[]);
+    mock.with_package_metadata_and_tarballs(
+        "tagged-dep",
+        json!({
+            "name": "tagged-dep",
+            "dist-tags": { "latest": "1.0.0", "next": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "tagged-dep",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": mock.tarball_url("tagged-dep", "1.0.0"),
+                        "integrity": compute_integrity(&tagged),
+                    },
+                    "dependencies": {}
+                }
+            },
+            "time": { "1.0.0": "2025-01-01T00:00:00.000Z" }
+        }),
+        &[("1.0.0", tagged)],
+    )
+    .await;
+    mount_source_package_with_dependencies(&mock, "tag-missing-source", &["tagless-dep@next"])
+        .await;
+    mount_source_package_with_dependencies(
+        &mock,
+        "tag-mixed-source",
+        &["tagged-dep@next", "tagless-dep@next"],
+    )
+    .await;
+
+    for package in ["tag-missing-source", "tag-mixed-source"] {
+        let project =
+            TempProject::empty(r#"{"name":"add-missing-tag","version":"1.0.0","dependencies":{}}"#);
+        let original_manifest = project.read_file("package.json");
+
+        let output = lpm_with_registry(&project, &mock.url())
+            .args([
+                "add",
+                &format!("{package}?withDependencies=true"),
+                "--yes",
+                "--json",
+                "--no-skills",
+            ])
+            .output()
+            .expect("run lpm add");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "[{package}] stderr:\n{stderr}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            envelope["error_code"], "invalid_version_range",
+            "[{package}] {envelope}"
+        );
+        let message = envelope["error"].as_str().unwrap();
+        assert!(
+            message.contains("resolving 'tagless-dep@next'"),
+            "[{package}] the error must name the dependency whose tag is missing: {message}"
+        );
+        assert!(
+            !message.contains("tagged-dep"),
+            "[{package}] the error must not name a dependency that resolved: {message}"
+        );
+        assert_eq!(project.read_file("package.json"), original_manifest);
+    }
+}
+
+#[tokio::test]
+async fn lpm_add_reports_an_unknown_bare_source_dependency_under_the_registrys_code() {
+    let mock = MockRegistry::start().await;
+    mount_source_package_with_dependencies(&mock, "unknown-dep-source", &["unknown-source-dep"])
+        .await;
+    let project =
+        TempProject::empty(r#"{"name":"add-unknown-dep","version":"1.0.0","dependencies":{}}"#);
+    let original_manifest = project.read_file("package.json");
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            "unknown-dep-source?withDependencies=true",
+            "--yes",
+            "--json",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run lpm add");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr:\n{stderr}");
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown-source-dep")),
+        "the error must name the dependency: {envelope}"
+    );
+    assert!(
+        envelope["note"].as_str().is_some_and(|note| {
+            note.contains("could not resolve 'unknown-source-dep' against the registry")
+                && note.contains("Pin an explicit version")
+        }),
+        "the advice must reach the JSON error's note: {envelope}"
+    );
+    assert_eq!(project.read_file("package.json"), original_manifest);
+}
+
 #[tokio::test]
 async fn lpm_add_firewall_enforce_blocks_source_package_before_tarball_fetch() {
     let mock = MockRegistry::start().await;
@@ -2110,6 +2244,61 @@ async fn add_refuses_a_destination_name_windows_cannot_create_on_every_os() {
             snapshot_dir_entries(&project.path().join("src/copied")).is_empty(),
             "[{dest:?}] lpm add wrote into the project before refusing"
         );
+    }
+}
+
+#[tokio::test]
+async fn add_leaves_url_credentials_out_of_an_unportable_destination_error() {
+    let mock = MockRegistry::start().await;
+    for (index, dest) in [
+        "https://deploy:dest-secret-pass@cdn.example.com/lib/file.ts?X-Amz-Signature=dest-secret-sig",
+        "//deploy:dest-secret-pass@cdn.example.com/lib/file.ts?X-Amz-Signature=dest-secret-sig",
+        "lib/deploy:dest-secret-pass@cdn.example.com/file.ts?X-Amz-Signature=dest-secret-sig",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pkg = format!("add-credential-dest-{index}");
+        mock.with_package(&pkg, "1.0.0", &make_traversal_tarball(&pkg, "1.0.0", dest))
+            .await;
+
+        for json_output in [false, true] {
+            let project = TempProject::empty(
+                r#"{"name":"add-credential-dest","version":"1.0.0","dependencies":{}}"#,
+            );
+            let mut command = lpm_with_registry(&project, &mock.url());
+            command.args([
+                "add",
+                &pkg,
+                "--yes",
+                "--path",
+                "src/copied",
+                "--no-install-deps",
+                "--no-skills",
+            ]);
+            if json_output {
+                command.arg("--json");
+            }
+            let out = command.output().expect("spawn lpm add");
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+
+            assert!(
+                !out.status.success(),
+                "[{dest:?}] expected lpm add to refuse; got:\n{combined}"
+            );
+            assert!(
+                combined.contains("Windows can't create"),
+                "[{dest:?}] expected the portable-name diagnostic; got:\n{combined}"
+            );
+            assert!(
+                !combined.contains("dest-secret"),
+                "[{dest:?}, json: {json_output}] the destination's credentials were echoed:\n{combined}"
+            );
+        }
     }
 }
 
@@ -3048,6 +3237,84 @@ async fn add_rejects_inline_config_values_outside_the_package_schema_before_muta
             .failure();
         assert!(!project.file_exists("components/Source.ts"));
         assert!(!project.file_exists("lpm-sources.json"));
+    }
+}
+
+#[tokio::test]
+async fn add_leaves_a_secret_in_inline_configuration_out_of_its_errors() {
+    const SECRET: &str = "ghp_dummyInlineSecret0123456789";
+    let mock = MockRegistry::start().await;
+    let package = "secret-inline-config-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": {
+                "enabled": {"type": "boolean"},
+                "variant": {"type": "select", "options": ["a", "b"]}
+            },
+            "files": [{"src": "Source.ts"}]
+        }),
+        &[("Source.ts", b"export const source = true;\n")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+
+    for (query, error_code, says) in [
+        (SECRET.to_string(), "usage", "expected key=value"),
+        (
+            format!("enabled={SECRET}"),
+            "source_package",
+            "must be 'true' or 'false'",
+        ),
+        (
+            format!("variant={SECRET}"),
+            "source_package",
+            "accepts only: a, b",
+        ),
+        (
+            format!("{SECRET}=="),
+            "source_package",
+            "declares: enabled, variant",
+        ),
+    ] {
+        for json_output in [false, true] {
+            let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+            let mut command = lpm_with_registry(&project, &mock.url());
+            command.args([
+                "add",
+                &format!("{package}?{query}"),
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ]);
+            if json_output {
+                command.arg("--json");
+            }
+            let output = command.output().expect("run lpm add");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            let expected_status = if error_code == "usage" { 2 } else { 1 };
+            assert_eq!(
+                output.status.code(),
+                Some(expected_status),
+                "[{error_code}, json: {json_output}] stdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                !stdout.contains(SECRET) && !stderr.contains(SECRET),
+                "[{error_code}, json: {json_output}] the rejected value was echoed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                format!("{stdout}{stderr}").contains(says),
+                "[{error_code}, json: {json_output}] the error must still say what is expected:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            if json_output {
+                let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(envelope["error_code"], error_code, "{envelope}");
+            }
+            assert!(!project.file_exists("components/Source.ts"));
+        }
     }
 }
 
@@ -4917,6 +5184,58 @@ async fn swift_recursive_json_emits_one_complete_document() {
 }
 
 #[tokio::test]
+async fn swift_dependency_range_the_registry_declares_with_a_query_is_an_invalid_range() {
+    let mock = MockRegistry::start().await;
+    let root = "@lpm.dev/swift.root-query";
+    let dependency = "@lpm.dev/swift.child-query";
+    mount_swift_source_package(
+        &mock,
+        root,
+        "1.0.0",
+        &[("1.0.0", json!({dependency: "^1.0.0?pinned"}), "root\n")],
+    )
+    .await;
+    mount_swift_source_package(
+        &mock,
+        dependency,
+        "1.0.0",
+        &[("1.0.0", json!({}), "child\n")],
+    )
+    .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            root,
+            "--yes",
+            "--json",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "registry metadata is not command-line usage: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        envelope["error_code"], "invalid_version_range",
+        "{envelope}"
+    );
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("^1.0.0?pinned")),
+        "{envelope}"
+    );
+}
+
+#[tokio::test]
 async fn swift_dependency_cycle_terminates_after_each_package_is_added_once() {
     let mock = MockRegistry::start().await;
     let root = "@lpm.dev/swift.cycle-root";
@@ -6410,7 +6729,7 @@ fn json_add_with_unreadable_inline_configuration_is_a_usage_error_before_any_loo
         ),
         (
             "@lpm.dev/acme.widget?styling",
-            "invalid inline configuration 'styling'; expected key=value",
+            "invalid inline configuration; expected key=value entries joined by '&', as in pkg?theme=dark&size=sm",
         ),
         (
             "@lpm.dev/acme.widget?styling=%GG",
