@@ -1890,14 +1890,7 @@ pub(super) async fn run_online_fetch_phase(
                     LpmError::Network(format!("failed to build provenance HTTP client: {error}"))
                 })?;
 
-            // (name, version, verdict, approved_version, approved_snapshot)
-            let mut drifted: Vec<(
-                String,
-                String,
-                lpm_security::provenance::DriftVerdict,
-                String,
-                Option<lpm_workspace::ProvenanceSnapshot>,
-            )> = Vec::new();
+            let mut drifted: Vec<DriftedPackage> = Vec::new();
             let prior_verified_names = if trust_no_downgrade {
                 locked_provenance_names(lockfile_provenance)
             } else {
@@ -2362,87 +2355,7 @@ pub(super) async fn run_online_fetch_phase(
             }
 
             if !drifted.is_empty() {
-                if !json_output {
-                    output::warn(&format!(
-                        "{} package(s) blocked by provenance drift:",
-                        drifted.len(),
-                    ));
-                    for (name, version, verdict, approved_version, approved_snap) in &drifted {
-                        let kind = match verdict {
-                            lpm_security::provenance::DriftVerdict::ProvenanceDropped => {
-                                "provenance dropped"
-                            }
-                            lpm_security::provenance::DriftVerdict::IdentityChanged => {
-                                "publisher identity changed"
-                            }
-                            lpm_security::provenance::DriftVerdict::NoDrift => {
-                                unreachable!("NoDrift is filtered out above")
-                            }
-                        };
-                        // Registry- and lockfile-supplied identifiers
-                        // pass through `sanitize_for_terminal` before
-                        // hitting the TTY so a crafted name like
-                        // `\x1b]8;;file:///etc/passwd\x07evil\x1b]8;;\x07`
-                        // can't render as a clickable hyperlink or
-                        // mutate the clipboard via OSC 52.
-                        let name_safe = lpm_common::sanitize_for_terminal(name);
-                        let version_safe = lpm_common::sanitize_for_terminal(version);
-                        let approved_version_safe =
-                            lpm_common::sanitize_for_terminal(approved_version);
-                        eprintln!("    {}@{} — {}", name_safe, version_safe, kind);
-                        let identity = approved_snap.as_ref().and_then(|s| {
-                            match (s.publisher.as_deref(), s.workflow_path.as_deref()) {
-                                (Some(pub_), Some(path)) => Some(format!(
-                                    "{} / {}",
-                                    lpm_common::sanitize_for_terminal(pub_),
-                                    lpm_common::sanitize_for_terminal(path),
-                                )),
-                                (Some(pub_), None) => Some(lpm_common::sanitize_for_terminal(pub_)),
-                                _ => None,
-                            }
-                        });
-                        let ref_hint = approved_snap
-                            .as_ref()
-                            .and_then(|s| s.workflow_ref.as_deref())
-                            .map(|r| format!(" (ref: {})", lpm_common::sanitize_for_terminal(r)))
-                            .unwrap_or_default();
-                        match identity {
-                            Some(ident) => eprintln!(
-                                "      last approved: v{approved_version_safe} via {ident}{ref_hint}",
-                            ),
-                            None => eprintln!(
-                                "      last approved: v{approved_version_safe} with attestation{ref_hint}",
-                            ),
-                        }
-                        if matches!(
-                            verdict,
-                            lpm_security::provenance::DriftVerdict::ProvenanceDropped
-                        ) {
-                            eprintln!("      this version: (no provenance attestation)");
-                        }
-                    }
-                    eprintln!();
-                    eprintln!(
-                        "  This pattern was seen in the axios 1.14.1 compromise (March 2026).",
-                    );
-                    // narrowest-to-broadest
-                    // recovery paths. Prefer re-approval (captures
-                    // the new identity and tightens the subsequent
-                    // gate). Per-package override for single-case
-                    // acknowledged migrations. Blanket override for
-                    // users consciously suspending the entire check
-                    // — listed last on purpose.
-                    eprintln!(
-                        "  Recovery: re-approve via {}; or opt out with {} / {}.",
-                        "lpm approve-scripts".bold(),
-                        "--ignore-provenance-drift <pkg>".bold(),
-                        "--ignore-provenance-drift-all".bold(),
-                    );
-                }
-                return Err(LpmError::InstallPolicy(format!(
-                    "{} package(s) blocked by provenance drift. Review the identity change and re-approve via `lpm approve-scripts`, or opt out per-package via `--ignore-provenance-drift <pkg>` / blanket via `--ignore-provenance-drift-all`.",
-                    drifted.len(),
-                )));
+                return Err(provenance_drift_refusal(&drifted, json_output));
             }
         }
     }
@@ -3074,6 +2987,41 @@ fn verify_local_packages_match_resolution(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_provenance_drift_block_is_an_install_policy_refusal() {
+        let drifted = [
+            (
+                "axios".to_owned(),
+                "1.14.1".to_owned(),
+                lpm_security::provenance::DriftVerdict::IdentityChanged,
+                "1.14.0".to_owned(),
+                Some(lpm_workspace::ProvenanceSnapshot {
+                    present: true,
+                    publisher: Some("github".into()),
+                    workflow_path: Some(".github/workflows/release.yml".into()),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "left-pad".to_owned(),
+                "2.0.0".to_owned(),
+                lpm_security::provenance::DriftVerdict::ProvenanceDropped,
+                "1.3.0".to_owned(),
+                None,
+            ),
+        ];
+
+        let error = provenance_drift_refusal(&drifted, true);
+
+        assert_eq!(error.error_code(), "install_policy", "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("2 package(s) blocked by provenance drift"),
+            "{error}"
+        );
+    }
 
     #[tokio::test]
     async fn workspace_importers_share_ready_file_capacity_after_a_waiter_is_cancelled() {
@@ -6181,6 +6129,97 @@ pub(super) async fn fetch_and_store_streaming(
     );
     timings.download_headers_ms = download_headers_ms;
     Ok((computed_sri, timings, final_url, None))
+}
+
+/// A package the provenance-drift gate blocked: its name and version, the
+/// verdict, the version last approved and the provenance captured then.
+type DriftedPackage = (
+    String,
+    String,
+    lpm_security::provenance::DriftVerdict,
+    String,
+    Option<lpm_workspace::ProvenanceSnapshot>,
+);
+
+/// The refusal for the packages the provenance-drift gate blocked, after
+/// describing each identity change on stderr unless `--json` is on.
+fn provenance_drift_refusal(drifted: &[DriftedPackage], json_output: bool) -> LpmError {
+    if !json_output {
+        output::warn(&format!(
+            "{} package(s) blocked by provenance drift:",
+            drifted.len(),
+        ));
+        for (name, version, verdict, approved_version, approved_snap) in drifted {
+            let kind = match verdict {
+                lpm_security::provenance::DriftVerdict::ProvenanceDropped => "provenance dropped",
+                lpm_security::provenance::DriftVerdict::IdentityChanged => {
+                    "publisher identity changed"
+                }
+                lpm_security::provenance::DriftVerdict::NoDrift => {
+                    unreachable!("the gate blocks only packages that drifted")
+                }
+            };
+            // Registry- and lockfile-supplied identifiers
+            // pass through `sanitize_for_terminal` before
+            // hitting the TTY so a crafted name like
+            // `\x1b]8;;file:///etc/passwd\x07evil\x1b]8;;\x07`
+            // can't render as a clickable hyperlink or
+            // mutate the clipboard via OSC 52.
+            let name_safe = lpm_common::sanitize_for_terminal(name);
+            let version_safe = lpm_common::sanitize_for_terminal(version);
+            let approved_version_safe = lpm_common::sanitize_for_terminal(approved_version);
+            eprintln!("    {}@{} — {}", name_safe, version_safe, kind);
+            let identity = approved_snap.as_ref().and_then(|s| {
+                match (s.publisher.as_deref(), s.workflow_path.as_deref()) {
+                    (Some(pub_), Some(path)) => Some(format!(
+                        "{} / {}",
+                        lpm_common::sanitize_for_terminal(pub_),
+                        lpm_common::sanitize_for_terminal(path),
+                    )),
+                    (Some(pub_), None) => Some(lpm_common::sanitize_for_terminal(pub_)),
+                    _ => None,
+                }
+            });
+            let ref_hint = approved_snap
+                .as_ref()
+                .and_then(|s| s.workflow_ref.as_deref())
+                .map(|r| format!(" (ref: {})", lpm_common::sanitize_for_terminal(r)))
+                .unwrap_or_default();
+            match identity {
+                Some(ident) => {
+                    eprintln!("      last approved: v{approved_version_safe} via {ident}{ref_hint}",)
+                }
+                None => eprintln!(
+                    "      last approved: v{approved_version_safe} with attestation{ref_hint}",
+                ),
+            }
+            if matches!(
+                verdict,
+                lpm_security::provenance::DriftVerdict::ProvenanceDropped
+            ) {
+                eprintln!("      this version: (no provenance attestation)");
+            }
+        }
+        eprintln!();
+        eprintln!("  This pattern was seen in the axios 1.14.1 compromise (March 2026).",);
+        // narrowest-to-broadest
+        // recovery paths. Prefer re-approval (captures
+        // the new identity and tightens the subsequent
+        // gate). Per-package override for single-case
+        // acknowledged migrations. Blanket override for
+        // users consciously suspending the entire check
+        // — listed last on purpose.
+        eprintln!(
+            "  Recovery: re-approve via {}; or opt out with {} / {}.",
+            "lpm approve-scripts".bold(),
+            "--ignore-provenance-drift <pkg>".bold(),
+            "--ignore-provenance-drift-all".bold(),
+        );
+    }
+    LpmError::InstallPolicy(format!(
+        "{} package(s) blocked by provenance drift. Review the identity change and re-approve via `lpm approve-scripts`, or opt out per-package via `--ignore-provenance-drift <pkg>` / blanket via `--ignore-provenance-drift-all`.",
+        drifted.len(),
+    ))
 }
 
 /// `error` from reading a download's body, without the request URL its text
