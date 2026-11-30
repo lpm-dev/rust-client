@@ -1589,6 +1589,119 @@ fn run_of_a_missing_script_is_not_found_and_points_at_lpm_run() {
 }
 
 #[test]
+fn bare_run_lists_the_project_scripts_and_lpm_json_tasks() {
+    let project = TempProject::empty(
+        r#"{"name":"list-scripts","version":"1.0.0","scripts":{"build":"tsup","test":"vitest",".internal":"node x.js"}}"#,
+    );
+    project.write_file("lpm.json", r#"{"tasks":{"lint":{"command":"oxlint ."}}}"#);
+
+    let output = lpm(&project).arg("run").output().expect("run bare lpm run");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for (name, command) in [("build", "tsup"), ("lint", "oxlint ."), ("test", "vitest")] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.contains(name) && line.contains(command)),
+            "{name} missing from:\n{stdout}"
+        );
+    }
+    assert!(!stdout.contains(".internal"), "{stdout}");
+}
+
+#[test]
+fn bare_run_json_lists_each_script_by_name() {
+    let project = TempProject::empty(
+        r#"{"name":"list-scripts-json","version":"1.0.0","scripts":{"test":"vitest","build":"tsup"}}"#,
+    );
+    project.write_file("lpm.json", r#"{"tasks":{"lint":{"command":"oxlint ."}}}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "run"])
+        .output()
+        .expect("run bare lpm run --json");
+
+    assert!(output.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    insta::assert_json_snapshot!(envelope, @r#"
+    {
+      "success": true,
+      "tasks": [
+        {
+          "name": "build",
+          "command": "tsup"
+        },
+        {
+          "name": "lint",
+          "command": "oxlint ."
+        },
+        {
+          "name": "test",
+          "command": "vitest"
+        }
+      ],
+      "total": 3
+    }
+    "#);
+}
+
+#[test]
+fn bare_run_in_a_project_without_scripts_is_not_found() {
+    let project = TempProject::empty(r#"{"name":"no-scripts","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "run"])
+        .output()
+        .expect("run bare lpm run --json without scripts");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
+    assert!(
+        !envelope["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Run `lpm run`"),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn run_without_a_script_name_refuses_workspace_selection_and_extra_arguments() {
+    let project = TempProject::empty(r#"{"name":"needs-a-script","version":"1.0.0"}"#);
+    for args in [&["run", "--all"][..], &["run", "--", "--flag"][..]] {
+        let output = lpm(&project).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn run_of_a_missing_script_without_any_scripts_does_not_point_at_lpm_run() {
+    let project = TempProject::empty(r#"{"name":"nothing-to-run","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "run", "missing"])
+        .output()
+        .expect("run a missing script in a project without scripts");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
+    assert!(
+        !envelope["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Run `lpm run`"),
+        "{envelope}"
+    );
+}
+
+#[test]
 fn script_shortcut_with_a_malformed_package_json_reports_a_package_json_error() {
     let project = TempProject::empty(r#"{"name":"broken-manifest","scripts":{"build":"#);
 

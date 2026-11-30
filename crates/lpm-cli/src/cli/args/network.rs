@@ -14,10 +14,12 @@ pub(crate) struct EnvArgs {
     clap::ArgGroup::new("workspace_selection")
         .args(["all", "filter", "filter_prod", "affected"])
         .multiple(true)
+        .requires("scripts")
 ))]
 pub(crate) struct RunArgs {
-    /// Script name(s) to run. Multiple scripts separated by spaces.
-    #[arg(required = true, num_args = 1..)]
+    /// Script name(s) to run. Multiple scripts separated by spaces. Without
+    /// one, lists the project's scripts and lpm.json tasks.
+    #[arg(num_args = 0..)]
     pub(crate) scripts: Vec<String>,
 
     /// Load a specific .env file by mode (e.g., --env=staging loads .env.staging).
@@ -103,11 +105,11 @@ pub(crate) struct RunArgs {
     pub(crate) no_env_check: bool,
 
     /// Re-run on file changes.
-    #[arg(long, conflicts_with = "workspace_selection")]
+    #[arg(long, conflicts_with = "workspace_selection", requires = "scripts")]
     pub(crate) watch: bool,
 
     /// Extra arguments passed to scripts (after --).
-    #[arg(last = true, allow_hyphen_values = true)]
+    #[arg(last = true, allow_hyphen_values = true, requires = "scripts")]
     pub(crate) args: Vec<String>,
 }
 

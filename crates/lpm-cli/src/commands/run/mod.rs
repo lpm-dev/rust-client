@@ -56,13 +56,8 @@ pub fn try_run_multi_sync(
     on_commit: impl FnOnce() -> Result<(), LpmError>,
 ) -> Result<Option<()>, LpmError> {
     if scripts.is_empty() {
-        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
-        let Some(_bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
-            return Ok(None);
-        };
         on_commit()?;
-        install_ui::warn("No scripts specified. Usage: lpm run <script> [scripts...]");
-        return Ok(Some(()));
+        return list_scripts(project_dir, json_output).map(Some);
     }
     reject_direct_hidden_scripts(scripts)?;
     let plan = prepare_single_package_task_plan(project_dir, scripts)?;
@@ -108,12 +103,10 @@ pub async fn run_multi(
     json_output: bool,
     session: Option<Arc<lpm_auth::SessionManager>>,
 ) -> Result<(), LpmError> {
-    let bin_hint = prepare_runtime(project_dir, json_output).await?;
-
     if scripts.is_empty() {
-        install_ui::warn("No scripts specified. Usage: lpm run <script> [scripts...]");
-        return Ok(());
+        return list_scripts(project_dir, json_output);
     }
+    let bin_hint = prepare_runtime(project_dir, json_output).await?;
     reject_direct_hidden_scripts(scripts)?;
 
     let plan = prepare_single_package_task_plan(project_dir, scripts)?;
@@ -131,6 +124,34 @@ pub async fn run_multi(
         session,
         &plan,
     )
+}
+
+/// Bare `lpm run`: the project's package.json scripts and lpm.json task
+/// commands, by name.
+fn list_scripts(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
+    let scripts = lpm_runner::script::list_scripts(project_dir)?;
+    if json_output {
+        let tasks = scripts
+            .iter()
+            .map(|(name, command)| serde_json::json!({"name": name, "command": command}))
+            .collect::<Vec<_>>();
+        println!(
+            "{}",
+            crate::output::format_json_answer(&serde_json::json!({
+                "success": true,
+                "tasks": tasks,
+                "total": scripts.len(),
+            }))?
+        );
+        return Ok(());
+    }
+    println!("{}", install_ui::section("Scripts"));
+    let mut table = install_ui::Table::new();
+    for (name, command) in &scripts {
+        table.row([install_ui::cyan(name), install_ui::dim(command)]);
+    }
+    table.print_stdout();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -272,8 +293,15 @@ fn prepare_single_package_task_plan_with_loaded(
     let lpm_runner::task_graph::TaskSchedule { levels, sequential } =
         lpm_runner::task_graph::task_schedule(&all_scripts, tasks, scripts).map_err(|error| {
             match error {
-                lpm_runner::task_graph::TaskScheduleError::UnknownTask(message) => {
+                lpm_runner::task_graph::TaskScheduleError::UnknownTask(message)
+                    if all_scripts
+                        .keys()
+                        .any(|name| !lpm_runner::script::is_hidden_script_name(name)) =>
+                {
                     LpmError::NotFound(format!("{message}. Run `lpm run` to list scripts."))
+                }
+                lpm_runner::task_graph::TaskScheduleError::UnknownTask(message) => {
+                    LpmError::NotFound(message)
                 }
                 lpm_runner::task_graph::TaskScheduleError::Invalid(message) => {
                     LpmError::Task(message)

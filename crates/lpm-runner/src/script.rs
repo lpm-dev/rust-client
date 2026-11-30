@@ -2694,24 +2694,27 @@ fn resolve_script_command_with_config_and_package(
     }
 
     // Neither package.json nor lpm.json had the script
-    if let Some(pkg) = package {
-        Err(script_not_found_error(script_name, &pkg.scripts))
-    } else {
-        let lpm_tasks = lpm_config
-            .map(|c| {
-                c.tasks
-                    .iter()
-                    .filter_map(|(k, v)| v.command.as_ref().map(|c| (k.clone(), c.clone())))
-                    .collect::<HashMap<String, String>>()
-            })
-            .unwrap_or_default();
-
-        if lpm_tasks.is_empty() {
-            Err(LpmError::NotFound(format!(
-                "no '{script_name}' command configured; add scripts.{script_name} to package.json or tasks.{script_name}.command to lpm.json"
-            )))
-        } else {
-            Err(script_not_found_error(script_name, &lpm_tasks))
+    let task_names = lpm_config.into_iter().flat_map(|config| {
+        config
+            .tasks
+            .iter()
+            .filter(|(_, task)| task.command.is_some())
+            .map(|(name, _)| name.as_str())
+    });
+    match package {
+        Some(pkg) => Err(script_not_found_error(
+            script_name,
+            pkg.scripts.keys().map(String::as_str).chain(task_names),
+        )),
+        None => {
+            let mut task_names = task_names.peekable();
+            if task_names.peek().is_none() {
+                Err(LpmError::NotFound(format!(
+                    "no '{script_name}' command configured; add scripts.{script_name} to package.json or tasks.{script_name}.command to lpm.json"
+                )))
+            } else {
+                Err(script_not_found_error(script_name, task_names))
+            }
         }
     }
 }
@@ -2776,25 +2779,29 @@ pub fn list_scripts(project_dir: &Path) -> Result<Vec<(String, String)>, LpmErro
     Ok(scripts)
 }
 
-/// Build a descriptive "script not found" error with available scripts listed.
-fn script_not_found_error(script_name: &str, scripts: &HashMap<String, String>) -> LpmError {
-    if scripts.is_empty() {
+/// Build a descriptive "script not found" error with the scripts and
+/// lpm.json task commands that could run instead.
+fn script_not_found_error<'a>(
+    script_name: &str,
+    runnable: impl Iterator<Item = &'a str>,
+) -> LpmError {
+    let mut defined_any = false;
+    let mut available: Vec<&str> = runnable
+        .inspect(|_| defined_any = true)
+        .filter(|name| !is_hidden_script_name(name))
+        .collect();
+    if !defined_any {
         return LpmError::NotFound(format!(
             "script '{script_name}' not found — no scripts defined in package.json or lpm.json"
         ));
     }
-
-    let mut available: Vec<&str> = scripts
-        .keys()
-        .map(|k| k.as_str())
-        .filter(|name| !is_hidden_script_name(name))
-        .collect();
-    available.sort();
     if available.is_empty() {
         return LpmError::NotFound(format!(
             "script '{script_name}' not found — no visible scripts defined in package.json or lpm.json"
         ));
     }
+    available.sort_unstable();
+    available.dedup();
 
     LpmError::NotFound(format!(
         "script '{script_name}' not found. Available: {}. Run `lpm run` to list scripts.",
@@ -3346,7 +3353,7 @@ mod tests {
         scripts.insert("build".to_string(), "tsup".to_string());
         scripts.insert(".build".to_string(), "node internal.js".to_string());
 
-        let err = script_not_found_error("missing", &scripts);
+        let err = script_not_found_error("missing", scripts.keys().map(String::as_str));
         let msg = err.to_string();
         assert!(msg.contains("build"));
         assert!(!msg.contains(".build"));

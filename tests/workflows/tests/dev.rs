@@ -38,6 +38,25 @@ fn dev_with_config_only_explains_how_to_define_the_missing_command() {
 }
 
 #[test]
+fn dev_without_a_dev_script_lists_lpm_json_tasks_and_points_at_lpm_run() {
+    let project = TempProject::empty(r#"{"name":"tasks-only","version":"1.0.0"}"#);
+    project.write_file("lpm.json", r#"{"tasks":{"lint":{"command":"oxlint ."}}}"#);
+
+    let output = lpm(&project)
+        .args(["dev", "--no-open", "--no-dashboard"])
+        .output()
+        .expect("run dev without a dev script");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("script 'dev' not found. Available: lint. Run `lpm run` to list scripts."),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("no scripts defined"), "{stderr}");
+}
+
+#[test]
 fn dev_without_dependencies_runs_without_initializing_install_state() {
     for dependencies in [
         "",
