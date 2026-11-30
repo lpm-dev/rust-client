@@ -455,7 +455,7 @@ mod tests {
             &["pa@ss?wo#rd"],
         );
 
-        assert_eq!(shown, "login https://proxy.test/npm failed");
+        assert_eq!(shown, "login https://<redacted> failed");
     }
 
     #[test]

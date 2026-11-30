@@ -1065,9 +1065,10 @@ pub fn redact_url_secrets(url: &str) -> std::borrow::Cow<'_, str> {
 /// and at a line break before which no password started. Its userinfo runs
 /// to the last `@` in the authority and goes with its `@`: a password can
 /// hold a backslash, a quote, a control or any other character. When the
-/// authority holds a `:` that a numeric port doesn't follow, the password
-/// may hold an unencoded `/`, `?` or `#` too, so the userinfo runs to the
-/// last `@` before the next ASCII space.
+/// authority holds a `:` that a numeric port doesn't follow but no `@`, the
+/// password may hold an unencoded `/`, `?` or `#`, so the userinfo runs to
+/// the last `@` before the next ASCII space; an `@` in the authority wins,
+/// so a path such as `/@scope/pkg` after ordinary userinfo stays a path.
 ///
 /// Its query or fragment starts at the first `?` or `#` after its host,
 /// wherever in the run of text up to the next ASCII space that falls, and
@@ -1437,13 +1438,13 @@ impl<'a> UrlScanner<'a> {
         if end > start && bytes.get(end) == Some(&b'/') && bytes[end - 1] == b'\\' {
             end -= 1;
         }
-        let userinfo_end = if password_before(end) {
-            self.last_at_in_run(start, limit)
-        } else {
-            bytes[start..end]
-                .iter()
-                .rposition(|&byte| byte == b'@')
-                .map(|at| start + at)
+        let in_authority = bytes[start..end]
+            .iter()
+            .rposition(|&byte| byte == b'@')
+            .map(|at| start + at);
+        let userinfo_end = match in_authority {
+            None if password_before(end) => self.last_at_in_run(start, limit),
+            at => at,
         };
         (end, userinfo_end.map(|at| at + 1))
     }
@@ -2987,6 +2988,22 @@ mod permanent_tls_failure_tests {
     }
 
     #[test]
+    fn a_scoped_package_path_after_ordinary_userinfo_keeps_its_host() {
+        assert_eq!(
+            redact_urls_in_text("get https://user:pw@registry.corp/@scope/pkg now"),
+            "get https://registry.corp/@scope/pkg now"
+        );
+        assert_eq!(
+            redact_url_secrets("https://user:pw@registry.corp/@scope/pkg?token=t"),
+            "https://registry.corp/@scope/pkg"
+        );
+        assert_eq!(
+            redact_urls_in_text("proxy http://user:ab/pw-S1@proxy.corp:8080 refused"),
+            "proxy http://proxy.corp:8080 refused"
+        );
+    }
+
+    #[test]
     fn redact_urls_in_text_strips_userinfo_spelled_with_any_character() {
         for (input, expected) in [
             (
@@ -3519,11 +3536,11 @@ mod permanent_tls_failure_tests {
                     "proxy http://proxy.corp:8080/x refused",
                 ),
                 (
-                    "login https://deploy:pa@ss?wo#rd@proxy.test/npm failed",
+                    "login https://deploy:pa?ss#wo@proxy.test/npm failed",
                     "login https://proxy.test/npm failed",
                 ),
             ],
-            &["user", "pw-S1", "ab", "pa@ss", "wo#rd", "tok-s3cret"],
+            &["user", "pw-S1", "ab", "pa?ss", "ss#wo", "tok-s3cret"],
         );
         for (value, expected) in [
             (
@@ -3535,7 +3552,7 @@ mod permanent_tls_failure_tests {
                 "http://proxy.corp:8080",
             ),
             (
-                "https://deploy:pa@ss?wo#rd@proxy.test/npm",
+                "https://deploy:pa?ss#wo@proxy.test/npm",
                 "https://proxy.test/npm",
             ),
         ] {
