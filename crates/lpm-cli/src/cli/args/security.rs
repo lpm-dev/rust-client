@@ -131,6 +131,9 @@ pub(crate) struct AuditArgs {
     /// CI exit code policy (`vuln`, `behavior`, `secrets`, or `all`).
     #[arg(
         long,
+        value_enum,
+        ignore_case = true,
+        hide_possible_values = true,
         value_name = "POLICY",
         conflicts_with = "fix",
         long_help = "CI exit code policy: what triggers a non-zero exit code.\n\n\
@@ -141,7 +144,7 @@ pub(crate) struct AuditArgs {
 Without --fail-on, regular audits fail on vulnerabilities and critical findings.\n\
 Secret scans fail on any secret finding. Incomplete scans always fail."
     )]
-    pub(crate) fail_on: Option<String>,
+    pub(crate) fail_on: Option<commands::audit::FailPolicy>,
 
     /// Scan installed packages for hardcoded secrets (API keys, tokens, private keys).
     #[arg(long)]
@@ -159,7 +162,11 @@ Secret scans fail on any secret finding. Incomplete scans always fail."
 #[derive(Args)]
 pub(crate) struct QueryArgs {
     /// Selector expression (e.g., ":eval", ":scripts:not(:built)", ":root > :network").
-    pub(crate) selector: Option<String>,
+    #[arg(
+        required_unless_present = "count",
+        value_parser = commands::query::parse_query_selector
+    )]
+    pub(crate) selector: Option<commands::query::QuerySelector>,
 
     /// Show tag counts across all packages, grouped by severity.
     #[arg(long, conflicts_with_all = ["selector", "assert_none", "query_verbose", "format"])]

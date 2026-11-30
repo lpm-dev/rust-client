@@ -500,6 +500,46 @@ fn audit_level_accepts_documented_severity_aliases() {
 }
 
 #[test]
+fn audit_fail_on_accepts_every_policy_spelling_in_any_case() {
+    use commands::audit::FailPolicy;
+
+    for (value, expected) in [
+        ("vuln", FailPolicy::Vuln),
+        ("vulnerability", FailPolicy::Vuln),
+        ("vulnerabilities", FailPolicy::Vuln),
+        ("VULN", FailPolicy::Vuln),
+        ("behavior", FailPolicy::Behavior),
+        ("behavioral", FailPolicy::Behavior),
+        ("Behaviour", FailPolicy::Behavior),
+        ("secret", FailPolicy::Secrets),
+        ("secrets", FailPolicy::Secrets),
+        ("all", FailPolicy::All),
+    ] {
+        let cli = Cli::try_parse_from(["lpm", "audit", "--fail-on", value])
+            .unwrap_or_else(|error| panic!("--fail-on {value} must parse: {error}"));
+        let Some(Commands::Audit(security::AuditArgs { fail_on, .. })) = cli.command else {
+            panic!("expected Audit command for --fail-on {value}");
+        };
+        assert_eq!(fail_on, Some(expected), "--fail-on {value}");
+    }
+}
+
+#[test]
+fn audit_fail_on_rejects_an_unknown_policy_while_parsing() {
+    for value in ["invalid", ""] {
+        let error = match Cli::try_parse_from(["lpm", "audit", "--fail-on", value]) {
+            Ok(_) => panic!("--fail-on {value:?} must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::InvalidValue,
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
 fn audit_rejects_options_that_do_not_apply_to_the_selected_mode() {
     for argv in [
         vec!["lpm", "audit", "--level", "high", "--secrets"],
@@ -3307,6 +3347,18 @@ fn install_global_keeps_accepting_the_flags_it_forwards() {
         argv.extend_from_slice(flag);
         Cli::try_parse_from(&argv)
             .unwrap_or_else(|error| panic!("`{}` must parse: {error}", argv.join(" ")));
+    }
+}
+
+#[test]
+fn uninstall_and_resolve_require_a_package_while_parsing() {
+    for argv in [&["lpm", "uninstall"][..], &["lpm", "resolve"]] {
+        assert_eq!(
+            parse_error_kind(argv),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{}",
+            argv.join(" ")
+        );
     }
 }
 

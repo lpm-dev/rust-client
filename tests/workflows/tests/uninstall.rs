@@ -56,9 +56,10 @@ fn uninstall_without_package_args_fails_with_clear_message() {
         .args(["uninstall"])
         .output()
         .expect("spawn lpm uninstall");
-    assert!(
-        !out.status.success(),
-        "uninstall with no args must exit non-zero"
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "uninstall with no args is a usage error"
     );
 
     let stderr = String::from_utf8_lossy(&out.stderr);

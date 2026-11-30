@@ -60,8 +60,8 @@ pub(crate) enum CacheCmd {
         apply: bool,
 
         /// Restrict pruning to entries older than this duration (`30d`, `24h`).
-        #[arg(long)]
-        max_age: Option<String>,
+        #[arg(long, value_parser = super::cache_prune::parse_max_age)]
+        max_age: Option<lpm_common::timestamp::Duration>,
 
         /// Use only this project's `node_modules` as the root set.
         #[arg(long, value_name = "PATH")]
@@ -103,7 +103,7 @@ pub struct PruneFlags<'a> {
     /// AND sweeps deferred global-install tombstones.
     pub apply: bool,
     /// Filter by `last_referenced_at` age (e.g., `30d`, `24h`).
-    pub max_age: Option<&'a str>,
+    pub max_age: Option<lpm_common::timestamp::Duration>,
     /// Manual repair mode — use ONLY this project's `node_modules/`
     /// as the root set; ignore the registry.
     pub project: Option<&'a str>,
@@ -132,7 +132,7 @@ pub async fn run(
                 json_output,
                 PruneFlags {
                     apply,
-                    max_age: max_age.as_deref(),
+                    max_age,
                     project: project.as_deref(),
                 },
             )

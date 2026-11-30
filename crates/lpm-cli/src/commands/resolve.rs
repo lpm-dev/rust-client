@@ -21,6 +21,7 @@ pub async fn run(
     packages: &[String],
     json_output: bool,
 ) -> Result<(), LpmError> {
+    debug_assert!(!packages.is_empty(), "clap requires at least one package");
     let mut deps = HashMap::with_capacity(packages.len());
     let mut requested_roots = Vec::with_capacity(packages.len());
     let mut top_level_specs = Vec::with_capacity(packages.len());
@@ -29,9 +30,12 @@ pub async fn run(
         let range = range.unwrap_or("*");
         if let Some(previous) = deps.get(name) {
             if previous != range {
-                return Err(LpmError::Registry(format!(
-                    "conflicting requests for {name}: '{previous}' and '{range}'; specify one range per local package name"
-                )));
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message: format!(
+                        "conflicting requests for {name}: '{previous}' and '{range}'; specify one range per local package name"
+                    ),
+                });
             }
             continue;
         }
@@ -41,9 +45,6 @@ pub async fn run(
                 .map_or_else(|| name.to_owned(), |alias| alias.target),
         );
         deps.insert(name.to_owned(), range.to_owned());
-    }
-    if deps.is_empty() {
-        return Err(LpmError::Registry("no packages specified".into()));
     }
     let start = Instant::now();
     if !json_output {
@@ -81,8 +82,7 @@ pub async fn run(
         });
         println!(
             "{}",
-            serde_json::to_string_pretty(&json)
-                .map_err(|error| LpmError::Registry(error.to_string()))?
+            serde_json::to_string_pretty(&json).map_err(LpmError::Json)?
         );
     } else {
         println!();

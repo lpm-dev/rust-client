@@ -1196,11 +1196,7 @@ pub async fn run(
     yes: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    if packages.is_empty() {
-        return Err(LpmError::Registry(
-            "specify at least one package to uninstall".to_string(),
-        ));
-    }
+    debug_assert!(!packages.is_empty(), "clap requires at least one package");
     for package in packages {
         validate_uninstall_name(package)?;
     }
@@ -1432,8 +1428,7 @@ fn print_uninstall_json(
     }
     println!(
         "{}",
-        serde_json::to_string_pretty(&json)
-            .map_err(|error| LpmError::Registry(error.to_string()))?
+        serde_json::to_string_pretty(&json).map_err(LpmError::Json)?
     );
     Ok(())
 }
@@ -2092,26 +2087,6 @@ mod tests {
         assert!(
             store_pkg.join("index.js").exists(),
             "symlink target (store package) must not be deleted"
-        );
-    }
-
-    #[tokio::test]
-    async fn run_returns_error_for_empty_packages_list() {
-        // The public `run` entrypoint must reject an empty packages list.
-        // The client is unused on this code path (uninstall never hits the
-        // network) so a default-constructed client is safe.
-        let dir = tempfile::tempdir().unwrap();
-        write_package_json(dir.path(), &json!({"name": "demo"}));
-        let client = lpm_registry::RegistryClient::new();
-
-        // signature gained filters/-w/fail_if_no_match params.
-        let result = run(&client, dir.path(), &[], &[], false, false, false, true).await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("at least one package"),
-            "error should explain the constraint, got: {err}"
         );
     }
 

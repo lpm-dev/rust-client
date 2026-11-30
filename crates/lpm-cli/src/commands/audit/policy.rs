@@ -1,5 +1,3 @@
-use lpm_common::LpmError;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum AuditLevel {
     #[value(alias = "low")]
@@ -35,28 +33,17 @@ pub(super) fn min_severity_level(level: AuditLevel) -> u8 {
 // ─── Main audit entry point ─────────────────────────────────────────────────
 
 /// CI exit code policy for `--fail-on`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FailPolicy {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum FailPolicy {
     /// Exit non-zero only for confirmed vulnerabilities (OSV/registry).
+    #[value(alias = "vulnerability", alias = "vulnerabilities")]
     Vuln,
     /// Exit non-zero only for critical/high behavioral flags.
+    #[value(alias = "behavioral", alias = "behaviour")]
     Behavior,
     /// Exit non-zero only for hardcoded secret findings from `--secrets` mode.
+    #[value(alias = "secret")]
     Secrets,
     /// Exit non-zero for either (default).
     All,
-}
-
-impl FailPolicy {
-    pub(super) fn parse(s: &str) -> Result<Self, LpmError> {
-        match s.to_lowercase().as_str() {
-            "vuln" | "vulnerability" | "vulnerabilities" => Ok(Self::Vuln),
-            "behavior" | "behavioral" | "behaviour" => Ok(Self::Behavior),
-            "secret" | "secrets" => Ok(Self::Secrets),
-            "all" => Ok(Self::All),
-            _ => Err(LpmError::Registry(format!(
-                "invalid --fail-on value '{s}'. Expected: vuln, behavior, secrets, or all"
-            ))),
-        }
-    }
 }

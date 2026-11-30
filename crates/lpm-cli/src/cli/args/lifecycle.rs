@@ -20,6 +20,7 @@ pub(crate) struct TidyArgs {
 #[derive(Args)]
 pub(crate) struct ResolveArgs {
     /// Packages to resolve (e.g., @lpm.dev/owner.package@^1.0.0)
+    #[arg(required = true)]
     pub(crate) packages: Vec<String>,
 }
 
@@ -566,7 +567,7 @@ pub(crate) struct InstallArgs {
 #[derive(Args)]
 pub(crate) struct UninstallArgs {
     /// Packages to remove (e.g., express, @lpm.dev/neo.highlight).
-    #[arg(required_if_eq("global", "true"))]
+    #[arg(required = true)]
     pub(crate) packages: Vec<String>,
 
     /// filter workspace members. Same grammar as

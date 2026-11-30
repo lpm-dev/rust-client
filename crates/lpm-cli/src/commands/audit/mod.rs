@@ -27,7 +27,7 @@ use lpm_registry::RegistryClient;
 
 use crate::install_ui;
 
-use policy::FailPolicy;
+pub(crate) use policy::FailPolicy;
 use report::{
     print_behavioral_results, print_discovery_summary, print_json_report, print_lpm_results,
     print_osv_results, print_osv_status, print_summary,
@@ -182,13 +182,10 @@ pub async fn run(
     project_dir: &Path,
     json_output: bool,
     level: Option<AuditLevel>,
-    fail_on: Option<&str>,
+    fail_on: Option<FailPolicy>,
 ) -> Result<(), LpmError> {
     let store_version = lpm_store::StoreVersion::from_env();
-    let fail_policy = match fail_on {
-        Some(s) => FailPolicy::parse(s)?,
-        None => FailPolicy::All,
-    };
+    let fail_policy = fail_on.unwrap_or(FailPolicy::All);
 
     let scan::AuditScan {
         discovery,

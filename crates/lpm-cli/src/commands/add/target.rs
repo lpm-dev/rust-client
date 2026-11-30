@@ -73,19 +73,19 @@ pub(super) fn resolve_add_target(spec: &str) -> Result<ResolvedAddInput, LpmErro
         let q = &spec[pos + 1..];
         for param in q.split('&') {
             let Some((key, value)) = param.split_once('=') else {
-                return Err(LpmError::Registry(format!(
+                return Err(invalid_inline_configuration(format!(
                     "invalid inline configuration '{param}'; expected key=value"
                 )));
             };
             let key = decode_config_component(key)?;
             let value = decode_config_component(value)?;
             if key.is_empty() {
-                return Err(LpmError::Registry(
+                return Err(invalid_inline_configuration(
                     "inline configuration keys cannot be empty".to_string(),
                 ));
             }
             if inline_config.insert(key.clone(), value).is_some() {
-                return Err(LpmError::Registry(format!(
+                return Err(invalid_inline_configuration(format!(
                     "inline configuration '{key}' was provided more than once"
                 )));
             }
@@ -142,7 +142,7 @@ fn decode_config_component(value: &str) -> Result<String, LpmError> {
                 .get(index + 1..index + 3)
                 .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
         {
-            return Err(LpmError::Registry(
+            return Err(invalid_inline_configuration(
                 "inline configuration contains invalid percent encoding".into(),
             ));
         }
@@ -150,7 +150,17 @@ fn decode_config_component(value: &str) -> Result<String, LpmError> {
     let form_value = value.replace('+', " ");
     urlencoding::decode(&form_value)
         .map(|decoded| decoded.into_owned())
-        .map_err(|_| LpmError::Registry("inline configuration must contain valid UTF-8".into()))
+        .map_err(|_| {
+            invalid_inline_configuration("inline configuration must contain valid UTF-8".into())
+        })
+}
+
+/// The `?key=value` part of the `lpm add` argument can't be read.
+fn invalid_inline_configuration(message: String) -> LpmError {
+    LpmError::Usage {
+        kind: lpm_common::UsageKind::InvalidValue,
+        message,
+    }
 }
 
 #[cfg(test)]

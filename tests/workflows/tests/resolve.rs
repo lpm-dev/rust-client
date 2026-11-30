@@ -59,19 +59,46 @@ fn resolve_without_packages_fails_before_registry_lookup() {
         .output()
         .expect("failed to run lpm resolve");
 
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !output.status.success(),
-        "resolve without packages must exit non-zero"
+        stderr.contains("required arguments were not provided") && stderr.contains("<PACKAGES>"),
+        "expected the missing package argument to be named, got:\n{stderr}"
     );
+}
 
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        combined.contains("no packages specified"),
-        "expected empty-input error, got:\n{combined}"
+#[test]
+fn json_resolve_without_packages_is_a_usage_error() {
+    let project = TempProject::empty(r#"{"name":"resolve-test","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["resolve", "--json"])
+        .output()
+        .expect("failed to run lpm resolve --json");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "missing_required_argument", "{envelope}");
+}
+
+#[test]
+fn json_resolve_with_two_ranges_for_one_name_is_a_usage_error() {
+    let project = TempProject::empty(r#"{"name":"resolve-test","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["resolve", "left-pad@^1.0.0", "left-pad@^2.0.0", "--json"])
+        .output()
+        .expect("failed to run lpm resolve --json");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "argument_conflict", "{envelope}");
+    assert_eq!(
+        envelope["error"],
+        "conflicting requests for left-pad: '^1.0.0' and '^2.0.0'; specify one range per local package name",
+        "{envelope}"
     );
 }
 

@@ -6397,3 +6397,40 @@ async fn json_add_reports_an_unsafe_package_destination_as_a_source_package_erro
     );
     assert!(!project.path().join("escaped").exists());
 }
+
+#[test]
+fn json_add_with_unreadable_inline_configuration_is_a_usage_error_before_any_lookup() {
+    let manifest = r#"{"name":"inline-config","version":"1.0.0"}"#;
+    let project = TempProject::empty(manifest);
+
+    for (spec, message) in [
+        (
+            "@lpm.dev/acme.widget?=value",
+            "inline configuration keys cannot be empty",
+        ),
+        (
+            "@lpm.dev/acme.widget?styling",
+            "invalid inline configuration 'styling'; expected key=value",
+        ),
+        (
+            "@lpm.dev/acme.widget?styling=%GG",
+            "inline configuration contains invalid percent encoding",
+        ),
+        (
+            "@lpm.dev/acme.widget?a=1&a=2",
+            "inline configuration 'a' was provided more than once",
+        ),
+    ] {
+        let output = lpm(&project)
+            .args(["add", spec, "--yes", "--json"])
+            .output()
+            .unwrap_or_else(|error| panic!("failed to run lpm add {spec}: {error}"));
+
+        assert_eq!(output.status.code(), Some(2), "{spec}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], "usage", "{envelope}");
+        assert_eq!(envelope["kind"], "invalid_value", "{envelope}");
+        assert_eq!(envelope["error"], message, "{envelope}");
+    }
+    assert_eq!(project.read_file("package.json"), manifest);
+}

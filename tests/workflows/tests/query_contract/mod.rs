@@ -562,10 +562,44 @@ fn query_refuses_malware_selectors_because_it_fetches_no_verdicts() {
         .output()
         .unwrap();
 
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("`:malware` needs a security verdict"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn json_query_without_a_selector_or_count_is_a_usage_error() {
+    let project = TempProject::empty(r#"{"name":"q","version":"1.0.0"}"#);
+
+    let output = lpm(&project).args(["query", "--json"]).output().unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "missing_required_argument", "{envelope}");
+}
+
+#[test]
+fn json_query_with_an_unparseable_selector_is_a_usage_error() {
+    let project = TempProject::empty(r#"{"name":"q","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["query", "::::::nonsense", "--json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "value_validation", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid selector"),
+        "{envelope}"
     );
 }

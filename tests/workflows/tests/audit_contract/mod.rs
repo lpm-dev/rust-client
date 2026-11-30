@@ -706,3 +706,23 @@ fn query_manifest_tags_accept_installed_bom_manifests() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report.as_array().unwrap().len(), 1, "{report}");
 }
+
+#[test]
+fn json_audit_rejects_an_unknown_fail_on_policy_while_parsing() {
+    let project = TempProject::empty(r#"{"name":"fail-on-usage","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["audit", "--fail-on", "everything", "--json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "invalid_value", "{envelope}");
+    assert_eq!(
+        envelope["valid_values"],
+        serde_json::json!(["vuln", "behavior", "secrets", "all"]),
+        "{envelope}"
+    );
+}

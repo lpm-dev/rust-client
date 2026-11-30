@@ -1029,3 +1029,32 @@ fn prune_preserves_cas_sources_when_object_inventory_is_unreadable() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn json_cache_prune_rejects_an_unreadable_max_age_while_parsing() {
+    let project = TempProject::empty(r#"{"name":"prune-age-usage","version":"1.0.0"}"#);
+
+    for (value, reason) in [
+        ("7w", "invalid --max-age 7w (use '7d' or '24h')"),
+        ("xd", "invalid number in --max-age xd"),
+        ("0h", "--max-age must be positive, got 0h"),
+        (
+            "9223372036854775807d",
+            "--max-age 9223372036854775807d is too large to represent",
+        ),
+    ] {
+        let output = lpm(&project)
+            .args(["--json", "cache", "prune", "--max-age", value])
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(2), "{value}");
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], "usage", "{envelope}");
+        assert_eq!(envelope["kind"], "value_validation", "{envelope}");
+        assert!(
+            envelope["error"].as_str().unwrap().contains(reason),
+            "{envelope}"
+        );
+    }
+}

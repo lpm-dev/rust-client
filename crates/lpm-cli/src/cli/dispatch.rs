@@ -2199,16 +2199,9 @@ async fn async_main(cli: Cli) -> Result<()> {
             } else if fix {
                 commands::audit::run_fix(&client, &cwd, cli.json, dry_run).await
             } else if secrets {
-                commands::audit::run_secrets(&cwd, cli.json, fail_on.as_deref()).await
+                commands::audit::run_secrets(&cwd, cli.json, fail_on).await
             } else {
-                commands::audit::run(
-                    &client,
-                    &cwd,
-                    cli.json,
-                    level,
-                    fail_on.as_deref(),
-                )
-                .await
+                commands::audit::run(&client, &cwd, cli.json, level, fail_on).await
             }
         }
         Commands::Query(args) => {
@@ -2223,7 +2216,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             commands::query::run(
                 &client,
                 &cwd,
-                selector.as_deref(),
+                selector,
                 count,
                 cli.json,
                 query_verbose || cli.verbose,
