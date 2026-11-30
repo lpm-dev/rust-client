@@ -563,7 +563,20 @@ impl McpServer {
     }
 
     fn spawn(project: &TempProject, registry_url: &str, stateless: bool) -> Self {
+        Self::spawn_command(
+            lpm_spawnable_with_registry(project, registry_url),
+            stateless,
+        )
+    }
+
+    /// A server logging with `RUST_LOG` set to `filter`.
+    fn spawn_logging(project: &TempProject, registry_url: &str, filter: &str) -> Self {
         let mut command = lpm_spawnable_with_registry(project, registry_url);
+        command.env("RUST_LOG", filter);
+        Self::spawn_command(command, false)
+    }
+
+    fn spawn_command(mut command: std::process::Command, stateless: bool) -> Self {
         command
             .args(["mcp", "serve"])
             .stdin(std::process::Stdio::piped());
@@ -730,6 +743,42 @@ async fn mcp_serve_refuses_a_client_that_skips_the_handshake_without_repeating_i
     assert_eq!(status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("couldn't start"), "{stderr}");
     for secret in ["MCP-HANDSHAKE-SECRET", "MCP-QUERY-SECRET", "x-access-token"] {
+        assert!(
+            !stderr.contains(secret),
+            "stderr must not show {secret}:\n{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_serve_debug_logging_leaves_out_what_the_client_sent_in_its_handshake() {
+    let registry = MockRegistry::start().await;
+    let project = TempProject::empty(r#"{"name":"mcp-debug-log"}"#);
+    let mut server = McpServer::spawn_logging(&project, &registry.url(), "rmcp=debug");
+
+    let initialized = server.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2099-01-01 MCP-VERSION-SECRET",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "https://x-access-token:MCP-CLIENT-SECRET@github.com/org/repo.git",
+                "version": "MCP-CLIENT-VERSION-SECRET",
+            },
+        }),
+    );
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "lpm");
+    server.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    server.tool_names();
+    let (status, stderr) = server.stop();
+
+    assert!(status.success(), "{stderr}");
+    for secret in [
+        "MCP-VERSION-SECRET",
+        "MCP-CLIENT-SECRET",
+        "MCP-CLIENT-VERSION-SECRET",
+        "x-access-token",
+    ] {
         assert!(
             !stderr.contains(secret),
             "stderr must not show {secret}:\n{stderr}"

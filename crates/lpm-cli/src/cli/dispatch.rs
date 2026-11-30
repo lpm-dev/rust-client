@@ -3758,9 +3758,20 @@ where
 
     layer
         .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
-            metadata.target() != super::install_timeline::TARGET
+            metadata.target() != super::install_timeline::TARGET && !is_mcp_peer_detail(metadata)
         }))
         .with_filter(filter)
+}
+
+/// Whether an event or span comes from the MCP SDK at a level it uses to
+/// log what the peer sent: client requests and handshake values at debug
+/// and info, refusals built from them at warn. An editor keeps
+/// `lpm mcp serve`'s stderr in its logs, and those values can carry
+/// credentials, so only the SDK's errors, about its own transport, are
+/// shown whatever `RUST_LOG` asks for.
+fn is_mcp_peer_detail(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    (target == "rmcp" || target.starts_with("rmcp::")) && *metadata.level() > tracing::Level::ERROR
 }
 
 #[cfg(test)]
