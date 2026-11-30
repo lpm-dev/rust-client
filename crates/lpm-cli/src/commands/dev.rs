@@ -752,9 +752,9 @@ fn rollback_inspector_session_after(
     };
     match publication.rollback() {
         Ok(()) => error,
-        Err(rollback_error) => error_also(
+        Err(rollback_error) => with_cleanup_note(
             error,
-            &format!("restoring the inspector session also failed: {rollback_error}"),
+            format!("restoring the inspector session also failed: {rollback_error}"),
         ),
     }
 }
@@ -767,30 +767,24 @@ fn error_detail(error: &LpmError) -> String {
         | LpmError::Proxy(message)
         | LpmError::Script(message)
         | LpmError::Dev(message)
-        | LpmError::Task(message) => message.clone(),
+        | LpmError::Task(message)
+        | LpmError::Hosts(message) => message.clone(),
         other => other.to_string(),
     }
 }
 
-/// `error`, after warning that cleaning up after it failed too, so the
-/// failure keeps its own code.
-fn warn_cleanup_failure(error: LpmError, cleanup_failure: &str) -> LpmError {
-    crate::output::warn(cleanup_failure);
-    error
-}
-
-/// `first` with `also` added to its message. A disk error stays one when a
-/// tunnel cleanup fails after it, and a tunnel error stays a tunnel's; any
-/// other is reported as the tunnel's, as it was raised running one.
-fn error_also(first: LpmError, also: &str) -> LpmError {
-    match first {
-        LpmError::Io(error) => LpmError::Io(std::io::Error::new(
-            error.kind(),
-            format!("{error}; {also}"),
-        )),
-        LpmError::Tunnel(message) => LpmError::Tunnel(format!("{message}; {also}")),
-        other => LpmError::Tunnel(format!("{other}; {also}")),
+/// `error` with `note`, such as a cleanup that failed after it, joined to
+/// its message under the error's own code. An error that can't carry text,
+/// such as a cancelled prompt's exit status, comes back unchanged and the
+/// note is warned instead, unless the dashboard draws the terminal.
+fn with_cleanup_note(error: LpmError, note: impl std::fmt::Display) -> LpmError {
+    let (error, unreported) = error.with_note(note);
+    if let Some(note) = unreported
+        && !lpm_runner::orchestrator::dashboard_owns_terminal()
+    {
+        dev_ui::warn(&note);
     }
+    error
 }
 
 fn rollback_published_proxy_after(
@@ -803,9 +797,9 @@ fn rollback_published_proxy_after(
     };
     match runtime_handle.block_on(published_proxy.rollback()) {
         Ok(()) => error,
-        Err(rollback_error) => warn_cleanup_failure(
+        Err(rollback_error) => with_cleanup_note(
             error,
-            &format!("restoring local proxy routes also failed: {rollback_error}"),
+            format!("restoring local proxy routes also failed: {rollback_error}"),
         ),
     }
 }
@@ -820,9 +814,9 @@ fn rollback_prepared_proxy_after(
     };
     match runtime_handle.block_on(prepared_proxy.rollback()) {
         Ok(()) => error,
-        Err(rollback_error) => warn_cleanup_failure(
+        Err(rollback_error) => with_cleanup_note(
             error,
-            &format!("restoring local proxy routes also failed: {rollback_error}"),
+            format!("restoring local proxy routes also failed: {rollback_error}"),
         ),
     }
 }
@@ -918,9 +912,9 @@ fn publish_primary_endpoint(
                 let restore_error = frontends.update_child_target(previous_target).err();
                 return match restore_error {
                     None => Err(error),
-                    Some(restore_error) => Err(warn_cleanup_failure(
+                    Some(restore_error) => Err(with_cleanup_note(
                         error,
-                        &format!("restoring the local frontend also failed: {restore_error}"),
+                        format!("restoring the local frontend also failed: {restore_error}"),
                     )),
                 };
             }
@@ -938,9 +932,9 @@ fn publish_primary_endpoint(
             let error = if rollback_errors.is_empty() {
                 error
             } else {
-                warn_cleanup_failure(
+                with_cleanup_note(
                     error,
-                    &format!(
+                    format!(
                         "endpoint publication rollback also failed: {}",
                         rollback_errors.join("; ")
                     ),
@@ -2130,9 +2124,9 @@ pub async fn run(
                             && let Err(cleanup_error) =
                                 runtime_handle.block_on(release_proxy_lease(&proxy_lease))
                         {
-                            return Err(warn_cleanup_failure(
+                            return Err(with_cleanup_note(
                                 error,
-                                &format!(
+                                format!(
                                     "local proxy route cleanup also failed: {cleanup_error}"
                                 ),
                             ));
@@ -3099,9 +3093,9 @@ async fn prepare_initial_proxy_route_plan(
             let cleanup = release_proxy_lease(&proxy_lease).await;
             match cleanup {
                 Ok(()) => Err(error),
-                Err(cleanup_error) => Err(warn_cleanup_failure(
+                Err(cleanup_error) => Err(with_cleanup_note(
                     error,
-                    &format!(
+                    format!(
                         "releasing the uninitialized local proxy lease also failed: {cleanup_error}"
                     ),
                 )),
@@ -3253,10 +3247,10 @@ async fn release_proxy_lease_after(
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(release_err)) => Err(release_err),
         (Err(primary), Ok(())) => Err(primary),
-        (Err(primary), Err(release_err)) => {
-            dev_ui::warn(&format!("local proxy route cleanup failed: {release_err}"));
-            Err(primary)
-        }
+        (Err(primary), Err(release_err)) => Err(with_cleanup_note(
+            primary,
+            format!("local proxy route cleanup also failed: {release_err}"),
+        )),
     }
 }
 
@@ -3451,7 +3445,7 @@ fn combine_tunnel_cleanup_results(
     match (first, second) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Err(first), Err(second)) => Err(error_also(first, &error_detail(&second))),
+        (Err(first), Err(second)) => Err(with_cleanup_note(first, error_detail(&second))),
     }
 }
 
@@ -3463,16 +3457,13 @@ fn compose_tunnel_runtime_and_cleanup(
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(cleanup_error)) => Err(cleanup_error),
         (Err(primary), Ok(())) => Err(primary),
-        (Err(primary), Err(cleanup_error)) => {
-            dev_ui::warn(&format!("tunnel capture cleanup failed: {cleanup_error}"));
-            Err(error_also(
-                primary,
-                &format!(
-                    "tunnel capture cleanup also failed: {}",
-                    error_detail(&cleanup_error)
-                ),
-            ))
-        }
+        (Err(primary), Err(cleanup_error)) => Err(with_cleanup_note(
+            primary,
+            format!(
+                "tunnel capture cleanup also failed: {}",
+                error_detail(&cleanup_error)
+            ),
+        )),
     }
 }
 
@@ -3498,10 +3489,10 @@ fn release_multi_service_runtime(
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(release_err)) => Err(release_err),
         (Err(primary), Ok(())) => Err(primary),
-        (Err(primary), Err(release_err)) => {
-            dev_ui::warn(&format!("dev runtime cleanup failed: {release_err}"));
-            Err(primary)
-        }
+        (Err(primary), Err(release_err)) => Err(with_cleanup_note(
+            primary,
+            format!("dev runtime cleanup also failed: {release_err}"),
+        )),
     }
 }
 
@@ -3515,8 +3506,7 @@ fn release_hosts_file_after(
         (Ok(()), Err(release_err)) => Err(release_err),
         (Err(primary), Ok(())) => Err(primary),
         (Err(primary), Err(release_err)) => {
-            dev_ui::warn(&format!("local hosts file cleanup failed: {release_err}"));
-            Err(primary)
+            Err(with_cleanup_note(primary, error_detail(&release_err)))
         }
     }
 }
@@ -5103,12 +5093,73 @@ mod tests {
             Err(LpmError::Dev("runtime failed".to_string())),
             cleanup,
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
 
-        assert!(error.contains("runtime failed"), "{error}");
-        assert!(error.contains("capture task failed"), "{error}");
-        assert!(error.contains("inspector session end failed"), "{error}");
+        assert_eq!(error.error_code(), "dev", "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("runtime failed"), "{message}");
+        assert!(message.contains("capture task failed"), "{message}");
+        assert!(
+            message.contains("inspector session end failed"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_prompt_still_exits_130_when_stopping_the_tunnel_also_fails() {
+        let tunnel_stop_failed = || Err(LpmError::Tunnel("tunnel task failed".to_string()));
+
+        let stopped =
+            combine_tunnel_cleanup_results(Err(LpmError::ExitCode(130)), tunnel_stop_failed())
+                .unwrap_err();
+        let finalized =
+            compose_tunnel_runtime_and_cleanup(Err(LpmError::ExitCode(130)), tunnel_stop_failed())
+                .unwrap_err();
+
+        assert!(matches!(stopped, LpmError::ExitCode(130)), "{stopped:?}");
+        assert!(
+            matches!(finalized, LpmError::ExitCode(130)),
+            "{finalized:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_proxy_rollback_joins_the_primary_error_under_its_code() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let plan_whose_rollback_fails = || {
+            let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
+            drop(command_rx);
+            PreparedProxyRoutePlan {
+                command_tx,
+                publication_id: 1,
+                finalized: false,
+            }
+        };
+
+        let failed = rollback_prepared_proxy_after(
+            runtime.handle(),
+            LpmError::Dev("update LPM dev frontend upstream failed".to_string()),
+            Some(plan_whose_rollback_fails()),
+        );
+        let cancelled = rollback_prepared_proxy_after(
+            runtime.handle(),
+            LpmError::ExitCode(130),
+            Some(plan_whose_rollback_fails()),
+        );
+
+        assert_eq!(failed.error_code(), "dev", "{failed:?}");
+        assert_eq!(
+            failed.to_string(),
+            "lpm dev error: update LPM dev frontend upstream failed; restoring local proxy \
+             routes also failed: internal error: local proxy route publisher stopped before \
+             rollback"
+        );
+        assert!(
+            matches!(cancelled, LpmError::ExitCode(130)),
+            "{cancelled:?}"
+        );
     }
 
     /// An inspector whose capture database lost its tables after it was
