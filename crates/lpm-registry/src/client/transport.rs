@@ -59,12 +59,24 @@ impl RegistryClient {
         url: &str,
         body: &serde_json::Value,
     ) -> Result<reqwest::Response, LpmError> {
+        Ok(self.post_json_raw_with_credentials(url, body).await?.0)
+    }
+
+    /// [`Self::post_json_raw`], with the credentials the request carried,
+    /// for the caller to keep out of what it shows from the answer.
+    pub(super) async fn post_json_raw_with_credentials(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> Result<(reqwest::Response, SentCredentials), LpmError> {
         self.ensure_base_url_scope(url)?;
         let mut req = self.http.for_url(url).await?.post(url).json(body);
-        if let Some(bearer) = self.current_bearer(AuthPosture::AuthRequired)? {
+        let bearer = self.current_bearer(AuthPosture::AuthRequired)?;
+        if let Some(bearer) = &bearer {
             req = req.bearer_auth(bearer);
         }
-        self.send_with_retry(req).await
+        let response = self.send_with_retry(req).await?;
+        Ok((response, SentCredentials::default().with(bearer.as_deref())))
     }
 
     /// POST JSON with auth and, for a request that needs the account's

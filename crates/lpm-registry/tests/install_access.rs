@@ -75,6 +75,60 @@ async fn install_access_fails_closed_on_missing_duplicate_mismatched_and_malform
 }
 
 #[tokio::test]
+async fn install_access_texts_leave_out_the_bearer_and_url_secrets() {
+    let deprecated = ManagedInstallRoot::new("@lpm.dev/test.old", "1.0.0");
+    let denied = ManagedInstallRoot::new("@lpm.dev/test.denied", "1.0.0");
+    let echo = "use https://deploy:pw-s3cret@mirror.test/npm?sig=sig-s3cret, not lpm_inst\u{200b}all_bearer";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/install-check"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"packages":[
+            {"name":deprecated.name,"version":deprecated.version,"allowed":true,"deprecated":echo},
+        ]})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/install-check"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"packages":[
+            {"name":denied.name,"version":denied.version,"allowed":false,"reason":echo},
+        ]})))
+        .mount(&server)
+        .await;
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_token("lpm_install_bearer");
+
+    let warnings = client
+        .check_install_access(std::slice::from_ref(&deprecated))
+        .await
+        .unwrap();
+    assert_eq!(
+        warnings,
+        ["@lpm.dev/test.old@1.0.0 is deprecated: use https://mirror.test/npm not <redacted>"]
+    );
+
+    let error = client
+        .check_install_access(std::slice::from_ref(&denied))
+        .await
+        .unwrap_err();
+    let shown = format!("{error} {error:?}");
+    for secret in [
+        "deploy",
+        "pw-s3cret",
+        "sig-s3cret",
+        "lpm_inst",
+        "all_bearer",
+    ] {
+        assert!(!shown.contains(secret), "{secret}: {shown}");
+    }
+    assert!(
+        shown.contains("use https://mirror.test/npm not <redacted>"),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
 async fn install_access_does_not_treat_an_unavailable_endpoint_as_permission() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

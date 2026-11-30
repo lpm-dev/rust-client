@@ -290,10 +290,11 @@ impl RegistryClient {
             let body = serde_json::json!({ "packages": chunk });
             let chunk_warnings = self
                 .execute_with_package_access_recovery(|| async {
-                    let response = self.post_json_raw(&url, &body).await?;
+                    let (response, credentials) =
+                        self.post_json_raw_with_credentials(&url, &body).await?;
                     let response: InstallAccessResponse =
                         parse_capped_api_json(response, "registry install access check").await?;
-                    validate_install_access(chunk, response)
+                    validate_install_access(chunk, response, &credentials.secrets())
                 })
                 .await?;
             warnings.extend(chunk_warnings);
@@ -302,9 +303,13 @@ impl RegistryClient {
     }
 }
 
+/// The warnings an install access answer gives for `chunk`, or the denial it
+/// is. What the Registry says loses the request's `secrets` and any URL's
+/// userinfo and query, and is cut to one bounded line.
 fn validate_install_access(
     chunk: &[ManagedInstallRoot],
     response: InstallAccessResponse,
+    secrets: &[&str],
 ) -> Result<Vec<String>, LpmError> {
     let mut warnings = Vec::new();
     let mut decisions = std::collections::BTreeMap::new();
@@ -332,19 +337,19 @@ fn validate_install_access(
                     package.name, package.version
                 ))
             })?;
+        let shown = |text: Option<String>| {
+            text.map(|text| super::error_body::registry_text_without_secrets(&text, secrets))
+                .filter(|text| !text.is_empty())
+        };
         if !decision.allowed {
             return Err(LpmError::PackageInstallDenied {
                 package: package.name.clone(),
                 version: package.version.clone(),
-                reason: decision
-                    .reason
+                reason: shown(decision.reason)
                     .unwrap_or_else(|| "Package access denied or version unavailable".into()),
             });
         }
-        if let Some(message) = decision
-            .deprecated
-            .filter(|message| !message.trim().is_empty())
-        {
+        if let Some(message) = shown(decision.deprecated) {
             warnings.push(format!(
                 "{}@{} is deprecated: {}",
                 package.name, package.version, message
