@@ -3242,8 +3242,8 @@ fn audit_and_audit_fix_report_an_unreadable_lpm_lock_as_a_lockfile_error() {
         assert!(
             json["error"]
                 .as_str()
-                .is_some_and(|error| error.contains("lpm.lock view")),
-            "lpm {args:?} must say which view failed: {json}"
+                .is_some_and(|error| error.contains("retained lpm.lock view")),
+            "lpm {args:?} reads the retained view and must say so: {json}"
         );
     }
 }

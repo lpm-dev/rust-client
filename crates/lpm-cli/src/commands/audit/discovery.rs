@@ -2342,6 +2342,27 @@ mod tests {
     }
 
     #[test]
+    fn discover_packages_reports_an_unreadable_lpm_lock_as_a_lockfile_error_in_the_active_view() {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+        fs::write(
+            project.path().join("lpm.lock"),
+            "this is = not [ a lockfile\n",
+        )
+        .unwrap();
+
+        let Err(error) = discover_packages(project.path()) else {
+            panic!("a garbage lpm.lock must not be discovered");
+        };
+
+        assert_eq!(error.error_code(), "lockfile", "{error}");
+        assert!(
+            error.to_string().contains("active lpm.lock view"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn lpm_discovery_flags_the_packages_install_skips_on_this_platform() {
         let project = tempfile::tempdir().unwrap();
         fs::write(
