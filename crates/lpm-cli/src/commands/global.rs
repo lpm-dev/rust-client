@@ -1425,8 +1425,7 @@ mod tests {
         .unwrap();
 
         let error = load_local_link_package(Some(checkout.path()))
-            .err()
-            .expect("a checkout without bin entries can't be linked");
+            .expect_err("a checkout without bin entries can't be linked");
 
         assert_eq!(error.error_code(), "global");
         assert!(error.to_string().contains("exposes no `bin` entries"));
