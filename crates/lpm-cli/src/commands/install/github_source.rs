@@ -609,6 +609,7 @@ mod security_and_resolution_tests {
 
     #[test]
     fn github_archive_url_reconstructs_direct_codeload_url() {
+        let _env = crate::test_env::ScopedEnv::update([("LPM_GITHUB_CODELOAD_BASE_URL", None)]);
         let url = github_archive_url(&format!(
             "git+https://github.com/rhashimoto/wa-sqlite.git#{COMMIT}"
         ))
