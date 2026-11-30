@@ -40,8 +40,9 @@ async fn conflicting_requests_fail_before_manifest_or_registry_changes() {
             .args(specs)
             .output()
             .unwrap();
-        assert!(
-            !output.status.success(),
+        assert_eq!(
+            output.status.code(),
+            Some(2),
             "{specs:?}: {}",
             String::from_utf8_lossy(&output.stdout)
         );
@@ -64,6 +65,59 @@ async fn conflicting_requests_fail_before_manifest_or_registry_changes() {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn json_conflicting_requests_are_an_argument_conflict_usage_error() {
+    let registry = versions().await;
+    let project = TempProject::empty("{\"name\":\"consumer\",\"version\":\"1.0.0\"}\n");
+    let output = lpm_with_registry(&project, &registry.url())
+        .env("LPM_TYPOSQUAT_GUARD", "0")
+        .args([
+            "--json",
+            "install",
+            "save-fixture@1.0.0",
+            "save-fixture@2.0.0",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "argument_conflict", "{envelope}");
+}
+
+#[tokio::test]
+async fn json_a_source_shaped_version_token_is_an_invalid_value_usage_error() {
+    for token in ["catalog:ui", "file:./local", "magic:bar"] {
+        let registry = versions().await;
+        let manifest = "{\"name\":\"consumer\",\"version\":\"1.0.0\"}\n";
+        let project = TempProject::empty(manifest);
+        let output = lpm_with_registry(&project, &registry.url())
+            .env("LPM_TYPOSQUAT_GUARD", "0")
+            .args(["--json", "install", &format!("save-fixture@{token}")])
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(2), "{token}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], "usage", "{token}: {envelope}");
+        assert_eq!(envelope["kind"], "invalid_value", "{token}: {envelope}");
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("package.json")).unwrap(),
+            manifest
+        );
+        assert!(
+            registry
+                .server()
+                .received_requests()
+                .await
+                .unwrap()
+                .is_empty(),
+            "{token}"
         );
     }
 }

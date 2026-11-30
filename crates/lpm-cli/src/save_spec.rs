@@ -205,13 +205,49 @@ pub struct SaveSpecDecision {
 /// Reject unknown protocols and source specifications that this CLI argument
 /// path cannot preserve. Supported local workspace requests remain explicit.
 pub fn parse_user_save_intent(spec: &str) -> Result<(String, UserSaveIntent), LpmError> {
+    parse_save_intent(spec).map_err(SaveIntentError::into_usage)
+}
+
+/// [`parse_user_save_intent`] for a spec that didn't come from the command
+/// line, such as a dependency a package declares: the caller decides what
+/// an unusable version token is.
+pub(crate) fn parse_save_intent(spec: &str) -> Result<(String, UserSaveIntent), SaveIntentError> {
     let (name, version_token) = split_name_and_version_token(spec);
-    crate::typosquat_guard::validate_package_name(&name)?;
+    crate::typosquat_guard::validate_package_name(&name).map_err(SaveIntentError::Name)?;
     let intent = match version_token {
         None => UserSaveIntent::Bare,
-        Some(token) => classify_version_token(token)?,
+        Some(token) => classify_version_token(token).map_err(SaveIntentError::VersionToken)?,
     };
     Ok((name, intent))
+}
+
+/// Why a package request couldn't be parsed.
+#[derive(Debug)]
+pub(crate) enum SaveIntentError {
+    /// The name isn't a usable package name.
+    Name(LpmError),
+    /// The version token is a catalog reference, a package source, or not a
+    /// version, range or tag.
+    VersionToken(String),
+}
+
+impl SaveIntentError {
+    /// The error for a package request typed on the command line.
+    pub(crate) fn into_usage(self) -> LpmError {
+        self.into_error(|message| LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message,
+        })
+    }
+
+    /// The error with an unusable version token reported as `version_token`
+    /// makes it.
+    pub(crate) fn into_error(self, version_token: impl FnOnce(String) -> LpmError) -> LpmError {
+        match self {
+            Self::Name(error) => error,
+            Self::VersionToken(message) => version_token(message),
+        }
+    }
 }
 
 /// Validate explicit package requests before mutation or registry access.
@@ -225,12 +261,15 @@ pub(crate) fn normalize_explicit_package_specs(specs: &[String]) -> Result<Vec<S
         let (name, intent) = parse_user_save_intent(spec)?;
         if let Some((prior_intent, prior_spec)) = seen.get(&name) {
             if prior_intent != &intent {
-                return Err(LpmError::Registry(format!(
-                    "conflicting package requests for '{}': '{}' and '{}'. Request each package with one specification.",
-                    lpm_common::sanitize_terminal_inline(&name),
-                    lpm_common::sanitize_terminal_inline(prior_spec),
-                    lpm_common::sanitize_terminal_inline(spec),
-                )));
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message: format!(
+                        "conflicting package requests for '{}': '{}' and '{}'. Request each package with one specification.",
+                        lpm_common::sanitize_terminal_inline(&name),
+                        lpm_common::sanitize_terminal_inline(prior_spec),
+                        lpm_common::sanitize_terminal_inline(spec),
+                    ),
+                });
             }
         } else {
             seen.insert(name, (intent, spec.as_str()));
@@ -275,7 +314,7 @@ fn split_name_and_version_token(spec: &str) -> (String, Option<&str>) {
 ///
 /// Source-shaped tokens cannot be tags on this path: accepting one would fetch
 /// the local alias name and could silently replace the requested source.
-fn classify_version_token(token: &str) -> Result<UserSaveIntent, LpmError> {
+fn classify_version_token(token: &str) -> Result<UserSaveIntent, String> {
     // Empty token after `@` (e.g. `zod@`) — treat as bare. This is a
     // degenerate user input but a valid one to recover from.
     if token.is_empty() {
@@ -294,25 +333,23 @@ fn classify_version_token(token: &str) -> Result<UserSaveIntent, LpmError> {
         return Ok(UserSaveIntent::Range(token.to_string()));
     }
     if token.trim().starts_with("catalog:") {
-        return Err(LpmError::Registry(
-            "catalog references are not accepted as package version tokens".into(),
-        ));
+        return Err("catalog references are not accepted as package version tokens".into());
     }
     match Specifier::parse(token) {
         Ok(Specifier::SemverRange(_))
             if !token.contains([':', '/', '\\']) && !matches!(token, "." | "..") => {}
         Ok(_) => {
-            return Err(LpmError::Registry(format!(
+            return Err(format!(
                 "unsupported package source in package version token '{}'",
                 lpm_common::sanitize_terminal_inline(token),
-            )));
+            ));
         }
         Err(error) => {
-            return Err(LpmError::Registry(format!(
+            return Err(format!(
                 "invalid version token '{}': {}",
                 lpm_common::sanitize_terminal_inline(token),
                 lpm_common::sanitize_terminal_inline(&error.to_string()),
-            )));
+            ));
         }
     }
     Ok(UserSaveIntent::DistTag(token.to_string()))
@@ -547,11 +584,21 @@ mod tests {
     // `DistTag("magic:bar")` and the resolver fell back to `latest`,
     // rewriting `package.json` to `"foo": "^1.0.0"` — silent corruption.
     // Now the token is routed through `Specifier::parse`; UnknownProtocol
-    // and WindowsDriveLetterPath both propagate as an `LpmError::Registry`.
+    // and WindowsDriveLetterPath both propagate as a usage error.
 
     #[test]
     fn parse_rejects_unknown_protocol_token() {
         let err = super::parse_user_save_intent("foo@magic:bar").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LpmError::Usage {
+                    kind: lpm_common::UsageKind::InvalidValue,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
         let msg = err.to_string();
         assert!(
             msg.contains("magic:"),
@@ -973,7 +1020,13 @@ mod tests {
             ["@scope/first", "second@1.0.0"]
         );
         let conflict = ["@scope/first@1.0.0", "@scope/first@2.0.0"].map(str::to_owned);
-        assert!(normalize_explicit_package_specs(&conflict).is_err());
+        assert!(matches!(
+            normalize_explicit_package_specs(&conflict),
+            Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::ArgumentConflict,
+                ..
+            })
+        ));
     }
 
     #[test]
