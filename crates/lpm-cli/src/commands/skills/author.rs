@@ -61,7 +61,8 @@ impl ValidationReport {
 /// names one, else of the project.
 pub(crate) fn validate_project(project_dir: &Path) -> Result<ValidationReport, LpmError> {
     let canonical = project_dir.canonicalize().map_err(LpmError::Io)?;
-    let root = crate::commands::publish_common::open_tarball_source_root(&canonical)?;
+    let root = crate::commands::publish_common::open_tarball_source_root(&canonical)
+        .map_err(skills_path_error)?;
     let directory = match lpm_common::read_text_file_capped_nofollow(
         &canonical.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
@@ -455,6 +456,31 @@ mod tests {
             std::fs::write(path, content).unwrap();
         }
         project
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_directory_that_cannot_be_opened_is_a_skills_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let project = project_with_skills(&[("usage.md", valid_skill("usage"))]);
+        std::fs::set_permissions(project.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let readable_anyway = std::fs::read_dir(project.path()).is_ok();
+
+        let result = validate_project(project.path());
+        std::fs::set_permissions(project.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable_anyway {
+            return;
+        }
+
+        let error = result.unwrap_err();
+        assert_eq!(error.error_code(), "skills", "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to open publish source directory"),
+            "{error}"
+        );
     }
 
     #[test]
