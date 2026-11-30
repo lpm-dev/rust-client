@@ -4798,10 +4798,8 @@ pub(super) async fn speculative_download_and_store(
 
     let cancellation = tokio_util::sync::CancellationToken::new();
     let cancellation_guard = cancellation.clone().drop_guard();
-    let (byte_stream, _) = cancellable_tarball_stream(
-        futures::TryStreamExt::map_err(response.bytes_stream(), reqwest::Error::without_url),
-        cancellation,
-    );
+    let (byte_stream, _) =
+        cancellable_tarball_stream(body_stream_without_url(response), cancellation);
     let async_reader = StreamReader::new(Box::pin(byte_stream));
     let download_elapsed_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let download_elapsed_for_reader = Arc::clone(&download_elapsed_ms);
@@ -5786,10 +5784,8 @@ async fn extract_v2_registry_response(
     let cancellation = tokio_util::sync::CancellationToken::new();
     let cancellation_guard = cancellation.clone().drop_guard();
     let cancel_decoder_input = cancellation.clone();
-    let (cancellable_stream, body_interrupted) = cancellable_tarball_stream(
-        futures::TryStreamExt::map_err(response.bytes_stream(), reqwest::Error::without_url),
-        cancellation,
-    );
+    let (cancellable_stream, body_interrupted) =
+        cancellable_tarball_stream(body_stream_without_url(response), cancellation);
     let async_reader = StreamReader::new(Box::pin(cancellable_stream));
     let store_v2 = store_v2.clone();
     let expected_integrity = expected_integrity.map(str::to_owned);
@@ -6187,13 +6183,34 @@ pub(super) async fn fetch_and_store_streaming(
     Ok((computed_sri, timings, final_url, None))
 }
 
+/// `error` from reading a download's body, without the request URL its text
+/// can show: a tarball or archive URL can carry a signed download's token.
+fn without_request_url(error: reqwest::Error) -> reqwest::Error {
+    error.without_url()
+}
+
+/// `response`'s body as a stream whose errors leave the request URL out.
+pub(super) fn body_stream_without_url(
+    response: reqwest::Response,
+) -> impl futures::Stream<Item = Result<tokio_util::bytes::Bytes, reqwest::Error>> {
+    futures::TryStreamExt::map_err(response.bytes_stream(), without_request_url)
+}
+
+/// The next piece of `response`'s body, `None` once it has all arrived. An
+/// error leaves the request URL out.
+pub(super) async fn next_body_chunk(
+    response: &mut reqwest::Response,
+) -> Result<Option<tokio_util::bytes::Bytes>, reqwest::Error> {
+    response.chunk().await.map_err(without_request_url)
+}
+
 /// A dropped connection while a tarball streamed in, which a new request can
 /// get past. The tarball URL stays out: it can carry a signed download's
 /// token.
 pub(super) fn tarball_stream_error(error: reqwest::Error) -> TarballBodyError {
     TarballBodyError::Transport(LpmError::Network(format!(
         "tarball stream failed: {}",
-        error.without_url()
+        without_request_url(error)
     )))
 }
 

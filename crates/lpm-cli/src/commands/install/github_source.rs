@@ -261,12 +261,14 @@ async fn spool_github_archive(
         .filter(|expected| expected.algorithm != HashAlgorithm::Sha512)
         .map(Integrity::hasher);
     let mut compressed_size = 0_u64;
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        TarballBodyError::Transport(LpmError::Network(format!(
-            "failed to read GitHub archive response: {}",
-            error.without_url()
-        )))
-    })? {
+    while let Some(chunk) = super::fetch::next_body_chunk(&mut response)
+        .await
+        .map_err(|error| {
+            TarballBodyError::Transport(LpmError::Network(format!(
+                "failed to read GitHub archive response: {error}"
+            )))
+        })?
+    {
         compressed_size = compressed_size
             .checked_add(chunk.len() as u64)
             .ok_or_else(|| response_size_error("GitHub archive", MAX_GITHUB_ARCHIVE_BYTES))?;
@@ -349,12 +351,12 @@ async fn read_response_body_limited(
         .and_then(|length| usize::try_from(length).ok())
         .unwrap_or(0);
     let mut body = Vec::with_capacity(initial_capacity);
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        LpmError::Network(format!(
-            "failed to read {operation} response: {}",
-            error.without_url()
-        ))
-    })? {
+    while let Some(chunk) = super::fetch::next_body_chunk(response)
+        .await
+        .map_err(|error| {
+            LpmError::Network(format!("failed to read {operation} response: {error}"))
+        })?
+    {
         let next_size = body
             .len()
             .checked_add(chunk.len())
