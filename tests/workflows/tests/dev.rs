@@ -1005,7 +1005,7 @@ fn dev_json_reports_not_found_for_an_unknown_service_filter() {
 }
 
 #[test]
-fn dev_json_auto_install_against_an_unreachable_registry_keeps_the_install_error_code() {
+fn dev_json_auto_install_against_an_unreachable_registry_reports_a_network_error_naming_the_step() {
     let project = TempProject::empty(
         r#"{"name":"dev-auto-install-offline","version":"1.0.0","scripts":{"dev":"node index.js"},"dependencies":{"dev-fixture-dep":"1.0.0"}}"#,
     );
@@ -1025,11 +1025,12 @@ fn dev_json_auto_install_against_an_unreachable_registry_keeps_the_install_error
             )
         });
     assert_eq!(output.status.code(), Some(1), "{envelope}\n{stderr}");
-    assert_eq!(envelope["error_code"], "resolution_failed", "{envelope}");
-    assert_eq!(envelope["error"]["kind"], "fetch_failed", "{envelope}");
+    assert_eq!(envelope["error_code"], "network", "{envelope}");
+    let message = envelope["error"].as_str().expect("message error");
+    assert!(message.contains("dev-fixture-dep"), "{envelope}");
     assert!(
-        stderr.contains("auto-install failed; use --no-install to skip dependency installation"),
-        "a structured install error can't carry the step, so it is warned:\n{stderr}"
+        message.contains("auto-install failed; use --no-install to skip dependency installation"),
+        "{envelope}"
     );
     assert!(!project.file_exists("node_modules/dev-fixture-dep"));
 }

@@ -6,7 +6,7 @@ pub(crate) async fn revalidate_metadata(
     canonical: &CanonicalKey,
 ) -> Result<lpm_registry::PackageMetadata, lpm_common::LpmError> {
     match canonical {
-        CanonicalKey::Root => Err(lpm_common::LpmError::Registry(
+        CanonicalKey::Root => Err(lpm_common::LpmError::Internal(
             "cannot refresh project-root metadata".into(),
         )),
         CanonicalKey::Lpm { owner, name } => {

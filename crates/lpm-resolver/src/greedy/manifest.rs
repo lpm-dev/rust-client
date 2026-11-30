@@ -2275,9 +2275,26 @@ mod tests {
             registry_fetch_error_for(
                 &canonical,
                 "32.8.2",
-                lpm_common::LpmError::Registry("connection reset".into())
+                lpm_common::LpmError::Registry("packument has no versions".into())
             ),
             ResolveError::DependencyFetch { version, .. } if version == "32.8.2"
         ));
+    }
+
+    #[test]
+    fn a_network_failure_on_a_metadata_fetch_stays_a_network_error_naming_the_package() {
+        let canonical = CanonicalKey::from_dep_name("foldrun");
+
+        let ResolveError::Registry { package, failure } = metadata_fetch_error(
+            &canonical,
+            lpm_common::LpmError::Network("connection reset".into()),
+        ) else {
+            panic!("a network failure must not become a dependency fetch failure");
+        };
+
+        let error = failure.into_lpm_error(&package);
+        assert_eq!(error.error_code(), "network", "{error}");
+        assert!(error.to_string().contains("foldrun"), "{error}");
+        assert!(error.to_string().contains("connection reset"), "{error}");
     }
 }

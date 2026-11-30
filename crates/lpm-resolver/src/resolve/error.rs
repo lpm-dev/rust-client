@@ -127,11 +127,12 @@ pub(super) fn extract_conflicts_fallback(report: &str) -> HashSet<String> {
         .collect()
 }
 
-/// A registry refusing a metadata fetch for a reason that isn't the
-/// package's absence: the credential, a rate limit, LPM Firewall, or the
-/// registry's own refusal. It keeps its kind so the user is told to sign in,
-/// wait, review the firewall report, or what the registry said, rather than
-/// to change a version range.
+/// A metadata fetch that failed for a reason that isn't the package's
+/// absence or an answer LPM can't use: the credential, a rate limit, LPM
+/// Firewall, the registry's own refusal, or the network. It keeps its kind
+/// so the user is told to sign in, wait, review the firewall report, check
+/// the connection, or what the registry said, rather than to change a
+/// version range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryFetchFailure {
     Http(Box<lpm_common::RegistryHttpError>),
@@ -140,11 +141,12 @@ pub enum RegistryFetchFailure {
     SessionExpired,
     EnvTokenRejected,
     RateLimited { retry_after_secs: u64 },
+    Network(String),
 }
 
 impl RegistryFetchFailure {
-    /// The failure a registry error is, or None for one that isn't a
-    /// registry's refusal (a network error, an absent package).
+    /// The failure a registry error is, or None for an absent package or an
+    /// answer LPM can't use.
     pub fn from_lpm_error(error: &lpm_common::LpmError) -> Option<Self> {
         use lpm_common::LpmError;
         match error {
@@ -158,6 +160,7 @@ impl RegistryFetchFailure {
             LpmError::RateLimited { retry_after_secs } => Some(Self::RateLimited {
                 retry_after_secs: *retry_after_secs,
             }),
+            LpmError::Network(message) => Some(Self::Network(message.clone())),
             _ => None,
         }
     }
@@ -174,6 +177,7 @@ impl RegistryFetchFailure {
             Self::SessionExpired => LpmError::SessionExpired,
             Self::EnvTokenRejected => LpmError::EnvTokenRejected,
             Self::RateLimited { retry_after_secs } => LpmError::RateLimited { retry_after_secs },
+            Self::Network(message) => LpmError::Network(format!("{package}: {message}")),
         }
     }
 }
@@ -189,6 +193,7 @@ impl std::fmt::Display for RegistryFetchFailure {
             Self::RateLimited { retry_after_secs } => {
                 write!(f, "rate limited; retry after {retry_after_secs}s")
             }
+            Self::Network(message) => write!(f, "network error: {message}"),
         }
     }
 }

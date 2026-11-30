@@ -2249,7 +2249,7 @@ impl Store {
                 candidate_owned = crate::compute_sri_hash_sha1(tarball_data);
                 &candidate_owned
             } else {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::InvalidIntegrity(format!(
                     "unsupported integrity algorithm in virtual-store extract: {expected} — \
                      expected sha512-… (preferred), sha256-…, or sha1-…"
                 )));
