@@ -242,36 +242,98 @@ fn setup_ci_rejects_an_unknown_target_bad_env_name_and_bad_registry_while_parsin
     }
 }
 
-#[test]
-fn setup_ci_registry_rejection_leaves_out_the_rejected_url() {
-    let credential_url =
-        "https://lpm-test-user:lpm-test-secret@example.invalid/?token=lpm-test-token";
-    for argv in [
-        ["lpm", "setup", "ci", "npmrc", "-r", credential_url],
-        ["lpm", "setup", "ci", "npmrc", "--registry", credential_url],
-    ] {
-        let error = Cli::try_parse_from(argv)
-            .err()
-            .unwrap_or_else(|| panic!("`{}` must not parse", argv.join(" ")));
+/// One registry URL with a secret in it per branch of `SetupRegistry::parse`
+/// that rejects it, with the reason that branch gives.
+const SECRET_REGISTRY_URL_REJECTIONS: [(&str, &str); 6] = [
+    (
+        "https://lpm-test-user:lpm-test-secret@example.invalid/?token=lpm-test-token",
+        "must not contain credentials",
+    ),
+    (
+        "https://example.invalid/?token=lpm-test-token",
+        "must not contain a query or fragment",
+    ),
+    (
+        "http://lpm-test-user:lpm-test-secret@example.invalid/",
+        "must use https:// unless its host is loopback",
+    ),
+    (
+        "ftp://lpm-test-user:lpm-test-secret@example.invalid/",
+        "must use https://, or http:// for a loopback host",
+    ),
+    (
+        "https://lpm-test-user:lpm-test-secret@example.invalid:notaport/",
+        "invalid registry URL: invalid port number",
+    ),
+    (
+        " https://lpm-test-user:lpm-test-secret@example.invalid/?token=lpm-test-token",
+        "contains whitespace or control characters",
+    ),
+];
 
-        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
-        assert!(
-            error.get(clap::error::ContextKind::InvalidValue).is_none(),
-            "the rejected URL must not be kept as the error's value"
-        );
-        assert!(matches!(
-            error.get(clap::error::ContextKind::InvalidArg),
-            Some(clap::error::ContextValue::String(argument)) if argument.starts_with("--registry")
-        ));
-        let rendered = error.render().to_string();
-        assert!(
-            rendered.contains("must not contain credentials"),
-            "{rendered}"
-        );
-        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
-            assert!(!rendered.contains(secret), "{rendered}");
+#[test]
+fn setup_ci_registry_rejection_leaves_out_the_rejected_url_on_every_branch() {
+    for (url, reason) in SECRET_REGISTRY_URL_REJECTIONS {
+        for argv in [
+            ["lpm", "setup", "ci", "npmrc", "-r", url],
+            ["lpm", "setup", "ci", "npmrc", "--registry", url],
+        ] {
+            let error = Cli::try_parse_from(argv)
+                .err()
+                .unwrap_or_else(|| panic!("`{}` must not parse", argv.join(" ")));
+
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{url:?}"
+            );
+            assert!(
+                error.get(clap::error::ContextKind::InvalidValue).is_none(),
+                "the rejected URL {url:?} must not be kept as the error's value"
+            );
+            assert!(matches!(
+                error.get(clap::error::ContextKind::InvalidArg),
+                Some(clap::error::ContextValue::String(argument)) if argument.starts_with("--registry")
+            ));
+            let rendered = error.render().to_string();
+            assert!(rendered.contains(reason), "{url:?}: {rendered}");
+            for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+                assert!(!rendered.contains(secret), "{url:?}: {rendered}");
+            }
         }
     }
+}
+
+#[test]
+fn no_argument_shows_its_environment_variable_value_in_help() {
+    use clap::CommandFactory;
+
+    fn hidden_env_values(command: &clap::Command, path: &mut Vec<String>) {
+        path.push(command.get_name().to_owned());
+        for arg in command.get_arguments() {
+            if arg.get_env().is_some() {
+                assert!(
+                    arg.is_hide_env_values_set(),
+                    "`{}` shows the value of its environment variable in help for --{}",
+                    path.join(" "),
+                    arg.get_id()
+                );
+            }
+        }
+        for subcommand in command.get_subcommands() {
+            hidden_env_values(subcommand, path);
+        }
+        path.pop();
+    }
+
+    let command = Cli::command();
+    assert!(
+        command
+            .get_arguments()
+            .any(|arg| arg.get_env().is_some_and(|env| env == "LPM_REGISTRY_URL")),
+        "the walk must see the environment-backed --registry"
+    );
+    hidden_env_values(&command, &mut Vec::new());
 }
 
 #[test]

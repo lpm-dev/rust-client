@@ -1353,6 +1353,37 @@ fn setup_reports_a_bad_registry_url_by_where_it_came_from() {
     assert!(!project.file_exists(".npmrc"));
 }
 
+#[test]
+fn setup_help_names_lpm_registry_url_without_printing_its_value() {
+    let project = TempProject::empty(r#"{"name":"setup","version":"1.0.0"}"#);
+    for command in [["setup", "local"].as_slice(), &["setup", "ci", "npmrc"]] {
+        let output = lpm(&project)
+            .env(
+                "LPM_REGISTRY_URL",
+                "https://lpm-test-user:lpm-test-secret@example.invalid/?token=lpm-test-token",
+            )
+            .args(command)
+            .arg("--help")
+            .output()
+            .expect("run setup --help");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stdout.contains("LPM_REGISTRY_URL"),
+            "help still names the variable: {stdout}"
+        );
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(
+                !stdout.contains(secret) && !stderr.contains(secret),
+                "`lpm {} --help` printed `{secret}`:\nstdout: {stdout}\nstderr: {stderr}",
+                command.join(" ")
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn setup_local_malformed_success_response_retains_recoverable_pending_state() {
     for response in [

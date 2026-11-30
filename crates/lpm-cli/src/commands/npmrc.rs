@@ -76,6 +76,27 @@ impl clap::builder::TypedValueParser for SetupRegistryArg {
 #[derive(Debug)]
 pub(super) struct InvalidSetupRegistry(String);
 
+/// A registry URL an `.npmrc` names, as a refusal shows it. The file may
+/// hold a URL with a password or token in it, which must not reach the
+/// terminal or CI logs, and a rerun with such a URL would be refused too.
+struct StoredRegistryUrl {
+    /// The URL without its userinfo, query and fragment, fit for one line.
+    shown: String,
+    /// Whether `lpm setup` takes the URL as `--registry`, so a refusal may
+    /// suggest a rerun with it.
+    accepted: bool,
+}
+
+impl StoredRegistryUrl {
+    fn new(raw: &str) -> Self {
+        Self {
+            shown: lpm_common::sanitize_terminal_inline(&lpm_http::redact_url_secrets(raw))
+                .into_owned(),
+            accepted: SetupRegistry::parse(raw).is_ok(),
+        }
+    }
+}
+
 /// Whether the global `--registry` was typed on the command line, which
 /// clap prefers over `LPM_REGISTRY_URL`.
 fn registry_flag_on_command_line<I>(args: I) -> bool
@@ -650,15 +671,26 @@ impl SetupNpmrc {
         existing_registry: &str,
         finish: &str,
     ) -> LpmError {
-        let existing_registry = lpm_common::sanitize_terminal_inline(existing_registry);
-        match self.destination {
-            NpmrcDestination::Project => LpmError::ProjectFile(format!(
-                "the {block} belongs to {existing_registry}; rerun with its registry to {finish}"
+        let existing = StoredRegistryUrl::new(existing_registry);
+        let shown = &existing.shown;
+        match (&self.destination, existing.accepted) {
+            (NpmrcDestination::Project, true) => LpmError::ProjectFile(format!(
+                "the {block} belongs to {shown}; rerun with its registry to {finish}"
             )),
-            NpmrcDestination::User { .. } => LpmError::ProjectFile(format!(
-                "npm's user configuration {} holds the {block} for {existing_registry}, and it has room for one generated block. Rerun with `--registry {existing_registry}`, or remove that block first",
-                lpm_common::sanitize_terminal_inline(&self.path.display().to_string())
+            (NpmrcDestination::Project, false) => LpmError::ProjectFile(format!(
+                "the {block} belongs to {shown}, a registry URL `lpm setup` can't write for; remove that block first"
             )),
+            (NpmrcDestination::User { .. }, accepted) => {
+                let remedy = if accepted {
+                    format!("Rerun with `--registry {shown}`, or remove that block first")
+                } else {
+                    "Remove that block first".to_owned()
+                };
+                LpmError::ProjectFile(format!(
+                    "npm's user configuration {} holds the {block} for {shown}, and it has room for one generated block. {remedy}",
+                    lpm_common::sanitize_terminal_inline(&self.path.display().to_string())
+                ))
+            }
         }
     }
 
@@ -860,10 +892,18 @@ fn tracked_npmrc_route(
             })
         }
         Some(routed) => {
-            let routed =
-                lpm_common::sanitize_terminal_inline(&normalize_registry_url(routed)).to_string();
+            let routed = StoredRegistryUrl::new(&normalize_registry_url(routed));
+            let remedy = if routed.accepted {
+                format!(
+                    "Run the command with `--registry {}`, or change that line",
+                    routed.shown
+                )
+            } else {
+                "Change that line".to_owned()
+            };
             Err(LpmError::ProjectFile(format!(
-                "Git tracks the project's .npmrc, and it routes @lpm.dev packages to {routed}, so a token for {} would never be sent. Run the command with `--registry {routed}`, or change that line",
+                "Git tracks the project's .npmrc, and it routes @lpm.dev packages to {}, so a token for {} would never be sent. {remedy}",
+                routed.shown,
                 registry.endpoint(),
             )))
         }
@@ -929,12 +969,20 @@ fn check_user_config(path: &Path, registry: &SetupRegistry) -> Result<(), LpmErr
     if let Some(routed) = scope_route(&settings)
         && normalize_registry_url(routed) != registry.endpoint()
     {
+        let routed = StoredRegistryUrl::new(&normalize_registry_url(routed));
+        let remedy = if routed.accepted {
+            format!(
+                "Remove that line, or run the command with `--registry {}`",
+                routed.shown
+            )
+        } else {
+            "Remove that line".to_owned()
+        };
         return Err(LpmError::ProjectFile(format!(
-            "npm's user configuration {} routes @lpm.dev packages to {}, and the generated block would send them to {} in every project. Remove that line, or run the command with `--registry {}`",
+            "npm's user configuration {} routes @lpm.dev packages to {}, and the generated block would send them to {} in every project. {remedy}",
             shown,
-            lpm_common::sanitize_terminal_inline(&normalize_registry_url(routed)),
+            routed.shown,
             registry.endpoint(),
-            lpm_common::sanitize_terminal_inline(&normalize_registry_url(routed)),
         )));
     }
     Ok(())
@@ -1987,6 +2035,74 @@ mod tests {
                 && message.contains("--registry http://localhost:3000/api/registry"),
             "{message}"
         );
+    }
+
+    const SECRET_ROUTE: &str =
+        "https://lpm-test-user:lpm-test-secret@other.invalid/api/registry/?token=lpm-test-token";
+
+    fn assert_no_url_secret(message: &str) {
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(!message.contains(secret), "{secret} in: {message}");
+        }
+    }
+
+    #[test]
+    fn a_tracked_or_user_route_with_secrets_is_named_without_them_or_a_rerun_with_it() {
+        let route = format!("@lpm.dev:registry={SECRET_ROUTE}\n");
+        let tracked = tracked_npmrc(&route);
+        let user_config_home = tempfile::tempdir().unwrap();
+        std::fs::write(user_config_home.path().join(".npmrc"), &route).unwrap();
+        let routed_tracked = tracked_npmrc(ROUTED);
+
+        for message in [
+            refusal(tracked.path()),
+            refusal_with(
+                routed_tracked.path(),
+                &user_config_at(
+                    Some(&user_config_home.path().join(".npmrc")),
+                    Some(user_config_home.path()),
+                ),
+            ),
+        ] {
+            assert_no_url_secret(&message);
+            assert!(
+                message.contains("routes @lpm.dev packages to https://other.invalid/api/registry/"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("--registry"),
+                "a rerun with a URL setup refuses can't help: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_generated_block_for_a_registry_with_secrets_is_named_without_them_or_a_rerun_with_it() {
+        let project = tracked_npmrc(ROUTED);
+        let home = tempfile::tempdir().unwrap();
+        let user = destination_in_home(project.path(), home.path()).unwrap();
+        let untracked = tempfile::tempdir().unwrap();
+        let local = destination_in_home(untracked.path(), home.path()).unwrap();
+        assert!(user.is_user_config() && !local.is_user_config());
+
+        for target in [user, local] {
+            let message = target
+                .foreign_registry_error(
+                    "setup-local token",
+                    &normalize_registry_url(SECRET_ROUTE),
+                    "finish replacement safely",
+                )
+                .to_string();
+
+            assert_no_url_secret(&message);
+            assert!(
+                message.contains("https://other.invalid/api/registry/")
+                    && message.to_lowercase().contains("remove that block first")
+                    && !message.contains("--registry")
+                    && !message.contains("rerun with its registry"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
