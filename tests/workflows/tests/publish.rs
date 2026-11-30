@@ -5854,6 +5854,118 @@ async fn mount_npm_publish_answer(mock: &MockRegistry, package: &str, answer: Re
         .await;
 }
 
+/// Answers a look at `package@1.0.0`'s document, asked with the token the
+/// publish used, with `answer`, expecting `looks` of them.
+async fn mount_npm_version_document(
+    mock: &MockRegistry,
+    package: &str,
+    answer: ResponseTemplate,
+    looks: u64,
+) {
+    Mock::given(method("GET"))
+        .and(path(format!("/{package}/1.0.0")))
+        .and(header(
+            "authorization",
+            format!("Bearer {CUSTOM_REGISTRY_TOKEN}").as_str(),
+        ))
+        .respond_with(answer)
+        .expect(looks)
+        .mount(mock.server())
+        .await;
+}
+
+fn npm_version_document(package: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .set_body_json(serde_json::json!({ "name": package, "version": "1.0.0" }))
+}
+
+#[tokio::test]
+async fn publish_npm_reports_a_duplicate_refusal_as_version_exists_only_when_the_registry_has_the_version()
+ {
+    let package = "npm-duplicate-check";
+    let npm_duplicate = "You cannot publish over the previously published versions: 1.0.0.";
+    let github_duplicate = "Cannot publish over existing version";
+    let error = |status: u16, text: &str| {
+        ResponseTemplate::new(status).set_body_json(serde_json::json!({ "error": text }))
+    };
+    let cases = [
+        (
+            "npm, version present",
+            error(403, npm_duplicate),
+            npm_version_document(package),
+            "version_exists",
+            npm_duplicate,
+        ),
+        (
+            "npm, version unpublished",
+            error(403, npm_duplicate),
+            ResponseTemplate::new(404),
+            "forbidden",
+            "can't be reused",
+        ),
+        (
+            "GitHub Packages, version present",
+            error(409, github_duplicate),
+            npm_version_document(package),
+            "version_exists",
+            github_duplicate,
+        ),
+        (
+            "Verdaccio, version present",
+            error(409, "this package is already present"),
+            npm_version_document(package),
+            "version_exists",
+            "this package is already present",
+        ),
+        (
+            "a policy naming an older version",
+            error(
+                403,
+                "previously published version 2.0.0 is higher than the new version 1.0.0",
+            ),
+            ResponseTemplate::new(404),
+            "forbidden",
+            "2.0.0 is higher",
+        ),
+        (
+            "a duplicate in message",
+            ResponseTemplate::new(409)
+                .set_body_json(serde_json::json!({ "message": "version 1.0.0 already exists" })),
+            npm_version_document(package),
+            "version_exists",
+            "version 1.0.0 already exists",
+        ),
+        (
+            "the look failing",
+            error(409, github_duplicate),
+            ResponseTemplate::new(500),
+            "publish",
+            "couldn't check whether npm-duplicate-check@1.0.0",
+        ),
+    ];
+    for (case, refusal, version_document, code, text) in cases {
+        let mock = MockRegistry::start().await;
+        mount_npm_publish_answer(&mock, package, refusal).await;
+        mount_npm_version_document(&mock, package, version_document, 1).await;
+        let project = custom_npm_registry_project(&mock, package);
+
+        let output = lpm(&project)
+            .args(["--json", "publish", "--npm", "--yes"])
+            .output()
+            .expect("run lpm publish --npm");
+
+        let envelope = parse_json_output(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{case}: {envelope:#}");
+        let result = &envelope["results"][0];
+        assert_eq!(result["error_code"], code, "{case}: {envelope:#}");
+        let message = result["error"].as_str().unwrap_or_default();
+        assert!(message.contains(text), "{case}: {envelope:#}");
+        if code == "forbidden" && case != "npm, version unpublished" {
+            assert!(!message.contains("can't be reused"), "{case}: {envelope:#}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn publish_npm_reports_each_refusal_under_the_code_its_status_means() {
     let package = "npm-refusal-codes";
@@ -5885,6 +5997,8 @@ async fn publish_npm_reports_each_refusal_under_the_code_its_status_means() {
                 .set_body_json(serde_json::json!({ "error": error })),
         )
         .await;
+        let looks = u64::from(code == "version_exists");
+        mount_npm_version_document(&mock, package, npm_version_document(package), looks).await;
         let project = custom_npm_registry_project(&mock, package);
 
         let output = lpm(&project)

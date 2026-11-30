@@ -127,6 +127,21 @@ pub(crate) fn scanned_text(raw: &str) -> Cow<'_, str> {
     }
 }
 
+/// Why a server refused a request, in its own words: the first of the
+/// answer's `error`, `message`, `detail`, `reason` and `title` that holds
+/// text, or the answer itself when it isn't JSON. What a refusal is read
+/// as and what a message shows of it both come from here, so they can't
+/// disagree.
+pub(crate) fn refusal_reason<'a>(
+    answer: Option<&'a serde_json::Value>,
+    body: &'a [u8],
+) -> Cow<'a, str> {
+    match answer {
+        Some(answer) => Cow::Borrowed(lpm_registry::registry_error_message(answer).unwrap_or("")),
+        None => String::from_utf8_lossy(lpm_common::strip_utf8_bom_bytes(body)),
+    }
+}
+
 /// `value`, a successful answer LPM shows as data, with the request's
 /// credentials (`secrets`) taken out of every string and key in it, in any
 /// spelling [`KnownSecrets`] reads.

@@ -181,12 +181,18 @@ fn say_after_proof(advice: &str, json_output: bool) {
     }
 }
 
-/// npm's refusal to publish the proof, under the code its status means,
-/// with the reason to try again tomorrow that npm doesn't say.
+/// npm's refusal to publish the proof, under the code its status means.
+/// A refusal npm's wait after an unpublish may explain gets the reason to
+/// try again tomorrow, which npm doesn't say.
 fn proof_publish_refused(package_name: &str, refusal: &publish_npm::NpmPublishRefusal) -> LpmError {
     let reason = refusal.message().trim_end_matches('.');
+    let wait = if refusal.may_be_npm_republish_wait() {
+        " npm refuses to publish a package again for 24 hours after it was unpublished; if that's the reason, try again tomorrow."
+    } else {
+        ""
+    };
     refusal.error_with_message(format!(
-        "could not publish {package_name} to npm: {reason}. npm refuses to publish a package again for 24 hours after it was unpublished; if that's the reason, try again tomorrow."
+        "could not publish {package_name} to npm: {reason}.{wait}"
     ))
 }
 
@@ -1048,7 +1054,7 @@ mod tests {
             }
             proof_publish_refused(
                 "@me/lpm-verify",
-                &publish_npm::NpmPublishRefusal::for_test(429, &map, serde_json::json!({})),
+                &publish_npm::NpmPublishRefusal::for_test(429, &map, serde_json::json!({}), None),
             )
         };
 
@@ -1057,7 +1063,7 @@ mod tests {
         let message = without_wait.to_string();
         assert!(
             message.contains(
-                "could not publish @me/lpm-verify to npm: npm rate limit exceeded. Wait and try again. npm refuses"
+                "could not publish @me/lpm-verify to npm: npm rate limit exceeded. Wait and try again."
             ),
             "{message}"
         );
@@ -1067,6 +1073,37 @@ mod tests {
                 retry_after_secs: 30
             }
         ));
+    }
+
+    #[test]
+    fn a_refused_proof_says_to_try_again_tomorrow_only_when_npm_s_republish_wait_may_be_why() {
+        let refused = |status: u16, error: &str, looked| {
+            proof_publish_refused(
+                "@me/lpm-verify",
+                &publish_npm::NpmPublishRefusal::for_test(
+                    status,
+                    &reqwest::header::HeaderMap::new(),
+                    serde_json::json!({ "error": error }),
+                    looked,
+                ),
+            )
+            .to_string()
+        };
+        let used_up = "You cannot publish over the previously published versions: 1.0.0.";
+        let absent = Ok(publish_npm::NpmPublishVersionPreflight::Available);
+        let present = Ok(publish_npm::NpmPublishVersionPreflight::AlreadyPublished);
+
+        let forbidden = refused(403, "You do not have permission to publish", None);
+        assert!(forbidden.contains("try again tomorrow"), "{forbidden}");
+        for message in [
+            refused(403, used_up, Some(&absent)),
+            refused(403, used_up, Some(&present)),
+            refused(429, "", None),
+            refused(401, "", None),
+            refused(503, "unavailable", None),
+        ] {
+            assert!(!message.contains("tomorrow"), "{message}");
+        }
     }
 
     #[test]

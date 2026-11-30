@@ -298,6 +298,9 @@ pub struct NpmPublishResult {
 pub struct NpmPublishRefusal {
     kind: NpmRefusalKind,
     message: String,
+    /// The registry said the version was published before, and it no
+    /// longer has it: the number can never be published again.
+    version_used_up: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,24 +327,31 @@ impl NpmPublishRefusal {
         &self.message
     }
 
-    /// The refusal a registry's `status`, `headers` and `body` make.
+    /// The refusal a registry's `status`, `headers` and `body` make, with
+    /// `looked` what a look at the version's document found, if LPM looked.
     #[cfg(test)]
     pub(crate) fn for_test(
         status: u16,
         headers: &reqwest::header::HeaderMap,
         body: serde_json::Value,
+        looked: Option<&Result<NpmPublishVersionPreflight, LpmError>>,
     ) -> Self {
-        handle_npm_response_body(
+        npm_refusal(
             reqwest::StatusCode::from_u16(status).expect("a valid status"),
             headers,
-            body,
+            &crate::outbound_http::refusal_reason(Some(&body), &[]),
             &[],
             "plain-pkg",
             "1.0.0",
-            std::time::Instant::now(),
+            looked,
         )
-        .refusal
-        .expect("a non-success status is a refusal")
+    }
+
+    /// Whether npm's rule that a package it unpublished can't be published
+    /// again for 24 hours may be why it refused: a 403 that isn't about a
+    /// version number npm has used up.
+    pub(crate) fn may_be_npm_republish_wait(&self) -> bool {
+        self.kind == NpmRefusalKind::Forbidden && !self.version_used_up
     }
 
     /// The refusal as the error a publish reports, under the code its
@@ -1208,11 +1218,22 @@ async fn publish_to_npm_impl(
 
     let status = response.status();
     let headers = response.headers().clone();
+    let version_check = PublishedVersionCheck {
+        client,
+        token,
+        registry_url,
+        npm_name,
+        version,
+    };
 
     // OTP required? (A4)
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        let body = response_json_or_empty(response).await?;
-        if let Some(challenge) = web_auth::parse_web_auth_challenge_from_body(&body, registry_url) {
+        let body = read_npm_answer_body(response).await?;
+        let answer = npm_answer_json(&body);
+        let challenge = answer
+            .as_ref()
+            .and_then(|answer| web_auth::parse_web_auth_challenge_from_body(answer, registry_url));
+        if let Some(challenge) = challenge {
             if !can_handle_interactive_challenge(json_output, yes, runtime) {
                 return Err(LpmError::BrowserApprovalUnavailable {
                     action: format!("npm publish of {npm_name}@{version}"),
@@ -1242,7 +1263,7 @@ async fn publish_to_npm_impl(
                     })?;
 
             let secrets = [token, otp_code.as_deref().unwrap_or(""), otp.as_str()];
-            return handle_npm_response(retry_response, &secrets, npm_name, version, start).await;
+            return handle_npm_response(retry_response, &secrets, &version_check, start).await;
         }
 
         if is_otp_required(status, &headers) {
@@ -1271,17 +1292,24 @@ async fn publish_to_npm_impl(
                     })?;
 
             let secrets = [token, otp_code.as_deref().unwrap_or(""), otp.as_str()];
-            return handle_npm_response(retry_response, &secrets, npm_name, version, start).await;
+            return handle_npm_response(retry_response, &secrets, &version_check, start).await;
         }
 
         let secrets = [token, otp_code.as_deref().unwrap_or("")];
-        return Ok(handle_npm_response_body(
-            status, &headers, body, &secrets, npm_name, version, start,
-        ));
+        return Ok(handle_npm_answer(
+            status,
+            &headers,
+            &body,
+            answer.as_ref(),
+            &secrets,
+            &version_check,
+            start,
+        )
+        .await);
     }
 
     let secrets = [token, otp_code.as_deref().unwrap_or("")];
-    handle_npm_response(response, &secrets, npm_name, version, start).await
+    handle_npm_response(response, &secrets, &version_check, start).await
 }
 
 fn build_npm_publish_request_client(
@@ -1344,148 +1372,250 @@ async fn execute_npm_publish_request(
     .await
 }
 
+/// What LPM needs to look for the version a publish was refused for: the
+/// registry, the publish's own credential, and the client the publish went
+/// through.
+struct PublishedVersionCheck<'a> {
+    client: &'a reqwest::Client,
+    token: &'a str,
+    registry_url: &'a str,
+    npm_name: &'a str,
+    version: &'a str,
+}
+
+impl PublishedVersionCheck<'_> {
+    /// Whether the registry has the version, from the version's own
+    /// document, as an explicit-tag preflight reads it.
+    async fn look(&self) -> Result<NpmPublishVersionPreflight, LpmError> {
+        preflight_npm_publish_version_with_client(
+            self.client,
+            self.token,
+            self.npm_name,
+            self.version,
+            true,
+            self.registry_url,
+        )
+        .await
+    }
+}
+
 /// Handle npm publish response, mapping HTTP status codes to clear errors.
 async fn handle_npm_response(
     response: reqwest::Response,
     secrets: &[&str],
-    npm_name: &str,
-    version: &str,
+    version_check: &PublishedVersionCheck<'_>,
     start: std::time::Instant,
 ) -> Result<NpmPublishResult, LpmError> {
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response_json_or_empty(response).await?;
+    let body = read_npm_answer_body(response).await?;
+    let answer = npm_answer_json(&body);
 
-    Ok(handle_npm_response_body(
-        status, &headers, body, secrets, npm_name, version, start,
-    ))
+    Ok(handle_npm_answer(
+        status,
+        &headers,
+        &body,
+        answer.as_ref(),
+        secrets,
+        version_check,
+        start,
+    )
+    .await)
 }
 
-fn handle_npm_response_body(
+/// The result a registry's answer makes. A 403 or 409 that reads as a
+/// duplicate version is settled by looking for the version, since wording
+/// can't tell a version the registry has from one it had and removed, nor
+/// catch a registry that doesn't name the version.
+async fn handle_npm_answer(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
-    body: serde_json::Value,
+    body: &[u8],
+    answer: Option<&serde_json::Value>,
     secrets: &[&str],
-    npm_name: &str,
-    version: &str,
+    version_check: &PublishedVersionCheck<'_>,
     start: std::time::Instant,
 ) -> NpmPublishResult {
-    let duration = start.elapsed();
     if status.is_success() {
         return NpmPublishResult {
             refusal: None,
-            duration,
+            duration: start.elapsed(),
         };
     }
+    let reason = crate::outbound_http::refusal_reason(answer, body);
+    let looked = if refusal_reads_as_duplicate(status, answer, &reason) {
+        Some(version_check.look().await)
+    } else {
+        None
+    };
+    NpmPublishResult {
+        refusal: Some(npm_refusal(
+            status,
+            headers,
+            &reason,
+            secrets,
+            version_check.npm_name,
+            version_check.version,
+            looked.as_ref(),
+        )),
+        duration: start.elapsed(),
+    }
+}
 
-    let raw_error = body.get("error").and_then(|e| e.as_str()).unwrap_or("");
-    let names_this_version = matches!(status.as_u16(), 403 | 409)
-        && refusal_says_version_is_published(&body, raw_error, version);
-    let error_msg = crate::outbound_http::server_text(raw_error, secrets);
-    let version_exists = || format!("version {version} already exists on npm for {npm_name}");
-    let (kind, message) = match status.as_u16() {
-        401 => (
+/// The refusal a registry's `status` and its `reason` for it make, with
+/// `looked` what a look for the version found, when the refusal read as a
+/// duplicate and LPM looked.
+fn npm_refusal(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    reason: &str,
+    secrets: &[&str],
+    npm_name: &str,
+    version: &str,
+    looked: Option<&Result<NpmPublishVersionPreflight, LpmError>>,
+) -> NpmPublishRefusal {
+    let said = crate::outbound_http::server_text(reason, secrets);
+    let refused = |kind, message| NpmPublishRefusal {
+        kind,
+        message,
+        version_used_up: false,
+    };
+    let status_refusal = |kind: NpmRefusalKind| match kind {
+        NpmRefusalKind::Forbidden => format!(
+            "token may lack publish permission. Create a granular token at npmjs.com/settings/tokens.\n  npm says: {said}"
+        ),
+        _ => format!("publish failed (HTTP {status}): {said}"),
+    };
+    let conflict_kind = || match status.as_u16() {
+        403 => NpmRefusalKind::Forbidden,
+        _ => NpmRefusalKind::Refused,
+    };
+    match status.as_u16() {
+        401 => refused(
             NpmRefusalKind::AuthRequired,
             "check token permissions. Run `lpm login --npm`".to_string(),
         ),
-        404 => (
+        404 => refused(
             NpmRefusalKind::NotFound,
             "this usually means the auth token is missing or invalid. Run `lpm login --npm`"
                 .to_string(),
         ),
-        402 => (
+        402 => refused(
             NpmRefusalKind::Refused,
             "npm requires a paid plan for private packages. Publish with `access: \"public\"` or upgrade your npm plan.".to_string(),
         ),
-        403 | 409 if names_this_version => (NpmRefusalKind::VersionExists, version_exists()),
-        403 => (
-            NpmRefusalKind::Forbidden,
-            format!(
-                "token may lack publish permission. Create a granular token at npmjs.com/settings/tokens.\n  npm says: {error_msg}"
+        403 | 409 => match looked {
+            Some(Ok(NpmPublishVersionPreflight::AlreadyPublished)) => refused(
+                NpmRefusalKind::VersionExists,
+                format!("version {version} already exists on npm for {npm_name}. npm says: {said}"),
             ),
-        ),
-        409 => (
-            NpmRefusalKind::Refused,
-            format!("publish failed (HTTP {status}): {error_msg}"),
-        ),
-        429 => (
+            Some(Ok(NpmPublishVersionPreflight::Available))
+                if says_published_before(reason, version) =>
+            {
+                NpmPublishRefusal {
+                    kind: conflict_kind(),
+                    message: format!(
+                        "{npm_name}@{version} was published before, and a version number can't be reused, even after it's unpublished. Publish a new version. npm says: {said}"
+                    ),
+                    version_used_up: true,
+                }
+            }
+            Some(Err(error)) => {
+                let kind = conflict_kind();
+                refused(
+                    kind,
+                    format!(
+                        "{}. LPM couldn't check whether {npm_name}@{version} is already published: {error}",
+                        status_refusal(kind)
+                    ),
+                )
+            }
+            Some(Ok(NpmPublishVersionPreflight::Available)) | None => {
+                let kind = conflict_kind();
+                refused(kind, status_refusal(kind))
+            }
+        },
+        429 => refused(
             NpmRefusalKind::RateLimited {
                 retry_after_secs: crate::outbound_http::retry_after_secs(headers),
             },
             "npm rate limit exceeded. Wait and try again.".to_string(),
         ),
-        400 => (NpmRefusalKind::Refused, format!("bad request: {error_msg}")),
-        500..=599 => (
+        400 => refused(NpmRefusalKind::Refused, format!("bad request: {said}")),
+        500..=599 => refused(
             NpmRefusalKind::RegistryFailed,
-            format!("publish failed (HTTP {status}): {error_msg}"),
+            format!("publish failed (HTTP {status}): {said}"),
         ),
-        _ => (
+        _ => refused(
             NpmRefusalKind::Refused,
-            format!("publish failed (HTTP {status}): {error_msg}"),
+            format!("publish failed (HTTP {status}): {said}"),
         ),
-    };
-
-    NpmPublishResult {
-        refusal: Some(NpmPublishRefusal { kind, message }),
-        duration,
     }
 }
 
-/// Whether npm's refusal says that `version` itself is already published:
-/// npm's `EPUBLISHCONFLICT` code, or its words for a duplicate together
-/// with the version. A refusal that says less, such as a provenance policy
-/// ("new versions of this package must be published with provenance") or a
-/// write conflict, isn't one, since an idempotent release skips a version
-/// that is.
-fn refusal_says_version_is_published(body: &serde_json::Value, error: &str, version: &str) -> bool {
-    const DUPLICATE_PHRASES: [&str; 4] = [
+/// Whether a 403 or 409 reads as a refusal of a version that's already
+/// published: npm's `EPUBLISHCONFLICT` code, or the words npm, GitHub
+/// Packages, GitLab and Verdaccio use for a duplicate, with or without the
+/// version. Reading so only makes LPM look; the look decides.
+fn refusal_reads_as_duplicate(
+    status: reqwest::StatusCode,
+    answer: Option<&serde_json::Value>,
+    reason: &str,
+) -> bool {
+    const DUPLICATE_PHRASES: [&str; 5] = [
         "previously published",
         "cannot publish over",
         "already exists",
         "already published",
+        "already present",
     ];
-    if body
-        .get("code")
+    if !matches!(status.as_u16(), 403 | 409) {
+        return false;
+    }
+    if answer
+        .and_then(|answer| answer.get("code"))
         .and_then(serde_json::Value::as_str)
         .is_some_and(|code| code.eq_ignore_ascii_case("EPUBLISHCONFLICT"))
     {
         return true;
     }
-    let error = error.to_ascii_lowercase();
+    let reason = crate::outbound_http::scanned_text(reason).to_ascii_lowercase();
     DUPLICATE_PHRASES
         .iter()
-        .any(|phrase| error.contains(phrase))
-        && names_version(&error, &version.to_ascii_lowercase())
+        .any(|phrase| reason.contains(phrase))
 }
 
-/// Whether `text` names `version` whole, not as part of another version
-/// such as `11.0.0` or `1.0.0-beta.1`. A sentence's closing `.` may follow.
-fn names_version(text: &str, version: &str) -> bool {
-    let continues_version =
-        |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+' | '_');
-    text.match_indices(version).any(|(start, _)| {
-        let before = text[..start].chars().next_back();
-        let mut after = text[start + version.len()..].chars();
-        let starts_whole = before.is_none_or(|ch| !continues_version(ch));
-        let ends_whole = match after.next() {
-            None => true,
-            Some('.') => after.next().is_none_or(|ch| !continues_version(ch)),
-            Some(ch) => !continues_version(ch),
-        };
-        starts_whole && ends_whole
-    })
+/// Whether `reason` says `version` itself was published before: one of the
+/// versions right after "previously published", as in npm's "You cannot
+/// publish over the previously published versions: 1.0.0." and not in
+/// "previously published version 2.0.0 is higher than the new version
+/// 1.0.0".
+fn says_published_before(reason: &str, version: &str) -> bool {
+    let reason = crate::outbound_http::scanned_text(reason).to_ascii_lowercase();
+    let version = version.to_ascii_lowercase();
+    reason
+        .match_indices("previously published")
+        .any(|(start, phrase)| {
+            reason[start + phrase.len()..]
+                .split(|ch: char| ch.is_whitespace() || ch == ',')
+                .filter(|word| !word.is_empty())
+                .map(|word| word.trim_matches(|ch: char| "\"'`.,:;()[]".contains(ch)))
+                .skip_while(|word| matches!(*word, "" | "version" | "versions"))
+                .take_while(|word| lpm_semver::Version::parse(word).is_ok())
+                .any(|word| word == version)
+        })
 }
 
-async fn response_json_or_empty(
-    response: reqwest::Response,
-) -> Result<serde_json::Value, LpmError> {
-    let body = lpm_http::read_body_capped(response, NPM_PUBLISH_RESPONSE_MAX_BYTES)
+/// A publish answer's body, read up to its cap.
+async fn read_npm_answer_body(response: reqwest::Response) -> Result<Vec<u8>, LpmError> {
+    lpm_http::read_body_capped(response, NPM_PUBLISH_RESPONSE_MAX_BYTES)
         .await
-        .map_err(|error| crate::outbound_http::body_error("npm publish response ", &error))?;
-    Ok(
-        serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(&body))
-            .unwrap_or_else(|_| serde_json::json!({})),
-    )
+        .map_err(|error| crate::outbound_http::body_error("npm publish response ", &error))
+}
+
+/// A publish answer's body as JSON, or None when it isn't.
+fn npm_answer_json(body: &[u8]) -> Option<serde_json::Value> {
+    serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(body)).ok()
 }
 
 fn can_handle_interactive_challenge(
@@ -2452,16 +2582,15 @@ mod tests {
             "expected redaction marker: {error}"
         );
 
-        let direct = handle_npm_response_body(
+        let direct_refusal = npm_refusal(
             reqwest::StatusCode::BAD_REQUEST,
             &reqwest::header::HeaderMap::new(),
-            serde_json::json!({ "error": "invalid otp 123456 for npm-publish-secret-token" }),
+            "invalid otp 123456 for npm-publish-secret-token",
             &[token_secret, "123456"],
             "plain-pkg",
             "1.0.0",
-            std::time::Instant::now(),
+            None,
         );
-        let direct_refusal = direct.refusal.expect("400 must carry error text");
         let direct_err = direct_refusal.message();
         assert!(!direct_err.contains("123456"), "OTP leaked: {direct_err}");
         assert!(
@@ -2472,73 +2601,58 @@ mod tests {
 
     #[test]
     fn npm_publish_refusals_report_the_code_their_status_means() {
-        let refusal = |status: u16, error: &str| {
+        let found = Ok(NpmPublishVersionPreflight::AlreadyPublished);
+        let refusal = |status: u16, error: &str, looked| {
             let mut headers = reqwest::header::HeaderMap::new();
             headers.insert(reqwest::header::RETRY_AFTER, "30".parse().unwrap());
-            handle_npm_response_body(
+            npm_refusal(
                 reqwest::StatusCode::from_u16(status).unwrap(),
                 &headers,
-                serde_json::json!({ "error": error }),
+                error,
                 &[],
                 "plain-pkg",
                 "1.0.0",
-                std::time::Instant::now(),
+                looked,
             )
-            .refusal
-            .expect("a non-success status is a refusal")
             .to_error()
         };
+        let duplicate = "You cannot publish over the previously published versions: 1.0.0.";
 
         let cases = [
-            (401, "", "auth_required"),
-            (403, "You do not have permission", "forbidden"),
-            (
-                403,
-                "You cannot publish over the previously published versions: 1.0.0.",
-                "version_exists",
-            ),
-            (404, "", "not_found"),
-            (409, "", "publish"),
-            (429, "", "rate_limited"),
-            (400, "invalid package", "publish"),
-            (402, "", "publish"),
-            (503, "unavailable", "registry"),
+            (401, "", None, "auth_required"),
+            (403, "You do not have permission", None, "forbidden"),
+            (403, duplicate, Some(&found), "version_exists"),
+            (404, "", None, "not_found"),
+            (409, "", None, "publish"),
+            (429, "", None, "rate_limited"),
+            (400, "invalid package", None, "publish"),
+            (402, "", None, "publish"),
+            (503, "unavailable", None, "registry"),
         ];
-        for (status, error, code) in cases {
-            let refused = refusal(status, error);
+        for (status, error, looked, code) in cases {
+            let refused = refusal(status, error, looked);
             assert_eq!(refused.error_code(), code, "{status}: {refused}");
         }
         assert!(matches!(
-            refusal(429, ""),
+            refusal(429, "", None),
             LpmError::RateLimited {
                 retry_after_secs: 30
             }
         ));
         assert_eq!(
-            refusal(
-                403,
-                "You cannot publish over the previously published versions: 1.0.0."
-            )
-            .to_string(),
-            "version 1.0.0 already exists on npm for plain-pkg"
+            refusal(403, duplicate, Some(&found)).to_string(),
+            format!("version 1.0.0 already exists on npm for plain-pkg. npm says: {duplicate}")
         );
     }
 
     #[test]
-    fn npm_publish_refusal_is_version_exists_only_when_npm_says_this_version_is_a_duplicate() {
-        let refusal = |status: u16, body: serde_json::Value| {
-            handle_npm_response_body(
+    fn only_a_403_or_409_with_duplicate_wording_or_npm_s_conflict_code_reads_as_a_duplicate() {
+        let reads = |status: u16, body: serde_json::Value| {
+            refusal_reads_as_duplicate(
                 reqwest::StatusCode::from_u16(status).unwrap(),
-                &reqwest::header::HeaderMap::new(),
-                body,
-                &[],
-                "plain-pkg",
-                "1.0.0",
-                std::time::Instant::now(),
+                Some(&body),
+                &crate::outbound_http::refusal_reason(Some(&body), &[]),
             )
-            .refusal
-            .expect("a non-success status is a refusal")
-            .to_error()
         };
         let said = |error: &str| serde_json::json!({ "error": error });
 
@@ -2546,78 +2660,298 @@ mod tests {
             (
                 403,
                 said("new versions of this package must be published with provenance"),
-                "forbidden",
+                false,
             ),
             (
                 403,
                 said("Package already exists under another owner"),
-                "forbidden",
+                true,
             ),
             (
                 403,
                 said("You cannot publish over the previously published versions: 11.0.0."),
-                "forbidden",
+                true,
             ),
+            (403, said("VERSION 1.0.0 IS ALREADY PUBLISHED"), true),
+            (409, said("Document update conflict."), false),
+            (409, said("this package is already present"), true),
             (
-                403,
-                said("You cannot publish over the previously published versions: 1.0.0-beta.1."),
-                "forbidden",
+                409,
+                serde_json::json!({ "message": "Cannot publish over existing version" }),
+                true,
             ),
-            (
-                403,
-                said("Cannot publish over previously published version \"1.0.0\"."),
-                "version_exists",
-            ),
-            (
-                403,
-                said("VERSION 1.0.0 IS ALREADY PUBLISHED"),
-                "version_exists",
-            ),
-            (409, said("Document update conflict."), "publish"),
-            (409, said("this package is already present"), "publish"),
-            (409, said("version 1.0.0 already exists"), "version_exists"),
             (
                 409,
                 serde_json::json!({ "code": "EPUBLISHCONFLICT", "error": "conflict" }),
-                "version_exists",
+                true,
             ),
             (
                 400,
                 said("You cannot publish over the previously published versions: 1.0.0."),
-                "publish",
+                false,
             ),
         ];
-        for (status, body, code) in cases {
-            let refused = refusal(status, body.clone());
-            assert_eq!(refused.error_code(), code, "{status} {body}: {refused}");
+        for (status, body, duplicate) in cases {
+            assert_eq!(reads(status, body.clone()), duplicate, "{status} {body}");
         }
+    }
 
-        let conflict = refusal(409, said("Document update conflict.")).to_string();
-        assert!(conflict.contains("Document update conflict."), "{conflict}");
-        let policy = refusal(
-            403,
-            said("new versions of this package must be published with provenance"),
-        )
-        .to_string();
+    #[test]
+    fn a_refusal_says_a_version_was_published_before_only_when_it_lists_that_version() {
+        let cases = [
+            (
+                "You cannot publish over the previously published versions: 1.0.0.",
+                true,
+            ),
+            (
+                "Cannot publish over previously published version \"1.0.0\".",
+                true,
+            ),
+            (
+                "You cannot publish over the previously published versions: 0.9.0, 1.0.0.",
+                true,
+            ),
+            (
+                "You cannot publish over the previously published versions: 11.0.0.",
+                false,
+            ),
+            (
+                "You cannot publish over the previously published versions: 1.0.0-beta.1.",
+                false,
+            ),
+            (
+                "previously published version 2.0.0 is higher than the new version 1.0.0",
+                false,
+            ),
+            ("VERSION 1.0.0 IS ALREADY PUBLISHED", false),
+        ];
+        for (reason, said) in cases {
+            assert_eq!(says_published_before(reason, "1.0.0"), said, "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_lpm_did_not_look_into_keeps_the_registry_s_own_text() {
+        let refused = |status: u16, reason: &str| {
+            npm_refusal(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                &reqwest::header::HeaderMap::new(),
+                reason,
+                &[],
+                "plain-pkg",
+                "1.0.0",
+                None,
+            )
+            .to_error()
+        };
+
+        let conflict = refused(409, "Document update conflict.");
+        assert_eq!(conflict.error_code(), "publish", "{conflict}");
         assert!(
-            policy.contains("must be published with provenance"),
+            conflict.to_string().contains("Document update conflict."),
+            "{conflict}"
+        );
+        let policy = refused(
+            403,
+            "new versions of this package must be published with provenance",
+        );
+        assert_eq!(policy.error_code(), "forbidden", "{policy}");
+        assert!(
+            policy
+                .to_string()
+                .contains("must be published with provenance"),
             "{policy}"
         );
     }
 
+    /// The error a refusal of `plain-pkg@1.0.0` becomes when the registry
+    /// answers a look at that version's document with `version_document`,
+    /// which must be asked for `looks` times, with the publish's own token.
+    async fn refusal_after_looking(
+        refusal: ResponseTemplate,
+        version_document: ResponseTemplate,
+        looks: u64,
+    ) -> LpmError {
+        let token = "npm-publish-token";
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/plain-pkg"))
+            .respond_with(refusal)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/plain-pkg/1.0.0"))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .respond_with(version_document)
+            .expect(looks)
+            .mount(&server)
+            .await;
+
+        let tarball = Arc::new(b"fake-tarball".to_vec());
+        let hashes = crate::commands::publish_common::compute_hashes(&tarball);
+        let result = publish_to_npm_impl(
+            token,
+            "plain-pkg",
+            "1.0.0",
+            &serde_json::json!({ "name": "plain-pkg", "version": "1.0.0" }),
+            &tarball,
+            &hashes,
+            None,
+            "public",
+            "latest",
+            &server.uri(),
+            false,
+            true,
+            true,
+            NPM_PUBLISH_COMMAND,
+            NpmPublishRuntime::test(),
+            NpmPublishClientSource::Build(&lpm_registry::RegistryClient::new()),
+        )
+        .await
+        .expect("a refusal is a result");
+        result
+            .refusal
+            .expect("a refused publish carries its refusal")
+            .to_error()
+    }
+
+    fn said(status: u16, error: &str) -> ResponseTemplate {
+        ResponseTemplate::new(status).set_body_json(serde_json::json!({ "error": error }))
+    }
+
+    fn version_document() -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({ "name": "plain-pkg", "version": "1.0.0" }))
+    }
+
+    const NPM_BURNED_OR_DUPLICATE: &str =
+        "You cannot publish over the previously published versions: 1.0.0.";
+
+    #[tokio::test]
+    async fn a_duplicate_refusal_is_version_exists_when_the_registry_has_the_version() {
+        let error =
+            refusal_after_looking(said(403, NPM_BURNED_OR_DUPLICATE), version_document(), 1).await;
+
+        assert_eq!(error.error_code(), "version_exists", "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("version 1.0.0 already exists on npm for plain-pkg"),
+            "{message}"
+        );
+        assert!(message.contains(NPM_BURNED_OR_DUPLICATE), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_refusal_for_a_version_the_registry_no_longer_has_says_to_publish_a_new_one()
+     {
+        let error = refusal_after_looking(
+            said(403, NPM_BURNED_OR_DUPLICATE),
+            ResponseTemplate::new(404),
+            1,
+        )
+        .await;
+
+        assert_eq!(error.error_code(), "forbidden", "{error}");
+        let message = error.to_string();
+        assert!(message.contains("can't be reused"), "{message}");
+        assert!(message.contains("Publish a new version"), "{message}");
+        assert!(message.contains(NPM_BURNED_OR_DUPLICATE), "{message}");
+    }
+
+    #[tokio::test]
+    async fn duplicate_wordings_that_name_no_version_are_version_exists_when_the_registry_has_it() {
+        for (status, refusal) in [
+            (409, said(409, "Cannot publish over existing version")),
+            (409, said(409, "this package is already present")),
+            (403, said(403, "Package already exists.")),
+            (
+                409,
+                ResponseTemplate::new(409).set_body_json(
+                    serde_json::json!({ "message": "version 1.0.0 already exists" }),
+                ),
+            ),
+            (
+                409,
+                ResponseTemplate::new(409).set_body_string("Cannot publish over existing version"),
+            ),
+            (
+                409,
+                ResponseTemplate::new(409).set_body_json(
+                    serde_json::json!({ "code": "EPUBLISHCONFLICT", "error": "conflict" }),
+                ),
+            ),
+        ] {
+            let error = refusal_after_looking(refusal, version_document(), 1).await;
+
+            assert_eq!(error.error_code(), "version_exists", "{status}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_names_an_older_published_version_is_forbidden_without_reuse_advice() {
+        let error = refusal_after_looking(
+            said(
+                403,
+                "Cannot implicitly apply the \"latest\" tag because previously published version 2.0.0 is higher than the new version 1.0.0.",
+            ),
+            ResponseTemplate::new(404),
+            1,
+        )
+        .await;
+
+        assert_eq!(error.error_code(), "forbidden", "{error}");
+        let message = error.to_string();
+        assert!(message.contains("2.0.0 is higher"), "{message}");
+        assert!(!message.contains("can't be reused"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_reads_as_no_duplicate_is_not_checked() {
+        let error = refusal_after_looking(
+            said(403, "You do not have permission to publish"),
+            version_document(),
+            0,
+        )
+        .await;
+
+        assert_eq!(error.error_code(), "forbidden", "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_refusal_whose_check_fails_keeps_its_status_code_and_says_so() {
+        for (status, code) in [(409, "publish"), (403, "forbidden")] {
+            let error = refusal_after_looking(
+                said(status, "Cannot publish over existing version"),
+                ResponseTemplate::new(500),
+                1,
+            )
+            .await;
+
+            assert_eq!(error.error_code(), code, "{status}: {error}");
+            let message = error.to_string();
+            assert!(
+                message.contains("couldn't check whether plain-pkg@1.0.0"),
+                "{message}"
+            );
+            assert!(
+                message.contains("Cannot publish over existing version"),
+                "{message}"
+            );
+        }
+    }
+
     #[test]
     fn npm_publish_rate_limit_without_retry_after_is_http_429_with_its_message() {
-        let refused = handle_npm_response_body(
+        let refused = npm_refusal(
             reqwest::StatusCode::TOO_MANY_REQUESTS,
             &reqwest::header::HeaderMap::new(),
-            serde_json::json!({}),
+            "",
             &[],
             "plain-pkg",
             "1.0.0",
-            std::time::Instant::now(),
+            None,
         )
-        .refusal
-        .expect("a 429 is a refusal")
         .to_error();
 
         assert_eq!(refused.error_code(), "http", "{refused:?}");
