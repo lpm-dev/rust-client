@@ -1096,7 +1096,7 @@ pub(super) fn materialize_empty_install_artifacts(
     if !workspace_lockfile::stage(&lockfile) {
         lockfile
             .write_all(&lockfile_path)
-            .map_err(|e| LpmError::Registry(format!("failed to write empty lockfile: {e}")))?;
+            .map_err(|e| LpmError::Lockfile(format!("failed to write empty lockfile: {e}")))?;
     }
 
     std::fs::create_dir_all(project_dir.join("node_modules")).map_err(LpmError::Io)?;

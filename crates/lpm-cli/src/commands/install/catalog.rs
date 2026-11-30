@@ -91,7 +91,7 @@ pub(super) fn catalog_save_policy_for_project(
 
     let pkg_json_path = project_dir.join("package.json");
     let pkg = lpm_workspace::read_package_json(&pkg_json_path)
-        .map_err(|e| LpmError::Registry(format!("failed to read package.json: {e}")))?;
+        .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
     Ok(CatalogSavePolicy::from_package(&pkg, forced_catalog))
 }
 
@@ -110,7 +110,7 @@ pub(super) fn cleanup_unused_catalogs_after_install(project_dir: &Path) -> Resul
     } else {
         let pkg_json_path = project_dir.join("package.json");
         let pkg = lpm_workspace::read_package_json(&pkg_json_path)
-            .map_err(|e| LpmError::Registry(format!("failed to read package.json: {e}")))?;
+            .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
         (
             project_dir.to_path_buf(),
             cleanup_unused_catalogs_enabled(&pkg),
@@ -125,13 +125,13 @@ pub(super) fn cleanup_unused_catalogs_after_install(project_dir: &Path) -> Resul
     let mut references = lpm_workspace::CatalogReferences::new();
     let root_pkg_path = root_dir.join("package.json");
     let root_pkg = lpm_workspace::read_package_json(&root_pkg_path)
-        .map_err(|e| LpmError::Registry(format!("failed to read package.json: {e}")))?;
+        .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
     lpm_workspace::collect_catalog_references(&root_pkg, &mut references);
 
     for member_dir in member_dirs {
         let member_pkg_path = member_dir.join("package.json");
         let member_pkg = lpm_workspace::read_package_json(&member_pkg_path).map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::PackageJson(format!(
                 "failed to read workspace member package.json {}: {e}",
                 member_pkg_path.display()
             ))
@@ -142,7 +142,7 @@ pub(super) fn cleanup_unused_catalogs_after_install(project_dir: &Path) -> Resul
     let package_json_changed =
         lpm_workspace::prune_unused_package_json_catalogs(&root_pkg_path, &references).map_err(
             |e| {
-                LpmError::Registry(format!(
+                LpmError::PackageJson(format!(
                     "failed to cleanup unused package.json catalog entries: {e}"
                 ))
             },

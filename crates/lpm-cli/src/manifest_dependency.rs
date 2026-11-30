@@ -12,10 +12,10 @@ impl ManifestDependencySpec {
         if value.trim_start().starts_with("npm:") {
             return match Specifier::parse(value) {
                 Ok(Specifier::NpmAlias { target, range }) => Ok((Self::NpmAlias { target }, range)),
-                Ok(_) => Err(LpmError::Script(format!(
+                Ok(_) => Err(LpmError::PackageJson(format!(
                     "dependency `{name}` uses invalid npm alias spec `{value}`"
                 ))),
-                Err(error) => Err(LpmError::Script(format!(
+                Err(error) => Err(LpmError::PackageJson(format!(
                     "dependency `{name}` uses invalid npm alias spec `{value}`: {error}"
                 ))),
             };

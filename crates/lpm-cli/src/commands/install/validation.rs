@@ -270,7 +270,7 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
     current.workspace_root_peer_providers_fingerprint =
         locked.workspace_root_peer_providers_fingerprint.clone();
     if let Some(diff) = first_importer_snapshot_diff(&current, locked) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Lockfile(format!(
             "Frozen lockfile mismatch\n  importer    {importer}\n  {}  {}\n  manifest    {}\n  lockfile    {}\n  hint        run `lpm install` locally and commit lpm.lock, or pass --no-frozen-lockfile",
             diff.kind, diff.name, diff.manifest, diff.lockfile,
         )));
@@ -296,14 +296,14 @@ pub(super) fn validate_install_lockfile_state(
         match workspace_lockfile::read_metadata_shared(input.lockfile_path) {
             Ok(lockfile) => Some(lockfile),
             Err(e) if input.frozen_lockfile_active => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Lockfile(format!(
                     "Frozen lockfile mismatch\n  lockfile    {}\n  error       {}\n  hint        run `lpm install` locally and commit lpm.lock before running a frozen install",
                     input.lockfile_path.display(),
                     e,
                 )));
             }
             Err(e) if !current.lockfile_patches.is_empty() => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Lockfile(format!(
                     "Patch lockfile mismatch\n  lockfile    {}\n  error       {}\n  hint        run `lpm install` after restoring a readable lpm.lock",
                     input.lockfile_path.display(),
                     e,
@@ -325,7 +325,7 @@ pub(super) fn validate_install_lockfile_state(
     }
     if input.frozen_lockfile_active {
         if input.force {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Lockfile(
                 "Frozen lockfile mismatch\n  flag        --force\n  hint        frozen installs cannot force fresh resolution; pass --no-frozen-lockfile for a mutable install"
                     .into(),
             ));
@@ -395,7 +395,7 @@ fn validate_frozen_importer_snapshot(
         let reason = (lockfile.metadata.lockfile_version
             < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES)
             .then_some("\n  reason      lockfile has no exact package-instance graph");
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Lockfile(format!(
             "Frozen lockfile mismatch\n  lockfile    {}\n  found       v{}\n  required    v{}{}\n  hint        run `lpm install` locally and commit lpm.lock before running a frozen install",
             lockfile_path.display(),
             lockfile.metadata.lockfile_version,
@@ -407,14 +407,14 @@ fn validate_frozen_importer_snapshot(
         if legacy_empty_lockfile_matches_importer(lockfile, current) {
             return Ok(());
         }
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Lockfile(format!(
             "Frozen lockfile mismatch\n  lockfile    {}\n  importer    .\n  hint        run `lpm install` locally and commit lpm.lock",
             lockfile_path.display()
         )));
     };
 
     if let Some(diff) = first_importer_snapshot_diff(current, locked) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Lockfile(format!(
             "Frozen lockfile mismatch\n  {}  {}\n  manifest    {}\n  lockfile    {}\n  hint        run `lpm install` locally and commit lpm.lock, or pass --no-frozen-lockfile",
             diff.kind, diff.name, diff.manifest, diff.lockfile,
         )));
@@ -459,7 +459,7 @@ fn validate_lockfile_patch_records(
             lockfile: "<unknown>".to_string(),
         }
     });
-    Err(LpmError::Registry(format!(
+    Err(LpmError::Lockfile(format!(
         "Patch lockfile mismatch\n  patch       {}\n  field       {}\n  current     {}\n  lockfile    {}\n  file        {}\n  hint        restore the patch file recorded in lpm.lock, or re-run `lpm patch` and `lpm patch-commit`",
         diff.selector,
         diff.field,

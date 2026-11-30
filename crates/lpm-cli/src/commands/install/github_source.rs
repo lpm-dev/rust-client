@@ -138,10 +138,10 @@ pub(super) async fn resolve_normalized_github_source(
 
 pub(crate) fn github_archive_url(locked_source: &str) -> Result<String, LpmError> {
     let (url, commit) = locked_source.rsplit_once('#').ok_or_else(|| {
-        LpmError::Registry("locked GitHub dependency is missing its resolved commit".to_string())
+        LpmError::Lockfile("locked GitHub dependency is missing its resolved commit".to_string())
     })?;
     if !is_full_commit(commit) || commit.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Lockfile(
             "locked GitHub dependency has an invalid commit".to_string(),
         ));
     }
@@ -498,19 +498,19 @@ impl GitHubEndpoints {
 fn endpoint_from_env(name: &str, default: &str) -> Result<Url, LpmError> {
     let raw = std::env::var(name).unwrap_or_else(|_| default.to_string());
     let mut url =
-        Url::parse(&raw).map_err(|_| LpmError::Registry(format!("{name} must be a valid URL")))?;
+        Url::parse(&raw).map_err(|_| LpmError::Config(format!("{name} must be a valid URL")))?;
     let is_default = raw == default;
     if !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{name} cannot contain credentials, query parameters, or fragments"
         )));
     }
     if !is_default && !is_loopback_endpoint(&url) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{name} overrides are restricted to loopback test endpoints"
         )));
     }

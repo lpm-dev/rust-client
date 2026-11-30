@@ -2762,7 +2762,7 @@ fn still_a_dependency(
             Ok(bytes) => Cow::Owned(bytes),
             Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(false),
             Err(error) => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::PackageJson(format!(
                     "failed to read package.json: {error}"
                 )));
             }
@@ -2770,7 +2770,7 @@ fn still_a_dependency(
     };
     let manifest: serde_json::Value =
         serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(&manifest)).map_err(|error| {
-            LpmError::Registry(format!("failed to parse package.json: {error}"))
+            LpmError::PackageJson(format!("failed to parse package.json: {error}"))
         })?;
     Ok(crate::commands::skills::package::direct_lpm_dependencies(&manifest)?.contains(short))
 }
@@ -2833,21 +2833,23 @@ fn plan_dependency_update(
         Err(error) => return Err(LpmError::Io(error)),
     };
     if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::PackageJson(format!(
             "refusing package manifest that is not a regular file: {}",
             manifest_path.display()
         )));
     }
     let original =
         lpm_common::read_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-            .map_err(|error| LpmError::Registry(format!("failed to read package.json: {error}")))?;
+            .map_err(|error| {
+                LpmError::PackageJson(format!("failed to read package.json: {error}"))
+            })?;
     let mut manifest: serde_json::Value =
         serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(&original)).map_err(|error| {
-            LpmError::Registry(format!("failed to parse package.json: {error}"))
+            LpmError::PackageJson(format!("failed to parse package.json: {error}"))
         })?;
-    let object = manifest
-        .as_object_mut()
-        .ok_or_else(|| LpmError::Registry("package.json root must be a JSON object".to_string()))?;
+    let object = manifest.as_object_mut().ok_or_else(|| {
+        LpmError::PackageJson("package.json root must be a JSON object".to_string())
+    })?;
     let mut removed = Vec::new();
     for (name, dependency) in exclusive {
         let Some(section) = object
@@ -2865,7 +2867,7 @@ fn plan_dependency_update(
         return Ok(None);
     }
     let mut body = serde_json::to_vec_pretty(&manifest).map_err(|error| {
-        LpmError::Registry(format!("failed to serialize package.json: {error}"))
+        LpmError::PackageJson(format!("failed to serialize package.json: {error}"))
     })?;
     body.push(b'\n');
     Ok(Some(DependencyUpdatePlan {

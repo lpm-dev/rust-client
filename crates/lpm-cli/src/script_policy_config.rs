@@ -157,7 +157,10 @@ impl ScriptPolicyConfig {
         let parsed =
             serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&content))
                 .map_err(|error| {
-                    lpm_common::LpmError::Script(format!("{}: {error}", pkg_json_path.display()))
+                    lpm_common::LpmError::PackageJson(format!(
+                        "{}: {error}",
+                        pkg_json_path.display()
+                    ))
                 })?;
         Self::from_package_json_value(&parsed)
     }
@@ -169,14 +172,14 @@ impl ScriptPolicyConfig {
             return Ok(Self::default());
         };
         let lpm = lpm.as_object().ok_or_else(|| {
-            lpm_common::LpmError::Script("package.json > lpm must be an object".into())
+            lpm_common::LpmError::PackageJson("package.json > lpm must be an object".into())
         })?;
         let policy = script_config_field::<ScriptPolicy>(lpm, "scriptPolicy", "lpm")?;
         let scripts = lpm
             .get("scripts")
             .map(|value| {
                 value.as_object().ok_or_else(|| {
-                    lpm_common::LpmError::Script(
+                    lpm_common::LpmError::PackageJson(
                         "package.json > lpm > scripts must be an object".into(),
                     )
                 })
@@ -208,7 +211,9 @@ fn script_config_field<T: serde::de::DeserializeOwned>(
         .get(key)
         .map(|value| {
             serde_json::from_value(value.clone()).map_err(|error| {
-                lpm_common::LpmError::Script(format!("package.json > {parent} > {key}: {error}"))
+                lpm_common::LpmError::PackageJson(format!(
+                    "package.json > {parent} > {key}: {error}"
+                ))
             })
         })
         .transpose()

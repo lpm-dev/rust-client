@@ -164,6 +164,40 @@ async fn frozen_install_rejects_manifest_specifier_drift_without_rewriting_lockf
     );
 }
 
+#[test]
+fn frozen_install_without_a_lockfile_reports_a_lockfile_error() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "frozen-missing",
+            "version": "1.0.0",
+            "dependencies": { "ms": "^2.1.3" }
+        }"#,
+    );
+
+    let output = lpm(&project)
+        .args([
+            "--json",
+            "install",
+            "--frozen-lockfile",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("failed to run lpm install --frozen-lockfile without lpm.lock");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON error envelope");
+    assert_eq!(envelope["error_code"], "lockfile", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Frozen lockfile mismatch")),
+        "{envelope}"
+    );
+    assert!(!project.path().join("lpm.lock").exists());
+}
+
 #[tokio::test]
 async fn lpm_ci_rejects_manifest_specifier_drift_without_rewriting_lockfile() {
     let mock = MockRegistry::start().await;

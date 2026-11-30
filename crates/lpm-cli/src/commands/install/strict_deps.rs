@@ -14,7 +14,7 @@ pub(super) fn check(project_dir: &Path, package: &PackageJson) -> Result<(), Lpm
         "warn" | "loose" => return Ok(()),
         "strict" => {}
         _ => {
-            return Err(LpmError::Registry(
+            return Err(LpmError::PackageJson(
                 "package.json > lpm > strictDeps: expected one of: strict, warn, loose".into(),
             ));
         }

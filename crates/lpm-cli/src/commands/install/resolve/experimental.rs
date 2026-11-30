@@ -1058,7 +1058,7 @@ async fn compute_parity_if_requested(
             )
             .map(|fast| fast.packages)
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Lockfile(format!(
                     "experimental resolver lockfile parity requires a readable seed {} matching the current manifest",
                     lockfile_path.display()
                 ))

@@ -169,7 +169,7 @@ pub(super) fn remove_unchanged_dependencies(
 ) -> Result<Vec<RemovedDependency>, LpmError> {
     let object = manifest
         .as_object_mut()
-        .ok_or_else(|| LpmError::Registry("package.json root must be a JSON object".into()))?;
+        .ok_or_else(|| LpmError::PackageJson("package.json root must be a JSON object".into()))?;
     let mut removed = Vec::new();
     for (name, dependency) in candidates {
         let Some(section) = object

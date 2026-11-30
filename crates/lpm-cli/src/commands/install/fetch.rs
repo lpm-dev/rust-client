@@ -867,7 +867,7 @@ pub(super) async fn run_online_fetch_phase(
                 .integrity
                 .as_deref()
                 .ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::Lockfile(format!(
                         "local archive {} has no locked integrity",
                         package.name
                     ))

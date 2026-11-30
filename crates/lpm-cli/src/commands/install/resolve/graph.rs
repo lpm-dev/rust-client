@@ -72,20 +72,20 @@ pub(super) fn load_lockfile_graph_packages(
         },
     )
     .ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Lockfile(format!(
             "experimental resolver lockfile graph mode requires a readable {} matching the current manifest",
             lockfile_path.display()
         ))
     })?;
     if lockfile_needs_peer_state_repair(&fast.lockfile, auto_install_peers) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Lockfile(format!(
             "experimental resolver lockfile graph mode requires an upgraded v{} lockfile; found v{}",
             lpm_lockfile::LOCKFILE_VERSION,
             fast.lockfile.metadata.lockfile_version
         )));
     }
     if lockfile_needs_dependency_engine_repair(&fast.lockfile) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Lockfile(format!(
             "experimental resolver lockfile graph mode requires an upgraded v{} lockfile; found v{}",
             lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES,
             fast.lockfile.metadata.lockfile_version
