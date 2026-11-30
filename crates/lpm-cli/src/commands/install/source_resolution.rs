@@ -965,9 +965,19 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     err.reason(),
                 )));
             }
+            // A range the resolver can't read is the manifest's error, not a
+            // resolution's.
+            Ok(
+                lpm_resolver::Specifier::SemverRange(range)
+                | lpm_resolver::Specifier::NpmAlias { range, .. },
+            ) => {
+                if let Err(detail) = lpm_resolver::ranges::NpmRange::parse_registry_spec(&range) {
+                    return Err(LpmError::PackageJson(format!(
+                        "dep '{local_name}' in package.json has an invalid version range: {detail}"
+                    )));
+                }
+            }
             Err(_)
-            | Ok(lpm_resolver::Specifier::SemverRange(_))
-            | Ok(lpm_resolver::Specifier::NpmAlias { .. })
             | Ok(lpm_resolver::Specifier::Workspace(_))
             | Ok(lpm_resolver::Specifier::Tarball { .. }) => {}
             Ok(lpm_resolver::Specifier::Git { .. }) => {}

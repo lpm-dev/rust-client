@@ -8842,11 +8842,11 @@ fn json_install_names_a_direct_dependency_range_that_does_not_parse_without_its_
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
     let json = assertions::parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "package_json", "{json}");
     assert!(
-        json["error"]
-            .as_str()
-            .unwrap()
-            .contains("invalid range 'example.invalid/x.tgz'"),
+        json["error"].as_str().unwrap().contains(
+            "dep 'widget' in package.json has an invalid version range: invalid range '…'"
+        ),
         "{json}"
     );
     for secret in ["lpm-test-user", "lpm-test-secret"] {
