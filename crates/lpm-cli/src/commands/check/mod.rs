@@ -2,7 +2,7 @@ mod arguments;
 
 use self::arguments::Arguments;
 use super::tool_execution::{
-    StdioMode, ToolOutcome, emit_envelope, finish_single_tool, member_result,
+    PreparationFailure, StdioMode, ToolOutcome, emit_envelope, finish_single_tool, member_result,
     selected_schedule_state,
 };
 use super::tool_runtime::InstalledRuntimes;
@@ -197,21 +197,23 @@ pub async fn workspace(
     let mut arguments = Vec::with_capacity(graph.len());
     for (index, member) in graph.members.iter().enumerate() {
         if !targets.contains(&index) {
-            arguments.push(Err("member not selected".to_string()));
+            arguments.push(Err(PreparationFailure::from(LpmError::Internal(
+                "member not selected".into(),
+            ))));
             continue;
         }
         let value = Arguments::prepare(&member.path, args, engine);
         if let Ok(value) = &value {
             validate_watch(value.watch, targets.len(), json_output)?;
         }
-        arguments.push(value.map_err(|error| error.to_string()));
+        arguments.push(value.map_err(PreparationFailure::from));
     }
     let any_valid = arguments.iter().any(Result::is_ok);
     let native = if any_valid && matches!(engine, CheckEngine::Tsgo) {
         Some(
             lpm_plugin::ensure_engine("tsgo", None, json_output)
                 .await
-                .map_err(|error| error.to_string()),
+                .map_err(PreparationFailure::from),
         )
     } else {
         None
@@ -234,11 +236,11 @@ pub async fn workspace(
                 }),
                 None => runtimes
                     .as_ref()
-                    .ok_or_else(|| "runtime selection is unavailable".to_string())
+                    .ok_or_else(|| LpmError::Internal("runtime selection is unavailable".into()))
                     .and_then(|runtimes| {
                         prepare_tsc(&member.path, &workspace.root, runtimes, arguments)
-                            .map_err(|error| error.to_string())
-                    }),
+                    })
+                    .map_err(PreparationFailure::from),
             })
         })
         .collect::<Vec<_>>();
@@ -270,10 +272,7 @@ pub async fn workspace(
                 }
                 let outcome = match task {
                     Ok(task) => run(&member.path, task, stdio, signals).await,
-                    Err(error) => ToolOutcome {
-                        error: Some(error.clone()),
-                        ..Default::default()
-                    },
+                    Err(failure) => failure.outcome(),
                 };
                 (
                     index,

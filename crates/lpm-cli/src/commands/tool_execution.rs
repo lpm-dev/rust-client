@@ -157,6 +157,34 @@ impl ToolOutcome {
     }
 }
 
+/// Why LPM couldn't prepare a workspace member's tool, kept as the error's
+/// text and code so one failure can be reported for every member that
+/// shares it.
+#[derive(Clone, Debug)]
+pub(super) struct PreparationFailure {
+    message: String,
+    code: &'static str,
+}
+
+impl From<LpmError> for PreparationFailure {
+    fn from(error: LpmError) -> Self {
+        Self {
+            code: error.error_code(),
+            message: error.to_string(),
+        }
+    }
+}
+
+impl PreparationFailure {
+    pub(super) fn outcome(&self) -> ToolOutcome {
+        ToolOutcome {
+            error: Some(self.message.clone()),
+            error_code: Some(self.code),
+            ..Default::default()
+        }
+    }
+}
+
 fn apply_stdio(cmd: &mut Command, stdio: StdioMode) {
     match stdio {
         StdioMode::Inherit => {

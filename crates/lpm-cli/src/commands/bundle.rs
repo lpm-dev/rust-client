@@ -1,5 +1,5 @@
 use super::tool_execution::{
-    StdioMode, ToolOutcome, emit_envelope, finish_single_tool, member_result,
+    PreparationFailure, StdioMode, ToolOutcome, emit_envelope, finish_single_tool, member_result,
     selected_schedule_state,
 };
 use super::tool_runtime::InstalledRuntimes;
@@ -335,7 +335,9 @@ async fn bundle_workspace(
     let mut prepared = Vec::with_capacity(graph.len());
     for (index, member) in graph.members.iter().enumerate() {
         if !targets.contains(&index) {
-            prepared.push(Err("member not selected".into()));
+            prepared.push(Err(PreparationFailure::from(LpmError::Internal(
+                "member not selected".into(),
+            ))));
             continue;
         }
         let result = async {
@@ -345,14 +347,13 @@ async fn bundle_workspace(
             if !engines.contains_key(&pin) {
                 let entry = lpm_plugin::ensure_engine("rolldown", pin.as_deref(), json_output)
                     .await
-                    .map_err(|error| error.to_string());
+                    .map_err(PreparationFailure::from);
                 engines.insert(pin.clone(), entry);
             }
-            let entry = engines[&pin].clone().map_err(LpmError::Plugin)?;
-            Ok::<_, LpmError>((entry, path))
+            let entry = engines[&pin].clone()?;
+            Ok::<_, PreparationFailure>((entry, path))
         }
-        .await
-        .map_err(|error| error.to_string());
+        .await;
         prepared.push(result);
     }
     let start = std::time::Instant::now();
@@ -386,10 +387,7 @@ async fn bundle_workspace(
                         run_bundle_process(&member.path, entry, path, options, stdio, task_signals)
                             .await
                     }
-                    Err(error) => ToolOutcome {
-                        error: Some(error.clone()),
-                        ..Default::default()
-                    },
+                    Err(failure) => failure.outcome(),
                 };
                 (
                     index,

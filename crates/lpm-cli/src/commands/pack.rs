@@ -1,5 +1,5 @@
 use super::tool_execution::{
-    StdioMode, ToolOutcome, emit_envelope, finish_single_tool, member_result,
+    PreparationFailure, StdioMode, ToolOutcome, emit_envelope, finish_single_tool, member_result,
     selected_schedule_state,
 };
 use super::tool_runtime::InstalledRuntimes;
@@ -387,7 +387,9 @@ async fn pack_workspace(
     let mut prepared = Vec::with_capacity(graph.len());
     for (index, member) in graph.members.iter().enumerate() {
         if !targets.contains(&index) {
-            prepared.push(Err("member not selected".into()));
+            prepared.push(Err(PreparationFailure::from(LpmError::Internal(
+                "member not selected".into(),
+            ))));
             continue;
         }
         let result = (|| {
@@ -395,7 +397,7 @@ async fn pack_workspace(
             let entry = resolve_local_pack_binary(&member.path, &workspace.root)?;
             Ok::<_, LpmError>((entry, path))
         })()
-        .map_err(|error| error.to_string());
+        .map_err(PreparationFailure::from);
         prepared.push(result);
     }
     let start = std::time::Instant::now();
@@ -437,10 +439,7 @@ async fn pack_workspace(
                         )
                         .await
                     }
-                    Err(error) => ToolOutcome {
-                        error: Some(error.clone()),
-                        ..Default::default()
-                    },
+                    Err(failure) => failure.outcome(),
                 };
                 (
                     index,

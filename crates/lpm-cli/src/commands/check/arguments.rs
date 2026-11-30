@@ -161,9 +161,9 @@ impl Audit {
             .open(&canonical)
             .map_err(|e| unreadable_response_file(&path, &e))?;
         if !input.metadata()?.is_file() {
-            return Err(usage_error(format!(
-                "response file is not a regular file: {}",
-                path.display()
+            return Err(LpmError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("response file is not a regular file: {}", path.display()),
             )));
         }
         let mut bytes = Vec::new();

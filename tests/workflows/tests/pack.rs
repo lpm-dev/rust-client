@@ -848,3 +848,26 @@ fn pack_wrapper_values_cannot_become_tsdown_options() {
         ]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pack_workspace_member_without_tsdown_reports_not_found_as_its_code() {
+    let project = TempProject::empty(r#"{"name":"pack-missing","workspaces":["packages/*"]}"#);
+    project.write_file("packages/a/package.json", r#"{"name":"a"}"#);
+
+    let output = lpm(&project)
+        .args(["pack", "--all", "--json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let value = parse_json_output(&output.stdout);
+    let member = &value["members"][0];
+    assert_eq!(member["error_code"], "not_found", "{value}");
+    assert!(
+        member["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Install tsdown")),
+        "{value}"
+    );
+}

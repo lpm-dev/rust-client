@@ -3961,3 +3961,24 @@ fn detected_test_runner_loads_the_test_environment_mapping() {
         .success();
     assert_eq!(project.read_file("test-marker"), "selected");
 }
+
+#[test]
+fn test_in_a_terminal_reports_a_runtime_preparation_failure_with_its_own_code() {
+    let project = TempProject::empty(
+        r#"{"name":"engine-strict-test","version":"1.0.0","engines":{"node":">=18"},"scripts":{"test":"echo ran"}}"#,
+    );
+    let mut command = lpm(&project);
+    support::configure_fake_node(&mut command, &project, "16.0.0");
+
+    let output = command
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .arg("test")
+        .output()
+        .expect("run lpm test with an incompatible Node");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Engine version mismatch"), "{stderr}");
+    assert!(!stderr.contains("plugin error"), "{stderr}");
+    assert!(!stderr.contains("ran"), "the test script ran:\n{stderr}");
+}
