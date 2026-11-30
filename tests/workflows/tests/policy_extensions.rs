@@ -167,12 +167,23 @@ fn json_install_policy_extension_tarball_url_refusal_leaves_out_the_url_credenti
 
 const CREDENTIAL_LOG_LINE: &str = "feed https://lpm-test-user:lpm-test-secret@example.invalid/feed?token=lpm-test-token unavailable";
 
-/// The bytes of an extension's stderr that an install reads before it stops.
+/// The bytes of an extension's stderr that an install reads before it
+/// stops, the CLI's `MAX_POLICY_EXTENSION_STDERR_BYTES`. The straddling
+/// fixture's report ends in `...` only while the capture cuts it there, so
+/// a different limit fails the fixture instead of silently not straddling.
 const POLICY_EXTENSION_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
 
-/// Child stderr that carries URL secrets, each with the text the reported
-/// failure keeps from it.
-fn credential_stderr_fixtures() -> Vec<(String, &'static str)> {
+/// Arguments that make the fixture extension fail with stderr carrying URL
+/// secrets, each with the text the reported failure keeps from it.
+fn credential_stderr_fixtures() -> Vec<(Vec<String>, &'static str)> {
+    let failing = |stderr: String| {
+        vec![
+            "--stderr".to_owned(),
+            stderr,
+            "--exit".to_owned(),
+            "3".to_owned(),
+        ]
+    };
     // Escape sequences take no room once removed, so the URL the capture
     // limit cuts before its `@` would be the first thing the preview shows.
     let mut straddling = String::from("feed unavailable\n");
@@ -183,21 +194,46 @@ fn credential_stderr_fixtures() -> Vec<(String, &'static str)> {
     straddling.push_str(
         "https://lpm-test-user:lpm-test-secret@example.invalid/feed?token=lpm-test-token",
     );
+    let mut unterminated = failing("feed unavailable".to_owned());
+    unterminated.extend([
+        "--stderr-tail".to_owned(),
+        "feed https://lpm-test-user:lpm-test-secret".to_owned(),
+    ]);
     vec![
         (
-            CREDENTIAL_LOG_LINE.to_owned(),
+            failing(CREDENTIAL_LOG_LINE.to_owned()),
             "feed https://example.invalid/feed unavailable",
         ),
         (
-            "feed https://example.invalid/feed?note=it's&sig=lpm-test-token unavailable".to_owned(),
+            failing(
+                "feed https://example.invalid/feed?note=it's&sig=lpm-test-token unavailable"
+                    .to_owned(),
+            ),
             "feed https://example.invalid/feed unavailable",
         ),
         (
-            "feed https://lpm-test-user:lpm-test-secret@example.invalid/feed\nretrying later"
-                .to_owned(),
+            failing(
+                "feed https://lpm-test-user:lpm-test-secret@example.invalid/feed\nretrying later"
+                    .to_owned(),
+            ),
             "feed https://example.invalid/feed retrying later",
         ),
-        (straddling, "feed unavailable"),
+        (
+            failing(
+                "feed https://example.invalid/feed\u{7}?token=lpm-test-token unavailable"
+                    .to_owned(),
+            ),
+            "feed https://example.invalid/feed unavailable",
+        ),
+        (
+            failing(
+                "feed https://lpm-test-user:lpm-test-secret@example.invalid/feed\u{8}?token=lpm-test-token unavailable"
+                    .to_owned(),
+            ),
+            "feed https://example.invalid/feed unavailable",
+        ),
+        (unterminated, "feed unavailable fixture forced exit 3..."),
+        (failing(straddling), "feed unavailable..."),
     ]
 }
 
@@ -212,7 +248,8 @@ fn assert_no_child_stderr_credentials(output: &std::process::Output) {
 
 #[tokio::test]
 async fn json_install_policy_extension_failing_closed_leaves_child_stderr_credentials_out() {
-    for (stderr_line, kept) in credential_stderr_fixtures() {
+    for (fixture_args, kept) in credential_stderr_fixtures() {
+        let fixture_args: Vec<&str> = fixture_args.iter().map(String::as_str).collect();
         let mock = MockRegistry::start().await;
         mount_policy_package(&mock).await;
         let project = TempProject::empty(&format!(
@@ -224,7 +261,7 @@ async fn json_install_policy_extension_failing_closed_leaves_child_stderr_creden
         ));
         write_policy_extension_config(
             &project,
-            &policy_extension_command(&["--stderr", &stderr_line, "--exit", "3"]),
+            &policy_extension_command(&fixture_args),
             "enforce",
             Some("block"),
         );
@@ -251,7 +288,8 @@ async fn json_install_policy_extension_failing_closed_leaves_child_stderr_creden
 
 #[tokio::test]
 async fn install_policy_extension_warning_and_json_stats_leave_child_stderr_credentials_out() {
-    for (stderr_line, kept) in credential_stderr_fixtures() {
+    for (fixture_args, kept) in credential_stderr_fixtures() {
+        let fixture_args: Vec<&str> = fixture_args.iter().map(String::as_str).collect();
         for json in [false, true] {
             let mock = MockRegistry::start().await;
             mount_policy_package(&mock).await;
@@ -264,7 +302,7 @@ async fn install_policy_extension_warning_and_json_stats_leave_child_stderr_cred
             ));
             write_policy_extension_config(
                 &project,
-                &policy_extension_command(&["--stderr", &stderr_line, "--exit", "3"]),
+                &policy_extension_command(&fixture_args),
                 "enforce",
                 Some("warn"),
             );

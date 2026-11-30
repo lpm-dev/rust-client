@@ -1030,42 +1030,28 @@ where
 /// The extension's stderr as its failure reports it: one line, without URL
 /// secrets, cut to the preview length.
 ///
-/// The order matters. A capture cut at its limit can end inside a URL
-/// before the `@` or `?` that marks its secrets, so its last, incomplete
-/// line is left out. Line breaks become spaces before anything else, since
-/// the sanitizer would turn them into `?`, which the redactor reads as the
-/// start of a query. Escape sequences go before redaction, as removing one
-/// can join a secret back together, and the preview is cut only once
-/// nothing secret is left in it.
+/// The order matters. A last line without a newline is left out, whether
+/// the capture limit cut it or the extension exited mid-line, since it can
+/// end inside a URL before the `@` or `?` that marks its secrets. The rest
+/// is prepared for redaction as any untrusted text is, so no control or
+/// escape sequence splits a URL or a secret, redacted, flattened to one
+/// sanitized row, and cut only once nothing secret is left in it.
 fn stderr_preview(stderr: &LimitedOutput) -> String {
-    let captured = if stderr.truncated {
-        let complete = stderr
-            .bytes
-            .iter()
-            .rposition(|&byte| byte == b'\n')
-            .unwrap_or(0);
-        &stderr.bytes[..complete]
-    } else {
-        &stderr.bytes[..]
-    };
-    if captured.is_empty() && !stderr.truncated {
+    let complete = stderr
+        .bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    let left_out = stderr.truncated || complete < stderr.bytes.len();
+    let captured = &stderr.bytes[..complete];
+    if captured.is_empty() && !left_out {
         return String::new();
     }
-    let flattened: String = String::from_utf8_lossy(captured)
-        .chars()
-        .map(|ch| {
-            if matches!(ch, '\r' | '\n' | '\t') {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect();
-    let stripped = lpm_common::strip_terminal_escapes(&flattened);
-    let redacted = lpm_http::redact_urls_in_text(&stripped);
-    let sanitized = lpm_common::sanitize_terminal_inline(&redacted);
-    let mut preview = bounded(sanitized.trim().to_owned(), 512);
-    if stderr.truncated {
+    let text = String::from_utf8_lossy(captured);
+    let prepared = lpm_common::untrusted_text_for_redaction(&text);
+    let redacted = lpm_http::redact_urls_in_text(&prepared);
+    let mut preview = lpm_common::sanitize_server_text(&redacted, 512);
+    if left_out {
         preview.push_str("...");
     }
     format!(": {preview}")
@@ -1404,18 +1390,48 @@ command = ["./policy-extension"]
         );
     }
 
-    #[test]
-    fn stderr_preview_leaves_out_a_url_the_capture_limit_cut_before_its_userinfo_ends() {
-        let mut bytes = b"feed unavailable\n".to_vec();
-        bytes.extend_from_slice("\u{1b}[0m".repeat(64).as_bytes());
-        bytes.extend_from_slice(b"https://lpm-test-user:lpm-test");
+    #[tokio::test]
+    async fn stderr_preview_leaves_out_a_url_the_capture_limit_cut_before_its_userinfo_ends() {
+        let mut stderr = b"feed unavailable\n".to_vec();
+        let cut_at = b"https://lpm-test-user:lpm-test";
+        let padding = MAX_POLICY_EXTENSION_STDERR_BYTES - stderr.len() - cut_at.len();
+        stderr.extend_from_slice("\u{1b}[0m".repeat(padding / 4).as_bytes());
+        stderr.resize(MAX_POLICY_EXTENSION_STDERR_BYTES - cut_at.len(), b' ');
+        stderr.extend_from_slice(cut_at);
+        stderr.extend_from_slice(b"-secret@example.invalid/feed?token=lpm-test-token\n");
 
+        let captured = read_limited(stderr.as_slice(), MAX_POLICY_EXTENSION_STDERR_BYTES)
+            .await
+            .unwrap();
+        assert!(captured.truncated);
+        assert!(captured.bytes.ends_with(cut_at));
+
+        assert_eq!(stderr_preview(&captured), ": feed unavailable...");
+    }
+
+    #[test]
+    fn stderr_preview_leaves_out_a_last_line_the_extension_did_not_finish() {
         let preview = stderr_preview(&LimitedOutput {
-            bytes,
-            truncated: true,
+            bytes: b"feed unavailable\nfeed https://lpm-test-user:lpm-test-secret".to_vec(),
+            truncated: false,
         });
 
         assert_eq!(preview, ": feed unavailable...");
+    }
+
+    #[test]
+    fn stderr_preview_reads_a_control_before_a_query_as_part_of_the_url() {
+        for control in ["\u{7}", "\u{8}"] {
+            let preview = stderr_preview(&LimitedOutput {
+                bytes: format!(
+                    "feed https://example.invalid/feed{control}?token=lpm-test-token unavailable\n"
+                )
+                .into_bytes(),
+                truncated: false,
+            });
+
+            assert_eq!(preview, ": feed https://example.invalid/feed unavailable");
+        }
     }
 
     #[test]
@@ -1428,14 +1444,14 @@ command = ["./policy-extension"]
 
         assert_eq!(
             preview,
-            ": feed https://example.invalid/feed  retrying later"
+            ": feed https://example.invalid/feed retrying later"
         );
     }
 
     #[test]
     fn stderr_preview_redacts_a_secret_an_escape_sequence_split() {
         let preview = stderr_preview(&LimitedOutput {
-            bytes: b"feed https://example.invalid/feed?sig=lpm-\x1b[0mtest-token unavailable"
+            bytes: b"feed https://example.invalid/feed?sig=lpm-\x1b[0mtest-token unavailable\n"
                 .to_vec(),
             truncated: false,
         });
