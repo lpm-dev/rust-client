@@ -64,7 +64,13 @@ fn main() {
             })
             .unwrap_or_else(|_| "6.4.0".into())
         ),
-        (Some("package"), Some("reset")) => {}
+        (Some("package"), Some("reset")) => {
+            if std::env::var_os("LPM_TEST_SWIFT_RESOLVE_PRINTS_CREDENTIALS").is_some() {
+                println!(
+                    "Removing https://x-access-token:RESET-STDOUT-SECRET@github.com/org/reset.git?token=RESET-QUERY-SECRET"
+                );
+            }
+        }
         (Some("package"), Some("show-dependencies")) => {
             let exit_code = std::env::var("LPM_TEST_SWIFT_GRAPH_EXIT_CODE")
                 .ok()

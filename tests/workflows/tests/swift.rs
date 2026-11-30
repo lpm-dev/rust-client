@@ -2446,10 +2446,12 @@ async fn swift_resolve_failure_points_to_the_swift_output_and_optional_repair() 
     );
 }
 
-const RESOLVE_SECRETS: [&str; 4] = [
+const RESOLVE_SECRETS: [&str; 6] = [
     "RESOLVE-STDOUT-SECRET",
     "STDOUT-QUERY-SECRET",
     "RESOLVE-STDERR-SECRET",
+    "RESET-STDOUT-SECRET",
+    "RESET-QUERY-SECRET",
     "x-access-token",
 ];
 
@@ -2491,16 +2493,16 @@ async fn swift_resolve_output_reaches_the_terminal_without_url_credentials() {
 }
 
 #[tokio::test]
-async fn swift_resolve_output_stays_off_json_stdout_and_leaves_out_url_credentials() {
+async fn swift_reset_and_resolve_output_stay_off_json_stdout_and_leave_out_url_credentials() {
     let mock = MockRegistry::start().await;
     mount_swift_package(&mock).await;
     let project = swift_project();
     configure_existing_registry(&project, &mock.url());
 
     let output = failing_resolve_with_credentials(&project, &mock.url())
-        .args(["--json", "install", SWIFT_PACKAGE])
+        .args(["--json", "install", SWIFT_PACKAGE, "--force"])
         .output()
-        .expect("run Swift install --json with a resolve that prints credentials");
+        .expect("run Swift install --json --force with a reset and resolve that print credentials");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -2509,7 +2511,8 @@ async fn swift_resolve_output_stays_off_json_stdout_and_leaves_out_url_credentia
         .unwrap_or_else(|error| panic!("stdout must be one JSON envelope: {error}\n{stdout}"));
     assert_eq!(envelope["error_code"], "swift", "{envelope}");
     assert!(
-        stderr.contains("Swift resolve stdout")
+        stderr.contains("Removing https://github.com/org/reset.git")
+            && stderr.contains("Swift resolve stdout")
             && stderr.contains("Swift resolve stderr")
             && stderr.contains("github.com/org/private.git")
             && stderr.contains("github.com/org/colored.git"),
