@@ -446,7 +446,7 @@ impl<'de> Deserialize<'de> for BerryLockfile {
 
 fn parse_berry_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
     let BerryLockfile(entries) = serde_yaml::from_str(content)
-        .map_err(|e| LpmError::Script(format!("failed to parse Yarn Berry lockfile: {e}")))?;
+        .map_err(|e| LpmError::Migrate(format!("failed to parse Yarn Berry lockfile: {e}")))?;
     enforce_package_limit(entries.len())?;
     Ok(resolve_entries(entries))
 }
@@ -779,7 +779,7 @@ fn flush_and_start_new(
         });
         Ok(Some(State::InEntry))
     } else {
-        Err(LpmError::Script(format!(
+        Err(LpmError::Migrate(format!(
             "yarn.lock: invalid top-level line: {line}"
         )))
     }
@@ -844,7 +844,7 @@ fn parse_entries(content: &str) -> Result<Vec<YarnEntry>, LpmError> {
                     });
                     state = State::InEntry;
                 } else {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Migrate(format!(
                         "yarn.lock: invalid top-level line: {line}"
                     )));
                 }
@@ -923,7 +923,7 @@ fn parse_entries(content: &str) -> Result<Vec<YarnEntry>, LpmError> {
 
 fn push_entry(entries: &mut Vec<YarnEntry>, entry: YarnEntry) -> Result<(), LpmError> {
     if entry.version.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "yarn.lock: missing version for {}",
             entry.name
         )));

@@ -151,7 +151,7 @@ pub fn parse_str(content: &str, lockfile_version: u32) -> Result<Vec<MigratedPac
     let lockfile = decode_lockfile(content)?;
     let detected_version = lockfile_version_from_field(lockfile.lockfile_version.as_ref())?;
     if detected_version != lockfile_version {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "npm lockfile version changed while parsing: detected {detected_version}, expected {lockfile_version}"
         )));
     }
@@ -160,7 +160,7 @@ pub fn parse_str(content: &str, lockfile_version: u32) -> Result<Vec<MigratedPac
 
 fn decode_lockfile(content: &str) -> Result<NpmLockfile, LpmError> {
     serde_json::from_str(content)
-        .map_err(|error| LpmError::Script(format!("invalid package-lock.json: {error}")))
+        .map_err(|error| LpmError::Migrate(format!("invalid package-lock.json: {error}")))
 }
 
 /// Read and validate `lockfileVersion` from a parsed package-lock snapshot.
@@ -174,18 +174,18 @@ pub(crate) fn lockfile_version_from_field_pub(value: Option<&Value>) -> Result<u
 
 fn lockfile_version_from_field(value: Option<&Value>) -> Result<u32, LpmError> {
     let value = value.ok_or_else(|| {
-        LpmError::Script("package-lock.json is missing lockfileVersion".to_string())
+        LpmError::Migrate("package-lock.json is missing lockfileVersion".to_string())
     })?;
     let raw = value.as_u64().ok_or_else(|| {
-        LpmError::Script("package-lock.json has a non-integer lockfileVersion".to_string())
+        LpmError::Migrate("package-lock.json has a non-integer lockfileVersion".to_string())
     })?;
     let version = u32::try_from(raw).map_err(|_| {
-        LpmError::Script(format!(
+        LpmError::Migrate(format!(
             "package-lock.json lockfileVersion {raw} exceeds the supported integer range"
         ))
     })?;
     if !(1..=3).contains(&version) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "unsupported npm lockfile version {version}; supported versions are 1, 2, and 3"
         )));
     }
@@ -197,7 +197,7 @@ fn parse_lockfile_maps(
     lockfile_version: u32,
 ) -> Result<Vec<MigratedPackage>, LpmError> {
     if !(1..=3).contains(&lockfile_version) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "unsupported npm lockfile version {lockfile_version}; supported versions are 1, 2, and 3"
         )));
     }
@@ -207,15 +207,15 @@ fn parse_lockfile_maps(
     if lockfile_version == 1 {
         return match lockfile.dependencies {
             Some(V1Dependencies::Map(entries)) => finalize_entries(entries),
-            Some(V1Dependencies::NonMap) => Err(LpmError::Script(
+            Some(V1Dependencies::NonMap) => Err(LpmError::Migrate(
                 "npm dependencies must be a package map".to_string(),
             )),
-            None => Err(LpmError::Script(
+            None => Err(LpmError::Migrate(
                 "package-lock.json has no 'packages' or 'dependencies' block".to_string(),
             )),
         };
     }
-    Err(LpmError::Script(
+    Err(LpmError::Migrate(
         "package-lock.json has no 'packages' or 'dependencies' block".to_string(),
     ))
 }
@@ -223,7 +223,7 @@ fn parse_lockfile_maps(
 /// Parse a previously decoded package-lock snapshot.
 pub fn parse_value(json: &Value, lockfile_version: u32) -> Result<Vec<MigratedPackage>, LpmError> {
     if !(1..=3).contains(&lockfile_version) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "unsupported npm lockfile version {lockfile_version}; supported versions are 1, 2, and 3"
         )));
     }
@@ -240,7 +240,7 @@ pub fn parse_value(json: &Value, lockfile_version: u32) -> Result<Vec<MigratedPa
         return parse_dependencies_block(deps);
     }
 
-    Err(LpmError::Script(
+    Err(LpmError::Migrate(
         "package-lock.json has no 'packages' or 'dependencies' block".to_string(),
     ))
 }
@@ -259,7 +259,7 @@ pub fn registry_package_identity<'a>(
     }
     validate_package_path(key)?;
     let name = extract_name_from_key(key).ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Migrate(format!(
             "package-lock.json contains an invalid package path: {key}"
         ))
     })?;
@@ -271,7 +271,7 @@ pub fn registry_package_identity<'a>(
 
 fn validate_package_path(raw: &str) -> Result<(), LpmError> {
     if raw.len() > MAX_NPM_PACKAGE_PATH_BYTES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "package-lock.json package path length exceeds {MAX_NPM_PACKAGE_PATH_BYTES} bytes"
         )));
     }
@@ -285,7 +285,7 @@ fn validate_package_path(raw: &str) -> Result<(), LpmError> {
             .components()
             .any(|component| !matches!(component, std::path::Component::Normal(_)))
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "package-lock.json contains an unsafe package path: {raw}"
         )));
     }
@@ -301,7 +301,7 @@ fn validate_package_path(raw: &str) -> Result<(), LpmError> {
     loop {
         depth += 1;
         if depth > MAX_NPM_PACKAGE_DEPTH {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Migrate(format!(
                 "package-lock.json package path exceeds the maximum nesting depth of {MAX_NPM_PACKAGE_DEPTH}"
             )));
         }
@@ -331,7 +331,7 @@ fn validate_package_path(raw: &str) -> Result<(), LpmError> {
 }
 
 fn invalid_package_path(raw: &str) -> LpmError {
-    LpmError::Script(format!(
+    LpmError::Migrate(format!(
         "package-lock.json contains an invalid package path: {raw}"
     ))
 }
@@ -391,9 +391,11 @@ fn finalize_v2_decoded(decoded: V2PackagesDecoded) -> Result<Vec<MigratedPackage
     for entry in &mut entries {
         dependency_edge_count = dependency_edge_count
             .checked_add(entry.dep_names.len())
-            .ok_or_else(|| LpmError::Script("npm dependency edge count overflowed".to_string()))?;
+            .ok_or_else(|| {
+                LpmError::Internal("npm dependency edge count overflowed".to_string())
+            })?;
         if dependency_edge_count > MAX_NPM_DEPENDENCY_EDGES {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Migrate(format!(
                 "npm lockfile contains more than {MAX_NPM_DEPENDENCY_EDGES} dependency edges"
             )));
         }
@@ -1061,7 +1063,7 @@ fn dependency_names(
     let declared_count = dependencies.map_or(0, serde_json::Map::len)
         + optional_dependencies.map_or(0, serde_json::Map::len);
     if declared_count > MAX_NPM_DEPENDENCIES_PER_PACKAGE {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "npm package {package_name} declares more than 10,000 dependencies"
         )));
     }
@@ -1078,9 +1080,9 @@ fn dependency_names(
 
     *aggregate_count = aggregate_count
         .checked_add(names.len())
-        .ok_or_else(|| LpmError::Script("npm dependency edge count overflowed".to_string()))?;
+        .ok_or_else(|| LpmError::Internal("npm dependency edge count overflowed".to_string()))?;
     if *aggregate_count > MAX_NPM_DEPENDENCY_EDGES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "npm lockfile contains more than {MAX_NPM_DEPENDENCY_EDGES} dependency edges"
         )));
     }
@@ -1136,20 +1138,20 @@ impl<'a> NpmScopeIndex<'a> {
                     .get(entry.key.as_str())
                     .copied()
                     .ok_or_else(|| {
-                        LpmError::Script(format!(
+                        LpmError::Internal(format!(
                             "package-lock.json lost the package scope for {}",
                             entry.key
                         ))
                     })?;
             package_scopes.push(package_scope);
             let (parent_path, _) = split_package_location(&entry.key).ok_or_else(|| {
-                LpmError::Script(format!(
+                LpmError::Migrate(format!(
                     "package-lock.json contains an invalid package path: {}",
                     entry.key
                 ))
             })?;
             let parent_scope = scope_by_path.get(parent_path).copied().ok_or_else(|| {
-                LpmError::Script(format!(
+                LpmError::Internal(format!(
                     "package-lock.json lost the parent package scope for {}",
                     entry.key
                 ))
@@ -1630,14 +1632,14 @@ fn collect_v1_entries(
     depth: usize,
 ) -> Result<(), LpmError> {
     if depth > MAX_V1_DEPTH {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "npm v1 lockfile exceeds the maximum nesting depth of {MAX_V1_DEPTH}"
         )));
     }
     for (name, value) in deps {
         *package_count = package_count
             .checked_add(1)
-            .ok_or_else(|| LpmError::Script("npm package count overflowed".to_string()))?;
+            .ok_or_else(|| LpmError::Internal("npm package count overflowed".to_string()))?;
         enforce_package_limit(*package_count)?;
         validate_v1_package_name(name)?;
         let original_path_len = package_path.len();
@@ -1658,7 +1660,7 @@ fn collect_v1_entries(
                 .map(|requires| requires.keys().cloned().collect())
                 .unwrap_or_default();
             if dep_names.len() > MAX_NPM_DEPENDENCIES_PER_PACKAGE {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Migrate(format!(
                     "npm package {name} declares more than 10,000 dependencies"
                 )));
             }
@@ -1666,10 +1668,10 @@ fn collect_v1_entries(
             *dependency_edge_count = dependency_edge_count
                 .checked_add(dep_names.len())
                 .ok_or_else(|| {
-                    LpmError::Script("npm dependency edge count overflowed".to_string())
+                    LpmError::Internal("npm dependency edge count overflowed".to_string())
                 })?;
             if *dependency_edge_count > MAX_NPM_DEPENDENCY_EDGES {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Migrate(format!(
                     "npm lockfile contains more than {MAX_NPM_DEPENDENCY_EDGES} dependency edges"
                 )));
             }
@@ -1713,7 +1715,9 @@ fn collect_v1_entries(
 fn validate_v1_package_name(name: &str) -> Result<(), LpmError> {
     let mut components = name.split('/');
     let Some(first) = components.next() else {
-        return Err(LpmError::Script("npm v1 package name is empty".to_string()));
+        return Err(LpmError::Migrate(
+            "npm v1 package name is empty".to_string(),
+        ));
     };
     let valid = if first.starts_with('@') {
         first.len() > 1
@@ -1723,7 +1727,7 @@ fn validate_v1_package_name(name: &str) -> Result<(), LpmError> {
         !first.is_empty() && components.next().is_none()
     };
     if !valid || name.contains('\\') {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "npm v1 lockfile contains an invalid package name: {name}"
         )));
     }

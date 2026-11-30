@@ -139,7 +139,7 @@ pub fn to_lockfile_with_registries(
             match (locked.integrity.as_deref(), pkg.integrity) {
                 (Some(recorded), Some(other)) => match compare_sri(recorded, &other) {
                     SriComparison::Disagree => {
-                        return Err(LpmError::Script(format!(
+                        return Err(LpmError::Migrate(format!(
                             "the lockfile records two different integrities for {}@{} from \
                              the same source, and LPM installs one copy of it. Install the \
                              project with its current package manager to settle on one, then \

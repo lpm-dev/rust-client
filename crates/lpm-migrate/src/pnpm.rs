@@ -283,7 +283,7 @@ pub fn parse(path: &Path, _version: u32) -> Result<Vec<MigratedPackage>, LpmErro
 /// Parse pnpm lockfile contents from a string (for testing).
 pub fn parse_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
     let lockfile: PnpmLockfile = serde_yaml::from_str(content)
-        .map_err(|e| LpmError::Script(format!("failed to parse pnpm-lock.yaml: {e}")))?;
+        .map_err(|e| LpmError::Migrate(format!("failed to parse pnpm-lock.yaml: {e}")))?;
 
     let format = detect_format(&lockfile.lockfile_version)?;
     enforce_package_limit(lockfile.packages.len())?;
@@ -450,14 +450,14 @@ enum PnpmFormat {
 /// v9 also uses `name@version` keys; older uses `/name/version`.
 fn detect_format(version_value: &PnpmLockfileVersion) -> Result<PnpmFormat, LpmError> {
     let version = version_value.0.as_deref().ok_or_else(|| {
-        LpmError::Script("pnpm-lock.yaml has a nonnumeric lockfileVersion".to_string())
+        LpmError::Migrate("pnpm-lock.yaml has a nonnumeric lockfileVersion".to_string())
     })?;
     let major = version
         .split('.')
         .next()
         .and_then(|major| major.parse::<u32>().ok())
         .ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Migrate(format!(
                 "pnpm-lock.yaml has an invalid lockfileVersion {version}"
             ))
         })?;
@@ -465,7 +465,7 @@ fn detect_format(version_value: &PnpmLockfileVersion) -> Result<PnpmFormat, LpmE
         9 => Ok(PnpmFormat::V9),
         6 => Ok(PnpmFormat::V6),
         5 => Ok(PnpmFormat::V5),
-        _ => Err(LpmError::Script(format!(
+        _ => Err(LpmError::Migrate(format!(
             "unsupported pnpm lockfile version {version}; supported major versions are 5, 6, and 9"
         ))),
     }
@@ -526,16 +526,16 @@ pub fn clean_pnpm_key(key: &str) -> &str {
 pub fn virtual_store_directory_name(key: &str) -> Result<String, LpmError> {
     let raw = key.strip_prefix('/').unwrap_or(key);
     if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "pnpm lockfile contains an unsafe package instance key: {key}"
         )));
     }
     let last_segment = raw.rsplit('/').next().unwrap_or(raw);
     let version_prefix = last_segment.split('_').next().unwrap_or(last_segment);
     let normalized = if raw.contains('/') && !version_prefix.contains('@') {
-        let split = raw
-            .rfind('/')
-            .ok_or_else(|| LpmError::Script(format!("invalid pnpm package instance key: {key}")))?;
+        let split = raw.rfind('/').ok_or_else(|| {
+            LpmError::Migrate(format!("invalid pnpm package instance key: {key}"))
+        })?;
         format!("{}@{}", &raw[..split], &raw[split + 1..])
     } else {
         raw.to_string()
@@ -545,7 +545,7 @@ pub fn virtual_store_directory_name(key: &str) -> Result<String, LpmError> {
         .replace('(', "_")
         .replace(')', "");
     if directory.is_empty() || directory == "." || directory == ".." || directory.contains('/') {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "pnpm lockfile contains an unsafe package instance key: {key}"
         )));
     }

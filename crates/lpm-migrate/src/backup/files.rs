@@ -8,15 +8,15 @@ use std::path::{Component, Path};
 const FILE_LIMIT: u64 = crate::FOREIGN_LOCKFILE_SIZE_CAP_BYTES;
 
 pub(super) fn relative<'a>(root: &Path, path: &'a Path) -> Result<&'a Path, LpmError> {
-    let rel = path
-        .strip_prefix(root)
-        .map_err(|_| LpmError::Script(format!("{} is outside the project root", path.display())))?;
+    let rel = path.strip_prefix(root).map_err(|_| {
+        LpmError::ProjectFile(format!("{} is outside the project root", path.display()))
+    })?;
     if rel.as_os_str().is_empty()
         || !rel
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "invalid migration path {}",
             path.display()
         )));
@@ -40,7 +40,7 @@ fn parent(root: &Path, path: &Path, create: bool) -> Result<Option<(Dir, OsStrin
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::ProjectFile(format!(
                     "refusing linked or inaccessible migration directory {}: {error}",
                     path.display()
                 )));
@@ -66,7 +66,7 @@ fn regular_exists(directory: &Dir, name: &OsString) -> Result<bool, LpmError> {
         linked || metadata.file_attributes() & 0x0400 != 0
     };
     if linked || !metadata.is_file() || metadata.len() > FILE_LIMIT {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "migration requires a bounded regular file: {}",
             name.to_string_lossy()
         )));
@@ -81,7 +81,7 @@ fn open_regular(directory: &Dir, name: &OsString) -> Result<File, LpmError> {
     let file = directory.open_with(name, &options)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > FILE_LIMIT {
-        return Err(LpmError::Script(
+        return Err(LpmError::ProjectFile(
             "migration requires a bounded regular file".into(),
         ));
     }
@@ -108,14 +108,14 @@ pub(super) fn read(root: &Path, path: &Path, limit: u64) -> Result<Option<Vec<u8
     }
     let file = open_regular(&directory, &name)?;
     if file.metadata()?.len() > limit {
-        return Err(LpmError::Script(
+        return Err(LpmError::Migrate(
             "migration state exceeds size limit".into(),
         ));
     }
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
-        return Err(LpmError::Script(
+        return Err(LpmError::Migrate(
             "migration state exceeds size limit".into(),
         ));
     }
@@ -125,7 +125,9 @@ pub(super) fn read(root: &Path, path: &Path, limit: u64) -> Result<Option<Vec<u8
 fn copy_bounded(source: &mut File, destination: &mut File) -> Result<(), LpmError> {
     let copied = io::copy(&mut source.take(FILE_LIMIT + 1), destination)?;
     if copied > FILE_LIMIT {
-        return Err(LpmError::Script("migration file exceeds size limit".into()));
+        return Err(LpmError::ProjectFile(
+            "migration file exceeds size limit".into(),
+        ));
     }
     Ok(())
 }
@@ -143,7 +145,9 @@ fn copy_and_hash_bounded(source: &mut File, destination: &mut File) -> Result<St
         }
         copied = copied.saturating_add(read as u64);
         if copied > FILE_LIMIT {
-            return Err(LpmError::Script("migration file exceeds size limit".into()));
+            return Err(LpmError::ProjectFile(
+                "migration file exceeds size limit".into(),
+            ));
         }
         let chunk = &buffer[..read];
         hasher.update(chunk);
@@ -229,7 +233,9 @@ fn hash(file: File) -> Result<String, LpmError> {
     let mut hashing = Hashing(sha2::Sha256::new());
     let copied = io::copy(&mut file.take(FILE_LIMIT + 1), &mut hashing)?;
     if copied > FILE_LIMIT {
-        return Err(LpmError::Script("migration file exceeds size limit".into()));
+        return Err(LpmError::ProjectFile(
+            "migration file exceeds size limit".into(),
+        ));
     }
     Ok(hex::encode(hashing.0.finalize()))
 }
@@ -285,7 +291,7 @@ fn open_child_dir(parent: &Dir, name: &str, create: bool) -> Result<Option<Dir>,
         Err(error) if error.kind() == io::ErrorKind::NotFound && create => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::ProjectFile(format!(
                 "refusing linked or inaccessible migration backup directory {name}: {error}"
             )));
         }
@@ -334,7 +340,7 @@ fn drop_inherited_access(directory: &Dir) -> Result<(), LpmError> {
 /// streaming pass and returns that digest and its permission bits.
 pub(super) fn store_blob(root: &Path, path: &Path, blobs: &Dir) -> Result<(String, u32), LpmError> {
     let (directory, name) = parent(root, path, false)?
-        .ok_or_else(|| LpmError::Script("migration source disappeared".into()))?;
+        .ok_or_else(|| LpmError::NotFound("migration source disappeared".into()))?;
     let mut source = open_regular(&directory, &name)?;
     let mode = file_mode(&source)?;
     let sha256 = lpm_common::write_file_atomic_in_dir_with_derived_name(
@@ -387,7 +393,7 @@ pub(super) fn restore(
         Some((sha256, mode)) => {
             let blob = OsString::from(sha256);
             if hash(open_regular(blobs, &blob)?)? != sha256 {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Migrate(format!(
                     "the backup of {} is damaged; nothing was restored from it",
                     path.display()
                 )));
@@ -427,7 +433,7 @@ pub(super) fn directory_missing(root: &Path, path: &Path) -> Result<bool, LpmErr
             Ok(directory) => directory,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
             Err(error) => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::ProjectFile(format!(
                     "refusing linked or inaccessible migration directory {}: {error}",
                     path.display()
                 )));
