@@ -1937,5 +1937,151 @@ fn patch_bare_name_errors_with_list_on_multiple_versions() {
     );
 }
 
+// ─── Error codes ───────────────────────────────────────────────────────
+
+/// Runs `lpm --json <args>` and returns its exit status with the error
+/// envelope it printed on stdout.
+fn json_failure(project: &TempProject, args: &[&str]) -> (Option<i32>, serde_json::Value) {
+    let out = lpm_with_registry(project, "http://127.0.0.1:1")
+        .arg("--json")
+        .args(args)
+        .output()
+        .expect("spawn lpm");
+    let envelope = serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+        panic!(
+            "stdout must hold one JSON envelope ({error}); stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.code(), envelope)
+}
+
+const TWO_LODASH_PATCHES: &str = r#"{
+  "name": "patch-error-codes",
+  "version": "0.0.0",
+  "lpm": {
+    "patchedDependencies": {
+      "lodash@3.10.1": { "path": "patches/lodash@3.10.1.patch", "originalIntegrity": "sha512-a" },
+      "lodash@4.17.21": { "path": "patches/lodash@4.17.21.patch", "originalIntegrity": "sha512-b" }
+    }
+  }
+}"#;
+
+#[test]
+fn patch_dist_tag_selector_is_a_usage_error_with_the_parser_exit_status() {
+    let project = TempProject::empty(r#"{"name":"patch-dist-tag-usage","version":"0.0.0"}"#);
+
+    let (status, envelope) = json_failure(&project, &["patch", "lodash@latest"]);
+
+    assert_eq!(status, Some(2), "{envelope}");
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "value_validation", "{envelope}");
+    assert!(
+        envelope["error"].as_str().unwrap().contains("dist-tag"),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn patch_remove_range_selector_is_a_usage_error_that_leaves_the_manifest_alone() {
+    let project = TempProject::empty(TWO_LODASH_PATCHES);
+
+    let (status, envelope) = json_failure(&project, &["patch-remove", "lodash@^4.0.0"]);
+
+    assert_eq!(status, Some(2), "{envelope}");
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "value_validation", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not accept range selector lodash@^4.0.0"),
+        "{envelope}"
+    );
+    assert_eq!(project.read_file("package.json"), TWO_LODASH_PATCHES);
+}
+
+#[test]
+fn patch_remove_ambiguous_bare_name_reports_the_ambiguous_error_code() {
+    let project = TempProject::empty(TWO_LODASH_PATCHES);
+
+    let (status, envelope) = json_failure(&project, &["patch-remove", "lodash"]);
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "ambiguous", "{envelope}");
+    let error = envelope["error"].as_str().unwrap();
+    assert!(error.contains("lodash@3.10.1"), "{envelope}");
+    assert!(error.contains("lodash@4.17.21"), "{envelope}");
+    assert_eq!(project.read_file("package.json"), TWO_LODASH_PATCHES);
+}
+
+#[test]
+fn patch_remove_dry_run_with_malformed_package_json_reports_the_package_json_error_code() {
+    let project = TempProject::empty("{ this is not json");
+
+    let (status, envelope) =
+        json_failure(&project, &["patch-remove", "--dry-run", "lodash@4.17.21"]);
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "package_json", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("package.json malformed"),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn patch_with_an_unparseable_lockfile_reports_the_lockfile_error_code() {
+    let project = TempProject::empty(r#"{"name":"patch-bad-lockfile","version":"0.0.0"}"#);
+    seed_store_package(&project, "lodash", "4.17.21", &[("index.js", "x\n")]);
+    project.write_file("lpm.lock", "this is [[ not a lockfile");
+
+    let (status, envelope) = json_failure(&project, &["patch", "lodash@4.17.21"]);
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "lockfile", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to read project lockfile"),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn patch_range_selector_without_a_lockfile_reports_not_found() {
+    let project = TempProject::empty(r#"{"name":"patch-range-not-found","version":"0.0.0"}"#);
+
+    let (status, envelope) = json_failure(&project, &["patch", "lodash@^4.17.0"]);
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
+}
+
+#[test]
+fn patch_commit_without_edits_reports_the_patch_error_code() {
+    let project = TempProject::empty(r#"{"name":"patch-commit-code","version":"0.0.0"}"#);
+    seed_store_package(&project, "lodash", "4.17.21", &[("index.js", "x\n")]);
+    let staging = extract_staging(&project, "lodash@4.17.21");
+
+    let (status, envelope) = json_failure(&project, &["patch-commit", staging.to_str().unwrap()]);
+    let _ = std::fs::remove_dir_all(&staging);
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "patch", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("no changes detected"),
+        "{envelope}"
+    );
+}
+
 #[path = "patch_contract/mod.rs"]
 mod patch_contract;

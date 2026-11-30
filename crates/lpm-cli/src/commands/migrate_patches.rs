@@ -231,7 +231,7 @@ pub fn build_plan(
     }
 
     let entries = pnpm.patched_dependencies.as_object().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Migrate(format!(
             "package.json > pnpm.patchedDependencies must be an object, got {}",
             json_kind(&pnpm.patched_dependencies)
         ))
@@ -544,7 +544,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lf = lockfile_with(&[]);
         let err = build_plan(&pkg, dir.path(), &lf).unwrap_err();
-        assert!(format!("{err}").contains("must be an object"));
+        assert!(
+            matches!(&err, LpmError::Migrate(message) if message.contains("must be an object")),
+            "{err:?}"
+        );
     }
 
     #[test]

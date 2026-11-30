@@ -188,7 +188,7 @@ pub(super) fn compute_patch_fingerprints(
         let entry = &patches[key];
         let (name, version) = patch_engine::parse_patch_key(key)?;
         let record = patch_records.get(key).ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Patch(format!(
                 "patch {key} has no checksum record; re-run `lpm install` to refresh lpm.lock"
             ))
         })?;
@@ -283,7 +283,7 @@ pub(super) fn apply_patches_for_install(
     for (key, target) in &parsed_entries {
         let entry = &patches[*key];
         let record = patch_records.get(*key).ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Patch(format!(
                 "patch {key} has no checksum record; re-run `lpm install` to refresh lpm.lock"
             ))
         })?;
@@ -294,12 +294,12 @@ pub(super) fn apply_patches_for_install(
         }
         let (name, version) = target;
         let locations = by_target.get(&(name.as_str(), version.as_str())).ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::NotFound(format!(
                 "{key} declared in lpm.patchedDependencies but not present in node_modules — remove the stale registration with `lpm patch-remove {key}`"
             ))
         })?;
         let drift = || {
-            LpmError::Script(format!(
+            LpmError::Patch(format!(
                 "patch baseline drift for {key}: installed source integrity does not match {} — regenerate with `lpm patch {key}`",
                 entry.original_integrity
             ))
@@ -364,7 +364,7 @@ fn validate_apply_artifact_checksum(
     if artifact.sha256 == record.sha256 {
         return Ok(());
     }
-    Err(LpmError::Script(format!(
+    Err(LpmError::Patch(format!(
         "patch file {} changed after validation; expected {}, found {}",
         entry.path, record.sha256, artifact.sha256
     )))
@@ -378,7 +378,7 @@ fn validate_patch_record_binding(
     if record.path == entry.path && record.original_integrity == entry.original_integrity {
         return Ok(());
     }
-    Err(LpmError::Script(format!(
+    Err(LpmError::Patch(format!(
         "patch checksum record for {key} does not match package.json; re-run `lpm install` to refresh lpm.lock"
     )))
 }
