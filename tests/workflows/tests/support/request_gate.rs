@@ -56,6 +56,9 @@ pub enum Picked {
     /// command's read timeout never passes: the command finishes only if it
     /// stops waiting for it.
     Stall,
+    /// Answer it with headers that promise more body than it sends, so the
+    /// connection closes partway through the answer, as a dropped one does.
+    Cut,
 }
 
 pub struct RequestGate {
@@ -435,9 +438,13 @@ impl Front {
         else {
             return self.forward(&parts, body).await;
         };
-        if let Picked::Stall = picked {
-            self.counts.held.fetch_add(1, Ordering::SeqCst);
-            return stalled();
+        match picked {
+            Picked::Stall => {
+                self.counts.held.fetch_add(1, Ordering::SeqCst);
+                return stalled();
+            }
+            Picked::Cut => return cut(),
+            Picked::Hold => {}
         }
         let target = target(&parts);
         let mut open = OpenRequest::begin(self, target);
@@ -518,6 +525,26 @@ fn stalled() -> Response<Body> {
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+/// A 200 JSON answer that ends after its first bytes although its headers
+/// promise more. The body's length is unknown to hyper, so it sends the
+/// promised length and closes the connection when the body ends short.
+fn cut() -> Response<Body> {
+    let partial = futures_util::stream::once(async {
+        Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"{\"name\":")))
+    });
+    let mut response = Response::new(StreamBody::new(partial).boxed());
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        header::HeaderValue::from_static("4096"),
     );
     response
 }

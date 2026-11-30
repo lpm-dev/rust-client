@@ -2207,27 +2207,25 @@ pub(super) fn propagate_fetch_error(
     // kind, so the user is told to sign in, wait, or what the registry said.
     // A network failure keeps `network`, which a CI job retries on, and names
     // the edge that needed the fetch.
-    if let ResolveError::Registry { failure, .. } = err {
-        if let crate::RegistryFetchFailure::Network(_) = failure {
-            let context = state.edge_resolution_context(
-                edge,
-                ResolutionFailureKind::FetchFailed,
-                String::new(),
-                None,
-                None,
-            );
-            let package = match &context.required_by {
-                Some(required_by) => {
-                    format!("{} (required by {required_by})", context.package_request())
-                }
-                None => context.package_request(),
-            };
-            return Err(ResolveError::Registry {
-                package,
-                failure: failure.clone(),
-            });
-        }
-        return Err(err.clone());
+    if let ResolveError::Registry { package, failure } = err {
+        return Err(ResolveError::dependency_metadata_failure(
+            package.clone(),
+            || {
+                let context = state.edge_resolution_context(
+                    edge,
+                    ResolutionFailureKind::FetchFailed,
+                    String::new(),
+                    None,
+                    None,
+                );
+                crate::resolve::dependency_edge_name(
+                    &context.package,
+                    &context.requested,
+                    context.required_by.as_deref(),
+                )
+            },
+            failure.clone(),
+        ));
     }
     let detail = match err {
         ResolveError::DependencyFetch { detail, .. }

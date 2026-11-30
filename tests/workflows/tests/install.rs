@@ -5750,6 +5750,70 @@ fn json_install_with_the_fallback_resolver_reports_an_unreachable_registry_as_a_
 }
 
 #[tokio::test]
+async fn json_install_reports_a_failed_transitive_fetch_under_its_own_code_with_either_resolver() {
+    use support::request_gate::{Picked, RequestGate};
+
+    const TRANSITIVE_METADATA: [&str; 2] = ["/react-dom", "/api/registry/react-dom"];
+    for resolver in ["greedy", "pubgrub"] {
+        for (cut, code) in [(true, "network"), (false, "auth_required")] {
+            let mock = MockRegistry::start().await;
+            mock.with_manifest_package(
+                serde_json::json!({
+                    "name": "ui-kit",
+                    "version": "2.1.0",
+                    "dependencies": {"react-dom": "^18"}
+                }),
+                &[],
+            )
+            .await;
+            if !cut {
+                for metadata_path in TRANSITIVE_METADATA {
+                    Mock::given(method("GET"))
+                        .and(path(metadata_path))
+                        .respond_with(ResponseTemplate::new(401))
+                        .with_priority(1)
+                        .mount(mock.server())
+                        .await;
+                }
+            }
+            let gate = RequestGate::choosing(&mock.url(), move |request| {
+                (cut && TRANSITIVE_METADATA.contains(&request.uri.path())).then_some(Picked::Cut)
+            });
+            let project = TempProject::empty(
+                r#"{"name":"transitive-fetch-failure","version":"1.0.0","dependencies":{"ui-kit":"2.1.0"}}"#,
+            );
+
+            let output = lpm_with_registry(&project, gate.url())
+                .env("LPM_RESOLVER", resolver)
+                .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+                .args(["--json", "install", "--no-security-summary", "--no-skills"])
+                .output()
+                .expect("run an install whose transitive metadata fetch fails");
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{resolver} {code}: {stdout}\n{stderr}"
+            );
+            let json = assertions::parse_json_output(&output.stdout);
+            assert_eq!(json["error_code"], code, "{resolver}: {json}");
+            if cut {
+                assert!(
+                    json["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("react-dom@^18 (required by ui-kit@2.1.0)"),
+                    "{resolver}: {json}"
+                );
+            }
+            assert!(!project.path().join("node_modules/ui-kit").exists());
+        }
+    }
+}
+
+#[tokio::test]
 async fn install_firewall_enforce_reports_unreadable_saved_login_as_credential_storage_json() {
     let project = warm_public_npm_lockfile_project_for_offline_firewall("enforce").await;
     let mock = MockRegistry::start().await;

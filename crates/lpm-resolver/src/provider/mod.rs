@@ -46,11 +46,9 @@ pub(crate) use policy::{
     version_allowed_by_policy,
 };
 pub(crate) use pubgrub_impl::unusable_versions_of;
-pub(crate) use types::SkippedDependency;
-#[cfg(test)]
-pub(crate) use types::SkippedDependencyReason;
 pub(crate) use types::{LpmDependencyProvider, PubGrubSolution, UnusableVersions};
 pub use types::{NotifyMap, SharedCache, StreamingBfsMetrics, WalkerDone};
+pub(crate) use types::{SkippedDependency, SkippedDependencyReason};
 
 mod prelude {
     #[allow(unused_imports)]

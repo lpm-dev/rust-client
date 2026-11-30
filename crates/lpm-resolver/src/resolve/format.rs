@@ -1,4 +1,5 @@
 use super::prelude::*;
+use crate::provider::SkippedDependencyReason;
 
 #[cfg(test)]
 pub(super) fn root_resolutions_from_solution(
@@ -270,10 +271,30 @@ fn validate_selected_dependency_skips(
                 unusable_packages.push(package);
             }
         }
-        error.get_or_insert_with(|| ResolveError::DependencyFetch {
-            package: parent.package.to_string(),
-            version: parent.version.to_string(),
-            detail: skipped.reason.detail().to_string(),
+        error.get_or_insert_with(|| match &skipped.reason {
+            SkippedDependencyReason::Fetch {
+                failure: Some(failure),
+                ..
+            } => ResolveError::dependency_metadata_failure(
+                CanonicalKey::from(&skipped.child).to_string(),
+                || {
+                    super::dependency_edge_name(
+                        &CanonicalKey::from(&skipped.child).to_string(),
+                        &skipped.requested,
+                        Some(&format!(
+                            "{}@{}",
+                            CanonicalKey::from(&parent.package),
+                            parent.version
+                        )),
+                    )
+                },
+                failure.clone(),
+            ),
+            reason => ResolveError::DependencyFetch {
+                package: parent.package.to_string(),
+                version: parent.version.to_string(),
+                detail: reason.detail().to_string(),
+            },
         });
     }
 
@@ -365,18 +386,15 @@ pub(crate) fn dedupe_peer_superset_packages(_packages: &mut Vec<ResolvedPackage>
 #[cfg(test)]
 mod skipped_dependency_tests {
     use super::*;
-    use crate::provider::SkippedDependencyReason;
 
-    #[test]
-    fn skipped_dependency_from_discarded_parent_version_does_not_affect_solution() {
-        let parent = ResolverPackage::npm("parent");
-        let packages = vec![ResolvedPackage {
+    fn selected(package: &ResolverPackage, version: &str) -> ResolvedPackage {
+        ResolvedPackage {
             resolution_id: lpm_common::ResolutionNodeId::new(1),
             dependency_targets: HashMap::new(),
             optional_dependencies: HashSet::new(),
             peer_targets: HashMap::new(),
-            package: parent.clone(),
-            version: NpmVersion::parse("1.0.0").unwrap(),
+            package: package.clone(),
+            version: NpmVersion::parse(version).unwrap(),
             dependencies: Vec::new(),
             aliases: HashMap::new(),
             peers: Vec::new(),
@@ -385,7 +403,55 @@ mod skipped_dependency_tests {
             platform: None,
             node_engine: None,
             optional: false,
-        }];
+        }
+    }
+
+    #[test]
+    fn a_selected_parents_failed_dependency_fetch_keeps_the_failures_own_code() {
+        let parent = ResolverPackage::npm("ui-kit");
+        let packages = vec![selected(&parent, "2.1.0")];
+        for (failure, named) in [
+            (
+                crate::RegistryFetchFailure::Network("connection reset".into()),
+                "react-dom@^18 (required by ui-kit@2.1.0)",
+            ),
+            (crate::RegistryFetchFailure::AuthRequired, "react-dom"),
+        ] {
+            let skipped = SkippedDependency {
+                parent: parent.clone(),
+                parent_version: "2.1.0".to_string(),
+                child: ResolverPackage::npm("react-dom"),
+                local_name: "react-dom".to_string(),
+                requested: "^18".to_string(),
+                edge_is_optional: false,
+                reason: SkippedDependencyReason::Fetch {
+                    detail: "failed to resolve react-dom@^18".to_string(),
+                    warn_auth: false,
+                    failure: Some(failure.clone()),
+                },
+            };
+
+            let rejected =
+                validate_selected_dependency_skips(&packages, &HashMap::new(), vec![skipped])
+                    .unwrap_err();
+
+            match *rejected.error {
+                ResolveError::Registry {
+                    package,
+                    failure: kept,
+                } => {
+                    assert_eq!(package, named);
+                    assert_eq!(kept, failure);
+                }
+                other => panic!("the fetch failure must keep its code: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_dependency_from_discarded_parent_version_does_not_affect_solution() {
+        let parent = ResolverPackage::npm("parent");
+        let packages = vec![selected(&parent, "1.0.0")];
         let skipped = SkippedDependency {
             parent,
             parent_version: "2.0.0".to_string(),

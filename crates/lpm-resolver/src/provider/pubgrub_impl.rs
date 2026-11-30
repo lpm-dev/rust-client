@@ -619,6 +619,10 @@ impl DependencyProvider for LpmDependencyProvider {
                     let warn_auth = pkg.is_lpm() && e.is_auth_failure();
                     let detail = format!("failed to resolve {pkg}@{dep_range_str}: {e}");
                     tracing::debug!("provisionally skipping dep {dep_name}: {e}");
+                    let failure = match e {
+                        ProviderError::Fetch { failure, .. } => Some(failure),
+                        _ => None,
+                    };
                     self.record_skipped_dependency(SkippedDependency::new(
                         package,
                         version,
@@ -626,7 +630,11 @@ impl DependencyProvider for LpmDependencyProvider {
                         dep_name,
                         dep_range_str,
                         edge_is_optional,
-                        SkippedDependencyReason::Fetch { detail, warn_auth },
+                        SkippedDependencyReason::Fetch {
+                            detail,
+                            warn_auth,
+                            failure,
+                        },
                     ));
                     continue;
                 }

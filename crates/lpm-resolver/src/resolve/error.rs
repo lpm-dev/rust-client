@@ -206,6 +206,49 @@ impl std::fmt::Display for RegistryFetchFailure {
     }
 }
 
+/// A dependency as an edge of the graph, for an error about it:
+/// `react-dom@^18 (required by ui-kit@2.1.0)`. An empty or `*` request is
+/// left out, as is a parent no one knows.
+pub(crate) fn dependency_edge_name(
+    package: &str,
+    requested: &str,
+    required_by: Option<&str>,
+) -> String {
+    let mut name = String::with_capacity(
+        package.len() + requested.len() + required_by.map_or(0, |parent| parent.len() + 15),
+    );
+    name.push_str(package);
+    if !requested.is_empty() && requested != "*" {
+        name.push('@');
+        name.push_str(requested);
+    }
+    if let Some(required_by) = required_by {
+        name.push_str(" (required by ");
+        name.push_str(required_by);
+        name.push(')');
+    }
+    name
+}
+
+impl ResolveError {
+    /// A required dependency whose metadata couldn't be fetched, under the
+    /// failure's own code. A network failure names `edge`, the dependency
+    /// that needed the fetch and its parent: `network` is what a CI job
+    /// retries on, and only the message says which edge it was. Any other
+    /// failure names `package`, the package fetched.
+    pub(crate) fn dependency_metadata_failure(
+        package: String,
+        edge: impl FnOnce() -> String,
+        failure: RegistryFetchFailure,
+    ) -> Self {
+        let package = match failure {
+            RegistryFetchFailure::Network(_) => edge(),
+            _ => package,
+        };
+        Self::Registry { package, failure }
+    }
+}
+
 /// Errors from the resolution process.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ResolveError {

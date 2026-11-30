@@ -88,9 +88,21 @@ pub struct StreamingBfsMetrics {
 
 #[derive(Debug)]
 pub(crate) enum SkippedDependencyReason {
-    Fetch { detail: String, warn_auth: bool },
-    InvalidRange { detail: String },
-    NoMatchingVersion { detail: String },
+    /// The dependency's metadata couldn't be fetched. `failure` keeps a
+    /// failure with its own code (the network, a credential, the registry's
+    /// refusal) so the resolver reports it under that code if the parent
+    /// version is selected.
+    Fetch {
+        detail: String,
+        warn_auth: bool,
+        failure: Option<crate::RegistryFetchFailure>,
+    },
+    InvalidRange {
+        detail: String,
+    },
+    NoMatchingVersion {
+        detail: String,
+    },
 }
 
 impl SkippedDependencyReason {
