@@ -762,6 +762,88 @@ mod tests {
         }
     }
 
+    fn report_url_of(report_url: &str, secrets: &[&str]) -> Option<String> {
+        let body = serde_json::json!({
+            "error": "blocked_by_lpm_firewall",
+            "package": "evil@1.0.0",
+            "display": { "reportUrl": report_url },
+        })
+        .to_string();
+        let error = registry_refusal(403, &json(), &body, &lpm(), secrets);
+        let LpmError::NpmFirewallBlocked(blocked) = error else {
+            panic!("{error:?}");
+        };
+        blocked.packages[0].report_url.clone()
+    }
+
+    #[test]
+    fn an_lpm_firewall_report_link_to_lpm_dev_keeps_its_query_and_fragment() {
+        for (report_url, expected) in [
+            (
+                "https://firewall.lpm.dev/npm/evil/v/1.0.0?from=cli#verdict",
+                "https://firewall.lpm.dev/npm/evil/v/1.0.0?from=cli#verdict",
+            ),
+            (
+                "https://lpm.dev/firewall/evil?decision=d-1",
+                "https://lpm.dev/firewall/evil?decision=d-1",
+            ),
+            (
+                "https://u:pw-s3cret@firewall.lpm.dev/npm/evil?from=cli#verdict",
+                "https://firewall.lpm.dev/npm/evil?from=cli#verdict",
+            ),
+            (
+                "https://firewall.lpm.dev/r?next=https://u:pw-s3cret@up.test/x&from=cli",
+                "https://firewall.lpm.dev/r?next=https://up.test/x&from=cli",
+            ),
+            (
+                "https://firewall.lpm.dev/r?token=lpm_bearer_secret#verdict",
+                "https://firewall.lpm.dev/r?token=<redacted>#verdict",
+            ),
+        ] {
+            assert_eq!(
+                report_url_of(report_url, &["lpm_bearer_secret"]).as_deref(),
+                Some(expected),
+                "{report_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_lpm_firewall_report_link_elsewhere_loses_its_userinfo_query_and_fragment() {
+        for (report_url, expected) in [
+            (
+                "https://u:pw-s3cret@firewall.test/npm/evil?sig=sig-s3cret#frag",
+                "https://firewall.test/npm/evil",
+            ),
+            (
+                "https://firewall.lpm.dev.evil.test/r?sig=sig-s3cret",
+                "https://firewall.lpm.dev.evil.test/r",
+            ),
+            (
+                "https://firewall.lpm.dev@evil.test/r?sig=sig-s3cret",
+                "https://evil.test/r",
+            ),
+            (
+                "http://firewall.lpm.dev/r?sig=sig-s3cret",
+                "http://firewall.lpm.dev/r",
+            ),
+            (
+                "https://firewall.lpm.dev:8443/r?sig=sig-s3cret",
+                "https://firewall.lpm.dev:8443/r",
+            ),
+            (
+                "https://firewall.lpm.dev/r?x=1 see https://u:pw-s3cret@evil.test/?sig=sig-s3cret",
+                "https://firewall.lpm.dev/r see https://evil.test/",
+            ),
+        ] {
+            assert_eq!(
+                report_url_of(report_url, NOTHING).as_deref(),
+                Some(expected),
+                "{report_url}"
+            );
+        }
+    }
+
     #[test]
     fn an_lpm_entitlement_refusal_leaves_out_the_request_s_credentials_and_url_secrets() {
         for code in [

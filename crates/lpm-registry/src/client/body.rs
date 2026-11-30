@@ -674,7 +674,10 @@ pub(super) fn parse_lpm_worker_error_body(body: &str, secrets: &[&str]) -> Optio
                         match_source: text("matchSource", 120),
                         policy_group: None,
                         summary: display_text("summary", 600),
-                        report_url: display_text("reportUrl", 600),
+                        report_url: value
+                            .get("display")
+                            .and_then(|display| json_string_field(display, "reportUrl"))
+                            .and_then(|link| shown_report_url(link, secrets)),
                         block_class: None,
                         bypassable: false,
                     },
@@ -693,6 +696,39 @@ pub(super) fn parse_lpm_worker_error_body(body: &str, secrets: &[&str]) -> Optio
         }),
         _ => None,
     }
+}
+
+/// A firewall report link fit to show. One to LPM.dev keeps its query and
+/// fragment, which its page reads, and loses only userinfo and the
+/// request's `secrets`; any other is cut as any registry text is.
+fn shown_report_url(link: &str, secrets: &[&str]) -> Option<String> {
+    const MAX_CHARS: usize = 600;
+    let prepared = lpm_common::untrusted_text_for_redaction(link);
+    let prepared = prepared.trim();
+    let shown = if is_lpm_dev_link(prepared) {
+        let cut = lpm_common::cut_secret_spans(
+            prepared,
+            lpm_http::url_userinfo_spans_in_value(prepared),
+            lpm_common::secret_spans(prepared, secrets),
+        );
+        lpm_common::sanitize_server_text(&cut, MAX_CHARS)
+    } else {
+        super::error_body::text_without_secrets(link, secrets, MAX_CHARS)
+    };
+    Some(shown).filter(|shown| !shown.is_empty())
+}
+
+/// Whether `link` is one HTTPS URL to lpm.dev or a subdomain of it on the
+/// default port, with nothing around it.
+fn is_lpm_dev_link(link: &str) -> bool {
+    !link.contains(|ch: char| ch.is_whitespace() || ch.is_control())
+        && reqwest::Url::parse(link).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.port().is_none()
+                && url
+                    .host_str()
+                    .is_some_and(|host| host == "lpm.dev" || host.ends_with(".lpm.dev"))
+        })
 }
 
 /// Splits `name@version`, keeping a scoped name's leading `@`.

@@ -1048,7 +1048,15 @@ fn sanitize_parsed_url_secrets(url: &reqwest::Url) -> Option<String> {
 /// start, after a leading `//`, and the URLs nested in its path lose their
 /// secrets too.
 pub fn redact_url_secrets(url: &str) -> std::borrow::Cow<'_, str> {
-    without_spans(url, url_secret_spans(url, UrlText::Value))
+    without_spans(url, url_secret_spans(url, UrlText::Value, true))
+}
+
+/// The byte ranges of `url`, one URL value, that hold its userinfo and that
+/// of the URLs nested in it, read as [`redact_url_secrets`] reads them, for
+/// a link whose query and fragment are kept, as one to the registry's own
+/// site. In no particular order and possibly overlapping.
+pub fn url_userinfo_spans_in_value(url: &str) -> Vec<std::ops::Range<usize>> {
+    url_secret_spans(url, UrlText::Value, false)
 }
 
 /// `text` with the userinfo, query and fragment of every URL in it cut
@@ -1090,7 +1098,7 @@ pub fn redact_url_secrets(url: &str) -> std::borrow::Cow<'_, str> {
 /// URL or before a URL nested in its path. A URL without a query or
 /// fragment keeps its path.
 pub fn redact_urls_in_text(text: &str) -> std::borrow::Cow<'_, str> {
-    without_spans(text, url_secret_spans(text, UrlText::Prose))
+    without_spans(text, url_secret_spans(text, UrlText::Prose, true))
 }
 
 /// [`redact_urls_in_text`] for text whose lines each stand alone, such as a
@@ -1099,14 +1107,14 @@ pub fn redact_urls_in_text(text: &str) -> std::borrow::Cow<'_, str> {
 /// the line breaks stay. Userinfo still crosses a line break as
 /// [`redact_urls_in_text`] reads it, since a password can hold one.
 pub fn redact_urls_in_lines(text: &str) -> std::borrow::Cow<'_, str> {
-    without_spans(text, url_secret_spans(text, UrlText::Lines))
+    without_spans(text, url_secret_spans(text, UrlText::Lines, true))
 }
 
 /// The byte ranges [`redact_urls_in_text`] cuts out of `text`, in no
 /// particular order and possibly overlapping, for a caller that cuts other
 /// spans out of the same text at once.
 pub fn url_secret_spans_in_text(text: &str) -> Vec<std::ops::Range<usize>> {
-    url_secret_spans(text, UrlText::Prose)
+    url_secret_spans(text, UrlText::Prose, true)
 }
 
 /// What holds the URLs [`url_secret_spans`] looks for.
@@ -1129,12 +1137,13 @@ impl UrlText {
     }
 }
 
-/// The byte ranges of `text` that are a URL's userinfo, query or fragment,
-/// in no particular order and possibly overlapping. Linear in `text`: each
-/// search resumes where the last one stopped, a `:` inside an authority
-/// already read belongs to that URL, and the URLs in one run of text after
-/// the first that has a query share that query's span.
-fn url_secret_spans(text: &str, kind: UrlText) -> Vec<std::ops::Range<usize>> {
+/// The byte ranges of `text` that are a URL's userinfo, and its query or
+/// fragment when `queries`, in no particular order and possibly
+/// overlapping. Linear in `text`: each search resumes where the last one
+/// stopped, a `:` inside an authority already read belongs to that URL, and
+/// the URLs in one run of text after the first that has a query share that
+/// query's span.
+fn url_secret_spans(text: &str, kind: UrlText, queries: bool) -> Vec<std::ops::Range<usize>> {
     let bytes = text.as_bytes();
     let mut heads = UrlHeads {
         text,
@@ -1142,7 +1151,7 @@ fn url_secret_spans(text: &str, kind: UrlText) -> Vec<std::ops::Range<usize>> {
         schemeless: kind == UrlText::Value,
     }
     .peekable();
-    let mut scanner = UrlScanner::new(bytes, kind);
+    let mut scanner = UrlScanner::new(bytes, kind, queries);
     if kind == UrlText::Value {
         let head = value_head(bytes);
         while heads.next_if(|next| next.colon <= head.colon).is_some() {}
@@ -1339,6 +1348,8 @@ struct PendingQuery {
 struct UrlScanner<'a> {
     bytes: &'a [u8],
     kind: UrlText,
+    /// Whether queries and fragments are cut, as well as userinfo.
+    queries: bool,
     spans: Vec<std::ops::Range<usize>>,
     /// Where the last authority or userinfo read ends: a `:` before it
     /// belongs to that URL.
@@ -1360,10 +1371,11 @@ struct UrlScanner<'a> {
 }
 
 impl<'a> UrlScanner<'a> {
-    fn new(bytes: &'a [u8], kind: UrlText) -> Self {
+    fn new(bytes: &'a [u8], kind: UrlText, queries: bool) -> Self {
         Self {
             bytes,
             kind,
+            queries,
             spans: Vec::new(),
             heads_from: 0,
             pending: None,
@@ -1381,9 +1393,9 @@ impl<'a> UrlScanner<'a> {
         }
     }
 
-    /// Cuts the userinfo of the URL at `head`, whose authority ends where
-    /// the URL starting `next` does at the latest, and its query unless it
-    /// shares one.
+    /// Cuts the userinfo of the URL at `head`, whose authority the URL
+    /// starting at `next` may end (see [`Self::authority`]), and, when the
+    /// scan cuts queries, its query unless it shares one.
     fn read(&mut self, head: UrlHead, next: Option<usize>) {
         if let Some(pending) = &self.pending {
             if head.colon >= pending.run_end {
@@ -1400,6 +1412,9 @@ impl<'a> UrlScanner<'a> {
         }
         let host_start = userinfo_end.unwrap_or(head.authority_start);
         self.heads_from = authority_end.max(host_start);
+        if !self.queries {
+            return;
+        }
         let quote = quote_before(self.bytes, head.start);
         if let Some(pending) = &mut self.pending {
             // In the path of the URL whose query its run shares.
@@ -4068,6 +4083,30 @@ mod permanent_tls_failure_tests {
             redact_url_secrets("git+ssh\n2://alice:pw-s3cret@proxy.test/x?sig=sig-s3cret"),
             "git+ssh\n2://proxy.test/x"
         );
+    }
+
+    #[test]
+    fn url_userinfo_spans_in_value_keep_the_query_and_fragment_and_cut_nested_userinfo() {
+        for (value, expected) in [
+            (
+                "https://u:pw-s3cret@h.test/r?from=cli#verdict",
+                "https://h.test/r?from=cli#verdict",
+            ),
+            (
+                "https://h.test/r?next=https://u:pw-s3cret@up.test/x?sig=s&from=cli",
+                "https://h.test/r?next=https://up.test/x?sig=s&from=cli",
+            ),
+            (
+                "https://h.test/r?from=cli#verdict",
+                "https://h.test/r?from=cli#verdict",
+            ),
+        ] {
+            assert_eq!(
+                without_spans(value, url_userinfo_spans_in_value(value)),
+                expected,
+                "{value}"
+            );
+        }
     }
 
     #[test]
