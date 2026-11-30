@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::DEPLOY_WORKSPACE_DIR;
 use super::manifest_rewrite::read_manifest_value;
+use crate::commands::migrate::lockfile_failure;
 
 pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
     source_cwd: &Path,
@@ -27,9 +28,10 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
     };
     let source_lockfile = lpm_lockfile::Lockfile::read_for_project(source_cwd)
         .map_err(|e| {
-            LpmError::Lockfile(format!(
-                "deploy: failed to read source lockfile {source_lockfile_path:?}: {e}"
-            ))
+            lockfile_failure(
+                format_args!("deploy: failed to read source lockfile {source_lockfile_path:?}"),
+                e,
+            )
         })?
         .lockfile;
 
@@ -93,7 +95,7 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
     let package_count = pruned.packages.len();
     pruned
         .write_all(&output_dir.join(lpm_lockfile::LOCKFILE_NAME))
-        .map_err(|e| LpmError::Lockfile(format!("deploy: failed to write pruned lockfile: {e}")))?;
+        .map_err(|e| lockfile_failure("deploy: failed to write pruned lockfile", e))?;
 
     Ok(Some(package_count))
 }

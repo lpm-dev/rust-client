@@ -429,7 +429,7 @@ async fn migrate_and_install(
 
         if let Err(e) = result.lockfile.write_all(&lockfile_path) {
             render_migration_failure_with_rollback(&e, &mut migration_backup);
-            return Err(LpmError::Lockfile(format!("failed to write lockfile: {e}")));
+            return Err(lockfile_failure("failed to write lockfile", e));
         }
 
         // Coalesce validated `pnpm.overrides`, `pnpm.patchedDependencies`, and
@@ -809,6 +809,36 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
     Ok(())
 }
 
+/// Reports an `lpm.lock` failure under `context`: a filesystem failure as
+/// `Io`, anything about the lockfile's content as `Lockfile`.
+pub(crate) fn lockfile_failure(
+    context: impl std::fmt::Display,
+    error: lpm_lockfile::LockfileError,
+) -> LpmError {
+    match error {
+        lpm_lockfile::LockfileError::Io(detail) => {
+            LpmError::Io(std::io::Error::other(format!("{context}: {detail}")))
+        }
+        not_found @ lpm_lockfile::LockfileError::NotFound(_) => LpmError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{context}: {not_found}"),
+        )),
+        content => LpmError::Lockfile(format!("{context}: {content}")),
+    }
+}
+
+fn ci_template_write_error(path: &Path, error: LpmError) -> LpmError {
+    let context = format!("failed to write CI template {}", path.display());
+    match error {
+        LpmError::Io(error) => LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("{context}: {error}"),
+        )),
+        LpmError::ProjectFile(reason) => LpmError::ProjectFile(format!("{context}: {reason}")),
+        other => other,
+    }
+}
+
 fn render_migration_failure_with_rollback(
     error: &impl std::fmt::Display,
     backup: &mut MigrationBackup,
@@ -978,16 +1008,8 @@ fn generate_ci_template(
 
     backup.backup_files(cwd, &[output_path.as_path()])?;
 
-    backup::write_output(cwd, &output_path, template.as_bytes()).map_err(|e| match e {
-        LpmError::Io(error) => LpmError::Io(std::io::Error::new(
-            error.kind(),
-            format!(
-                "failed to write CI template {}: {error}",
-                output_path.display()
-            ),
-        )),
-        refusal => refusal,
-    })?;
+    backup::write_output(cwd, &output_path, template.as_bytes())
+        .map_err(|e| ci_template_write_error(&output_path, e))?;
 
     if !json {
         install_ui::done_untrusted(&format!(
@@ -1731,4 +1753,57 @@ fn registry_changes_json(changes: &[RegistryChange]) -> serde_json::Value {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lockfile_failure_reports_a_filesystem_failure_as_io_and_bad_content_as_lockfile() {
+        let io = lockfile_failure(
+            "failed to write lockfile",
+            lpm_lockfile::LockfileError::Io("failed to write /app/lpm.lock: disk full".into()),
+        );
+        assert!(
+            matches!(
+                &io,
+                LpmError::Io(error)
+                    if error.to_string() == "failed to write lockfile: failed to write /app/lpm.lock: disk full"
+            ),
+            "{io:?}"
+        );
+
+        let content = lockfile_failure(
+            "failed to write lockfile",
+            lpm_lockfile::LockfileError::Serialize("bad value".into()),
+        );
+        assert!(
+            matches!(
+                &content,
+                LpmError::Lockfile(message)
+                    if message == "failed to write lockfile: failed to serialize lockfile: bad value"
+            ),
+            "{content:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_ci_template_write_keeps_the_project_file_code_and_names_the_template() {
+        let path = Path::new("/app/.github/workflows/ci.lpm.yml");
+
+        let refusal = ci_template_write_error(
+            path,
+            LpmError::ProjectFile("migration requires a bounded regular file: ci.lpm.yml".into()),
+        );
+
+        assert!(
+            matches!(
+                &refusal,
+                LpmError::ProjectFile(message)
+                    if message == "failed to write CI template /app/.github/workflows/ci.lpm.yml: migration requires a bounded regular file: ci.lpm.yml"
+            ),
+            "{refusal:?}"
+        );
+    }
 }

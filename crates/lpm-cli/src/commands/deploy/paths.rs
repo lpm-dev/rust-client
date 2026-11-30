@@ -33,6 +33,10 @@ pub(in crate::commands::deploy) fn resolve_deploy_target(
     test_pattern: &[String],
     force: bool,
 ) -> Result<DeployPlan, LpmError> {
+    debug_assert!(
+        !filters.is_empty() || !filter_prod.is_empty(),
+        "the parser requires --filter or --filter-prod"
+    );
     // 1. Resolve target via the shared install_targets helper.
     //    has_packages=true so we never hit the "ambiguous root refresh" branch.
     //    workspace_root_flag=false because deploy never targets the root manifest.
