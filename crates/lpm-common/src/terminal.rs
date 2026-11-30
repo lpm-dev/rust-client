@@ -134,56 +134,96 @@ fn sanitize_terminal(input: &str, whitespace: WhitespacePolicy) -> Cow<'_, str> 
 /// characters included. Removing a sequence can join the text on either
 /// side, so redact secrets after this and sanitize for display last.
 pub fn strip_terminal_escapes(input: &str) -> Cow<'_, str> {
-    TerminalEscapeStripper::default().strip(input)
+    strip_with(&mut EscapeMachine::default(), input)
 }
 
 /// Removes terminal escape sequences from text that arrives in pieces, such
 /// as a child process's output read line by line: a sequence that starts in
-/// one piece and ends in a later one is still removed whole.
-#[derive(Debug, Default)]
+/// one piece and ends in a later one is still removed whole. A string
+/// sequence (OSC, DCS, SOS, PM, APC) ends at a line break, which is kept,
+/// so one stray introducer can't swallow every later line of the stream.
+#[derive(Debug)]
 pub struct TerminalEscapeStripper {
     escapes: EscapeMachine,
+}
+
+impl Default for TerminalEscapeStripper {
+    fn default() -> Self {
+        Self {
+            escapes: EscapeMachine {
+                state: State::Ground,
+                strings_end_at_line_breaks: true,
+            },
+        }
+    }
 }
 
 impl TerminalEscapeStripper {
     /// `chunk` without the escape sequences in it, or in progress when it
     /// starts. Text that is neither is returned borrowed.
     pub fn strip<'a>(&mut self, chunk: &'a str) -> Cow<'a, str> {
-        let mut output: Option<String> = None;
-        for (index, ch) in chunk.char_indices() {
-            match self.escapes.step(ch) {
-                Step::Text(ch) | Step::Recovered(ch) => push_if_owned(&mut output, ch),
-                Step::Sequence => {
-                    mark_changed(&mut output, chunk, index);
-                }
+        strip_with(&mut self.escapes, chunk)
+    }
+}
+
+fn strip_with<'a>(escapes: &mut EscapeMachine, input: &'a str) -> Cow<'a, str> {
+    let mut output: Option<String> = None;
+    for (index, ch) in input.char_indices() {
+        match escapes.step(ch) {
+            Step::Text(ch) | Step::Recovered(ch) => push_if_owned(&mut output, ch),
+            Step::Sequence => {
+                mark_changed(&mut output, input, index);
             }
         }
-        match output {
-            Some(output) => Cow::Owned(output),
-            None => Cow::Borrowed(chunk),
-        }
+    }
+    match output {
+        Some(output) => Cow::Owned(output),
+        None => Cow::Borrowed(input),
     }
 }
 
 /// Untrusted text made ready for secret redaction: escape sequences
-/// removed, line breaks and tabs turned into spaces, and every other
-/// control and invisible format character dropped, so a secret split by
-/// any of them is whole again where a redactor looks for it. Sanitize the
-/// redacted result for display as usual.
+/// removed, and every control but tab, line feed and carriage return
+/// dropped with every Unicode default-ignorable code point, so a secret
+/// split by any of them is whole again where a redactor looks for it. Tabs
+/// and line breaks stay, since they may be the text's structure: a
+/// redactor matches across them, and URL redaction reads them as part of a
+/// URL, as URL parsers skip them. Sanitize the redacted result for display
+/// as usual, which flattens the line breaks.
 pub fn untrusted_text_for_redaction(input: &str) -> Cow<'_, str> {
     let stripped = strip_terminal_escapes(input);
-    if !stripped.chars().any(is_terminal_control) {
+    let invisible = |ch: char| {
+        (is_terminal_control(ch) && !matches!(ch, '\t' | '\n' | '\r')) || is_default_ignorable(ch)
+    };
+    if !stripped.chars().any(invisible) {
         return stripped;
     }
-    Cow::Owned(
-        stripped
-            .chars()
-            .filter_map(|ch| match ch {
-                '\n' | '\r' | '\t' => Some(' '),
-                _ if is_terminal_control(ch) => None,
-                _ => Some(ch),
-            })
-            .collect(),
+    Cow::Owned(stripped.chars().filter(|&ch| !invisible(ch)).collect())
+}
+
+/// Unicode's default-ignorable code points: characters a renderer shows
+/// as nothing, such as the soft hyphen, zero-width characters, bidi
+/// controls, Hangul fillers, variation selectors and tags.
+#[inline]
+fn is_default_ignorable(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00ad
+            | 0x034f
+            | 0x061c
+            | 0x115f..=0x1160
+            | 0x17b4..=0x17b5
+            | 0x180b..=0x180f
+            | 0x200b..=0x200f
+            | 0x202a..=0x202e
+            | 0x2060..=0x206f
+            | 0x3164
+            | 0xfe00..=0xfe0f
+            | 0xfeff
+            | 0xffa0
+            | 0x1bca0..=0x1bca3
+            | 0x1d173..=0x1d17a
+            | 0xe0000..=0xe0fff
     )
 }
 
@@ -200,11 +240,22 @@ enum Step {
 #[derive(Debug, Default)]
 struct EscapeMachine {
     state: State,
+    /// Whether a line break ends a string sequence and is kept, as a
+    /// stream's stripper wants; the sanitizer lets an unterminated string
+    /// consume the rest of its input instead.
+    strings_end_at_line_breaks: bool,
 }
 
 impl EscapeMachine {
     #[inline]
     fn step(&mut self, ch: char) -> Step {
+        if self.strings_end_at_line_breaks
+            && matches!(ch, '\n' | '\r')
+            && matches!(self.state, State::String(_) | State::StringEscape(_))
+        {
+            self.state = State::Ground;
+            return Step::Text(ch);
+        }
         let (next, step) = match self.state {
             State::Ground => match ch {
                 '\u{001b}' => (State::Escape, Step::Sequence),
@@ -228,6 +279,11 @@ impl EscapeMachine {
             },
             State::EscapeIntermediate => match ch {
                 '\u{001b}' => (State::Escape, Step::Sequence),
+                '\u{009b}' => (State::Csi, Step::Sequence),
+                '\u{009d}' => (State::String(StringControl::Osc), Step::Sequence),
+                '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
+                    (State::String(StringControl::Other), Step::Sequence)
+                }
                 '\u{0020}'..='\u{002f}' => (State::EscapeIntermediate, Step::Sequence),
                 '\u{0030}'..='\u{007e}' => (State::Ground, Step::Sequence),
                 _ => (State::Ground, Step::Recovered(ch)),
@@ -349,33 +405,194 @@ mod server_text_tests {
     fn a_sequence_split_across_pieces_is_removed_whole() {
         let mut stripper = TerminalEscapeStripper::default();
         let first = stripper.strip("https://user:pass\x1b]8;;");
-        let second = stripper.strip("evil\nmore\x07word@host/x");
+        let second = stripper.strip("evil\x07word@host/x");
         assert_eq!(format!("{first}{second}"), "https://user:password@host/x");
+    }
+
+    #[test]
+    fn the_stream_stripper_ends_an_unterminated_string_at_a_line_break() {
+        for introducer in [
+            "\x1b]", "\x1bP", "\x1bX", "\x1b^", "\x1b_", "\u{9d}", "\u{90}",
+        ] {
+            let mut stripper = TerminalEscapeStripper::default();
+            let line = format!("building {introducer}8;;stray payload\n");
+            let first = stripper.strip(&line);
+            let second = stripper.strip("compiled 3 files\n");
+            let third = stripper.strip("done\r\n");
+            assert_eq!(
+                format!("{first}{second}{third}"),
+                "building \ncompiled 3 files\ndone\r\n",
+                "{introducer:?}"
+            );
+        }
+        let mut stripper = TerminalEscapeStripper::default();
+        assert_eq!(
+            stripper.strip("a\x1b]0;title\x1b\rb\x1b]8;;x\x07c"),
+            "a\rbc"
+        );
+    }
+
+    #[test]
+    fn an_introducer_after_an_escape_intermediate_starts_its_sequence() {
+        for (input, expected) in [
+            ("npm_01234\x1b \u{9b}0m56789abcdef", "npm_0123456789abcdef"),
+            (
+                "npm_01234\x1b(\u{9d}0;title\x0756789abcdef",
+                "npm_0123456789abcdef",
+            ),
+            (
+                "npm_01234\x1b#\u{90}payload\u{9c}56789abcdef",
+                "npm_0123456789abcdef",
+            ),
+            (
+                "npm_01234\x1b \u{98}payload\x1b\\56789abcdef",
+                "npm_0123456789abcdef",
+            ),
+            (
+                "npm_01234\x1b \u{9e}payload\u{9c}56789abcdef",
+                "npm_0123456789abcdef",
+            ),
+            (
+                "npm_01234\x1b \u{9f}payload\u{9c}56789abcdef",
+                "npm_0123456789abcdef",
+            ),
+        ] {
+            assert_eq!(sanitize_terminal_inline(input), expected, "{input:?}");
+            assert_eq!(strip_terminal_escapes(input), expected, "{input:?}");
+            assert_eq!(
+                TerminalEscapeStripper::default().strip(input),
+                expected,
+                "{input:?}"
+            );
+            assert_eq!(untrusted_text_for_redaction(input), expected, "{input:?}");
+        }
+    }
+
+    /// Inputs that reach every state of the escape grammar, and leave it
+    /// through each kind of character.
+    fn escape_grammar_corpus() -> Vec<String> {
+        let states = [
+            "",
+            "\x1b",
+            "\x1b ",
+            "\x1b \x21",
+            "\x1b[",
+            "\x1b[31",
+            "\u{9b}",
+            "\x1b]",
+            "\x1b]8;;",
+            "\u{9d}",
+            "\x1bP",
+            "\u{90}",
+            "\x1b]\x1b",
+            "\x1bP\x1b",
+        ];
+        let next = [
+            "", "\x1b", "\u{9b}", "\u{9d}", "\u{90}", "\u{98}", "\u{9e}", "\u{9f}", "\u{9c}",
+            "\x07", "\\", "[", "]", "P", " ", "!", "0", "m", "@", "~", "\x7f", "\u{80}", "\n",
+            "\r\n", "\t", "\u{200b}", "\u{202e}", "é", "x",
+        ];
+        let mut corpus = Vec::with_capacity(states.len() * next.len() * next.len());
+        for state in states {
+            for first in next {
+                for second in next {
+                    corpus.push(format!("a{state}{first}b{second}c"));
+                }
+            }
+        }
+        corpus
+    }
+
+    #[test]
+    fn stripping_is_idempotent_over_every_state() {
+        for input in escape_grammar_corpus() {
+            let stripped = strip_terminal_escapes(&input);
+            assert_eq!(strip_terminal_escapes(&stripped), stripped, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn sanitizing_after_stripping_matches_sanitizing_alone() {
+        let mut corpus = escape_grammar_corpus();
+        corpus.extend(
+            [
+                "a\x1b[31mred\x1b[0m \x1b]52;c;clip\x07 \u{202e}x\ry",
+                "\x1b]52;c;clipboard\x1b[2Jstill-terminal-payload",
+                "\x1b\u{0080}recovered",
+            ]
+            .map(str::to_owned),
+        );
+        for input in corpus {
+            assert_eq!(
+                sanitize_terminal_inline(&strip_terminal_escapes(&input)),
+                sanitize_terminal_inline(&input),
+                "{input:?}"
+            );
+        }
     }
 
     #[test]
     fn text_for_redaction_joins_a_secret_split_by_controls_or_invisible_characters() {
         assert_eq!(
-            untrusted_text_for_redaction("npm_se\x07cr\u{200b}e\x1b[0mt\nnext\tcol"),
-            "npm_secret next col"
+            untrusted_text_for_redaction("npm_se\x07cr\u{200b}e\x1b[0mt\nnext\tcol\r\n"),
+            "npm_secret\nnext\tcol\r\n"
         );
         assert!(matches!(
-            untrusted_text_for_redaction("nothing to change"),
+            untrusted_text_for_redaction("nothing to change\n\tat all"),
             Cow::Borrowed(_)
         ));
     }
 
     #[test]
-    fn sanitizing_after_stripping_matches_sanitizing_alone() {
-        for input in [
-            "a\x1b[31mred\x1b[0m \x1b]52;c;clip\x07 \u{202e}x\ry",
-            "\x1b]52;c;clipboard\x1b[2Jstill-terminal-payload",
-            "\x1b\u{0080}recovered",
-        ] {
+    fn text_for_redaction_drops_every_control_but_line_breaks_and_tabs() {
+        for ch in (0u32..0x20)
+            .chain(0x7f..0xa0)
+            .filter_map(char::from_u32)
+            .filter(|ch| !matches!(ch, '\t' | '\n' | '\r' | '\u{1b}' | '\u{90}' | '\u{98}'))
+            .filter(|ch| !matches!(ch, '\u{9b}' | '\u{9d}' | '\u{9e}' | '\u{9f}'))
+        {
             assert_eq!(
-                sanitize_terminal_inline(&strip_terminal_escapes(input)),
-                sanitize_terminal_inline(input),
-                "{input:?}"
+                untrusted_text_for_redaction(&format!("npm_se{ch}cret")),
+                "npm_secret",
+                "{ch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_for_redaction_drops_every_default_ignorable_code_point() {
+        for (first, last) in [
+            (0x00ad, 0x00ad),
+            (0x034f, 0x034f),
+            (0x061c, 0x061c),
+            (0x115f, 0x1160),
+            (0x17b4, 0x17b5),
+            (0x180b, 0x180f),
+            (0x200b, 0x200f),
+            (0x202a, 0x202e),
+            (0x2060, 0x206f),
+            (0x3164, 0x3164),
+            (0xfe00, 0xfe0f),
+            (0xfeff, 0xfeff),
+            (0xffa0, 0xffa0),
+            (0x1bca0, 0x1bca3),
+            (0x1d173, 0x1d17a),
+            (0xe0000, 0xe0fff),
+        ] {
+            for code in first..=last {
+                let ch = char::from_u32(code).unwrap();
+                assert_eq!(
+                    untrusted_text_for_redaction(&format!("npm_se{ch}cret")),
+                    "npm_secret",
+                    "U+{code:04X}"
+                );
+            }
+        }
+        for kept in ["e\u{301}", "\u{1f468}", "ü", "\u{3000}", "\u{a0}"] {
+            assert_eq!(
+                untrusted_text_for_redaction(&format!("npm_{kept}")),
+                format!("npm_{kept}"),
+                "{kept:?}"
             );
         }
     }

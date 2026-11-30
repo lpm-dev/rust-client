@@ -335,21 +335,62 @@ pub fn lpm_registry_url_is_accepted(url: &str) -> bool {
 }
 
 /// Redacts an exact credential value from untrusted text without allocating
-/// when the value is empty or absent.
+/// when the value is empty or absent. The value is found even where tabs or
+/// line breaks sit between its characters, as text a server wrapped or a
+/// pasted secret carries them, and the whole span goes, breaks included.
 pub fn redact_exact_secret<'a>(text: &'a str, secret: &str) -> std::borrow::Cow<'a, str> {
-    if secret.is_empty() || !text.contains(secret) {
+    let is_break = |ch: char| matches!(ch, '\t' | '\n' | '\r');
+    if secret.is_empty() {
         return std::borrow::Cow::Borrowed(text);
     }
-    std::borrow::Cow::Owned(text.replace(secret, "<redacted>"))
+    if !text.contains(is_break) && !secret.contains(is_break) {
+        if !text.contains(secret) {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        return std::borrow::Cow::Owned(text.replace(secret, "<redacted>"));
+    }
+    let needle: String = secret.chars().filter(|&ch| !is_break(ch)).collect();
+    if needle.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    // Searches the text with its breaks taken out, then maps each match back
+    // to the span of `text` it covers: `offsets` holds, for each byte of
+    // `joined`, the offset of that byte in `text`.
+    let mut joined = String::with_capacity(text.len());
+    let mut offsets = Vec::with_capacity(text.len());
+    for (offset, ch) in text.char_indices() {
+        if !is_break(ch) {
+            joined.push(ch);
+            offsets.extend(offset..offset + ch.len_utf8());
+        }
+    }
+    let mut redacted: Option<String> = None;
+    let mut copied = 0;
+    for (start, matched) in joined.match_indices(needle.as_str()) {
+        let span_start = offsets[start];
+        let span_end = offsets[start + matched.len() - 1] + 1;
+        let redacted = redacted.get_or_insert_with(|| String::with_capacity(text.len()));
+        redacted.push_str(&text[copied..span_start]);
+        redacted.push_str("<redacted>");
+        copied = span_end;
+    }
+    match redacted {
+        Some(mut redacted) => {
+            redacted.push_str(&text[copied..]);
+            std::borrow::Cow::Owned(redacted)
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    }
 }
 
-/// Redacts every non-empty secret in `secrets` from untrusted text without
-/// allocating when none of them appear.
+/// Redacts every non-empty secret in `secrets` from untrusted text as
+/// [`redact_exact_secret`] does, without allocating when none of them
+/// appear.
 pub fn redact_exact_secrets<'a>(text: &'a str, secrets: &[&str]) -> std::borrow::Cow<'a, str> {
     let mut redacted = std::borrow::Cow::Borrowed(text);
     for &secret in secrets {
-        if !secret.is_empty() && redacted.contains(secret) {
-            redacted = std::borrow::Cow::Owned(redacted.replace(secret, "<redacted>"));
+        if let std::borrow::Cow::Owned(without) = redact_exact_secret(&redacted, secret) {
+            redacted = std::borrow::Cow::Owned(without);
         }
     }
     redacted
@@ -1424,6 +1465,61 @@ mod tests {
         assert_eq!(
             redacted,
             "rejected token=<redacted> otp=<redacted> proof=<redacted>"
+        );
+    }
+
+    #[test]
+    fn redact_exact_secret_removes_a_secret_split_by_line_breaks_or_tabs() {
+        for (input, expected) in [
+            ("token npm_0123\n456789 end", "token <redacted> end"),
+            ("token npm_01\r\n23\t4567\n89!", "token <redacted>!"),
+            (
+                "a npm_0123456789 b npm_012\n3456789",
+                "a <redacted> b <redacted>",
+            ),
+            ("\nnpm_0123456789\n", "\n<redacted>\n"),
+            ("ü npm_01234\n56789 ü", "ü <redacted> ü"),
+        ] {
+            assert_eq!(
+                redact_exact_secret(input, "npm_0123456789"),
+                expected,
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            redact_exact_secrets(
+                "a npm_01\n23456789 b otp\t987\n654",
+                &["npm_0123456789", "otp987654"]
+            ),
+            "a <redacted> b <redacted>"
+        );
+    }
+
+    #[test]
+    fn redact_exact_secret_borrows_text_where_a_split_secret_does_not_complete() {
+        for input in [
+            "token npm_0123\n45678 end",
+            "token npm_0123 456789 end",
+            "no line breaks npm_012345678",
+            "\n\t\r",
+        ] {
+            assert!(
+                matches!(redact_exact_secret(input, "npm_0123456789"), std::borrow::Cow::Borrowed(text) if text == input),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_exact_secret_stays_linear_on_long_line_broken_text() {
+        let text = "npm_012345678\n".repeat(50_000);
+        let started = std::time::Instant::now();
+        let redacted = redact_exact_secret(&text, &format!("{}x", "npm_012345678".repeat(40)));
+        assert!(matches!(redacted, std::borrow::Cow::Borrowed(_)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
         );
     }
 }
