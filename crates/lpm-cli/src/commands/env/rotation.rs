@@ -1147,7 +1147,7 @@ pub(super) async fn env_rotate_sharing_key(
             .interact()
             .map_prompt_err(|e| LpmError::Env(format!("confirmation prompt failed: {e}")))?;
     if typed != "ROTATE" {
-        return Err(LpmError::Env(
+        return Err(LpmError::ConfirmationDeclined(
             "rotation cancelled — no server-side or local state changed.".into(),
         ));
     }

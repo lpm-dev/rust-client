@@ -553,8 +553,9 @@ fn clear(
         .interact()
         .map_prompt_err(|error| LpmError::Env(format!("prompt failed: {error}")))?;
     if !confirmed {
-        output::info("nothing was changed");
-        return Ok(());
+        return Err(LpmError::ConfirmationDeclined(
+            "Clearing personal overrides cancelled; nothing changed.".into(),
+        ));
     }
     let change = lpm_vault::overrides::remove_reviewed(project_dir, &reviewed, &removals)
         .map_err(vault_error)?;

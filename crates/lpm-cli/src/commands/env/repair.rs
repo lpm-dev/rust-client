@@ -4,6 +4,7 @@
 use lpm_common::LpmError;
 use lpm_vault::{CompanionRepair, CompanionReview};
 
+use crate::prompt::PromptResultExt as _;
 use crate::{install_ui, output};
 
 pub(super) fn env_repair(
@@ -50,10 +51,11 @@ pub(super) fn env_repair(
             let confirmed = cliclack::confirm("Repair this env project's newer data?")
                 .initial_value(false)
                 .interact()
-                .map_err(|error| LpmError::Env(format!("prompt failed: {error}")))?;
+                .map_prompt_err(|error| LpmError::Env(format!("prompt failed: {error}")))?;
             if !confirmed {
-                output::info("nothing was changed");
-                return Ok(());
+                return Err(LpmError::ConfirmationDeclined(
+                    "Repair cancelled; nothing changed.".into(),
+                ));
             }
         }
     }

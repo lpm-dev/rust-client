@@ -1555,6 +1555,15 @@ async fn env_pair_refuses_when_stdin_is_not_a_tty_and_yes_flag_absent() {
         stderr.contains("interactive terminal") || stderr.contains("--yes"),
         "stderr must explain why the pair refused and how to bypass: {stderr}"
     );
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .args(["--json", "env", "pair", "notty1"])
+        .output()
+        .expect("failed to spawn lpm --json env pair without --yes");
+    assert_eq!(output.status.code(), Some(1));
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "confirmation_required", "{json}");
 }
 
 #[tokio::test]
@@ -4085,6 +4094,86 @@ async fn env_oidc_allow_github_rejects_malformed_repository_ids_before_network()
                 .contains("repository ID must be a positive decimal integer of at most 20 digits")
         );
         assert!(mock.server().received_requests().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn env_push_and_pull_need_yes_without_a_terminal_or_with_json_and_change_nothing() {
+    let project = TempProject::empty(r#"{"name":"push-pull-confirm","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    let registry_url = mock.url();
+    let vault_id = "vault-push-pull-confirm";
+    project.write_file(
+        "lpm.json",
+        &serde_json::json!({
+            "vault": vault_id,
+            "vaultSync": {
+                "authorityCheckpoints": {
+                    "personal": {
+                        (registry_url.clone()): {
+                            "account-1": {
+                                "version": 7,
+                                "syncedAt": "2026-09-05T00:00:00Z",
+                            },
+                        },
+                    },
+                },
+            },
+        })
+        .to_string(),
+    );
+    write_file_backed_vault(
+        &project,
+        vault_id,
+        serde_json::json!({"environments": {"default": {"API_KEY": "secret"}}}),
+    );
+    write_private_file(
+        &project.home().join(".lpm").join(".vault-key"),
+        hex::encode([0x31; 32]),
+    );
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &registry_url,
+            access_token: Some("session-access-token"),
+            refresh_token: Some("refresh-token"),
+            session_access_expires_at: Some("2030-01-01T00:00:00Z"),
+        }],
+    );
+    Mock::given(method("POST"))
+        .and(path(format!("/api/vaults/{vault_id}/sync")))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(mock.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/vaults/{vault_id}/sync")))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(mock.server())
+        .await;
+
+    for action in ["push", "pull"] {
+        let output = lpm(&project)
+            .env("LPM_REGISTRY_URL", &registry_url)
+            .args(["env", action])
+            .output()
+            .expect("run env action without a terminal");
+        assert_eq!(output.status.code(), Some(1), "{action}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("needs `--yes`"),
+            "{action} must say it needs --yes:\n{stderr}"
+        );
+
+        let output = lpm(&project)
+            .env("LPM_REGISTRY_URL", &registry_url)
+            .args(["--json", "env", action])
+            .output()
+            .expect("run env action with --json");
+        assert_eq!(output.status.code(), Some(1), "{action}");
+        let json = parse_json_output(&output.stdout);
+        assert_eq!(json["error_code"], "confirmation_required", "{action}: {json}");
     }
 }
 

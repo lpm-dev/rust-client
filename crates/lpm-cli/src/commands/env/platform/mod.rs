@@ -2396,7 +2396,19 @@ pub(super) async fn vars_platform_push(
         println!();
     }
 
-    if !yes && !json_output {
+    if !yes && (json_output || !crate::commands::web_auth::terminal_is_interactive()) {
+        return Err(LpmError::ConfirmationRequired {
+            command: "lpm env push",
+            change: format!(
+                "push {} added, {} changed and {} removed value(s) to {display_name}",
+                diff.added_count(),
+                diff.updated_count(),
+                diff.removed_count()
+            ),
+            help: "Review the changes in an interactive terminal, then run it again with `--yes`. It asks only in an interactive terminal, and never with `--json`.",
+        });
+    }
+    if !yes {
         let confirmed = cliclack::confirm(format!(
             "Push {} added, {} changed, {} removed to {display_name}?",
             diff.added_count(),
@@ -2407,8 +2419,9 @@ pub(super) async fn vars_platform_push(
         .interact()
         .map_prompt_err(|error| LpmError::Env(format!("prompt failed: {error}")))?;
         if !confirmed {
-            output::info("cancelled");
-            return Ok(());
+            return Err(LpmError::ConfirmationDeclined(format!(
+                "Push to {display_name} cancelled; nothing changed."
+            )));
         }
     }
 
@@ -2883,7 +2896,17 @@ pub(super) async fn vars_platform_pull(
         }
         println!();
     }
-    if !yes && !json_output {
+    if !yes && (json_output || !crate::commands::web_auth::terminal_is_interactive()) {
+        return Err(LpmError::ConfirmationRequired {
+            command: "lpm env pull",
+            change: format!(
+                "import {} value(s) from {display_name} into {env_name}",
+                values.len()
+            ),
+            help: "Review the keys in an interactive terminal, then run it again with `--yes`. It asks only in an interactive terminal, and never with `--json`.",
+        });
+    }
+    if !yes {
         let confirmed = cliclack::confirm(crate::prompt::untrusted(format!(
             "Import {} value(s) from {display_name} into {env_name}?",
             values.len()
@@ -2892,8 +2915,9 @@ pub(super) async fn vars_platform_pull(
         .interact()
         .map_prompt_err(|error| LpmError::Env(format!("prompt failed: {error}")))?;
         if !confirmed {
-            output::info("cancelled");
-            return Ok(());
+            return Err(LpmError::ConfirmationDeclined(format!(
+                "Pull from {display_name} cancelled; nothing changed."
+            )));
         }
     }
     let pairs = values

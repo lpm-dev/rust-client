@@ -208,14 +208,14 @@ fn prompt_pair_confirmation() -> Result<(), LpmError> {
             .map_err(|e| LpmError::Env(format!("read from stdin failed: {e}")))?;
         if bytes == 0 {
             // EOF — treat as decline rather than approve.
-            return Err(LpmError::Env(
+            return Err(LpmError::ConfirmationDeclined(
                 "pair aborted: no input received (stdin closed before a decision was made)".into(),
             ));
         }
         match parse_pair_decision(&line) {
             Some(PairDecision::Approve) => return Ok(()),
             Some(PairDecision::Decline) => {
-                return Err(LpmError::Env(
+                return Err(LpmError::ConfirmationDeclined(
                     "pair aborted by user. No wrapping key was sent.".into(),
                 ));
             }
@@ -239,13 +239,12 @@ pub(super) async fn env_pair(
     // social-engineered pairing code to the registry.
     if !parsed.yes {
         use std::io::IsTerminal;
-        if !std::io::stdin().is_terminal() {
-            return Err(LpmError::Env(
-                "`lpm env pair` requires an interactive terminal so you can verify the \
-                 browser identity. Re-run from a terminal directly (not from a pipe, \
-                 heredoc, or CI), or pass `--yes` to skip the prompt (NOT recommended)."
-                    .into(),
-            ));
+        if json_output || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return Err(LpmError::ConfirmationRequired {
+                command: "lpm env pair",
+                change: "send this account's key to the browser being paired".into(),
+                help: "Run it from an interactive terminal to verify the browser's identity first; `--yes` skips that check and is not recommended. It asks only in an interactive terminal, and never with `--json`.",
+            });
         }
     }
 

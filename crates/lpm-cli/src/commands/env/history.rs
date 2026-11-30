@@ -17,6 +17,7 @@ use serde::Serialize;
 use time::{OffsetDateTime, UtcOffset};
 
 use super::arguments::HistoryAction;
+use crate::prompt::PromptResultExt as _;
 use crate::{install_ui, output};
 
 /// What removing a value from history means on `device`.
@@ -152,7 +153,7 @@ fn confirm(question: &str, yes: bool, json_output: bool) -> Result<Option<bool>,
         .initial_value(false)
         .interact()
         .map(Some)
-        .map_err(|error| LpmError::Env(format!("prompt failed: {error}")))
+        .map_prompt_err(|error| LpmError::Env(format!("prompt failed: {error}")))
 }
 
 /// Returns `ms` on this computer's clock. An offset the system won't tell
@@ -1010,8 +1011,9 @@ fn history_off(
             ));
         }
         Some(false) => {
-            output::info("nothing was changed");
-            return Ok(());
+            return Err(LpmError::ConfirmationDeclined(
+                "Turning off local history cancelled; nothing changed.".into(),
+            ));
         }
         Some(true) => {}
     }
@@ -1235,8 +1237,9 @@ fn history_forget(
             ));
         }
         Some(false) => {
-            output::info("nothing was changed");
-            return Ok(());
+            return Err(LpmError::ConfirmationDeclined(
+                "Removing the value from local history cancelled; nothing changed.".into(),
+            ));
         }
         Some(true) => {}
     }
@@ -1785,8 +1788,9 @@ pub(super) fn env_rollback(
             ));
         }
         Some(false) => {
-            output::info("nothing was changed");
-            return Ok(());
+            return Err(LpmError::ConfirmationDeclined(
+                "Rollback cancelled; nothing changed.".into(),
+            ));
         }
         Some(true) => {}
     }

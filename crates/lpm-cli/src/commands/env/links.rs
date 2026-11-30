@@ -9,6 +9,7 @@ use lpm_common::LpmError;
 use lpm_vault::FolderLink;
 
 use crate::output;
+use crate::prompt::PromptResultExt as _;
 
 /// Lets `project_dir` use the env project its lpm.json names once it is
 /// linked: at a terminal, asks whether to link it; elsewhere refuses with
@@ -48,9 +49,9 @@ fn ask_to_link(
     ))
     .initial_value(false)
     .interact()
-    .map_err(|error| LpmError::Env(format!("prompt failed: {error}")))?;
+    .map_prompt_err(|error| LpmError::Env(format!("prompt failed: {error}")))?;
     if !link {
-        return Err(LpmError::EnvProjectRefused(unlinked.refusal()));
+        return Err(LpmError::ConfirmationDeclined(unlinked.refusal()));
     }
     lpm_vault::link_folder_to_vault_id(project_dir, &unlinked.vault_id)
         .map(drop)
@@ -123,11 +124,13 @@ fn confirm_link(
     let confirmed = cliclack::confirm(question)
         .initial_value(false)
         .interact()
-        .map_err(|error| LpmError::Env(format!("prompt failed: {error}")))?;
+        .map_prompt_err(|error| LpmError::Env(format!("prompt failed: {error}")))?;
     if confirmed {
         Ok(())
     } else {
-        Err(LpmError::ExitCode(1))
+        Err(LpmError::ConfirmationDeclined(
+            "Linking this folder cancelled; nothing changed.".into(),
+        ))
     }
 }
 
