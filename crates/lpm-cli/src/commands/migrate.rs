@@ -810,12 +810,16 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
 }
 
 /// Reports an `lpm.lock` failure under `context`: a filesystem failure as
-/// `Io`, anything about the lockfile's content as `Lockfile`.
+/// `Io`, with the operating system's kind when a read failed, anything about
+/// the lockfile's content as `Lockfile`.
 pub(crate) fn lockfile_failure(
     context: impl std::fmt::Display,
     error: lpm_lockfile::LockfileError,
 ) -> LpmError {
     match error {
+        read @ lpm_lockfile::LockfileError::Read { kind, .. } => {
+            LpmError::Io(std::io::Error::new(kind, format!("{context}: {read}")))
+        }
         lpm_lockfile::LockfileError::Io(detail) => {
             LpmError::Io(std::io::Error::other(format!("{context}: {detail}")))
         }
@@ -1772,6 +1776,24 @@ mod tests {
                     if error.to_string() == "failed to write lockfile: failed to write /app/lpm.lock: disk full"
             ),
             "{io:?}"
+        );
+
+        let read = lockfile_failure(
+            "deploy: failed to read source lockfile",
+            lpm_lockfile::LockfileError::Read {
+                path: "/app/lpm.lock".into(),
+                kind: std::io::ErrorKind::PermissionDenied,
+                message: "failed to read file /app/lpm.lock: permission denied".into(),
+            },
+        );
+        assert!(
+            matches!(
+                &read,
+                LpmError::Io(error)
+                    if error.kind() == std::io::ErrorKind::PermissionDenied
+                        && error.to_string() == "deploy: failed to read source lockfile: IO error: failed to read file /app/lpm.lock: permission denied"
+            ),
+            "{read:?}"
         );
 
         let content = lockfile_failure(

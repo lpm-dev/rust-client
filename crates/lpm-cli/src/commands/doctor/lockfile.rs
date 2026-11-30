@@ -83,9 +83,9 @@ pub(super) fn fix_obsolete_binary_lockfile(project_dir: &Path) -> Result<(), lpm
 }
 
 /// A failure locating the project's `lpm.lock`, which reads and parses it: a
-/// missing lockfile is `not_found`, a filesystem failure `io`, and a file that
-/// isn't a valid lockfile `lockfile`. `LockfileError::Io` carries only text,
-/// so the I/O kind can't be kept.
+/// missing lockfile is `not_found`, a filesystem failure `io`, with the
+/// operating system's kind when the read failed, and a file that isn't a
+/// valid lockfile `lockfile`.
 fn lockfile_read_failure(
     project_dir: &Path,
     error: lpm_lockfile::LockfileError,
@@ -97,6 +97,9 @@ fn lockfile_read_failure(
     );
     match error {
         lpm_lockfile::LockfileError::NotFound(_) => LpmError::NotFound(message),
+        lpm_lockfile::LockfileError::Read { kind, .. } => {
+            LpmError::Io(std::io::Error::new(kind, message))
+        }
         lpm_lockfile::LockfileError::Io(_) => LpmError::Io(std::io::Error::other(message)),
         _ => LpmError::Lockfile(message),
     }
@@ -581,6 +584,28 @@ mod tests {
 
         assert_eq!(error.error_code(), "not_found");
         assert!(error.to_string().contains("not found"));
+    }
+
+    #[test]
+    fn fix_obsolete_binary_lockfile_keeps_the_kind_of_a_lockfile_read_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("lpm.lock");
+        std::fs::create_dir(&lock_path).unwrap();
+        std::fs::write(dir.path().join("lpm.lockb"), b"LPMB leftover").unwrap();
+        let read_failure = lpm_common::read_text_file_capped(
+            &lock_path,
+            lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
+        )
+        .expect_err("a directory is not a readable lockfile");
+        assert_ne!(read_failure.kind(), std::io::ErrorKind::Other);
+
+        let error = fix_obsolete_binary_lockfile(dir.path()).unwrap_err();
+
+        assert!(
+            matches!(&error, lpm_common::LpmError::Io(io) if io.kind() == read_failure.kind()),
+            "the read's kind must survive: {error:?}"
+        );
+        assert!(dir.path().join("lpm.lockb").exists());
     }
 
     #[test]

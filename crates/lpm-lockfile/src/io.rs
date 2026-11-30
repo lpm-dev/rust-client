@@ -7,8 +7,13 @@ use crate::{
 };
 
 fn read_authoritative_toml(path: &Path) -> Result<String, LockfileError> {
-    lpm_common::read_text_file_capped(path, TOML_LOCKFILE_SIZE_CAP_BYTES)
-        .map_err(|error| LockfileError::Io(error.to_string()))
+    lpm_common::read_text_file_capped(path, TOML_LOCKFILE_SIZE_CAP_BYTES).map_err(|error| {
+        LockfileError::Read {
+            path: error.path().to_path_buf(),
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    })
 }
 
 impl ValidatedLockfile {
