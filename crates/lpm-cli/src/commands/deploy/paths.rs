@@ -17,10 +17,9 @@ pub(in crate::commands::deploy) struct DeployPlan {
 
 /// Resolve the deploy target from CLI flags and validate the output directory.
 ///
-/// Returns a [`DeployPlan`] on success, or an actionable [`LpmError::Script`]
-/// describing what's wrong. Validation rules:
+/// Returns a [`DeployPlan`] on success, or an actionable error describing
+/// what's wrong, [`LpmError::Deploy`] for a refusal. Validation rules:
 ///
-/// - a filter must be non-empty
 /// - filters must match exactly one workspace member
 /// - The output directory must NOT be inside the workspace tree (self-deploy
 ///   loop prevention)
@@ -34,12 +33,6 @@ pub(in crate::commands::deploy) fn resolve_deploy_target(
     test_pattern: &[String],
     force: bool,
 ) -> Result<DeployPlan, LpmError> {
-    if filters.is_empty() && filter_prod.is_empty() {
-        return Err(LpmError::Script(
-            "lpm deploy requires --filter <expr> or --filter-prod <expr> to identify the workspace member to deploy".into(),
-        ));
-    }
-
     // 1. Resolve target via the shared install_targets helper.
     //    has_packages=true so we never hit the "ambiguous root refresh" branch.
     //    workspace_root_flag=false because deploy never targets the root manifest.
@@ -55,14 +48,14 @@ pub(in crate::commands::deploy) fn resolve_deploy_target(
 
     // 2. Single-member assertion.
     if targets.member_manifests.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::NotFound(format!(
             "lpm deploy: --filter {filters:?} matched no workspace members. \
              Refine the filter to point at exactly one member."
         )));
     }
     if targets.member_manifests.len() > 1 {
-        return Err(LpmError::Script(format!(
-            "lpm deploy: --filter {:?} matched {} workspace members; deploy requires exactly one. \
+        return Err(LpmError::Deploy(format!(
+            "--filter {:?} matched {} workspace members; deploy requires exactly one. \
              Refine the filter to target a single member.",
             filters,
             targets.member_manifests.len()
@@ -109,16 +102,19 @@ pub(in crate::commands::deploy) fn validate_output_dir(
     let normalized = lexical_normalize(&cwd.join(output_dir));
 
     if let Some(git_directory) = git_directory_holding(&normalized) {
-        return Err(LpmError::Script(format!(
-            "lpm deploy: output directory {output_dir:?} is in the git directory {}, whose hooks and config git runs. \
+        return Err(LpmError::Deploy(format!(
+            "output directory {output_dir:?} is in the git directory {}, whose hooks and config git runs. \
              Choose a directory outside it.",
             git_directory.display()
         )));
     }
     let mounts = read_mounts().map_err(|error| {
-        LpmError::Script(format!(
-            "lpm deploy: can't read the system's mounts to check that output directory {output_dir:?} \
-             overlaps none of the workspace, the LPM home and the home directory: {error}"
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "lpm deploy: can't read the system's mounts to check that output directory {output_dir:?} \
+                 overlaps none of the workspace, the LPM home and the home directory: {error}"
+            ),
         ))
     })?;
 
@@ -132,15 +128,15 @@ pub(in crate::commands::deploy) fn validate_output_dir(
         let output_canonical = canonicalize_or_partial(&normalized);
 
         if is_within(&normalized, &workspace.root, &mounts) {
-            return Err(LpmError::Script(format!(
-                "lpm deploy: output directory {output_dir:?} resolves to {output_canonical:?} \
+            return Err(LpmError::Deploy(format!(
+                "output directory {output_dir:?} resolves to {output_canonical:?} \
                  which is inside the workspace at {workspace_canonical:?}. \
                  Choose an output directory outside the workspace to prevent self-deploy loops."
             )));
         }
         if is_within(&workspace.root, &normalized, &mounts) {
-            return Err(LpmError::Script(format!(
-                "lpm deploy: output directory {output_dir:?} overlaps the workspace at {workspace_canonical:?}. \
+            return Err(LpmError::Deploy(format!(
+                "output directory {output_dir:?} overlaps the workspace at {workspace_canonical:?}. \
                  Choose a directory that does not contain the workspace."
             )));
         }
@@ -152,8 +148,8 @@ pub(in crate::commands::deploy) fn validate_output_dir(
         && (is_within(&normalized, root.root(), &mounts)
             || is_within(root.root(), &normalized, &mounts))
     {
-        return Err(LpmError::Script(format!(
-            "lpm deploy: output directory {output_dir:?} overlaps the LPM home at {}, \
+        return Err(LpmError::Deploy(format!(
+            "output directory {output_dir:?} overlaps the LPM home at {}, \
              which holds login state, env secrets and packages. Choose a directory outside it.",
             root.root().display()
         )));
@@ -161,8 +157,8 @@ pub(in crate::commands::deploy) fn validate_output_dir(
     if let Some(home) = dirs::home_dir()
         && is_within(&home, &normalized, &mounts)
     {
-        return Err(LpmError::Script(format!(
-            "lpm deploy: output directory {output_dir:?} holds the home directory {}. \
+        return Err(LpmError::Deploy(format!(
+            "output directory {output_dir:?} holds the home directory {}. \
              Choose a directory of its own.",
             home.display()
         )));
@@ -180,22 +176,22 @@ pub(in crate::commands::deploy) fn validate_output_dir(
     // and we deliberately never remove anything until the gate has passed.
     if normalized.exists() {
         if !normalized.is_dir() {
-            return Err(LpmError::Script(format!(
-                "lpm deploy: output directory {output_dir:?} is not a directory. \
+            return Err(LpmError::Deploy(format!(
+                "output directory {output_dir:?} is not a directory. \
                  Choose a directory, or a path that doesn't exist yet."
             )));
         }
         // The removal never enters a mount, so it would stop at one with
         // part of the output deleted.
         if force && is_mount_point(&normalized, &mounts) {
-            return Err(LpmError::Script(format!(
-                "lpm deploy: output directory {output_dir:?} is a mount point, which --force can't delete and recreate. \
+            return Err(LpmError::Deploy(format!(
+                "output directory {output_dir:?} is a mount point, which --force can't delete and recreate. \
                  Empty it and deploy without --force, or deploy into a directory inside it."
             )));
         }
         if force && let Some(mount) = mount_point_within(&normalized, &mounts) {
-            return Err(LpmError::Script(format!(
-                "lpm deploy: output directory {output_dir:?} holds the mount point {}, which --force can't delete: \
+            return Err(LpmError::Deploy(format!(
+                "output directory {output_dir:?} holds the mount point {}, which --force can't delete: \
                  it would stop there with part of the output deleted. Unmount it, or choose a directory that holds none.",
                 mount.display()
             )));
@@ -203,8 +199,8 @@ pub(in crate::commands::deploy) fn validate_output_dir(
         let is_empty =
             std::fs::read_dir(&normalized).map_or(true, |mut iter| iter.next().is_none());
         if !is_empty && !force {
-            return Err(LpmError::Script(format!(
-                "lpm deploy: output directory {output_dir:?} is not empty. \
+            return Err(LpmError::Deploy(format!(
+                "output directory {output_dir:?} is not empty. \
                  Use --force to overwrite, or choose an empty/nonexistent output directory."
             )));
         }
@@ -227,15 +223,16 @@ fn refuse_changeable_output(output: &Path, typed: &Path) -> Result<(), LpmError>
         .unwrap_or_else(|| Path::new("/"));
     match lpm_common::path_trust::first_changeable_directory(existing, lpm_common::current_uid()) {
         Ok(None) => Ok(()),
-        Ok(Some(changeable)) => Err(LpmError::Script(format!(
-            "lpm deploy: other users can change {} ({}), so they could redirect what the deploy \
+        Ok(Some(changeable)) => Err(LpmError::Deploy(format!(
+            "other users can change {} ({}), so they could redirect what the deploy \
              writes to output directory {typed:?}. Choose an output whose directories only you, \
              or root, can change.",
             changeable.directory.display(),
             changeable.reason
         ))),
-        Err(error) => Err(LpmError::Script(format!(
-            "lpm deploy: can't check who can change output directory {typed:?}: {error}"
+        Err(error) => Err(LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("lpm deploy: can't check who can change output directory {typed:?}: {error}"),
         ))),
     }
 }
@@ -259,9 +256,12 @@ impl Output {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => create_output(path)?,
             Err(error) => {
-                return Err(LpmError::Script(format!(
-                    "lpm deploy: can't inspect output directory {}: {error}",
-                    path.display()
+                return Err(LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "lpm deploy: can't inspect output directory {}: {error}",
+                        path.display()
+                    ),
                 )));
             }
         }
@@ -279,8 +279,8 @@ impl Output {
         if output_identity(&self.path)? == self.identity {
             Ok(())
         } else {
-            Err(LpmError::Script(format!(
-                "lpm deploy: output directory {} changed while the deploy ran, so it stopped. \
+            Err(LpmError::Deploy(format!(
+                "output directory {} changed while the deploy ran, so it stopped. \
                  Check what replaced it, then deploy again.",
                 self.path.display()
             )))
@@ -296,9 +296,12 @@ fn create_output(path: &Path) -> Result<(), LpmError> {
         builder.mode(0o755);
     }
     let failed = |error: std::io::Error| {
-        LpmError::Script(format!(
-            "lpm deploy: failed to create output directory {}: {error}",
-            path.display()
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "lpm deploy: failed to create output directory {}: {error}",
+                path.display()
+            ),
         ))
     };
     if let Some(parent) = path.parent()
@@ -309,8 +312,8 @@ fn create_output(path: &Path) -> Result<(), LpmError> {
     match builder.recursive(false).create(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Err(LpmError::Script(format!(
-                "lpm deploy: output directory {} appeared as the deploy was about to create it. \
+            Err(LpmError::Deploy(format!(
+                "output directory {} appeared as the deploy was about to create it. \
                  Check what made it, then deploy again.",
                 path.display()
             )))
@@ -324,9 +327,12 @@ fn output_identity(path: &Path) -> Result<(u64, u64), LpmError> {
     cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
         .and_then(|directory| lpm_common::atomic_write::file_identity(&directory.into_std_file()))
         .map_err(|error| {
-            LpmError::Script(format!(
-                "lpm deploy: can't open output directory {}: {error}",
-                path.display()
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "lpm deploy: can't open output directory {}: {error}",
+                    path.display()
+                ),
             ))
         })
 }

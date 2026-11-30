@@ -43,9 +43,9 @@ pub(in crate::commands::deploy) fn rewrite_workspace_protocol_in_deploy_manifest
     // output dir is intentionally outside the workspace tree (enforced
     // at target resolution), so we can't discover from there.
     let workspace = lpm_workspace::discover_workspace(source_cwd)
-        .map_err(|e| LpmError::Script(format!("workspace discovery failed: {e}")))?
+        .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?
         .ok_or_else(|| {
-            LpmError::Script(
+            LpmError::Workspace(
                 "deploy: source must be inside a workspace (no workspace found)".into(),
             )
         })?;
@@ -54,13 +54,14 @@ pub(in crate::commands::deploy) fn rewrite_workspace_protocol_in_deploy_manifest
     let content =
         lpm_common::read_text_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
             .map_err(|e| {
-            LpmError::Script(format!(
-                "failed to read deploy manifest at {manifest_path:?}: {e}"
+            LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to read deploy manifest at {manifest_path:?}: {e}"),
             ))
         })?;
 
-    let mut doc: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
-        .map_err(|e| LpmError::Script(format!("invalid package.json in deploy output: {e}")))?;
+    let mut doc: serde_json::Value =
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))?;
 
     let mut total_rewritten = 0;
 
@@ -78,7 +79,7 @@ pub(in crate::commands::deploy) fn rewrite_workspace_protocol_in_deploy_manifest
             .collect();
 
         let resolved = lpm_workspace::resolve_workspace_protocol(&mut temp_deps, &workspace)
-            .map_err(|e| LpmError::Script(format!("deploy: workspace protocol error: {e}")))?;
+            .map_err(|e| LpmError::Workspace(format!("deploy: workspace protocol error: {e}")))?;
 
         // Apply each rewrite back into the section_obj, preserving the
         // original key order.
@@ -100,10 +101,14 @@ pub(in crate::commands::deploy) fn rewrite_workspace_protocol_in_deploy_manifest
     // link to it, which `write_member_source`'s copies never make.
     if total_rewritten > 0 {
         let updated = serde_json::to_string_pretty(&doc)
-            .map_err(|e| LpmError::Script(format!("failed to serialize deploy manifest: {e}")))?;
+            .map_err(|e| LpmError::Internal(format!("failed to serialize deploy manifest: {e}")))?;
         let _ = std::fs::remove_file(&manifest_path);
-        std::fs::write(&manifest_path, format!("{updated}\n"))
-            .map_err(|e| LpmError::Script(format!("failed to write deploy manifest: {e}")))?;
+        std::fs::write(&manifest_path, format!("{updated}\n")).map_err(|e| {
+            LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to write deploy manifest: {e}"),
+            ))
+        })?;
     }
 
     Ok(total_rewritten)
@@ -134,13 +139,14 @@ pub(in crate::commands::deploy) fn strip_dev_dependencies_from_deploy_manifest(
     let content =
         lpm_common::read_text_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
             .map_err(|e| {
-            LpmError::Script(format!(
-                "failed to read deploy manifest at {manifest_path:?}: {e}"
+            LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to read deploy manifest at {manifest_path:?}: {e}"),
             ))
         })?;
 
-    let mut doc: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
-        .map_err(|e| LpmError::Script(format!("invalid package.json in deploy output: {e}")))?;
+    let mut doc: serde_json::Value =
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))?;
 
     let stripped_count = doc
         .get("devDependencies")
@@ -159,12 +165,16 @@ pub(in crate::commands::deploy) fn strip_dev_dependencies_from_deploy_manifest(
     }
 
     let updated = serde_json::to_string_pretty(&doc)
-        .map_err(|e| LpmError::Script(format!("failed to serialize deploy manifest: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("failed to serialize deploy manifest: {e}")))?;
 
     // A fresh file at the path, as above.
     let _ = std::fs::remove_file(&manifest_path);
-    std::fs::write(&manifest_path, format!("{updated}\n"))
-        .map_err(|e| LpmError::Script(format!("failed to write deploy manifest: {e}")))?;
+    std::fs::write(&manifest_path, format!("{updated}\n")).map_err(|e| {
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!("failed to write deploy manifest: {e}"),
+        ))
+    })?;
 
     Ok(stripped_count)
 }
@@ -175,20 +185,26 @@ pub(in crate::commands::deploy) fn read_manifest_value(
     let content =
         lpm_common::read_text_file_capped(manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
             .map_err(|e| {
-                LpmError::Script(format!(
-                    "deploy: failed to read manifest at {manifest_path:?}: {e}"
+                LpmError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("deploy: failed to read manifest at {manifest_path:?}: {e}"),
                 ))
             })?;
-    serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
-        .map_err(|e| LpmError::Script(format!("deploy: invalid package.json: {e}")))
+    Ok(serde_json::from_str(lpm_common::strip_utf8_bom_str(
+        &content,
+    ))?)
 }
 
 fn write_manifest_value(manifest_path: &Path, doc: &serde_json::Value) -> Result<(), LpmError> {
     let updated = serde_json::to_string_pretty(doc)
-        .map_err(|e| LpmError::Script(format!("deploy: failed to serialize manifest: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("deploy: failed to serialize manifest: {e}")))?;
     let _ = std::fs::remove_file(manifest_path);
-    std::fs::write(manifest_path, format!("{updated}\n"))
-        .map_err(|e| LpmError::Script(format!("deploy: failed to write manifest: {e}")))
+    std::fs::write(manifest_path, format!("{updated}\n")).map_err(|e| {
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!("deploy: failed to write manifest: {e}"),
+        ))
+    })
 }
 
 fn section_len(doc: &serde_json::Value, section: &str) -> usize {
@@ -353,9 +369,9 @@ pub(in crate::commands::deploy) fn plan_workspace_dependency_closure(
     mut secrets: Option<&mut DeploySecretScan>,
 ) -> Result<WorkspaceClosure, LpmError> {
     let workspace = lpm_workspace::discover_workspace(source_cwd)
-        .map_err(|e| LpmError::Script(format!("workspace discovery failed: {e}")))?
+        .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?
         .ok_or_else(|| {
-            LpmError::Script(
+            LpmError::Workspace(
                 "deploy: source must be inside a workspace (no workspace found)".into(),
             )
         })?;
@@ -381,7 +397,7 @@ pub(in crate::commands::deploy) fn plan_workspace_dependency_closure(
             continue;
         }
         let (package, _) = members_by_name.get(name).ok_or_else(|| {
-            LpmError::Script(format!("deploy: workspace provider {name:?} was not found"))
+            LpmError::Workspace(format!("deploy: workspace provider {name:?} was not found"))
         })?;
         for (dependency, spec) in workspace_dependencies_for_package(
             package,
@@ -390,7 +406,7 @@ pub(in crate::commands::deploy) fn plan_workspace_dependency_closure(
             &workspace.root_package.catalogs,
         )? {
             let (provider, _) = members_by_name.get(dependency.as_str()).ok_or_else(|| {
-                LpmError::Script(format!(
+                LpmError::Workspace(format!(
                     "deploy: {name:?} requires missing workspace provider {dependency:?}"
                 ))
             })?;
@@ -399,7 +415,7 @@ pub(in crate::commands::deploy) fn plan_workspace_dependency_closure(
                 &spec,
                 provider.version.as_deref().unwrap_or("0.0.0"),
             )
-            .map_err(|error| LpmError::Script(format!("deploy: {error}")))?;
+            .map_err(|error| LpmError::Workspace(format!("deploy: {error}")))?;
             if !visited.contains(dependency.as_str()) {
                 let provider_name = provider
                     .name
@@ -428,11 +444,11 @@ pub(in crate::commands::deploy) fn plan_workspace_dependency_closure(
     let mut providers = Vec::with_capacity(selected_names.len());
     for name in &selected_names {
         let (_, source_dir) = members_by_name.get(name).ok_or_else(|| {
-            LpmError::Script(format!("deploy: workspace provider {name:?} disappeared"))
+            LpmError::Internal(format!("deploy: workspace provider {name:?} disappeared"))
         })?;
-        let destination = destination_by_name
-            .get(*name)
-            .ok_or_else(|| LpmError::Script(format!("deploy: missing destination for {name:?}")))?;
+        let destination = destination_by_name.get(*name).ok_or_else(|| {
+            LpmError::Internal(format!("deploy: missing destination for {name:?}"))
+        })?;
         providers.push((
             destination.clone(),
             select_member_source(source_dir, Some(name), secrets.as_deref_mut())?,
@@ -516,7 +532,7 @@ fn rewrite_workspace_specs_to_file_paths(
 ) -> Result<usize, LpmError> {
     let mut doc = read_manifest_value(manifest_path)?;
     let manifest_dir = manifest_path.parent().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Internal(format!(
             "deploy: manifest path {manifest_path:?} has no parent directory"
         ))
     })?;
@@ -557,8 +573,8 @@ fn rewrite_workspace_specs_to_file_paths(
                 continue;
             };
             let relative = pathdiff::diff_paths(destination, manifest_dir).ok_or_else(|| {
-                LpmError::Script(format!(
-                    "deploy: failed to compute relative file path from {manifest_dir:?} to {destination:?}"
+                LpmError::Deploy(format!(
+                    "failed to compute relative file path from {manifest_dir:?} to {destination:?}"
                 ))
             })?;
             let relative = normalize_relative_path(&relative);

@@ -1822,8 +1822,29 @@ fn deploy_command_no_optional_flag_parses() {
 }
 
 #[test]
-fn deploy_command_without_filter_parses_for_runtime_validation() {
-    let cli = Cli::try_parse_from(["lpm", "deploy", "/prod/api"]).unwrap();
+fn deploy_command_without_filter_or_filter_prod_is_a_missing_argument() {
+    let error = match Cli::try_parse_from(["lpm", "deploy", "/prod/api"]) {
+        Ok(_) => panic!("deploy without --filter or --filter-prod must not parse"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+}
+
+#[test]
+fn deploy_command_accepts_filter_and_filter_prod_together() {
+    let cli = Cli::try_parse_from([
+        "lpm",
+        "deploy",
+        "/prod/api",
+        "--filter",
+        "api",
+        "--filter-prod",
+        "...api",
+    ])
+    .unwrap();
     match cli.command.expect("test parse missing subcommand") {
         Commands::Deploy(boxed) => {
             let lifecycle::DeployArgs {
@@ -1832,8 +1853,8 @@ fn deploy_command_without_filter_parses_for_runtime_validation() {
                 ..
             } = *boxed;
 
-            assert!(filter.is_empty());
-            assert!(filter_prod.is_empty());
+            assert_eq!(filter, vec!["api".to_string()]);
+            assert_eq!(filter_prod, vec!["...api".to_string()]);
         }
         _ => panic!("expected Deploy command"),
     }

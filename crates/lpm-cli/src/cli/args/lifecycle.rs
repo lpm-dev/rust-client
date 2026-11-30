@@ -872,6 +872,12 @@ pub(crate) struct UseArgs {
 }
 
 #[derive(Args)]
+#[command(group(
+    clap::ArgGroup::new("deploy_member")
+        .args(["filter", "filter_prod"])
+        .required(true)
+        .multiple(true)
+))]
 pub(crate) struct DeployArgs {
     /// Output directory (e.g., `/prod/api`). Must be outside the workspace.
     pub(crate) output: String,

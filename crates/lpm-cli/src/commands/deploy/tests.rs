@@ -84,7 +84,6 @@ async fn run(
         force,
         false,
         false,
-        false,
         dry_run,
         false,
         json_output,
@@ -119,21 +118,6 @@ fn write_workspace_fixture(root: &Path, members: &[(&str, &str)]) {
         )
         .unwrap();
     }
-}
-
-// ── entry-point guard tests ─────────────────────────────────────────
-
-#[tokio::test]
-async fn run_returns_error_when_filters_empty() {
-    // Defensive: even though the CLI parser enforces required=true,
-    // direct callers (e.g., a future MCP tool) can bypass that.
-    let dir = tempfile::tempdir().unwrap();
-    let result = run(dir.path(), &dir.path().join("out"), &[], false, false, true).await;
-    assert!(result.is_err());
-    assert!(
-        result.unwrap_err().to_string().contains("--filter"),
-        "empty filter must surface --filter in the error"
-    );
 }
 
 // ── target resolution tests ─────────────────────────────────────────

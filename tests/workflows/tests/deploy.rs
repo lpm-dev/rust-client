@@ -313,6 +313,75 @@ fn deploy_into_workspace_directory_is_rejected() {
 }
 
 #[test]
+fn deploy_refusing_a_non_empty_output_reports_the_deploy_code() {
+    let project = TempProject::from_fixture("workspace-monorepo");
+    let out = external_output_dir();
+    std::fs::write(out.path().join("existing.txt"), b"hello").expect("seed existing file");
+
+    let output = lpm(&project)
+        .args([
+            "--json",
+            "deploy",
+            out.path().to_str().unwrap(),
+            "--filter",
+            "@test/utils",
+        ])
+        .output()
+        .expect("failed to run lpm deploy into non-empty dir");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "deploy", "{envelope}");
+    assert!(
+        envelope["error"].as_str().unwrap().contains("is not empty"),
+        "{envelope}"
+    );
+    assert_eq!(
+        std::fs::read(out.path().join("existing.txt")).unwrap(),
+        b"hello"
+    );
+}
+
+#[test]
+fn deploy_filter_matching_zero_members_reports_not_found() {
+    let project = TempProject::from_fixture("workspace-monorepo");
+    let out = external_output_dir();
+
+    let output = lpm(&project)
+        .args([
+            "--json",
+            "deploy",
+            out.path().to_str().unwrap(),
+            "--filter",
+            "this-does-not-exist",
+            "--dry-run",
+        ])
+        .output()
+        .expect("failed to run lpm deploy with zero-match filter");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
+}
+
+#[test]
+fn deploy_without_filter_or_filter_prod_is_a_usage_error() {
+    let project = TempProject::from_fixture("workspace-monorepo");
+    let out = external_output_dir();
+
+    let output = lpm(&project)
+        .args(["--json", "deploy", out.path().to_str().unwrap()])
+        .output()
+        .expect("failed to run lpm deploy without a filter");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "missing_required_argument", "{envelope}");
+    assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn deploy_into_nonempty_dir_without_force_is_rejected() {
     let project = TempProject::from_fixture("workspace-monorepo");
     let out = external_output_dir();

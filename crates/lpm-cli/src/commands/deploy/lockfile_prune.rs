@@ -10,9 +10,9 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
     output_dir: &Path,
 ) -> Result<Option<usize>, LpmError> {
     let workspace = lpm_workspace::discover_workspace(source_cwd)
-        .map_err(|e| LpmError::Script(format!("workspace discovery failed: {e}")))?
+        .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?
         .ok_or_else(|| {
-            LpmError::Script(
+            LpmError::Workspace(
                 "deploy: source must be inside a workspace (no workspace found)".into(),
             )
         })?;
@@ -27,7 +27,7 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
     };
     let source_lockfile = lpm_lockfile::Lockfile::read_for_project(source_cwd)
         .map_err(|e| {
-            LpmError::Script(format!(
+            LpmError::Lockfile(format!(
                 "deploy: failed to read source lockfile {source_lockfile_path:?}: {e}"
             ))
         })?
@@ -93,7 +93,7 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
     let package_count = pruned.packages.len();
     pruned
         .write_all(&output_dir.join(lpm_lockfile::LOCKFILE_NAME))
-        .map_err(|e| LpmError::Script(format!("deploy: failed to write pruned lockfile: {e}")))?;
+        .map_err(|e| LpmError::Lockfile(format!("deploy: failed to write pruned lockfile: {e}")))?;
 
     Ok(Some(package_count))
 }
@@ -222,15 +222,20 @@ fn collect_registry_specs_from_deploy_manifests(
 }
 
 fn collect_provider_manifests(dir: &Path, manifests: &mut Vec<PathBuf>) -> Result<(), LpmError> {
-    for entry in std::fs::read_dir(dir)
-        .map_err(|e| LpmError::Script(format!("deploy: failed to read {dir:?}: {e}")))?
+    let io_error = |e: std::io::Error, context: std::fmt::Arguments<'_>| {
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!("deploy: {context}: {e}"),
+        ))
+    };
+    for entry in
+        std::fs::read_dir(dir).map_err(|e| io_error(e, format_args!("failed to read {dir:?}")))?
     {
-        let entry = entry
-            .map_err(|e| LpmError::Script(format!("deploy: failed to read dir entry: {e}")))?;
+        let entry = entry.map_err(|e| io_error(e, format_args!("failed to read dir entry")))?;
         let path = entry.path();
         let file_type = entry
             .file_type()
-            .map_err(|e| LpmError::Script(format!("deploy: failed to stat {path:?}: {e}")))?;
+            .map_err(|e| io_error(e, format_args!("failed to stat {path:?}")))?;
         if file_type.is_dir() {
             let manifest = path.join("package.json");
             if manifest.exists() {
