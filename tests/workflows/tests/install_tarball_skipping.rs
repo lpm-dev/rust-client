@@ -447,6 +447,18 @@ async fn install_strict_integrity_rejects_other_platform_optional_without_integr
                 && replay_stderr.contains("unsigned-foreign@1.0.0"),
             "expected strict integrity error for `{extra_args:?}`; got:\n{replay_stderr}"
         );
+
+        let json_replay = lpm_with_registry(&project, &mock.url())
+            .arg("--json")
+            .args(&extra_args)
+            .output()
+            .expect("run strict integrity replay with --json");
+        assert_eq!(json_replay.status.code(), Some(1), "{extra_args:?}");
+        let envelope: serde_json::Value = serde_json::from_slice(&json_replay.stdout).unwrap();
+        assert_eq!(
+            envelope["error_code"], "install_policy",
+            "{extra_args:?}: {envelope}"
+        );
     }
 }
 

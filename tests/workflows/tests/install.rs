@@ -17432,6 +17432,14 @@ async fn install_config_signatures_true_blocks_unsigned_registry_package() {
         combined.contains("unsigned-pkg@1.0.0") && combined.contains("missing dist.signatures"),
         "install failure must identify the unsigned package and reason; got:\n{combined}",
     );
+
+    let json_out = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("spawn lpm install --json");
+    assert_eq!(json_out.status.code(), Some(1));
+    let envelope = assertions::parse_json_output(&json_out.stdout);
+    assert_eq!(envelope["error_code"], "install_policy", "{envelope}");
 }
 
 #[tokio::test]
@@ -17949,6 +17957,20 @@ async fn install_strict_release_age_revalidates_fresh_lockfile_entry() {
         .expect("spawn strict lockfile replay");
 
     assert_cooldown_blocked(&replay);
+
+    let json_replay = lpm_with_registry(&project, &mock.url())
+        .args([
+            "--json",
+            "install",
+            "--frozen-lockfile",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn strict lockfile replay with --json");
+    assert_eq!(json_replay.status.code(), Some(1));
+    let envelope = assertions::parse_json_output(&json_replay.stdout);
+    assert_eq!(envelope["error_code"], "install_policy", "{envelope}");
 }
 
 #[tokio::test]
@@ -20203,6 +20225,61 @@ async fn install_incremental_restores_missing_platform_optional_dependency_from_
         parent.dependency_targets.contains_key("host-native-bin"),
         "platform-parent lockfile edge to host-native-bin must be restored"
     );
+}
+
+#[tokio::test]
+async fn json_lockfile_install_reports_a_required_package_for_another_platform_as_a_resolution_failure()
+ {
+    let mock = MockRegistry::start().await;
+    mock.with_package(
+        "host-only-bin",
+        "1.0.0",
+        &make_tarball("host-only-bin", "1.0.0"),
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{"name":"lockfile-platform","version":"1.0.0","dependencies":{"host-only-bin":"1.0.0"}}"#,
+    );
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+
+    let lockfile_path = project.path().join("lpm.lock");
+    let mut lockfile =
+        lpm_lockfile::Lockfile::read_from_file(&lockfile_path).expect("read lockfile");
+    let locked = lockfile
+        .packages
+        .iter_mut()
+        .find(|package| package.name == "host-only-bin")
+        .expect("host-only-bin is locked");
+    locked.os = vec!["aix".to_string()];
+    lockfile
+        .write_to_file(&lockfile_path)
+        .expect("write a lockfile authored for another platform");
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "--json",
+            "install",
+            "--frozen-lockfile",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = assertions::parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "resolution_failed", "{json}");
+    assert_eq!(json["error"]["kind"], "platform_incompatible", "{json}");
+    assert_eq!(json["error"]["package"], "host-only-bin", "{json}");
 }
 
 #[tokio::test]
