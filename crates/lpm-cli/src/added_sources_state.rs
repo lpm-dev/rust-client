@@ -388,7 +388,7 @@ fn settle_existing_copy(
             .map_err(failed)?;
         return Ok(());
     }
-    Err(LpmError::Registry(format!(
+    Err(LpmError::SourcePackage(format!(
         "neither {} nor {} holds the source backup the record expects",
         from.display(),
         to.display()
@@ -402,7 +402,7 @@ pub fn validate_recorded_backup_path(
 ) -> Result<PathBuf, LpmError> {
     let expected = backup_path_for_file(package, manifest_path);
     if recorded != expected {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "source state backup '{}' does not match the managed backup for '{}'",
             recorded.display(),
             manifest_path.display()
@@ -414,7 +414,7 @@ pub fn validate_recorded_backup_path(
 fn validate_real_directory(path: &Path, label: &str) -> Result<(), LpmError> {
     let metadata = std::fs::symlink_metadata(path).map_err(LpmError::Io)?;
     if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_dir() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProjectFile(format!(
             "refusing {label} that is not a real directory: {}",
             path.display()
         )));
@@ -456,7 +456,7 @@ fn ensure_state_directory(project_dir: &Path, create: bool) -> Result<Option<Pat
 fn ensure_regular_or_missing(path: &Path, label: &str) -> Result<(), LpmError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() => {
-            Err(LpmError::Registry(format!(
+            Err(LpmError::ProjectFile(format!(
                 "refusing {label} that is not a regular file: {}",
                 path.display()
             )))
@@ -500,14 +500,14 @@ fn ensure_backup_directory(project_dir: &Path) -> Result<PathBuf, LpmError> {
 
 fn managed_backup_file_name(relative_backup_path: &Path) -> Result<&std::ffi::OsStr, LpmError> {
     let file_name = relative_backup_path.file_name().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::SourcePackage(format!(
             "backup path '{}' has no file name",
             relative_backup_path.display()
         ))
     })?;
     let expected_parent = Path::new(".lpm").join(BACKUP_DIRECTORY);
     if relative_backup_path.parent() != Some(expected_parent.as_path()) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "source backup path is outside the managed backup directory: {}",
             relative_backup_path.display()
         )));
@@ -547,27 +547,27 @@ pub fn validate_existing_backup(
 ) -> Result<PathBuf, LpmError> {
     let file_name = managed_backup_file_name(relative_backup_path)?;
     let lpm_directory = ensure_state_directory(project_dir, false)?.ok_or_else(|| {
-        LpmError::Registry("source backup state directory is missing".to_string())
+        LpmError::SourcePackage("source backup state directory is missing".to_string())
     })?;
     let backup_directory = lpm_directory.join(BACKUP_DIRECTORY);
     validate_real_directory(&backup_directory, "source backup directory")?;
     let backup_path = backup_directory.join(file_name);
     ensure_regular_or_missing(&backup_path, "source backup")?;
     if !backup_path.is_file() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "source overwrite backup '{}' is missing",
             relative_backup_path.display()
         )));
     }
     let expected_digest = expected_digest.ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::SourcePackage(format!(
             "source overwrite backup '{}' has no recorded backup integrity",
             relative_backup_path.display()
         ))
     })?;
     let actual_digest = digest_file(&backup_path)?;
     if actual_digest != expected_digest {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "source overwrite backup '{}' failed backup integrity verification",
             relative_backup_path.display()
         )));
@@ -701,7 +701,7 @@ pub fn resolve_tracked_manifest_path_from_root(
             .components()
             .all(|component| matches!(component, std::path::Component::Normal(_)))
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "added-source state contains an unsafe path: {}",
             manifest_path.display()
         )));
@@ -709,7 +709,7 @@ pub fn resolve_tracked_manifest_path_from_root(
     if manifest_path.components().next().is_some_and(|component| {
         matches!(component, std::path::Component::Normal(name) if name.eq_ignore_ascii_case(".lpm"))
     }) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "added-source state cannot target the reserved .lpm directory: {}",
             manifest_path.display()
         )));
@@ -718,7 +718,7 @@ pub fn resolve_tracked_manifest_path_from_root(
     let destination = canonical_project.join(manifest_path);
     match std::fs::symlink_metadata(&destination) {
         Ok(metadata) if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::ProjectFile(format!(
                 "added-source destination is not a regular file: {}",
                 destination.display()
             )));
@@ -729,7 +729,7 @@ pub fn resolve_tracked_manifest_path_from_root(
     }
 
     let destination_parent = destination.parent().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "added-source destination has no parent: {}",
             destination.display()
         ))
@@ -737,7 +737,7 @@ pub fn resolve_tracked_manifest_path_from_root(
     let relative_parent = destination_parent
         .strip_prefix(canonical_project)
         .map_err(|_| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "added-source destination resolves outside the project: {}",
                 destination.display()
             ))
@@ -747,7 +747,7 @@ pub fn resolve_tracked_manifest_path_from_root(
         current.push(component);
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_dir() => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::ProjectFile(format!(
                     "added-source destination has a linked or non-directory parent: {}",
                     current.display()
                 )));
@@ -770,7 +770,7 @@ pub fn resolve_tracked_directory_path_from_root(
             .components()
             .all(|component| matches!(component, std::path::Component::Normal(_)))
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "added-source state contains an unsafe directory path: {}",
             manifest_path.display()
         )));
@@ -778,7 +778,7 @@ pub fn resolve_tracked_directory_path_from_root(
     if manifest_path.components().next().is_some_and(|component| {
         matches!(component, std::path::Component::Normal(name) if name.eq_ignore_ascii_case(".lpm"))
     }) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "added-source state cannot own the reserved .lpm directory: {}",
             manifest_path.display()
         )));
@@ -882,10 +882,10 @@ fn read_state_file(path: &Path, label: &str) -> Result<Option<Vec<u8>>, LpmError
 
 fn parse_state(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError> {
     let header: AddedSourcesStateHeader = serde_json::from_slice(bytes).map_err(|error| {
-        LpmError::Registry(format!("failed to parse {}: {error}", path.display()))
+        LpmError::SourcePackage(format!("failed to parse {}: {error}", path.display()))
     })?;
     if header.schema_version > SCHEMA_VERSION {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "{} uses schema version {} but this lpm binary supports up to {SCHEMA_VERSION}",
             path.display(),
             header.schema_version,
@@ -894,7 +894,7 @@ fn parse_state(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError>
 
     if header.schema_version <= 1 {
         let legacy: AddedSourcesStateV1 = serde_json::from_slice(bytes).map_err(|error| {
-            LpmError::Registry(format!("failed to parse {}: {error}", path.display()))
+            LpmError::SourcePackage(format!("failed to parse {}: {error}", path.display()))
         })?;
         let packages = legacy
             .packages
@@ -936,7 +936,7 @@ fn parse_state(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError>
     }
 
     let mut state: AddedSourcesState = serde_json::from_slice(bytes).map_err(|error| {
-        LpmError::Registry(format!("failed to parse {}: {error}", path.display()))
+        LpmError::SourcePackage(format!("failed to parse {}: {error}", path.display()))
     })?;
     if header.schema_version < 3 {
         for record in state.packages.values_mut() {
@@ -966,11 +966,11 @@ type PackageSkillVersions = BTreeMap<String, Option<(String, String)>>;
 
 fn parse_state_skill_versions(path: &Path, bytes: &[u8]) -> Result<PackageSkillVersions, LpmError> {
     let invalid = |error: serde_json::Error| {
-        LpmError::Registry(format!("failed to parse {}: {error}", path.display()))
+        LpmError::SourcePackage(format!("failed to parse {}: {error}", path.display()))
     };
     let header: AddedSourcesStateHeader = serde_json::from_slice(bytes).map_err(invalid)?;
     if header.schema_version > SCHEMA_VERSION {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "{} uses schema version {} but this lpm binary supports up to {SCHEMA_VERSION}",
             path.display(),
             header.schema_version,
@@ -1008,11 +1008,11 @@ pub fn write_state(project_dir: &Path, state: &AddedSourcesState) -> Result<(), 
         }
     } else {
         let mut body = serde_json::to_vec_pretty(&to_record(state)?).map_err(|error| {
-            LpmError::Registry(format!("failed to serialize {FILENAME}: {error}"))
+            LpmError::Internal(format!("failed to serialize {FILENAME}: {error}"))
         })?;
         body.push(b'\n');
         if body.len() as u64 > lpm_common::STATE_FILE_SIZE_CAP_BYTES {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "{FILENAME} exceeds the {} byte size limit",
                 lpm_common::STATE_FILE_SIZE_CAP_BYTES
             )));
@@ -1112,12 +1112,13 @@ fn to_record(state: &AddedSourcesState) -> Result<SourcesRecord, LpmError> {
 }
 
 fn parse_record(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError> {
-    let invalid =
-        |error: String| LpmError::Registry(format!("failed to parse {}: {error}", path.display()));
+    let invalid = |error: String| {
+        LpmError::SourcePackage(format!("failed to parse {}: {error}", path.display()))
+    };
     let record: SourcesRecord =
         serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
     if record.schema_version != RECORD_SCHEMA_VERSION {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "{} uses schema version {} but this lpm binary reads version {RECORD_SCHEMA_VERSION}",
             path.display(),
             record.schema_version,
@@ -1199,10 +1200,10 @@ fn parse_record_skill_versions(
     bytes: &[u8],
 ) -> Result<PackageSkillVersions, LpmError> {
     let record: SourcesRecordSkillVersions = serde_json::from_slice(bytes).map_err(|error| {
-        LpmError::Registry(format!("failed to parse {}: {error}", path.display()))
+        LpmError::SourcePackage(format!("failed to parse {}: {error}", path.display()))
     })?;
     if record.schema_version != RECORD_SCHEMA_VERSION {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "{} uses schema version {} but this lpm binary reads version {RECORD_SCHEMA_VERSION}",
             path.display(),
             record.schema_version,
@@ -1221,7 +1222,7 @@ fn portable_path(path: &Path) -> Result<String, LpmError> {
     let mut portable = String::new();
     for component in path.components() {
         let std::path::Component::Normal(name) = component else {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "{FILENAME} can only hold project-relative paths: {}",
                 path.display()
             )));
@@ -1230,7 +1231,7 @@ fn portable_path(path: &Path) -> Result<String, LpmError> {
             .to_str()
             .filter(|name| !name.contains(['/', '\\']))
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::SourcePackage(format!(
                     "{FILENAME} can only hold paths whose names are portable: {}",
                     path.display()
                 ))
@@ -1435,8 +1436,10 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(FILENAME), record).unwrap();
 
-            assert!(load_skill_versions(dir.path()).is_err(), "{record}");
-            assert!(load_state_with_snapshot(dir.path()).is_err(), "{record}");
+            let skill_error = load_skill_versions(dir.path()).unwrap_err();
+            assert_eq!(skill_error.error_code(), "source_package", "{record}");
+            let state_error = load_state_with_snapshot(dir.path()).unwrap_err();
+            assert_eq!(state_error.error_code(), "source_package", "{record}");
         }
     }
 
@@ -1818,8 +1821,10 @@ mod tests {
     fn tracked_manifest_paths_reject_absolute_and_parent_relative_entries() {
         let dir = tempdir().unwrap();
 
-        assert!(resolve_tracked_manifest_path(dir.path(), Path::new("../outside.ts")).is_err());
-        assert!(resolve_tracked_manifest_path(dir.path(), Path::new("/outside.ts")).is_err());
+        for path in ["../outside.ts", "/outside.ts"] {
+            let error = resolve_tracked_manifest_path(dir.path(), Path::new(path)).unwrap_err();
+            assert_eq!(error.error_code(), "source_package", "{path}: {error}");
+        }
     }
 
     #[cfg(unix)]
@@ -1830,7 +1835,9 @@ mod tests {
         std::fs::write(dir.path().join("real/source.ts"), b"source\n").unwrap();
         std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("linked")).unwrap();
 
-        assert!(resolve_tracked_manifest_path(dir.path(), Path::new("linked/source.ts")).is_err());
+        let error =
+            resolve_tracked_manifest_path(dir.path(), Path::new("linked/source.ts")).unwrap_err();
+        assert_eq!(error.error_code(), "project_file", "{error}");
     }
 
     #[test]
@@ -1871,6 +1878,7 @@ mod tests {
         let error = write_state(dir.path(), &state).unwrap_err();
 
         assert!(error.to_string().contains("size limit"));
+        assert_eq!(error.error_code(), "source_package", "{error}");
         assert!(!state_path(dir.path()).exists());
     }
 
@@ -1911,7 +1919,10 @@ mod tests {
             .join(BACKUP_DIRECTORY)
             .join("backup.bak");
 
-        assert!(write_backup(project.path(), &relative, &source).is_err());
+        let Err(error) = write_backup(project.path(), &relative, &source) else {
+            panic!("a linked backup directory must be refused");
+        };
+        assert_eq!(error.error_code(), "project_file", "{error}");
         assert!(!outside.path().join("backup.bak").exists());
     }
 
