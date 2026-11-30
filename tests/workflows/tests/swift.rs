@@ -670,6 +670,77 @@ async fn swift_registry_fails_when_swiftpm_rejects_the_resolved_bearer() {
 }
 
 #[tokio::test]
+async fn swift_registry_reports_a_rejected_swiftpm_login_as_a_swift_error() {
+    let mock = MockRegistry::start().await;
+    let registry_url = mock.url().replacen("http://", "https://", 1);
+    let project = TempProject::empty(r#"{"name":"swift-auth","version":"1.0.0"}"#);
+    let mut command = lpm(&project);
+    configure_fake_swift(&mut command, &project, &[], 0);
+    command.env("LPM_TEST_SWIFT_LOGIN_EXIT_CODE", "1");
+
+    let output = command
+        .args([
+            "--json",
+            "--registry",
+            &registry_url,
+            "--token",
+            "rejected-swift-token",
+            "swift-registry",
+        ])
+        .output()
+        .expect("run swift-registry --json with a bearer rejected by SwiftPM");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        combined_output(&output)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "swift", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("swift package-registry login failed")),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn swift_registry_url_with_a_query_is_usage_when_typed_and_config_from_the_environment() {
+    let project = TempProject::empty(r#"{"name":"swift-url","version":"1.0.0"}"#);
+    let registry_url = "https://registry.example.test/?mirror=1";
+
+    let typed = lpm(&project)
+        .args(["--json", "--registry", registry_url, "swift-registry"])
+        .output()
+        .unwrap();
+    let from_environment = lpm(&project)
+        .env("LPM_REGISTRY_URL", registry_url)
+        .args(["--json", "swift-registry"])
+        .output()
+        .unwrap();
+
+    for (output, status, code) in [(&typed, 2, "usage"), (&from_environment, 1, "config")] {
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{}",
+            combined_output(output)
+        );
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], code, "{envelope}");
+        assert!(
+            envelope["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("must not contain a query or fragment")),
+            "{envelope}"
+        );
+    }
+    assert!(!project.file_exists(".swiftpm"));
+}
+
+#[tokio::test]
 async fn swift_install_uses_current_swift_project_before_parent_npm_manifest() {
     let mock = MockRegistry::start().await;
     mount_swift_package(&mock).await;

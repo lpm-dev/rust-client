@@ -8,20 +8,35 @@ use std::path::Path;
 
 fn swift_registry_endpoint(registry_url: &str) -> Result<reqwest::Url, LpmError> {
     if !lpm_common::lpm_registry_url_is_accepted(registry_url) {
-        return Err(LpmError::Registry(
+        return Err(invalid_registry_url(
             "Swift registry setup requires an HTTPS base URL or an HTTP loopback base URL without embedded credentials".into(),
         ));
     }
-    let mut base = reqwest::Url::parse(registry_url)
-        .map_err(|error| LpmError::Registry(format!("invalid Swift registry base URL: {error}")))?;
+    let mut base = reqwest::Url::parse(registry_url).map_err(|error| {
+        invalid_registry_url(format!("invalid Swift registry base URL: {error}"))
+    })?;
     if base.query().is_some() || base.fragment().is_some() {
-        return Err(LpmError::Registry(
+        return Err(invalid_registry_url(
             "Swift registry base URL must not contain a query or fragment".into(),
         ));
     }
     let endpoint_path = format!("{}/api/swift-registry", base.path().trim_end_matches('/'));
     base.set_path(&endpoint_path);
     Ok(base)
+}
+
+/// A registry URL Swift can't use: a usage error when it was typed as the
+/// global `--registry`, which clap prefers, and a config error when it came
+/// from `LPM_REGISTRY_URL`.
+fn invalid_registry_url(message: String) -> LpmError {
+    if crate::commands::npmrc::registry_flag_on_command_line(std::env::args_os()) {
+        LpmError::Usage {
+            kind: lpm_common::UsageKind::ValueValidation,
+            message,
+        }
+    } else {
+        LpmError::Config(message)
+    }
 }
 
 fn swift_command() -> tokio::process::Command {
@@ -466,7 +481,7 @@ async fn run_swift_login(
     let security_dir = crate::swift_manifest::paths::security_dir()?;
     command.arg("--security-path").arg(&security_dir);
     let endpoint = reqwest::Url::parse(swift_registry_url)
-        .map_err(|error| LpmError::Registry(error.to_string()))?;
+        .map_err(|error| LpmError::Internal(error.to_string()))?;
     let token_for_cache = secrecy::SecretString::from(token.to_owned());
     tokio::task::spawn_blocking(move || {
         use secrecy::ExposeSecret as _;
@@ -495,7 +510,7 @@ async fn run_swift_login(
                     .arg("--config-path")
                     .arg(staged.path())
                     .status()
-                    .map_err(|error| LpmError::Registry(format!("swift login failed: {error}")))?;
+                    .map_err(|error| LpmError::Swift(format!("swift login failed: {error}")))?;
                 if login_status.success() {
                     let native_config =
                         configuration::load(&staged.path().join("registries.json"), host)?;
@@ -504,7 +519,7 @@ async fn run_swift_login(
                         .and_then(|value| value.get(&authority))
                         .and_then(serde_json::Value::as_object)
                         .ok_or_else(|| {
-                            LpmError::Registry(
+                            LpmError::Swift(
                                 "Swift login did not write its authentication configuration".into(),
                             )
                         })?;
@@ -550,12 +565,12 @@ async fn run_swift_login(
                 "failed to remove the temporary SwiftPM token file: {error}"
             ))),
             (Ok(_), Ok(())) => {
-                status.ok_or_else(|| LpmError::Registry("Swift login did not run".into()))
+                status.ok_or_else(|| LpmError::Internal("Swift login did not run".into()))
             }
         }
     })
     .await
-    .map_err(|error| LpmError::Registry(format!("Swift login task failed: {error}")))?
+    .map_err(|error| LpmError::Internal(format!("Swift login task failed: {error}")))?
 }
 
 async fn configure_swift_authentication(
@@ -606,7 +621,7 @@ async fn configure_swift_authentication_with_cache(
             )
         })
         .await
-        .map_err(|error| LpmError::Registry(format!("Swift auth cache check failed: {error}")))?;
+        .map_err(|error| LpmError::Internal(format!("Swift auth cache check failed: {error}")))?;
         if matched {
             return Ok(SwiftAuthenticationOutcome::Cached);
         }
@@ -643,12 +658,12 @@ async fn configure_swift_authentication_with_cache(
                 secrecy::SecretString::from(refreshed),
             ));
         }
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Swift(format!(
             "swift package-registry login failed with status {retry_status} after refreshing the LPM session"
         )));
     }
 
-    Err(LpmError::Registry(format!(
+    Err(LpmError::Swift(format!(
         "swift package-registry login failed with status {first_status}"
     )))
 }
@@ -833,7 +848,7 @@ async fn run_in_directory(
         })
         .await
         .map_err(|error| {
-            LpmError::Registry(format!("Swift signing setup task failed: {error}"))
+            LpmError::Internal(format!("Swift signing setup task failed: {error}"))
         })??
     };
     if configured.accepts_any_signer && !json_output {
@@ -913,7 +928,7 @@ fn evaluate_existing_lpmdev_scope(
     expected_url: &str,
 ) -> Result<ExistingScope, LpmError> {
     let endpoint =
-        reqwest::Url::parse(expected_url).map_err(|error| LpmError::Registry(error.to_string()))?;
+        reqwest::Url::parse(expected_url).map_err(|error| LpmError::Internal(error.to_string()))?;
     let json = configuration::load(config_path, swiftpm_registry_host(&endpoint))?;
     Ok(evaluate_lpmdev_scope_from_value(&json, expected_url))
 }
@@ -993,7 +1008,7 @@ async fn ensure_configured_inner(
             let trust = SignerTrust::for_host(&host)?;
             let project_config = configuration::load(&config_path, &host)?;
             if signing::project_sets_aside(&project_config, &host, &trust) {
-                return Err(LpmError::Registry(project_sets_aside_pin_message(
+                return Err(LpmError::Swift(project_sets_aside_pin_message(
                     &config_path,
                     &host,
                 )));
@@ -1002,7 +1017,7 @@ async fn ensure_configured_inner(
         })
         .await
         .map_err(|error| {
-            LpmError::Registry(format!("Swift configuration check failed: {error}"))
+            LpmError::Internal(format!("Swift configuration check failed: {error}"))
         })??
     };
 
@@ -1116,7 +1131,7 @@ async fn ensure_configured_inner(
         })
         .await
         .map_err(|error| {
-            LpmError::Registry(format!("Swift signing setup task failed: {error}"))
+            LpmError::Internal(format!("Swift signing setup task failed: {error}"))
         })??
     };
     if configured.outcome == TrustOutcome::Configured
@@ -1145,10 +1160,10 @@ async fn configure_project_scope(
         .status()
         .await
         .map_err(|error| {
-            LpmError::Registry(format!("failed to run swift: {error}. Is Swift installed?"))
+            LpmError::Swift(format!("failed to run swift: {error}. Is Swift installed?"))
         })?;
     if !status.success() {
-        return Err(LpmError::Registry("Swift toolchain check failed".into()));
+        return Err(LpmError::Swift("Swift toolchain check failed".into()));
     }
     let path = package_dir.join(".swiftpm/configuration/registries.json");
     let endpoint = endpoint.clone();
@@ -1158,7 +1173,7 @@ async fn configure_project_scope(
         })
     })
     .await
-    .map_err(|error| LpmError::Registry(format!("Swift scope setup task failed: {error}")))??;
+    .map_err(|error| LpmError::Internal(format!("Swift scope setup task failed: {error}")))??;
     Ok(())
 }
 
@@ -1239,9 +1254,7 @@ fn preflight_project_configurations(
     let trust = SignerTrust::for_host(host)?;
     for path in project_configurations {
         if signing::project_sets_aside(&configuration::load(&path, host)?, host, &trust) {
-            return Err(LpmError::Registry(project_sets_aside_pin_message(
-                &path, host,
-            )));
+            return Err(LpmError::Swift(project_sets_aside_pin_message(&path, host)));
         }
     }
     Ok(())
@@ -1352,7 +1365,7 @@ fn ensure_json_object(
     value: &mut serde_json::Value,
 ) -> Result<&mut serde_json::Map<String, serde_json::Value>, LpmError> {
     value.as_object_mut().ok_or_else(|| {
-        LpmError::Registry("Swift signing trust configuration must contain objects".into())
+        LpmError::Swift("Swift signing trust configuration must contain objects".into())
     })
 }
 

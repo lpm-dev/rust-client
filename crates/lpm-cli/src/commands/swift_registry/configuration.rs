@@ -7,7 +7,7 @@ pub(super) fn global_path() -> Result<PathBuf, LpmError> {
 }
 
 fn invalid(path: &Path, detail: impl std::fmt::Display) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Swift(format!(
         "Invalid SwiftPM configuration at {}: {detail}. Correct the existing file before retrying.",
         path.display()
     ))
@@ -340,7 +340,7 @@ pub(super) fn exclusive_lock_within(
     let lock_file = open_lock_file(lock_path)?;
     lpm_common::paths::acquire_single_file_exclusive_lock_from_file_within(lock_file, timeout)?
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Swift(format!(
                 "Timed out waiting for SwiftPM registry lock at {}",
                 lock_path.display()
             ))
@@ -359,7 +359,7 @@ fn exclusive_lock_cancelable(
     const LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
     loop {
         if cancel.is_cancelled() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "SwiftPM registry configuration update was cancelled".into(),
             ));
         }
@@ -370,7 +370,7 @@ fn exclusive_lock_cancelable(
             return Ok(guard);
         }
         if cancel.wait_cancelled_for(LOCK_POLL_INTERVAL) {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "SwiftPM registry configuration update was cancelled".into(),
             ));
         }
@@ -462,7 +462,7 @@ fn update_with_post_commit_cancelable_hook<T>(
 ) -> Result<bool, LpmError> {
     let check_cancel = || -> Result<(), LpmError> {
         if cancel.is_some_and(crate::swift_manifest::ProcessCancellation::is_cancelled) {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "SwiftPM registry configuration update was cancelled".into(),
             ));
         }
@@ -495,7 +495,15 @@ fn update_with_post_commit_cancelable_hook<T>(
     verify_unchanged_before_commit(path, original.as_deref(), original_stamp)?;
     before_commit();
     check_cancel()?;
-    lpm_common::write_file_atomic(path, rendered).map_err(|error| invalid(path, error))?;
+    lpm_common::write_file_atomic(path, rendered).map_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "failed to write SwiftPM configuration at {}: {error}",
+                path.display()
+            ),
+        ))
+    })?;
     post_commit(state, true, original_stamp)?;
     Ok(true)
 }

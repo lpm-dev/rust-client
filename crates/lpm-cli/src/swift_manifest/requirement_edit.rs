@@ -34,7 +34,7 @@ pub(super) fn requirement_replacements(
     desired: &SwiftRequirement,
 ) -> Result<Vec<(Range<usize>, String)>, LpmError> {
     let unsupported = || {
-        LpmError::Registry(
+        LpmError::Swift(
         "Cannot safely update this Package.swift registry requirement. Use a literal `from:`, `exact:`, or half-open version range before installation.".into(),
     )
     };

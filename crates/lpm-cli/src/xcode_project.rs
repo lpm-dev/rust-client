@@ -24,10 +24,13 @@ pub struct XcodeLinkResult {
 
 fn read_pbxproj(path: &Path) -> Result<String, LpmError> {
     let metadata = path.symlink_metadata().map_err(|error| {
-        LpmError::Registry(format!("failed to inspect project.pbxproj: {error}"))
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("failed to inspect project.pbxproj: {error}"),
+        ))
     })?;
     if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Swift(format!(
             "refusing project.pbxproj that is not a regular file: {}",
             path.display()
         )));
@@ -36,14 +39,20 @@ fn read_pbxproj(path: &Path) -> Result<String, LpmError> {
     {
         use std::os::unix::fs::MetadataExt as _;
         if metadata.nlink() != 1 {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Swift(format!(
                 "refusing hard-linked project.pbxproj: {}",
                 path.display()
             )));
         }
     }
-    lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-        .map_err(|error| LpmError::Registry(format!("failed to read project.pbxproj: {error}")))
+    lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES).map_err(
+        |error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to read project.pbxproj: {error}"),
+            ))
+        },
+    )
 }
 
 /// Walk up from `dir` to find a `.xcodeproj` directory.
@@ -69,18 +78,24 @@ pub fn find_xcodeproj(dir: &Path) -> Result<Option<PathBuf>, LpmError> {
 
 pub fn find_xcodeproj_in_directory(directory: &Path) -> Result<Option<PathBuf>, LpmError> {
     let entries = std::fs::read_dir(directory).map_err(|error| {
-        LpmError::Registry(format!(
-            "failed to inspect Xcode projects in {}: {error}",
-            directory.display()
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "failed to inspect Xcode projects in {}: {error}",
+                directory.display()
+            ),
         ))
     })?;
     let mut projects = Vec::new();
     let mut workspaces = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| {
-            LpmError::Registry(format!(
-                "failed to inspect an Xcode project entry in {}: {error}",
-                directory.display()
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "failed to inspect an Xcode project entry in {}: {error}",
+                    directory.display()
+                ),
             ))
         })?;
         let path = entry.path();
@@ -92,13 +107,16 @@ pub fn find_xcodeproj_in_directory(directory: &Path) -> Result<Option<PathBuf>, 
             continue;
         }
         let metadata = path.symlink_metadata().map_err(|error| {
-            LpmError::Registry(format!(
-                "failed to inspect Xcode project {}: {error}",
-                path.display()
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "failed to inspect Xcode project {}: {error}",
+                    path.display()
+                ),
             ))
         })?;
         if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_dir() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Swift(format!(
                 "refusing .xcodeproj that is not a real directory: {}",
                 path.display()
             )));
@@ -142,7 +160,7 @@ pub fn find_xcodeproj_in_directory(directory: &Path) -> Result<Option<PathBuf>, 
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            Err(LpmError::Registry(format!(
+            Err(LpmError::Ambiguous(format!(
                 "multiple Xcode projects found in {} ({names}); run from the intended project directory or name that project to match the workspace or directory",
                 directory.display()
             )))
@@ -153,24 +171,27 @@ pub fn find_xcodeproj_in_directory(directory: &Path) -> Result<Option<PathBuf>, 
 fn workspace_projects(workspace: &Path) -> Result<Vec<PathBuf>, LpmError> {
     let root = workspace
         .parent()
-        .ok_or_else(|| LpmError::Registry("Xcode workspace has no parent directory".into()))?;
-    let canonical_root = root
-        .canonicalize()
-        .map_err(|error| LpmError::Registry(error.to_string()))?;
+        .ok_or_else(|| LpmError::Internal("Xcode workspace has no parent directory".into()))?;
+    let canonical_root = root.canonicalize()?;
     validate_workspace_path(workspace, &canonical_root)?;
     let file = workspace.join("contents.xcworkspacedata");
     validate_workspace_path(&file, &canonical_root)?;
     let contents = lpm_common::read_text_file_capped(&file, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-        .map_err(|error| LpmError::Registry(format!("Cannot read Xcode workspace: {error}")))?;
+        .map_err(|error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("Cannot read Xcode workspace: {error}"),
+            ))
+        })?;
     let document = roxmltree::Document::parse(&contents)
-        .map_err(|error| LpmError::Registry(format!("Invalid Xcode workspace: {error}")))?;
+        .map_err(|error| LpmError::Swift(format!("Invalid Xcode workspace: {error}")))?;
     let mut projects = Vec::new();
     let mut pending = vec![(document.root_element(), root.to_path_buf(), 0)];
     let mut visited = 0;
     while let Some((node, group, depth)) = pending.pop() {
         visited += 1;
         if visited > 10_000 || depth > 64 {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "Xcode workspace exceeds the supported size or nesting limit".into(),
             ));
         }
@@ -184,7 +205,7 @@ fn workspace_projects(workspace: &Path) -> Result<Vec<PathBuf>, LpmError> {
                     "absolute" => PathBuf::from(value),
                     "self" if value.is_empty() => group.clone(),
                     _ => {
-                        return Err(LpmError::Registry(format!(
+                        return Err(LpmError::Swift(format!(
                             "Unsupported Xcode workspace location: {kind}"
                         )));
                     }
@@ -197,7 +218,7 @@ fn workspace_projects(workspace: &Path) -> Result<Vec<PathBuf>, LpmError> {
         {
             validate_workspace_path(&path, &canonical_root)?;
             if !path.is_dir() {
-                return Err(LpmError::Registry(
+                return Err(LpmError::Swift(
                     "Xcode workspace project is not a directory".into(),
                 ));
             }
@@ -220,24 +241,22 @@ fn workspace_projects(workspace: &Path) -> Result<Vec<PathBuf>, LpmError> {
 
 fn validate_workspace_path(path: &Path, root: &Path) -> Result<(), LpmError> {
     let canonical = path.canonicalize().map_err(|error| {
-        LpmError::Registry(format!(
-            "Invalid Xcode workspace path {}: {error}",
-            path.display()
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("Invalid Xcode workspace path {}: {error}", path.display()),
         ))
     })?;
     if !canonical.starts_with(root) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Swift(format!(
             "Xcode workspace reference leaves its directory: {}; run the install from that project's directory",
             path.display()
         )));
     }
     let mut current = path.to_path_buf();
     loop {
-        let metadata = current
-            .symlink_metadata()
-            .map_err(|error| LpmError::Registry(error.to_string()))?;
+        let metadata = current.symlink_metadata()?;
         if lpm_common::is_symlink_or_junction(&metadata) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Swift(format!(
                 "Refusing linked Xcode workspace path: {}",
                 current.display()
             )));
@@ -263,7 +282,7 @@ pub fn link_local_package(
 ) -> Result<XcodeLinkResult, LpmError> {
     let pbxproj = xcodeproj_path.join("project.pbxproj");
     if !pbxproj.exists() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::NotFound(format!(
             "project.pbxproj not found in {}",
             xcodeproj_path.display()
         )));
@@ -280,7 +299,7 @@ pub fn link_local_package(
     let existing_product = find_existing_product_dep(&content, product_name);
     let (target_id, target_name) = find_main_app_target_for_project(&content, project_name)
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Swift(format!(
                 "No unambiguous app target found in {project_name}.xcodeproj. \
                  Name one application target '{project_name}' or keep a single app target."
             ))
@@ -307,7 +326,7 @@ pub fn link_local_package(
             });
         }
         (Some(_), None) | (None, Some(_)) => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Swift(format!(
                 "incomplete LPMDependencies link in {project_name}.xcodeproj; remove the stale package entries, or restore {} (project.pbxproj before LPM's last edit)",
                 project_backup_path(xcodeproj_path).display()
             )));
@@ -571,7 +590,7 @@ fn plan_section_insert(
     if content.contains(&begin_marker) {
         let end_marker = format!("/* End {section_name} section */");
         let end_pos = content.find(&end_marker).ok_or_else(|| {
-            LpmError::Registry(format!("Could not find {section_name} section in pbxproj"))
+            LpmError::Swift(format!("Could not find {section_name} section in pbxproj"))
         })?;
         let mut insert = String::with_capacity(entry.len() + 1);
         insert.push_str(entry);
@@ -602,9 +621,9 @@ fn plan_array_property_insert(
     property_name: &str,
     value: &str,
 ) -> Result<(usize, String), LpmError> {
-    let obj_start = index.start(object_id).ok_or_else(|| {
-        LpmError::Registry(format!("Could not find object {object_id} in pbxproj"))
-    })?;
+    let obj_start = index
+        .start(object_id)
+        .ok_or_else(|| LpmError::Swift(format!("Could not find object {object_id} in pbxproj")))?;
     let obj_block_end =
         find_block_end(&content[obj_start..]).map_or(content.len(), |i| obj_start + i);
 
@@ -613,7 +632,7 @@ fn plan_array_property_insert(
         .find(&prop_pattern)
         .map(|i| obj_start + i)
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Swift(format!(
                 "Could not find '{property_name}' in object {object_id}"
             ))
         })?;
@@ -623,7 +642,7 @@ fn plan_array_property_insert(
         .find(')')
         .map(|i| array_start + i)
         .ok_or_else(|| {
-            LpmError::Registry(format!("Could not find closing ')' for '{property_name}'"))
+            LpmError::Swift(format!("Could not find closing ')' for '{property_name}'"))
         })?;
 
     let close_line_start = content[..close_paren]
@@ -644,9 +663,9 @@ fn plan_or_create_array_property_insert(
     value: &str,
     insert_after_property: &str,
 ) -> Result<(usize, String), LpmError> {
-    let obj_start = index.start(object_id).ok_or_else(|| {
-        LpmError::Registry(format!("Could not find object {object_id} in pbxproj"))
-    })?;
+    let obj_start = index
+        .start(object_id)
+        .ok_or_else(|| LpmError::Swift(format!("Could not find object {object_id} in pbxproj")))?;
     let obj_block_end =
         find_block_end(&content[obj_start..]).map_or(content.len(), |i| obj_start + i);
 
@@ -773,7 +792,7 @@ fn insert_full_package_link_with_index(
 
     // 3. PBXProject.packageReferences — add package ref
     let project_id = find_project_object_id(content)
-        .ok_or_else(|| LpmError::Registry("Could not find PBXProject object in pbxproj".into()))?;
+        .ok_or_else(|| LpmError::Swift("Could not find PBXProject object in pbxproj".into()))?;
     edits.push(plan_or_create_array_property_insert(
         content,
         index,
@@ -830,7 +849,7 @@ fn insert_full_package_link_with_index(
 fn insert_in_section(content: &str, section_name: &str, entry: &str) -> Result<String, LpmError> {
     let end_marker = format!("/* End {} section */", section_name);
     let end_pos = content.find(&end_marker).ok_or_else(|| {
-        LpmError::Registry(format!("Could not find {section_name} section in pbxproj"))
+        LpmError::Swift(format!("Could not find {section_name} section in pbxproj"))
     })?;
 
     let mut result = String::with_capacity(content.len() + entry.len() + 2);
@@ -886,9 +905,8 @@ fn insert_in_array_property(
     value: &str,
 ) -> Result<String, LpmError> {
     // Find the object by ID
-    let obj_start = object_definition_start(content, object_id).ok_or_else(|| {
-        LpmError::Registry(format!("Could not find object {object_id} in pbxproj"))
-    })?;
+    let obj_start = object_definition_start(content, object_id)
+        .ok_or_else(|| LpmError::Swift(format!("Could not find object {object_id} in pbxproj")))?;
 
     // Find the property within the object
     let search_from = obj_start;
@@ -900,7 +918,7 @@ fn insert_in_array_property(
         .find(&prop_pattern)
         .map(|i| search_from + i)
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Swift(format!(
                 "Could not find '{property_name}' in object {object_id}"
             ))
         })?;
@@ -911,7 +929,7 @@ fn insert_in_array_property(
         .find(')')
         .map(|i| array_start + i)
         .ok_or_else(|| {
-            LpmError::Registry(format!("Could not find closing ')' for '{property_name}'"))
+            LpmError::Swift(format!("Could not find closing ')' for '{property_name}'"))
         })?;
 
     // Insert before the closing )
@@ -936,9 +954,8 @@ fn insert_or_create_array_property(
     insert_after_property: &str,
 ) -> Result<String, LpmError> {
     // Try to insert into existing property
-    let obj_start = object_definition_start(content, object_id).ok_or_else(|| {
-        LpmError::Registry(format!("Could not find object {object_id} in pbxproj"))
-    })?;
+    let obj_start = object_definition_start(content, object_id)
+        .ok_or_else(|| LpmError::Swift(format!("Could not find object {object_id} in pbxproj")))?;
 
     let obj_block_end =
         find_block_end(&content[obj_start..]).map_or(content.len(), |i| obj_start + i);
@@ -1092,7 +1109,7 @@ fn repair_legacy_package_sections<'a>(
         let end = repaired[begin..]
             .find(end_marker)
             .map(|offset| begin + offset + end_marker.len())
-            .ok_or_else(|| LpmError::Registry("Unclosed legacy Swift package section".into()))?;
+            .ok_or_else(|| LpmError::Swift("Unclosed legacy Swift package section".into()))?;
         let block = &repaired[begin..end];
         let expected = if section == "XCLocalSwiftPackageReference" {
             find_existing_local_pkg_ref(block, relative_path)
@@ -1100,7 +1117,7 @@ fn repair_legacy_package_sections<'a>(
             find_existing_product_dep(block, product_name)
         };
         if expected.is_none() {
-            return Err(LpmError::Registry("Unexpected package objects outside the Xcode objects dictionary; restore the project backup".into()));
+            return Err(LpmError::Swift("Unexpected package objects outside the Xcode objects dictionary; restore the project backup".into()));
         }
         let block = format!("\n{block}\n");
         repaired.replace_range(begin..end, "");
@@ -1190,7 +1207,7 @@ pub(crate) fn deployment_targets_cancelable(
         .and_then(|value| value.to_str())
         .unwrap_or("");
     let (target, name) = find_main_app_target_for_project(&content, project_name)
-        .ok_or_else(|| LpmError::Registry("No unambiguous Xcode application target".into()))?;
+        .ok_or_else(|| LpmError::Swift("No unambiguous Xcode application target".into()))?;
     let needs_native_settings = content.contains("baseConfigurationReference")
         || content.lines().any(|line| {
             (line.contains("$(") || line.contains("${"))
@@ -1227,10 +1244,10 @@ fn objects_range(content: &str) -> Result<(usize, usize), LpmError> {
     let start = content
         .find("objects = {")
         .map(|index| index + "objects = ".len())
-        .ok_or_else(|| LpmError::Registry("Could not find pbxproj objects dictionary".into()))?;
+        .ok_or_else(|| LpmError::Swift("Could not find pbxproj objects dictionary".into()))?;
     let end = find_block_end(&content[start..])
         .map(|length| start + length)
-        .ok_or_else(|| LpmError::Registry("Unclosed pbxproj objects dictionary".into()))?;
+        .ok_or_else(|| LpmError::Swift("Unclosed pbxproj objects dictionary".into()))?;
     let close = if content.as_bytes().get(end - 1) == Some(&b';') {
         end - 2
     } else {
@@ -1323,20 +1340,27 @@ fn write_pbxproj_with_backup(
     let pbxproj_path = xcodeproj_path.join("project.pbxproj");
     let current = read_pbxproj(&pbxproj_path)?;
     if current != expected {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Swift(format!(
             "project.pbxproj changed during install: {}",
             pbxproj_path.display()
         )));
     }
     write_project_backup(xcodeproj_path, expected).map_err(|error| {
-        LpmError::Registry(format!(
-            "failed to back up {} to {}: {error}",
-            pbxproj_path.display(),
-            project_backup_path(xcodeproj_path).display()
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "failed to back up {} to {}: {error}",
+                pbxproj_path.display(),
+                project_backup_path(xcodeproj_path).display()
+            ),
         ))
     })?;
-    lpm_common::write_file_atomic(&pbxproj_path, content)
-        .map_err(|e| LpmError::Registry(format!("failed to write pbxproj: {e}")))?;
+    lpm_common::write_file_atomic(&pbxproj_path, content).map_err(|e| {
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!("failed to write pbxproj: {e}"),
+        ))
+    })?;
     let legacy = legacy_project_backup_path(xcodeproj_path);
     match std::fs::remove_file(&legacy) {
         Ok(()) => {}

@@ -81,7 +81,7 @@ fn built_in_lpm_dev_roots() -> Result<&'static [Vec<u8>], LpmError> {
                 .collect()
         })
         .as_deref()
-        .map_err(|message| LpmError::Registry(message.clone()))
+        .map_err(|message| LpmError::Internal(message.clone()))
 }
 
 fn decode_built_in_root(pem: &str) -> Result<Vec<u8>, String> {
@@ -150,7 +150,7 @@ fn root_file_name(root: &[u8]) -> String {
 }
 
 fn roots_error(path: &Path, detail: impl std::fmt::Display) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Swift(format!(
         "Can't set up the Swift signing roots at {}: {detail}",
         path.display()
     ))
