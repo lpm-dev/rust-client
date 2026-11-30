@@ -871,3 +871,24 @@ fn pack_workspace_member_without_tsdown_reports_not_found_as_its_code() {
         "{value}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pack_reports_an_unreadable_managed_runtime_inventory_as_a_runtime_error() {
+    let project = TempProject::empty(r#"{"name":"pack-runtime","version":"1.0.0"}"#);
+    project.write_file(".nvmrc", "22\n");
+    let runtimes = project.home().join(".lpm/runtimes");
+    std::fs::create_dir_all(&runtimes).unwrap();
+    std::fs::write(runtimes.join("node"), "not a directory").unwrap();
+
+    let output = lpm(&project).args(["--json", "pack"]).output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let value = parse_json_output(&output.stdout);
+    assert_eq!(value["error_code"], "runtime", "{value}");
+    let error = value["error"].as_str().expect("error message");
+    assert!(
+        error.starts_with("runtime error: ") && !error.contains("IO error"),
+        "{value}"
+    );
+}

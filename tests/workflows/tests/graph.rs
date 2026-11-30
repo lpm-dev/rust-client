@@ -130,6 +130,54 @@ fn graph_includes_optional_root_by_default_and_in_prod_but_not_dev() {
     assert!(dev.contains("dev-root"));
 }
 
+#[test]
+fn graph_of_a_package_with_two_instances_of_one_version_is_ambiguous() {
+    let project = TempProject::empty(
+        r#"{"name":"two-instances","version":"1.0.0","dependencies":{"source-a":"1.0.0","source-b":"1.0.0"}}"#,
+    );
+    let source = "registry+https://registry.npmjs.org";
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    for alias in ["source-a", "source-b"] {
+        let instance_id =
+            lpm_common::PackageInstanceId::derive("dup", "1.0.0", source, &format!("root/{alias}"));
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(instance_id),
+            name: "dup".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(source.to_string()),
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            alias.to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(instance_id),
+                package: "dup".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(source.to_string()),
+            },
+        );
+    }
+    project.write_file(
+        "lpm.lock",
+        &lockfile.to_toml().expect("serialize graph lockfile"),
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "graph", "dup@1.0.0"])
+        .output()
+        .expect("run lpm graph on an ambiguous coordinate");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "ambiguous", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.matches("dup@1.0.0#").count() == 2),
+        "the message must list both instances: {envelope}"
+    );
+}
+
 // ─── bare `lpm graph` (tree default): --json error envelope ──────────
 
 #[test]

@@ -938,6 +938,42 @@ fn dev_json_reports_the_task_error_code_for_two_primary_services() {
 }
 
 #[test]
+fn dev_json_reports_a_service_port_conflict_with_the_dev_code_before_spawning() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a managed service port");
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let project = TempProject::empty(r#"{"name":"dev-port-conflict","version":"1.0.0"}"#);
+    project.write_file(
+        "server.js",
+        "require('node:fs').writeFileSync('started', 'yes');",
+    );
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{"services":{{"api":{{"command":"node server.js --port=4321","port":{port},"primary":true}}}}}}"#
+        ),
+    );
+
+    let (status, envelope) = dev_json_failure(lpm(&project).args([
+        "--json",
+        "dev",
+        "--no-install",
+        "--no-open",
+        "--no-dashboard",
+    ]));
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "dev", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("conflicts with managed port")),
+        "{envelope}"
+    );
+    assert!(!project.file_exists("started"));
+}
+
+#[test]
 fn dev_json_reports_not_found_for_an_unknown_service_filter() {
     let project = TempProject::empty(r#"{"name":"dev-unknown-service","version":"1.0.0"}"#);
     project.write_file(
