@@ -1589,13 +1589,13 @@ fn run_of_a_missing_script_is_not_found_and_points_at_lpm_run() {
 }
 
 #[test]
-fn run_with_a_malformed_package_json_reports_a_package_json_error() {
+fn script_shortcut_with_a_malformed_package_json_reports_a_package_json_error() {
     let project = TempProject::empty(r#"{"name":"broken-manifest","scripts":{"build":"#);
 
     let output = lpm(&project)
-        .args(["--json", "run", "build"])
+        .args(["--json", "build"])
         .output()
-        .expect("failed to run lpm run with a malformed package.json");
+        .expect("failed to run the lpm build shortcut with a malformed package.json");
 
     assert_eq!(output.status.code(), Some(1));
     let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();

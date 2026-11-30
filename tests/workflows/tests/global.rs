@@ -820,7 +820,7 @@ fn global_bin_does_not_read_an_unrelated_corrupt_manifest() {
 }
 
 #[test]
-fn global_install_rejects_flags_that_the_global_pipeline_cannot_honor() {
+fn global_install_rejects_flags_that_the_global_pipeline_cannot_honor_while_parsing() {
     let project = TempProject::empty(r#"{"name":"global","version":"1.0.0"}"#);
     let cases: &[(&[&str], &str)] = &[
         (&["--offline"], "--offline"),
@@ -852,10 +852,10 @@ fn global_install_rejects_flags_that_the_global_pipeline_cannot_honor() {
             String::from_utf8_lossy(&output.stderr),
         ));
         assert!(
-            !output.status.success()
+            output.status.code() == Some(2)
                 && combined.contains(expected_flag)
-                && combined.contains("not supported"),
-            "install -g must reject {expected_flag} before registry access, got:\n{combined}"
+                && combined.contains("cannot be used with"),
+            "install -g must reject {expected_flag} while parsing, got:\n{combined}"
         );
     }
 }
@@ -2002,9 +2002,10 @@ fn install_g_without_package_args_fails_or_no_ops() {
             "if install -g succeeds with no args, output must explain why, got:\n{combined}",
         );
     } else {
+        assert_eq!(output.status.code(), Some(2), "{combined}");
         assert!(
-            combined.contains("package") || combined.contains("spec"),
-            "install -g without args error must mention packages/spec, got:\n{combined}",
+            combined.contains("<PACKAGES>"),
+            "install -g without args error must name the missing packages, got:\n{combined}",
         );
     }
 }

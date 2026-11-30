@@ -4162,7 +4162,7 @@ async fn env_push_and_pull_need_yes_without_a_terminal_or_with_json_and_change_n
         assert_eq!(output.status.code(), Some(1), "{action}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("needs `--yes`"),
+            stderr.contains("Confirmation required") && stderr.contains("`--yes`"),
             "{action} must say it needs --yes:\n{stderr}"
         );
 
@@ -4480,6 +4480,8 @@ async fn personal_rotation_retains_commit_after_checkpoint_failure(fail_key_chec
             .args(["--json", "env"]);
         if disable {
             command.args(["oidc", "disable"]);
+        } else if operation == "push" {
+            command.args([operation, "--yes"]);
         } else {
             command.arg(operation);
         }

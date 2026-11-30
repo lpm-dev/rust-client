@@ -50,10 +50,8 @@ async fn assert_offline_add_rejected_without_requests(workspace: bool) {
     add_command(&project, &registry, workspace)
         .args(["option-probe@1.0.0", "--offline"])
         .assert()
-        .failure()
-        .stderr(predicates::str::contains(
-            "offline installs do not accept package specs",
-        ));
+        .code(2)
+        .stderr(predicates::str::contains("--offline"));
     assert_eq!(project.read_file(&manifest), before);
     assert!(
         registry
