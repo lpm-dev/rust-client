@@ -126,8 +126,16 @@ fn main() {
                 .parse::<i32>()
                 .expect("LPM_TEST_SWIFT_RESOLVE_EXIT_CODE must be an integer");
             if exit_code != 0 {
-                println!("inherited Swift stdout");
-                eprintln!("inherited Swift stderr");
+                println!("Swift resolve stdout");
+                eprintln!("Swift resolve stderr");
+                if std::env::var_os("LPM_TEST_SWIFT_RESOLVE_PRINTS_CREDENTIALS").is_some() {
+                    println!(
+                        "Fetching https://x-access-token:RESOLVE-STDOUT-SECRET@github.com/org/private.git?token=STDOUT-QUERY-SECRET"
+                    );
+                    eprintln!(
+                        "error: failed to clone https://x-access-token:\u{1b}[31mRESOLVE-STDERR-SECRET\u{1b}[0m@github.com/org/colored.git"
+                    );
+                }
             }
             std::process::exit(exit_code);
         }

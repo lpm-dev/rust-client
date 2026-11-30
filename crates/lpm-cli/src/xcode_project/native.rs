@@ -327,7 +327,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args([
             "-c",
-            "echo 'fetching https://x-access-token:XCODE-SECRET@github.com/org/repo.git?token=QUERY-SECRET failed' >&2; exit 1",
+            "echo 'fetching https://x-access-token:XCODE-SECRET@github.com/org/repo.git?token=QUERY-SECRET failed' >&2; printf 'fetching https://x-access-token:\\033[31mCOLORED-SECRET\\033[0m@github.com/org/colored.git failed\\n' >&2; exit 1",
         ]);
 
         let error =
@@ -336,8 +336,11 @@ mod tests {
         let message = error.to_string();
         assert_eq!(error.error_code(), "swift");
         assert!(message.contains("github.com/org/repo.git"), "{message}");
+        assert!(message.contains("github.com/org/colored.git"), "{message}");
         assert!(
-            !message.contains("XCODE-SECRET") && !message.contains("QUERY-SECRET"),
+            !message.contains("XCODE-SECRET")
+                && !message.contains("QUERY-SECRET")
+                && !message.contains("COLORED-SECRET"),
             "{message}"
         );
     }

@@ -2282,7 +2282,7 @@ fn add_help_describes_target_as_a_swift_destination_suffix() {
 }
 
 #[tokio::test]
-async fn swift_resolve_failure_points_to_inherited_output_and_optional_repair() {
+async fn swift_resolve_failure_points_to_the_swift_output_and_optional_repair() {
     let mock = MockRegistry::start().await;
     mount_swift_package(&mock).await;
     let project = swift_project();
@@ -2301,8 +2301,8 @@ async fn swift_resolve_failure_points_to_inherited_output_and_optional_repair() 
         "a failed swift package resolve must remain non-zero"
     );
     assert!(
-        combined.contains("inherited Swift stdout") && combined.contains("inherited Swift stderr"),
-        "the original Swift stdout and stderr must remain inherited:\n{combined}"
+        combined.contains("Swift resolve stdout") && combined.contains("Swift resolve stderr"),
+        "what Swift printed on stdout and stderr must still be shown:\n{combined}"
     );
     assert!(
         combined.contains("failed after automatic Registry setup")
@@ -2317,6 +2317,83 @@ async fn swift_resolve_failure_points_to_inherited_output_and_optional_repair() 
         !combined.contains("Run `lpm swift-registry` to configure SPM first"),
         "failure guidance must not present manual setup as a normal prerequisite:\n{combined}"
     );
+}
+
+const RESOLVE_SECRETS: [&str; 4] = [
+    "RESOLVE-STDOUT-SECRET",
+    "STDOUT-QUERY-SECRET",
+    "RESOLVE-STDERR-SECRET",
+    "x-access-token",
+];
+
+fn failing_resolve_with_credentials(
+    project: &TempProject,
+    registry_url: &str,
+) -> assert_cmd::Command {
+    let mut command = lpm_with_registry(project, registry_url);
+    configure_fake_swift(&mut command, project, &["FirstTarget"], 17);
+    command.env("LPM_TEST_SWIFT_RESOLVE_PRINTS_CREDENTIALS", "1");
+    command
+}
+
+#[tokio::test]
+async fn swift_resolve_output_reaches_the_terminal_without_url_credentials() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = swift_project();
+    configure_existing_registry(&project, &mock.url());
+
+    let output = failing_resolve_with_credentials(&project, &mock.url())
+        .args(["install", SWIFT_PACKAGE])
+        .output()
+        .expect("run Swift install with a resolve that prints credentials");
+    let combined = combined_output(&output);
+
+    assert_eq!(output.status.code(), Some(1), "{combined}");
+    assert!(
+        combined.contains("github.com/org/private.git")
+            && combined.contains("github.com/org/colored.git"),
+        "what Swift printed must still be shown:\n{combined}"
+    );
+    for secret in RESOLVE_SECRETS {
+        assert!(
+            !combined.contains(secret),
+            "Swift's output must not show {secret}:\n{combined}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn swift_resolve_output_stays_off_json_stdout_and_leaves_out_url_credentials() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = swift_project();
+    configure_existing_registry(&project, &mock.url());
+
+    let output = failing_resolve_with_credentials(&project, &mock.url())
+        .args(["--json", "install", SWIFT_PACKAGE])
+        .output()
+        .expect("run Swift install --json with a resolve that prints credentials");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("stdout must be one JSON envelope: {error}\n{stdout}"));
+    assert_eq!(envelope["error_code"], "swift", "{envelope}");
+    assert!(
+        stderr.contains("Swift resolve stdout")
+            && stderr.contains("Swift resolve stderr")
+            && stderr.contains("github.com/org/private.git")
+            && stderr.contains("github.com/org/colored.git"),
+        "what Swift printed must go to stderr:\n{stderr}"
+    );
+    for secret in RESOLVE_SECRETS {
+        assert!(
+            !stdout.contains(secret) && !stderr.contains(secret),
+            "Swift's output must not show {secret}:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+    }
 }
 
 #[tokio::test]

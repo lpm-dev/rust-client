@@ -316,16 +316,34 @@ pub(crate) fn sanitize_swift_environment(command: &mut std::process::Command) {
 /// The longest stretch of a failed Swift command's diagnostics a message shows.
 const SWIFT_DIAGNOSTIC_CHARS: usize = 4096;
 
+/// The longest line of a Swift command's own output LPM passes on. A longer
+/// line is left out whole: cutting it could split a URL ahead of the `@`
+/// that ends its credentials.
+const SWIFT_OUTPUT_LINE_BYTES: usize = 64 * 1024;
+
+/// How long the output of a Swift command that exited may keep arriving from
+/// a process it left holding its pipes.
+const SWIFT_OUTPUT_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What `swift` or `xcodebuild` printed, without terminal escapes and with
+/// each URL's userinfo and query removed, since SwiftPM quotes dependency
+/// URLs as `Package.swift` and `Package.resolved` spell them, token and all.
+/// The escapes go first: one inside a URL's userinfo ends the URL for the
+/// redactor, and removing it afterwards would rejoin the secret.
+fn redacted_tool_text(output: &str) -> String {
+    let unescaped = lpm_common::sanitize_terminal_multiline(output);
+    lpm_http::redact_urls_in_text(&unescaped).into_owned()
+}
+
 /// Why a Swift command failed: how it ended (an exit status, or the signal
 /// that killed it), then its diagnostics made safe for one terminal line, or
 /// that it printed none.
 pub(crate) fn swift_failure_reason(status: &std::process::ExitStatus, stderr: &[u8]) -> String {
     let stderr = String::from_utf8_lossy(stderr);
-    let diagnostic = lpm_http::redact_urls_in_text(stderr.trim())
+    let diagnostic = lpm_common::sanitize_terminal_inline(&redacted_tool_text(stderr.trim()))
         .chars()
         .take(SWIFT_DIAGNOSTIC_CHARS)
         .collect::<String>();
-    let diagnostic = lpm_common::sanitize_terminal_inline(&diagnostic);
     if diagnostic.trim().is_empty() {
         format!("{status}, without output")
     } else {
@@ -333,13 +351,112 @@ pub(crate) fn swift_failure_reason(status: &std::process::ExitStatus, stderr: &[
     }
 }
 
-/// What `swift` or `xcodebuild` printed, as one line of an error message.
-/// SwiftPM quotes dependency URLs as `Package.swift` and `Package.resolved`
-/// spell them, so each URL loses its userinfo and query, which can hold a
-/// token.
+/// What `swift` or `xcodebuild` printed, as one line of an error message
+/// made safe as [`redacted_tool_text`] makes it.
 pub(crate) fn tool_diagnostic(output: &[u8]) -> String {
     let output = String::from_utf8_lossy(output);
-    lpm_common::sanitize_terminal_inline(&lpm_http::redact_urls_in_text(&output)).into_owned()
+    lpm_common::sanitize_terminal_inline(&redacted_tool_text(&output)).into_owned()
+}
+
+/// A Swift command's output on its way to LPM's stderr, a line at a time.
+struct ToolOutputLines<W> {
+    output: W,
+    line: Vec<u8>,
+    too_long: bool,
+    rendered: String,
+    writable: bool,
+}
+
+impl<W: std::io::Write> ToolOutputLines<W> {
+    fn new(output: W) -> Self {
+        Self {
+            output,
+            line: Vec::with_capacity(1024),
+            too_long: false,
+            rendered: String::with_capacity(1024),
+            writable: true,
+        }
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) {
+        while let Some(end) = bytes.iter().position(|&byte| byte == b'\n') {
+            self.extend(&bytes[..end]);
+            self.emit();
+            bytes = &bytes[end + 1..];
+        }
+        self.extend(bytes);
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        if self.too_long {
+            return;
+        }
+        if self.line.len() + bytes.len() > SWIFT_OUTPUT_LINE_BYTES {
+            self.too_long = true;
+            self.line.clear();
+            return;
+        }
+        self.line.extend_from_slice(bytes);
+    }
+
+    fn emit(&mut self) {
+        if self.writable {
+            self.rendered.clear();
+            if self.too_long {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    self.rendered,
+                    "[a line longer than {} KiB was left out]",
+                    SWIFT_OUTPUT_LINE_BYTES / 1024
+                );
+            } else {
+                let text = String::from_utf8_lossy(&self.line);
+                let text = text.strip_suffix('\r').unwrap_or(&text);
+                let unescaped = lpm_common::sanitize_terminal_multiline(text);
+                self.rendered
+                    .push_str(&lpm_http::redact_urls_in_text(&unescaped));
+            }
+            self.rendered.push('\n');
+            self.writable = self.output.write_all(self.rendered.as_bytes()).is_ok();
+        }
+        self.line.clear();
+        self.too_long = false;
+    }
+
+    fn finish(&mut self) {
+        if !self.line.is_empty() || self.too_long {
+            self.emit();
+        }
+    }
+}
+
+/// Passes what a Swift command prints on `pipe` to `output` a line at a
+/// time, each made safe as [`redacted_tool_text`] makes text, until the pipe
+/// closes or `stop` is set. A line longer than [`SWIFT_OUTPUT_LINE_BYTES`]
+/// is left out with a note saying so.
+fn forward_tool_output(
+    mut pipe: impl std::io::Read,
+    output: impl std::io::Write,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    let mut lines = ToolOutputLines::new(output);
+    let mut chunk = [0u8; 8 * 1024];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                lines.push(&chunk[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    if !stop.load(std::sync::atomic::Ordering::Acquire) {
+        lines.finish();
+    }
 }
 
 pub(crate) fn swift_command() -> std::process::Command {
@@ -1037,6 +1154,69 @@ fn reap_spawned_child(
         return Err(LpmError::Swift(format!("{display_name} was cancelled")));
     }
     status
+}
+
+/// Runs `command` and returns how it exited, passing what it prints to
+/// LPM's stderr as [`forward_tool_output`] does while it runs. Both of its
+/// streams go to stderr, so `--json` output keeps stdout for its envelope.
+fn run_forwarding_output(
+    mut command: std::process::Command,
+    cancel: Option<&ProcessCancellation>,
+    display_name: &str,
+) -> Result<std::process::ExitStatus, LpmError> {
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut spawned = spawn_cancelable_command(command, cancel, display_name)?;
+    let stdout =
+        spawned.child.stdout.take().ok_or_else(|| {
+            LpmError::Internal(format!("failed to capture {display_name} stdout"))
+        })?;
+    let stderr =
+        spawned.child.stderr.take().ok_or_else(|| {
+            LpmError::Internal(format!("failed to capture {display_name} stderr"))
+        })?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (finished, forwarders_finished) = std::sync::mpsc::channel::<()>();
+    spawn_output_forwarder(stdout, &stop, &finished, display_name)?;
+    spawn_output_forwarder(stderr, &stop, &finished, display_name)?;
+    drop(finished);
+    let exited = wait_child_until_exited_unreaped(&mut spawned, cancel, display_name);
+    if !cancel.is_some_and(ProcessCancellation::is_cancelled) {
+        let deadline = std::time::Instant::now() + SWIFT_OUTPUT_DRAIN_GRACE;
+        for _ in 0..2 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if forwarders_finished.recv_timeout(remaining).is_err() {
+                break;
+            }
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let already_reaped = exited?;
+    reap_spawned_child(&mut spawned, cancel, already_reaped, display_name)
+}
+
+fn spawn_output_forwarder(
+    pipe: impl std::io::Read + Send + 'static,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    finished: &std::sync::mpsc::Sender<()>,
+    display_name: &str,
+) -> Result<(), LpmError> {
+    let stop = std::sync::Arc::clone(stop);
+    let finished = finished.clone();
+    std::thread::Builder::new()
+        .name("swift-output".into())
+        .spawn(move || {
+            forward_tool_output(pipe, std::io::stderr(), &stop);
+            let _ = finished.send(());
+        })
+        .map(drop)
+        .map_err(|error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to pass on {display_name} output: {error}"),
+            ))
+        })
 }
 
 pub(crate) fn run_bounded_swift_output(
@@ -2711,11 +2891,7 @@ pub(crate) fn run_swift_resolve_with_force_cancelable(
         command.args(["package", "reset"]);
         paths::append_to(&mut command)?;
         command.current_dir(project_dir);
-        let mut spawned = spawn_cancelable_command(command, cancel, "swift package reset")?;
-        let already_reaped =
-            wait_child_until_exited_unreaped(&mut spawned, cancel, "swift package reset")?;
-        let status =
-            reap_spawned_child(&mut spawned, cancel, already_reaped, "swift package reset")?;
+        let status = run_forwarding_output(command, cancel, "swift package reset")?;
         if !status.success() {
             return Err(LpmError::Swift(
                 "Swift package reset failed before the forced install".into(),
@@ -2733,19 +2909,8 @@ pub(crate) fn run_swift_resolve_with_force_cancelable(
     if force {
         command.arg("--disable-dependency-cache");
     }
-    command
-        .current_dir(project_dir)
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
-    let mut spawned = spawn_cancelable_command(command, cancel, "swift package resolve")?;
-    let already_reaped =
-        wait_child_until_exited_unreaped(&mut spawned, cancel, "swift package resolve")?;
-    let status = reap_spawned_child(
-        &mut spawned,
-        cancel,
-        already_reaped,
-        "swift package resolve",
-    )?;
+    command.current_dir(project_dir);
+    let status = run_forwarding_output(command, cancel, "swift package resolve")?;
 
     if !status.success() {
         return Err(LpmError::Swift(
@@ -3320,7 +3485,7 @@ mod tests {
         let program = directory.join("swift-fails");
         std::fs::write(
             &program,
-            "#!/bin/sh\necho 'error: failed to clone https://x-access-token:SWIFT-SECRET@github.com/org/repo.git?token=QUERY-SECRET' >&2\nexit 1\n",
+            "#!/bin/sh\necho 'error: failed to clone https://x-access-token:SWIFT-SECRET@github.com/org/repo.git?token=QUERY-SECRET' >&2\nprintf 'error: failed to clone https://x-access-token:\\033[31mCOLORED-SECRET\\033[0m@github.com/org/colored.git\\n' >&2\nexit 1\n",
         )
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3339,8 +3504,11 @@ mod tests {
         let message = error.to_string();
         assert_eq!(error.error_code(), "swift");
         assert!(message.contains("github.com/org/repo.git"), "{message}");
+        assert!(message.contains("github.com/org/colored.git"), "{message}");
         assert!(
-            !message.contains("SWIFT-SECRET") && !message.contains("QUERY-SECRET"),
+            !message.contains("SWIFT-SECRET")
+                && !message.contains("QUERY-SECRET")
+                && !message.contains("COLORED-SECRET"),
             "{message}"
         );
     }
@@ -3359,10 +3527,85 @@ mod tests {
         let message = error.to_string();
         assert_eq!(error.error_code(), "swift");
         assert!(message.contains("github.com/org/repo.git"), "{message}");
+        assert!(message.contains("github.com/org/colored.git"), "{message}");
         assert!(
-            !message.contains("SWIFT-SECRET") && !message.contains("QUERY-SECRET"),
+            !message.contains("SWIFT-SECRET")
+                && !message.contains("QUERY-SECRET")
+                && !message.contains("COLORED-SECRET"),
             "{message}"
         );
+    }
+
+    fn forwarded(chunks: &[&[u8]]) -> String {
+        /// Hands out each chunk in reads of its own, as a pipe might.
+        struct Chunks<'a> {
+            chunks: std::slice::Iter<'a, &'a [u8]>,
+            current: &'a [u8],
+        }
+        impl std::io::Read for Chunks<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                while self.current.is_empty() {
+                    let Some(chunk) = self.chunks.next() else {
+                        return Ok(0);
+                    };
+                    self.current = chunk;
+                }
+                let read = self.current.len().min(buffer.len());
+                buffer[..read].copy_from_slice(&self.current[..read]);
+                self.current = &self.current[read..];
+                Ok(read)
+            }
+        }
+        let mut output = Vec::new();
+        forward_tool_output(
+            Chunks {
+                chunks: chunks.iter(),
+                current: &[],
+            },
+            &mut output,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn forwarded_swift_output_leaves_out_url_credentials_split_across_reads_and_escapes() {
+        let output = forwarded(&[
+            b"Fetching https://x-access-token:PLAIN-",
+            b"SECRET@github.com/org/repo.git?token=QUERY-SECRET\r\nerror: https://user:\x1b[31mCOLORED",
+            b"-SECRET\x1b[0m@github.com/org/colored.git\n\nlast line without a newline",
+        ]);
+
+        assert_eq!(
+            output,
+            "Fetching https://github.com/org/repo.git\n\
+             error: https://github.com/org/colored.git\n\
+             \n\
+             last line without a newline\n"
+        );
+    }
+
+    #[test]
+    fn forwarded_swift_output_leaves_out_a_line_too_long_to_redact_safely() {
+        let long = format!(
+            "https://user:LONG-SECRET{}",
+            "x".repeat(SWIFT_OUTPUT_LINE_BYTES)
+        );
+        let chunks = [long.as_bytes(), b"@example.com/repo\nnext\n"];
+
+        let output = forwarded(&chunks);
+
+        assert_eq!(output, "[a line longer than 64 KiB was left out]\nnext\n");
+    }
+
+    #[test]
+    fn forwarding_stops_writing_once_told_to() {
+        let mut output = Vec::new();
+        let stop = std::sync::atomic::AtomicBool::new(true);
+
+        forward_tool_output(&b"late line\n"[..], &mut output, &stop);
+
+        assert!(output.is_empty());
     }
 
     #[test]
