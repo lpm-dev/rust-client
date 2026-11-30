@@ -621,7 +621,12 @@ async fn load_github(location: GithubLocation) -> Result<SourceTree, LpmError> {
     let archive_response = github_api_get(&api_client, &archive_url, authentication.as_ref())
         .send()
         .await
-        .map_err(|error| LpmError::Network(format!("failed to request GitHub archive: {error}")))?;
+        .map_err(|error| {
+            LpmError::Network(format!(
+                "failed to request GitHub archive: {}",
+                lpm_http::display_error(&error)
+            ))
+        })?;
     let location_header = archive_response
         .headers()
         .get(reqwest::header::LOCATION)
@@ -634,20 +639,7 @@ async fn load_github(location: GithubLocation) -> Result<SourceTree, LpmError> {
             "refusing GitHub archive redirect outside https://codeload.github.com/".into(),
         ));
     }
-    let archive_response = archive_client
-        .get(location_header)
-        .send()
-        .await
-        .map_err(|error| {
-            LpmError::Network(format!("failed to download pinned GitHub archive: {error}"))
-        })?;
-    if !archive_response.status().is_success() {
-        return Err(LpmError::Http {
-            status: archive_response.status().as_u16(),
-            message: "GitHub archive download failed".into(),
-        });
-    }
-    let archive = read_limited_response(archive_response).await?;
+    let archive = download_github_archive(&archive_client, location_header).await?;
     let extracted = extract_github_archive(&archive)?;
     let extracted = if subpath.as_os_str().is_empty() {
         extracted
@@ -664,6 +656,27 @@ async fn load_github(location: GithubLocation) -> Result<SourceTree, LpmError> {
         files: extracted.files,
         unsafe_entries: extracted.unsafe_entries,
     })
+}
+
+/// Downloads the archive GitHub redirected to. For a private repository,
+/// `location` carries a temporary token in its query.
+async fn download_github_archive(
+    client: &reqwest::Client,
+    location: &str,
+) -> Result<Vec<u8>, LpmError> {
+    let response = client.get(location).send().await.map_err(|error| {
+        LpmError::Network(format!(
+            "failed to download pinned GitHub archive: {}",
+            lpm_http::display_error(&error)
+        ))
+    })?;
+    if !response.status().is_success() {
+        return Err(LpmError::Http {
+            status: response.status().as_u16(),
+            message: "GitHub archive download failed".into(),
+        });
+    }
+    read_limited_response(response).await
 }
 
 fn github_authentication_header() -> Result<Option<reqwest::header::HeaderValue>, LpmError> {
@@ -739,7 +752,8 @@ async fn resolve_github_location(
             .await
             .map_err(|error| {
                 LpmError::Network(format!(
-                    "failed to resolve immutable GitHub commit: {error}"
+                    "failed to resolve immutable GitHub commit: {}",
+                    lpm_http::display_error(&error)
                 ))
             })?;
         if !response.status().is_success() {
@@ -793,7 +807,10 @@ async fn read_limited_response(response: reqwest::Response) -> Result<Vec<u8>, L
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
-            LpmError::Network(format!("failed while downloading GitHub archive: {error}"))
+            LpmError::Network(format!(
+                "failed while downloading GitHub archive: {}",
+                lpm_http::display_error(&error)
+            ))
         })?;
         let next_len = bytes.len().checked_add(chunk.len()).ok_or_else(|| {
             LpmError::Internal("GitHub archive length overflowed the local limit".into())
@@ -1093,6 +1110,31 @@ fn agent_slug(agent: AgentTarget) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_archive_download_leaves_out_its_temporary_token() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let location =
+            format!("http://{address}/owner/repo/legacy.tar.gz/abc?token=ARCHIVE-TOKEN-SECRET");
+
+        let error = download_github_archive(&reqwest::Client::new(), &location)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.error_code(), "network");
+        assert!(
+            error
+                .to_string()
+                .starts_with("network error: failed to download pinned GitHub archive"),
+            "{error}"
+        );
+        assert!(
+            !error.to_string().contains("ARCHIVE-TOKEN-SECRET"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn bounded_directory_stops_before_reading_beyond_total_budget() {
