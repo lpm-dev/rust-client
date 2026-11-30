@@ -429,6 +429,44 @@ fn release_commands_without_a_selection_are_usage_errors() {
 }
 
 #[test]
+fn bare_release_apply_and_publish_recover_a_pending_journal_before_refusing_the_missing_selection()
+{
+    for args in [
+        &["release", "apply", "--bump", "patch", "--json"][..],
+        &["release", "publish", "--json"],
+    ] {
+        let command = args[1];
+        let project = workspace_project();
+        interrupt_release_apply_after_first_manifest(&project);
+
+        let output = lpm(&project)
+            .args(args)
+            .output()
+            .expect("failed to run lpm release without a selection");
+
+        assert_eq!(output.status.code(), Some(2), "release {command}");
+        let json = parse_json_output(&output.stdout);
+        assert_eq!(json["error_code"], "usage", "release {command}: {json}");
+        assert_eq!(
+            json["kind"], "missing_required_argument",
+            "release {command}: {json}"
+        );
+        assert_eq!(
+            read_package_json(&project, "packages/core/package.json")["version"],
+            "1.2.3",
+            "release {command} must roll back the interrupted apply"
+        );
+        assert!(
+            !project
+                .path()
+                .join(".lpm/release-apply/journal.json")
+                .exists(),
+            "release {command} must clear the recovered journal"
+        );
+    }
+}
+
+#[test]
 fn release_plan_without_a_bump_or_change_files_reports_the_release_code() {
     let project = workspace_project();
 

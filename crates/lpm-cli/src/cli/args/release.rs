@@ -12,12 +12,6 @@ pub(crate) struct ReleaseArgs {
 }
 
 #[derive(Args, Clone, Debug)]
-#[command(group(
-    clap::ArgGroup::new("release_selection")
-        .args(["all", "affected", "filter", "filter_prod"])
-        .required(true)
-        .multiple(true)
-))]
 pub(crate) struct ReleaseSelectionArgs {
     /// Select every workspace member.
     #[arg(long, conflicts_with_all = ["affected", "filter", "filter_prod"])]

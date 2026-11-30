@@ -1157,6 +1157,19 @@ fn release_plan_all_and_affected_conflict() {
     assert!(result.is_err(), "--all and --affected must conflict");
 }
 
+#[test]
+fn release_apply_and_publish_without_a_selection_parse_so_recovery_runs_first() {
+    for args in [
+        &["lpm", "release", "apply", "--bump", "patch"][..],
+        &["lpm", "release", "publish"],
+    ] {
+        assert!(
+            Cli::try_parse_from(args).is_ok(),
+            "{args:?} must reach the command, which recovers a pending journal before it checks the selection"
+        );
+    }
+}
+
 // ── lpm filter subcommand ────────────────────────
 
 #[test]

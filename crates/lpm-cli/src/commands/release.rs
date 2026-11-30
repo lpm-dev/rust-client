@@ -1174,12 +1174,17 @@ fn resolve_workspace_selection_for(
     let selected_set: HashSet<usize> = if selection.all {
         (0..graph.len()).collect()
     } else {
-        // The parser requires one of these; an empty selection would select
-        // every member.
-        debug_assert!(
-            selection.affected || !selection.filter.is_empty() || !selection.filter_prod.is_empty(),
-            "a release selection names no packages"
-        );
+        // Checked here rather than by the parser so a bare `apply` or
+        // `publish` still recovers a pending journal first; an empty
+        // selection would select every member.
+        if !selection.affected && selection.filter.is_empty() && selection.filter_prod.is_empty() {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::MissingRequiredArgument,
+                message:
+                    "`lpm release` needs an explicit selection: pass --all, --affected, or --filter."
+                        .into(),
+            });
+        }
         workspace_select::select_workspace_target_set(
             &graph,
             &workspace.root,
