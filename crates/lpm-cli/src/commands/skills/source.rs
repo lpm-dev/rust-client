@@ -596,6 +596,9 @@ fn is_github_component(value: &str) -> bool {
         })
 }
 
+/// Where GitHub's REST API answers.
+const GITHUB_API: &str = "https://api.github.com";
+
 async fn load_github(location: GithubLocation) -> Result<SourceTree, LpmError> {
     let authentication = github_authentication_header()?;
     let api_client = build_github_client()?;
@@ -604,6 +607,7 @@ async fn load_github(location: GithubLocation) -> Result<SourceTree, LpmError> {
     let (reference, subpath, commit) = resolve_github_location(
         &api_client,
         authentication.as_ref(),
+        GITHUB_API,
         &repository,
         &location.path,
     )
@@ -613,15 +617,11 @@ async fn load_github(location: GithubLocation) -> Result<SourceTree, LpmError> {
             "GitHub returned a non-immutable commit identifier".into(),
         ));
     }
-    let archive_url = format!("https://api.github.com/repos/{repository}/tarball/{commit}");
+    let archive_url = format!("{GITHUB_API}/repos/{repository}/tarball/{commit}");
     let subject = format!("`{repository}` at `{reference}`");
-    let location = github_archive_location(
-        &api_client,
-        &archive_url,
-        authentication.as_ref(),
-        &subject,
-    )
-    .await?;
+    let location =
+        github_archive_location(&api_client, &archive_url, authentication.as_ref(), &subject)
+            .await?;
     let archive = download_github_archive(&archive_client, &location, &subject).await?;
     let extracted = extract_github_archive(&archive)?;
     let extracted = if subpath.as_os_str().is_empty() {
@@ -799,12 +799,7 @@ fn github_reference_candidates(path: &GithubPath) -> Vec<(String, PathBuf)> {
     if parts.is_empty() {
         vec![("HEAD".to_string(), PathBuf::new())]
     } else {
-        // A blob URL ends in the file it names, which no reference can take.
-        let longest = match path {
-            GithubPath::Blob(_) => parts.len() - 1,
-            _ => parts.len(),
-        };
-        (1..=longest)
+        (1..=parts.len())
             .rev()
             .map(|split| {
                 (
@@ -816,17 +811,24 @@ fn github_reference_candidates(path: &GithubPath) -> Vec<(String, PathBuf)> {
     }
 }
 
+/// The reference, the path below it and the commit `path` names in
+/// `repository`, trying the longest reference first, as GitHub reads a
+/// URL. A blob URL whose whole path is a reference names no file in it:
+/// it is refused, as ambiguous when a shorter reference leaves it the
+/// `SKILL.md` it ends with. `api` is GitHub's API.
 async fn resolve_github_location(
     client: &reqwest::Client,
     authentication: Option<&reqwest::header::HeaderValue>,
+    api: &str,
     repository: &str,
     path: &GithubPath,
 ) -> Result<(String, PathBuf, String), LpmError> {
     let candidates = github_reference_candidates(path);
     let mut last_status = None;
+    let mut whole_path_reference = None;
     for (reference, mut subpath) in candidates {
         let resolve_url = format!(
-            "https://api.github.com/repos/{repository}/commits/{}",
+            "{api}/repos/{repository}/commits/{}",
             urlencoding::encode(&reference)
         );
         let response = github_api_get(client, &resolve_url, authentication)
@@ -850,6 +852,16 @@ async fn resolve_github_location(
                 &format!("GitHub could not resolve `{repository}` at `{reference}`"),
             ));
         }
+        let is_blob = matches!(path, GithubPath::Blob(_));
+        if is_blob && subpath.as_os_str().is_empty() {
+            whole_path_reference = Some(reference);
+            continue;
+        }
+        if let Some(whole) = &whole_path_reference {
+            return Err(LpmError::Skills(format!(
+                "the blob URL is ambiguous in `{repository}`: `{whole}` and `{reference}` are both branches, tags, or commits; use a tree URL for the skill's folder"
+            )));
+        }
         let value: serde_json::Value = response.json().await.map_err(|error| {
             LpmError::Skills(format!(
                 "GitHub returned an invalid commit response: {error}"
@@ -862,7 +874,7 @@ async fn resolve_github_location(
                 LpmError::Skills("GitHub commit response did not include an immutable SHA".into())
             })?
             .to_string();
-        if matches!(path, GithubPath::Blob(_)) {
+        if is_blob {
             if subpath.file_name().is_none_or(|name| name != "SKILL.md") {
                 return Err(LpmError::Skills(format!(
                     "GitHub resolved `{reference}` in `{repository}` to a path that is not a SKILL.md file"
@@ -871,6 +883,11 @@ async fn resolve_github_location(
             subpath.pop();
         }
         return Ok((reference, subpath, commit));
+    }
+    if let Some(whole) = whole_path_reference {
+        return Err(LpmError::NotFound(format!(
+            "`{whole}` is a branch, tag, or commit in `{repository}`, so the blob URL names no SKILL.md file in it"
+        )));
     }
     Err(LpmError::NotFound(format!(
         "GitHub could not resolve a branch, tag, or commit for `{repository}`{}",
@@ -1373,7 +1390,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blob_url_resolves_only_references_that_leave_its_skill_file() {
+    fn a_blob_url_tries_the_longest_reference_first() {
         let path = GithubPath::Blob(vec![
             "main".into(),
             "skills".into(),
@@ -1386,10 +1403,91 @@ mod tests {
         assert_eq!(
             candidates,
             [
+                ("main/skills/notes/SKILL.md".to_string(), PathBuf::new()),
                 ("main/skills/notes".to_string(), PathBuf::from("SKILL.md")),
                 ("main/skills".to_string(), PathBuf::from("notes/SKILL.md")),
                 ("main".to_string(), PathBuf::from("skills/notes/SKILL.md")),
             ]
+        );
+    }
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// A GitHub API that knows `references` of `org/repo`, each at
+    /// [`COMMIT`], and no other.
+    async fn github_with_references(references: &[&str]) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        for reference in references {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/repos/org/repo/commits/{}",
+                    urlencoding::encode(reference)
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "sha": COMMIT })),
+                )
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    #[tokio::test]
+    async fn a_blob_url_resolves_the_longest_reference_that_leaves_its_skill_file() {
+        let resolved = resolve_blob(&["main"], &["main", "skills", "notes", "SKILL.md"])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resolved,
+            ("main".into(), PathBuf::from("skills/notes"), COMMIT.into())
+        );
+    }
+
+    async fn resolve_blob(
+        references: &[&str],
+        blob: &[&str],
+    ) -> Result<(String, PathBuf, String), LpmError> {
+        let github = github_with_references(references).await;
+        let path = GithubPath::Blob(blob.iter().map(|part| (*part).to_owned()).collect());
+        resolve_github_location(
+            &build_github_client().unwrap(),
+            None,
+            &github.uri(),
+            "org/repo",
+            &path,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_blob_url_that_reads_as_two_references_is_refused_naming_both() {
+        let error = resolve_blob(&["main", "main/SKILL.md"], &["main", "SKILL.md"])
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.error_code(), "skills", "{error}");
+        assert!(
+            error.to_string().contains(
+                "the blob URL is ambiguous in `org/repo`: `main/SKILL.md` and `main` are both branches, tags, or commits"
+            ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blob_url_whose_whole_path_is_the_only_reference_names_no_skill_file() {
+        let error = resolve_blob(&["main/SKILL.md"], &["main", "SKILL.md"])
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.error_code(), "not_found", "{error}");
+        assert!(
+            error.to_string().contains(
+                "`main/SKILL.md` is a branch, tag, or commit in `org/repo`, so the blob URL names no SKILL.md file in it"
+            ),
+            "{error}"
         );
     }
 
