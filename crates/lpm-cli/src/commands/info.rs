@@ -27,7 +27,9 @@ pub async fn run(
     let selected_version = match version_key.as_deref() {
         Some(key) => {
             let selected = metadata.version(key).ok_or_else(|| {
-                LpmError::NotFound(format!("version {key} not found for {package}"))
+                LpmError::NotFound(format!(
+                    "version {key} not found for {package}. Run `lpm info {package}` to see its published versions."
+                ))
             })?;
             if selected.version != key {
                 return Err(LpmError::Registry(format!(

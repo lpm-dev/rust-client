@@ -46,7 +46,7 @@ pub async fn run(
 
     let ver = metadata.version(&version_key).ok_or_else(|| {
         LpmError::NotFound(format!(
-            "version {version_key} not found for {package_name}"
+            "version {version_key} not found for {package_name}. Run `lpm info {package_name}` to see its published versions."
         ))
     })?;
 

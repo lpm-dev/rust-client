@@ -704,7 +704,12 @@ async fn run_locked(
     let ver_meta = metadata
         .version(&version)
         .cloned()
-        .ok_or_else(|| LpmError::NotFound(format!("version {version} not found")))?;
+        .ok_or_else(|| {
+            let name = target.json_name();
+            LpmError::NotFound(format!(
+                "version {version} not found for {name}. Run `lpm info {name}` to see its published versions."
+            ))
+        })?;
     let integrity = ver_meta.integrity_or_shasum().ok_or_else(|| {
         LpmError::Registry(format!(
             "refusing to install {}@{version}: registry metadata has no integrity or shasum",

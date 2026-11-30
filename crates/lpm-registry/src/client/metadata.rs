@@ -820,7 +820,7 @@ impl RegistryClient {
     fn identify_empty_metadata_not_found(name: &str, error: LpmError) -> LpmError {
         match error {
             LpmError::NotFound(detail) if detail.trim().is_empty() => LpmError::NotFound(format!(
-                "package '{name}' was not found in the npm registry"
+                "package '{name}' was not found in the npm registry. Check the package name."
             )),
             LpmError::RegistryHttp(mut answer)
                 if answer.status == 404 && !answer.message_from_registry =>
