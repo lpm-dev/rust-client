@@ -130,12 +130,13 @@ pub fn registry_text_without_secrets(text: &str, secrets: &[&str]) -> String {
 
 /// [`registry_text_without_secrets`] bounded to `max_chars`.
 pub(super) fn text_without_secrets(text: &str, secrets: &[&str], max_chars: usize) -> String {
-    sanitize_server_text(&prepared_without_secrets(text, secrets), max_chars)
+    sanitize_server_text(&body_without_secrets(text, secrets), max_chars)
 }
 
 /// `text` without its escapes and invisible characters, `secrets`, and any
-/// URL's userinfo and query, with its line breaks still in place.
-fn prepared_without_secrets(text: &str, secrets: &[&str]) -> String {
+/// URL's userinfo and query, with its line breaks still in place, as an
+/// answer's body that leaves the client keeps them.
+pub(super) fn body_without_secrets(text: &str, secrets: &[&str]) -> String {
     let prepared = lpm_common::untrusted_text_for_redaction(text);
     let urls = lpm_http::url_secret_spans_in_text(&prepared);
     let known = lpm_common::secret_spans(&prepared, secrets);
@@ -292,7 +293,7 @@ pub(super) fn decode_registry_error(
     if kind == RegistryBodyKind::Text {
         // The whole body is redacted before its first line is taken, so a
         // secret a line break splits is found whole.
-        message = prepared_without_secrets(body, secrets)
+        message = body_without_secrets(body, secrets)
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())

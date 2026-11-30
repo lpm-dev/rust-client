@@ -417,6 +417,127 @@ async fn publish_preflight_shows_a_refusal_without_url_credentials_or_a_code_hol
     assert_eq!(code, &None);
 }
 
+/// A refusal that names a URL with credentials, sent to a request whose
+/// bearer, `https`, spells that URL's scheme.
+const SCHEME_BEARER: &str = "https";
+const URL_CREDENTIALS: [&str; 3] = ["alice", "pw-s3cret", "sig-s3cret"];
+
+fn refusal_naming_a_credentialed_url() -> serde_json::Value {
+    serde_json::json!({ "error": "denied https://alice:pw-s3cret@h.test/x?sig=sig-s3cret" })
+}
+
+fn assert_no_url_credentials(shown: &str) {
+    for secret in URL_CREDENTIALS {
+        assert!(!shown.contains(secret), "{secret} in {shown}");
+    }
+}
+
+#[tokio::test]
+async fn publish_preflight_cuts_url_credentials_when_the_bearer_spells_their_scheme() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/package/publish-preflight"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(refusal_naming_a_credentialed_url()))
+        .mount(&server)
+        .await;
+
+    let verdict = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_token(SCHEME_BEARER)
+        .publish_preflight("@lpm.dev/owner.resolved", "1.2.3", None)
+        .await
+        .unwrap();
+
+    let PublishPreflightVerdict::Refused { error, body, .. } = &verdict else {
+        panic!("expected a refusal, got {verdict:?}");
+    };
+    assert_eq!(error, "denied <redacted>://h.test/x");
+    assert_no_url_credentials(body);
+    assert!(!body.contains(SCHEME_BEARER), "{body}");
+    let refusal = verdict.into_result().unwrap_err();
+    let LpmError::RegistryHttp(answer) = &refusal else {
+        panic!("{refusal:?}");
+    };
+    assert_eq!(answer.message, "denied <redacted>://h.test/x");
+    assert_no_url_credentials(&format!("{refusal} {refusal:?}"));
+}
+
+#[tokio::test]
+async fn an_upload_or_api_refusal_cuts_url_credentials_when_the_bearer_spells_their_scheme() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    for (verb, route) in [
+        ("POST", "/api/registry/-/package/uploads"),
+        ("GET", "/api/registry/cli/check"),
+    ] {
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(
+                ResponseTemplate::new(403).set_body_json(refusal_naming_a_credentialed_url()),
+            )
+            .mount(&server)
+            .await;
+    }
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_token(SCHEME_BEARER);
+
+    let upload = client
+        .create_publish_upload("@lpm.dev/owner.pkg", "1.2.3", 1, "sha512-abc")
+        .await
+        .unwrap_err();
+    let check = client.check_token().await.unwrap_err();
+
+    for refusal in [upload, check] {
+        let LpmError::RegistryHttp(answer) = &refusal else {
+            panic!("{refusal:?}");
+        };
+        assert_eq!(answer.message, "denied <redacted>://h.test/x");
+        assert_no_url_credentials(&format!("{refusal} {refusal:?}"));
+    }
+}
+
+#[tokio::test]
+async fn a_second_factor_challenge_whose_urls_repeat_the_bearer_is_not_followed() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let token = "lpm-challenge-echo-secret";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/approve"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "authUrl": format!("https://lpm.test/approve?t={token}"),
+            "doneUrl": "https://lpm.test/done/1",
+        })))
+        .mount(&server)
+        .await;
+
+    let error = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_token(token)
+        .post_json_with_second_factor_and_bearer(
+            &format!("{}/api/registry/-/approve", server.uri()),
+            &serde_json::json!({}),
+            None,
+            "lpm test",
+            "test",
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        !matches!(error, LpmError::BrowserApprovalRequired { .. }),
+        "{error:?}"
+    );
+    assert!(!format!("{error} {error:?}").contains(token), "{error:?}");
+}
+
 #[tokio::test]
 async fn publish_preflight_retries_a_server_error_before_reading_the_answer() {
     use wiremock::matchers::{method, path};

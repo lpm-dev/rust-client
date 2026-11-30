@@ -19,7 +19,7 @@ pub use client::{
     MAX_MANAGED_POOL_INSTALL_EDGES, MAX_MANAGED_POOL_INSTALL_LPM_NODES,
     MAX_MANAGED_POOL_INSTALL_NODES, ManagedInstallAccounting, ManagedInstallGraph,
     ManagedInstallNode, ManagedInstallRoot, MetadataProjection, NoProjection,
-    PackageMetadataFetchTimings, PoolInstallReport, ProjectionSlot, PublicNpmAccess,
+    PackageMetadataFetchTimings, PoolInstallReport, ProjectionSlot, PublicNpmAccess, RefusedAnswer,
     RegistryClient, ReleaseTimeSuffixHint, ResolutionMetadata, SecondFactorProof, SentCredentials,
     TARBALL_BODY_ATTEMPTS, TarballBodyError, TarballBodyRetry, TimedDirectResolution,
     TimedPackageMetadata, TimedPreferredMetadata, TimedPreferredResolution,

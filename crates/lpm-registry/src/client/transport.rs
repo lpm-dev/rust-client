@@ -3,8 +3,7 @@ use super::*;
 use lpm_common::RegistryKind;
 
 mod error_redaction;
-pub use error_redaction::SentCredentials;
-use error_redaction::read_error_text_redacting;
+pub use error_redaction::{RefusedAnswer, SentCredentials};
 
 pub(super) enum PublishSafeResponse {
     Response(reqwest::Response),
@@ -76,7 +75,7 @@ impl RegistryClient {
             req = req.bearer_auth(bearer);
         }
         let response = self.send_with_retry(req).await?;
-        Ok((response, SentCredentials::default().with(bearer.as_deref())))
+        Ok((response, SentCredentials::none().with(bearer.as_deref())))
     }
 
     /// POST JSON with auth and, for a request that needs the account's
@@ -124,7 +123,7 @@ impl RegistryClient {
                 let origin = self.registry_origin(response.url());
                 let secrets = credentials.secrets();
                 let facts = AnswerFacts::from_headers(response.headers(), &secrets);
-                let body = read_error_text_redacting(response, &credentials).await;
+                let body = read_capped_error_text(response).await;
                 if status == reqwest::StatusCode::UNAUTHORIZED {
                     return Err(second_factor_or_unauthorized(
                         &facts, &body, &origin, command, operation, &secrets,
@@ -178,7 +177,7 @@ impl RegistryClient {
                 let origin = self.registry_origin(response.url());
                 let secrets = credentials.secrets();
                 let facts = AnswerFacts::from_headers(response.headers(), &secrets);
-                let body = read_error_text_redacting(response, &credentials).await;
+                let body = read_capped_error_text(response).await;
                 if status == reqwest::StatusCode::UNAUTHORIZED {
                     return Err(unauthorized(&facts, &body, &origin, &secrets));
                 }
@@ -335,7 +334,7 @@ impl RegistryClient {
                 let origin = self.registry_origin(response.url());
                 let secrets = credentials.secrets();
                 let facts = AnswerFacts::from_headers(response.headers(), &secrets);
-                let text = read_error_text_redacting(response, &credentials).await;
+                let text = read_capped_error_text(response).await;
                 return Err(unauthorized(&facts, &text, &origin, &secrets));
             }
             Ok((response, credentials))
@@ -659,7 +658,7 @@ impl RegistryClient {
                     match status {
                         // Non-retryable client errors — fail immediately
                         401 => {
-                            let body = read_error_text_redacting(response, &credentials).await;
+                            let body = read_capped_error_text(response).await;
                             return Err(second_factor_or_unauthorized(
                                 &facts,
                                 &body,
@@ -670,21 +669,21 @@ impl RegistryClient {
                             ));
                         }
                         403 => {
-                            let body = read_error_text_redacting(response, &credentials).await;
+                            let body = read_capped_error_text(response).await;
                             if publish_refusal_is_version_exists(&body, published_version) {
                                 return Err(version_exists_error(published_version));
                             }
                             return Err(registry_refusal(status, &facts, &body, &origin, &secrets));
                         }
                         404 => {
-                            let body = read_error_text_redacting(response, &credentials).await;
+                            let body = read_capped_error_text(response).await;
                             return Err(registry_refusal(status, &facts, &body, &origin, &secrets));
                         }
 
                         // S4: 500 — do NOT retry. Server may have stored the version.
                         // Check if the version now exists on the registry.
                         500 => {
-                            let body_text = read_error_text_redacting(response, &credentials).await;
+                            let body_text = read_capped_error_text(response).await;
                             tracing::warn!("publish got HTTP 500 — checking if version was stored");
 
                             match self
@@ -718,7 +717,7 @@ impl RegistryClient {
                             } else {
                                 None
                             };
-                            let body = read_error_text_redacting(response, &credentials).await;
+                            let body = read_capped_error_text(response).await;
                             last_error =
                                 Some(registry_refusal(status, &facts, &body, &origin, &secrets));
                             let Some(wait) = wait else {
@@ -733,7 +732,7 @@ impl RegistryClient {
 
                         // Retryable gateway errors only (NOT 500)
                         502..=504 => {
-                            let body = read_error_text_redacting(response, &credentials).await;
+                            let body = read_capped_error_text(response).await;
                             last_error =
                                 Some(registry_refusal(status, &facts, &body, &origin, &secrets));
                             match self
@@ -764,7 +763,7 @@ impl RegistryClient {
 
                         // Other errors — fail immediately
                         _ => {
-                            let body = read_error_text_redacting(response, &credentials).await;
+                            let body = read_capped_error_text(response).await;
                             return Err(registry_refusal(status, &facts, &body, &origin, &secrets));
                         }
                     }
@@ -1043,7 +1042,7 @@ impl RegistryClient {
                     let origin =
                         self.answer_origin(&request, response.url(), routed_to_npm_transport);
                     if failed == FailedAnswer::Response && !retried {
-                        let body = read_error_text_redacting(response, &credentials).await;
+                        let body = read_capped_error_text(response).await;
                         return Ok(Answered::Failed(FailedResponse {
                             status,
                             body,
@@ -1056,7 +1055,7 @@ impl RegistryClient {
                     match status {
                         // Non-retryable errors — fail immediately
                         401 => {
-                            let body = read_error_text_redacting(response, &credentials).await;
+                            let body = read_capped_error_text(response).await;
                             return Err(unauthorized(&facts, &body, &origin, &secrets));
                         }
                         // Retryable: rate limit
@@ -1075,7 +1074,7 @@ impl RegistryClient {
                             // Read only once the limit stands, for what it says.
                             let body = tokio::time::timeout(
                                 RETRY_ERROR_BODY_TIMEOUT,
-                                read_error_text_redacting(response, &credentials),
+                                read_capped_error_text(response),
                             )
                             .await
                             .unwrap_or_default();
@@ -1088,7 +1087,7 @@ impl RegistryClient {
                         408 | 500 | 502 | 503 | 504 => {
                             let body = tokio::time::timeout(
                                 RETRY_ERROR_BODY_TIMEOUT,
-                                read_error_text_redacting(response, &credentials),
+                                read_capped_error_text(response),
                             )
                             .await
                             .unwrap_or_default();
@@ -1105,7 +1104,7 @@ impl RegistryClient {
 
                         // Other errors — fail immediately
                         _ => {
-                            let body = read_error_text_redacting(response, &credentials).await;
+                            let body = read_capped_error_text(response).await;
                             return Err(registry_refusal(status, &facts, &body, &origin, &secrets));
                         }
                     }
@@ -1220,7 +1219,7 @@ pub(super) async fn answer_refusal(
     let credentials = SentCredentials::of(sent);
     let secrets = credentials.secrets();
     let facts = AnswerFacts::from_headers(response.headers(), &secrets);
-    let body = read_error_text_redacting(response, &credentials).await;
+    let body = read_capped_error_text(response).await;
     if status == 401 {
         return unauthorized(&facts, &body, origin, &secrets);
     }
@@ -1357,16 +1356,28 @@ impl Answered {
 }
 
 /// An answer that isn't a success, read: its status, what its headers say,
-/// which registry gave it, and its body, capped, with the request's
-/// credentials redacted, as a server can echo them, and those credentials,
-/// for what's decoded from the body to leave out too.
-#[derive(Debug)]
+/// which registry gave it, its body, capped, as it came, for decoding, and
+/// the request's credentials, which a server can echo and which everything
+/// decoded from the body leaves out. A body that leaves the client goes
+/// through [`SentCredentials::body_without_secrets`] first.
 pub(super) struct FailedResponse {
     pub(super) status: u16,
     pub(super) body: String,
     pub(super) facts: AnswerFacts,
     pub(super) origin: RegistryOrigin,
     pub(super) credentials: SentCredentials,
+}
+
+impl std::fmt::Debug for FailedResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FailedResponse")
+            .field("status", &self.status)
+            .field("body", &self.credentials.body_without_secrets(&self.body))
+            .field("facts", &self.facts)
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FailedResponse {

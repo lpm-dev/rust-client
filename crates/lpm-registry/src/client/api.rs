@@ -517,16 +517,17 @@ impl RegistryClient {
                     });
                 let code =
                     text("code").and_then(|code| super::error_body::shown_code(code, &secrets));
+                let shown_body = credentials.body_without_secrets(&body);
                 return Ok(PublishPreflightVerdict::Refused {
                     status,
                     code,
                     error,
-                    body,
+                    body: shown_body,
                     retry_after_secs: facts.retry_after_secs,
                     request_id: facts.request_id,
                     notice: facts.notice,
                     registry: self.base_url.clone(),
-                    credentials,
+                    answer: super::RefusedAnswer { body, credentials },
                 });
             }
         };
@@ -1189,31 +1190,31 @@ fn validate_search_registry_base(base_url: &str) -> Result<(), LpmError> {
 
 impl PublishPreflightVerdict {
     /// The accepted answer, or the refusal as the error any other request's
-    /// failure is (see [`super::transport::lpm_refusal`]), with the
-    /// Registry's message where its body gives one, and the body otherwise,
-    /// without the credentials the request carried.
+    /// failure is (see [`super::transport::lpm_refusal`]), read from the
+    /// body as it came, with the Registry's message where its body gives
+    /// one, and the body otherwise, without the credentials the request
+    /// carried.
     pub fn into_result(self) -> Result<PublishPreflightResponse, LpmError> {
         match self {
             Self::Accepted(response) => Ok(response),
             Self::Refused {
                 status,
-                body,
                 retry_after_secs,
                 request_id,
                 notice,
                 registry,
-                credentials,
+                answer,
                 ..
             } => Err(super::transport::lpm_refusal(
                 status,
-                &body,
+                &answer.body,
                 super::transport::LpmRefusalHeaders {
                     retry_after_secs,
                     request_id: request_id.as_deref(),
                     notice: notice.as_deref(),
                 },
                 &registry,
-                &credentials,
+                &answer.credentials,
             )),
         }
     }
