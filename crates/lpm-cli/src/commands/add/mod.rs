@@ -1924,7 +1924,8 @@ async fn run_locked(
             }
             Err(error) => {
                 let warning = format!(
-                    "source files were added, but package skills for {short_name} could not be materialized: {error}"
+                    "source files were added, but package skills for {short_name} could not be materialized: {}",
+                    crate::commands::skills::warning_detail(&error)
                 );
                 if !json_output {
                     output::warn(&warning);
