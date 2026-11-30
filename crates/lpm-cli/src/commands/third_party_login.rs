@@ -250,14 +250,11 @@ pub fn run_gitlab(
 }
 
 pub fn run_custom(
-    registry_url: &str,
+    registry_url: &LoginRegistryUrl,
     token: Option<String>,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    debug_assert!(
-        lpm_auth::validate_custom_registry_url_for_storage(registry_url).is_ok(),
-        "`--login-registry`'s parser refuses a URL the token can't be stored for"
-    );
+    let registry_url = registry_url.as_str();
     let token = match token {
         Some(token) => token,
         None if json_output => {
@@ -512,11 +509,40 @@ fn empty_token_error() -> LpmError {
     }
 }
 
-/// clap `value_parser` for `lpm login --login-registry`: a registry URL a
-/// token can be stored for.
-pub(crate) fn parse_login_registry_url(raw: &str) -> Result<String, String> {
-    lpm_auth::validate_custom_registry_url_for_storage(raw)?;
-    Ok(raw.to_owned())
+/// A registry URL a token can be stored for: http or https, without a user,
+/// password, query or fragment. Only [`LoginRegistryArg`] makes one.
+#[derive(Clone, Debug)]
+pub(crate) struct LoginRegistryUrl(String);
+
+impl LoginRegistryUrl {
+    fn parse(raw: &str) -> Result<Self, String> {
+        lpm_auth::validate_custom_registry_url_for_storage(raw)?;
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The `lpm login --login-registry` parser. Its rejection never repeats the
+/// value, which may hold a password or token.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LoginRegistryArg;
+
+impl clap::builder::TypedValueParser for LoginRegistryArg {
+    type Value = LoginRegistryUrl;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<LoginRegistryUrl, clap::Error> {
+        let raw = clap::builder::StringValueParser::new().parse_ref(cmd, arg, value)?;
+        LoginRegistryUrl::parse(&raw)
+            .map_err(|reason| crate::cli::value_validation_error(cmd, arg, &reason, None))
+    }
 }
 
 #[cfg(test)]

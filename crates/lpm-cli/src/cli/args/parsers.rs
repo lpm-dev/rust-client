@@ -4,6 +4,33 @@ use lpm_semver::VersionBump;
 
 use crate::workspace_concurrency_config;
 
+/// clap's error for a value `arg` refuses, giving `reason` without the
+/// value itself, which clap's own value errors repeat on the first line:
+/// a value holding a credential would reach the terminal, the JSON `value`
+/// field and CI logs, and one spanning lines would cut the reason off.
+/// `shown_value`, when given, is shown on its own row and as `value`; leave
+/// it out for a value that may hold a credential.
+pub(crate) fn value_validation_error(
+    cmd: &clap::Command,
+    arg: Option<&clap::Arg>,
+    reason: &str,
+    shown_value: Option<String>,
+) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+
+    let argument = arg.map_or_else(|| "the value".to_owned(), ToString::to_string);
+    let mut error = clap::Error::raw(
+        ErrorKind::ValueValidation,
+        format!("invalid value for '{argument}': {reason}"),
+    )
+    .with_cmd(cmd);
+    error.insert(ContextKind::InvalidArg, ContextValue::String(argument));
+    if let Some(value) = shown_value {
+        error.insert(ContextKind::InvalidValue, ContextValue::String(value));
+    }
+    error
+}
+
 pub(super) fn parse_version_bump(raw: &str) -> Result<VersionBump, String> {
     raw.parse::<VersionBump>()
         .map_err(|error| error.to_string())

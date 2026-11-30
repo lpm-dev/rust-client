@@ -42,30 +42,47 @@ fn login_npm_with_explicit_token_uses_slim_success() {
 fn login_registry_url_with_credentials_is_a_usage_error_that_does_not_repeat_them() {
     let project = TempProject::empty(r#"{"name":"login-custom","version":"1.0.0"}"#);
 
-    for json in [false, true] {
-        let mut command = lpm(&project);
-        if json {
-            command.arg("--json");
-        }
-        let output = command
-            .args([
-                "login",
-                "--login-registry",
-                "https://deploy:url-secret-7d1c@registry.example.test/npm",
-                "--token",
-                "custom-token",
-            ])
-            .output()
-            .expect("failed to run lpm login --login-registry");
+    for (registry, secret) in [
+        (
+            "https://deploy:url-secret-7d1c@registry.example.test/npm",
+            "url-secret-7d1c",
+        ),
+        ("deploy:s3cret@registry.example.test/npm", "s3cret"),
+        (
+            "https:registry.example.test/?token=lpm-test-token",
+            "lpm-test-token",
+        ),
+        (
+            "//registry.example.test/:_authToken=npm_lpmtestsecret",
+            "npm_lpmtestsecret",
+        ),
+    ] {
+        for json in [false, true] {
+            let mut command = lpm(&project);
+            if json {
+                command.arg("--json");
+            }
+            let output = command
+                .args([
+                    "login",
+                    "--login-registry",
+                    registry,
+                    "--token",
+                    "custom-token",
+                ])
+                .output()
+                .expect("failed to run lpm login --login-registry");
 
-        assert_eq!(output.status.code(), Some(2), "json: {json}");
-        for stream in [&output.stdout, &output.stderr] {
-            let text = String::from_utf8_lossy(stream);
-            assert!(!text.contains("url-secret-7d1c"), "json: {json}: {text}");
-        }
-        if json {
-            let envelope = parse_json_output(&output.stdout);
-            assert_eq!(envelope["error_code"], "usage", "{envelope}");
+            assert_eq!(output.status.code(), Some(2), "{registry}, json: {json}");
+            for stream in [&output.stdout, &output.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(!text.contains(secret), "{registry}, json: {json}: {text}");
+            }
+            if json {
+                let envelope = parse_json_output(&output.stdout);
+                assert_eq!(envelope["error_code"], "usage", "{envelope}");
+                assert_eq!(envelope["argument"], "--login-registry <URL>", "{envelope}");
+            }
         }
     }
 }

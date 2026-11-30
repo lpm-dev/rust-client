@@ -194,9 +194,9 @@ pub(crate) struct LoginArgs {
     #[arg(
         long = "login-registry",
         value_name = "URL",
-        value_parser = crate::commands::third_party_login::parse_login_registry_url
+        value_parser = crate::commands::third_party_login::LoginRegistryArg
     )]
-    pub(crate) login_registry: Option<String>,
+    pub(crate) login_registry: Option<crate::commands::third_party_login::LoginRegistryUrl>,
 
     /// Store a Socket API token and check the packages behind dependency
     /// skills with Socket before they link.
