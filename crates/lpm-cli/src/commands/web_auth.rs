@@ -26,7 +26,7 @@ impl WebAuthChallenge {
         let auth_url = validate_web_auth_url(auth_url, "authUrl")?;
         let done_url = validate_web_auth_url(done_url, "doneUrl")?;
         let registry_url = reqwest::Url::parse(registry_url)
-            .map_err(|_| LpmError::Registry("registry returned invalid doneUrl".into()))?;
+            .map_err(|_| LpmError::Config("registry returned invalid doneUrl".into()))?;
         if !same_origin(&done_url, &registry_url) {
             return Err(LpmError::Registry(
                 "registry returned doneUrl outside the registry origin".into(),
@@ -105,7 +105,7 @@ pub async fn fetch_npm_web_login_challenge(
         .send()
         .await
         .map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::Network(format!(
                 "npm web login request failed: {}",
                 lpm_http::display_error(&e)
             ))
@@ -122,10 +122,13 @@ pub async fn fetch_npm_web_login_challenge(
         .await
         .map_err(web_auth_response_error)?;
     if !status.is_success() {
-        return Err(LpmError::Registry(format!(
-            "npm web login failed (HTTP {status}): {}",
-            summarize_body(&String::from_utf8_lossy(&body))
-        )));
+        return Err(LpmError::Http {
+            status: status.as_u16(),
+            message: format!(
+                "npm web login failed (HTTP {status}): {}",
+                summarize_body(&String::from_utf8_lossy(&body))
+            ),
+        });
     }
 
     let body: serde_json::Value = serde_json::from_slice(&body)
@@ -243,10 +246,7 @@ async fn poll_for_token(
 
     loop {
         if started_at.elapsed() >= timeout {
-            return Err(LpmError::Registry(format!(
-                "{label} timed out after {} seconds",
-                timeout.as_secs()
-            )));
+            return Err(labelled_timeout(label, timeout));
         }
 
         let remaining = timeout.saturating_sub(started_at.elapsed());
@@ -273,7 +273,9 @@ async fn poll_for_token(
                     )));
                 }
                 if response.status() == reqwest::StatusCode::GONE {
-                    return Err(LpmError::Registry(format!("{label} was denied or expired")));
+                    return Err(LpmError::BrowserAuth(format!(
+                        "{label} was denied or expired"
+                    )));
                 }
                 let status = response.status();
                 if status == reqwest::StatusCode::ACCEPTED
@@ -290,16 +292,19 @@ async fn poll_for_token(
                         .and_then(|body| {
                             lpm_common::registry_error_body_message(&String::from_utf8_lossy(&body))
                         });
-                    return Err(LpmError::Registry(match reason {
-                        Some(reason) => format!(
-                            "{label} failed: the registry answered HTTP {}: {reason}",
-                            status.as_u16()
-                        ),
-                        None => format!(
-                            "{label} failed: the registry answered HTTP {}",
-                            status.as_u16()
-                        ),
-                    }));
+                    return Err(LpmError::Http {
+                        status: status.as_u16(),
+                        message: match reason {
+                            Some(reason) => format!(
+                                "{label} failed: the registry answered HTTP {}: {reason}",
+                                status.as_u16()
+                            ),
+                            None => format!(
+                                "{label} failed: the registry answered HTTP {}",
+                                status.as_u16()
+                            ),
+                        },
+                    });
                 } else if status.is_success() {
                     let remaining = timeout.saturating_sub(started_at.elapsed());
                     let body = tokio::time::timeout(
@@ -332,7 +337,7 @@ async fn poll_for_token(
             // No later poll gets past a certificate failure. The doneUrl
             // carries the poll's secret, so the error leaves it out.
             Err(error) if lpm_http::is_permanent_tls_failure(&error) => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Network(format!(
                     "{label} failed: {}",
                     lpm_http::error_chain(&error.without_url())
                 )));
@@ -358,7 +363,7 @@ fn build_web_auth_client(
         .user_agent(format!("lpm-rs/{}", crate::build_version::version()))
         .build()
         .map_err(|error| {
-            LpmError::Registry(format!("failed to create npm web-auth client: {error}"))
+            LpmError::Network(format!("failed to create npm web-auth client: {error}"))
         })
 }
 
@@ -393,7 +398,7 @@ fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
 }
 
 fn labelled_timeout(label: &str, timeout: Duration) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::BrowserAuth(format!(
         "{label} timed out after {} seconds",
         timeout.as_secs()
     ))
@@ -409,9 +414,11 @@ fn labelled_response_error(label: &str, error: lpm_http::ResponseBodyError) -> L
         | lpm_http::ResponseBodyError::StreamedTooLarge { .. } => LpmError::Registry(format!(
             "{label} response is too large (maximum {NPM_WEB_AUTH_RESPONSE_MAX_BYTES} bytes)"
         )),
-        lpm_http::ResponseBodyError::Read(error) => LpmError::Registry(format!(
+        // A doneUrl carries the poll's secret in its path, so the error
+        // leaves the URL out.
+        lpm_http::ResponseBodyError::Read(error) => LpmError::Network(format!(
             "{label} response read failed: {}",
-            lpm_http::display_error(&error)
+            lpm_http::error_chain(&error.without_url())
         )),
     }
 }
@@ -423,7 +430,12 @@ fn registry_endpoint(registry_url: &str, endpoint: &str) -> Result<reqwest::Url,
     }
     reqwest::Url::parse(&base)
         .and_then(|url| url.join(endpoint))
-        .map_err(|e| LpmError::Registry(format!("invalid registry URL {registry_url}: {e}")))
+        .map_err(|e| {
+            LpmError::Internal(format!(
+                "invalid registry URL {}: {e}",
+                lpm_common::safe_url_origin(registry_url)
+            ))
+        })
 }
 
 /// The wait a pending poll asks for, kept between one second, so a
@@ -624,8 +636,9 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "registry error: browser approval was denied or expired"
+            "browser authentication failed: browser approval was denied or expired"
         );
+        assert_eq!(error.error_code(), "browser_auth");
     }
 
     #[tokio::test]
@@ -650,7 +663,42 @@ mod tests {
         .expect_err("a refused poll ends the wait");
 
         assert!(error.to_string().contains("HTTP 403"), "{error}");
+        assert_eq!(error.http_status(), Some(403));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_failed_poll_read_leaves_out_the_done_url_and_its_secret() {
+        let secret = "poll-secret-5f1d0c";
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let unreachable = reqwest::Client::new()
+            .get(format!(
+                "http://127.0.0.1:{port}/api/auth/cli-approvals/request-1/{secret}"
+            ))
+            .send()
+            .await
+            .expect_err("the port was released before the request");
+
+        let error = labelled_response_error(
+            "browser approval",
+            lpm_http::ResponseBodyError::Read(unreachable),
+        );
+
+        assert!(!error.to_string().contains(secret), "{error}");
+        assert_eq!(error.error_code(), "network");
+    }
+
+    #[test]
+    fn an_unusable_registry_url_is_not_repeated_with_its_credentials() {
+        let error = registry_endpoint("http://user:registry-secret@exa mple.test", LOGIN_ENDPOINT)
+            .unwrap_err();
+
+        assert!(!error.to_string().contains("registry-secret"), "{error}");
+        assert_eq!(error.error_code(), "internal");
     }
 
     #[test]

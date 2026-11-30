@@ -53,7 +53,7 @@ async fn read_capped_exchange_body(mut response: reqwest::Response) -> Result<Ve
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| LpmError::Registry(format!("exchange response read error: {error}")))?
+        .map_err(|error| LpmError::Network(format!("exchange response read error: {error}")))?
     {
         if body.len().saturating_add(chunk.len()) > MAX_CLI_EXCHANGE_RESPONSE_BYTES {
             return Err(LpmError::Registry(
@@ -172,13 +172,13 @@ pub async fn run(
         match tokio::time::timeout(std::time::Duration::from_secs(120), &mut server_handle).await {
             Ok(Ok(result)) => result?,
             Ok(Err(error)) => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Internal(format!(
                     "login callback task failed: {error}"
                 )));
             }
             Err(_) => {
                 server_handle.abort();
-                return Err(LpmError::Registry(
+                return Err(LpmError::BrowserAuth(
                     "login timed out after 2 minutes".to_string(),
                 ));
             }
@@ -209,10 +209,13 @@ pub async fn run(
     // Verify the token via whoami
     let client = verification_client(client, registry_url, &token);
 
-    let info = client
-        .whoami()
-        .await
-        .map_err(|e| LpmError::Registry(format!("token verification failed: {e}")))?;
+    let info = client.whoami().await.map_err(|error| {
+        let (error, unreported) = error.with_note("token verification failed");
+        if let Some(note) = unreported {
+            crate::output::warn(&note);
+        }
+        error
+    })?;
 
     let username = info
         .profile_username
@@ -261,7 +264,7 @@ async fn exchange_authorization_code(
             .send()
             .await
             .map_err(|error| {
-                LpmError::Registry(format!(
+                LpmError::Network(format!(
                     "exchange request failed: {}",
                     lpm_http::display_error(&error)
                 ))
@@ -282,13 +285,16 @@ async fn exchange_authorization_code(
             .ok()
             .and_then(|json| json["error"].as_str().map(str::to_string))
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-        return Err(LpmError::Registry(if retryable {
-            format!("Failed to exchange authorization code: {detail}. Run `lpm login` again.")
-        } else {
-            format!(
-                "Failed to exchange authorization code: {detail}. It may have expired — please try again."
-            )
-        }));
+        return Err(LpmError::Http {
+            status: status.as_u16(),
+            message: if retryable {
+                format!("Failed to exchange authorization code: {detail}. Run `lpm login` again.")
+            } else {
+                format!(
+                    "Failed to exchange authorization code: {detail}. It may have expired — please try again."
+                )
+            },
+        });
     }
 }
 
@@ -321,7 +327,7 @@ fn exchange_client(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
-        .map_err(|error| LpmError::Registry(format!("exchange client build failed: {error}")))
+        .map_err(|error| LpmError::Network(format!("exchange client build failed: {error}")))
 }
 
 fn verification_client(client: &RegistryClient, registry_url: &str, token: &str) -> RegistryClient {
@@ -817,7 +823,7 @@ mod tests {
             let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 match client.post(format!("http://{address}")).send().await {
                     Ok(response) => read_capped_exchange_body(response).await.map(|_| ()),
-                    Err(error) => Err(LpmError::Registry(error.to_string())),
+                    Err(error) => Err(LpmError::Network(error.to_string())),
                 }
             })
             .await;
@@ -974,6 +980,8 @@ mod tests {
                 .contains("Invalid or expired exchange code"),
             "{error}"
         );
+        assert_eq!(error.error_code(), "http");
+        assert_eq!(error.http_status(), Some(401));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 

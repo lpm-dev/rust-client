@@ -120,7 +120,12 @@ fn prompt_otp(command: &'static str) -> Result<OtpCode, LpmError> {
             }
         })
         .interact()
-        .map_prompt_err(|error| LpmError::Registry(format!("OTP prompt failed: {error}")))?;
+        .map_prompt_err(|error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("OTP prompt failed: {error}"),
+            ))
+        })?;
     OtpCode::parse(value, command)
 }
 

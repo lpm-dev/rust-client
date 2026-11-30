@@ -470,7 +470,10 @@ pub async fn run(
                         .map(|message| sanitize_registry_message(message, &pending.token))
                 })
                 .unwrap_or_else(|| "Registry returned an ambiguous failure".to_string());
-            return Err(pending_recovery_error(format!("{detail} ({status})")));
+            return Err(pending_recovery_error(LpmError::Http {
+                status: status.as_u16(),
+                message: format!("{detail} ({status})"),
+            }));
         }
         return Err(replacement_client_error(
             status,
@@ -486,8 +489,8 @@ pub async fn run(
         {
             Ok(value) => value,
             Err(error) => {
-                return Err(pending_recovery_error(sanitize_registry_message(
-                    &error.to_string(),
+                return Err(pending_recovery_error(without_secret(
+                    error,
                     &pending.token,
                 )));
             }
@@ -495,9 +498,9 @@ pub async fn run(
     let replaced: TokenReplaceResponse = match serde_json::from_value(replaced_value) {
         Ok(replaced) => replaced,
         Err(error) => {
-            return Err(pending_recovery_error(format!(
+            return Err(pending_recovery_error(LpmError::Registry(format!(
                 "invalid project token replacement response: {error}"
-            )));
+            ))));
         }
     };
     if replaced.token_id != pending.token_id
@@ -505,9 +508,9 @@ pub async fn run(
         || !lpm_common::Timestamp::parse_rfc3339(&replaced.expires_at)
             .is_ok_and(|expires| expires > lpm_common::Timestamp::now())
     {
-        return Err(pending_recovery_error(
-            "invalid project token replacement response: expected the requested read-only token ID and a future expiry",
-        ));
+        return Err(pending_recovery_error(LpmError::Registry(
+            "invalid project token replacement response: expected the requested read-only token ID and a future expiry".into(),
+        )));
     }
     let expires_at = replaced.expires_at;
 
@@ -519,9 +522,10 @@ pub async fn run(
     );
     let final_content = replace_generated_block(&pending_content, &lpm_config);
     if let Err(error) = write_npmrc_if_unchanged(&npmrc_path, &pending_content, &final_content) {
-        return Err(pending_recovery_error(format!(
-            "the Registry committed the replacement, but .npmrc could not be finalized: {error}"
-        )));
+        return Err(pending_recovery_error_after(
+            error,
+            "the Registry committed the replacement, but .npmrc could not be finalized",
+        ));
     }
 
     if !json_output {
@@ -541,9 +545,7 @@ pub async fn run(
             "gitignore_updated": gitignore_updated,
             "warnings": warnings,
         });
-        let rendered = serde_json::to_string_pretty(&json).map_err(|error| {
-            LpmError::Registry(format!("failed to encode JSON output: {error}"))
-        })?;
+        let rendered = serde_json::to_string_pretty(&json)?;
         println!("{rendered}");
     } else {
         match target.destination {
@@ -1016,9 +1018,10 @@ async fn send_token_replacement(
         Err(error @ (LpmError::AuthRequired | LpmError::SessionExpired)) => {
             Err(rollback_files(error, rollback))
         }
-        Err(error) => Err(pending_recovery_error(format!(
-            "the setup-token replacement response was not received: {error}"
-        ))),
+        Err(error) => Err(pending_recovery_error_after(
+            error,
+            "the setup-token replacement response was not received",
+        )),
     }
 }
 
@@ -1040,9 +1043,10 @@ fn replacement_client_error(
 ) -> LpmError {
     let Ok(error) = parsed else {
         return rollback_files(
-            LpmError::Registry(format!(
-                "invalid project token replacement error response ({status})"
-            )),
+            LpmError::Http {
+                status: status.as_u16(),
+                message: format!("invalid project token replacement error response ({status})"),
+            },
             rollback,
         );
     };
@@ -1052,7 +1056,10 @@ fn replacement_client_error(
         .unwrap_or("project token replacement failed");
     let message = sanitize_registry_message(message, pending_token);
     rollback_files(
-        LpmError::Registry(format!("{message} ({status})")),
+        LpmError::Http {
+            status: status.as_u16(),
+            message: format!("{message} ({status})"),
+        },
         rollback,
     )
 }
@@ -1061,10 +1068,31 @@ fn rollback_files(primary: LpmError, rollback: SetupRollback<'_>) -> LpmError {
     combine_rollback_error(primary, rollback.restore())
 }
 
-fn pending_recovery_error(message: impl std::fmt::Display) -> LpmError {
-    LpmError::Registry(format!(
-        "{message}. The protected .npmrc retains the pending token; rerun `lpm setup local` with the same registry to finish safely"
-    ))
+const PENDING_RECOVERY_NOTE: &str = "the protected .npmrc retains the pending token; rerun `lpm setup local` with the same registry to finish safely";
+
+/// `primary`, a failure that left the pending token in `.npmrc`, with how
+/// to finish, keeping its code.
+fn pending_recovery_error(primary: LpmError) -> LpmError {
+    report_note(primary.with_note(PENDING_RECOVERY_NOTE))
+}
+
+/// As [`pending_recovery_error`], for a failure of `step`.
+fn pending_recovery_error_after(primary: LpmError, step: &str) -> LpmError {
+    report_note(primary.with_note(format!("{step}; {PENDING_RECOVERY_NOTE}")))
+}
+
+/// `error`, a failure reading the Registry's answer, without `secret`,
+/// which the answer may have echoed.
+fn without_secret(error: LpmError, secret: &str) -> LpmError {
+    match error {
+        LpmError::Registry(message) => {
+            LpmError::Registry(sanitize_registry_message(&message, secret))
+        }
+        LpmError::Network(message) => {
+            LpmError::Network(sanitize_registry_message(&message, secret))
+        }
+        other => other,
+    }
 }
 
 fn sanitize_registry_message(message: &str, secret: &str) -> String {
@@ -1090,9 +1118,9 @@ pub(super) async fn self_revoke_project_token(
         Ok(response) => response,
         Err(error) => {
             return Err(SelfRevokeError {
-                error: LpmError::Registry(format!(
-                    "project token self-revocation response was not received: {error}"
-                )),
+                error: report_note(
+                    error.with_note("project token self-revocation response was not received"),
+                ),
                 may_have_committed: true,
             });
         }
@@ -1117,10 +1145,10 @@ pub(super) async fn self_revoke_project_token(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("project token self-revocation failed");
         return Err(SelfRevokeError {
-            error: LpmError::Registry(format!(
-                "{} ({status})",
-                sanitize_registry_message(message, bearer)
-            )),
+            error: LpmError::Http {
+                status: status.as_u16(),
+                message: format!("{} ({status})", sanitize_registry_message(message, bearer)),
+            },
             may_have_committed: status.is_server_error(),
         });
     }

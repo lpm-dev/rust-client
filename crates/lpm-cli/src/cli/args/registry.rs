@@ -191,7 +191,11 @@ pub(crate) struct LoginArgs {
     pub(crate) gitlab: bool,
 
     /// Log in to a custom npm-compatible registry.
-    #[arg(long = "login-registry", value_name = "URL")]
+    #[arg(
+        long = "login-registry",
+        value_name = "URL",
+        value_parser = crate::commands::third_party_login::parse_login_registry_url
+    )]
     pub(crate) login_registry: Option<String>,
 
     /// Store a Socket API token and check the packages behind dependency

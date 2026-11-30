@@ -305,9 +305,8 @@ pub async fn run(
                     ),
                 });
             }
-            return Err(LpmError::Registry(format!(
-                "{}. The protected .npmrc contains a usable replacement and retains the predecessor for a safe retry; rerun `lpm setup ci npmrc` with the same registry",
-                revocation.error
+            return Err(super::npmrc::report_note(revocation.error.with_note(
+                "the protected .npmrc contains a usable replacement and retains the predecessor for a safe retry; rerun `lpm setup ci npmrc` with the same registry",
             )));
         }
         staged_content = Some(pending_content);
