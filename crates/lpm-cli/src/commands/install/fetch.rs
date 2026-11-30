@@ -2759,8 +2759,7 @@ pub(super) async fn run_online_fetch_phase(
                             | Ok(lpm_lockfile::Source::Git { .. })
                     );
                     let store_v2_arg = store_v2_ref.as_deref();
-                    let (computed_sri, task_timings, final_url, fresh_object) = if is_tarball_source
-                    {
+                    let fetched = if is_tarball_source {
                         fetch_and_store_tarball_url(
                             &client,
                             &store_ref,
@@ -2770,7 +2769,7 @@ pub(super) async fn run_online_fetch_phase(
                             permit,
                             &fetch_extract_limiter_c,
                         )
-                        .await?
+                        .await
                     } else if streaming_fetch {
                         fetch_and_store_streaming(
                             &client,
@@ -2793,7 +2792,7 @@ pub(super) async fn run_online_fetch_phase(
                             },
                             key_guard.take(),
                         )
-                        .await?
+                        .await
                     } else {
                         fetch_and_store_legacy(
                             &client,
@@ -2808,8 +2807,10 @@ pub(super) async fn run_online_fetch_phase(
                             &fetch_extract_limiter_c,
                             install_accounting,
                         )
-                        .await?
+                        .await
                     };
+                    let (computed_sri, task_timings, final_url, fresh_object) =
+                        fetched.map_err(|error| package_fetch_error(error, &p))?;
                     // Spawn per-pkg link immediately; the package is
                     // now materialized. Runs on the blocking pool in parallel
                     // with sibling fetch tasks still downloading.
@@ -5129,6 +5130,12 @@ fn tarball_fetch_error(error: LpmError, package: &InstallPackage) -> LpmError {
     error.with_registry_subject(format!("{}@{}", package.name, package.version))
 }
 
+/// A failed fetch of `package`, naming it in an integrity mismatch: the
+/// two hashes alone don't say which of an install's packages they were for.
+pub(super) fn package_fetch_error(error: LpmError, package: &InstallPackage) -> LpmError {
+    error.with_integrity_subject(format!("{}@{}", package.name, package.version))
+}
+
 pub(super) fn artifact_unavailable_error(
     client: &Arc<RegistryClient>,
     route_table: &RouteTable,
@@ -5203,7 +5210,10 @@ async fn store_downloaded_registry_tarball(
             let integrity_start = std::time::Instant::now();
             if let Some(ref integrity) = integrity {
                 if computed_sri != *integrity {
-                    lpm_extractor::verify_integrity_file(downloaded.file.path(), integrity)?;
+                    lpm_extractor::verify_integrity_file(downloaded.file.path(), integrity)
+                        .map_err(|error| {
+                            error.with_integrity_subject(format!("{name}@{version}"))
+                        })?;
                 }
             } else {
                 tracing::warn!("no integrity hash for {name}@{version} — skipping verification");

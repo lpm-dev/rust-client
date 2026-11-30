@@ -457,20 +457,6 @@ async fn explicit_tarball_install_without_declared_integrity_is_anonymous() {
     );
 }
 
-/// **Path traversal entries must be rejected.**
-///
-/// Tarball includes a regular file whose path resolves above the
-/// extraction root after npm's `package/` prefix is stripped. The
-/// extractor's `Component::ParentDir` check at
-/// [lib.rs:347](../../../crates/lpm-extractor/src/lib.rs#L347)
-/// rejects this with an error that contains "path traversal".
-///
-/// The unit-tier coverage at [lib.rs:1010](../../../crates/lpm-extractor/src/lib.rs#L1010)
-/// `extract_rejects_nested_path_traversal_after_prefix_stripping`
-/// pins this in isolation. The workflow tier adds proof that the
-/// install pipeline (download → verify → extract → link) does not
-/// silently swallow the rejection or extract the entry through a
-/// fast path.
 #[tokio::test]
 async fn json_install_reports_a_dot_dot_tarball_entry_as_an_archive_error() {
     let tgz = tarball_with_extra_entries("dot-dot-json", "1.0.0", |builder| {
@@ -514,6 +500,58 @@ async fn json_install_reports_a_dot_dot_tarball_entry_as_an_archive_error() {
     );
 }
 
+#[tokio::test]
+async fn json_install_of_a_tampered_tarball_names_the_package_in_its_integrity_mismatch() {
+    let package = serde_json::json!({"name": "tampered-json", "version": "1.0.0"});
+    let published = make_tarball_from_pkg_json(package.clone(), &[]);
+    let served = make_tarball_from_pkg_json(
+        package,
+        &[("index.js", b"module.exports = 'tampered';\n".as_slice())],
+    );
+    let mock = MockRegistry::start().await;
+    let metadata = mock.package_metadata("tampered-json", "1.0.0", &published);
+    mock.with_package_metadata("tampered-json", "1.0.0", &served, metadata)
+        .await;
+    let project = TempProject::empty(r#"{"name":"sec-test","version":"1.0.0"}"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .arg("--json")
+        .args(install_args("tampered-json@1.0.0"))
+        .output()
+        .expect("run install");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "integrity_mismatch", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("integrity mismatch for tampered-json@1.0.0"),
+        "{envelope}"
+    );
+    assert!(!project.path().join("node_modules/tampered-json").exists());
+}
+
+/// **Path traversal entries must be rejected.**
+///
+/// Tarball includes a regular file whose path resolves above the
+/// extraction root after npm's `package/` prefix is stripped. The
+/// extractor's `Component::ParentDir` check at
+/// [lib.rs:347](../../../crates/lpm-extractor/src/lib.rs#L347)
+/// rejects this with an error that contains "path traversal".
+///
+/// The unit-tier coverage at [lib.rs:1010](../../../crates/lpm-extractor/src/lib.rs#L1010)
+/// `extract_rejects_nested_path_traversal_after_prefix_stripping`
+/// pins this in isolation. The workflow tier adds proof that the
+/// install pipeline (download → verify → extract → link) does not
+/// silently swallow the rejection or extract the entry through a
+/// fast path.
 #[tokio::test]
 async fn tarball_with_dot_dot_path_entry_is_rejected_by_install() {
     // Build the malicious tarball: header path is "package/safe.txt"

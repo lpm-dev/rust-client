@@ -904,7 +904,7 @@ impl ArchiveDigests {
             Ok(())
         } else {
             Err(LpmError::IntegrityMismatch {
-                subject: None,
+                subject: Some(label.to_owned()),
                 expected: declared.to_owned(),
                 actual: computed.clone(),
             })
@@ -2367,7 +2367,8 @@ mod tests {
     }
 
     #[test]
-    fn a_streamed_archive_that_differs_from_its_declared_hash_is_an_integrity_mismatch() {
+    fn a_streamed_archive_that_differs_from_its_declared_hash_is_an_integrity_mismatch_naming_the_package()
+     {
         let directory = tempfile::tempdir().unwrap();
         let store = PackageStore::at(directory.path());
         let archive = marked_archive(b"served");
@@ -2384,11 +2385,14 @@ mod tests {
             .unwrap_err();
 
         let LpmError::IntegrityMismatch {
-            expected, actual, ..
+            subject,
+            expected,
+            actual,
         } = &error
         else {
             panic!("expected an integrity mismatch, got {error:?}");
         };
+        assert_eq!(subject.as_deref(), Some("tampered@1.0.0"));
         assert_eq!(expected, &declared);
         assert_eq!(actual, &compute_sri_hash(&archive));
         assert!(!store.has_package("tampered", "1.0.0"));

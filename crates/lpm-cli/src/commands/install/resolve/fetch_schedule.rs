@@ -270,7 +270,8 @@ pub(super) fn maybe_spawn_fetch(
             V2StreamingEligibility::Disabled,
             None,
         )
-        .await?;
+        .await
+        .map_err(|error| package_fetch_error(error, &package))?;
         Ok(FetchOutcome {
             key,
             package_display,

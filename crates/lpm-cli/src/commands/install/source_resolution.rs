@@ -1356,6 +1356,9 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             key: (String, Option<String>),
             declared_integrity: Option<String>,
             has_required_consumer: bool,
+            /// What an integrity mismatch names: the first dependency that
+            /// declared the tarball, and its URL's origin.
+            subject: String,
         }
 
         let mut prepared_tarballs = Vec::with_capacity(tarball_url_specs.len());
@@ -1397,6 +1400,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     key,
                     declared_integrity: declared_integrity.clone(),
                     has_required_consumer: !is_optional,
+                    subject: format!("{local_name}@{display_url}"),
                 });
             }
             prepared_tarballs.push(PreparedTarballSpec {
@@ -1414,6 +1418,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                      key,
                      declared_integrity,
                      has_required_consumer,
+                     subject,
                  }| {
                     let client = Arc::clone(client);
                     let store = store.clone();
@@ -1429,6 +1434,9 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                         lpm_extractor::verify_integrity_file(
                                             downloaded.file.path(),
                                             expected,
+                                        )
+                                        .map_err(
+                                            |error| error.with_integrity_subject(subject.as_str()),
                                         )?;
                                     }
                                     downloaded
@@ -1445,13 +1453,14 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                             }
                         } else {
                             match declared_integrity.as_deref() {
-                                Some(expected) => {
-                                    client
-                                        .download_tarball_to_file_with_auth_and_integrity(
-                                            url, None, expected,
-                                        )
-                                        .await?
-                                }
+                                Some(expected) => client
+                                    .download_tarball_to_file_with_auth_and_integrity(
+                                        url, None, expected,
+                                    )
+                                    .await
+                                    .map_err(|error| {
+                                        error.with_integrity_subject(subject.as_str())
+                                    })?,
                                 None => {
                                     client.download_tarball_to_file_with_auth(url, None).await?
                                 }
