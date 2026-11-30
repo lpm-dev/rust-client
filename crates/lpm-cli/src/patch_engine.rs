@@ -127,14 +127,18 @@ pub const STAGING_BREADCRUMB_FILE: &str = ".lpm-patch.json";
 ///   parser does not.
 pub fn parse_patch_key(key: &str) -> Result<(String, String), LpmError> {
     if key.is_empty() {
-        return Err(LpmError::Script(
+        return Err(LpmError::Patch(
             "patch key is empty (expected `name@exact-version`)".into(),
         ));
     }
-    let (name, version) = split_name_version(key)?;
-    validate_patch_package_name(&name)?;
+    let (name, version) = split_name_version(key).map_err(LpmError::Patch)?;
+    validate_patch_package_name(&name).map_err(|reason| {
+        LpmError::Patch(format!(
+            "`lpm.patchedDependencies` key {key:?} has an invalid package name {reason}"
+        ))
+    })?;
     let parsed = lpm_semver::Version::parse(&version).map_err(|_| {
-        LpmError::Script(format!(
+        LpmError::Patch(format!(
             "patch key {key:?} version {version:?} is not an exact pin; \
              `lpm.patchedDependencies` keys must be exact (e.g. `name@1.2.3`). \
              Author with `lpm patch {name}@<exact-version>`."
@@ -142,7 +146,7 @@ pub fn parse_patch_key(key: &str) -> Result<(String, String), LpmError> {
     })?;
     let canonical_version = parsed.to_string();
     if canonical_version != version {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "patch key {key:?} version {version:?} is not canonical; expected {canonical_version:?}"
         )));
     }
@@ -152,33 +156,39 @@ pub fn parse_patch_key(key: &str) -> Result<(String, String), LpmError> {
 /// Split `name@version` into `(name, version)`, validating both halves
 /// are non-empty. Used by both [`parse_patch_key`] (persisted keys,
 /// exact-pin only) and [`parse_patch_selector`] (CLI input, range or
-/// dist-tag allowed).
-fn split_name_version(key: &str) -> Result<(String, String), LpmError> {
+/// dist-tag allowed), so it returns only the message: a persisted key
+/// reports it as a patch error, a command-line selector as an invalid
+/// argument.
+fn split_name_version(key: &str) -> Result<(String, String), String> {
     // Scoped names start with `@` and contain `/`. The version
     // separator is the LAST `@` in the key.
     let at = key.rfind('@').ok_or_else(|| {
-        LpmError::Script(format!(
-            "patch key {key:?} missing version separator — expected `name@version`"
-        ))
+        format!("patch key {key:?} missing version separator — expected `name@version`")
     })?;
     if at == 0 {
-        return Err(LpmError::Script(format!(
+        return Err(format!(
             "patch key {key:?} missing version segment after `@`"
-        )));
+        ));
     }
     let name = key[..at].to_string();
     let version = key[at + 1..].to_string();
     if name.is_empty() || version.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(format!(
             "patch key {key:?} has empty name or version segment"
-        )));
+        ));
     }
     Ok((name, version))
 }
 
-fn validate_patch_package_name(name: &str) -> Result<(), LpmError> {
+/// Why `name` isn't a valid package name, as `"<name>": <reason>`, to
+/// follow an "invalid package name" label.
+fn validate_patch_package_name(name: &str) -> Result<(), String> {
     Lockfile::validate_package_name_and_version(name, "0.0.0")
-        .map_err(|error| LpmError::Script(format!("invalid package name {name:?}: {error}")))
+        .map_err(|error| format!("{name:?}: {error}"))
+}
+
+fn invalid_selector_package_name(reason: String) -> String {
+    format!("invalid package name {reason}")
 }
 
 // ── Selector parsing (Slice A — CLI input) ────────────────────────────
@@ -228,11 +238,14 @@ impl PatchSelector {
 ///
 /// `parse_patch_key` (the persisted-key parser) stays strict and only
 /// accepts `Exact`-shape inputs.
-pub fn parse_patch_selector(input: &str) -> Result<PatchSelector, LpmError> {
+///
+/// The argument parser runs this on `lpm patch` and `lpm patch-remove`
+/// arguments, so its error is the message clap shows for an invalid value.
+pub fn parse_patch_selector(input: &str) -> Result<PatchSelector, String> {
     if input.is_empty() {
-        return Err(LpmError::Script(
+        return Err(
             "patch selector is empty (expected `name`, `name@version`, or `name@range`)".into(),
-        ));
+        );
     }
     // Bare name: no `@` separator, or a single leading `@` (scoped
     // name without version). We distinguish by checking whether
@@ -247,15 +260,15 @@ pub fn parse_patch_selector(input: &str) -> Result<PatchSelector, LpmError> {
         // Reject input that starts with `@` but has no slash — that's
         // a malformed scoped name.
         if input.starts_with('@') && !input.contains('/') {
-            return Err(LpmError::Script(format!(
+            return Err(format!(
                 "patch selector {input:?} is a malformed scoped name (expected `@scope/name`)"
-            )));
+            ));
         }
-        validate_patch_package_name(input)?;
+        validate_patch_package_name(input).map_err(invalid_selector_package_name)?;
         return Ok(PatchSelector::BareName(input.to_string()));
     }
     let (name, version) = split_name_version(input)?;
-    validate_patch_package_name(&name)?;
+    validate_patch_package_name(&name).map_err(invalid_selector_package_name)?;
     // Exact pin.
     if let Ok(parsed) = lpm_semver::Version::parse(&version) {
         return Ok(PatchSelector::Exact {
@@ -273,16 +286,16 @@ pub fn parse_patch_selector(input: &str) -> Result<PatchSelector, LpmError> {
     }
     // Neither — likely a dist-tag or malformed input.
     if is_dist_tag(&version) {
-        return Err(LpmError::Script(format!(
+        return Err(format!(
             "patch selector {input:?} uses a dist-tag ({version:?}); \
              `lpm patch` does not consult the registry. \
              Use a version (`{name}@<version>`) or semver range (`{name}@^<version>`)."
-        )));
+        ));
     }
-    Err(LpmError::Script(format!(
+    Err(format!(
         "patch selector {input:?} has invalid version segment {version:?}; \
          expected a version, semver range, or bare name"
-    )))
+    ))
 }
 
 /// Is `v` a non-semver token like `latest`, `next`, `beta` that npm
@@ -342,7 +355,7 @@ pub fn resolve_patch_selector(
     let range_filter: Option<lpm_semver::VersionReq> = match selector {
         PatchSelector::Range { range, .. } => Some(
             lpm_semver::VersionReq::parse(range)
-                .map_err(|e| LpmError::Script(format!("range {range:?} failed to parse: {e}")))?,
+                .map_err(|e| LpmError::Internal(format!("range {range:?} failed to parse: {e}")))?,
         ),
         _ => None,
     };
@@ -374,7 +387,7 @@ pub fn resolve_patch_selector(
                 }
                 _ => format!("{name} is not installed in this project"),
             };
-            Err(LpmError::Script(format!(
+            Err(LpmError::NotFound(format!(
                 "{detail}; run `lpm install {name}` first, or pass an exact pin"
             )))
         }
@@ -426,7 +439,7 @@ pub fn resolve_patch_selector(
                     matches[0].version
                 )
             };
-            Err(LpmError::Script(format!(
+            Err(LpmError::Ambiguous(format!(
                 "patch selector matches multiple packages:\n{listing}{hint}"
             )))
         }
@@ -444,12 +457,12 @@ pub fn resolve_patch_selector(
 /// Other filesystems fall back to a regular recursive copy.
 pub fn copy_store_to_staging(store_path: &Path, dest: &Path) -> Result<(), LpmError> {
     if !store_path.exists() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Store(format!(
             "store path {store_path:?} does not exist"
         )));
     }
     if !store_path.is_dir() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Store(format!(
             "store path {store_path:?} is not a directory"
         )));
     }
@@ -479,7 +492,7 @@ fn validate_staging_source(root: &Path) -> Result<Vec<PathBuf>, LpmError> {
     let mut files = 0usize;
     while let Some((directory, depth)) = pending.pop() {
         if depth > PATCH_MAX_DEPTH {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Patch(format!(
                 "patch tree exceeds the maximum depth of {PATCH_MAX_DEPTH}"
             )));
         }
@@ -488,7 +501,7 @@ fn validate_staging_source(root: &Path) -> Result<Vec<PathBuf>, LpmError> {
             let path = entry.path();
             let file_type = entry.file_type().map_err(LpmError::Io)?;
             if file_type.is_symlink() {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "store entry contains symlink {path:?}; symlinks are not supported by the patch workflow"
                 )));
             }
@@ -501,26 +514,26 @@ fn validate_staging_source(root: &Path) -> Result<Vec<PathBuf>, LpmError> {
             } else if file_type.is_file() {
                 let size = entry.metadata().map_err(LpmError::Io)?.len();
                 if size > PATCH_MAX_TREE_FILE_BYTES {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Patch(format!(
                         "patch source file {path:?} exceeds the {PATCH_MAX_TREE_FILE_BYTES}-byte limit"
                     )));
                 }
                 total_bytes = total_bytes.checked_add(size).ok_or_else(|| {
-                    LpmError::Script("patch tree byte count overflowed".to_string())
+                    LpmError::Internal("patch tree byte count overflowed".to_string())
                 })?;
                 if total_bytes > PATCH_MAX_TREE_BYTES {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Patch(format!(
                         "patch tree exceeds the {PATCH_MAX_TREE_BYTES}-byte aggregate limit"
                     )));
                 }
                 files += 1;
                 if files > PATCH_MAX_FILES {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Patch(format!(
                         "patch tree exceeds the {PATCH_MAX_FILES}-file limit"
                     )));
                 }
             } else {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "{path:?} is not a regular file; only regular files are supported by the patch workflow"
                 )));
             }
@@ -552,7 +565,7 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), LpmError> {
             // Symlinks in the store are not supported by the patch
             // workflow. The store extractor doesn't typically produce
             // symlinks but we're explicit about the policy.
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Patch(format!(
                 "store entry contains symlink {src_path:?}; symlinks are not \
                  supported by the patch workflow"
             )));
@@ -588,12 +601,12 @@ pub struct GeneratedPatch {
 /// rules.
 pub fn generate_patch(original_dir: &Path, edited_dir: &Path) -> Result<GeneratedPatch, LpmError> {
     if !original_dir.is_dir() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "patch baseline {original_dir:?} is not a directory"
         )));
     }
     if !edited_dir.is_dir() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "patch staging {edited_dir:?} is not a directory"
         )));
     }
@@ -682,12 +695,12 @@ pub fn generate_patch(original_dir: &Path, edited_dir: &Path) -> Result<Generate
         }
 
         let orig_text = std::str::from_utf8(&orig_bytes).map_err(|_| {
-            LpmError::Script(format!(
+            LpmError::Patch(format!(
                 "patch baseline {orig_path:?} is not UTF-8 (use a text editor)"
             ))
         })?;
         let edit_text = std::str::from_utf8(&edit_bytes).map_err(|_| {
-            LpmError::Script(format!(
+            LpmError::Patch(format!(
                 "patch staging {edit_path:?} is not UTF-8 (use a text editor)"
             ))
         })?;
@@ -698,7 +711,7 @@ pub fn generate_patch(original_dir: &Path, edited_dir: &Path) -> Result<Generate
         let mut opts = diffy::DiffOptions::default();
         let rel_str = rel
             .to_str()
-            .ok_or_else(|| LpmError::Script(format!("patch filename {rel:?} is not valid UTF-8")))?
+            .ok_or_else(|| LpmError::Patch(format!("patch filename {rel:?} is not valid UTF-8")))?
             .replace(std::path::MAIN_SEPARATOR, "/");
         validate_apply_path(&rel_str, Path::new("generated patch"))?;
         if in_orig {
@@ -714,7 +727,7 @@ pub fn generate_patch(original_dir: &Path, edited_dir: &Path) -> Result<Generate
         let patch = opts.create_patch(orig_text, edit_text);
         let patch_start = diff.len();
         write!(&mut diff, "{patch}")
-            .map_err(|error| LpmError::Script(format!("failed to format patch: {error}")))?;
+            .map_err(|error| LpmError::Internal(format!("failed to format patch: {error}")))?;
         if diff.len() == patch_start {
             continue;
         }
@@ -725,7 +738,7 @@ pub fn generate_patch(original_dir: &Path, edited_dir: &Path) -> Result<Generate
             diff.push('\n');
         }
         if diff.len() as u64 > crate::patch_fs::PATCH_FILE_SIZE_CAP_BYTES {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Patch(format!(
                 "generated patch exceeds the {}-byte limit",
                 crate::patch_fs::PATCH_FILE_SIZE_CAP_BYTES
             )));
@@ -755,7 +768,7 @@ fn walk_files_for_diff_with_limits(
     let mut total_bytes = 0u64;
     while let Some((directory, depth)) = pending.pop() {
         if depth > limits.depth {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Patch(format!(
                 "patch tree exceeds the maximum depth of {}",
                 limits.depth
             )));
@@ -772,7 +785,7 @@ fn walk_files_for_diff_with_limits(
             let path = entry.path();
             let file_type = entry.file_type().map_err(LpmError::Io)?;
             if file_type.is_symlink() {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "{path:?} is a symlink; symlinks are not supported by the patch workflow"
                 )));
             }
@@ -781,28 +794,28 @@ fn walk_files_for_diff_with_limits(
                 continue;
             }
             if !file_type.is_file() {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "{path:?} is not a regular file; only regular files are supported by the patch workflow"
                 )));
             }
             let size = entry.metadata().map_err(LpmError::Io)?.len();
             if size > limits.source_file_bytes {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "patch source file {path:?} exceeds the {}-byte limit",
                     limits.source_file_bytes
                 )));
             }
-            total_bytes = total_bytes
-                .checked_add(size)
-                .ok_or_else(|| LpmError::Script("patch tree byte count overflowed".to_string()))?;
+            total_bytes = total_bytes.checked_add(size).ok_or_else(|| {
+                LpmError::Internal("patch tree byte count overflowed".to_string())
+            })?;
             if total_bytes > limits.tree_bytes {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "patch tree exceeds the {}-byte aggregate limit",
                     limits.tree_bytes
                 )));
             }
             if out.len() >= limits.files {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "patch tree exceeds the {}-file limit",
                     limits.files
                 )));
@@ -1153,14 +1166,14 @@ fn classify_patch_op(chunk: &str) -> Result<PatchOp<'_>, LpmError> {
     match (rename_from, rename_to) {
         (Some(from), Some(to)) => {
             if from == to {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "patch chunk has identical `rename from`/`rename to` paths ({from}); \
                      this is malformed — generators must omit no-op renames"
                 )));
             }
             if has_hunks {
                 let hunks = Patch::from_str(chunk).map_err(|e| {
-                    LpmError::Script(format!(
+                    LpmError::Patch(format!(
                         "patch chunk has rename+edit headers but hunks failed to parse: {e}"
                     ))
                 })?;
@@ -1169,7 +1182,7 @@ fn classify_patch_op(chunk: &str) -> Result<PatchOp<'_>, LpmError> {
             return Ok(PatchOp::Rename { from, to });
         }
         (Some(_), None) | (None, Some(_)) => {
-            return Err(LpmError::Script(
+            return Err(LpmError::Patch(
                 "patch chunk has only one of `rename from`/`rename to` — both required".into(),
             ));
         }
@@ -1178,7 +1191,7 @@ fn classify_patch_op(chunk: &str) -> Result<PatchOp<'_>, LpmError> {
 
     // No rename headers — must be a regular modify/add/delete chunk.
     let patch = Patch::from_str(chunk)
-        .map_err(|e| LpmError::Script(format!("patch chunk parse error: {e}")))?;
+        .map_err(|e| LpmError::Patch(format!("patch chunk parse error: {e}")))?;
     let original = patch.original();
     let modified = patch.modified();
     let strip = |s: &str| -> String {
@@ -1190,7 +1203,7 @@ fn classify_patch_op(chunk: &str) -> Result<PatchOp<'_>, LpmError> {
     let is_null = |s: Option<&str>| -> bool { matches!(s, Some("/dev/null") | None) };
 
     match (is_null(original), is_null(modified)) {
-        (true, true) => Err(LpmError::Script(
+        (true, true) => Err(LpmError::Patch(
             "patch chunk has /dev/null on both sides".into(),
         )),
         (true, false) => Ok(PatchOp::Add {
@@ -1205,7 +1218,7 @@ fn classify_patch_op(chunk: &str) -> Result<PatchOp<'_>, LpmError> {
             let o = strip(original.unwrap());
             let m = strip(modified.unwrap());
             if o != m {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "patch chunk has filename mismatch ({o} → {m}) without \
                      `rename from`/`rename to` headers; regenerate with a git-aware tool"
                 )));
@@ -1236,7 +1249,7 @@ fn validate_patch_op<'a>(
             let from = validate_apply_path(&from, patch_file)?;
             let to = validate_apply_path(&to, patch_file)?;
             if from == to {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "patch file {patch_file:?} contains a rename whose normalized paths are identical"
                 )));
             }
@@ -1246,7 +1259,7 @@ fn validate_patch_op<'a>(
             let from = validate_apply_path(&from, patch_file)?;
             let to = validate_apply_path(&to, patch_file)?;
             if from == to {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "patch file {patch_file:?} contains a rename whose normalized paths are identical"
                 )));
             }
@@ -1279,7 +1292,7 @@ fn validate_apply_path(raw: &str, patch_file: &Path) -> Result<PathBuf, LpmError
             .iter()
             .any(|internal| component.eq_ignore_ascii_case(internal))
         {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Patch(format!(
                 "patch file {patch_file:?} attempts to modify LPM-internal file {raw}; refusing to apply"
             )));
         }
@@ -1291,7 +1304,7 @@ fn validate_apply_path(raw: &str, patch_file: &Path) -> Result<PathBuf, LpmError
 }
 
 fn illegal_patch_path(patch_file: &Path, raw: &str) -> LpmError {
-    LpmError::Script(format!(
+    LpmError::Patch(format!(
         "patch file {patch_file:?} contains illegal path {raw}; refusing to apply"
     ))
 }
@@ -1327,18 +1340,18 @@ pub fn verify_original_integrity(
             if let Some(other) =
                 lpm_store::find_installed_package_baseline(&lpm_root, name, version)?
             {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "patch baseline drift for {name}@{version}: stored integrity {} does not match package.json originalIntegrity {expected_integrity}. Regenerate the patch with `lpm patch {name}@{version}`.",
                     other.integrity
                 )));
             }
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::NotFound(format!(
                 "no installed store entry for {name}@{version} — cannot verify patch baseline. Run `lpm install {name}@{version}` first."
             )));
         }
     };
     if baseline.integrity != expected_integrity {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "patch baseline drift for {name}@{version}: stored integrity {} does not match package.json originalIntegrity {expected_integrity}. Regenerate the patch with `lpm patch {name}@{version}`.",
             baseline.integrity
         )));
@@ -1369,7 +1382,7 @@ pub fn apply_patch(
         .unwrap_or_else(|| Path::new("."));
     let name_component = patch_file
         .file_name()
-        .ok_or_else(|| LpmError::Script(format!("patch file {patch_file:?} has no file name")))?;
+        .ok_or_else(|| LpmError::Patch(format!("patch file {patch_file:?} has no file name")))?;
     let root = crate::patch_fs::SafeRoot::open(parent)
         .and_then(|root| {
             root.read_regular_file(
@@ -1378,7 +1391,10 @@ pub fn apply_patch(
             )
         })
         .map_err(|error| {
-            LpmError::Script(format!("patch file {patch_file:?} unreadable: {error}"))
+            LpmError::Patch(format!(
+                "patch file {patch_file:?} unreadable: {}",
+                crate::patch_fs::error_detail(&error)
+            ))
         })?;
     apply_patch_bytes(
         locations,
@@ -1401,7 +1417,7 @@ pub fn apply_patch_bytes(
     version: &str,
 ) -> Result<AppliedPatch, LpmError> {
     if locations.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::NotFound(format!(
             "{name}@{version} declared in lpm.patchedDependencies but \
              not present in node_modules — re-run `lpm install`"
         )));
@@ -1415,7 +1431,7 @@ pub fn apply_patch_bytes(
         Some(expected_integrity),
     )?
     .ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Patch(format!(
             "patch baseline drift for {name}@{version}: no installed store entry with integrity \
              {expected_integrity} — cannot apply patch. The baseline may have changed; \
              regenerate it with `lpm patch {name}@{version}`."
@@ -1434,7 +1450,7 @@ pub(crate) fn apply_patch_bytes_from_baseline(
     version: &str,
 ) -> Result<AppliedPatch, LpmError> {
     if locations.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Internal(format!(
             "{name}@{version} has no patch destinations"
         )));
     }
@@ -1528,15 +1544,15 @@ fn prepare_patch_bytes(
     version: &str,
 ) -> Result<Vec<PreparedPatchOp>, LpmError> {
     let patch_text = std::str::from_utf8(patch_bytes)
-        .map_err(|_| LpmError::Script(format!("patch file {patch_file:?} is not valid UTF-8")))?;
+        .map_err(|_| LpmError::Patch(format!("patch file {patch_file:?} is not valid UTF-8")))?;
     let chunks = split_multi_file_patch_with_limit(patch_text, Some(PATCH_MAX_OPERATIONS))
         .map_err(|()| {
-            LpmError::Script(format!(
+            LpmError::Patch(format!(
                 "patch file {patch_file:?} exceeds the {PATCH_MAX_OPERATIONS}-operation limit"
             ))
         })?;
     if chunks.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "patch file {patch_file:?} contains no file diffs"
         )));
     }
@@ -1545,8 +1561,9 @@ fn prepare_patch_bytes(
     for chunk in chunks {
         validate_chunk_header_paths(chunk, patch_file)?;
         let op = classify_patch_op(chunk).map_err(|error| {
-            LpmError::Script(format!(
-                "patch file {patch_file:?} parse error in chunk: {error}"
+            LpmError::Patch(format!(
+                "patch file {patch_file:?} parse error in chunk: {}",
+                crate::patch_fs::error_detail(&error)
             ))
         })?;
         validated.push(validate_patch_op(op, patch_file)?);
@@ -1554,8 +1571,9 @@ fn prepare_patch_bytes(
     validate_nonoverlapping_operations(&validated, patch_file)?;
 
     let baseline_root = crate::patch_fs::SafeRoot::open(baseline_dir).map_err(|error| {
-        LpmError::Script(format!(
-            "patch baseline for {name}@{version} is unavailable or unsafe: {error}"
+        LpmError::Patch(format!(
+            "patch baseline for {name}@{version} is unavailable or unsafe: {}",
+            crate::patch_fs::error_detail(&error)
         ))
     })?;
     let prepared = prepare_patch_ops(validated, &baseline_root, patch_file, name, version)?;
@@ -1577,13 +1595,13 @@ fn prepare_patch_ops(
             ValidatedPatchOp::Modify { rel_path, patch } => {
                 let baseline_bytes = read_baseline_bytes(baseline, &rel_path, name, version)?;
                 let baseline_text = std::str::from_utf8(&baseline_bytes).map_err(|_| {
-                    LpmError::Script(format!(
+                    LpmError::Patch(format!(
                         "patch baseline {} for {name}@{version} is not UTF-8",
                         rel_path.display()
                     ))
                 })?;
                 let patched = diffy::apply(baseline_text, &patch).map_err(|error| {
-                    LpmError::Script(format!(
+                    LpmError::Patch(format!(
                         "patch hunk failed for {name}@{version} {}: {error} — regenerate the patch or fix the upstream",
                         rel_path.display()
                     ))
@@ -1598,13 +1616,13 @@ fn prepare_patch_ops(
             }
             ValidatedPatchOp::Add { rel_path, patch } => {
                 if baseline.regular_file_exists(&rel_path)? {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Patch(format!(
                         "patch adds {} but the store baseline already contains it; the patch may be stale (regenerate with `lpm patch {name}@{version}`)",
                         rel_path.display()
                     )));
                 }
                 let patched = diffy::apply("", &patch).map_err(|error| {
-                    LpmError::Script(format!(
+                    LpmError::Patch(format!(
                         "patch add hunk failed for {name}@{version} {}: {error}",
                         rel_path.display()
                     ))
@@ -1618,19 +1636,19 @@ fn prepare_patch_ops(
             ValidatedPatchOp::Delete { rel_path, patch } => {
                 let baseline_bytes = read_baseline_bytes(baseline, &rel_path, name, version)?;
                 let baseline_text = std::str::from_utf8(&baseline_bytes).map_err(|_| {
-                    LpmError::Script(format!(
+                    LpmError::Patch(format!(
                         "patch delete baseline {} for {name}@{version} is not UTF-8",
                         rel_path.display()
                     ))
                 })?;
                 let patched = diffy::apply(baseline_text, &patch).map_err(|error| {
-                    LpmError::Script(format!(
+                    LpmError::Patch(format!(
                         "patch hunk failed for {name}@{version} delete {}: {error} — regenerate the patch or fix the upstream",
                         rel_path.display()
                     ))
                 })?;
                 if !patched.is_empty() {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Patch(format!(
                         "patch delete for {name}@{version} {} does not remove the complete baseline file",
                         rel_path.display()
                     )));
@@ -1653,13 +1671,13 @@ fn prepare_patch_ops(
                 ensure_rename_target_absent(baseline, &to, name, version)?;
                 let baseline_bytes = read_baseline_bytes(baseline, &from, name, version)?;
                 let baseline_text = std::str::from_utf8(&baseline_bytes).map_err(|_| {
-                    LpmError::Script(format!(
+                    LpmError::Patch(format!(
                         "patch rename baseline {} for {name}@{version} is not UTF-8",
                         from.display()
                     ))
                 })?;
                 let patched = diffy::apply(baseline_text, &hunks).map_err(|error| {
-                    LpmError::Script(format!(
+                    LpmError::Patch(format!(
                         "patch hunk failed for {name}@{version} rename {} → {}: {error} — regenerate the patch or fix the upstream",
                         from.display(),
                         to.display()
@@ -1677,7 +1695,7 @@ fn prepare_patch_ops(
         }
     }
     if prepared.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "patch file {patch_file:?} contains no applicable operations"
         )));
     }
@@ -1691,9 +1709,9 @@ fn account_prepared_bytes(
 ) -> Result<(), LpmError> {
     *total = total
         .checked_add(additional as u64)
-        .ok_or_else(|| LpmError::Script("prepared patch byte count overflowed".to_string()))?;
+        .ok_or_else(|| LpmError::Internal("prepared patch byte count overflowed".to_string()))?;
     if *total > PATCH_MAX_PREPARED_BYTES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "patch file {patch_file:?} expands beyond the {PATCH_MAX_PREPARED_BYTES}-byte prepared-output limit"
         )));
     }
@@ -1715,7 +1733,7 @@ fn validate_nonoverlapping_operations(
         };
         for path in paths {
             if !claimed.insert(*path) {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "patch file {patch_file:?} contains multiple operations for {}",
                     path.display()
                 )));
@@ -1799,9 +1817,10 @@ fn read_baseline_bytes(
     baseline
         .read_regular_file(relative, PATCH_MAX_CHANGED_FILE_BYTES)
         .map_err(|error| {
-            LpmError::Script(format!(
-                "patch baseline {} for {name}@{version} is unreadable: {error}",
-                relative.display()
+            LpmError::Patch(format!(
+                "patch baseline {} for {name}@{version} is unreadable: {}",
+                relative.display(),
+                crate::patch_fs::error_detail(&error)
             ))
         })
 }
@@ -1816,7 +1835,7 @@ fn ensure_baseline_file_exists(
     if baseline.regular_file_exists(relative)? {
         return Ok(());
     }
-    Err(LpmError::Script(format!(
+    Err(LpmError::Patch(format!(
         "patch {verb} {} but the store baseline has no such file; the patch may be stale (regenerate with `lpm patch {name}@{version}`)",
         relative.display()
     )))
@@ -1831,7 +1850,7 @@ fn ensure_rename_target_absent(
     if !baseline.regular_file_exists(relative)? {
         return Ok(());
     }
-    Err(LpmError::Script(format!(
+    Err(LpmError::Patch(format!(
         "patch renames a file to {}, but the store baseline for {name}@{version} already contains that path",
         relative.display()
     )))
@@ -1892,7 +1911,10 @@ mod tests {
     #[test]
     fn parse_key_missing_at_separator() {
         let err = parse_patch_key("lodash").unwrap_err();
-        assert!(format!("{err}").contains("missing version separator"));
+        assert!(
+            matches!(&err, LpmError::Patch(message) if message.contains("missing version separator")),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -1968,9 +1990,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_key_rejects_unsafe_package_name() {
+    fn a_persisted_key_with_an_unsafe_package_name_is_a_patch_error_naming_the_key() {
         let error = parse_patch_key("../escape@1.0.0").unwrap_err();
-        assert!(format!("{error}").contains("invalid package"));
+        assert!(
+            matches!(&error, LpmError::Patch(message)
+            if message.starts_with(
+                "`lpm.patchedDependencies` key \"../escape@1.0.0\" has an invalid package name \"../escape\": "
+            )),
+            "{error:?}"
+        );
     }
 
     // ── parse_patch_selector contracts (Slice A — CLI input) ─────────
@@ -2087,7 +2115,7 @@ mod tests {
     #[test]
     fn parse_selector_rejects_latest() {
         let err = parse_patch_selector("lodash@latest").unwrap_err();
-        let msg = format!("{err}");
+        let msg = err;
         assert!(msg.contains("dist-tag"), "got: {msg}");
         assert!(msg.contains("latest"), "got: {msg}");
     }
@@ -2095,25 +2123,25 @@ mod tests {
     #[test]
     fn parse_selector_rejects_next() {
         let err = parse_patch_selector("react@next").unwrap_err();
-        assert!(format!("{err}").contains("dist-tag"));
+        assert!(err.contains("dist-tag"));
     }
 
     #[test]
     fn parse_selector_rejects_beta_dist_tag() {
         let err = parse_patch_selector("vue@beta").unwrap_err();
-        assert!(format!("{err}").contains("dist-tag"));
+        assert!(err.contains("dist-tag"));
     }
 
     #[test]
     fn parse_selector_rejects_empty() {
         let err = parse_patch_selector("").unwrap_err();
-        assert!(format!("{err}").contains("empty"));
+        assert!(err.contains("empty"));
     }
 
     #[test]
     fn parse_selector_rejects_empty_version_segment() {
         let err = parse_patch_selector("lodash@").unwrap_err();
-        let msg = format!("{err}");
+        let msg = err;
         assert!(msg.contains("empty"), "got: {msg}");
     }
 
@@ -2121,13 +2149,16 @@ mod tests {
     fn parse_selector_rejects_malformed_scoped_name() {
         // `@malformed` with no `/` is not a valid scoped name.
         let err = parse_patch_selector("@malformed").unwrap_err();
-        assert!(format!("{err}").contains("malformed scoped name"));
+        assert!(err.contains("malformed scoped name"));
     }
 
     #[test]
     fn parse_selector_rejects_unsafe_package_name() {
         let error = parse_patch_selector("../escape@1.0.0").unwrap_err();
-        assert!(format!("{error}").contains("invalid package"));
+        assert!(
+            error.starts_with("invalid package name \"../escape\": "),
+            "{error}"
+        );
     }
 
     // ── resolve_patch_selector contracts (Slice A — pure resolver) ───

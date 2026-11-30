@@ -419,26 +419,39 @@ fn install_patches_applies_git_rename_with_edit() {
     );
 }
 
-/// Drift in the store's `.integrity` between apply-time and recorded
-/// `originalIntegrity` is a HARD install error. Catches a tampered
-/// store after a patch was authored against a different baseline.
-#[test]
-fn install_patches_hard_errors_on_integrity_drift() {
-    let project = TempProject::empty("");
+/// Builds the patch fixture, then records a different `originalIntegrity`
+/// in `package.json` and `lpm.lock` than the installed baseline has, as a
+/// patch authored against another baseline would.
+fn build_drifted_patch_install_fixture(project: &TempProject, project_name: &str) {
     let patch_text = "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-orig\n+patched\n";
-    build_patch_install_fixture(
-        &project,
-        "install-drift",
+    let integrity = build_patch_install_fixture(
+        project,
+        project_name,
         "lodash",
         "4.17.21",
         &[("index.js", "orig\n")],
         patch_text,
     );
+    let recorded = "sha512-authored-against-another-baseline";
+    let manifest = project.read_file("package.json").replace(
+        &format!(r#""originalIntegrity": "{integrity}""#),
+        &format!(r#""originalIntegrity": "{recorded}""#),
+    );
+    project.write_file("package.json", &manifest);
+    let lockfile = project.read_file("lpm.lock").replace(
+        &format!(r#"original-integrity = "{integrity}""#),
+        &format!(r#"original-integrity = "{recorded}""#),
+    );
+    project.write_file("lpm.lock", &lockfile);
+}
 
-    // Mutate `.integrity` after the fixture was built so the live store
-    // reports a different value than the one bound in the manifest.
-    let store_integrity = project.store_dir().join("v1/lodash@4.17.21/.integrity");
-    std::fs::write(&store_integrity, "sha512-different-from-recorded").unwrap();
+/// An installed baseline whose integrity differs from the recorded
+/// `originalIntegrity` is a HARD install error: the patch was authored
+/// against a different baseline.
+#[test]
+fn install_patches_hard_errors_on_integrity_drift() {
+    let project = TempProject::empty("");
+    build_drifted_patch_install_fixture(&project, "install-baseline-mismatch");
 
     let out = lpm_isolated(&project, "http://127.0.0.1:1")
         .args(["install", "--offline"])
@@ -456,12 +469,50 @@ fn install_patches_hard_errors_on_integrity_drift() {
         String::from_utf8_lossy(&out.stderr)
     ));
     assert!(
-        combined.contains("drift"),
-        "error must mention 'drift'; got:\n{combined}"
+        combined.contains("patch baseline drift"),
+        "error must mention 'patch baseline drift'; got:\n{combined}"
     );
     assert!(
-        combined.contains("lodash"),
+        combined.contains("lodash@4.17.21"),
         "error must name the package; got:\n{combined}"
+    );
+    assert!(
+        !project
+            .read_file(".lpm/wrappers/lodash@4.17.21/node_modules/lodash/index.js")
+            .contains("patched"),
+        "a drifted patch must not be applied"
+    );
+}
+
+#[test]
+fn install_json_reports_the_patch_error_code_on_integrity_drift() {
+    let project = TempProject::empty("");
+    build_drifted_patch_install_fixture(&project, "install-baseline-mismatch-json");
+
+    let out = lpm_isolated(&project, "http://127.0.0.1:1")
+        .args(["--json", "install", "--offline"])
+        .output()
+        .expect("spawn lpm install");
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+        panic!(
+            "stdout must hold one JSON envelope ({error}); stdout:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(envelope["error_code"], "patch", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("patch baseline drift"),
+        "{envelope}"
     );
 }
 

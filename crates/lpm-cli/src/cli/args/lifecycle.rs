@@ -936,7 +936,8 @@ pub(crate) struct PatchArgs {
     /// (`lodash@4.17.21`), or semver range (`lodash@^4.0.0`). The
     /// resolved exact pin is persisted in `package.json`. Dist-tags
     /// (`latest`, `next`) are not accepted.
-    pub(crate) key: String,
+    #[arg(value_parser = crate::patch_engine::parse_patch_selector)]
+    pub(crate) key: crate::patch_engine::PatchSelector,
 }
 
 #[derive(Args)]
@@ -950,8 +951,12 @@ pub(crate) struct PatchRemoveArgs {
     /// Patched package selector(s). Exact pins (`lodash@4.17.21`) match
     /// one manifest entry; bare names (`lodash`) are accepted only when
     /// they uniquely match one patched version.
-    #[arg(required = true, num_args = 1..)]
-    pub(crate) selectors: Vec<String>,
+    #[arg(
+        required = true,
+        num_args = 1..,
+        value_parser = commands::patch::parse_patch_remove_selector
+    )]
+    pub(crate) selectors: Vec<commands::patch::PatchRemoveSelector>,
 
     /// Preview the manifest/file changes without writing anything.
     #[arg(long)]

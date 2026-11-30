@@ -23,6 +23,7 @@ use crate::patch_engine::{
     self, GeneratedPatch, PatchSelector, STAGING_BREADCRUMB_FILE, copy_store_to_staging,
     generate_patch, parse_patch_selector, resolve_patch_selector,
 };
+use crate::patch_fs::error_detail;
 use lpm_common::LpmError;
 use lpm_lockfile::{Lockfile, LockfilePatch};
 use lpm_store::{
@@ -63,13 +64,17 @@ struct PatchBreadcrumb {
 /// read is project-scoped and unrelated to the global store. Holding
 /// the store lock during a "your selector matches three packages"
 /// error print would block other `lpm patch` / `lpm install`
-/// invocations for no reason. The structural seam — parse and
-/// resolve happen in this function, lock and staging happen in
-/// `run_patch_inner` — is the contract the unit tests exercise.
-pub async fn run_patch(project_dir: &Path, input: &str, json_output: bool) -> Result<(), LpmError> {
+/// invocations for no reason. The structural seam — the argument
+/// parser parses the selector, this function resolves it, and
+/// `run_patch_inner` locks and stages — is the contract the unit
+/// tests exercise.
+pub async fn run_patch(
+    project_dir: &Path,
+    selector: &PatchSelector,
+    json_output: bool,
+) -> Result<(), LpmError> {
     let project_dir = resolve_patch_project_root(project_dir)?;
-    let selector = parse_patch_selector(input)?;
-    let target = resolve_patch_target(&project_dir, &selector)?;
+    let target = resolve_patch_target(&project_dir, selector)?;
     let lock_path = lpm_common::LpmRoot::from_env()?.store_lock();
     lpm_common::with_shared_lock_async(lock_path, run_patch_inner(target, json_output)).await
 }
@@ -82,13 +87,13 @@ pub async fn run_patch(project_dir: &Path, input: &str, json_output: bool) -> Re
 fn read_lockfile_for_patch_selector(project_dir: &Path) -> Result<Lockfile, LpmError> {
     match Lockfile::read_for_project(project_dir) {
         Ok(project) => Ok(project.lockfile),
-        Err(lpm_lockfile::LockfileError::NotFound(_)) => Err(LpmError::Script(
+        Err(lpm_lockfile::LockfileError::NotFound(_)) => Err(LpmError::NotFound(
             "bare-name and semver-range selectors require a project lockfile. \
              Run `lpm install` first, or pass an exact pin like \
              `lpm patch <name>@<version>`."
                 .into(),
         )),
-        Err(error) => Err(LpmError::Script(format!(
+        Err(error) => Err(LpmError::Lockfile(format!(
             "failed to read project lockfile: {error}"
         ))),
     }
@@ -99,7 +104,7 @@ fn resolve_patch_project_root(project_dir: &Path) -> Result<PathBuf, LpmError> {
         return Ok(project_dir.to_path_buf());
     }
     lpm_workspace::find_project_root(project_dir).ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::NotFound(format!(
             "no package.json found in {} or its ancestors",
             project_dir.display()
         ))
@@ -116,13 +121,13 @@ fn patch_commit_command(staging_path: &Path) -> String {
 
 fn validate_owned_staging_directory(staging_dir: &Path) -> Result<PathBuf, LpmError> {
     let metadata = std::fs::symlink_metadata(staging_dir).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Patch(format!(
             "staging directory {} is unavailable: {error}",
             staging_dir.display()
         ))
     })?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "staging directory {} is not a real directory",
             staging_dir.display()
         )));
@@ -134,7 +139,7 @@ fn validate_owned_staging_directory(staging_dir: &Path) -> Result<PathBuf, LpmEr
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with("lpm-patch-"));
     if canonical.parent() != Some(temp_root.as_path()) || !owned_name {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "refusing staging directory {} because it is not an lpm-owned direct child of {}",
             staging_dir.display(),
             temp_root.display()
@@ -171,7 +176,7 @@ fn resolve_patch_target(
                 Ok(project) => Some(project.lockfile),
                 Err(lpm_lockfile::LockfileError::NotFound(_)) => None,
                 Err(error) => {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Lockfile(format!(
                         "failed to read project lockfile: {error}"
                     )));
                 }
@@ -214,7 +219,7 @@ fn locked_integrity_for_coordinates(
     match identities.len() {
         0 => Ok(None),
         1 => Ok(identities.pop_first().and_then(|(_, integrity)| integrity)),
-        _ => Err(LpmError::Script(format!(
+        _ => Err(LpmError::Patch(format!(
             "this project has multiple source identities for `{name}@{version}`; pin it to a single source before creating a patch"
         ))),
     }
@@ -239,7 +244,7 @@ async fn run_patch_inner(target: PatchTarget, json_output: bool) -> Result<(), L
         None => find_unique_installed_package_baseline(&lpm_root, &name, &version),
     }?
     .ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::NotFound(format!(
             "{name}@{version} with the selected source identity is not in the global store. \
                  Run `lpm install {name}@{version}` first."
         ))
@@ -357,30 +362,31 @@ async fn run_patch_commit_inner(
             lpm_common::STATE_FILE_SIZE_CAP_BYTES,
         )
         .map_err(|error| {
-            LpmError::Script(format!(
-                "{staging_dir:?} is not an lpm-patch staging dir (no .lpm-patch.json): {error}"
+            LpmError::Patch(format!(
+                "{staging_dir:?} is not an lpm-patch staging dir (no .lpm-patch.json): {}",
+                error_detail(&error)
             ))
         })?;
     let breadcrumb: PatchBreadcrumb = serde_json::from_slice(&breadcrumb_bytes).map_err(|e| {
-        LpmError::Script(format!(
+        LpmError::Patch(format!(
             "staging breadcrumb at {:?} is malformed: {e}",
             staging_dir.join(STAGING_BREADCRUMB_FILE)
         ))
     })?;
     Lockfile::validate_package_name_and_version(&breadcrumb.name, &breadcrumb.version)
-        .map_err(|error| LpmError::Script(format!("invalid staging identity: {error}")))?;
+        .map_err(|error| LpmError::Patch(format!("invalid staging identity: {error}")))?;
     let canonical_version = lpm_semver::Version::parse(&breadcrumb.version)
-        .map_err(|error| LpmError::Script(format!("invalid staging version: {error}")))?
+        .map_err(|error| LpmError::Patch(format!("invalid staging version: {error}")))?
         .to_string();
     if canonical_version != breadcrumb.version {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "staging version {:?} is not canonical; expected {canonical_version:?}",
             breadcrumb.version
         )));
     }
     let expected_key = format!("{}@{}", breadcrumb.name, breadcrumb.version);
     if breadcrumb.key != expected_key {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "staging breadcrumb key {:?} does not match identity {expected_key:?}",
             breadcrumb.key
         )));
@@ -397,7 +403,7 @@ async fn run_patch_commit_inner(
         Some(&breadcrumb.integrity),
     )?
     .ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Patch(format!(
             "the store baseline for {name}@{version} changed since this staging directory was created; preserve your edits and run `lpm patch {name}@{version}` again"
         ))
     })?;
@@ -421,14 +427,14 @@ async fn run_patch_commit_inner(
     // would be misleading; the user did make a change, just one we
     // don't accept.
     if !generated.binary_files_differ.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "binary files differ ({:?}); patches must be text-only — \
              remove the binary edits before committing",
             generated.binary_files_differ
         )));
     }
     if generated.diff.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "no changes detected in {edited_dir:?} — patch-commit aborted"
         )));
     }
@@ -565,7 +571,7 @@ struct PatchRemoval {
 /// `lpm patch-remove <selector...>` — unregister local patches.
 pub async fn run_patch_remove(
     project_dir: &Path,
-    selectors: &[String],
+    selectors: &[PatchRemoveSelector],
     dry_run: bool,
     keep_file: bool,
     json_output: bool,
@@ -713,7 +719,7 @@ struct PatchRemovalPlan {
 
 fn remove_package_json_patches(
     project_dir: &Path,
-    selectors: &[String],
+    selectors: &[PatchRemoveSelector],
     dry_run: bool,
     keep_file: bool,
 ) -> Result<PatchRemovalOutcome, LpmError> {
@@ -737,16 +743,14 @@ fn same_patch_path(project_dir: &Path, left: &Path, right: &Path) -> bool {
 
 fn plan_package_json_patch_removal(
     project_dir: &Path,
-    selectors: &[String],
+    selectors: &[PatchRemoveSelector],
     dry_run: bool,
     keep_file: bool,
 ) -> Result<PatchRemovalPlan, LpmError> {
-    if selectors.is_empty() {
-        return Err(LpmError::Script(
-            "patch-remove requires at least one selector".into(),
-        ));
-    }
-
+    debug_assert!(
+        !selectors.is_empty(),
+        "the argument parser requires at least one patch-remove selector"
+    );
     let pkg_path = project_dir.join("package.json");
     let project_root = crate::patch_fs::SafeRoot::open(project_dir)?;
     let raw_bytes = project_root
@@ -755,25 +759,35 @@ fn plan_package_json_patch_removal(
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
         )
         .map_err(|error| {
-            LpmError::Script(format!("package.json at {pkg_path:?} unreadable: {error}"))
+            LpmError::PackageJson(format!(
+                "package.json at {pkg_path:?} unreadable: {}",
+                error_detail(&error)
+            ))
         })?;
     let raw = std::str::from_utf8(&raw_bytes)
-        .map_err(|_| LpmError::Script("package.json is not valid UTF-8".into()))?;
+        .map_err(|_| LpmError::PackageJson("package.json is not valid UTF-8".into()))?;
     let mut value: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(raw))
-        .map_err(|e| LpmError::Script(format!("package.json malformed: {e}")))?;
+        .map_err(|e| LpmError::PackageJson(format!("package.json malformed: {e}")))?;
 
+    let no_registrations =
+        || LpmError::NotFound("package.json has no `lpm.patchedDependencies` entries".into());
     let patches_obj = value
+        .as_object()
+        .ok_or_else(|| LpmError::PackageJson("package.json root is not an object".into()))?
         .get("lpm")
-        .and_then(|l| l.get("patchedDependencies"))
-        .and_then(serde_json::Value::as_object)
+        .map(|lpm| {
+            lpm.as_object()
+                .ok_or_else(|| LpmError::PackageJson("package.json `lpm` is not an object".into()))
+        })
+        .transpose()?
+        .and_then(|lpm| lpm.get("patchedDependencies"))
+        .ok_or_else(no_registrations)?
+        .as_object()
         .ok_or_else(|| {
-            LpmError::Script("package.json has no `lpm.patchedDependencies` entries".into())
+            LpmError::PackageJson("package.json `lpm.patchedDependencies` is not an object".into())
         })?;
-
     if patches_obj.is_empty() {
-        return Err(LpmError::Script(
-            "package.json has no `lpm.patchedDependencies` entries".into(),
-        ));
+        return Err(no_registrations());
     }
 
     let mut normalized_paths = BTreeMap::new();
@@ -783,7 +797,7 @@ fn plan_package_json_patch_removal(
             .get("path")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| {
-                LpmError::Script(format!(
+                LpmError::Patch(format!(
                     "package.json `lpm.patchedDependencies[{key}].path` is missing or not a string"
                 ))
             })?;
@@ -816,7 +830,7 @@ fn plan_package_json_patch_removal(
 
     for key in &requested {
         let entry = patches_obj.get(key).ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Internal(format!(
                 "patch entry {key:?} disappeared while planning removal"
             ))
         })?;
@@ -824,7 +838,7 @@ fn plan_package_json_patch_removal(
             .get("path")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| {
-                LpmError::Script(format!(
+                LpmError::Patch(format!(
                     "package.json `lpm.patchedDependencies[{key}].path` is missing or not a string"
                 ))
             })?
@@ -840,7 +854,7 @@ fn plan_package_json_patch_removal(
             (false, Some("still referenced by another patch".to_string()))
         } else {
             if !is_patch_artifact_path(normalized_path) {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Patch(format!(
                     "refusing to delete patch path {patch_file:?} outside the project patches directory; rerun with --keep-file to remove only the manifest entry"
                 )));
             }
@@ -889,7 +903,7 @@ fn apply_package_json_patch_removal(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )?;
     if current_manifest != plan.manifest_bytes {
-        return Err(LpmError::Script(
+        return Err(LpmError::PackageJson(
             "package.json changed after patch removal was planned; retry the command".into(),
         ));
     }
@@ -898,11 +912,11 @@ fn apply_package_json_patch_removal(
     let mut delete_errors = Vec::new();
     for (relative, raw) in plan.files_to_delete {
         if let Err(error) = project_root.remove_regular_file(&relative) {
-            delete_errors.push(format!("{raw}: {error}"));
+            delete_errors.push(format!("{raw}: {}", error_detail(&error)));
         }
     }
     if !delete_errors.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "removed patch entries from package.json, but failed to delete patch file(s): {}",
             delete_errors.join(", ")
         )));
@@ -911,39 +925,57 @@ fn apply_package_json_patch_removal(
     Ok(plan.outcome)
 }
 
+/// A `lpm patch-remove` argument: an exact patched key or a bare package
+/// name. Ranges can't name one registration, so the parser refuses them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PatchRemoveSelector {
+    Exact { name: String, version: String },
+    BareName(String),
+}
+
+/// Parses a `lpm patch-remove` argument for the argument parser.
+pub(crate) fn parse_patch_remove_selector(input: &str) -> Result<PatchRemoveSelector, String> {
+    match parse_patch_selector(input)? {
+        PatchSelector::Exact { name, version } => Ok(PatchRemoveSelector::Exact { name, version }),
+        PatchSelector::BareName(name) => Ok(PatchRemoveSelector::BareName(name)),
+        PatchSelector::Range { name, range } => Err(format!(
+            "patch-remove does not accept range selector {name}@{range}; use an exact patched key or a unique bare package name"
+        )),
+    }
+}
+
 fn resolve_patch_remove_selector(
-    selector: &str,
+    selector: &PatchRemoveSelector,
     patches: &serde_json::Map<String, serde_json::Value>,
     name_to_keys: &BTreeMap<String, Vec<String>>,
 ) -> Result<String, LpmError> {
-    match parse_patch_selector(selector)? {
-        PatchSelector::Exact { name, version } => {
+    match selector {
+        PatchRemoveSelector::Exact { name, version } => {
             let key = format!("{name}@{version}");
             if patches.contains_key(&key) {
                 Ok(key)
             } else {
-                Err(LpmError::Script(format!(
+                Err(LpmError::NotFound(format!(
                     "no patch entry found for {key}; run `lpm patch-remove` with an existing `lpm.patchedDependencies` key"
                 )))
             }
         }
-        PatchSelector::BareName(name) => {
+        PatchRemoveSelector::BareName(name) => {
             let matches = name_to_keys
-                .get(&name)
+                .get(name)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             match matches.len() {
-                0 => Err(LpmError::Script(format!("no patch entry found for {name}"))),
+                0 => Err(LpmError::NotFound(format!(
+                    "no patch entry found for {name}"
+                ))),
                 1 => Ok(matches[0].clone()),
-                _ => Err(LpmError::Script(format!(
+                _ => Err(LpmError::Ambiguous(format!(
                     "patch selector {name:?} is ambiguous; specify a precise version: {}",
                     matches.join(", ")
                 ))),
             }
         }
-        PatchSelector::Range { name, range } => Err(LpmError::Script(format!(
-            "patch-remove does not accept range selector {name}@{range}; use an exact patched key or a unique bare package name"
-        ))),
     }
 }
 
@@ -961,18 +993,18 @@ fn remove_patch_entries_from_value(
 ) -> Result<(), LpmError> {
     let root = value
         .as_object_mut()
-        .ok_or_else(|| LpmError::Script("package.json root is not an object".into()))?;
+        .ok_or_else(|| LpmError::PackageJson("package.json root is not an object".into()))?;
     let Some(lpm) = root.get_mut("lpm") else {
         return Ok(());
     };
     let lpm_obj = lpm
         .as_object_mut()
-        .ok_or_else(|| LpmError::Script("package.json `lpm` is not an object".into()))?;
+        .ok_or_else(|| LpmError::PackageJson("package.json `lpm` is not an object".into()))?;
     let Some(patches) = lpm_obj.get_mut("patchedDependencies") else {
         return Ok(());
     };
     let patches_obj = patches.as_object_mut().ok_or_else(|| {
-        LpmError::Script("package.json `lpm.patchedDependencies` is not an object".into())
+        LpmError::PackageJson("package.json `lpm.patchedDependencies` is not an object".into())
     })?;
     for key in removed_keys {
         patches_obj.remove(key);
@@ -1006,27 +1038,30 @@ fn plan_package_json_patch_update(
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
         )
         .map_err(|error| {
-            LpmError::Script(format!("package.json at {pkg_path:?} unreadable: {error}"))
+            LpmError::PackageJson(format!(
+                "package.json at {pkg_path:?} unreadable: {}",
+                error_detail(&error)
+            ))
         })?;
     let raw = std::str::from_utf8(&manifest_bytes)
-        .map_err(|_| LpmError::Script("package.json is not valid UTF-8".into()))?;
+        .map_err(|_| LpmError::PackageJson("package.json is not valid UTF-8".into()))?;
     let mut manifest: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(raw))
-        .map_err(|error| LpmError::Script(format!("package.json malformed: {error}")))?;
+        .map_err(|error| LpmError::PackageJson(format!("package.json malformed: {error}")))?;
     let new_path = crate::patch_fs::validate_manifest_patch_path(patch_file_rel)?;
 
     let lpm = manifest
         .as_object_mut()
-        .ok_or_else(|| LpmError::Script("package.json root is not an object".into()))?
+        .ok_or_else(|| LpmError::PackageJson("package.json root is not an object".into()))?
         .entry("lpm".to_string())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     let lpm_obj = lpm
         .as_object_mut()
-        .ok_or_else(|| LpmError::Script("package.json `lpm` is not an object".into()))?;
+        .ok_or_else(|| LpmError::PackageJson("package.json `lpm` is not an object".into()))?;
     let patches = lpm_obj
         .entry("patchedDependencies".to_string())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     let patches_obj = patches.as_object_mut().ok_or_else(|| {
-        LpmError::Script("package.json `lpm.patchedDependencies` is not an object".into())
+        LpmError::PackageJson("package.json `lpm.patchedDependencies` is not an object".into())
     })?;
 
     for (other_key, entry) in patches_obj
@@ -1039,7 +1074,7 @@ fn plan_package_json_patch_update(
             .and_then(|raw| crate::patch_fs::validate_manifest_patch_path(raw).ok())
             .is_some_and(|path| same_patch_path(project_dir, &path, &new_path))
         {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Patch(format!(
                 "patch destination {patch_file_rel:?} is still referenced by another patch ({other_key}); move that artifact and update its registration before committing"
             )));
         }
@@ -1115,7 +1150,7 @@ fn upsert_lockfile_patch_record(
         Ok(lockfile) => lockfile,
         Err(lpm_lockfile::LockfileError::NotFound(_)) => return Ok(false),
         Err(error) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Lockfile(format!(
                 "failed to read lpm.lock while recording patch checksum: {error}"
             )));
         }
@@ -1130,7 +1165,7 @@ fn upsert_lockfile_patch_record(
         },
     );
     crate::commands::install::workspace_lockfile::write(project_dir, lockfile).map_err(|e| {
-        LpmError::Script(format!(
+        LpmError::Lockfile(format!(
             "failed to write lpm.lock after recording patch checksum: {e}"
         ))
     })?;
@@ -1150,7 +1185,7 @@ fn remove_lockfile_patch_records(
         Ok(lockfile) => lockfile,
         Err(lpm_lockfile::LockfileError::NotFound(_)) => return Ok(false),
         Err(error) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Lockfile(format!(
                 "failed to read lpm.lock while removing patch records: {error}"
             )));
         }
@@ -1165,7 +1200,7 @@ fn remove_lockfile_patch_records(
 
     lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
     crate::commands::install::workspace_lockfile::write(project_dir, lockfile).map_err(|e| {
-        LpmError::Script(format!(
+        LpmError::Lockfile(format!(
             "failed to write lpm.lock after removing patch records: {e}"
         ))
     })?;
@@ -1174,7 +1209,7 @@ fn remove_lockfile_patch_records(
 
 fn write_package_json_value(project_dir: &Path, value: &serde_json::Value) -> Result<(), LpmError> {
     let mut output = serde_json::to_string_pretty(value)
-        .map_err(|e| LpmError::Script(format!("failed to re-serialize package.json: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("failed to re-serialize package.json: {e}")))?;
     if !output.ends_with('\n') {
         output.push('\n');
     }
@@ -1195,6 +1230,12 @@ mod tests {
         let p = dir.join("package.json");
         std::fs::write(&p, content).unwrap();
         p
+    }
+
+    fn remove_selectors(raw: &[&str]) -> Vec<PatchRemoveSelector> {
+        raw.iter()
+            .map(|selector| parse_patch_remove_selector(selector).unwrap())
+            .collect()
     }
 
     fn read_pkg(dir: &Path) -> serde_json::Value {
@@ -1381,6 +1422,29 @@ mod tests {
     }
 
     #[test]
+    fn patch_commit_reports_a_wrongly_typed_registration_as_a_package_json_error() {
+        let dir = tempfile::tempdir().unwrap();
+        write_pkg(
+            dir.path(),
+            r#"{"name":"x","lpm":{"patchedDependencies":[]}}"#,
+        );
+
+        let error = update_package_json_patches(
+            dir.path(),
+            "lodash@4.17.21",
+            "patches/lodash@4.17.21.patch",
+            "sha512-aa",
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, LpmError::PackageJson(message)
+                if message == "package.json `lpm.patchedDependencies` is not an object"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn patch_remove_exact_key_removes_manifest_entry_and_deletes_file() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("patches")).unwrap();
@@ -1400,9 +1464,13 @@ mod tests {
 }"#,
         );
 
-        let outcome =
-            remove_package_json_patches(dir.path(), &["lodash@4.17.21".to_string()], false, false)
-                .unwrap();
+        let outcome = remove_package_json_patches(
+            dir.path(),
+            &remove_selectors(&["lodash@4.17.21"]),
+            false,
+            false,
+        )
+        .unwrap();
 
         assert_eq!(outcome.removed[0].key, "lodash@4.17.21");
         assert!(outcome.removed[0].deleted_patch_file);
@@ -1426,8 +1494,9 @@ mod tests {
 }"#,
         );
 
-        let err = remove_package_json_patches(dir.path(), &["lodash".to_string()], false, true)
-            .unwrap_err();
+        let err =
+            remove_package_json_patches(dir.path(), &remove_selectors(&["lodash"]), false, true)
+                .unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("ambiguous"));
         assert!(msg.contains("lodash@3.10.1"));
@@ -1452,7 +1521,7 @@ mod tests {
         );
 
         let outcome =
-            remove_package_json_patches(dir.path(), &["a@1.0.0".to_string()], false, false)
+            remove_package_json_patches(dir.path(), &remove_selectors(&["a@1.0.0"]), false, false)
                 .unwrap();
 
         assert!(!outcome.removed[0].deleted_patch_file);
@@ -1484,7 +1553,8 @@ mod tests {
         let before = std::fs::read_to_string(dir.path().join("package.json")).unwrap();
 
         let outcome =
-            remove_package_json_patches(dir.path(), &["a@1.0.0".to_string()], true, false).unwrap();
+            remove_package_json_patches(dir.path(), &remove_selectors(&["a@1.0.0"]), true, false)
+                .unwrap();
 
         assert!(!outcome.removed[0].deleted_patch_file);
         assert_eq!(
@@ -1508,8 +1578,9 @@ mod tests {
 }"#,
         );
 
-        let err = remove_package_json_patches(dir.path(), &["a@1.0.0".to_string()], false, false)
-            .unwrap_err();
+        let err =
+            remove_package_json_patches(dir.path(), &remove_selectors(&["a@1.0.0"]), false, false)
+                .unwrap_err();
         assert!(format!("{err}").contains("unsafe patch path"));
         let v = read_pkg(dir.path());
         assert!(v["lpm"]["patchedDependencies"].get("a@1.0.0").is_some());
@@ -1531,9 +1602,13 @@ mod tests {
   }
 }"#,
         );
-        let plan =
-            plan_package_json_patch_removal(dir.path(), &["a@1.0.0".to_string()], false, false)
-                .unwrap();
+        let plan = plan_package_json_patch_removal(
+            dir.path(),
+            &remove_selectors(&["a@1.0.0"]),
+            false,
+            false,
+        )
+        .unwrap();
         let changed = r#"{
   "name": "x",
   "description": "concurrent edit",
@@ -1551,6 +1626,102 @@ mod tests {
             changed
         );
         assert!(dir.path().join("patches/a.patch").exists());
+    }
+
+    #[test]
+    fn a_patch_file_that_cannot_be_deleted_is_named_without_a_repeated_error_label() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("patches")).unwrap();
+        std::fs::write(dir.path().join("patches/a.patch"), "diff").unwrap();
+        write_pkg(
+            dir.path(),
+            r#"{
+  "name": "x",
+  "lpm": {
+    "patchedDependencies": {
+      "a@1.0.0": { "path": "patches/a.patch", "originalIntegrity": "sha512-a" }
+    }
+  }
+}"#,
+        );
+        let plan = plan_package_json_patch_removal(
+            dir.path(),
+            &remove_selectors(&["a@1.0.0"]),
+            false,
+            false,
+        )
+        .unwrap();
+        std::fs::remove_file(dir.path().join("patches/a.patch")).unwrap();
+        std::fs::create_dir(dir.path().join("patches/a.patch")).unwrap();
+
+        let error = apply_package_json_patch_removal(dir.path(), plan).unwrap_err();
+
+        assert_eq!(error.error_code(), "patch", "{error:?}");
+        let message = error.to_string();
+        assert_eq!(message.matches("patch error:").count(), 1, "{message}");
+        assert!(
+            message.contains("patches/a.patch: refusing to remove linked or non-file patch target"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn patch_remove_reports_a_wrongly_typed_registration_as_a_package_json_error() {
+        for (manifest, expected) in [
+            (
+                r#"{"name":"x","lpm":{"patchedDependencies":[]}}"#,
+                "package.json `lpm.patchedDependencies` is not an object",
+            ),
+            (
+                r#"{"name":"x","lpm":"patches"}"#,
+                "package.json `lpm` is not an object",
+            ),
+            (r#"["x"]"#, "package.json root is not an object"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_pkg(dir.path(), manifest);
+
+            let error = plan_package_json_patch_removal(
+                dir.path(),
+                &remove_selectors(&["a@1.0.0"]),
+                true,
+                false,
+            )
+            .map(drop)
+            .unwrap_err();
+
+            assert!(
+                matches!(&error, LpmError::PackageJson(message) if message == expected),
+                "{manifest}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_remove_reports_a_missing_or_empty_registration_as_not_found() {
+        for manifest in [
+            r#"{"name":"x"}"#,
+            r#"{"name":"x","lpm":{}}"#,
+            r#"{"name":"x","lpm":{"patchedDependencies":{}}}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_pkg(dir.path(), manifest);
+
+            let error = plan_package_json_patch_removal(
+                dir.path(),
+                &remove_selectors(&["a@1.0.0"]),
+                true,
+                false,
+            )
+            .map(drop)
+            .unwrap_err();
+
+            assert!(
+                matches!(&error, LpmError::NotFound(message)
+                    if message == "package.json has no `lpm.patchedDependencies` entries"),
+                "{manifest}: {error:?}"
+            );
+        }
     }
 
     /// **Slice A structural contract.** `read_lockfile_for_patch_selector`

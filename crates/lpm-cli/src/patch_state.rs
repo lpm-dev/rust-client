@@ -173,7 +173,7 @@ pub fn write_state(project_dir: &Path, state: &PatchState) -> Result<(), LpmErro
     let lpm_dir = lpm_common::ensure_project_state_dir(project_dir)?;
 
     let json = serde_json::to_string_pretty(state)
-        .map_err(|e| LpmError::Script(format!("failed to serialize patch state: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("failed to serialize patch state: {e}")))?;
 
     let final_path = lpm_dir.join(PATCH_STATE_FILENAME);
     lpm_common::write_file_atomic(&final_path, json.as_bytes()).map_err(LpmError::Io)

@@ -19,7 +19,7 @@ pub(super) fn can_skip_fresh_install(project_dir: &Path) -> Result<bool, LpmErro
     }
 
     let package = lpm_workspace::read_package_json(&project_dir.join("package.json"))
-        .map_err(|error| LpmError::Script(format!("failed to read package.json: {error}")))?;
+        .map_err(|error| LpmError::PackageJson(format!("failed to read package.json: {error}")))?;
     if !package.dependencies.is_empty()
         || !package.dev_dependencies.is_empty()
         || !package.optional_dependencies.is_empty()
@@ -37,7 +37,7 @@ pub(super) fn can_skip_fresh_install(project_dir: &Path) -> Result<bool, LpmErro
     }
 
     if lpm_workspace::find_workspace_root(project_dir)
-        .map_err(|error| LpmError::Script(format!("workspace discovery failed: {error}")))?
+        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?
         .is_some()
     {
         return Ok(false);

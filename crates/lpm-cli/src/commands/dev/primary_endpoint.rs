@@ -13,7 +13,7 @@ pub(super) fn select(
     requested: bool,
 ) -> Result<Option<PrimaryServiceEndpoint>, LpmError> {
     let Some(name) = lpm_runner::service_graph::primary_service_name(&config.services)
-        .map_err(LpmError::Script)?
+        .map_err(LpmError::Internal)?
     else {
         return Ok(None);
     };

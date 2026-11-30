@@ -33,6 +33,85 @@ async fn dev_certificate_consent_stays_visible_before_dependency_installation() 
 
 #[cfg(all(unix, debug_assertions))]
 #[test]
+fn declining_dev_certificate_consent_prints_a_cancelled_line_and_exits_1() {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"consent-decline","version":"1.0.0","scripts":{"dev":"node server.js"}}"#,
+    )
+    .unwrap();
+
+    let (visible, status, transcript) = run_dev_tty(
+        project.path(),
+        home.path(),
+        None,
+        &["dev", "--https", "--no-open", "--no-install"],
+        &[],
+        &["Install now?"],
+        b"n\r",
+    );
+
+    assert!(visible, "certificate consent never appeared:\n{transcript}");
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(1),
+        "{transcript}"
+    );
+    assert!(
+        transcript.contains("trust-store install declined"),
+        "{transcript}"
+    );
+    assert!(
+        !transcript.contains("Certificate error") && !transcript.contains("lpm cert status"),
+        "a declined prompt must not read as a certificate failure:\n{transcript}"
+    );
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn declining_dev_certificate_consent_under_json_leaves_only_the_error_envelope_on_stdout() {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"consent-decline-json","version":"1.0.0","scripts":{"dev":"node server.js"}}"#,
+    )
+    .unwrap();
+    let stdout_file = home.path().join("stdout.json");
+
+    let (visible, status, transcript) = run_in_tty(TtyRun {
+        project: project.path(),
+        home: home.path(),
+        registry: None,
+        args: &["--json", "dev", "--https", "--no-open", "--no-install"],
+        envs: &[],
+        prompts: &["Fingerprint:", "Install now?"],
+        reply: b"n\r",
+        stdout_file: Some(&stdout_file),
+    });
+
+    assert!(
+        visible,
+        "certificate consent never appeared on the terminal:\n{transcript}"
+    );
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(1),
+        "{transcript}"
+    );
+    let stdout = std::fs::read_to_string(&stdout_file).unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|error| {
+        panic!("stdout must hold one JSON document ({error}):\n{stdout}\nterminal:\n{transcript}")
+    });
+    assert_eq!(
+        envelope["error_code"], "confirmation_declined",
+        "{envelope}"
+    );
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
 fn hosts_clean_json_needs_yes_even_with_a_terminal() {
     let project = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
@@ -75,6 +154,46 @@ fn run_dev_tty(
     prompts: &[&str],
     reply: &[u8],
 ) -> (bool, Option<std::process::ExitStatus>, String) {
+    run_in_tty(TtyRun {
+        project,
+        home,
+        registry,
+        args,
+        envs,
+        prompts,
+        reply,
+        stdout_file: None,
+    })
+}
+
+/// One `lpm` run inside a pseudo-terminal that answers `reply` once every
+/// prompt in `prompts` is on screen.
+#[cfg(all(unix, debug_assertions))]
+struct TtyRun<'a> {
+    project: &'a std::path::Path,
+    home: &'a std::path::Path,
+    registry: Option<&'a str>,
+    args: &'a [&'a str],
+    envs: &'a [(&'a str, &'a std::path::Path)],
+    prompts: &'a [&'a str],
+    reply: &'a [u8],
+    /// Where stdout goes instead of the terminal, so it can be read apart
+    /// from the prompt that stays on the terminal.
+    stdout_file: Option<&'a std::path::Path>,
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_in_tty(run: TtyRun<'_>) -> (bool, Option<std::process::ExitStatus>, String) {
+    let TtyRun {
+        project,
+        home,
+        registry,
+        args,
+        envs,
+        prompts,
+        reply,
+        stdout_file,
+    } = run;
     use std::fs::File;
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -123,7 +242,10 @@ fn run_dev_tty(
         .env("LPM_CERT_AUDIT_DIR", home.join("cert-audit"))
         .envs(envs.iter().copied())
         .stdin(Stdio::from(slave.try_clone().unwrap()))
-        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(match stdout_file {
+            Some(path) => Stdio::from(File::create(path).unwrap()),
+            None => Stdio::from(slave.try_clone().unwrap()),
+        })
         .stderr(Stdio::from(slave));
     // SAFETY: only async-signal-safe terminal/session syscalls run after fork.
     unsafe {
@@ -141,20 +263,21 @@ fn run_dev_tty(
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut transcript = Vec::new();
     let mut buffer = [0u8; 4096];
-    let visible = loop {
-        loop {
-            match master.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => transcript.extend_from_slice(&buffer[..count]),
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        || error.raw_os_error() == Some(libc::EIO) =>
-                {
-                    break;
-                }
-                Err(error) => panic!("read consent transcript: {error}"),
+    let drain = |master: &mut File, transcript: &mut Vec<u8>, buffer: &mut [u8]| loop {
+        match master.read(buffer) {
+            Ok(0) => break,
+            Ok(count) => transcript.extend_from_slice(&buffer[..count]),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.raw_os_error() == Some(libc::EIO) =>
+            {
+                break;
             }
+            Err(error) => panic!("read consent transcript: {error}"),
         }
+    };
+    let visible = loop {
+        drain(&mut master, &mut transcript, &mut buffer);
         let text = String::from_utf8_lossy(&transcript);
         if prompts.iter().all(|prompt| text.contains(prompt)) {
             break true;
@@ -167,6 +290,7 @@ fn run_dev_tty(
     let _ = master.write_all(reply);
     let deadline = Instant::now() + Duration::from_secs(3);
     while child.try_wait().unwrap().is_none() {
+        drain(&mut master, &mut transcript, &mut buffer);
         if Instant::now() >= deadline {
             if let Ok(pid) = std::fs::read_to_string(project.join("hook.pid"))
                 && let Ok(pid) = pid.parse::<i32>()
@@ -184,6 +308,7 @@ fn run_dev_tty(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    drain(&mut master, &mut transcript, &mut buffer);
     drop(master);
     // A loaded runner can take seconds to wind `lpm` down once the terminal
     // hangs up; a passing run returns as soon as it exits.

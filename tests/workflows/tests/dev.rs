@@ -874,6 +874,182 @@ server.listen(port, '127.0.0.1', () => {
     );
 }
 
+/// Runs a `lpm --json dev` command that must fail and returns its exit
+/// status with the one JSON error envelope its stdout must hold.
+fn dev_json_failure(command: &mut assert_cmd::Command) -> (Option<i32>, serde_json::Value) {
+    let output = command.output().expect("run lpm --json dev");
+    let envelope = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "stdout must hold one JSON envelope ({error}); stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.code(), envelope)
+}
+
+#[test]
+fn dev_json_reports_the_task_error_code_for_two_primary_services() {
+    let project = TempProject::empty(r#"{"name":"dev-two-primaries","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{"services":{
+            "web":{"command":"node web.js","primary":true},
+            "api":{"command":"node api.js","primary":true}
+        }}"#,
+    );
+
+    let (status, envelope) = dev_json_failure(lpm(&project).args([
+        "--json",
+        "dev",
+        "--no-install",
+        "--no-open",
+        "--no-dashboard",
+    ]));
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "task", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("multiple services are marked `primary`"),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn dev_json_reports_not_found_for_an_unknown_service_filter() {
+    let project = TempProject::empty(r#"{"name":"dev-unknown-service","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{"services":{
+            "web":{"command":"node web.js"},
+            "api":{"command":"node api.js"}
+        }}"#,
+    );
+
+    let (status, envelope) = dev_json_failure(lpm(&project).args([
+        "--json",
+        "dev",
+        "--no-install",
+        "--no-open",
+        "--no-dashboard",
+        "worker",
+    ]));
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("service 'worker' not found. Available: api, web"),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn dev_json_auto_install_against_an_unreachable_registry_keeps_the_install_error_code() {
+    let project = TempProject::empty(
+        r#"{"name":"dev-auto-install-offline","version":"1.0.0","scripts":{"dev":"node index.js"},"dependencies":{"dev-fixture-dep":"1.0.0"}}"#,
+    );
+    project.write_file("index.js", "console.log('must not start');\n");
+
+    let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+        .args(["--json", "dev", "--no-open", "--no-dashboard"])
+        .output()
+        .expect("run lpm --json dev against an unreachable registry");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "stdout must hold one JSON envelope ({error}); stdout:\n{}\nstderr:\n{stderr}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+    assert_eq!(output.status.code(), Some(1), "{envelope}\n{stderr}");
+    assert_eq!(envelope["error_code"], "resolution_failed", "{envelope}");
+    assert_eq!(envelope["error"]["kind"], "fetch_failed", "{envelope}");
+    assert!(
+        stderr.contains("auto-install failed; use --no-install to skip dependency installation"),
+        "a structured install error can't carry the step, so it is warned:\n{stderr}"
+    );
+    assert!(!project.file_exists("node_modules/dev-fixture-dep"));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn dev_json_reports_the_dev_error_code_when_the_https_frontend_port_is_taken() {
+    let (occupied, internal) = adjacent_fixture_ports();
+    let frontend_port = occupied
+        .local_addr()
+        .expect("read occupied HTTPS frontend port")
+        .port();
+    let project = TempProject::empty(
+        r#"{"name":"dev-frontend-code","version":"1.0.0","scripts":{"dev":"node server.js"}}"#,
+    );
+    project.write_file(
+        "server.js",
+        r#"
+const http = require('http');
+const port = Number(process.env.PORT);
+const server = http.createServer((_request, response) => response.end('ok'));
+server.listen(port, '127.0.0.1', () => {
+  console.log(`Local: http://localhost:${port}/`);
+  setTimeout(() => server.close(), 8000);
+});
+"#,
+    );
+
+    drop(internal);
+    let output = lpm(&project)
+        .env(
+            "LPM_CERT_TEST_TRUST_STORE_DIR",
+            project.home().join(".lpm").join("test-trust-store"),
+        )
+        .env(
+            "LPM_CERT_AUDIT_DIR",
+            project.home().join(".lpm").join("audit"),
+        )
+        .args([
+            "--json",
+            "dev",
+            "--no-install",
+            "--no-open",
+            "--no-dashboard",
+            "--https",
+            "--yes",
+            "--port",
+            &frontend_port.to_string(),
+        ])
+        .output()
+        .expect("run lpm dev with an occupied HTTPS frontend port");
+    drop(occupied);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let envelope_start = stdout.rfind("\n{\n").map_or(0, |index| index + 1);
+    let envelope: serde_json::Value = serde_json::from_str(&stdout[envelope_start..])
+        .unwrap_or_else(|error| {
+            panic!("stdout must end with a JSON error envelope ({error}):\n{stdout}")
+        });
+    assert_eq!(envelope["error_code"], "dev", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("bind LPM HTTPS frontend"),
+        "{envelope}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn dev_sigterm_stops_single_service_child_and_listener() {

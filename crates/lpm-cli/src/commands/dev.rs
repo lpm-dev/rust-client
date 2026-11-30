@@ -167,15 +167,15 @@ impl ProxyRoutePublisher {
         drop(self.command_tx);
         let release_result = if send_result.is_ok() {
             response.await.map_err(|_| {
-                LpmError::Script("local proxy route publisher stopped during release".into())
+                LpmError::Internal("local proxy route publisher stopped during release".into())
             })?
         } else {
-            Err(LpmError::Script(
+            Err(LpmError::Internal(
                 "local proxy route publisher stopped before release".into(),
             ))
         };
         self.worker.await.map_err(|error| {
-            LpmError::Script(format!("local proxy route publisher task failed: {error}"))
+            LpmError::Internal(format!("local proxy route publisher task failed: {error}"))
         })?;
         release_result
     }
@@ -209,10 +209,10 @@ impl PreparedProxyRoutePlan {
                 reply,
             })
             .map_err(|_| {
-                LpmError::Script("local proxy route publisher stopped before finalization".into())
+                LpmError::Internal("local proxy route publisher stopped before finalization".into())
             })?;
         let result = response.await.map_err(|_| {
-            LpmError::Script("local proxy route publisher stopped during finalization".into())
+            LpmError::Internal("local proxy route publisher stopped during finalization".into())
         })?;
         self.finalized = true;
         result?;
@@ -231,10 +231,10 @@ impl PreparedProxyRoutePlan {
                 reply: Some(reply),
             })
             .map_err(|_| {
-                LpmError::Script("local proxy route publisher stopped before rollback".into())
+                LpmError::Internal("local proxy route publisher stopped before rollback".into())
             })?;
         let result = response.await.map_err(|_| {
-            LpmError::Script("local proxy route publisher stopped during rollback".into())
+            LpmError::Internal("local proxy route publisher stopped during rollback".into())
         })?;
         if result.is_ok() {
             self.finalized = true;
@@ -265,10 +265,10 @@ impl PublishedProxyRoutePlan {
                 reply: Some(reply),
             })
             .map_err(|_| {
-                LpmError::Script("local proxy route publisher stopped before restoration".into())
+                LpmError::Internal("local proxy route publisher stopped before restoration".into())
             })?;
         let result = response.await.map_err(|_| {
-            LpmError::Script("local proxy route publisher stopped during restoration".into())
+            LpmError::Internal("local proxy route publisher stopped during restoration".into())
         })?;
         if result.is_ok() {
             self.finalized = true;
@@ -326,11 +326,11 @@ async fn run_proxy_route_publisher(
                 reply,
             } => {
                 if let Some(error) = failed_closed.as_ref() {
-                    let _ = reply.send(Err(LpmError::Script(error.clone())));
+                    let _ = reply.send(Err(LpmError::Proxy(error.clone())));
                     continue;
                 }
                 if pending.is_some() || committed.is_some() {
-                    let _ = reply.send(Err(LpmError::Script(
+                    let _ = reply.send(Err(LpmError::Internal(
                         "local proxy route publication is already pending acceptance".into(),
                     )));
                     continue;
@@ -430,7 +430,7 @@ async fn run_proxy_route_publisher(
                 reply,
             } => {
                 let result = if let Some(error) = failed_closed.as_ref() {
-                    Err(LpmError::Script(error.clone()))
+                    Err(LpmError::Proxy(error.clone()))
                 } else {
                     rollback_proxy_publication(
                         &mut runtime,
@@ -448,7 +448,7 @@ async fn run_proxy_route_publisher(
             }
             ProxyPublisherCommand::Release { reply } => {
                 let result = runtime.lease.release().await.map(|_| ()).map_err(|error| {
-                    LpmError::Script(format!("local proxy route release failed: {error}"))
+                    LpmError::Proxy(format!("local proxy route release failed: {error}"))
                 });
                 let _ = reply.send(result);
                 return;
@@ -472,12 +472,12 @@ async fn rollback_proxy_publication(
     publication_id: u64,
 ) -> Result<(), LpmError> {
     let candidate = pending.as_ref().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Internal(format!(
             "local proxy route publication {publication_id} is not pending"
         ))
     })?;
     if candidate.publication_id != publication_id {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Internal(format!(
             "local proxy route publication {publication_id} cannot roll back pending publication {}",
             candidate.publication_id,
         )));
@@ -504,15 +504,15 @@ async fn commit_proxy_publication(
     publication_id: u64,
 ) -> Result<CommittedProxyPublication, LpmError> {
     if let Some(error) = failed_closed.as_ref() {
-        return Err(LpmError::Script(error.clone()));
+        return Err(LpmError::Proxy(error.clone()));
     }
     let candidate = pending.as_ref().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Internal(format!(
             "local proxy route publication {publication_id} is not pending"
         ))
     })?;
     if candidate.publication_id != publication_id {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Internal(format!(
             "local proxy route publication {publication_id} cannot commit pending publication {}",
             candidate.publication_id,
         )));
@@ -550,8 +550,10 @@ async fn commit_proxy_publication(
                             &rollback_error,
                         );
                     }
-                    Err(LpmError::Script(format!(
-                        "{commit_error}; discarding the staged proxy routes also failed: {rollback_error}"
+                    Err(LpmError::Proxy(format!(
+                        "{}; discarding the staged proxy routes also failed: {}",
+                        error_detail(&commit_error),
+                        error_detail(&rollback_error)
                     )))
                 }
             }
@@ -564,12 +566,12 @@ fn accept_proxy_publication(
     publication_id: u64,
 ) -> Result<(), LpmError> {
     let publication = committed.as_ref().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Internal(format!(
             "local proxy route publication {publication_id} is not awaiting acceptance"
         ))
     })?;
     if publication.publication_id != publication_id {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Internal(format!(
             "local proxy route publication {publication_id} cannot accept publication {}",
             publication.publication_id,
         )));
@@ -584,12 +586,12 @@ async fn restore_proxy_publication(
     publication_id: u64,
 ) -> Result<(), LpmError> {
     let publication = committed.as_ref().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Internal(format!(
             "local proxy route publication {publication_id} is not awaiting restoration"
         ))
     })?;
     if publication.publication_id != publication_id {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Internal(format!(
             "local proxy route publication {publication_id} cannot restore publication {}",
             publication.publication_id,
         )));
@@ -622,7 +624,8 @@ fn fail_proxy_publisher_closed(
     runtime.routes.clear();
     runtime.bridges.clear();
     *failed_closed = Some(format!(
-        "local proxy route publisher failed closed after an ambiguous control operation: {error}"
+        "local proxy route publisher failed closed after an ambiguous control operation: {}",
+        error_detail(error)
     ));
 }
 
@@ -646,13 +649,13 @@ fn publish_initial_runtime(
     before_visible_commit()?;
     let mut frontends = frontend_slot
         .lock()
-        .map_err(|_| LpmError::Script("dev frontend state is poisoned".into()))?;
+        .map_err(|_| LpmError::Internal("dev frontend state is poisoned".into()))?;
     let mut session = dev_session_slot
         .lock()
-        .map_err(|_| LpmError::Script("dev session state is poisoned".into()))?;
+        .map_err(|_| LpmError::Internal("dev session state is poisoned".into()))?;
     let mut published_endpoints = service_endpoint_slot
         .lock()
-        .map_err(|_| LpmError::Script("service endpoint state is poisoned".into()))?;
+        .map_err(|_| LpmError::Internal("service endpoint state is poisoned".into()))?;
     let mut tunnel_target = tunnel_live_target
         .map(|target| {
             target
@@ -749,9 +752,9 @@ fn rollback_inspector_session_after(
     };
     match publication.rollback() {
         Ok(()) => error,
-        Err(rollback_error) => error_also(
+        Err(rollback_error) => with_cleanup_note(
             error,
-            &format!("restoring the inspector session also failed: {rollback_error}"),
+            format!("restoring the inspector session also failed: {rollback_error}"),
         ),
     }
 }
@@ -760,23 +763,28 @@ fn rollback_inspector_session_after(
 fn error_detail(error: &LpmError) -> String {
     match error {
         LpmError::Io(error) => error.to_string(),
-        LpmError::Tunnel(message) => message.clone(),
+        LpmError::Tunnel(message)
+        | LpmError::Proxy(message)
+        | LpmError::Script(message)
+        | LpmError::Dev(message)
+        | LpmError::Task(message)
+        | LpmError::Hosts(message) => message.clone(),
         other => other.to_string(),
     }
 }
 
-/// `first` with `also` added to its message. A disk error stays one when a
-/// tunnel cleanup fails after it, and a tunnel error stays a tunnel's; any
-/// other is reported as the tunnel's, as it was raised running one.
-fn error_also(first: LpmError, also: &str) -> LpmError {
-    match first {
-        LpmError::Io(error) => LpmError::Io(std::io::Error::new(
-            error.kind(),
-            format!("{error}; {also}"),
-        )),
-        LpmError::Tunnel(message) => LpmError::Tunnel(format!("{message}; {also}")),
-        other => LpmError::Tunnel(format!("{other}; {also}")),
+/// `error` with `note`, such as a cleanup that failed after it, joined to
+/// its message under the error's own code. An error that can't carry text,
+/// such as a cancelled prompt's exit status, comes back unchanged and the
+/// note is warned instead, unless the dashboard draws the terminal.
+fn with_cleanup_note(error: LpmError, note: impl std::fmt::Display) -> LpmError {
+    let (error, unreported) = error.with_note(note);
+    if let Some(note) = unreported
+        && !lpm_runner::orchestrator::dashboard_owns_terminal()
+    {
+        dev_ui::warn(&note);
     }
+    error
 }
 
 fn rollback_published_proxy_after(
@@ -789,9 +797,10 @@ fn rollback_published_proxy_after(
     };
     match runtime_handle.block_on(published_proxy.rollback()) {
         Ok(()) => error,
-        Err(rollback_error) => LpmError::Script(format!(
-            "{error}; restoring local proxy routes also failed: {rollback_error}"
-        )),
+        Err(rollback_error) => with_cleanup_note(
+            error,
+            format!("restoring local proxy routes also failed: {rollback_error}"),
+        ),
     }
 }
 
@@ -805,9 +814,10 @@ fn rollback_prepared_proxy_after(
     };
     match runtime_handle.block_on(prepared_proxy.rollback()) {
         Ok(()) => error,
-        Err(rollback_error) => LpmError::Script(format!(
-            "{error}; restoring local proxy routes also failed: {rollback_error}"
-        )),
+        Err(rollback_error) => with_cleanup_note(
+            error,
+            format!("restoring local proxy routes also failed: {rollback_error}"),
+        ),
     }
 }
 
@@ -838,7 +848,7 @@ fn publish_primary_endpoint(
         Err(_) => {
             return Err(rollback_prepared_proxy_after(
                 runtime_handle,
-                LpmError::Script("dev frontend state is poisoned".to_string()),
+                LpmError::Internal("dev frontend state is poisoned".to_string()),
                 prepared_proxy_plan,
             ));
         }
@@ -848,7 +858,7 @@ fn publish_primary_endpoint(
         None => {
             return Err(rollback_prepared_proxy_after(
                 runtime_handle,
-                LpmError::Script("dev frontend state is not initialized".to_string()),
+                LpmError::Internal("dev frontend state is not initialized".to_string()),
                 prepared_proxy_plan,
             ));
         }
@@ -858,7 +868,7 @@ fn publish_primary_endpoint(
         Err(_) => {
             return Err(rollback_prepared_proxy_after(
                 runtime_handle,
-                LpmError::Script("dev session state is poisoned".to_string()),
+                LpmError::Internal("dev session state is poisoned".to_string()),
                 prepared_proxy_plan,
             ));
         }
@@ -868,7 +878,7 @@ fn publish_primary_endpoint(
         Err(_) => {
             return Err(rollback_prepared_proxy_after(
                 runtime_handle,
-                LpmError::Script("service endpoint state is poisoned".to_string()),
+                LpmError::Internal("service endpoint state is poisoned".to_string()),
                 prepared_proxy_plan,
             ));
         }
@@ -902,9 +912,10 @@ fn publish_primary_endpoint(
                 let restore_error = frontends.update_child_target(previous_target).err();
                 return match restore_error {
                     None => Err(error),
-                    Some(restore_error) => Err(LpmError::Script(format!(
-                        "{error}; restoring the local frontend also failed: {restore_error}"
-                    ))),
+                    Some(restore_error) => Err(with_cleanup_note(
+                        error,
+                        format!("restoring the local frontend also failed: {restore_error}"),
+                    )),
                 };
             }
         },
@@ -921,10 +932,13 @@ fn publish_primary_endpoint(
             let error = if rollback_errors.is_empty() {
                 error
             } else {
-                LpmError::Script(format!(
-                    "{error}; endpoint publication rollback also failed: {}",
-                    rollback_errors.join("; ")
-                ))
+                with_cleanup_note(
+                    error,
+                    format!(
+                        "endpoint publication rollback also failed: {}",
+                        rollback_errors.join("; ")
+                    ),
+                )
             };
             return Err(rollback_published_proxy_after(
                 runtime_handle,
@@ -1045,7 +1059,7 @@ async fn prepare_service_runtime_hints(
     let mut hints_by_directory = HashMap::with_capacity(services.len());
     let mut node_versions = crate::engine_check::path_node_versions();
     let project_root = project_dir.canonicalize().map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Dev(format!(
             "resolve dev project directory {}: {error}",
             project_dir.display()
         ))
@@ -1060,7 +1074,7 @@ async fn prepare_service_runtime_hints(
             .as_deref()
             .map(|cwd| lpm_runner::orchestrator::safe_resolve_cwd(project_dir, cwd))
             .transpose()
-            .map_err(|error| LpmError::Script(format!("service '{name}': {error}")))?
+            .map_err(|error| LpmError::Task(format!("service '{name}': {}", error_detail(&error))))?
             .unwrap_or_else(|| project_root.clone());
         let hint = if let Some(hint) = hints_by_directory.get(&service_dir) {
             hint.clone()
@@ -1115,7 +1129,7 @@ impl DevFrontends {
             handle
                 .validate_upstream_update(child_target)
                 .map_err(|error| {
-                    LpmError::Script(format!("update LPM dev frontend upstream: {error}"))
+                    LpmError::Dev(format!("update LPM dev frontend upstream: {error}"))
                 })?;
         }
         Ok(())
@@ -1125,7 +1139,7 @@ impl DevFrontends {
         self.validate_child_target(&child_target)?;
         if let Some(upstream) = &self.upstream {
             upstream.update(child_target.clone()).map_err(|error| {
-                LpmError::Script(format!("update LPM dev frontend upstream: {error}"))
+                LpmError::Dev(format!("update LPM dev frontend upstream: {error}"))
             })?;
         }
         if self.handles.is_empty() {
@@ -1159,36 +1173,36 @@ fn build_consent(yes: bool) -> lpm_cert::TrustStoreConsent<'static> {
                 help: "Run `lpm cert trust` first, or run it again with `--yes`. It asks only in an interactive terminal.",
             });
         }
-        println!();
-        println!(
+        eprintln!();
+        eprintln!(
             "  {}",
             "LPM needs to install a local Certificate Authority into your".bold()
         );
-        println!(
+        eprintln!(
             "  {}",
             "system trust store to serve trusted HTTPS for development.".bold()
         );
-        println!();
+        eprintln!();
         print_cert_prompt_field("Subject:", "LPM Local Development CA");
         print_cert_prompt_field("Fingerprint:", &req.fingerprint);
         print_cert_prompt_field("Expires:", &req.expires);
         print_cert_prompt_field("Permitted:", &req.permitted_names.join(", "));
         if !req.name_constraints_enabled {
-            println!(
+            eprintln!(
                 "    {}",
                 "Note: this CA may sign any name; `lpm cert rotate --name-constraints` limits it to local ones"
                     .dimmed()
             );
         }
-        println!();
-        println!("  You can remove it at any time with `lpm cert uninstall`.");
-        println!();
+        eprintln!();
+        eprintln!("  You can remove it at any time with `lpm cert uninstall`.");
+        eprintln!();
         let answer = cliclack::confirm("Install now?")
             .initial_value(false)
             .interact()
             .map_err(crate::prompt::prompt_err)?;
         if !answer {
-            return Err(LpmError::Cert(
+            return Err(LpmError::ConfirmationDeclined(
                 "trust-store install declined; aborting `lpm dev --https`. Run `lpm cert trust` when you're ready, or pass `--yes` to skip the prompt.".into(),
             ));
         }
@@ -1197,11 +1211,31 @@ fn build_consent(yes: bool) -> lpm_cert::TrustStoreConsent<'static> {
 }
 
 fn print_cert_prompt_field(label: &'static str, value: &str) {
-    println!("{}", format_cert_prompt_field(label, value));
+    eprintln!("{}", format_cert_prompt_field(label, value));
 }
 
 fn format_cert_prompt_field(label: &'static str, value: &str) -> install_ui::TerminalLine {
     crate::install_ui::terminal_line!("    {} {}", install_ui::dim(&format!("{label:<12}")), value,)
+}
+
+/// Runs the `.env` and HTTPS setups to the end and races the runtime
+/// download against them. A failed or cancelled setup drops the download,
+/// but only once the other setup has finished too: a blocking setup left
+/// running as the process exits could stop halfway through a trust-store
+/// install, or with its consent prompt holding the terminal in raw mode.
+async fn join_startup_setup<Env, Https, Runtime>(
+    env_setup: impl std::future::Future<Output = Result<Env, LpmError>>,
+    https_setup: impl std::future::Future<Output = Result<Https, LpmError>>,
+    runtime_download: impl std::future::Future<Output = Runtime>,
+) -> Result<(Env, Https, Runtime), LpmError> {
+    let ((env, https), runtime) = tokio::try_join!(
+        async {
+            let (env, https) = tokio::join!(env_setup, https_setup);
+            Ok::<_, LpmError>((env?, https?))
+        },
+        async { Ok(runtime_download.await) },
+    )?;
+    Ok((env, https, runtime))
 }
 
 /// Run the `lpm dev` command with zero-config detection.
@@ -1270,7 +1304,7 @@ pub async fn run(
     let lpm_config = if let Some(cfg) = pre_parsed_config {
         Some(cfg)
     } else {
-        lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?
+        lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?
     };
     let lpm_config = lpm_config
         .map(|mut config| {
@@ -1279,15 +1313,15 @@ pub async fn run(
             }
             let configured_primary =
                 lpm_runner::service_graph::primary_service_name(&config.services)
-                    .map_err(LpmError::Script)?
+                    .map_err(LpmError::Task)?
                     .map(str::to_string);
             let active_services = lpm_runner::service_graph::select_active_services_ref(
                 &config.services,
                 extra_args,
             )
-            .map_err(LpmError::Script)?;
+            .map_err(LpmError::NotFound)?;
             let active_primary = lpm_runner::service_graph::primary_service_name(&active_services)
-                .map_err(LpmError::Script)?
+                .map_err(LpmError::Internal)?
                 .map(str::to_string);
             let primary_endpoint_requested = port.is_some()
                 || https
@@ -1300,12 +1334,12 @@ pub async fn run(
                     .is_some();
             if primary_endpoint_requested && active_primary != configured_primary {
                 let configured_primary = configured_primary.as_deref().unwrap_or("<none>");
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Task(format!(
                     "filtered services exclude the configured primary service `{configured_primary}`; include it when using a primary port, HTTPS, network access, a tunnel, or a proxy host"
                 )));
             }
             if primary_endpoint_requested && active_primary.is_none() {
-                return Err(LpmError::Script(
+                return Err(LpmError::Task(
                     "multi-service dev features require exactly one active service marked `primary`"
                         .to_string(),
                 ));
@@ -1360,7 +1394,7 @@ pub async fn run(
         .as_ref()
         .map(|config| lpm_runner::lpm_json::validated_cert_extra_permitted_dns(config))
         .transpose()
-        .map_err(LpmError::Script)?
+        .map_err(LpmError::Task)?
         .map(|entries| lpm_cert::name_constraints::dns_subtrees_from_entries(&entries))
         .unwrap_or_default();
     let mut startup_proxy_lines = lpm_config
@@ -1369,7 +1403,7 @@ pub async fn run(
         .unwrap_or_default();
     let proxy_port = if !local_domain_hostnames.is_empty() {
         let config = lpm_config.as_ref().ok_or_else(|| {
-            LpmError::Script("local domains require an lpm.json configuration".to_string())
+            LpmError::Internal("local domains require an lpm.json configuration".to_string())
         })?;
         Some(ensure_local_proxy_running(project_dir, config).await?)
     } else {
@@ -1420,12 +1454,12 @@ pub async fn run(
         .map(lpm_runtime::detect::DetectedRuntimeVersion::source_label);
     let dev_entrypoint_compatibility_bins = dev_entrypoint_compatibility_bins(project_dir);
 
-    let (env_result, https_result, runtime_hint) = tokio::join!(
+    let (env_status, https_setup, runtime_hint) = join_startup_setup(
         async {
             let dir = env_dir.clone();
             tokio::task::spawn_blocking(move || auto_copy_env_example(&dir))
                 .await
-                .map_err(|error| LpmError::Script(format!(".env setup task panicked: {error}")))?
+                .map_err(|error| LpmError::Internal(format!(".env setup task panicked: {error}")))?
         },
         async {
             if https || !local_domain_hostnames_for_cert.is_empty() {
@@ -1473,7 +1507,7 @@ pub async fn run(
                     )
                 })
                 .await
-                .map_err(|e| LpmError::Script(format!("HTTPS setup panicked: {e}")))?;
+                .map_err(|e| LpmError::Internal(format!("HTTPS setup panicked: {e}")))?;
                 Ok::<_, LpmError>(Some(DevCertSetup {
                     setup: setup?,
                     inject_env,
@@ -1482,11 +1516,12 @@ pub async fn run(
                 Ok::<_, LpmError>(None)
             }
         },
-        async { super::run::ensure_detected_runtimes(detected_runtimes).await },
-    );
+        super::run::ensure_detected_runtimes(detected_runtimes),
+    )
+    .await?;
 
-    startup.env_status = env_result?;
-    let https_setup: Option<DevCertSetup> = https_result?;
+    startup.env_status = env_status;
+    let https_setup: Option<DevCertSetup> = https_setup;
     let script_path =
         lpm_runner::bin_path::build_path_with_bins_pre_resolved(project_dir, &runtime_hint)?;
     let effective_node = crate::engine_check::path_node_versions()
@@ -1815,7 +1850,7 @@ pub async fn run(
     if has_services {
         let preparation = async {
             let config = lpm_config.as_ref().ok_or_else(|| {
-                LpmError::Script(
+                LpmError::Internal(
                     "multi-service configuration disappeared before startup".to_string(),
                 )
             })?;
@@ -1974,7 +2009,7 @@ pub async fn run(
                             &proxy_config,
                             &final_targets,
                         )
-                        .map_err(LpmError::Script)?;
+                        .map_err(LpmError::Dev)?;
                         let routes = plan.routes;
                         let prepared = runtime_handle.block_on(prepare_initial_proxy_route_plan(
                             &project_dir,
@@ -1993,7 +2028,7 @@ pub async fn run(
                         *service_endpoint_slot
                             .lock()
                             .map_err(|_| {
-                                LpmError::Script("service endpoint state is poisoned".into())
+                                LpmError::Internal("service endpoint state is poisoned".into())
                             })? = endpoints;
                         if let Some(routes) = registered_proxy_routes.as_deref() {
                             print_registered_proxy_routes(routes);
@@ -2001,7 +2036,7 @@ pub async fn run(
                         return Ok(());
                     };
                     let endpoint = endpoints.get(&primary_service).cloned().ok_or_else(|| {
-                        LpmError::Script(format!(
+                        LpmError::Dev(format!(
                             "primary service `{primary_service}` did not open its assigned local endpoint"
                         ))
                     })?;
@@ -2108,9 +2143,12 @@ pub async fn run(
                             && let Err(cleanup_error) =
                                 runtime_handle.block_on(release_proxy_lease(&proxy_lease))
                         {
-                            return Err(LpmError::Script(format!(
-                                "{error}; local proxy route cleanup also failed: {cleanup_error}"
-                            )));
+                            return Err(with_cleanup_note(
+                                error,
+                                format!(
+                                    "local proxy route cleanup also failed: {cleanup_error}"
+                                ),
+                            ));
                         }
                         return Err(error);
                     }
@@ -2132,13 +2170,13 @@ pub async fn run(
             let tunnel_live_target = multi_tunnel_live_target.clone();
             Box::new(move |endpoint: lpm_runner::dev_endpoint::DevEndpoint| {
                 let service = endpoint.service.clone().ok_or_else(|| {
-                    LpmError::Script(
+                    LpmError::Internal(
                         "restarted service endpoint is missing its service name".to_string(),
                     )
                 })?;
                 let final_targets = {
                     let endpoints = service_endpoint_slot.lock().map_err(|_| {
-                        LpmError::Script("service endpoint state is poisoned".to_string())
+                        LpmError::Internal("service endpoint state is poisoned".to_string())
                     })?;
                     let mut candidate = endpoints.clone();
                     candidate.insert(service.clone(), endpoint.clone());
@@ -2153,11 +2191,11 @@ pub async fn run(
                     frontend_slot
                         .lock()
                         .map_err(|_| {
-                            LpmError::Script("dev frontend state is poisoned".to_string())
+                            LpmError::Internal("dev frontend state is poisoned".to_string())
                         })?
                         .as_ref()
                         .ok_or_else(|| {
-                            LpmError::Script("dev frontend state is not initialized".to_string())
+                            LpmError::Internal("dev frontend state is not initialized".to_string())
                         })?
                         .validate_child_target(&endpoint.target)?;
                 }
@@ -2179,7 +2217,7 @@ pub async fn run(
                         &proxy_config,
                         &final_targets,
                     )
-                    .map_err(LpmError::Script)?;
+                    .map_err(LpmError::Dev)?;
                     Some(runtime_handle.block_on(prepare_proxy_route_plan(
                         &project_dir,
                         plan.routes,
@@ -2191,7 +2229,7 @@ pub async fn run(
 
                 if !primary_changed {
                     let mut published_endpoints = service_endpoint_slot.lock().map_err(|_| {
-                        LpmError::Script("service endpoint state is poisoned".to_string())
+                        LpmError::Internal("service endpoint state is poisoned".to_string())
                     })?;
                     if let Some(proxy_plan) = prepared_proxy_plan {
                         runtime_handle.block_on(proxy_plan.finalize())?;
@@ -2201,7 +2239,7 @@ pub async fn run(
                 }
 
                 let prepared_session = prepared_session.ok_or_else(|| {
-                    LpmError::Script("primary endpoint publication is missing its session".into())
+                    LpmError::Internal("primary endpoint publication is missing its session".into())
                 })?;
 
                 publish_primary_endpoint(
@@ -2249,7 +2287,7 @@ pub async fn run(
             // The dashboard sends service intents directly to the bounded
             // orchestrator controller and stays in the TUI until shutdown.
             let command_controller = orchestrator_command_controller.ok_or_else(|| {
-                LpmError::Script("dashboard command controller was not initialized".to_string())
+                LpmError::Internal("dashboard command controller was not initialized".to_string())
             })?;
             let project_dir_owned = project_dir.to_path_buf();
             let orchestrator_config = Arc::clone(config);
@@ -2284,7 +2322,7 @@ pub async fn run(
                 )
                 .map(|_| ());
                 drop(dashboard_terminal);
-                result.map_err(|error| LpmError::Script(error.to_string()))
+                result.map_err(LpmError::Io)
             } else {
                 Ok(())
             };
@@ -2292,7 +2330,7 @@ pub async fn run(
                 stop_multi_service_tunnel(tunnel_handle, tunnel_shutdown_boundary.as_ref()).await;
             shutdown_controller.send(lpm_runner::orchestrator::OrchestratorCommand::StopAll);
             let orchestrator_result = orch_handle.join().unwrap_or_else(|_| {
-                Err(LpmError::Script(
+                Err(LpmError::Internal(
                     "service orchestrator panicked".to_string(),
                 ))
             });
@@ -2338,7 +2376,7 @@ pub async fn run(
     // ── Single service: start dev server ────────────────────────────
     let proxy_lease = Arc::new(tokio::sync::Mutex::new(None));
     let dev_command = single_dev_command.ok_or_else(|| {
-        LpmError::Script("single-service dev command was not prepared".to_string())
+        LpmError::Internal("single-service dev command was not prepared".to_string())
     })?;
     let mut script_env = extra_env.clone();
     let explicit_inspector_port = if tunnel && !no_inspect {
@@ -2419,7 +2457,7 @@ pub async fn run(
         endpoint = endpoint_rx => endpoint.ok(),
         script_result = &mut script_handle => {
             let script_result = script_result
-                .map_err(|error| LpmError::Script(format!("dev script task panicked: {error}")))?;
+                .map_err(|error| LpmError::Internal(format!("dev script task panicked: {error}")))?;
             if script_result.is_ok() {
                 print_startup_banner(&startup, project_dir);
             }
@@ -2584,7 +2622,7 @@ pub async fn run(
             tokio::select! {
                 script_join = &mut script_handle => {
                     let script_result = script_join.map_err(|error| {
-                        LpmError::Script(format!("dev script task panicked: {error}"))
+                        LpmError::Internal(format!("dev script task panicked: {error}"))
                     })?;
                     let (tunnel_result, tunnel_task_left) = shutdown_spawned_tunnel(
                         Some(active_tunnel_handle),
@@ -2603,15 +2641,15 @@ pub async fn run(
                     };
                     script_stop_requested.store(true, Ordering::Release);
                     let script_result = script_handle.await.map_err(|error| {
-                        LpmError::Script(format!("dev script task panicked: {error}"))
+                        LpmError::Internal(format!("dev script task panicked: {error}"))
                     })?;
                     (script_result, tunnel_result, TunnelTaskLeft(None))
                 }
             }
         } else {
-            let script_result = script_handle
-                .await
-                .map_err(|error| LpmError::Script(format!("dev script task panicked: {error}")))?;
+            let script_result = script_handle.await.map_err(|error| {
+                LpmError::Internal(format!("dev script task panicked: {error}"))
+            })?;
             (script_result, Ok(()), TunnelTaskLeft(None))
         };
     drop(frontends);
@@ -2637,10 +2675,12 @@ fn preflight_service_directories(
         let Some(cwd) = services[name].cwd.as_deref() else {
             continue;
         };
-        let resolved = lpm_runner::orchestrator::safe_resolve_cwd(project_dir, cwd)
-            .map_err(|error| LpmError::Script(format!("service '{name}': {error}")))?;
+        let resolved =
+            lpm_runner::orchestrator::safe_resolve_cwd(project_dir, cwd).map_err(|error| {
+                LpmError::Task(format!("service '{name}': {}", error_detail(&error)))
+            })?;
         if !resolved.is_dir() {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Task(format!(
                 "service '{name}' cwd '{}' is not an existing directory",
                 resolved.display()
             )));
@@ -2765,7 +2805,7 @@ fn run_dashboard_orchestrator(
     run: impl FnOnce() -> Result<(), LpmError>,
 ) -> Result<(), LpmError> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| {
-        Err(LpmError::Script(
+        Err(LpmError::Internal(
             "service orchestrator panicked while the dashboard was active".to_string(),
         ))
     });
@@ -2818,7 +2858,7 @@ fn dashboard_service_names(
 ) -> Result<Vec<String>, LpmError> {
     lpm_runner::service_graph::topological_sort(services)
         .map(|groups| groups.into_iter().flatten().collect())
-        .map_err(LpmError::Script)
+        .map_err(LpmError::Task)
 }
 
 fn build_dashboard_services(
@@ -2886,7 +2926,7 @@ async fn ensure_local_proxy_running(
                 crate::commands::proxy::ensure_detached_started_for_config(project_dir, config)
                     .await
                     .map_err(|err| {
-                    LpmError::Script(format!(
+                    LpmError::Proxy(format!(
                         "local proxy auto-start failed: {err}. Start it with `{}` before using `host` in lpm.json.",
                         local_proxy_https_start_command()
                     ))
@@ -2897,21 +2937,21 @@ async fn ensure_local_proxy_running(
             start.status
         }
         Err(err) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Proxy(format!(
                 "local proxy status check failed: {err}"
             )));
         }
     };
 
     validate_local_proxy_listener_contract(config, &status).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Proxy(format!(
             "local proxy listener contract does not match lpm.json: {error}. Restart it with `{}` before using `host` in lpm.json.",
             local_proxy_https_start_command()
         ))
     })?;
     status
         .https_port()
-        .ok_or_else(|| LpmError::Script("local proxy did not report a valid HTTPS endpoint".into()))
+        .ok_or_else(|| LpmError::Proxy("local proxy did not report a valid HTTPS endpoint".into()))
 }
 
 fn validate_local_proxy_listener_contract(
@@ -2973,14 +3013,14 @@ fn prepare_local_hosts_file(
     yes: bool,
 ) -> Result<Option<lpm_runner::local_domains::ManagedHostsFile>, LpmError> {
     let Some(plan) = lpm_runner::local_domains::plan_hosts_file_update(project_dir, hostnames)
-        .map_err(|err| LpmError::Script(format!("local hosts file planning failed: {err}")))?
+        .map_err(|err| LpmError::Hosts(format!("local hosts file planning failed: {err}")))?
     else {
         return Ok(None);
     };
 
     confirm_hosts_file_update(&plan, yes)?;
     let lease = crate::commands::hosts::apply_hosts_file_plan_with_permission(&plan).map_err(|err| {
-        LpmError::Script(format!(
+        LpmError::Hosts(format!(
             "local hosts file update failed for {}: {err}. Run `lpm dev` with permission to edit the hosts file (sudo on Unix, Administrator on Windows), or use `.localhost` hosts that do not need a hosts-file entry.",
             plan.path.display()
         ))
@@ -3006,22 +3046,22 @@ fn confirm_hosts_file_update(
         });
     }
 
-    println!();
-    println!(
+    eprintln!();
+    eprintln!(
         "  {}",
         "LPM needs to update your hosts file for local domains.".bold()
     );
-    println!();
+    eprintln!();
     print_cert_prompt_field("Hosts file:", &plan.path.display().to_string());
     print_cert_prompt_field("Backup:", &plan.backup_path.display().to_string());
     print_cert_prompt_field("Hosts:", &plan.hosts.join(", "));
-    println!();
+    eprintln!();
     let answer = cliclack::confirm("Update hosts file now?")
         .initial_value(false)
         .interact()
         .map_err(crate::prompt::prompt_err)?;
     if !answer {
-        return Err(LpmError::Script(
+        return Err(LpmError::ConfirmationDeclined(
             "hosts file update declined; aborting `lpm dev`. Use `.localhost` hosts, or pass `--yes` when you're ready.".into(),
         ));
     }
@@ -3050,7 +3090,7 @@ async fn prepare_initial_proxy_route_plan(
     proxy_lease: ProxyLeaseSlot,
 ) -> Result<PreparedProxyRoutePlan, LpmError> {
     if routes.is_empty() {
-        return Err(LpmError::Script(
+        return Err(LpmError::Internal(
             "cannot initialize a local proxy route lease with no routes".into(),
         ));
     }
@@ -3072,9 +3112,12 @@ async fn prepare_initial_proxy_route_plan(
             let cleanup = release_proxy_lease(&proxy_lease).await;
             match cleanup {
                 Ok(()) => Err(error),
-                Err(cleanup_error) => Err(LpmError::Script(format!(
-                    "{error}; releasing the uninitialized local proxy lease also failed: {cleanup_error}"
-                ))),
+                Err(cleanup_error) => Err(with_cleanup_note(
+                    error,
+                    format!(
+                        "releasing the uninitialized local proxy lease also failed: {cleanup_error}"
+                    ),
+                )),
             }
         }
     }
@@ -3086,7 +3129,7 @@ async fn prepare_proxy_route_plan(
     proxy_lease: ProxyLeaseSlot,
 ) -> Result<PreparedProxyRoutePlan, LpmError> {
     if routes.is_empty() {
-        return Err(LpmError::Script(
+        return Err(LpmError::Internal(
             "cannot replace a local proxy route lease with no routes".into(),
         ));
     }
@@ -3105,7 +3148,7 @@ async fn stage_proxy_route_plan(
         .await
         .as_ref()
         .map(|publisher| publisher.command_tx.clone())
-        .ok_or_else(|| LpmError::Script("local proxy route lease is not initialized".into()))?;
+        .ok_or_else(|| LpmError::Internal("local proxy route lease is not initialized".into()))?;
     let (reply, response) = tokio::sync::oneshot::channel();
     command_tx
         .send(ProxyPublisherCommand::Prepare {
@@ -3113,9 +3156,9 @@ async fn stage_proxy_route_plan(
             bridges,
             reply,
         })
-        .map_err(|_| LpmError::Script("local proxy route publisher stopped".into()))?;
+        .map_err(|_| LpmError::Internal("local proxy route publisher stopped".into()))?;
     let publication_id = response.await.map_err(|_| {
-        LpmError::Script("local proxy route publisher stopped during replacement".into())
+        LpmError::Internal("local proxy route publisher stopped during replacement".into())
     })??;
     Ok(PreparedProxyRoutePlan {
         command_tx,
@@ -3132,7 +3175,7 @@ async fn prepare_proxy_routes(
     let mut bridges = Vec::with_capacity(routes.len());
     for route in routes {
         if route.upstream.scheme != LocalScheme::Http {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Dev(format!(
                 "local-domain proxy host `{}` requires a plain HTTP child, but service {} reported {}; disable framework HTTPS and let the LPM proxy terminate TLS",
                 route.host,
                 route.service.as_deref().unwrap_or("dev"),
@@ -3145,7 +3188,7 @@ async fn prepare_proxy_routes(
             let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
                 .map_err(|error| {
-                    LpmError::Script(format!(
+                    LpmError::Dev(format!(
                         "bind local proxy bridge for `{}`: {error}",
                         route.host
                     ))
@@ -3153,7 +3196,7 @@ async fn prepare_proxy_routes(
             let bridge =
                 lpm_proxy::start_http_frontend_on_listener(listener, route.upstream.clone())
                     .map_err(|error| {
-                        LpmError::Script(format!(
+                        LpmError::Dev(format!(
                             "start local proxy bridge for `{}`: {error}",
                             route.host
                         ))
@@ -3184,7 +3227,7 @@ async fn store_proxy_lease(
 ) -> Result<(), LpmError> {
     let mut guard = proxy_lease.lock().await;
     if guard.is_some() {
-        return Err(LpmError::Script(
+        return Err(LpmError::Internal(
             "local proxy route lease is already initialized".into(),
         ));
     }
@@ -3201,12 +3244,12 @@ async fn register_staged_proxy_routes() -> Result<lpm_proxy::RouteLease, LpmErro
 fn map_proxy_register_error(err: lpm_proxy::ProxyError) -> LpmError {
     match err {
         lpm_proxy::ProxyError::IpcUnavailable(_) | lpm_proxy::ProxyError::IpcUnsupported => {
-            LpmError::Script(format!(
+            LpmError::Proxy(format!(
                 "local proxy is not running. Start it with `{}` before using `host` in lpm.json.",
                 local_proxy_https_start_command()
             ))
         }
-        other => LpmError::Script(format!("local proxy route registration failed: {other}")),
+        other => LpmError::Proxy(format!("local proxy route registration failed: {other}")),
     }
 }
 
@@ -3223,10 +3266,10 @@ async fn release_proxy_lease_after(
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(release_err)) => Err(release_err),
         (Err(primary), Ok(())) => Err(primary),
-        (Err(primary), Err(release_err)) => {
-            dev_ui::warn(&format!("local proxy route cleanup failed: {release_err}"));
-            Err(primary)
-        }
+        (Err(primary), Err(release_err)) => Err(with_cleanup_note(
+            primary,
+            format!("local proxy route cleanup also failed: {release_err}"),
+        )),
     }
 }
 
@@ -3421,7 +3464,7 @@ fn combine_tunnel_cleanup_results(
     match (first, second) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Err(first), Err(second)) => Err(error_also(first, &error_detail(&second))),
+        (Err(first), Err(second)) => Err(with_cleanup_note(first, error_detail(&second))),
     }
 }
 
@@ -3433,16 +3476,13 @@ fn compose_tunnel_runtime_and_cleanup(
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(cleanup_error)) => Err(cleanup_error),
         (Err(primary), Ok(())) => Err(primary),
-        (Err(primary), Err(cleanup_error)) => {
-            dev_ui::warn(&format!("tunnel capture cleanup failed: {cleanup_error}"));
-            Err(error_also(
-                primary,
-                &format!(
-                    "tunnel capture cleanup also failed: {}",
-                    error_detail(&cleanup_error)
-                ),
-            ))
-        }
+        (Err(primary), Err(cleanup_error)) => Err(with_cleanup_note(
+            primary,
+            format!(
+                "tunnel capture cleanup also failed: {}",
+                error_detail(&cleanup_error)
+            ),
+        )),
     }
 }
 
@@ -3454,11 +3494,11 @@ fn release_multi_service_runtime(
     let release_result = (|| {
         let frontends = frontend_slot
             .lock()
-            .map_err(|_| LpmError::Script("dev frontend state is poisoned".to_string()))?
+            .map_err(|_| LpmError::Internal("dev frontend state is poisoned".to_string()))?
             .take();
         let session = dev_session_slot
             .lock()
-            .map_err(|_| LpmError::Script("dev session state is poisoned".to_string()))?
+            .map_err(|_| LpmError::Internal("dev session state is poisoned".to_string()))?
             .take();
         drop(frontends);
         drop(session);
@@ -3468,10 +3508,10 @@ fn release_multi_service_runtime(
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(release_err)) => Err(release_err),
         (Err(primary), Ok(())) => Err(primary),
-        (Err(primary), Err(release_err)) => {
-            dev_ui::warn(&format!("dev runtime cleanup failed: {release_err}"));
-            Err(primary)
-        }
+        (Err(primary), Err(release_err)) => Err(with_cleanup_note(
+            primary,
+            format!("dev runtime cleanup also failed: {release_err}"),
+        )),
     }
 }
 
@@ -3485,8 +3525,7 @@ fn release_hosts_file_after(
         (Ok(()), Err(release_err)) => Err(release_err),
         (Err(primary), Ok(())) => Err(primary),
         (Err(primary), Err(release_err)) => {
-            dev_ui::warn(&format!("local hosts file cleanup failed: {release_err}"));
-            Err(primary)
+            Err(with_cleanup_note(primary, error_detail(&release_err)))
         }
     }
 }
@@ -3496,7 +3535,7 @@ fn release_hosts_file(
 ) -> Result<(), LpmError> {
     if let Some(hosts_file) = hosts_file {
         crate::commands::hosts::release_hosts_file_with_permission(hosts_file)
-            .map_err(|err| LpmError::Script(format!("local hosts file cleanup failed: {err}")))?;
+            .map_err(|err| LpmError::Hosts(format!("local hosts file cleanup failed: {err}")))?;
     }
     Ok(())
 }
@@ -3815,8 +3854,8 @@ async fn auto_install_if_stale(
     let firewall_bypass_report =
         std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default());
     let nested_install_result = {
-        let _stdout_suppressed = crate::output::suppress_stdout(true).map_err(LpmError::Script)?;
-        let _stderr_suppressed = crate::output::suppress_stderr(true).map_err(LpmError::Script)?;
+        let _stdout_suppressed = crate::output::suppress_stdout(true).map_err(LpmError::Dev)?;
+        let _stderr_suppressed = crate::output::suppress_stderr(true).map_err(LpmError::Dev)?;
 
         crate::commands::install::run_with_options_with_lpm_root(
             client,
@@ -3871,23 +3910,36 @@ async fn auto_install_if_stale(
             let elapsed = start.elapsed();
             Ok(format!("installed in {}", format_duration(elapsed)))
         }
+        Err(error) => Err(auto_install_failure(error)),
+    }
+}
+
+/// The error `lpm dev` reports when its dependency install fails: the
+/// install's own error, so its code survives, with the step it stopped
+/// and how to skip it joined to the message.
+fn auto_install_failure(error: LpmError) -> LpmError {
+    match error {
         // A firewall block keeps its kind, so the error names the command that
         // lets the versions through. The install showed the versions under
         // the gag, so they are shown here.
-        Err(LpmError::NpmFirewallBlocked(blocked)) => {
+        LpmError::NpmFirewallBlocked(blocked) => {
             for line in crate::cli::npm_firewall_block_package_lines(&blocked) {
                 crate::install_ui::detail_line(line);
             }
-            Err(LpmError::NpmFirewallBlocked(blocked))
+            LpmError::NpmFirewallBlocked(blocked)
         }
-        // A project the install refuses, as on a drive that can't hold
-        // node_modules, keeps the error's own kind, which names no script.
-        Err(LpmError::ProjectFile(message)) => Err(LpmError::ProjectFile(format!(
+        LpmError::ProjectFile(message) => LpmError::ProjectFile(format!(
             "auto-install failed: {message}\n    Use --no-install to skip dependency installation."
-        ))),
-        Err(e) => Err(LpmError::Script(format!(
-            "auto-install failed: {e}\n    Use --no-install to skip dependency installation."
-        ))),
+        )),
+        cancelled @ LpmError::ExitCode(_) => cancelled,
+        error => {
+            let (error, unreported) = error
+                .with_note("auto-install failed; use --no-install to skip dependency installation");
+            if let Some(note) = unreported {
+                crate::output::warn(&note);
+            }
+            error
+        }
     }
 }
 
@@ -3994,14 +4046,14 @@ fn auto_copy_env_example(project_dir: &std::path::Path) -> Result<Option<String>
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Dev(format!(
                 "inspect {}: {error}",
                 example_file.display()
             )));
         }
     };
     if source_metadata.file_type().is_symlink() || !source_metadata.is_file() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "refusing to copy {} because it is not a regular file",
             example_file.display()
         )));
@@ -4010,15 +4062,14 @@ fn auto_copy_env_example(project_dir: &std::path::Path) -> Result<Option<String>
     let (contents, _opened_metadata) = lpm_common::read_regular_file_capped_with_metadata(
         &example_file,
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    )
-    .map_err(|error| LpmError::Script(error.to_string()))?;
+    )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if _opened_metadata.dev() != source_metadata.dev()
             || _opened_metadata.ino() != source_metadata.ino()
         {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::ProjectFile(format!(
                 "{} changed while it was being opened; retry lpm dev",
                 example_file.display()
             )));
@@ -4139,7 +4190,7 @@ fn find_internal_dev_port_excluding(
         .checked_add(1)
         .and_then(find_candidate)
         .or_else(|| find_candidate(3000))
-        .ok_or_else(|| LpmError::Script("no available internal dev-server port found".to_string()))
+        .ok_or_else(|| LpmError::Dev("no available internal dev-server port found".to_string()))
 }
 
 async fn start_single_service_frontends(
@@ -4158,7 +4209,7 @@ async fn start_single_service_frontends(
                 .map_or_else(String::new, |public_port| {
                     format!(" or remap it to requested public port {public_port}")
                 });
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Dev(format!(
                 "the child already serves HTTPS on port {}, so LPM CLI cannot terminate TLS{port_context}; configure the child to serve plain HTTP",
                 child_target.port
             )));
@@ -4180,7 +4231,9 @@ async fn start_single_service_frontends(
 
     if https {
         let tls_material = tls_material.ok_or_else(|| {
-            LpmError::Script("HTTPS certificate material was not retained after setup".to_string())
+            LpmError::Internal(
+                "HTTPS certificate material was not retained after setup".to_string(),
+            )
         })?;
         let public_port = requested_port.unwrap_or(0);
         let bind_address = if network {
@@ -4191,12 +4244,12 @@ async fn start_single_service_frontends(
         let listener = tokio::net::TcpListener::bind((bind_address, public_port))
             .await
             .map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::Dev(format!(
                     "bind LPM HTTPS frontend on {bind_address}:{public_port}: {error}"
                 ))
             })?;
         let upstream = lpm_proxy::FrontendUpstream::new(child_target.clone())
-            .map_err(|error| LpmError::Script(format!("prepare LPM HTTPS frontend: {error}")))?;
+            .map_err(|error| LpmError::Dev(format!("prepare LPM HTTPS frontend: {error}")))?;
         let handle = lpm_proxy::start_tls_frontend_on_listener_with_pem_and_upstream(
             listener,
             &tls_material.cert_pem,
@@ -4204,7 +4257,7 @@ async fn start_single_service_frontends(
             upstream.clone(),
         )
         .await
-        .map_err(|error| LpmError::Script(format!("start LPM HTTPS frontend: {error}")))?;
+        .map_err(|error| LpmError::Dev(format!("start LPM HTTPS frontend: {error}")))?;
         return Ok(DevFrontends {
             child_target: child_target.clone(),
             local_target: LocalTarget::loopback(LocalScheme::Https, handle.port())
@@ -5026,7 +5079,7 @@ mod tests {
         let inspector_port = inspector.port;
 
         let error = cleanup_failed_multi_service_preparation(
-            LpmError::Script("injected multi-service preparation failure".to_string()),
+            LpmError::Dev("injected multi-service preparation failure".to_string()),
             None,
             None,
             None,
@@ -5064,15 +5117,133 @@ mod tests {
         );
 
         let error = compose_tunnel_runtime_and_cleanup(
-            Err(LpmError::Script("runtime failed".to_string())),
+            Err(LpmError::Dev("runtime failed".to_string())),
             cleanup,
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
 
-        assert!(error.contains("runtime failed"), "{error}");
-        assert!(error.contains("capture task failed"), "{error}");
-        assert!(error.contains("inspector session end failed"), "{error}");
+        assert_eq!(error.error_code(), "dev", "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("runtime failed"), "{message}");
+        assert!(message.contains("capture task failed"), "{message}");
+        assert!(
+            message.contains("inspector session end failed"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_prompt_still_exits_130_when_stopping_the_tunnel_also_fails() {
+        let tunnel_stop_failed = || Err(LpmError::Tunnel("tunnel task failed".to_string()));
+
+        let stopped =
+            combine_tunnel_cleanup_results(Err(LpmError::ExitCode(130)), tunnel_stop_failed())
+                .unwrap_err();
+        let finalized =
+            compose_tunnel_runtime_and_cleanup(Err(LpmError::ExitCode(130)), tunnel_stop_failed())
+                .unwrap_err();
+
+        assert!(matches!(stopped, LpmError::ExitCode(130)), "{stopped:?}");
+        assert!(
+            matches!(finalized, LpmError::ExitCode(130)),
+            "{finalized:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_proxy_rollback_joins_the_primary_error_under_its_code() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let plan_whose_rollback_fails = || {
+            let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
+            drop(command_rx);
+            PreparedProxyRoutePlan {
+                command_tx,
+                publication_id: 1,
+                finalized: false,
+            }
+        };
+
+        let failed = rollback_prepared_proxy_after(
+            runtime.handle(),
+            LpmError::Dev("update LPM dev frontend upstream failed".to_string()),
+            Some(plan_whose_rollback_fails()),
+        );
+        let cancelled = rollback_prepared_proxy_after(
+            runtime.handle(),
+            LpmError::ExitCode(130),
+            Some(plan_whose_rollback_fails()),
+        );
+
+        assert_eq!(failed.error_code(), "dev", "{failed:?}");
+        assert_eq!(
+            failed.to_string(),
+            "lpm dev error: update LPM dev frontend upstream failed; restoring local proxy \
+             routes also failed: internal error: local proxy route publisher stopped before \
+             rollback"
+        );
+        assert!(
+            matches!(cancelled, LpmError::ExitCode(130)),
+            "{cancelled:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_auto_install_keeps_the_install_error_code_and_names_the_step() {
+        let failed = auto_install_failure(LpmError::Network("registry unreachable".to_string()));
+        let cancelled = auto_install_failure(LpmError::ExitCode(130));
+
+        assert_eq!(failed.error_code(), "network", "{failed:?}");
+        assert_eq!(
+            failed.to_string(),
+            "network error: registry unreachable; auto-install failed; use --no-install to skip \
+             dependency installation"
+        );
+        assert!(
+            matches!(cancelled, LpmError::ExitCode(130)),
+            "{cancelled:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_startup_setup_waits_for_the_other_and_drops_the_runtime_download() {
+        let https_setup_finished = Arc::new(AtomicBool::new(false));
+        let runtime_download_finished = Arc::new(AtomicBool::new(false));
+
+        let result = join_startup_setup(
+            async { Err::<(), _>(LpmError::Dev("inspect .env.example failed".to_string())) },
+            {
+                let finished = Arc::clone(&https_setup_finished);
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        finished.store(true, Ordering::Release);
+                    })
+                    .await
+                    .unwrap();
+                    Ok::<_, LpmError>(())
+                }
+            },
+            {
+                let finished = Arc::clone(&runtime_download_finished);
+                async move {
+                    std::future::pending::<()>().await;
+                    finished.store(true, Ordering::Release);
+                }
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(&result, Err(LpmError::Dev(message)) if message == "inspect .env.example failed"),
+            "{result:?}"
+        );
+        assert!(
+            https_setup_finished.load(Ordering::Acquire),
+            "the HTTPS setup was detached while it was still running"
+        );
+        assert!(!runtime_download_finished.load(Ordering::Acquire));
     }
 
     /// An inspector whose capture database lost its tables after it was
@@ -5302,7 +5473,7 @@ mod tests {
             Some(&tunnel_publication),
             Some(&tunnel_published),
             None,
-            || Err(LpmError::Script("injected publication failure".into())),
+            || Err(LpmError::Dev("injected publication failure".into())),
         )
         .unwrap_err();
 
@@ -5576,6 +5747,7 @@ mod tests {
             panic!("LPM TLS termination requires a plain HTTP child");
         };
 
+        assert_eq!(error.error_code(), "dev");
         assert!(error.to_string().contains("already serves HTTPS"));
         assert!(error.to_string().contains("plain HTTP"));
     }
@@ -5609,6 +5781,7 @@ mod tests {
             panic!("the local-domain proxy cannot safely forward to a framework HTTPS child");
         };
 
+        assert_eq!(error.error_code(), "dev");
         assert!(error.to_string().contains("requires a plain HTTP child"));
         assert!(error.to_string().contains("https://127.0.0.1:5173/"));
     }

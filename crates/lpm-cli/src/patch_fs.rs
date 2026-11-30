@@ -2,6 +2,7 @@ use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _, OpenOpt
 use cap_std::fs::{Dir, OpenOptions};
 use lpm_common::LpmError;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 #[cfg(not(windows))]
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -15,6 +16,11 @@ pub struct PatchArtifact {
     pub relative_path: PathBuf,
     pub bytes: Vec<u8>,
     pub sha256: String,
+}
+
+enum BoundedContents {
+    Within(Vec<u8>),
+    ExceedsLimit,
 }
 
 pub struct SafeRoot {
@@ -32,7 +38,7 @@ impl SafeRoot {
             let parent = Dir::open_ambient_dir(parent_path, cap_std::ambient_authority())
                 .map_err(LpmError::Io)?;
             parent.open_dir_nofollow(name).map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::Patch(format!(
                     "patch root is missing, linked, or unsafe at {}: {error}",
                     path.display()
                 ))
@@ -41,7 +47,7 @@ impl SafeRoot {
             Dir::open_ambient_dir(path, cap_std::ambient_authority()).map_err(LpmError::Io)?
         };
         if !dir.dir_metadata().map_err(LpmError::Io)?.is_dir() {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Patch(format!(
                 "patch root is not a real directory: {}",
                 path.display()
             )));
@@ -53,24 +59,37 @@ impl SafeRoot {
     }
 
     pub fn read_regular_file(&self, relative: &Path, limit: u64) -> Result<Vec<u8>, LpmError> {
-        let mut file = self.open_regular_file(relative, limit)?;
-        let metadata = file.metadata().map_err(LpmError::Io)?;
-        let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or_default());
+        match self.read_regular_file_within(relative, limit)? {
+            BoundedContents::Within(bytes) => Ok(bytes),
+            BoundedContents::ExceedsLimit => Err(self.file_size_error(relative, limit)),
+        }
+    }
+
+    fn read_regular_file_within(
+        &self,
+        relative: &Path,
+        limit: u64,
+    ) -> Result<BoundedContents, LpmError> {
+        let (mut file, len) = self.open_regular_file(relative)?;
+        if len > limit {
+            return Ok(BoundedContents::ExceedsLimit);
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or_default());
         Read::by_ref(&mut file)
             .take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(LpmError::Io)?;
         if bytes.len() as u64 > limit {
-            return Err(LpmError::Script(format!(
-                "patch file {} exceeds the {limit}-byte limit",
-                self.display.join(relative).display()
-            )));
+            return Ok(BoundedContents::ExceedsLimit);
         }
-        Ok(bytes)
+        Ok(BoundedContents::Within(bytes))
     }
 
     pub fn sha256_regular_file(&self, relative: &Path, limit: u64) -> Result<String, LpmError> {
-        let mut file = self.open_regular_file(relative, limit)?;
+        let (mut file, len) = self.open_regular_file(relative)?;
+        if len > limit {
+            return Err(self.file_size_error(relative, limit));
+        }
         let mut reader = Read::by_ref(&mut file).take(limit.saturating_add(1));
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; 64 * 1024];
@@ -97,7 +116,7 @@ impl SafeRoot {
                 return Err(unsafe_path(relative));
             };
             dir = dir.open_dir_nofollow(name).map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::Patch(format!(
                     "patch directory is missing, linked, or unsafe at {}: {error}",
                     self.display.join(relative).display()
                 ))
@@ -119,7 +138,7 @@ impl SafeRoot {
         let exact_mode = match parent.symlink_metadata(&name) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_file() {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Patch(format!(
                         "refusing to replace linked or non-file patch target {}",
                         self.display.join(relative).display()
                     )));
@@ -179,7 +198,7 @@ impl SafeRoot {
             Err(error) => return Err(LpmError::Io(error)),
         };
         if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Patch(format!(
                 "refusing to remove linked or non-file patch target {}",
                 self.display.join(relative).display()
             )));
@@ -192,12 +211,12 @@ impl SafeRoot {
         if !self.regular_file_exists(relative)? {
             return Ok(false);
         }
-        let bytes = match self.read_regular_file(relative, expected.len() as u64) {
-            Ok(bytes) => bytes,
-            Err(LpmError::Script(message)) if message.contains("exceeds") => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        Ok(bytes == expected)
+        Ok(
+            match self.read_regular_file_within(relative, expected.len() as u64)? {
+                BoundedContents::Within(bytes) => bytes == expected,
+                BoundedContents::ExceedsLimit => false,
+            },
+        )
     }
 
     pub fn regular_file_exists(&self, relative: &Path) -> Result<bool, LpmError> {
@@ -206,7 +225,7 @@ impl SafeRoot {
         };
         match parent.symlink_metadata(&name) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-                Err(LpmError::Script(format!(
+                Err(LpmError::Patch(format!(
                     "patch target is linked or is not a regular file: {}",
                     self.display.join(relative).display()
                 )))
@@ -221,7 +240,7 @@ impl SafeRoot {
         let (parent, name) = self.open_parent(relative, false)?;
         let metadata = parent.symlink_metadata(&name).map_err(LpmError::Io)?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Patch(format!(
                 "patch target is linked or is not a regular file: {}",
                 self.display.join(relative).display()
             )));
@@ -238,42 +257,37 @@ impl SafeRoot {
 
     fn open_parent(&self, relative: &Path, create: bool) -> Result<(Dir, OsString), LpmError> {
         self.open_parent_optional(relative, create)?.ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Patch(format!(
                 "patch path parent is missing at {}",
                 self.display.join(relative).display()
             ))
         })
     }
 
-    fn open_regular_file(
-        &self,
-        relative: &Path,
-        limit: u64,
-    ) -> Result<cap_std::fs::File, LpmError> {
+    /// Opens `relative` without following a final symlink and returns it with
+    /// its length at open time.
+    fn open_regular_file(&self, relative: &Path) -> Result<(cap_std::fs::File, u64), LpmError> {
         let (parent, name) = self.open_parent(relative, false)?;
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No).nonblock(true);
         let file = parent.open_with(&name, &options).map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Patch(format!(
                 "patch file {} is unreadable or is a symbolic link: {error}",
                 self.display.join(relative).display()
             ))
         })?;
         let metadata = file.metadata().map_err(LpmError::Io)?;
         if !metadata.is_file() {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Patch(format!(
                 "patch file is not a regular file: {}",
                 self.display.join(relative).display()
             )));
         }
-        if metadata.len() > limit {
-            return Err(self.file_size_error(relative, limit));
-        }
-        Ok(file)
+        Ok((file, metadata.len()))
     }
 
     fn file_size_error(&self, relative: &Path, limit: u64) -> LpmError {
-        LpmError::Script(format!(
+        LpmError::Patch(format!(
             "patch file {} exceeds the {limit}-byte limit",
             self.display.join(relative).display()
         ))
@@ -303,7 +317,7 @@ impl SafeRoot {
                         Err(error) => return Err(LpmError::Io(error)),
                     }
                     parent.open_dir_nofollow(name).map_err(|error| {
-                        LpmError::Script(format!(
+                        LpmError::Patch(format!(
                             "patch path parent is linked or unsafe at {}: {error}",
                             self.display.join(relative).display()
                         ))
@@ -311,7 +325,7 @@ impl SafeRoot {
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(error) => {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Patch(format!(
                         "patch path parent is linked, missing, or unsafe at {}: {error}",
                         self.display.join(relative).display()
                     )));
@@ -328,7 +342,7 @@ pub fn validate_manifest_patch_path(raw: &str) -> Result<PathBuf, LpmError> {
         || raw.contains('\\')
         || raw.chars().any(char::is_control)
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Patch(format!(
             "unsafe patch path {raw:?}; expected a project-relative forward-slash path"
         )));
     }
@@ -342,7 +356,7 @@ pub fn validate_manifest_patch_path(raw: &str) -> Result<PathBuf, LpmError> {
             || is_windows_forbidden_component(segment)
             || segment.ends_with(['.', ' '])
         {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Patch(format!(
                 "unsafe patch path {raw:?}; expected a project-relative forward-slash path"
             )));
         }
@@ -393,6 +407,16 @@ pub fn patch_artifact_sha256(project_dir: &Path, raw: &str) -> Result<String, Lp
     SafeRoot::open(project_dir)?.sha256_regular_file(&relative_path, PATCH_FILE_SIZE_CAP_BYTES)
 }
 
+/// The text of `error` for a patch error that wraps it with more context:
+/// a patch error's own message without its "patch error:" label, so the
+/// outer message doesn't repeat it; any other error in full.
+pub fn error_detail(error: &LpmError) -> Cow<'_, str> {
+    match error {
+        LpmError::Patch(message) => Cow::Borrowed(message),
+        other => Cow::Owned(other.to_string()),
+    }
+}
+
 pub fn sha256_bytes(bytes: &[u8]) -> String {
     format!("sha256-{}", hex::encode(Sha256::digest(bytes)))
 }
@@ -410,7 +434,7 @@ pub fn validate_relative_path(path: &Path) -> Result<(), LpmError> {
 }
 
 fn unsafe_path(path: &Path) -> LpmError {
-    LpmError::Script(format!(
+    LpmError::Patch(format!(
         "patch path must be project-relative and contain only normal components: {}",
         path.display()
     ))
@@ -484,7 +508,27 @@ mod tests {
 
         let error = load_patch_artifact(project.path(), "patches/oversized.patch").unwrap_err();
 
-        assert!(format!("{error}").contains("exceeds"));
+        assert!(
+            matches!(&error, LpmError::Patch(message) if message.contains("exceeds")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn regular_file_equals_reports_a_longer_file_as_unequal_instead_of_failing() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("index.js"), b"patched and longer").unwrap();
+        let root = SafeRoot::open(project.path()).unwrap();
+
+        assert!(
+            !root
+                .regular_file_equals(Path::new("index.js"), b"patched")
+                .unwrap()
+        );
+        assert!(
+            root.regular_file_equals(Path::new("index.js"), b"patched and longer")
+                .unwrap()
+        );
     }
 
     #[test]

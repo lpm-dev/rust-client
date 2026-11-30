@@ -926,7 +926,12 @@ async fn quiet_installs_that_fail_after_a_rule_lifted_a_block_still_print_it() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let text = format!("{}{stderr}", String::from_utf8_lossy(&output.stdout));
         assert!(!output.status.success(), "{args:?}: {text}");
-        assert!(text.contains("integrity"), "{args:?}: {text}");
+        // `lpm dev` passes the integrity error through under its own title,
+        // "Integrity mismatch"; the others still mention it in lowercase.
+        assert!(
+            text.to_lowercase().contains("integrity"),
+            "{args:?}: {text}"
+        );
         assert!(
             stderr.contains(
                 "! LPM Firewall allowed 1 blocked package because of your bypass rules:\n"
