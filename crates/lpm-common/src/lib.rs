@@ -157,8 +157,9 @@ pub use symlink::{
     remove_path_entry, remove_path_entry_counting_freed_bytes, remove_symlink_or_junction_entry,
 };
 pub use terminal::{
-    is_terminal_control, sanitize_for_terminal, sanitize_server_text, sanitize_terminal_inline,
-    sanitize_terminal_multiline,
+    TerminalEscapeStripper, is_terminal_control, sanitize_for_terminal, sanitize_server_text,
+    sanitize_terminal_inline, sanitize_terminal_multiline, strip_terminal_escapes,
+    untrusted_text_for_redaction,
 };
 pub use timestamp::Timestamp;
 pub use utf8_bom::{strip_utf8_bom_bytes, strip_utf8_bom_str};

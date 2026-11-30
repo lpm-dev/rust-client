@@ -120,13 +120,18 @@ impl RegistryOrigin {
 /// Text a registry sent that a caller read itself, as the reason in an
 /// error answer, fit for one terminal row and `--json` as a decoded message
 /// is, and without what `redact` removes or any URL's userinfo and query.
-/// Terminal escapes go first, since one can split a secret the registry
-/// echoed so that only removing it joins the halves, and the bound goes
-/// last, since it can cut a secret so that redaction no longer finds it.
+/// Escapes, controls and invisible characters go first, since any of them
+/// can split a secret the registry echoed so that only removing it joins the
+/// halves. URLs lose their secrets before `redact` runs, since a marker it
+/// leaves inside a URL would read as the URL's end and keep the rest of it.
+/// Display sanitizing and the bound go last, since sanitizing can turn part
+/// of a URL into what reads as its end, and the bound can cut a secret so
+/// that redaction no longer finds it.
 pub fn registry_text_without_secrets(text: &str, redact: impl FnOnce(&mut String)) -> String {
-    let mut text = sanitize_server_text(text, usize::MAX);
+    let prepared = lpm_common::untrusted_text_for_redaction(text);
+    let mut text = lpm_http::redact_urls_in_text(&prepared).into_owned();
     redact(&mut text);
-    sanitize_server_text(&lpm_http::redact_urls_in_text(&text), MAX_MESSAGE_CHARS)
+    sanitize_server_text(&text, MAX_MESSAGE_CHARS)
 }
 
 fn looks_like_code(value: &str) -> bool {
@@ -376,6 +381,27 @@ mod tests {
         let shown = registry_text_without_secrets(text, without("npm_0123456789abcdef"));
 
         assert_eq!(shown, "refused <redacted> via https://proxy.test/npm");
+    }
+
+    #[test]
+    fn text_a_caller_read_loses_a_secret_a_control_or_invisible_character_split() {
+        for split in ["npm_01234\x0756789abcdef", "npm_01234\u{200b}56789abcdef"] {
+            let shown = registry_text_without_secrets(
+                &format!("refused {split} now"),
+                without("npm_0123456789abcdef"),
+            );
+
+            assert_eq!(shown, "refused <redacted> now", "{split:?}");
+        }
+    }
+
+    #[test]
+    fn text_a_caller_read_keeps_no_query_after_a_secret_in_a_url_path() {
+        let text = "see https://proxy.test/npm_0123456789abcdef/x?sig=q-s3cret&b=O'Reilly done";
+
+        let shown = registry_text_without_secrets(text, without("npm_0123456789abcdef"));
+
+        assert_eq!(shown, "see https://proxy.test/<redacted>/x done");
     }
 
     #[test]

@@ -364,7 +364,9 @@ pub enum LpmError {
     #[error("invalid package name: {0}")]
     #[diagnostic(
         code(lpm::invalid_package_name),
-        help("LPM packages use the format @lpm.dev/owner.package-name")
+        help(
+            "Package names follow npm's rules; LPM.dev packages are named @lpm.dev/owner.package-name."
+        )
     )]
     InvalidPackageName(String),
 

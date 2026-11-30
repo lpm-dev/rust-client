@@ -1078,10 +1078,12 @@ fn redact_unparsed_url_secrets(url: &str) -> std::borrow::Cow<'_, str> {
 /// Rewrites every `scheme://` URL in `text` without its userinfo, query and
 /// fragment, as [`redact_url_secrets`] does, and leaves the text around it
 /// as it was. The userinfo runs to the last `@` before the URL's path,
-/// query, fragment or whitespace, whatever characters it holds; after it, a
-/// URL ends at whitespace, a quote or an angle bracket, less trailing
-/// punctuation and unbalanced closing brackets. Text without a URL secret is
-/// returned borrowed.
+/// query, fragment or whitespace, and a query or fragment runs to the next
+/// whitespace, whatever characters either holds: a secret can contain
+/// quotes, brackets, controls or invisible characters, so none of them ends
+/// it. A path ends at whitespace, a control, a quote or an angle bracket.
+/// Trailing punctuation, quotes and unbalanced closing brackets after the
+/// URL stay in the text. Text without a URL secret is returned borrowed.
 pub fn redact_urls_in_text(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains("://") {
         return std::borrow::Cow::Borrowed(text);
@@ -1098,11 +1100,22 @@ pub fn redact_urls_in_text(text: &str) -> std::borrow::Cow<'_, str> {
         };
         let rest = &text[start..];
         let host_start = userinfo_end(&text[search..]).map_or(search, |at| search + at + 1) - start;
-        let token_len = rest[host_start..]
+        let after_host = &rest[host_start..];
+        let path_len = after_host
             .find(|c: char| {
-                c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`' | '<' | '>')
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '"' | '\'' | '`' | '<' | '>' | '?' | '#')
             })
-            .map_or(rest.len(), |len| host_start + len);
+            .unwrap_or(after_host.len());
+        let token_len = host_start
+            + match after_host[path_len..].chars().next() {
+                Some('?' | '#') => {
+                    let secrets = &after_host[path_len..];
+                    path_len + secrets.find(char::is_whitespace).unwrap_or(secrets.len())
+                }
+                _ => path_len,
+            };
         let url = trim_url_token(&rest[..token_len]);
         if let std::borrow::Cow::Owned(without_secrets) = redact_url_secrets(url) {
             if redacted.is_empty() {
@@ -1124,11 +1137,12 @@ pub fn redact_urls_in_text(text: &str) -> std::borrow::Cow<'_, str> {
 /// Where the userinfo of the URL whose authority starts `authority` ends:
 /// the offset of its last `@` before the path, query, fragment or
 /// whitespace. RFC 3986 lets a userinfo hold quotes and other characters
-/// that end a URL in prose, and a URL parser takes a password holding them
-/// too, so none of them ends it here.
+/// that end a URL in prose, a URL parser takes a password holding them, and
+/// a pasted secret can carry a control or an invisible character, so none of
+/// them ends it here.
 fn userinfo_end(authority: &str) -> Option<usize> {
     let authority_len = authority
-        .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#'))
+        .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
         .unwrap_or(authority.len());
     authority[..authority_len].rfind('@')
 }
@@ -1146,23 +1160,25 @@ fn url_scheme_start(prefix: &str) -> Option<usize> {
         .map(|offset| run_start + offset)
 }
 
-/// `token` without the sentence punctuation or closing brackets that follow
-/// a URL in prose: a `)`, `]` or `}` stays only while it closes one the URL
-/// opened, as in an IPv6 host.
+/// `token` without the sentence punctuation, quotes or closing brackets
+/// that follow a URL in prose: a `)`, `]`, `}` or `>` stays only while it
+/// closes one the URL opened, as in an IPv6 host.
 fn trim_url_token(token: &str) -> &str {
     let count = |byte: u8| token.bytes().filter(|&b| b == byte).count();
     let mut unmatched = [
         count(b')').saturating_sub(count(b'(')),
         count(b']').saturating_sub(count(b'[')),
         count(b'}').saturating_sub(count(b'{')),
+        count(b'>').saturating_sub(count(b'<')),
     ];
     let mut end = token.len();
     while let Some(&last) = token.as_bytes()[..end].last() {
         let closer = match last {
-            b'.' | b',' | b';' | b':' | b'!' | b'?' => None,
+            b'.' | b',' | b';' | b':' | b'!' | b'?' | b'"' | b'\'' | b'`' => None,
             b')' => Some(0),
             b']' => Some(1),
             b'}' => Some(2),
+            b'>' => Some(3),
             _ => break,
         };
         if let Some(index) = closer {
@@ -2528,6 +2544,56 @@ mod permanent_tls_failure_tests {
             ),
         ] {
             assert_eq!(redact_urls_in_text(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn redact_urls_in_text_strips_a_whole_query_or_userinfo_whatever_it_holds() {
+        for (input, expected) in [
+            (
+                "fetch https://example.invalid/repo?label=O'Reilly&token=lpm-test-token failed",
+                "fetch https://example.invalid/repo failed",
+            ),
+            (
+                "'https://example.invalid/x.tgz?token=abc'lpm-test-token' refused",
+                "'https://example.invalid/x.tgz' refused",
+            ),
+            (
+                "sig https://example.invalid/x?sig=a\"lpm-test-token<b>`c` done",
+                "sig https://example.invalid/x` done",
+            ),
+            (
+                "bell https://example.invalid/x?token=lpm-te\x07st-token done",
+                "bell https://example.invalid/x done",
+            ),
+            (
+                "bell https://lpm-test-user:lpm-te\x07st-secret@example.invalid/x done",
+                "bell https://example.invalid/x done",
+            ),
+            (
+                "zwsp https://x-access-token:ghp_abc\u{200b}def@github.com/org/repo.git done",
+                "zwsp https://github.com/org/repo.git done",
+            ),
+            (
+                "{\"url\":\"https://example.invalid/a?token=lpm-test-token\",\"next\":\"x\"} end",
+                "{\"url\":\"https://example.invalid/a\"} end",
+            ),
+            (
+                "(see https://example.invalid/a?token=lpm-test-token&x=O'Reilly).",
+                "(see https://example.invalid/a).",
+            ),
+        ] {
+            let redacted = redact_urls_in_text(input);
+            assert_eq!(redacted, expected, "{input:?}");
+            for secret in [
+                "lpm-test-token",
+                "lpm-test-secret",
+                "lpm-te",
+                "ghp_abc",
+                "def@",
+            ] {
+                assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
+            }
         }
     }
 
