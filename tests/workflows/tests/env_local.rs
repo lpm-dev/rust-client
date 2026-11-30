@@ -939,11 +939,11 @@ fn env_set_without_pairs_fails_with_usage_message() {
         .output()
         .expect("failed to run lpm env set (no args)");
 
-    assert!(!out.status.success(), "env set with no pairs must fail");
+    assert_eq!(out.status.code(), Some(2), "env set with no pairs must fail");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.to_lowercase().contains("usage:"),
-        "stderr must show usage, got:\n{stderr}",
+        stderr.contains("Invalid command line") && stderr.contains("usage lpm env set"),
+        "stderr must show the usage error, got:\n{stderr}",
     );
 }
 
