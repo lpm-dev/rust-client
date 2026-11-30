@@ -1348,14 +1348,16 @@ impl Drop for OwnedDirectoryCleanup {
 }
 
 impl OwnedDirectoryRollback {
-    fn restore(&self) -> Result<(), LpmError> {
-        let root = open_removal_root_directory(&self.canonical_project)?;
-        restore_pruned_directories(&root, &self.tree)
-    }
-
     fn restore_best_effort(self) {
-        if let Err(error) = self.restore() {
-            tracing::error!("owned-directory rollback was incomplete: {error}");
+        match open_removal_root_directory(&self.canonical_project) {
+            Ok(root) => {
+                if let Err(incomplete) = restore_pruned_directories(&root, &self.tree) {
+                    tracing::error!("owned-directory rollback was incomplete: {incomplete}");
+                }
+            }
+            Err(error) => {
+                tracing::error!("owned-directory rollback could not open the project: {error}");
+            }
         }
     }
 }
@@ -1468,10 +1470,19 @@ fn open_owned_directory_child(
     let child = match open_owned_directory_component(parent, &node.name) {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
+        Err(error) if is_link_or_non_directory_refusal(&error) => {
             return Err(LpmError::SourcePackage(format!(
                 "added-source owned directory is linked or not a directory: {}: {error}",
                 node.relative.display()
+            )));
+        }
+        Err(error) => {
+            return Err(LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "could not open added-source owned directory {}: {error}",
+                    node.relative.display()
+                ),
             )));
         }
     };
@@ -1483,6 +1494,22 @@ fn open_owned_directory_child(
         )));
     }
     Ok(Some(child))
+}
+
+/// Whether a no-follow directory open failed because a link or a
+/// non-directory stands at the path, rather than for access or I/O.
+fn is_link_or_non_directory_refusal(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::NotADirectory {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(error.raw_os_error(), Some(libc::ELOOP | libc::EMLINK))
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 #[cfg(not(windows))]
@@ -1931,15 +1958,15 @@ fn quarantine_and_prune_owned_directory(
 fn discard_private_prune_directory(
     directory: Dir,
     node: &OwnedDirectoryNode,
-) -> Result<(), LpmError> {
+) -> std::io::Result<()> {
     crate::directory_transaction::discard_private_directory(directory).map_err(|error| {
-        LpmError::Io(std::io::Error::new(
+        std::io::Error::new(
             error.kind(),
             format!(
                 "could not discard private prune directory for '{}': {error}",
                 node.relative.display()
             ),
-        ))
+        )
     })
 }
 
@@ -1997,7 +2024,7 @@ fn restore_quarantined_owned_entry(
     private_directory: Dir,
     quarantined: Option<Dir>,
     node: &OwnedDirectoryNode,
-) -> Result<(), LpmError> {
+) -> std::io::Result<()> {
     let publication = if let Some(quarantined) = quarantined.as_ref() {
         crate::directory_transaction::publish_directory_noreplace(
             &private_directory,
@@ -2015,13 +2042,13 @@ fn restore_quarantined_owned_entry(
         )
     };
     publication.map_err(|error| {
-        LpmError::Io(std::io::Error::new(
+        std::io::Error::new(
             error.kind(),
             format!(
                 "could not restore quarantined replacement for '{}': {error}",
                 node.relative.display()
             ),
-        ))
+        )
     })?;
     drop(quarantined);
     let _ = private_name;
@@ -2035,15 +2062,28 @@ enum RestoreDirectoryOperation {
     BeforePublish,
 }
 
-fn restore_pruned_directories(root: &Dir, tree: &OwnedDirectoryTree) -> Result<(), LpmError> {
+fn restore_pruned_directories(
+    root: &Dir,
+    tree: &OwnedDirectoryTree,
+) -> Result<(), IncompleteDirectoryRollback> {
     restore_pruned_directories_with(root, tree, &mut |_| {})
+}
+
+/// What a rollback of owned-directory pruning left unrestored, one entry
+/// for each directory it couldn't put back.
+struct IncompleteDirectoryRollback(Vec<String>);
+
+impl std::fmt::Display for IncompleteDirectoryRollback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.join(", "))
+    }
 }
 
 fn restore_pruned_directories_with(
     root: &Dir,
     tree: &OwnedDirectoryTree,
     on_operation: &mut impl FnMut(RestoreDirectoryOperation),
-) -> Result<(), LpmError> {
+) -> Result<(), IncompleteDirectoryRollback> {
     let mut errors = Vec::new();
     let mut parent_identities = vec![None; tree.nodes.len()];
     for &root_index in &tree.roots {
@@ -2128,10 +2168,7 @@ fn restore_pruned_directories_with(
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(LpmError::Io(std::io::Error::other(format!(
-            "owned-directory rollback was incomplete: {}",
-            errors.join(", ")
-        ))))
+        Err(IncompleteDirectoryRollback(errors))
     }
 }
 
@@ -3535,6 +3572,51 @@ mod tests {
         assert!(!project.path().join("legacy").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn owned_directory_cleanup_reports_an_owned_directory_it_cannot_open_as_io() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("legacy/nested")).unwrap();
+        std::fs::create_dir(project.path().join("target")).unwrap();
+        std::os::unix::fs::symlink("target", project.path().join("linked")).unwrap();
+        let canonical_project = project.path().canonicalize().unwrap();
+        std::fs::set_permissions(
+            project.path().join("legacy"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+
+        let unreadable = prune_owned_empty_directories(
+            &canonical_project,
+            vec![PathBuf::from("legacy"), PathBuf::from("legacy/nested")],
+        );
+        std::fs::set_permissions(
+            project.path().join("legacy"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let linked =
+            prune_owned_empty_directories(&canonical_project, vec![PathBuf::from("linked")]);
+
+        let Err(error) = unreadable else {
+            panic!("an owned directory that can't be opened was pruned");
+        };
+        let LpmError::Io(io) = &error else {
+            panic!("expected an IO error, got {error:?}");
+        };
+        assert_eq!(io.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+        assert!(error.to_string().contains("legacy"), "{error}");
+        let Err(error) = linked else {
+            panic!("a linked owned directory was pruned");
+        };
+        assert_eq!(error.error_code(), "source_package", "{error}");
+    }
+
     #[test]
     fn owned_directory_cleanup_restores_siblings_when_security_snapshot_fails() {
         let project = tempfile::tempdir().unwrap();
@@ -3651,6 +3733,41 @@ mod tests {
         );
         assert!(project.path().join("legacy").is_dir());
         assert!(private_prune_paths(project.path()).is_empty());
+    }
+
+    #[test]
+    fn a_private_directory_discard_that_also_fails_joins_the_first_error_under_one_prefix() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("legacy")).unwrap();
+        let canonical_project = project.path().canonicalize().unwrap();
+
+        let result = prune_owned_empty_directories_with_operations(
+            &canonical_project,
+            vec![PathBuf::from("legacy")],
+            |operation, _parent, _name, _directory| {
+                if operation == PruneDirectoryOperation::PrivateDirectoryDelete {
+                    let private = private_prune_paths(project.path())
+                        .into_iter()
+                        .next()
+                        .expect("private prune directory");
+                    std::fs::write(private.join("late.txt"), b"late\n")?;
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                Ok(())
+            },
+            |_| {},
+        );
+
+        let Err(error) = result else {
+            panic!("injected private wrapper failure unexpectedly succeeded");
+        };
+        assert_eq!(error.error_code(), "io", "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("; discarding its private prune directory also failed: could not discard private prune directory for 'legacy': "),
+            "{message}"
+        );
+        assert_eq!(message.matches("error:").count(), 1, "{message}");
     }
 
     #[cfg(any(unix, windows))]
@@ -4044,6 +4161,17 @@ mod tests {
             test_directory_identity(&branch),
             replacement_identity.expect("replacement directory identity"),
             "rollback replaced the concurrently created empty directory: {error}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("; owned-directory cleanup failed and its directory rollback was incomplete: preserved concurrently recreated directory "),
+            "{message}"
+        );
+        assert_eq!(message.matches("error:").count(), 1, "{message}");
+        assert_eq!(
+            message.matches("rollback was incomplete").count(),
+            1,
+            "{message}"
         );
     }
 
