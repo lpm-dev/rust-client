@@ -38,10 +38,11 @@ pub(super) struct AppliedReleaseTransaction {
 impl AppliedReleaseTransaction {
     pub(super) fn commit(self) -> Result<(), LpmError> {
         if let Err(error) = persist_release_commit_in(&self.state, &self.commit)
-            && !release_commit_is_durable_in(&self.state, &self.journal_bytes)?
+            && let Some(failure) =
+                undurable_commit_failure(&self.state, &self.journal_bytes, &error)
         {
             return Err(LpmError::Release(format!(
-                "release manifests were written but the durable commit marker failed: {error}; the transaction journal was preserved for recovery"
+                "release manifests were written but the durable commit marker failed: {failure}; the transaction journal was preserved for recovery"
             )));
         }
         super::fault_injection::abort_after_release_commit();
@@ -49,10 +50,17 @@ impl AppliedReleaseTransaction {
             remove_committed_release_journal_in(&self.state, &self.journal_bytes, &self.commit)
         {
             return Err(LpmError::Release(format!(
-                "release transaction committed, but its recovery journal could not be cleaned up: {error}; retry the same operation to confirm completion"
+                "release transaction committed, but its recovery journal could not be cleaned up: {}; retry the same operation to confirm completion",
+                release_detail(&error)
             )));
         }
         Ok(())
+    }
+
+    /// Where this transaction's journal stands, for an error that leaves
+    /// it in place.
+    pub(super) fn journal_state(&self) -> String {
+        release_journal_state(&self.state)
     }
 
     pub(super) fn rollback<T>(self, primary: LpmError) -> Result<T, LpmError> {
@@ -719,10 +727,10 @@ fn recover_pending_release_transaction_with_parent(
             == VersionGitRecoveryState::Completed
     {
         if let Err(error) = persist_release_commit_in(state, &commit)
-            && !release_commit_is_durable_in(state, &journal_bytes)?
+            && let Some(failure) = undurable_commit_failure(state, &journal_bytes, &error)
         {
             return Err(LpmError::Release(format!(
-                "the Git version transaction completed but its durable release marker failed: {error}; the journal was preserved for recovery"
+                "the Git version transaction completed but its durable release marker failed: {failure}; the journal was preserved for recovery"
             )));
         }
         remove_committed_release_journal_in(state, &journal_bytes, &commit)?;
@@ -796,27 +804,63 @@ pub(super) fn rollback_after_apply_error<T>(
     ) {
         Ok(RecoveryOutcome::RolledBack | RecoveryOutcome::Completed { .. }) => Err(primary),
         Ok(RecoveryOutcome::None) | Err(_) => {
-            if let Err(error) = persist_release_journal_in(state, trusted_journal_bytes) {
-                crate::output::warn(&format!("rollback journal could not be restored: {error}"));
-                return Err(primary);
-            }
-            match recover_pending_release_transaction_with_parent(
-                canonical_root,
-                root,
-                state,
-                allowed_manifests,
-                expected_version_parent,
-                Some(expected_member_parents),
-                unwritten_change_files,
-            ) {
-                Ok(RecoveryOutcome::RolledBack | RecoveryOutcome::Completed { .. }) => {}
-                Ok(RecoveryOutcome::None) => {
-                    crate::output::warn("rollback journal disappeared before recovery");
-                }
-                Err(rollback) => crate::output::warn(&format!("rollback incomplete: {rollback}")),
-            }
-            Err(primary)
+            let rollback_failure =
+                if let Err(error) = persist_release_journal_in(state, trusted_journal_bytes) {
+                    format!(
+                        "rollback journal could not be restored: {}",
+                        release_detail(&error)
+                    )
+                } else {
+                    match recover_pending_release_transaction_with_parent(
+                        canonical_root,
+                        root,
+                        state,
+                        allowed_manifests,
+                        expected_version_parent,
+                        Some(expected_member_parents),
+                        unwritten_change_files,
+                    ) {
+                        Ok(RecoveryOutcome::RolledBack | RecoveryOutcome::Completed { .. }) => {
+                            return Err(primary);
+                        }
+                        Ok(RecoveryOutcome::None) => {
+                            "rollback journal disappeared before recovery".to_string()
+                        }
+                        Err(rollback) => {
+                            format!("rollback incomplete: {}", release_detail(&rollback))
+                        }
+                    }
+                };
+            Err(LpmError::Release(format!(
+                "{}; {rollback_failure}; {}",
+                release_detail(&primary),
+                release_journal_state(state)
+            )))
         }
+    }
+}
+
+/// The text of `error` for embedding in a `Release` message, without a
+/// second "release error:" prefix.
+pub(super) fn release_detail(error: &LpmError) -> String {
+    match error {
+        LpmError::Release(detail) => detail.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Where a failure that could not finish its rollback or restore left
+/// the release journal, for the error that reports it.
+pub(super) fn release_journal_state(state: &ReleaseStateDirectory) -> String {
+    match release_journal_exists_in(state) {
+        Ok(true) => format!(
+            "the release journal was preserved at {}; re-run a mutating release apply, release publish, or version command to recover it",
+            state.display.join(RELEASE_JOURNAL_FILE).display()
+        ),
+        Ok(false) | Err(_) => format!(
+            "the release journal at {} could not be restored, so the workspace may be half-written",
+            state.display.join(RELEASE_JOURNAL_FILE).display()
+        ),
     }
 }
 
@@ -1270,6 +1314,7 @@ std::thread_local! {
     pub(super) static FAIL_NEXT_JOURNAL_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_NEXT_COMMIT_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_NEXT_CLEANUP_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FAIL_NEXT_STATE_WRITE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -1322,6 +1367,25 @@ fn release_commit_for_parts(
         journal_sha256: sha256_hex(journal_bytes),
         operation: Some(operation),
         tag,
+    }
+}
+
+/// Describes why persisting the commit marker failed with `error`, or
+/// returns `None` when the marker reached disk anyway. A failed check
+/// joins the write failure instead of replacing it.
+fn undurable_commit_failure(
+    state: &ReleaseStateDirectory,
+    journal_bytes: &[u8],
+    error: &LpmError,
+) -> Option<String> {
+    match release_commit_is_durable_in(state, journal_bytes) {
+        Ok(true) => None,
+        Ok(false) => Some(release_detail(error)),
+        Err(check) => Some(format!(
+            "{}; checking the marker also failed: {}",
+            release_detail(error),
+            release_detail(&check)
+        )),
     }
 }
 
@@ -1441,12 +1505,15 @@ pub(super) fn remove_committed_release_journal_in(
                     LpmError::Release("restored release completion marker is not durable".into())
                 })
         });
-    if let Err(restore_error) = restore_result {
-        crate::output::warn(&format!(
-            "release completion receipt could not be restored: {restore_error}"
-        ));
+    match restore_result {
+        Ok(()) => Err(cleanup_error),
+        Err(restore_error) => Err(LpmError::Release(format!(
+            "{}; release completion receipt could not be restored: {}; {}",
+            release_detail(&cleanup_error),
+            release_detail(&restore_error),
+            release_journal_state(state)
+        ))),
     }
-    Err(cleanup_error)
 }
 
 pub(super) fn remove_release_commit_receipt_in(
@@ -1458,15 +1525,22 @@ pub(super) fn remove_release_commit_receipt_in(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(LpmError::Io(error)),
     }
-    if let Err(error) = sync_cap_directory(&state.dir) {
+    let synced = sync_cap_directory(&state.dir);
+    #[cfg(test)]
+    let synced = if FAIL_NEXT_CLEANUP_SYNC.with(|fail| fail.replace(false)) {
+        Err(std::io::Error::other(
+            "injected release state-directory sync failure",
+        ))
+    } else {
+        synced
+    };
+    if let Err(error) = synced {
         if let Err(restore_error) =
             write_private_state_file_atomic(state, RELEASE_COMMIT_FILE, commit_bytes)
         {
-            return Err(LpmError::Io(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "release completion marker cleanup failed: {error}; the marker could not be restored: {restore_error}"
-                ),
+            return Err(LpmError::Release(format!(
+                "release completion marker cleanup failed: {error}; the marker could not be restored: {}; the earlier release completed, so check the package versions before running it again",
+                release_detail(&restore_error)
             )));
         }
         return Err(LpmError::Io(error));

@@ -123,11 +123,10 @@ impl VersionTransactionScope {
             write_manifest_target_durable,
         )?;
         self.validate().map_err(|error| {
-            let reason = match error {
-                LpmError::Release(reason) => reason,
-                other => other.to_string(),
-            };
-            LpmError::Release(format!("{reason}; the release journal was preserved"))
+            LpmError::Release(format!(
+                "{}; the release journal was preserved",
+                release_detail(&error)
+            ))
         })?;
         transaction.commit()
     }
@@ -172,10 +171,12 @@ impl VersionTransactionScope {
             }
             Err(error) => {
                 if let Err(changed) = self.validate() {
-                    crate::output::warn(&format!(
-                        "rollback refused: {changed}; the release journal was preserved"
-                    ));
-                    return Err(error);
+                    return Err(LpmError::Release(format!(
+                        "{}; rollback refused: {}; {}",
+                        release_detail(&error),
+                        release_detail(&changed),
+                        transaction.journal_state()
+                    )));
                 }
                 transaction.rollback(error)
             }

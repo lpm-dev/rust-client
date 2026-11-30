@@ -202,6 +202,12 @@ pub(in crate::release_plan) fn write_private_state_file_atomic(
     name: &str,
     bytes: &[u8],
 ) -> Result<(), LpmError> {
+    #[cfg(test)]
+    if FAIL_NEXT_STATE_WRITE.with(|fail| fail.get() == Some(name) && fail.take().is_some()) {
+        return Err(LpmError::Io(std::io::Error::other(format!(
+            "injected {name} write failure"
+        ))));
+    }
     match state.dir.symlink_metadata(name) {
         Ok(metadata) if metadata_is_link_or_reparse(&metadata) || !metadata.is_file() => {
             return Err(LpmError::ProjectFile(format!(
