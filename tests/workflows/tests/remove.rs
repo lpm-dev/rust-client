@@ -2184,3 +2184,33 @@ fn committed_archive_cleanup_preserves_later_user_additions() {
     assert_eq!(project.read_file("saved-user.txt"), "later addition\n");
     assert!(!project.path().join(".lpm/install-recovery").exists());
 }
+
+#[test]
+fn json_remove_refuses_forged_directory_ownership_as_a_source_package_error() {
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    project.write_file("managed/Source.ts", "managed\n");
+    std::fs::create_dir(project.path().join("user-owned")).unwrap();
+    write_source_state_v3(
+        &project,
+        json!({
+            "source-pkg": {
+                "files": {
+                    "managed/Source.ts": created_file(b"managed\n")
+                },
+                "createdDirectories": ["managed", "user-owned"]
+            }
+        }),
+    );
+    let state_before = source_record_text(&project);
+
+    let output = lpm(&project)
+        .args(["remove", "source-pkg", "--json"])
+        .output()
+        .expect("remove --json with forged directory ownership");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "source_package", "{envelope}");
+    assert_eq!(project.read_file("managed/Source.ts"), "managed\n");
+    assert_eq!(source_record_text(&project), state_before);
+}

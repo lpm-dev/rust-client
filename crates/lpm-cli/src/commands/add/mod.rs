@@ -148,7 +148,7 @@ fn ensure_unique_destinations(files: &[(String, String)]) -> Result<(), LpmError
     let mut destinations = HashSet::with_capacity(files.len());
     for (_, destination) in files {
         if !destinations.insert(destination.as_str()) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "source package declares destination '{destination}' more than once"
             )));
         }
@@ -166,7 +166,7 @@ fn ensure_portable_destinations(files: &[(String, String)]) -> Result<(), LpmErr
             .filter(|name| !matches!(*name, "" | "." | ".."))
             .find(|name| !lpm_common::names::is_portable_file_name(name))
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "source package destination '{destination}' names '{name}', which Windows can't create; \
                  a file lpm add writes into the project must check out on every OS"
             )));
@@ -220,7 +220,7 @@ fn validate_destination_plan(
         validate_source_delivery_namespace(project_root_canonical, &resolved)?;
         let identity = portable_destination_identity(&resolved);
         if !identities.insert(identity) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "source package declares multiple paths for destination '{}'",
                 resolved.display()
             )));
@@ -230,7 +230,7 @@ fn validate_destination_plan(
     for destination in &destinations {
         for parent in destination.ancestors().skip(1) {
             if identities.contains(&portable_destination_identity(parent)) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "source destination '{}' conflicts with file destination '{}'",
                     destination.display(),
                     parent.display()
@@ -270,7 +270,7 @@ fn validate_previous_file_provenance(
     previous: &crate::added_sources_state::AddedSourceFile,
 ) -> Result<PreservedFileProvenance, LpmError> {
     let action = previous.action.ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::SourcePackage(format!(
             "source state for '{}' has no delivery action",
             manifest_path.display()
         ))
@@ -281,7 +281,7 @@ fn validate_previous_file_provenance(
                 || previous.backup_digest.is_some()
                 || previous.backup_mode.is_some()
             {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "source state for '{}' has backup metadata without overwrite ownership",
                     manifest_path.display()
                 )));
@@ -290,7 +290,7 @@ fn validate_previous_file_provenance(
         }
         crate::added_sources_state::AddedSourceFileAction::Overwrite => {
             let recorded_backup = previous.backup_path.as_deref().ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::SourcePackage(format!(
                     "source state for '{}' is missing its overwrite backup",
                     manifest_path.display()
                 ))
@@ -371,7 +371,7 @@ fn reconcile_stale_source_files(
             }
             plan::StaleFileAction::Restore => {
                 let recorded_backup = file.backup_path.as_deref().ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::SourcePackage(format!(
                         "source state for '{}' is missing its overwrite backup",
                         manifest_path.display()
                     ))
@@ -529,12 +529,12 @@ pub async fn run(
     };
     if dry_run {
         let workspace = lpm_workspace::discover_workspace(project_dir)
-            .map_err(|error| LpmError::Registry(format!("workspace discovery failed: {error}")))?;
+            .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?;
         let root = workspace
             .as_ref()
             .map_or(project_dir, |workspace| workspace.root.as_path());
         if crate::install_recovery::pending(root) || crate::install_recovery::pending(project_dir) {
-            return Err(LpmError::Registry("source preview requires completed recovery; run lpm add without --dry-run or lpm remove to recover first".into()));
+            return Err(LpmError::SourcePackage("source preview requires completed recovery; run lpm add without --dry-run or lpm remove to recover first".into()));
         }
         crate::release_plan::ensure_no_pending_release_transaction(root)?;
         operation
@@ -582,10 +582,11 @@ async fn run_locked(
         yes || dry_run,
         json_output,
     )?;
-    let package_spec =
-        reviewed.specs.first().map(String::as_str).ok_or_else(|| {
-            LpmError::Registry("internal typosquat guard returned no package".into())
-        })?;
+    let package_spec = reviewed
+        .specs
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| LpmError::Internal("typosquat guard returned no package".into()))?;
 
     // Resolve package reference into AddTarget.
     // `@lpm.dev/owner.name` → AddTarget::Lpm(PackageName); everything else
@@ -790,11 +791,14 @@ async fn run_locked(
         && let Err(e) =
             lpm_extractor::verify_integrity_file(downloaded.file.path(), integrity.as_ref())
     {
-        return Err(LpmError::Registry(format!(
-            "integrity verification failed for {}@{}: {e}",
-            target.display(),
-            version
-        )));
+        let (error, unreported) = e.with_note(format_args!(
+            "integrity verification failed for {}@{version}",
+            target.display()
+        ));
+        if let Some(note) = unreported {
+            output::warn(&note);
+        }
+        return Err(error);
     }
 
     // Extract tarball from the spooled file (bounded-memory
@@ -826,7 +830,7 @@ async fn run_locked(
     // so the Swift auto-default at `resolve_target_dir` is unaffected.
     let is_non_interactive = yes || json_output || !is_tty;
     if lpm_config.is_none() && target_path.is_none() && is_non_interactive {
-        return Err(LpmError::Registry(
+        return Err(LpmError::SourcePackage(
             "non-interactive mode (--yes, --json, or non-TTY) requires --path \
              for packages without lpm.config.json: cannot safely default a \
              target directory for arbitrary source copy"
@@ -1043,7 +1047,7 @@ async fn run_locked(
     };
 
     if files.is_empty() {
-        return Err(LpmError::Registry("no files to install".into()));
+        return Err(LpmError::SourcePackage("no files to install".into()));
     }
     ensure_unique_destinations(&files)?;
     ensure_portable_destinations(&files)?;
@@ -1222,13 +1226,21 @@ async fn run_locked(
         &optional_snapshot,
         &[install_hash_path.as_path()],
     )
-    .map_err(|e| LpmError::Registry(format!("failed to snapshot install state: {e}")))?;
+    .map_err(|e| {
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!("failed to snapshot install state: {e}"),
+        ))
+    })?;
     for (path, bytes) in added_sources_state_snapshot.files {
         tx.snapshot_optional_path_with_bytes(&path, bytes)
             .map_err(|error| {
-                LpmError::Registry(format!(
-                    "failed to snapshot source package record '{}': {error}",
-                    path.display()
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "failed to snapshot source package record '{}': {error}",
+                        path.display()
+                    ),
                 ))
             })?;
     }
@@ -1275,7 +1287,7 @@ async fn run_locked(
             .into_iter()
             .map(|validated| {
                 let parent = validated.parent().ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::SourcePackage(format!(
                         "destination '{}' has no parent",
                         validated.display()
                     ))
@@ -1300,7 +1312,7 @@ async fn run_locked(
                     canonical
                 };
                 let file_name = validated.file_name().ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::SourcePackage(format!(
                         "destination '{}' has no file name",
                         validated.display()
                     ))
@@ -1309,7 +1321,7 @@ async fn run_locked(
                 if let Ok(meta) = candidate.symlink_metadata()
                     && lpm_common::is_symlink_or_junction(&meta)
                 {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::SourcePackage(format!(
                         "destination '{}' is a symlink",
                         candidate.display()
                     )));
@@ -1335,7 +1347,7 @@ async fn run_locked(
         validate_source_delivery_namespace(&project_root_canonical, destination)?;
         let identity = portable_destination_identity(destination);
         if !final_identities.insert(identity) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "source package resolves multiple files to destination '{}'",
                 destination.display()
             )));
@@ -1445,9 +1457,12 @@ async fn run_locked(
                 tx.remove_dirs_on_rollback(missing_path_directories(project_dir, &absolute_backup));
                 tx.snapshot_optional_path(&absolute_backup)
                     .map_err(|error| {
-                        LpmError::Registry(format!(
-                            "failed to snapshot source backup '{}': {error}",
-                            absolute_backup.display()
+                        LpmError::Io(std::io::Error::new(
+                            error.kind(),
+                            format!(
+                                "failed to snapshot source backup '{}': {error}",
+                                absolute_backup.display()
+                            ),
                         ))
                     })?;
                 let written_backup =
@@ -1469,7 +1484,7 @@ async fn run_locked(
                         || previous.backup_digest.is_some()
                         || previous.backup_mode.is_some()
                 }) {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::SourcePackage(format!(
                         "source state for '{}' has backup metadata without overwrite ownership",
                         manifest_path.display()
                     )));
@@ -1489,9 +1504,12 @@ async fn run_locked(
             tx.snapshot_optional_path(dest_path)
         };
         snapshot_result.map_err(|error| {
-            LpmError::Registry(format!(
-                "failed to snapshot destination '{}': {error}",
-                dest_path.display()
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "failed to snapshot destination '{}': {error}",
+                    dest_path.display()
+                ),
             ))
         })?;
         let source_mode = crate::added_sources_state::source_delivery_mode(&src_path)?;
@@ -1930,7 +1948,7 @@ async fn run_locked(
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
         serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| {
-            LpmError::Registry(format!("failed to serialize add output: {error}"))
+            crate::output::json_output_error(error, "failed to serialize add output")
         })?;
         use std::io::Write as _;
         stdout.write_all(b"\n").map_err(LpmError::Io)?;

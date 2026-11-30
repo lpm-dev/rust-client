@@ -107,6 +107,22 @@ pub fn format_json_answer(value: &Value) -> Result<String, serde_json::Error> {
     format_json_answer_for_stdout(value, std::io::stdout().is_terminal())
 }
 
+/// The error for JSON output that couldn't be written, naming `context`: the
+/// stream's own [`lpm_common::LpmError::Io`] when writing failed, such as a
+/// closed pipe, or [`lpm_common::LpmError::Json`] when the value couldn't be
+/// serialized.
+pub fn json_output_error(error: serde_json::Error, context: &str) -> lpm_common::LpmError {
+    if error.is_io() {
+        let error = std::io::Error::from(error);
+        lpm_common::LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("{context}: {error}"),
+        ))
+    } else {
+        lpm_common::LpmError::Json(serde::ser::Error::custom(format!("{context}: {error}")))
+    }
+}
+
 fn format_json_answer_for_stdout(
     value: &Value,
     stdout_is_terminal: bool,
@@ -246,6 +262,53 @@ mod tests {
         let actual = format_json_answer_for_stdout(&value, false).expect("json answer formats");
 
         assert_eq!(actual, expected);
+    }
+
+    struct ClosedPipe;
+
+    impl std::io::Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn json_output_that_cannot_be_written_is_an_io_error_naming_its_output() {
+        let error = serde_json::to_writer(ClosedPipe, &serde_json::json!({ "ok": true }))
+            .expect_err("a closed pipe refuses the write");
+
+        let error = json_output_error(error, "failed to serialize add output");
+
+        assert_eq!(error.error_code(), "io");
+        let lpm_common::LpmError::Io(io) = &error else {
+            panic!("expected an IO error, got {error:?}");
+        };
+        assert_eq!(io.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(
+            error.to_string().contains("failed to serialize add output"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn json_output_that_cannot_be_serialized_is_a_json_error_naming_its_output() {
+        let unserializable = std::collections::BTreeMap::from([((1, 2), "value")]);
+        let error = serde_json::to_writer(std::io::sink(), &unserializable)
+            .expect_err("a map with tuple keys has no JSON form");
+
+        let error = json_output_error(error, "failed to serialize SBOM");
+
+        assert_eq!(error.error_code(), "json");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to serialize SBOM: key must be a string"),
+            "{error}"
+        );
     }
 
     #[test]

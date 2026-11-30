@@ -14,7 +14,7 @@ pub(super) fn validate_source_delivery_namespace(
     let relative = destination
         .strip_prefix(project_root_canonical)
         .map_err(|_| {
-            LpmError::Registry(format!(
+            LpmError::SourcePackage(format!(
                 "source delivery destination is outside the project: {}",
                 destination.display()
             ))
@@ -32,7 +32,7 @@ pub(super) fn validate_source_delivery_namespace(
         .next()
         .is_some_and(|component| names(component, lpm_common::PROJECT_STATE_DIR))
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "source delivery cannot write into the reserved .lpm state directory: {}",
             destination.display()
         )));
@@ -47,7 +47,7 @@ pub(super) fn validate_source_delivery_namespace(
         if is_record(crate::commands::publish_common::PROJECT_RECORD_FILES)
             || is_record(crate::commands::publish_common::PROJECT_RECORD_DIRS)
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "source delivery cannot write the project record {first}: {}",
                 destination.display()
             )));
@@ -58,7 +58,7 @@ pub(super) fn validate_source_delivery_namespace(
         matches!(component, std::path::Component::Normal(given)
             if given.to_str().is_some_and(lpm_common::names::is_git_dir_name))
     }) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "source delivery cannot write into a git directory: {}",
             destination.display()
         )));
@@ -70,7 +70,7 @@ pub(super) fn validate_source_delivery_namespace(
         .take_while(|ancestor| ancestor.starts_with(project_root_canonical))
         .find(|ancestor| lpm_common::git_directory::is_git_directory(ancestor))
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "source delivery cannot write into a git directory: {} is in {}",
             destination.display(),
             git_directory.display()
@@ -101,7 +101,7 @@ pub(super) fn validate_source_delivery_namespace(
             name,
             std::iter::once(".git").chain(reserved_at_root),
         ) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "source delivery cannot write {}: {} is the short name of .lpm, a git directory or a project record",
                 destination.display(),
                 name.to_string_lossy()
@@ -148,7 +148,7 @@ pub(super) fn validate_extracted_paths(
                 )
             })
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "path traversal detected: '{}' escapes target directory",
                 file.display()
             )));
@@ -172,11 +172,11 @@ fn resolve_safe_dest(
 ) -> Result<PathBuf, LpmError> {
     let dest = resolve_safe_dest_validate(target_root_canonical, target_dir, dest_rel)?;
     let parent = dest.parent().ok_or_else(|| {
-        LpmError::Registry(format!("destination '{}' has no parent", dest.display()))
+        LpmError::SourcePackage(format!("destination '{}' has no parent", dest.display()))
     })?;
     let parent_canonical = prepare_safe_dest_parent(parent, target_root_canonical)?;
     let file_name = dest.file_name().ok_or_else(|| {
-        LpmError::Registry(format!("destination '{}' has no file name", dest.display()))
+        LpmError::SourcePackage(format!("destination '{}' has no file name", dest.display()))
     })?;
     Ok(parent_canonical.join(file_name))
 }
@@ -240,7 +240,7 @@ pub(super) fn resolve_safe_dest_validate_planned(
     // Reject absolute `dest_rel`. `Path::join(absolute)` would
     // discard `target_dir` and route the write to the absolute path.
     if rel_path.is_absolute() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "destination '{dest_rel}' is absolute; only paths relative to the target are allowed"
         )));
     }
@@ -253,13 +253,13 @@ pub(super) fn resolve_safe_dest_validate_planned(
     for component in rel_path.components() {
         match component {
             std::path::Component::ParentDir => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "destination '{dest_rel}' contains '..'; \
                      parent-directory references are not allowed in destination paths"
                 )));
             }
             std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "destination '{dest_rel}' contains a root or drive component; \
                      only relative paths under the target are allowed"
                 )));
@@ -274,13 +274,13 @@ pub(super) fn resolve_safe_dest_validate_planned(
     // destination itself. `symlink_metadata` does NOT follow links.
     if !removed_by_preview && let Ok(metadata) = std::fs::symlink_metadata(&dest) {
         if lpm_common::is_symlink_or_junction(&metadata) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "destination '{}' is a symlink; refusing to write through it",
                 dest.display()
             )));
         }
         if !metadata.is_file() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "destination '{}' is not a regular file",
                 dest.display()
             )));
@@ -288,7 +288,7 @@ pub(super) fn resolve_safe_dest_validate_planned(
     }
 
     let parent = dest.parent().ok_or_else(|| {
-        LpmError::Registry(format!("destination '{}' has no parent", dest.display()))
+        LpmError::SourcePackage(format!("destination '{}' has no parent", dest.display()))
     })?;
 
     // Pre-mkdir ancestor canonicalization: walk up until we hit
@@ -302,7 +302,7 @@ pub(super) fn resolve_safe_dest_validate_planned(
             Ok(c) => break c,
             Err(_) => {
                 if !probe.pop() {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::SourcePackage(format!(
                         "could not find any existing ancestor of '{}'",
                         parent.display()
                     )));
@@ -313,7 +313,7 @@ pub(super) fn resolve_safe_dest_validate_planned(
     if !canonical_existing_ancestor.starts_with(target_root_canonical)
         && !target_root_canonical.starts_with(&canonical_existing_ancestor)
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "path containment violation: '{}' resolves outside target '{}'",
             dest.display(),
             target_root_canonical.display()
@@ -374,9 +374,12 @@ pub(super) struct CreatedDirectoryRollback {
 impl CreatedDirectoryRollback {
     pub(super) fn new(root_canonical: &Path) -> Result<Self, LpmError> {
         let root = open_destination_root(root_canonical).map_err(|error| {
-            LpmError::Registry(format!(
-                "could not retain destination rollback root '{}': {error}",
-                root_canonical.display()
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "could not retain destination rollback root '{}': {error}",
+                    root_canonical.display()
+                ),
             ))
         })?;
         Ok(Self {
@@ -402,7 +405,7 @@ impl CreatedDirectoryRollback {
         let relative = canonical
             .strip_prefix(&self.root_canonical)
             .map_err(|_| {
-                LpmError::Registry(format!(
+                LpmError::SourcePackage(format!(
                     "created destination directory '{}' is outside rollback root '{}'",
                     canonical.display(),
                     self.root_canonical.display()
@@ -506,28 +509,34 @@ fn prepare_safe_dest_parent_with(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 missing.push(probe.to_path_buf());
                 probe = probe.parent().ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::SourcePackage(format!(
                         "could not find an existing ancestor of '{}'",
                         parent.display()
                     ))
                 })?;
             }
             Err(error) => {
-                return Err(LpmError::Registry(format!(
-                    "could not inspect destination parent '{}': {error}",
-                    probe.display()
+                return Err(LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "could not inspect destination parent '{}': {error}",
+                        probe.display()
+                    ),
                 )));
             }
         }
     }
     let mut canonical_current = canonicalize(probe).map_err(|error| {
-        LpmError::Registry(format!(
-            "could not canonicalize existing destination ancestor '{}': {error}",
-            probe.display()
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "could not canonicalize existing destination ancestor '{}': {error}",
+                probe.display()
+            ),
         ))
     })?;
     if !canonical_current.starts_with(target_root_canonical) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "path containment violation: '{}' resolves outside target '{}'",
             parent.display(),
             target_root_canonical.display()
@@ -535,15 +544,18 @@ fn prepare_safe_dest_parent_with(
     }
 
     let mut current = open_destination_root(target_root_canonical).map_err(|error| {
-        LpmError::Registry(format!(
-            "could not open destination root '{}' without following links: {error}",
-            target_root_canonical.display()
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "could not open destination root '{}' without following links: {error}",
+                target_root_canonical.display()
+            ),
         ))
     })?;
     let existing_relative = canonical_current
         .strip_prefix(target_root_canonical)
         .map_err(|_| {
-            LpmError::Registry(format!(
+            LpmError::SourcePackage(format!(
                 "path containment violation: '{}' resolves outside target '{}'",
                 parent.display(),
                 target_root_canonical.display()
@@ -551,15 +563,18 @@ fn prepare_safe_dest_parent_with(
         })?;
     for component in existing_relative.components() {
         let std::path::Component::Normal(name) = component else {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "destination ancestor '{}' has an unsafe component",
                 canonical_current.display()
             )));
         };
         current = current.open_dir_nofollow(name).map_err(|error| {
-            LpmError::Registry(format!(
-                "could not open destination ancestor '{}' without following links: {error}",
-                canonical_current.display()
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "could not open destination ancestor '{}' without following links: {error}",
+                    canonical_current.display()
+                ),
             ))
         })?;
     }
@@ -567,7 +582,7 @@ fn prepare_safe_dest_parent_with(
     let mut created = Vec::with_capacity(missing.len());
     for directory in missing.iter().rev() {
         let name = directory.file_name().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::SourcePackage(format!(
                 "destination parent '{}' has no directory component",
                 directory.display()
             ))
@@ -575,22 +590,28 @@ fn prepare_safe_dest_parent_with(
         match create_directory(&current, name, directory) {
             Ok(created_child) => {
                 let created_identity = directory_identity(&created_child).map_err(|error| {
-                    LpmError::Registry(format!(
-                        "could not identify created destination parent '{}': {error}",
-                        directory.display()
+                    LpmError::Io(std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "could not identify created destination parent '{}': {error}",
+                            directory.display()
+                        ),
                     ))
                 })?;
                 canonical_current.push(name);
                 let child = current.open_dir_nofollow(name).map_err(|error| {
-                    LpmError::Registry(format!(
+                    LpmError::Io(std::io::Error::new(error.kind(), format!(
                         "could not open created destination parent '{}' without following links: {error}",
                         directory.display()
-                    ))
+                    )))
                 })?;
                 let published_identity = directory_identity(&child).map_err(|error| {
-                    LpmError::Registry(format!(
-                        "could not identify created destination parent '{}': {error}",
-                        directory.display()
+                    LpmError::Io(std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "could not identify created destination parent '{}': {error}",
+                            directory.display()
+                        ),
                     ))
                 })?;
                 if published_identity == created_identity {
@@ -601,18 +622,21 @@ fn prepare_safe_dest_parent_with(
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let child = current.open_dir_nofollow(name).map_err(|open_error| {
-                    LpmError::Registry(format!(
+                    LpmError::Io(std::io::Error::new(open_error.kind(), format!(
                         "could not open concurrently created destination parent '{}' without following links: {open_error}",
                         directory.display()
-                    ))
+                    )))
                 })?;
                 canonical_current.push(name);
                 current = child;
             }
             Err(error) => {
-                return Err(LpmError::Registry(format!(
-                    "could not create destination parent '{}': {error}",
-                    directory.display()
+                return Err(LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "could not create destination parent '{}': {error}",
+                        directory.display()
+                    ),
                 )));
             }
         }
@@ -623,15 +647,18 @@ fn prepare_safe_dest_parent_with(
     let parent_canonical = match canonicalize(parent) {
         Ok(parent_canonical) => parent_canonical,
         Err(error) => {
-            return Err(LpmError::Registry(format!(
-                "could not canonicalize destination parent '{}': {error}",
-                parent.display()
+            return Err(LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "could not canonicalize destination parent '{}': {error}",
+                    parent.display()
+                ),
             )));
         }
     };
     if parent_canonical != canonical_current || !parent_canonical.starts_with(target_root_canonical)
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "path containment violation post-create: '{}' resolves outside target or changed during creation '{}'",
             parent.display(),
             target_root_canonical.display()
@@ -1153,13 +1180,13 @@ mod tests {
         let err = resolve_safe_dest(&canonical, &target, "../../escaped/evil.txt")
             .expect_err("should reject");
         match err {
-            LpmError::Registry(msg) => {
+            LpmError::SourcePackage(msg) => {
                 assert!(
                     msg.contains("'..'") || msg.contains("parent-directory"),
                     "expected lexical `..` reject, got: {msg}"
                 );
             }
-            other => panic!("expected Registry error, got {other:?}"),
+            other => panic!("expected a source package error, got {other:?}"),
         }
 
         // No directory is created outside target_dir.
@@ -1200,13 +1227,13 @@ mod tests {
         let err = resolve_safe_dest(&canonical, &target, &abs_dest_str)
             .expect_err("should reject absolute dest");
         match err {
-            LpmError::Registry(msg) => {
+            LpmError::SourcePackage(msg) => {
                 assert!(
                     msg.contains("absolute"),
                     "expected lexical absolute-path reject, got: {msg}"
                 );
             }
-            other => panic!("expected Registry error, got {other:?}"),
+            other => panic!("expected a source package error, got {other:?}"),
         }
 
         // The external directory must not be created.
@@ -1232,11 +1259,11 @@ mod tests {
         let err = resolve_safe_dest(&canonical, &target, "foo/../bar.txt")
             .expect_err("should reject `..` in middle");
         match err {
-            LpmError::Registry(msg) => assert!(
+            LpmError::SourcePackage(msg) => assert!(
                 msg.contains("'..'") || msg.contains("parent-directory"),
                 "expected lexical `..` reject, got: {msg}"
             ),
-            other => panic!("expected Registry error, got {other:?}"),
+            other => panic!("expected a source package error, got {other:?}"),
         }
         // No `foo/` created inside target.
         assert!(
@@ -1260,11 +1287,11 @@ mod tests {
 
             let err = resolve_safe_dest(&canonical, target, "foo").expect_err("should reject");
             match err {
-                LpmError::Registry(msg) => assert!(
+                LpmError::SourcePackage(msg) => assert!(
                     msg.contains("symlink"),
                     "expected symlink-refusal error, got: {msg}"
                 ),
-                other => panic!("expected Registry error, got {other:?}"),
+                other => panic!("expected a source package error, got {other:?}"),
             }
         }
     }
@@ -1286,11 +1313,11 @@ mod tests {
             let err =
                 resolve_safe_dest(&canonical, target, "foo/bar.txt").expect_err("should reject");
             match err {
-                LpmError::Registry(msg) => assert!(
+                LpmError::SourcePackage(msg) => assert!(
                     msg.contains("path containment violation"),
                     "expected containment error, got: {msg}"
                 ),
-                other => panic!("expected Registry error, got {other:?}"),
+                other => panic!("expected a source package error, got {other:?}"),
             }
         }
     }
@@ -1331,11 +1358,11 @@ mod tests {
         let err = resolve_safe_dest_validate(&canonical, &target, "../../escaped/evil.txt")
             .expect_err("should reject");
         match err {
-            LpmError::Registry(msg) => assert!(
+            LpmError::SourcePackage(msg) => assert!(
                 msg.contains("'..'") || msg.contains("parent-directory"),
                 "expected `..` reject, got: {msg}"
             ),
-            other => panic!("expected Registry error, got {other:?}"),
+            other => panic!("expected a source package error, got {other:?}"),
         }
         assert!(
             !outer.path().join("escaped").exists(),
@@ -1356,11 +1383,11 @@ mod tests {
         let err = resolve_safe_dest_validate(&canonical, target, &abs_dest_str)
             .expect_err("should reject absolute path");
         match err {
-            LpmError::Registry(msg) => assert!(
+            LpmError::SourcePackage(msg) => assert!(
                 msg.contains("absolute"),
                 "expected absolute reject, got: {msg}"
             ),
-            other => panic!("expected Registry error, got {other:?}"),
+            other => panic!("expected a source package error, got {other:?}"),
         }
     }
 
@@ -1440,11 +1467,11 @@ mod tests {
             let err = resolve_safe_dest_validate(&canonical, &target, "dest.tsx")
                 .expect_err("should reject existing symlink at dest");
             match err {
-                LpmError::Registry(msg) => assert!(
+                LpmError::SourcePackage(msg) => assert!(
                     msg.contains("symlink"),
                     "expected symlink reject, got: {msg}"
                 ),
-                other => panic!("expected Registry error, got {other:?}"),
+                other => panic!("expected a source package error, got {other:?}"),
             }
         }
     }

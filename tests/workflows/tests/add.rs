@@ -6363,3 +6363,37 @@ async fn lpm_add_json_reports_a_bypass_rule_a_swift_source_dependency_install_us
         "{envelope:#}"
     );
 }
+
+#[tokio::test]
+async fn json_add_reports_an_unsafe_package_destination_as_a_source_package_error() {
+    let pkg = "add-traversal-fixture-json";
+    let mock = MockRegistry::start().await;
+    let tarball = make_traversal_tarball(pkg, "1.0.0", "../../escaped/evil.txt");
+    mock.with_package(pkg, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"add-traversal-json","version":"1.0.0"}"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg,
+            "--yes",
+            "--json",
+            "--path",
+            "src/copied",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm add --json");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "source_package", "{envelope}");
+    assert!(
+        envelope["error"].as_str().unwrap().starts_with(
+            "source package error: destination '../../escaped/evil.txt' contains '..'"
+        ),
+        "{envelope}"
+    );
+    assert!(!project.path().join("escaped").exists());
+}

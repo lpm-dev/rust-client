@@ -75,7 +75,7 @@ impl RemovalFileFingerprint {
         };
         let metadata = file.metadata().map_err(LpmError::Io)?;
         if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "refusing source removal path that is not a regular file: {}",
                 path.display()
             )));
@@ -199,7 +199,7 @@ impl RemovalDestinationGuard {
             let file = options.open(path).map_err(LpmError::Io)?;
             let metadata = file.metadata().map_err(LpmError::Io)?;
             if !metadata.is_file() {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "refusing source removal guard that is not a regular file: {}",
                     path.display()
                 )));
@@ -226,7 +226,7 @@ impl RemovalDestinationGuard {
         #[cfg(not(unix))]
         {
             let expected = RemovalFileFingerprint::from_path(path)?.ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::ProjectFile(format!(
                     "source removal guard disappeared: {}",
                     path.display()
                 ))
@@ -281,7 +281,7 @@ impl RemovalDestinationGuard {
 fn regular_file_permissions(path: &Path) -> Result<std::fs::Permissions, LpmError> {
     let metadata = std::fs::symlink_metadata(path).map_err(LpmError::Io)?;
     if !metadata.is_file() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "refusing source backup that is not a regular file: {}",
             path.display()
         )));
@@ -296,7 +296,7 @@ fn apply_recorded_file_permissions(
 ) -> Result<(), LpmError> {
     let metadata = std::fs::symlink_metadata(path).map_err(LpmError::Io)?;
     if !metadata.is_file() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "refusing to set the mode of a non-file source backup: {}",
             path.display()
         )));
@@ -340,7 +340,7 @@ impl RemovalTransaction {
             .strip_prefix(&self.project_dir)
             .or_else(|_| path.strip_prefix(&self.canonical_project))
             .map_err(|_| {
-                LpmError::Registry(format!(
+                LpmError::SourcePackage(format!(
                     "source removal transaction path is outside the project: {}",
                     path.display()
                 ))
@@ -350,7 +350,7 @@ impl RemovalTransaction {
                 .components()
                 .all(|component| matches!(component, std::path::Component::Normal(_)))
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "source removal transaction path is unsafe: {}",
                 path.display()
             )));
@@ -360,13 +360,13 @@ impl RemovalTransaction {
 
     fn validate_parent(&self, path: &Path) -> Result<(), LpmError> {
         let parent = path.parent().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::SourcePackage(format!(
                 "source removal transaction path has no parent: {}",
                 path.display()
             ))
         })?;
         let relative_parent = parent.strip_prefix(&self.canonical_project).map_err(|_| {
-            LpmError::Registry(format!(
+            LpmError::SourcePackage(format!(
                 "source removal transaction path is outside the project: {}",
                 path.display()
             ))
@@ -374,7 +374,7 @@ impl RemovalTransaction {
         let mut current = self.canonical_project.clone();
         let root_metadata = std::fs::symlink_metadata(&current).map_err(LpmError::Io)?;
         if lpm_common::is_symlink_or_junction(&root_metadata) || !root_metadata.is_dir() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "source removal project root is linked or not a directory: {}",
                 current.display()
             )));
@@ -383,7 +383,7 @@ impl RemovalTransaction {
             current.push(component);
             let metadata = std::fs::symlink_metadata(&current).map_err(LpmError::Io)?;
             if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_dir() {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "source removal transaction has a linked or non-directory parent: {}",
                     current.display()
                 )));
@@ -610,7 +610,7 @@ fn fingerprint_skill_directory(
         let entry = entry.map_err(LpmError::Io)?;
         let path = entry.path();
         let fingerprint = RemovalFileFingerprint::from_path(&path)?.ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::ProjectFile(format!(
                 "package skill entry disappeared during validation: {}",
                 path.display()
             ))
@@ -625,7 +625,7 @@ fn verify_skill_directory(plan: &PlannedSkillDirectory) -> Result<(), LpmError> 
     if !crate::commands::skills::package::is_materialized_directory(&plan.path)
         || fingerprint_skill_directory(&plan.path)? != plan.entries
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProjectFile(format!(
             "package skill directory changed during source removal: {}",
             plan.path.display()
         )));
@@ -646,14 +646,14 @@ fn fingerprint_editor_link(path: &Path) -> Result<Option<EditorLinkFingerprint>,
             .map_err(LpmError::Io);
     }
     if !metadata.is_file() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "refusing Cursor package skill entry that is not a file: {}",
             path.display()
         )));
     }
     RemovalFileFingerprint::from_path(path)?.map_or_else(
         || {
-            Err(LpmError::Registry(format!(
+            Err(LpmError::ProjectFile(format!(
                 "Cursor package skill entry disappeared during validation: {}",
                 path.display()
             )))
@@ -673,7 +673,7 @@ fn verify_editor_link(plan: &PlannedEditorLink) -> Result<(), LpmError> {
         _ => false,
     };
     if !matches {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProjectFile(format!(
             "Cursor package skill entry changed during source removal: {}",
             plan.path.display()
         )));
@@ -692,14 +692,14 @@ fn contained_real_directory(
         Err(error) => return Err(LpmError::Io(error)),
     };
     if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_dir() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "refusing {label} that is not a real directory: {}",
             path.display()
         )));
     }
     let canonical = path.canonicalize().map_err(LpmError::Io)?;
     if !canonical.starts_with(canonical_project) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "refusing {label} outside the project: {}",
             path.display()
         )));
@@ -721,7 +721,7 @@ fn plan_skill_removal(
         .and_then(|_| lpm_common::PackageName::parse(package_key).ok())
         .map(|package| package.short());
     if expected_short.as_deref() != Some(recorded_short) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "source state skill identity '{recorded_short}' does not match package '{package_key}'"
         )));
     }
@@ -736,14 +736,14 @@ fn plan_skill_removal(
         let directory = skills_root.join(recorded_short);
         if contained_real_directory(canonical_project, &directory, "package skill directory")? {
             if !crate::commands::skills::package::is_materialized_directory(&directory) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "refusing package skill directory without complete materialization provenance: {}",
                     directory.display()
                 )));
             }
             skill_names = crate::commands::skills::package::materialized_skill_names(&directory)
                 .ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::ProjectFile(format!(
                         "package skill directory changed during validation: {}",
                         directory.display()
                     ))
@@ -833,7 +833,7 @@ fn validate_file_record(
         {
             Ok(RecordedBackup::NotOverwritten)
         }
-        None => Err(LpmError::Registry(format!(
+        None => Err(LpmError::SourcePackage(format!(
             "source state for '{}' has incomplete file provenance",
             manifest_path.display()
         ))),
@@ -843,7 +843,7 @@ fn validate_file_record(
                 || file.backup_digest.is_some()
                 || file.backup_mode.is_some()
             {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "source state for '{}' has invalid create provenance",
                     manifest_path.display()
                 )));
@@ -852,19 +852,19 @@ fn validate_file_record(
         }
         Some(AddedSourceFileAction::Overwrite) => {
             if file.backup_mode.is_some_and(|mode| mode & !0o7777 != 0) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "source state for '{}' has an invalid backup mode",
                     manifest_path.display()
                 )));
             }
             if file.installed_digest.is_none() {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "source state for '{}' has no installed integrity",
                     manifest_path.display()
                 )));
             }
             let recorded_backup = file.backup_path.as_deref().ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::SourcePackage(format!(
                     "source state for '{}' has no overwrite backup",
                     manifest_path.display()
                 ))
@@ -875,7 +875,7 @@ fn validate_file_record(
                 recorded_backup,
             )?;
             if file.backup_digest.is_none() {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "source overwrite backup '{}' has no recorded backup integrity",
                     relative_backup.display()
                 )));
@@ -964,7 +964,7 @@ fn plan_file_removals(
             successors.get(&(manifest_path.as_path(), installed_digest))
         {
             if candidate_packages.len() != 1 {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "source state has an ambiguous overwrite chain for '{}'",
                     manifest_path.display()
                 )));
@@ -986,7 +986,7 @@ fn plan_file_removals(
             .here();
             let fingerprint = |path: &Path| {
                 RemovalFileFingerprint::from_path(path)?.ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::ProjectFile(format!(
                         "source overwrite backup disappeared during planning: {}",
                         path.display()
                     ))
@@ -1173,7 +1173,7 @@ fn apply_planned_file_removal(
             .expected_destination
             .matches_path(&planned.destination)?
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProjectFile(format!(
             "tracked source path changed during removal: {}",
             planned.manifest_path.display()
         )));
@@ -1248,7 +1248,7 @@ fn plan_owned_directory_cleanup(
             continue;
         }
         if !tracked_ancestors.contains(directory) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "added-source owned directory '{}' is not an ancestor of a tracked file",
                 directory.display()
             )));
@@ -1368,7 +1368,7 @@ fn owned_directory_tree(directories: &[PathBuf]) -> Result<OwnedDirectoryTree, L
         let mut parent = None;
         for component in directory.components() {
             let std::path::Component::Normal(name) = component else {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "source removal directory path is unsafe: {}",
                     directory.display()
                 )));
@@ -1397,7 +1397,7 @@ fn owned_directory_tree(directories: &[PathBuf]) -> Result<OwnedDirectoryTree, L
             parent = Some(index);
         }
         let Some(index) = parent else {
-            return Err(LpmError::Registry(
+            return Err(LpmError::SourcePackage(
                 "source removal directory path is empty".to_string(),
             ));
         };
@@ -1469,7 +1469,7 @@ fn open_owned_directory_child(
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "added-source owned directory is linked or not a directory: {}: {error}",
                 node.relative.display()
             )));
@@ -1477,7 +1477,7 @@ fn open_owned_directory_child(
     };
     let metadata = child.dir_metadata().map_err(LpmError::Io)?;
     if !metadata.is_dir() || cap_metadata_is_link_or_reparse(&metadata) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "added-source owned directory is linked or not a directory: {}",
             node.relative.display()
         )));
@@ -1602,18 +1602,19 @@ fn prune_owned_empty_directories_with_operations(
             }),
         }),
         Err(error) if crate::install_recovery::source_moves_active() => Err(error),
-        Err(error) => {
-            restore_pruned_directories_with(&root, &tree, &mut on_restore_operation).map_err(
-                |rollback_error| {
-                    LpmError::Registry(format!(
-                        "owned-directory cleanup failed ({error}) and its directory rollback was incomplete: {rollback_error}"
-                    ))
-                },
-            )?;
-            Err(LpmError::Registry(format!(
-                "owned-directory cleanup failed and was rolled back: {error}"
-            )))
-        }
+        Err(error) => Err(
+            match restore_pruned_directories_with(&root, &tree, &mut on_restore_operation) {
+                Ok(()) => {
+                    with_cleanup_note(error, "owned-directory cleanup failed and was rolled back")
+                }
+                Err(rollback_error) => with_cleanup_note(
+                    error,
+                    format_args!(
+                        "owned-directory cleanup failed and its directory rollback was incomplete: {rollback_error}"
+                    ),
+                ),
+            },
+        ),
     }
 }
 
@@ -1660,7 +1661,7 @@ fn prune_owned_directory_children(
                     if parent_identities[child].as_ref()
                         != Some(&directory_identity(&parent).map_err(LpmError::Io)?)
                     {
-                        return Err(LpmError::Registry(format!(
+                        return Err(LpmError::ProjectFile(format!(
                             "owned directory parent changed during cleanup: {}",
                             tree.nodes[child].relative.display()
                         )));
@@ -1718,9 +1719,12 @@ fn quarantine_and_prune_owned_directory(
     let (private_name, private_directory) =
         crate::directory_transaction::create_private_directory_in_project(parent, "prune")
             .map_err(|error| {
-                LpmError::Registry(format!(
-                    "could not stage owned directory '{}': {error}",
-                    node.relative.display()
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "could not stage owned directory '{}': {error}",
+                        node.relative.display()
+                    ),
                 ))
             })?;
     if let Err(error) = on_operation(
@@ -1729,9 +1733,12 @@ fn quarantine_and_prune_owned_directory(
         &node.name,
         &node.relative,
     ) {
-        let failure = LpmError::Registry(format!(
-            "could not prune owned directory '{}': {error}",
-            node.relative.display()
+        let failure = LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "could not prune owned directory '{}': {error}",
+                node.relative.display()
+            ),
         ));
         return Err(discard_private_prune_directory_after_failure(
             private_directory,
@@ -1749,16 +1756,20 @@ fn quarantine_and_prune_owned_directory(
             cleanup?;
             return Ok(false);
         }
-        let failure = LpmError::Registry(format!(
-            "could not quarantine owned directory '{}': {error}",
-            node.relative.display()
+        let failure = LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "could not quarantine owned directory '{}': {error}",
+                node.relative.display()
+            ),
         ));
-        return match cleanup {
-            Ok(()) => Err(failure),
-            Err(cleanup_error) => Err(LpmError::Registry(format!(
-                "{failure}; discarding its private prune directory also failed: {cleanup_error}"
-            ))),
-        };
+        return Err(match cleanup {
+            Ok(()) => failure,
+            Err(cleanup_error) => with_cleanup_note(
+                failure,
+                format_args!("discarding its private prune directory also failed: {cleanup_error}"),
+            ),
+        });
     }
     let quarantined = match crate::directory_transaction::open_directory_for_publication(
         &private_directory,
@@ -1805,9 +1816,12 @@ fn quarantine_and_prune_owned_directory(
             private_directory,
             quarantined,
             node,
-            LpmError::Registry(format!(
-                "could not snapshot security for owned directory '{}': {error}",
-                node.relative.display()
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "could not snapshot security for owned directory '{}': {error}",
+                    node.relative.display()
+                ),
             )),
         ));
     }
@@ -1838,9 +1852,12 @@ fn quarantine_and_prune_owned_directory(
             private_directory,
             quarantined,
             node,
-            LpmError::Registry(format!(
-                "could not prune quarantined owned directory '{}': {error}",
-                node.relative.display()
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "could not prune quarantined owned directory '{}': {error}",
+                    node.relative.display()
+                ),
             )),
         ));
     }
@@ -1860,9 +1877,12 @@ fn quarantine_and_prune_owned_directory(
                 private_directory,
                 quarantined,
                 node,
-                LpmError::Registry(format!(
-                    "could not retain quarantined owned directory '{}': {error}",
-                    node.relative.display()
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "could not retain quarantined owned directory '{}': {error}",
+                        node.relative.display()
+                    ),
                 )),
             ));
         }
@@ -1874,9 +1894,12 @@ fn quarantine_and_prune_owned_directory(
             private_directory,
             restore_handle,
             node,
-            LpmError::Registry(format!(
-                "could not prune quarantined owned directory '{}': {error}",
-                node.relative.display()
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "could not prune quarantined owned directory '{}': {error}",
+                    node.relative.display()
+                ),
             )),
         ));
     }
@@ -1888,9 +1911,12 @@ fn quarantine_and_prune_owned_directory(
         &node.name,
         &node.relative,
     ) {
-        let failure = LpmError::Registry(format!(
-            "could not discard private prune directory for '{}': {error}",
-            node.relative.display()
+        let failure = LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "could not discard private prune directory for '{}': {error}",
+                node.relative.display()
+            ),
         ));
         return Err(discard_private_prune_directory_after_failure(
             private_directory,
@@ -1907,9 +1933,12 @@ fn discard_private_prune_directory(
     node: &OwnedDirectoryNode,
 ) -> Result<(), LpmError> {
     crate::directory_transaction::discard_private_directory(directory).map_err(|error| {
-        LpmError::Registry(format!(
-            "could not discard private prune directory for '{}': {error}",
-            node.relative.display()
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "could not discard private prune directory for '{}': {error}",
+                node.relative.display()
+            ),
         ))
     })
 }
@@ -1921,9 +1950,10 @@ fn discard_private_prune_directory_after_failure(
 ) -> LpmError {
     match discard_private_prune_directory(directory, node) {
         Ok(()) => failure,
-        Err(cleanup_error) => LpmError::Registry(format!(
-            "{failure}; discarding its private prune directory also failed: {cleanup_error}"
-        )),
+        Err(cleanup_error) => with_cleanup_note(
+            failure,
+            format_args!("discarding its private prune directory also failed: {cleanup_error}"),
+        ),
     }
 }
 
@@ -1943,10 +1973,22 @@ fn restore_owned_entry_after_prune_failure(
         node,
     ) {
         Ok(()) => failure,
-        Err(rollback_error) => LpmError::Registry(format!(
-            "{failure}; restoring the quarantined owned directory also failed: {rollback_error}"
-        )),
+        Err(rollback_error) => with_cleanup_note(
+            failure,
+            format_args!("restoring the quarantined owned directory also failed: {rollback_error}"),
+        ),
     }
+}
+
+/// `failure` with a cleanup that failed after it, or the rollback that
+/// followed it, joined to its message under its own code; warned instead
+/// when the error can't carry text.
+fn with_cleanup_note(failure: LpmError, note: impl std::fmt::Display) -> LpmError {
+    let (error, unreported) = failure.with_note(note);
+    if let Some(note) = unreported {
+        crate::output::warn(&note);
+    }
+    error
 }
 
 fn restore_quarantined_owned_entry(
@@ -1973,9 +2015,12 @@ fn restore_quarantined_owned_entry(
         )
     };
     publication.map_err(|error| {
-        LpmError::Registry(format!(
-            "could not restore quarantined replacement for '{}': {error}",
-            node.relative.display()
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "could not restore quarantined replacement for '{}': {error}",
+                node.relative.display()
+            ),
         ))
     })?;
     drop(quarantined);
@@ -2083,10 +2128,10 @@ fn restore_pruned_directories_with(
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(LpmError::Registry(format!(
+        Err(LpmError::Io(std::io::Error::other(format!(
             "owned-directory rollback was incomplete: {}",
             errors.join(", ")
-        )))
+        ))))
     }
 }
 
@@ -2715,7 +2760,7 @@ fn open_removal_root_directory(path: &Path) -> Result<Dir, LpmError> {
         .map_err(LpmError::Io)?;
     let metadata = file.metadata().map_err(LpmError::Io)?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "source removal project root is linked or not a directory: {}",
             path.display()
         )));
@@ -2960,6 +3005,16 @@ pub async fn run(project_dir: &Path, package: &str, json_output: bool) -> Result
     )
 }
 
+/// A guarded file that changed since this command read it is a project
+/// file error; any other failure to check it is an IO error of its kind.
+fn guarded_file_error(kind: std::io::ErrorKind, message: String) -> LpmError {
+    if kind == std::io::ErrorKind::InvalidData {
+        LpmError::ProjectFile(message)
+    } else {
+        LpmError::Io(std::io::Error::new(kind, message))
+    }
+}
+
 async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveResult, LpmError> {
     crate::install_recovery::enable_source_recovery();
     let (mut state, state_snapshot) =
@@ -2971,7 +3026,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         return Ok(LockedRemoveResult::empty());
     };
     if !state_snapshot.exists() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProjectFile(format!(
             "the source package record disappeared while locating '{package_key}'"
         )));
     }
@@ -2987,7 +3042,12 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         .collect();
     let mut manifest_transaction =
         crate::manifest_tx::ManifestTransaction::snapshot_install_state(&[], &[], &[]).map_err(
-            |error| LpmError::Registry(format!("failed to snapshot source removal state: {error}")),
+            |error| {
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("failed to snapshot source removal state: {error}"),
+                ))
+            },
         )?;
     for (path, bytes) in state_snapshot.files {
         let snapshot = match bytes {
@@ -2995,10 +3055,13 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             None => manifest_transaction.snapshot_optional_path_with_bytes(&path, None),
         };
         snapshot.map_err(|error| {
-            LpmError::Registry(format!(
-                "failed to snapshot source package record '{}': {error}",
-                path.display()
-            ))
+            guarded_file_error(
+                error.kind(),
+                format!(
+                    "failed to snapshot source package record '{}': {error}",
+                    path.display()
+                ),
+            )
         })?;
     }
 
@@ -3048,10 +3111,13 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             manifest_transaction
                 .snapshot_path_with_bytes_if_unchanged(&manifest_path, dependency_plan.original)
                 .map_err(|error| {
-                    LpmError::Registry(format!(
-                        "failed to snapshot source removal manifest '{}': {error}",
-                        manifest_path.display()
-                    ))
+                    guarded_file_error(
+                        error.kind(),
+                        format!(
+                            "failed to snapshot source removal manifest '{}': {error}",
+                            manifest_path.display()
+                        ),
+                    )
                 })?;
             manifest_transaction.invalidate_path_on_rollback(install_hash.clone());
             (
@@ -3095,7 +3161,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         match mutation {
             PlannedBackupMutation::Delete { path, expected } => {
                 if !expected.matches_path(&path)? {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::ProjectFile(format!(
                         "source overwrite backup changed during removal: {}",
                         path.display()
                     )));
@@ -3111,7 +3177,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
                 if !expected_source.matches_path(&source)?
                     || !expected_destination.matches_path(&destination)?
                 {
-                    return Err(LpmError::Registry(
+                    return Err(LpmError::ProjectFile(
                         "source overwrite provenance changed during removal".to_string(),
                     ));
                 }
@@ -3126,7 +3192,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
                 if !expected_source.matches_path(&source)?
                     || RemovalFileFingerprint::from_path(&destination)?.is_some()
                 {
-                    return Err(LpmError::Registry(
+                    return Err(LpmError::ProjectFile(
                         "source overwrite provenance changed during removal".to_string(),
                     ));
                 }
@@ -3166,16 +3232,19 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             .expect("manifest body and original fingerprint are planned together")
             .matches_path(&manifest_path)?
         {
-            return Err(LpmError::Registry(
+            return Err(LpmError::ProjectFile(
                 "package.json changed during source removal".to_string(),
             ));
         }
         manifest_transaction
             .restore_only_if_unchanged(&manifest_path, &manifest_body)
             .map_err(|error| {
-                LpmError::Registry(format!(
-                    "failed to guard source removal manifest '{}': {error}",
-                    manifest_path.display()
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "failed to guard source removal manifest '{}': {error}",
+                        manifest_path.display()
+                    ),
                 ))
             })?;
         let expected = lpm_common::read_text_file_capped(
@@ -3195,7 +3264,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             None => RemovalFileFingerprint::from_path(path)?.is_none(),
         };
         if !unchanged {
-            return Err(LpmError::Registry(
+            return Err(LpmError::ProjectFile(
                 "the source package record changed during source removal".to_string(),
             ));
         }
@@ -3206,15 +3275,18 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         manifest_transaction
             .restore_only_if_current(path)
             .map_err(|error| {
-                LpmError::Registry(format!(
-                    "failed to guard source package record '{}': {error}",
-                    path.display()
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "failed to guard source package record '{}': {error}",
+                        path.display()
+                    ),
                 ))
             })?;
     }
     manifest_transaction
         .verify_guarded_paths()
-        .map_err(|error| LpmError::Registry(error.to_string()))?;
+        .map_err(|error| guarded_file_error(error.kind(), error.to_string()))?;
 
     let directory_cleanup =
         prune_owned_empty_directories(&canonical_project, owned_directory_cleanup)?;
@@ -3261,7 +3333,7 @@ fn render_result(
             kept_skills: kept_skills.as_deref(),
         })
         .map_err(|error| {
-            LpmError::Registry(format!("failed to serialize remove output: {error}"))
+            crate::output::json_output_error(error, "failed to serialize remove output")
         })?;
         if let Some(reconciled) = dependency_skills {
             crate::commands::install::attach_dependency_skills(&mut output, reconciled);
@@ -3269,7 +3341,7 @@ fn render_result(
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
         serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| {
-            LpmError::Registry(format!("failed to serialize remove output: {error}"))
+            crate::output::json_output_error(error, "failed to serialize remove output")
         })?;
         stdout.write_all(b"\n").map_err(LpmError::Io)?;
         return Ok(());
@@ -3426,7 +3498,17 @@ mod tests {
             }
         };
 
-        assert!(error.to_string().contains("was rolled back"));
+        assert_eq!(error.error_code(), "io", "{error}");
+        let message = error.to_string();
+        assert!(
+            message.starts_with("IO error: could not prune owned directory 'legacy': "),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("; owned-directory cleanup failed and was rolled back"),
+            "{message}"
+        );
+        assert_eq!(message.matches("error:").count(), 1, "{message}");
         assert!(project.path().join("legacy/nested").is_dir());
         #[cfg(unix)]
         assert_eq!(
@@ -3528,7 +3610,13 @@ mod tests {
             |_| {},
         );
 
-        assert!(result.is_err());
+        let Err(error) = result else {
+            panic!("injected handle clone failure unexpectedly succeeded");
+        };
+        assert_eq!(
+            error.to_string(),
+            "IO error: could not retain quarantined owned directory 'legacy': injected handle clone failure; owned-directory cleanup failed and was rolled back"
+        );
         assert!(project.path().join("legacy").is_dir());
         assert!(private_prune_paths(project.path()).is_empty());
     }
@@ -3551,7 +3639,16 @@ mod tests {
             |_| {},
         );
 
-        assert!(result.is_err());
+        let Err(error) = result else {
+            panic!("injected private wrapper failure unexpectedly succeeded");
+        };
+        assert_eq!(error.error_code(), "io", "{error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("IO error: could not discard private prune directory for 'legacy': "),
+            "{error}"
+        );
         assert!(project.path().join("legacy").is_dir());
         assert!(private_prune_paths(project.path()).is_empty());
     }

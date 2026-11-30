@@ -36,7 +36,7 @@ impl SwiftTraversal {
         if existing == version {
             return Ok(false);
         }
-        Err(LpmError::Registry(format!(
+        Err(LpmError::SourcePackage(format!(
             "Swift source dependency '{}' resolved to incompatible versions '{}' and '{}'",
             sanitize_terminal_inline(package),
             sanitize_terminal_inline(existing),
@@ -49,7 +49,7 @@ impl SwiftTraversal {
             return Ok(false);
         };
         let requirement = lpm_semver::VersionReq::parse(range).map_err(|_| {
-            LpmError::Registry(format!(
+            LpmError::InvalidVersionRange(format!(
                 "invalid Swift source dependency range '{}' for '{}'",
                 sanitize_terminal_inline(range),
                 sanitize_terminal_inline(package)
@@ -65,7 +65,7 @@ impl SwiftTraversal {
         if requirement.matches(&resolved) {
             return Ok(true);
         }
-        Err(LpmError::Registry(format!(
+        Err(LpmError::SourcePackage(format!(
             "Swift source dependency '{}' requires '{}', but the source graph already selected '{}'",
             sanitize_terminal_inline(package),
             sanitize_terminal_inline(range),

@@ -136,7 +136,7 @@ fn resolve_noninteractive_required_config_inner(
             values.insert(key.clone(), value);
             inserted_any = true;
         } else if required {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "required configuration '{key}' has no default; provide it in the package spec as '?{key}=value'"
             )));
         }
@@ -159,7 +159,7 @@ pub(super) fn validate_declared_config_values(
     };
     for key in values.keys() {
         if !schema.contains_key(key) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "configuration '{key}' is not declared by this package"
             )));
         }
@@ -178,7 +178,7 @@ pub(super) fn validate_declared_config_values(
             .unwrap_or("string");
         if value.is_empty() {
             if required {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "required configuration '{key}' cannot be empty"
                 )));
             }
@@ -196,7 +196,7 @@ pub(super) fn validate_declared_config_values(
 
         match field_type {
             "boolean" if value != "true" && value != "false" => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "configuration '{key}' must be 'true' or 'false', got '{value}'"
                 )));
             }
@@ -218,7 +218,7 @@ pub(super) fn validate_declared_config_values(
                     .unwrap_or(false);
                 let selections = value.split(',').map(str::trim).collect::<Vec<_>>();
                 if !multi && selections.len() != 1 {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::SourcePackage(format!(
                         "configuration '{key}' accepts one selection"
                     )));
                 }
@@ -226,7 +226,7 @@ pub(super) fn validate_declared_config_values(
                     .iter()
                     .find(|selection| selection.is_empty() || !options.contains(**selection))
                 {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::SourcePackage(format!(
                         "configuration '{key}' has invalid selection '{invalid}'"
                     )));
                 }
@@ -524,7 +524,7 @@ fn normalize_logical_path(path: &str) -> String {
 fn validate_source_selector(pattern: &str) -> Result<(), LpmError> {
     let path = Path::new(pattern);
     if pattern.is_empty() || path.is_absolute() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "source selector '{pattern}' must be a non-empty relative path"
         )));
     }
@@ -536,7 +536,7 @@ fn validate_source_selector(pattern: &str) -> Result<(), LpmError> {
                 | std::path::Component::Prefix(_)
         )
     }) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "source selector '{pattern}' contains a parent, root, or drive component"
         )));
     }
@@ -666,16 +666,16 @@ pub(super) fn collect_source_with_fallback(
         && let Some(source) = doc.get("lpm").and_then(|lpm| lpm.get("source"))
     {
         let source_dir = source.as_str().ok_or_else(|| {
-            LpmError::Registry("package.json lpm.source must be a string".to_string())
+            LpmError::SourcePackage("package.json lpm.source must be a string".to_string())
         })?;
         validate_source_selector(source_dir)?;
         let source_path = extract_dir.join(source_dir);
         let source_path = source_path.canonicalize().map_err(|error| {
-            LpmError::Registry(format!("invalid lpm.source '{source_dir}': {error}"))
+            LpmError::SourcePackage(format!("invalid lpm.source '{source_dir}': {error}"))
         })?;
         let extract_canonical = extract_dir.canonicalize()?;
         if !source_path.starts_with(&extract_canonical) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "lpm.source '{source_dir}' resolves outside the extracted package"
             )));
         }
@@ -693,10 +693,10 @@ pub(super) fn collect_source_with_fallback(
             let src = source_path
                 .strip_prefix(&extract_canonical)
                 .map(|path| normalize_logical_path(&path.to_string_lossy()))
-                .map_err(|_| LpmError::Registry("lpm.source escaped extraction".into()))?;
+                .map_err(|_| LpmError::SourcePackage("lpm.source escaped extraction".into()))?;
             return Ok(vec![(src, name)]);
         }
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::SourcePackage(format!(
             "lpm.source '{source_dir}' is not a regular file or directory"
         )));
     }

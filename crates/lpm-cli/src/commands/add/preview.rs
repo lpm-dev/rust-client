@@ -114,7 +114,7 @@ impl PreviewState {
             .directories
             .contains(&super::paths::portable_destination_identity(path))
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "source destination '{}' conflicts with a planned directory",
                 path.display()
             )));
@@ -122,7 +122,7 @@ impl PreviewState {
         for parent in path.ancestors().skip(1) {
             let identity = super::paths::portable_destination_identity(parent);
             if self.paths.get(&identity).is_some_and(Option::is_some) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::SourcePackage(format!(
                     "source destination '{}' requires a directory at planned file '{}'",
                     path.display(),
                     parent.display()
@@ -173,7 +173,7 @@ impl PreviewState {
     pub fn ensure_unchanged(&self) -> Result<(), LpmError> {
         for (path, expected) in &self.observed_directories {
             if &directory_entries(path)? != expected {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::ProjectFile(format!(
                     "project directory changed during source preview: {}. Run the preview again",
                     path.display()
                 )));
@@ -181,7 +181,7 @@ impl PreviewState {
         }
         for (path, expected) in &self.observed {
             if &digest_if_present(path)? != expected {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::ProjectFile(format!(
                     "project file changed during source preview: {}. Run the preview again",
                     path.display()
                 )));
