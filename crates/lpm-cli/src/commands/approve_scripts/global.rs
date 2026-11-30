@@ -193,29 +193,10 @@ async fn run_global_under_store_lock(
     dry_run: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    // Mirror `run()`'s argument validation.
-    if yes && list {
-        return Err(LpmError::Script(
-            "`--list` is read-only and conflicts with `--yes`. \
-             Pick one: `--list` to inspect, or `--yes` to approve."
-                .into(),
-        ));
-    }
-    if list && package.is_some() {
-        return Err(LpmError::Script(
-            "`--list` cannot take a package name argument. \
-             It prints the entire blocked set in read-only mode."
-                .into(),
-        ));
-    }
-    if group && (yes || package.is_some()) {
-        return Err(LpmError::Script(
-            "`--group` only affects `lpm approve-scripts --global --list` and the \
-             interactive global review. It does not apply to `--yes` or direct package approval."
-                .into(),
-        ));
-    }
-
+    debug_assert!(
+        !(list && (yes || package.is_some())) && !(group && (yes || package.is_some())),
+        "the parser rejects `--list` or `--group` with `--yes` or a package"
+    );
     let root = lpm_common::LpmRoot::from_env()?;
     let aggregate = crate::global_blocked_set::aggregate_blocked_across_globals(&root)?;
     let effective_group = group || aggregate.rows.len() > GROUP_AUTO_THRESHOLD;
@@ -313,12 +294,14 @@ async fn run_global_under_store_lock(
         // `--dry-run` without --list / --yes / <pkg> hits this too:
         // an interactive preview still needs a TTY to render the
         // prompts, so the error stays the same.
-        return Err(LpmError::Script(format!(
-            "`lpm approve-scripts --global` needs a TTY for the interactive walk \
-             ({} global package(s) with blocked scripts). Pass `--list` to inspect, \
-             `--yes` to bulk-approve, or `<pkg>` to approve one.",
-            aggregate.rows.len(),
-        )));
+        return Err(LpmError::ConfirmationRequired {
+            command: "lpm approve-scripts --global",
+            change: format!(
+                "approve all {} blocked global package(s) at once",
+                aggregate.rows.len()
+            ),
+            help: super::approve_without_asking_help(true, dry_run),
+        });
     }
     run_global_interactive(
         &root,
@@ -793,7 +776,7 @@ pub(super) async fn run_global_named(
                 .collect();
             keys.sort();
             keys.dedup();
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Ambiguous(format!(
                 "package '{arg}' is ambiguous in the global blocked set — {} rows match. \
                  Re-run with an artifact-qualified candidate to disambiguate. Candidates: {}",
                 candidates.len(),
@@ -1365,47 +1348,21 @@ pub(super) async fn run_global_interactive(
             }
         }
 
-        commit_global_approval_batch(
+        let decisions = GlobalReviewDecisions {
+            approved: &approved,
+            skipped: &skipped,
+            pending_approvals: &pending_approvals,
+            quit_early,
+        };
+        return finish_global_review(
             root,
-            &pending_approvals,
+            aggregate,
+            decisions,
             dry_run,
             provenance_context,
             &provenance,
         )
-        .await?;
-        println!();
-        if dry_run {
-            output::info(&format!(
-                "DRY RUN — would approve {}, skip {}, leave {} remaining. No changes written.",
-                approved.len(),
-                skipped.len(),
-                aggregate.rows.len() - approved.len() - skipped.len(),
-            ));
-        } else if !approved.is_empty() {
-            output::success(&format!(
-                "{} approved, {} skipped, {} remaining.",
-                approved.len(),
-                skipped.len(),
-                aggregate.rows.len() - approved.len() - skipped.len(),
-            ));
-            // Always emit the rerun hint when at least one row was
-            // approved — `emit_rerun_hint_stderr` owns the empty-origins
-            // fallback (actionable "run --list to see which globals were
-            // affected" prose), so guarding here would silently drop
-            // that fallback when an aggregate row arrives without
-            // origins (defensive: shouldn't happen, but the hint is
-            // load-bearing if it does).
-            let origins = union_origins(approved.iter().copied());
-            emit_rerun_hint_stderr(&origins);
-        } else {
-            output::success(&format!(
-                "{} approved, {} skipped, {} remaining.",
-                approved.len(),
-                skipped.len(),
-                aggregate.rows.len() - approved.len() - skipped.len(),
-            ));
-        }
-        return Ok(());
+        .await;
     }
 
     // Flat interactive path: per-row review with explicit prompts.
@@ -1413,6 +1370,7 @@ pub(super) async fn run_global_interactive(
     // point — there is no bulk action (parity with the grouped
     // `approve_all` shortcut which IS gated, and the project-level
     // interactive walk which is also per-row).
+    let mut quit_early = false;
     for row in &aggregate.rows {
         print_aggregate_card(row, card_provenance(row));
         if let Some(refused) = refusal(row) {
@@ -1449,42 +1407,93 @@ pub(super) async fn run_global_interactive(
                 approved.push(row);
             }
             "skip" => skipped.push(row),
-            "quit" => break,
+            "quit" => {
+                quit_early = true;
+                break;
+            }
             _ => unreachable!(),
         }
     }
-    commit_global_approval_batch(
+    let decisions = GlobalReviewDecisions {
+        approved: &approved,
+        skipped: &skipped,
+        pending_approvals: &pending_approvals,
+        quit_early,
+    };
+    finish_global_review(
         root,
-        &pending_approvals,
+        aggregate,
+        decisions,
         dry_run,
         provenance_context,
         &provenance,
     )
+    .await
+}
+
+/// What an interactive global review decided by the time it ended.
+struct GlobalReviewDecisions<'a, 'r> {
+    approved: &'a [&'r crate::global_blocked_set::AggregateBlockedRow],
+    skipped: &'a [&'r crate::global_blocked_set::AggregateBlockedRow],
+    pending_approvals: &'a [&'r crate::global_blocked_set::AggregateBlockedRow],
+    quit_early: bool,
+}
+
+/// Ends an interactive global review: writes what was approved and reports
+/// the tally. A Quit keeps the approvals made before it, as its prompt
+/// promises, and still ends as a declined confirmation, since the review
+/// stopped before its end.
+async fn finish_global_review(
+    root: &lpm_common::LpmRoot,
+    aggregate: &crate::global_blocked_set::AggregateBlockedSet,
+    decisions: GlobalReviewDecisions<'_, '_>,
+    dry_run: bool,
+    provenance_context: ApprovalProvenanceContext<'_>,
+    provenance: &HashMap<crate::provenance_fetch::ProvenanceArtifactKey, ProvenanceStatus>,
+) -> Result<(), LpmError> {
+    let GlobalReviewDecisions {
+        approved,
+        skipped,
+        pending_approvals,
+        quit_early,
+    } = decisions;
+    commit_global_approval_batch(
+        root,
+        pending_approvals,
+        dry_run,
+        provenance_context,
+        provenance,
+    )
     .await?;
+    let remaining = aggregate.rows.len() - approved.len() - skipped.len();
     println!();
     if dry_run {
         output::info(&format!(
-            "DRY RUN — would approve {}, skip {}, leave {} remaining. No changes written.",
+            "DRY RUN — would approve {}, skip {}, leave {remaining} remaining. No changes written.",
             approved.len(),
             skipped.len(),
-            aggregate.rows.len() - approved.len() - skipped.len(),
         ));
-    } else if !approved.is_empty() {
+    } else if !quit_early {
         output::success(&format!(
-            "{} approved, {} skipped, {} remaining.",
+            "{} approved, {} skipped, {remaining} remaining.",
             approved.len(),
             skipped.len(),
-            aggregate.rows.len() - approved.len() - skipped.len(),
         ));
-        let origins = union_origins(approved.iter().copied());
-        emit_rerun_hint_stderr(&origins);
-    } else {
-        output::success(&format!(
-            "{} approved, {} skipped, {} remaining.",
-            approved.len(),
-            skipped.len(),
-            aggregate.rows.len() - approved.len() - skipped.len(),
-        ));
+    }
+    if !dry_run && !approved.is_empty() {
+        // `emit_rerun_hint_stderr` owns the empty-origins fallback, so it
+        // runs whenever a row was approved, even one without origins.
+        emit_rerun_hint_stderr(&union_origins(approved.iter().copied()));
+    }
+    if quit_early {
+        return Err(LpmError::ConfirmationDeclined(if approved.is_empty() {
+            format!("Quit before approving anything; {remaining} still blocked.")
+        } else {
+            format!(
+                "Quit after {} approval(s), which were kept; {remaining} still blocked.",
+                approved.len()
+            )
+        }));
     }
     Ok(())
 }

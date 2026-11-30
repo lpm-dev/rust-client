@@ -105,7 +105,7 @@ fn apply_upgrade_commit(
     let marker_commands = match status {
         InstallRootStatus::Ready { commands } => commands,
         other => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Global(format!(
                 "install root for '{}' failed validation: {other:?}. Recovery will reconcile \
                  on next `lpm` invocation.",
                 prep.name
@@ -157,7 +157,7 @@ fn apply_upgrade_commit(
         );
         let wal_record = abort_upgrade_in_manifest(manifest, staged, &prep.name, &detail);
         return Err(UpgradeCommitError {
-            error: Box::new(LpmError::Script(detail)),
+            error: Box::new(LpmError::Global(detail)),
             wal_record: Some(wal_record),
         });
     }
@@ -195,7 +195,7 @@ fn apply_upgrade_commit(
         );
         let wal_record = abort_upgrade_in_manifest(manifest, staged, &prep.name, &rollback_reason);
         return Err(UpgradeCommitError {
-            error: Box::new(LpmError::Script(format!(
+            error: Box::new(LpmError::Global(format!(
                 "upgrade of '{}' would conflict with another globally-installed package's \
              commands: {}. The pre-upgrade install is unchanged. Resolve the conflict (uninstall \
              the other package or use --alias to remap the command name) and retry.",
@@ -281,11 +281,11 @@ fn apply_upgrade_commit(
                 restore_failures.join("; ")
             );
             tracing::warn!("update -g rollback: deferring '{}': {combined}", prep.name);
-            return Err(LpmError::Script(combined).into());
+            return Err(LpmError::Global(combined).into());
         }
         let wal_record = abort_upgrade_in_manifest(manifest, staged, &prep.name, &detail);
         return Err(UpgradeCommitError {
-            error: Box::new(LpmError::Script(detail)),
+            error: Box::new(LpmError::Global(detail)),
             wal_record: Some(wal_record),
         });
     }

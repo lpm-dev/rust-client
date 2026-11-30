@@ -27,14 +27,14 @@ pub(super) fn prepare_locked(
     let mut manifest = read_for(root)?;
 
     if manifest.packages.contains_key(&resolved.name) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "'{}' is already installed globally. Use `lpm global update {}` to upgrade or \
              `lpm uninstall -g {}` first. (Use `lpm global update` to upgrade in-place.)",
             resolved.name, resolved.name, resolved.name
         )));
     }
     if manifest.pending.contains_key(&resolved.name) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "'{}' is already being installed by another process. Wait for it to finish or \
              check `~/.lpm/global/.tx.lock.pid` for a stale lock.",
             resolved.name
@@ -55,7 +55,7 @@ pub(super) fn prepare_locked(
     // third-party tooling does not honour `\\?\` long-path prefixes).
     lpm_common::check_install_path_budget(&install_root)?;
     let install_leaf = install_root.file_name().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Global(format!(
             "global install root has no final path component: {}",
             install_root.display()
         ))

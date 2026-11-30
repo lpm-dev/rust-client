@@ -605,6 +605,20 @@ pub enum LpmError {
         help: &'static str,
     },
 
+    /// The user answered "no" at an interactive confirmation, and the command
+    /// stopped without making its change. No prompt runs under `--json` or
+    /// without a terminal, so this only ever shows as a "cancelled" line.
+    #[error("{0}")]
+    #[diagnostic(code(lpm::confirmation_declined))]
+    ConfirmationDeclined(String),
+
+    /// An argument mistake found after parsing, wrong in any directory and on
+    /// any machine. `kind` names it as the argument parser would, so a usage
+    /// error reads the same whichever stage caught it.
+    #[error("{message}")]
+    #[diagnostic(code(lpm::usage))]
+    Usage { kind: UsageKind, message: String },
+
     #[error("forbidden: {0}")]
     #[diagnostic(
         code(lpm::forbidden),
@@ -643,11 +657,11 @@ pub enum LpmError {
         entitlement_source: Option<String>,
     },
 
+    /// Something asked for doesn't exist: a package, version or file in the
+    /// registry, or a script, package or file on this machine. The message
+    /// names the next step, since no single hint fits all of them.
     #[error("not found: {0}")]
-    #[diagnostic(
-        code(lpm::not_found),
-        help("Check the package name and try `lpm search` to find packages.")
-    )]
+    #[diagnostic(code(lpm::not_found))]
     NotFound(String),
 
     #[error("{0}")]
@@ -666,12 +680,12 @@ pub enum LpmError {
     )]
     RateLimited { retry_after_secs: u64 },
 
+    /// A script, lifecycle phase, task or service command couldn't start or
+    /// failed.
     #[error("script error: {0}")]
     #[diagnostic(
         code(lpm::script),
-        help(
-            "Check package.json scripts or lpm.json tasks. Run `lpm run` to list available commands."
-        )
+        help("Check the command in package.json scripts or lpm.json tasks.")
     )]
     Script(String),
 
@@ -815,6 +829,115 @@ pub enum LpmError {
         help("Check your workspace configuration in package.json or pnpm-workspace.yaml")
     )]
     Workspace(String),
+
+    /// A global package couldn't be installed, linked, updated or removed.
+    #[error("global package error: {0}")]
+    #[diagnostic(code(lpm::global))]
+    Global(String),
+
+    /// A dependency patch couldn't be made, applied or removed.
+    #[error("patch error: {0}")]
+    #[diagnostic(code(lpm::patch))]
+    Patch(String),
+
+    /// `lpm dev` couldn't set up, run or tear down its own frontend,
+    /// endpoints, services or state; a failing child process is `script`.
+    #[error("lpm dev error: {0}")]
+    #[diagnostic(code(lpm::dev))]
+    Dev(String),
+
+    /// `lpm release` or `lpm version` refused or couldn't finish the
+    /// version change.
+    #[error("release error: {0}")]
+    #[diagnostic(code(lpm::release))]
+    Release(String),
+
+    /// `lpm migrate` couldn't translate the project from another package
+    /// manager, or restore it.
+    #[error("migration error: {0}")]
+    #[diagnostic(code(lpm::migrate))]
+    Migrate(String),
+
+    /// `lpm deploy` refused the output directory or the selection.
+    #[error("deploy error: {0}")]
+    #[diagnostic(code(lpm::deploy))]
+    Deploy(String),
+
+    /// A managed Node.js or Bun runtime couldn't be resolved, downloaded,
+    /// verified or installed. Plugin engines are [`LpmError::Engine`].
+    #[error("runtime error: {0}")]
+    #[diagnostic(code(lpm::runtime))]
+    Runtime(String),
+
+    /// `lpm audit` couldn't complete or verify its result. Findings are
+    /// not errors.
+    #[error("audit error: {0}")]
+    #[diagnostic(code(lpm::audit))]
+    Audit(String),
+
+    /// `lpm exec`, `lpm dlx`, `lpm create` or `lpm <file>` couldn't prepare
+    /// what to run.
+    #[error("exec error: {0}")]
+    #[diagnostic(code(lpm::exec))]
+    Exec(String),
+
+    /// `lpm.lock` is missing, unreadable, unwritable, or too old or
+    /// incomplete to answer.
+    #[error("lockfile error: {0}")]
+    #[diagnostic(code(lpm::lockfile))]
+    Lockfile(String),
+
+    /// The project's own `package.json` can't be read, parsed or written,
+    /// or one of its fields is invalid.
+    #[error("package.json error: {0}")]
+    #[diagnostic(code(lpm::package_json))]
+    PackageJson(String),
+
+    /// An LPM setting in `~/.lpm/config.toml` or an `LPM_*` variable has an
+    /// invalid value, or can't be read or written.
+    #[error("config error: {0}")]
+    #[diagnostic(code(lpm::config))]
+    Config(String),
+
+    /// The system hosts file couldn't be planned, updated or cleaned.
+    #[error("hosts file error: {0}")]
+    #[diagnostic(code(lpm::hosts))]
+    Hosts(String),
+
+    /// `lpm ports` couldn't stop a process, or refused to.
+    #[error("ports error: {0}")]
+    #[diagnostic(code(lpm::ports))]
+    Ports(String),
+
+    /// `lpm query` couldn't analyze every package, so its answer would be
+    /// unreliable.
+    #[error("query error: {0}")]
+    #[diagnostic(code(lpm::query))]
+    Query(String),
+
+    /// A name on the command line matches several things, such as two
+    /// versions or two artifacts of one package. The message lists the
+    /// candidates to qualify it with.
+    #[error("ambiguous name: {0}")]
+    #[diagnostic(code(lpm::ambiguous))]
+    Ambiguous(String),
+
+    /// A bulk action refused items that each need a person's review first,
+    /// as `approve-scripts --yes` does for packages outside the green tier.
+    #[error("review required: {0}")]
+    #[diagnostic(code(lpm::review_required))]
+    ReviewRequired(String),
+
+    /// A state LPM should never reach, such as a poisoned lock or a
+    /// panicked task.
+    #[error("internal error: {0}")]
+    #[diagnostic(
+        code(lpm::internal),
+        help(
+            "This is a bug in LPM. Please report it at https://github.com/lpm-dev/rust-client/issues with the command you ran."
+        )
+    )]
+    Internal(String),
 
     #[error(
         "invalid recursive catalog entry for dependency '{dependency}' in catalog '{catalog}': catalog entry value '{specifier}' cannot use the catalog protocol recursively"
@@ -995,13 +1118,134 @@ pub enum LpmError {
     SecurityApprovalRequired(Box<SecurityApprovalRequiredErrorContext>),
 }
 
+/// The kind of an argument mistake, in the argument parser's own words:
+/// [`UsageKind::as_str`] matches the `kind` of the parser's usage errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageKind {
+    ArgumentConflict,
+    InvalidValue,
+    ValueValidation,
+    MissingRequiredArgument,
+    TooManyValues,
+    TooFewValues,
+    WrongNumberOfValues,
+    UnknownArgument,
+    InvalidSubcommand,
+    MissingSubcommand,
+}
+
+impl UsageKind {
+    /// The `kind` a JSON usage error carries.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ArgumentConflict => "argument_conflict",
+            Self::InvalidValue => "invalid_value",
+            Self::ValueValidation => "value_validation",
+            Self::MissingRequiredArgument => "missing_required_argument",
+            Self::TooManyValues => "too_many_values",
+            Self::TooFewValues => "too_few_values",
+            Self::WrongNumberOfValues => "wrong_number_of_values",
+            Self::UnknownArgument => "unknown_argument",
+            Self::InvalidSubcommand => "invalid_subcommand",
+            Self::MissingSubcommand => "missing_subcommand",
+        }
+    }
+}
+
 /// Relay codes that mean the account can't run a tunnel.
 pub const TUNNEL_ACCESS_CODES: [&str; 3] =
     ["plan_required", "billing_inactive", "account_not_found"];
 
+/// Rebuilds a message-carrying [`LpmError`] with `note` appended to its
+/// message, or hands it back unchanged when its variant isn't listed.
+macro_rules! append_note {
+    ($error:expr, $note:expr, [$($variant:ident),* $(,)?]) => {
+        match $error {
+            $(LpmError::$variant(message) => {
+                (LpmError::$variant(format!("{message}; {}", $note)), None)
+            })*
+            LpmError::Io(error) => (
+                LpmError::Io(std::io::Error::new(error.kind(), format!("{error}; {}", $note))),
+                None,
+            ),
+            other => (other, Some($note.to_string())),
+        }
+    };
+}
+
 impl LpmError {
-    /// Whether the registry said the thing asked for doesn't exist, or that
-    /// it hides it: a 404, however it was described.
+    /// Appends `note`, such as a cleanup that failed after this error or the
+    /// step it interrupted, to the error's message, keeping its code: the
+    /// error a command reports, and so its JSON `error_code`, stays the one
+    /// that happened first. An error whose message can't carry the note (a
+    /// child's exit status, a cancelled prompt, a declined confirmation, a
+    /// structured or classified error) comes back unchanged with the note,
+    /// for the caller to report some other way.
+    #[must_use]
+    pub fn with_note(self, note: impl fmt::Display) -> (Self, Option<String>) {
+        append_note!(
+            self,
+            note,
+            [
+                InvalidPackageName,
+                InvalidIntegrity,
+                InvalidVersion,
+                InvalidVersionRange,
+                Registry,
+                PublicationUnavailable,
+                PeerDependency,
+                Network,
+                CredentialStorage,
+                CredentialStorageLocked,
+                Forbidden,
+                NotFound,
+                Script,
+                Cert,
+                LpmHome,
+                Sandbox,
+                Tunnel,
+                Proxy,
+                Store,
+                ProjectFile,
+                ProjectLayout,
+                Task,
+                Plugin,
+                Engine,
+                Workspace,
+                Global,
+                Patch,
+                Dev,
+                Release,
+                Migrate,
+                Deploy,
+                Runtime,
+                Audit,
+                Exec,
+                Lockfile,
+                PackageJson,
+                Config,
+                Hosts,
+                Ports,
+                Query,
+                Ambiguous,
+                ReviewRequired,
+                Internal,
+                SelfUpdatePaused,
+                SelfUpdateRateLimited,
+                ProvenanceVerification,
+                ProvenanceUnavailable,
+                SelfUpdate,
+                SecurityFloor,
+                SecurityApprovalStore,
+            ]
+        )
+    }
+
+    /// Whether the thing asked for doesn't exist: a registry's 404, however
+    /// it was described, or a [`LpmError::NotFound`] raised locally, such as
+    /// a missing script or file. Test it only on the result of a call whose
+    /// local misses may take the same branch as a registry's 404; a
+    /// registry fallback taken for a missing local file would be a bug.
     pub fn is_not_found(&self) -> bool {
         match self {
             LpmError::NotFound(_) => true,
@@ -1051,7 +1295,9 @@ impl LpmError {
         }
     }
 
-    /// The HTTP status of a registry's refusal, when the error is one.
+    /// The HTTP status of a registry's refusal, when the error is one. A
+    /// [`LpmError::NotFound`] counts as 404, raised locally or not, with the
+    /// same caveat as [`Self::is_not_found`].
     pub fn http_status(&self) -> Option<u16> {
         match self {
             LpmError::Http { status, .. } => Some(*status),
@@ -1147,6 +1393,8 @@ impl LpmError {
             LpmError::BrowserApprovalRequired { .. } => "browser_approval_required",
             LpmError::OtpInvalid { .. } => "otp_invalid",
             LpmError::ConfirmationRequired { .. } => "confirmation_required",
+            LpmError::ConfirmationDeclined(_) => "confirmation_declined",
+            LpmError::Usage { .. } => "usage",
             LpmError::Forbidden(_) => "forbidden",
             LpmError::NpmFirewallBlocked(_) => "npm_firewall_blocked",
             LpmError::NpmFirewallEntitlementRequired { .. } => "npm_firewall_entitlement_required",
@@ -1179,6 +1427,24 @@ impl LpmError {
             LpmError::Plugin(_) => "plugin",
             LpmError::Engine(_) => "engine",
             LpmError::Workspace(_) => "workspace",
+            LpmError::Global(_) => "global",
+            LpmError::Patch(_) => "patch",
+            LpmError::Dev(_) => "dev",
+            LpmError::Release(_) => "release",
+            LpmError::Migrate(_) => "migrate",
+            LpmError::Deploy(_) => "deploy",
+            LpmError::Runtime(_) => "runtime",
+            LpmError::Audit(_) => "audit",
+            LpmError::Exec(_) => "exec",
+            LpmError::Lockfile(_) => "lockfile",
+            LpmError::PackageJson(_) => "package_json",
+            LpmError::Config(_) => "config",
+            LpmError::Hosts(_) => "hosts",
+            LpmError::Ports(_) => "ports",
+            LpmError::Query(_) => "query",
+            LpmError::Ambiguous(_) => "ambiguous",
+            LpmError::ReviewRequired(_) => "review_required",
+            LpmError::Internal(_) => "internal",
             LpmError::CatalogEntryInvalidRecursiveDefinition { .. } => {
                 "catalog_entry_invalid_recursive_definition"
             }
@@ -1925,6 +2191,119 @@ mod tests {
             available_versions: Some(1),
             newest_version: Some("1.0.0".into()),
             derivation: None,
+        }
+    }
+
+    #[test]
+    fn a_local_miss_is_not_found_without_a_registry_search_hint() {
+        let missing = LpmError::NotFound("no script named 'tset' in package.json".into());
+
+        assert_eq!(missing.error_code(), "not_found");
+        assert!(missing.help().is_none());
+    }
+
+    #[test]
+    fn each_area_failure_has_its_own_code_and_leaves_the_fix_to_its_message() {
+        for (error, code) in [
+            (LpmError::Global("x".into()), "global"),
+            (LpmError::Patch("x".into()), "patch"),
+            (LpmError::Dev("x".into()), "dev"),
+            (LpmError::Release("x".into()), "release"),
+            (LpmError::Migrate("x".into()), "migrate"),
+            (LpmError::Deploy("x".into()), "deploy"),
+            (LpmError::Runtime("x".into()), "runtime"),
+            (LpmError::Audit("x".into()), "audit"),
+            (LpmError::Exec("x".into()), "exec"),
+            (LpmError::Lockfile("x".into()), "lockfile"),
+            (LpmError::PackageJson("x".into()), "package_json"),
+            (LpmError::Config("x".into()), "config"),
+            (LpmError::Hosts("x".into()), "hosts"),
+            (LpmError::Ports("x".into()), "ports"),
+            (LpmError::Query("x".into()), "query"),
+            (LpmError::Ambiguous("x".into()), "ambiguous"),
+            (LpmError::ReviewRequired("x".into()), "review_required"),
+            (
+                LpmError::ConfirmationDeclined("x".into()),
+                "confirmation_declined",
+            ),
+            (
+                LpmError::Usage {
+                    kind: UsageKind::ArgumentConflict,
+                    message: "x".into(),
+                },
+                "usage",
+            ),
+        ] {
+            assert_eq!(error.error_code(), code);
+            assert!(error.help().is_none(), "{code} must not carry a fixed hint");
+        }
+    }
+
+    #[test]
+    fn an_internal_error_asks_for_a_bug_report() {
+        let error = LpmError::Internal("dev state lock is poisoned".into());
+
+        assert_eq!(error.error_code(), "internal");
+        assert!(
+            error
+                .help()
+                .unwrap()
+                .to_string()
+                .contains("https://github.com/lpm-dev/rust-client/issues")
+        );
+    }
+
+    #[test]
+    fn a_script_error_hint_no_longer_points_at_listing_scripts() {
+        let help = LpmError::Script("failed to execute 'vite'".into())
+            .help()
+            .unwrap()
+            .to_string();
+
+        assert!(help.contains("package.json scripts"));
+        assert!(!help.contains("lpm run"));
+    }
+
+    #[test]
+    fn a_note_joins_the_message_and_the_first_errors_code_stays() {
+        let (error, unreported) = LpmError::Dev("endpoint publish failed".into())
+            .with_note("restoring routes also failed");
+        assert_eq!(error.error_code(), "dev");
+        assert_eq!(
+            error.to_string(),
+            "lpm dev error: endpoint publish failed; restoring routes also failed"
+        );
+        assert!(unreported.is_none());
+
+        let (io, unreported) = LpmError::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "disk full",
+        ))
+        .with_note("the journal was preserved");
+        let LpmError::Io(inner) = &io else {
+            panic!("an I/O error stays an I/O error: {io:?}");
+        };
+        assert_eq!(inner.kind(), std::io::ErrorKind::StorageFull);
+        assert!(
+            io.to_string()
+                .ends_with("disk full; the journal was preserved")
+        );
+        assert!(unreported.is_none());
+    }
+
+    #[test]
+    fn a_status_or_a_declined_prompt_hands_its_note_back_unchanged() {
+        for error in [
+            LpmError::ExitCode(130),
+            LpmError::ConfirmationDeclined("Unpublish cancelled".into()),
+        ] {
+            let code = error.error_code();
+            let (error, unreported) = error.with_note("stopping the tunnel also failed");
+            assert_eq!(error.error_code(), code);
+            assert_eq!(
+                unreported.as_deref(),
+                Some("stopping the tunnel also failed")
+            );
         }
     }
 }

@@ -612,33 +612,7 @@ fn malformed_trusted_dependencies_is_not_treated_as_an_empty_trust_list() {
     let error = extract_trusted_dependencies(&manifest)
         .expect_err("malformed trustedDependencies must fail instead of defaulting to empty");
     assert!(error.to_string().contains("trustedDependencies"));
-}
-
-// ── Argument validation ─────────────────────────────────────────
-
-#[tokio::test]
-async fn approve_scripts_yes_and_list_together_hard_errors() {
-    let _security_backend = security_test_backend_without_auto_approval();
-    let dir = tempdir().unwrap();
-    write_default_manifest(dir.path());
-    write_state(dir.path(), vec![make_blocked("esbuild", "0.25.1")]);
-    let err = run(dir.path(), None, true, true, false, true)
-        .await
-        .unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("--list") && msg.contains("--yes"));
-}
-
-#[tokio::test]
-async fn approve_scripts_list_with_pkg_arg_hard_errors() {
-    let _security_backend = security_test_backend_without_auto_approval();
-    let dir = tempdir().unwrap();
-    write_default_manifest(dir.path());
-    write_state(dir.path(), vec![make_blocked("esbuild", "0.25.1")]);
-    let err = run(dir.path(), Some("esbuild"), false, true, false, true)
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("--list"));
+    assert_eq!(error.error_code(), "package_json");
 }
 
 #[tokio::test]
@@ -1254,6 +1228,7 @@ fn yes_gate_refuses_single_amber() {
         StaticTier::Amber,
     )];
     let err = enforce_tiered_yes_gate(&blocked, GateScope::Project).expect_err("amber must refuse");
+    assert_eq!(err.error_code(), "review_required");
     let msg = err.to_string();
     assert!(msg.contains("--yes refuses"), "got: {msg}");
     assert!(msg.contains("playwright@1.48.0"), "got: {msg}");
@@ -2662,8 +2637,8 @@ fn group_remaining_rows_by_origin_omits_rows_already_decided_everywhere() {
     assert_eq!(ts_rows[0].name, "sharp");
 }
 
-/// End-to-end: `run_global_named` surfaces the ambiguity as a
-/// Script error whose message names all candidates so the user
+/// End-to-end: `run_global_named` surfaces the ambiguity as an
+/// `ambiguous` error whose message names all candidates so the user
 /// can re-run with a disambiguating `name@version`.
 #[tokio::test]
 async fn run_global_named_surfaces_bare_name_ambiguity_with_candidates() {
@@ -2695,6 +2670,7 @@ async fn run_global_named_surfaces_bare_name_ambiguity_with_candidates() {
     .await
     .unwrap_err();
     let msg = err.to_string();
+    assert_eq!(err.error_code(), "ambiguous");
     assert!(msg.contains("ambiguous"), "error must say ambiguous: {msg}");
     assert!(
         msg.contains("esbuild@0.25.1") && msg.contains("esbuild@0.25.2"),
@@ -3599,26 +3575,6 @@ async fn run_global_named_errors_for_unknown_package() {
     assert!(msg.contains("--global --list"));
 }
 
-/// `--list --yes` together are rejected with the same error shape
-/// as the project-scoped flow.
-#[tokio::test]
-async fn run_global_rejects_list_plus_yes() {
-    let tmp = std::env::temp_dir();
-    let _env = scoped_lpm_home(&tmp);
-    let err = run_global(
-        &unreachable_registry(),
-        None,
-        true,
-        true,
-        false,
-        false,
-        true,
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("conflicts with `--yes`"));
-}
-
 #[tokio::test]
 async fn run_global_grouped_interactive_path_is_reachable() {
     let tmp = tempdir().unwrap();
@@ -3641,8 +3597,22 @@ async fn run_global_grouped_interactive_path_is_reachable() {
     )
     .await
     .unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("needs a TTY for the interactive walk"));
+    assert_eq!(err.error_code(), "confirmation_required");
+    assert!(
+        err.to_string()
+            .starts_with("`lpm approve-scripts --global` needs `--yes`")
+    );
+}
+
+#[test]
+fn the_no_terminal_help_keeps_the_scope_and_the_preview() {
+    let global_preview = super::approve_without_asking_help(true, true);
+    assert!(global_preview.contains("lpm approve-scripts --global --list"));
+    assert!(global_preview.contains("--global <pkg> --dry-run"));
+
+    let project = super::approve_without_asking_help(false, false);
+    assert!(!project.contains("--global") && !project.contains("--dry-run"));
+    assert!(project.contains("only when none needs individual review"));
 }
 
 /// --group auto-enable threshold constant is at the expected value.

@@ -104,7 +104,7 @@ pub(super) fn extract_trusted_dependencies(
         return Ok(TrustedDependencies::default());
     };
     serde_json::from_value(td_value.clone()).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::PackageJson(format!(
             "package.json `lpm.trustedDependencies` is malformed: {error}; refusing to overwrite it"
         ))
     })
@@ -128,17 +128,17 @@ pub(super) fn write_back(
         manifest["lpm"] = serde_json::json!({});
     }
     if !manifest["lpm"].is_object() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::PackageJson(
             "package.json `lpm` field is not a JSON object — refusing to write".into(),
         ));
     }
 
     let td_value = serde_json::to_value(trusted)
-        .map_err(|e| LpmError::Registry(format!("failed to serialize trustedDependencies: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("failed to serialize trustedDependencies: {e}")))?;
     manifest["lpm"]["trustedDependencies"] = td_value;
 
     let updated = serde_json::to_string_pretty(manifest)
-        .map_err(|e| LpmError::Registry(format!("failed to serialize package.json: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("failed to serialize package.json: {e}")))?;
 
     lpm_common::write_file_atomic(pkg_json_path, format!("{updated}\n")).map_err(|e| {
         LpmError::Io(std::io::Error::new(
@@ -157,7 +157,7 @@ pub(super) fn ensure_manifest_unchanged(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )?;
     if current_text != reviewed_manifest_text {
-        return Err(LpmError::Script(
+        return Err(LpmError::PackageJson(
             "package.json changed while approve-scripts was reviewing it; no approvals were written. Review the current manifest and retry."
                 .into(),
         ));

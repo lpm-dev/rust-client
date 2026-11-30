@@ -81,14 +81,14 @@ fn run_under_lock(root: &LpmRoot, package: &str) -> Result<UninstallOutcome, Lpm
         Some(a) => a,
         None => {
             let package_safe = sanitize_for_terminal(package);
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::NotFound(format!(
                 "'{package_safe}' is not globally installed. Run `lpm global list` to see what is."
             )));
         }
     };
     if manifest.pending.contains_key(package) {
         let package_safe = sanitize_for_terminal(package);
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "'{package_safe}' has an in-flight install. Wait for it to finish (or fail) before \
              uninstalling."
         )));
@@ -113,7 +113,7 @@ fn run_under_lock(root: &LpmRoot, package: &str) -> Result<UninstallOutcome, Lpm
     ) {
         Ok(abs) => abs,
         Err(reason) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Global(format!(
                 "uninstall of '{}' refused: install-root path {:?} is structurally invalid \
                      ({reason}). The manifest may be poisoned — inspect ~/.lpm/global/manifest.toml \
                      before retrying.",
@@ -123,7 +123,7 @@ fn run_under_lock(root: &LpmRoot, package: &str) -> Result<UninstallOutcome, Lpm
         }
     };
     let install_leaf = Path::new(&active.root).file_name().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Global(format!(
             "uninstall of '{}' refused: install-root path {:?} has no final path component",
             sanitize_for_terminal(package),
             sanitize_for_terminal(&active.root),
@@ -264,7 +264,7 @@ fn run_under_lock(root: &LpmRoot, package: &str) -> Result<UninstallOutcome, Lpm
                 reason: reason.clone(),
                 aborted_at: Timestamp::now(),
             })?;
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Global(format!(
                 "uninstall of '{package_safe}' failed: {reason}.\n\n\
                  The package's manifest entry was preserved and any shims that were removed have \
                  been restored. Try again after closing tools that may be holding these files \
@@ -286,7 +286,7 @@ fn run_under_lock(root: &LpmRoot, package: &str) -> Result<UninstallOutcome, Lpm
             package,
             restoration_failures.join("; ")
         );
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "uninstall of '{package_safe}' failed: {reason}.\n\n\
              Restoration of the partially-removed shims ALSO failed for {} shim(s): {}. \
              The transaction has been left in an unresolved state — the next `lpm` invocation \

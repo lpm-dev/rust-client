@@ -23,20 +23,17 @@
 //! below exercises three distinct early-error paths covering three
 //! mutually-exclusive arms:
 //!
-//! - `approve-scripts --group` — `return Err(LpmError::Script(...))`
-//!   from an explicit early-return inside the ApproveScripts arm body.
-//! - `install --policy=invalid` — `?` early-exit through
-//!   `.map_err(LpmError::Script)?` from the policy-parse helper,
-//!   inside the Install arm body.
-//! - `use --pin` (without a spec) — explicit `return Err` via
-//!   `.ok_or_else(|| LpmError::Script(...))?` from inside the Use arm
-//!   body, which was flattened from a per-arm `async {}.await` wrap
-//!   to the outer wrap; this case proves the outer wrap handles
-//!   flattened arms correctly.
+//! - `approve-scripts` with no install state: the command's own
+//!   `return Err` inside the ApproveScripts arm.
+//! - `global unlink <pkg>` for a package that isn't linked: a `?`
+//!   through the Global arm's subcommand dispatch.
+//! - `uninstall -g <pkg>` for a package that isn't installed: the
+//!   Uninstall arm's global branch, after its flag validation.
 //!
-//! All three need only a bare `package.json` and no network, so the
-//! envelope assertion is uncontaminated by unrelated initialisation
-//! paths.
+//! Each fails at runtime inside its arm, never in the argument parser,
+//! and all three need only a bare `package.json`, an empty `LPM_HOME`
+//! and no network, so the envelope assertion is uncontaminated by
+//! unrelated initialisation paths.
 
 mod common;
 
@@ -44,7 +41,7 @@ use common::{parse_json_stdout, run_lpm};
 use tempfile::TempDir;
 
 /// Bare `package.json` is the minimum surface needed for the
-/// approve-scripts arm to reach its `--group` validator. Any earlier
+/// approve-scripts arm to reach its install-state check. Any earlier
 /// path (workspace discovery, manifest read, etc.) is intentionally
 /// out-of-scope — this test pins the dispatch-level contract, not the
 /// per-command behaviour.
@@ -75,46 +72,37 @@ struct DispatchCase {
     /// (flag names, validator nouns) that name the actual failure mode.
     expected_error_substrs: &'static [&'static str],
     /// The `error_code` enum tag — `LpmError::error_code()` shape.
-    /// Every case below is `LpmError::Script`, so the tag is "script";
-    /// pinning it ensures the routing predicate in main.rs
+    /// Pinning it ensures the routing predicate in main.rs
     /// (`matches!(e, ExitCode(_))`) doesn't accidentally swallow this
-    /// variant into a generic "internal" classification.
+    /// variant into a generic classification.
     expected_error_code: &'static str,
 }
 
 const CASES: &[DispatchCase] = &[
-    // ApproveScripts arm: explicit `return Err(LpmError::Script(...))`
-    // path inside the arm body. Pre-fix this was lost to human stderr.
     DispatchCase {
         arm: "ApproveScripts",
-        args: &["--json", "approve-scripts", "--group"],
-        expected_error_substrs: &["--group", "--global"],
-        expected_error_code: "script",
+        args: &["--json", "approve-scripts"],
+        expected_error_substrs: &["build-state.json", "lpm install"],
+        expected_error_code: "not_found",
     },
-    // Install arm: `?` early-exit through `.map_err(LpmError::Script)?`
-    // from `collapse_policy_flags`, a verified pre-fix-failing path.
     DispatchCase {
-        arm: "Install",
-        args: &["--json", "install", "--policy=invalid"],
-        expected_error_substrs: &["--policy", "invalid"],
-        expected_error_code: "script",
+        arm: "Global",
+        args: &["--json", "global", "unlink", "ghost-pkg"],
+        expected_error_substrs: &["ghost-pkg", "not globally linked"],
+        expected_error_code: "not_found",
     },
-    // Use arm: `return Err` via `.ok_or_else()?` from the `--pin
-    // (no-spec)` branch. Tests the flattened Use arm specifically —
-    // the outer wrap is now the sole envelope route for this arm.
     DispatchCase {
-        arm: "Use",
-        args: &["--json", "use", "--pin"],
-        expected_error_substrs: &["missing version", "lpm use --pin"],
-        expected_error_code: "script",
+        arm: "Uninstall",
+        args: &["--json", "uninstall", "-g", "ghost-pkg"],
+        expected_error_substrs: &["ghost-pkg", "not globally installed"],
+        expected_error_code: "not_found",
     },
 ];
 
 /// Every `lpm --json <cmd>` whose arm body
 /// errors before reaching the command's own JSON-output branch must
 /// still emit a structured envelope on stdout. The matrix below
-/// exercises three distinct arm-body shapes (explicit `return Err`,
-/// `.map_err(...)?`, `.ok_or_else()?`) across three arms.
+/// exercises one runtime failure in each of three arms.
 ///
 /// The outer `async { match command { ... } }.await` wrap covers all
 /// 38 arms by construction; running three rows here catches a
@@ -174,10 +162,11 @@ fn json_dispatch_early_error_emits_envelope_on_stdout() {
 /// `?`-early-exit paths that bypassed the envelope also bypassed the
 /// exit-code mirror at the bottom of `async_main`. The contract
 /// pinned here is the precise direction of the mirror: every
-/// supported `LpmError` variant maps to 1 under the top-level handler
-/// (the only exception is `LpmError::ExitCode(code)`, which skips the
-/// envelope so a command that already wrote its own structured doc
-/// can carry an arbitrary code through).
+/// supported `LpmError` variant maps to 1 under the top-level handler,
+/// except `LpmError::ExitCode(code)`, which skips the envelope so a
+/// command that already wrote its own structured doc can carry an
+/// arbitrary code through, and a runtime usage error, which exits 2
+/// as the argument parser's errors do.
 ///
 /// Tightens the companion test above: code 2 (clap missing-arg) or
 /// 101 (panic) also fail this assertion, so a future regression that

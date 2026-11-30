@@ -41,16 +41,19 @@ impl<T> PromptResultExt<T> for std::io::Result<T> {
     }
 }
 
-/// Convert a cliclack error to an LpmError.
-/// Detects Ctrl+C (user cancellation) and exits cleanly with code 130.
-pub fn prompt_err(e: impl std::fmt::Display) -> LpmError {
-    let msg = e.to_string();
-    // cliclack returns "user cancelled" or similar on Ctrl+C
-    if msg.contains("cancel") || msg.contains("interrupt") {
-        eprintln!("\n  Operation cancelled.");
-        std::process::exit(PROMPT_CANCELLED_EXIT_CODE);
+/// Convert a failed prompt to an [`LpmError`], as
+/// [`PromptResultExt::map_prompt_err`] does: a cancelled prompt becomes
+/// [`LpmError::ExitCode`] with the SIGINT status, which unwinds through the
+/// caller's cleanup, and any other failure is an I/O error.
+pub fn prompt_err(error: std::io::Error) -> LpmError {
+    if error.kind() == std::io::ErrorKind::Interrupted {
+        LpmError::ExitCode(PROMPT_CANCELLED_EXIT_CODE)
+    } else {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("prompt failed: {error}"),
+        ))
     }
-    LpmError::Registry(msg)
 }
 
 #[cfg(test)]
@@ -69,6 +72,27 @@ mod tests {
             error,
             LpmError::ExitCode(PROMPT_CANCELLED_EXIT_CODE)
         ));
+    }
+
+    #[test]
+    fn a_cancelled_prompt_unwinds_with_the_interrupt_status_instead_of_exiting() {
+        let error = prompt_err(std::io::ErrorKind::Interrupted.into());
+
+        assert!(matches!(
+            error,
+            LpmError::ExitCode(PROMPT_CANCELLED_EXIT_CODE)
+        ));
+    }
+
+    #[test]
+    fn a_prompt_that_fails_otherwise_is_an_io_error_naming_the_prompt() {
+        let error = prompt_err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "terminal closed",
+        ));
+
+        assert_eq!(error.error_code(), "io");
+        assert!(error.to_string().contains("prompt failed: terminal closed"));
     }
 
     #[test]

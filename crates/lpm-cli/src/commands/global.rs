@@ -273,14 +273,7 @@ async fn run_list_outdated(
 
     if !lpm_names.is_empty() {
         let mut pending_names: HashSet<String> = lpm_names.iter().cloned().collect();
-        let stream = client
-            .batch_metadata_stream(&lpm_names)
-            .await
-            .map_err(|error| {
-                LpmError::Script(format!(
-                    "batch metadata fetch failed — cannot compute outdated: {error}"
-                ))
-            })?;
+        let stream = client.batch_metadata_stream(&lpm_names).await?;
         let metadata_stream = futures::stream::unfold(Some(stream), |state| async move {
             let mut stream = state?;
             match stream.next().await {
@@ -948,7 +941,7 @@ fn run_path(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let entry = manifest.packages.get(package).ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::NotFound(format!(
             "package '{package}' is not globally installed. Run `lpm global list` to see installed packages."
         ))
     })?;
@@ -1000,16 +993,16 @@ fn run_link(root: &LpmRoot, path: Option<&Path>, json_output: bool) -> Result<()
         local_transaction::recover_locked(root)?;
         let mut manifest = lpm_global::read_for(root)?;
         if manifest.pending.contains_key(&link.name) {
-            return Err(LpmError::Script("a registry install for this package is still pending; finish or recover it before linking".into()));
+            return Err(LpmError::Global("a registry install for this package is still pending; finish or recover it before linking".into()));
         }
         if let Some(existing) = manifest.packages.get(&link.name) {
             let name_safe = sanitize_for_terminal(&link.name);
             return match existing.source {
-                PackageSource::LocalLink => Err(LpmError::Script(format!(
+                PackageSource::LocalLink => Err(LpmError::Global(format!(
                     "'{name_safe}' is already linked globally. Run `lpm global unlink {name_safe}` \
                      before linking it again."
                 ))),
-                _ => Err(LpmError::Script(format!(
+                _ => Err(LpmError::Global(format!(
                     "'{name_safe}' is already globally installed from the registry. Run \
                      `lpm global remove {name_safe}` before linking a local checkout."
                 ))),
@@ -1019,7 +1012,7 @@ fn run_link(root: &LpmRoot, path: Option<&Path>, json_output: bool) -> Result<()
         if let Some((other_name, _)) = manifest.packages.iter().find(|(other_name, entry)| {
             *other_name != &link.name && entry.root == link.root_relative
         }) {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Global(format!(
                 "local-link root '{}' is already used by '{}'. Rename one package or unlink the \
                  existing package first.",
                 sanitize_for_terminal(&link.root_relative),
@@ -1044,13 +1037,13 @@ fn run_unlink(root: &LpmRoot, package: &str, json_output: bool) -> Result<(), Lp
         local_transaction::recover_locked(root)?;
         let mut manifest = lpm_global::read_for(root)?;
         let entry = manifest.packages.get(package).cloned().ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::NotFound(format!(
                 "package '{}' is not globally linked. Run `lpm global list` to see installed packages.",
                 sanitize_for_terminal(package),
             ))
         })?;
         if entry.source != PackageSource::LocalLink {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Global(format!(
                 "'{}' is a registry-backed global install. Use `lpm global remove {}` to remove it.",
                 sanitize_for_terminal(package),
                 sanitize_for_terminal(package),
@@ -1078,13 +1071,13 @@ fn load_local_link_package(path: Option<&Path>) -> Result<LocalLinkPackage, LpmE
         None => std::env::current_dir().map_err(LpmError::Io)?,
     };
     let source_dir = raw_dir.canonicalize().map_err(|e| {
-        LpmError::Script(format!(
+        LpmError::Global(format!(
             "could not resolve local package path '{}': {e}",
             sanitize_for_terminal(&raw_dir.display().to_string()),
         ))
     })?;
     if !source_dir.is_dir() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "'{}' is not a directory",
             sanitize_for_terminal(&source_dir.display().to_string()),
         )));
@@ -1092,7 +1085,7 @@ fn load_local_link_package(path: Option<&Path>) -> Result<LocalLinkPackage, LpmE
 
     let pkg_json = source_dir.join("package.json");
     let package = lpm_workspace::read_package_json(&pkg_json).map_err(|e| {
-        LpmError::Script(format!(
+        LpmError::Global(format!(
             "failed to read local package manifest '{}': {e}",
             sanitize_for_terminal(&pkg_json.display().to_string()),
         ))
@@ -1101,19 +1094,19 @@ fn load_local_link_package(path: Option<&Path>) -> Result<LocalLinkPackage, LpmE
         .name
         .filter(|name| !name.trim().is_empty())
         .ok_or_else(|| {
-            LpmError::Script("local package.json must declare a non-empty `name`".into())
+            LpmError::Global("local package.json must declare a non-empty `name`".into())
         })?;
     let version = package
         .version
         .filter(|version| !version.trim().is_empty())
         .ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Global(format!(
                 "local package '{}' must declare a non-empty `version`",
                 sanitize_for_terminal(&name),
             ))
         })?;
     let Some(bin_config) = package.bin else {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "local package '{}' exposes no `bin` entries to link",
             sanitize_for_terminal(&name),
         )));
@@ -1123,7 +1116,7 @@ fn load_local_link_package(path: Option<&Path>) -> Result<LocalLinkPackage, LpmE
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries.dedup_by(|a, b| a.0 == b.0);
     if entries.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "local package '{}' exposes no non-empty `bin` entries to link",
             sanitize_for_terminal(&name),
         )));
@@ -1134,7 +1127,7 @@ fn load_local_link_package(path: Option<&Path>) -> Result<LocalLinkPackage, LpmE
         let mut seen = HashSet::with_capacity(entries.len());
         for (command, _) in &entries {
             if !seen.insert(command.to_ascii_lowercase()) {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Global(format!(
                     "local package declares colliding bin command '{}'",
                     sanitize_for_terminal(command),
                 )));
@@ -1144,7 +1137,7 @@ fn load_local_link_package(path: Option<&Path>) -> Result<LocalLinkPackage, LpmE
     let mut bins = Vec::with_capacity(entries.len());
     for (command_name, script_path) in entries {
         if let Err(err) = lpm_global::shim::validate_command_name(&command_name) {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Global(format!(
                 "local package '{}' declares invalid bin command '{}': {err}",
                 sanitize_for_terminal(&name),
                 sanitize_for_terminal(&command_name),
@@ -1172,13 +1165,13 @@ fn resolve_local_bin_target(package_dir: &Path, script_path: &str) -> Result<Pat
     let relative = normalize_relative_bin_path(script_path)?;
     let candidate = package_dir.join(&relative);
     let metadata = std::fs::metadata(&candidate).map_err(|e| {
-        LpmError::Script(format!(
+        LpmError::Global(format!(
             "bin target '{}' does not exist or cannot be read: {e}",
             sanitize_for_terminal(&candidate.display().to_string()),
         ))
     })?;
     if !metadata.is_file() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "bin target '{}' is not a file",
             sanitize_for_terminal(&candidate.display().to_string()),
         )));
@@ -1187,7 +1180,7 @@ fn resolve_local_bin_target(package_dir: &Path, script_path: &str) -> Result<Pat
     {
         use std::os::unix::fs::PermissionsExt as _;
         if metadata.permissions().mode() & 0o111 == 0 {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Global(format!(
                 "bin target '{}' is not executable; make the target executable before linking",
                 sanitize_for_terminal(&candidate.display().to_string()),
             )));
@@ -1195,7 +1188,7 @@ fn resolve_local_bin_target(package_dir: &Path, script_path: &str) -> Result<Pat
     }
     let canonical = candidate.canonicalize().map_err(LpmError::Io)?;
     if !canonical.starts_with(package_dir) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "bin target '{}' resolves outside the package directory",
             sanitize_for_terminal(&candidate.display().to_string()),
         )));
@@ -1205,11 +1198,11 @@ fn resolve_local_bin_target(package_dir: &Path, script_path: &str) -> Result<Pat
 
 fn normalize_relative_bin_path(script_path: &str) -> Result<PathBuf, LpmError> {
     if script_path.trim().is_empty() {
-        return Err(LpmError::Script("bin target path must not be empty".into()));
+        return Err(LpmError::Global("bin target path must not be empty".into()));
     }
     let raw = Path::new(script_path);
     if raw.is_absolute() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "bin target '{}' must be relative to the package root",
             sanitize_for_terminal(script_path),
         )));
@@ -1220,13 +1213,13 @@ fn normalize_relative_bin_path(script_path: &str) -> Result<PathBuf, LpmError> {
             std::path::Component::Normal(part) => normalized.push(part),
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Global(format!(
                     "bin target '{}' must not contain parent-directory traversal",
                     sanitize_for_terminal(script_path),
                 )));
             }
             std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Global(format!(
                     "bin target '{}' must be relative to the package root",
                     sanitize_for_terminal(script_path),
                 )));
@@ -1234,7 +1227,7 @@ fn normalize_relative_bin_path(script_path: &str) -> Result<PathBuf, LpmError> {
         }
     }
     if normalized.as_os_str().is_empty() {
-        return Err(LpmError::Script("bin target path must not be empty".into()));
+        return Err(LpmError::Global("bin target path must not be empty".into()));
     }
     Ok(normalized)
 }
@@ -1275,7 +1268,7 @@ fn local_link_collision_error(
             sanitize_for_terminal(&collision.current_owner),
         ));
     }
-    LpmError::Script(format!(
+    LpmError::Global(format!(
         "local package '{}' cannot be linked because its command name{} already exist{}: {}. \
          Remove or unlink the owning package first.",
         sanitize_for_terminal(package),
@@ -1421,6 +1414,22 @@ mod tests {
     use lpm_common::Timestamp;
     use lpm_global::{AliasEntry, PackageSource, write_for};
     use tempfile::TempDir;
+
+    #[test]
+    fn a_local_checkout_without_bin_entries_is_a_global_error() {
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::write(
+            checkout.path().join("package.json"),
+            r#"{"name":"no-bins","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let error = load_local_link_package(Some(checkout.path()))
+            .expect_err("a checkout without bin entries can't be linked");
+
+        assert_eq!(error.error_code(), "global");
+        assert!(error.to_string().contains("exposes no `bin` entries"));
+    }
 
     fn scoped_lpm_home(path: &std::path::Path) -> crate::test_env::ScopedEnv {
         crate::test_env::ScopedEnv::set([("LPM_HOME", path.as_os_str().to_owned())])

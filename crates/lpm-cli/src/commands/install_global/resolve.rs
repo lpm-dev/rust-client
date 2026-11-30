@@ -50,8 +50,7 @@ pub(super) async fn pre_resolve(
     // upstream proxy. This matches what the project install pipeline
     // does — global install just lifts the same dispatch.
     let metadata = if lpm_common::package_name::is_lpm_package(&name) {
-        let pkg_name = lpm_common::PackageName::parse(&name)
-            .map_err(|e| LpmError::Script(format!("invalid LPM package name '{name}': {e}")))?;
+        let pkg_name = lpm_common::PackageName::parse(&name)?;
         registry.get_package_metadata(&pkg_name).await?
     } else {
         registry
@@ -60,14 +59,19 @@ pub(super) async fn pre_resolve(
     };
 
     // Pick a concrete version that satisfies `intent`.
-    let version_str = pick_version_with_policy(&metadata, &intent, "global install", policy)?;
+    let version_str = pick_version_with_policy(
+        &metadata,
+        &intent,
+        crate::commands::global_util::GlobalCommand::Install,
+        policy,
+    )?;
     let version = Version::parse(&version_str).map_err(|e| {
-        LpmError::Script(format!(
+        LpmError::Registry(format!(
             "registry returned unparseable version '{version_str}' for '{name}': {e}"
         ))
     })?;
     let version_meta = metadata.versions.get(&version_str).ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Registry(format!(
             "version '{version_str}' missing from metadata for '{name}'"
         ))
     })?;
@@ -76,7 +80,7 @@ pub(super) async fn pre_resolve(
         .as_ref()
         .and_then(|d| d.integrity.clone())
         .ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Registry(format!(
                 "version '{version_str}' of '{name}' has no integrity hash in registry metadata"
             ))
         })?;

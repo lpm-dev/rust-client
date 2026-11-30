@@ -49,7 +49,7 @@ struct Journal {
 }
 
 fn invalid(message: impl Into<String>) -> LpmError {
-    LpmError::Script(message.into())
+    LpmError::Global(message.into())
 }
 
 #[cfg_attr(

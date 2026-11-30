@@ -94,7 +94,7 @@ pub use error::{
     ArtifactUnavailableErrorContext, ArtifactUnavailableKind, EngineMismatchErrorContext, LpmError,
     NpmFirewallBlockSource, NpmFirewallBlockedErrorContext, NpmFirewallBlockedPackage,
     NpmFirewallBypassedPackage, ResolutionErrorContext, ResolutionFailureKind,
-    SecurityApprovalRequiredErrorContext, TyposquatErrorContext, TyposquatErrorFinding,
+    SecurityApprovalRequiredErrorContext, TyposquatErrorContext, TyposquatErrorFinding, UsageKind,
 };
 pub use global_fs::{
     GlobalInstallDirectory, GlobalInstallsDirectory, GlobalStateDirectories, open_global_directory,

@@ -659,61 +659,56 @@ pub(super) async fn refresh_dependency_install(
             // The add reconciles dependency skills itself once it commits.
             crate::commands::install::defer_dependency_skills(
                 crate::commands::install::run_with_options_with_lpm_root(
-                client,
-                project_dir,
-                json_output,
-                false,                                                 // offline
-                crate::commands::install::FrozenLockfileMode::Never,
-                false,                                                 // force
-                false,                                                 // allow_new
-                false, // strict_integrity
-                no_engine_strict,
-                None,  // strict_peer_dependencies_override
-                None,  // linker_override
-                lpm_skills_preference,
-                true,  // no_security_summary
-                false, // auto_build
-                None,  // target_set: shadcn-style add never targets multiple workspace members
-                None, // direct_versions_out: shadcn-style add does not finalize placeholders
-                None, // requested_add_count: `lpm add` is source-copy, not install add-path reporting
-                None, // script_policy_override: `lpm add` does not expose policy flags
-                None, // advisor_override: `lpm add` does not expose `--advisor`
-                None, // min_release_age_override: shadcn-style add uses the chain
-                &[],
-                crate::provenance_fetch::DriftIgnorePolicy::default(), // drift-ignore: `lpm add` does not expose drift-override flags
-                // verify-policy: `lpm add` does not expose its own
-                // `--unverified-provenance{,-all}` flags; honors the
-                // operator-persistent posture chain (env +
-                // `[sigstore] verify` config) for uniformity with
-                // `lpm install`.
-                crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
-                crate::commands::install::InstallOmitPolicy::default(),
-                // `lpm add` does not surface its
-                // own sandbox-mode flags. The env / config / default
-                // chain inside `rebuild::run` still applies.
-                false, // strict_sandbox
-                false, // no_sandbox
-                false, // verbose: internal pipeline, no user-facing Done footer
-                false, // audit_after_install: internal pipeline never runs audit
-                false, // timing: add does not expose install's --timing flag
-                &[],
-                false, // the enclosing add command owns stdout reporting
-                json_output,
-                Some(
-                    crate::commands::install::InstallCallerContext::reporting_firewall_bypasses(
-                        std::sync::Arc::clone(firewall_bypass_report),
+                    client,
+                    project_dir,
+                    json_output,
+                    false, // offline
+                    crate::commands::install::FrozenLockfileMode::Never,
+                    false, // force
+                    false, // allow_new
+                    false, // strict_integrity
+                    no_engine_strict,
+                    None, // strict_peer_dependencies_override
+                    None, // linker_override
+                    lpm_skills_preference,
+                    true,  // no_security_summary
+                    false, // auto_build
+                    None,  // target_set: shadcn-style add never targets multiple workspace members
+                    None,  // direct_versions_out: shadcn-style add does not finalize placeholders
+                    None, // requested_add_count: `lpm add` is source-copy, not install add-path reporting
+                    None, // script_policy_override: `lpm add` does not expose policy flags
+                    None, // advisor_override: `lpm add` does not expose `--advisor`
+                    None, // min_release_age_override: shadcn-style add uses the chain
+                    &[],
+                    crate::provenance_fetch::DriftIgnorePolicy::default(), // drift-ignore: `lpm add` does not expose drift-override flags
+                    // verify-policy: `lpm add` does not expose its own
+                    // `--unverified-provenance{,-all}` flags; honors the
+                    // operator-persistent posture chain (env +
+                    // `[sigstore] verify` config) for uniformity with
+                    // `lpm install`.
+                    crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
+                    crate::commands::install::InstallOmitPolicy::default(),
+                    // `lpm add` does not surface its
+                    // own sandbox-mode flags. The env / config / default
+                    // chain inside `rebuild::run` still applies.
+                    false, // strict_sandbox
+                    false, // no_sandbox
+                    false, // verbose: internal pipeline, no user-facing Done footer
+                    false, // audit_after_install: internal pipeline never runs audit
+                    false, // timing: add does not expose install's --timing flag
+                    &[],
+                    false, // the enclosing add command owns stdout reporting
+                    json_output,
+                    Some(
+                        crate::commands::install::InstallCallerContext::reporting_firewall_bypasses(
+                            std::sync::Arc::clone(firewall_bypass_report),
+                        ),
                     ),
-                ),
-                lpm_root,
+                    lpm_root,
                 ),
             )
             .await
-            .map_err(|e| match e {
-                blocked @ LpmError::NpmFirewallBlocked(_) => blocked,
-                e => LpmError::Script(format!(
-                    "lpm install failed: {e}. package.json + lockfiles rolled back to pre-add state."
-                )),
-            })?;
+            .map_err(nested_install_failure)?;
         }
         pm_name @ ("npm" | "pnpm" | "yarn" | "bun") => {
             let mut command = std::process::Command::new(pm_name);
@@ -781,11 +776,31 @@ pub(super) fn pm_lockfile_paths(pm: &str, project_dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// The error `lpm add` reports when its nested install fails. A firewall
+/// block keeps its kind, and a prompt the user cancelled keeps its exit
+/// status, so neither turns into a generic failure.
+fn nested_install_failure(error: LpmError) -> LpmError {
+    match error {
+        blocked @ LpmError::NpmFirewallBlocked(_) => blocked,
+        cancelled @ LpmError::ExitCode(_) => cancelled,
+        error => LpmError::Script(format!(
+            "lpm install failed: {error}. package.json + lockfiles rolled back to pre-add state."
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::path::Path;
+
+    #[test]
+    fn a_prompt_cancelled_inside_the_nested_install_keeps_its_exit_status() {
+        let cancelled = nested_install_failure(LpmError::ExitCode(130));
+
+        assert!(matches!(cancelled, LpmError::ExitCode(130)));
+    }
 
     // -----------------------------------------------------------------
     // Source-package dependency collection

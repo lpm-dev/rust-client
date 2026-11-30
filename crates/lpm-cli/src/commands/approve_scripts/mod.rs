@@ -40,6 +40,26 @@ pub use metadata::SCHEMA_VERSION;
 #[allow(unused_imports)]
 pub use project::{compute_effective_blocked_set, run};
 
+/// What to run instead of the interactive review, where there's no terminal
+/// to review in or the output is `--json`: commands for the same scope,
+/// still previews under `--dry-run`.
+fn approve_without_asking_help(global: bool, dry_run: bool) -> &'static str {
+    match (global, dry_run) {
+        (false, false) => {
+            "Run `lpm approve-scripts --list` to inspect the blocked packages, or `lpm approve-scripts <pkg>` to approve one. `--yes` approves them all only when none needs individual review."
+        }
+        (false, true) => {
+            "Run `lpm approve-scripts --list` to inspect the blocked packages, or `lpm approve-scripts <pkg> --dry-run` to preview approving one. `--yes --dry-run` previews approving them all, which works only when none needs individual review."
+        }
+        (true, false) => {
+            "Run `lpm approve-scripts --global --list` to inspect the blocked packages, or `lpm approve-scripts --global <pkg>` to approve one. `--yes` approves them all only when none needs individual review."
+        }
+        (true, true) => {
+            "Run `lpm approve-scripts --global --list` to inspect the blocked packages, or `lpm approve-scripts --global <pkg> --dry-run` to preview approving one. `--yes --dry-run` previews approving them all, which works only when none needs individual review."
+        }
+    }
+}
+
 mod prelude {
     #[allow(unused_imports)]
     pub(super) use super::display::{

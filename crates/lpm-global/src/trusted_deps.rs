@@ -373,14 +373,14 @@ pub fn read_at(path: &Path) -> Result<GlobalTrustedDependencies, LpmError> {
             Err(e) => return Err(LpmError::Io(e)),
         };
     let value: GlobalTrustedDependencies = serde_json::from_slice(&bytes).map_err(|e| {
-        LpmError::Script(format!(
+        LpmError::Global(format!(
             "{} is malformed: {e}. Delete it to reset the global trust list, \
                  or fix the JSON manually.",
             path.display()
         ))
     })?;
     if value.schema_version > SCHEMA_VERSION {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "{} was written by a newer lpm (schema {}); this binary only understands \
              schema up to {}. Upgrade lpm or use a compatible binary.",
             path.display(),
@@ -406,7 +406,7 @@ pub fn write_at(path: &Path, value: &GlobalTrustedDependencies) -> Result<(), Lp
         fs::create_dir_all(parent)?;
     }
     let mut body = serde_json::to_string_pretty(value)
-        .map_err(|e| LpmError::Script(format!("serialize trusted-deps: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("serialize trusted-deps: {e}")))?;
     body.push('\n');
     lpm_common::write_file_atomic_with_options(
         path,

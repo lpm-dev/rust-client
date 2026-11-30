@@ -51,6 +51,9 @@ criterion = "0.8"
 serde_json = { workspace = true }
 tempfile = "3"
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+
 [[bench]]
 name = "behavioral"
 harness = false
