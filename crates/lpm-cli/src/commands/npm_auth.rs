@@ -3,7 +3,6 @@ use crate::{auth, oidc};
 use futures::StreamExt;
 use lpm_common::LpmError;
 use reqwest::StatusCode;
-use serde::Deserialize;
 use std::time::Duration;
 
 const NPM_OIDC_EXCHANGE_RESPONSE_CAP_BYTES: u64 = 64 * 1024;
@@ -268,25 +267,29 @@ async fn exchange_trusted_publish_token(
         return Err(LpmError::Registry(npm_oidc_error_message(status)));
     }
 
-    let payload: NpmOidcExchangeResponse = serde_json::from_slice(&body)
-        .map_err(|e| LpmError::Registry(format!("npm OIDC response parse error: {e}")))?;
-    if payload.token.trim().is_empty() {
-        return Err(LpmError::Registry(
-            "npm OIDC token exchange response missing token".into(),
-        ));
-    }
+    // Read as a JSON value, whose errors quote nothing from the answer, so
+    // an answer that echoes the identity token can't put it in the error or
+    // the fallback's log.
+    let payload: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
+        LpmError::Registry(format!(
+            "npm OIDC response parse error: {}",
+            lpm_registry::json_error_without_values(&e)
+        ))
+    })?;
+    let token = payload
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| {
+            LpmError::Registry("npm OIDC token exchange response missing token".into())
+        })?;
 
     tracing::debug!(
         source = ?jwt.source,
         package = %npm_name,
         "npm Trusted Publishing token exchange succeeded",
     );
-    Ok(payload.token)
-}
-
-#[derive(Debug, Deserialize)]
-struct NpmOidcExchangeResponse {
-    token: String,
+    Ok(token.to_owned())
 }
 
 fn npm_oidc_exchange_url(registry_url: &str, npm_name: &str) -> String {
@@ -528,6 +531,61 @@ mod tests {
 
         assert!(!error.contains(NPM_ID_TOKEN), "OIDC JWT leaked: {error}");
         assert!(error.contains("HTTP 403") || error.contains("403 Forbidden"));
+    }
+
+    #[test]
+    fn npm_oidc_exchange_answer_of_the_wrong_shape_stays_out_of_the_error_and_the_fallback_log() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = runtime.block_on(MockServer::start());
+        let uri = server.uri();
+        runtime.block_on(
+            Mock::given(method("POST"))
+                .and(path("/-/npm/v1/oidc/token/exchange/package/%40scope%2Fpkg"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!(format!("Bearer {NPM_ID_TOKEN}"))),
+                )
+                .mount(&server),
+        );
+
+        {
+            let _env = scoped(&[
+                ("NPM_ID_TOKEN", NPM_ID_TOKEN),
+                (NPM_OIDC_TEST_REGISTRY_ENV, &uri),
+            ]);
+            let tls = lpm_registry::RegistryClient::new();
+            let error = runtime
+                .block_on(exchange_trusted_publish_token(
+                    "@scope/pkg",
+                    &uri,
+                    OidcExchangeClient::Build(&tls),
+                    None,
+                ))
+                .expect_err("an answer that isn't an object must fail")
+                .to_string();
+            assert!(!error.contains(NPM_ID_TOKEN), "OIDC JWT leaked: {error}");
+        }
+
+        let _env = scoped(&[
+            ("NPM_ID_TOKEN", NPM_ID_TOKEN),
+            ("NPM_TOKEN", "fallback-npm-token"),
+            (NPM_OIDC_TEST_REGISTRY_ENV, &uri),
+        ]);
+        let (auth, logs) = crate::test_tracing::captured_logs(|| {
+            runtime.block_on(resolve_publish_auth_with_policy(
+                &lpm_registry::RegistryClient::new(),
+                "@scope/pkg",
+                &uri,
+                NpmRegistryAuthPolicy::AllowAmbientNpmToken,
+            ))
+        });
+
+        assert_eq!(auth.expect("token fallback").token(), "fallback-npm-token");
+        assert!(logs.contains("falling back to token auth"), "{logs}");
+        assert!(!logs.contains(NPM_ID_TOKEN), "OIDC JWT leaked: {logs}");
     }
 
     #[tokio::test]

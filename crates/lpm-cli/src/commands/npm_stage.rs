@@ -302,7 +302,8 @@ pub(crate) async fn fetch_package_metadata(
     if status.is_success() {
         return serde_json::from_slice(&bytes).map_err(|error| {
             LpmError::Registry(format!(
-                "npm package metadata response was invalid: {error}"
+                "npm package metadata response was invalid: {}",
+                lpm_registry::json_error_without_values(&error)
             ))
         });
     }
@@ -1868,6 +1869,38 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("123456")
         );
+    }
+
+    #[tokio::test]
+    async fn stage_metadata_decode_errors_never_quote_the_answer() {
+        let secret = "npm_StageMetadataSecretEchoed";
+        for body in [
+            serde_json::json!(format!("Bearer {secret}")),
+            serde_json::json!({
+                "name": "@scope/pkg",
+                "versions": { "1.0.0": format!("Bearer {secret}") },
+            }),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/%40scope%2Fpkg"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .mount(&server)
+                .await;
+
+            let error = fetch_package_metadata(
+                &lpm_registry::RegistryClient::new(),
+                "npm-token",
+                "@scope/pkg",
+                &server.uri(),
+            )
+            .await
+            .expect_err("a malformed answer must fail")
+            .to_string();
+
+            assert!(!error.contains(secret), "{body}: {error}");
+            assert!(error.contains("was invalid"), "{body}: {error}");
+        }
     }
 
     #[tokio::test]

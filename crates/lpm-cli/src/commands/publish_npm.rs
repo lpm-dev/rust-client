@@ -719,21 +719,24 @@ pub(crate) async fn preflight_npm_publish_version_with_client(
     }
     let body = lpm_common::strip_utf8_bom_bytes(&body);
     if tag_explicit {
-        let metadata: NpmPublishVersionSummary = serde_json::from_slice(body).map_err(|error| {
-            LpmError::Registry(format!(
-                "npm metadata preflight returned invalid JSON: {error}"
-            ))
-        })?;
+        let metadata: NpmPublishVersionSummary =
+            serde_json::from_slice(body).map_err(|error| preflight_answer_invalid(&error))?;
         validate_npm_version_document_identity(&metadata, npm_name, version)?;
         return Ok(NpmPublishVersionPreflight::AlreadyPublished);
     }
 
-    let metadata = parse_npm_publish_packument(body, version).map_err(|error| {
-        LpmError::Registry(format!(
-            "npm metadata preflight returned invalid JSON: {error}"
-        ))
-    })?;
+    let metadata = parse_npm_publish_packument(body, version)
+        .map_err(|error| preflight_answer_invalid(&error))?;
     evaluate_npm_publish_packument(metadata, npm_name, version)
+}
+
+/// npm's preflight answer that didn't decode, described without the values
+/// the decoder quotes, which repeat whatever the answer held.
+fn preflight_answer_invalid(error: &serde_json::Error) -> LpmError {
+    LpmError::Registry(format!(
+        "npm metadata preflight returned invalid JSON: {}",
+        lpm_registry::json_error_without_values(error)
+    ))
 }
 
 fn parse_npm_publish_packument(
@@ -1592,6 +1595,51 @@ mod tests {
         assert!(validate_npm_registry("https://registry.example.test/npm").is_ok());
         assert!(validate_npm_registry("http://127.0.0.1:4873").is_ok());
         assert!(validate_npm_registry("http://registry.example.test/npm").is_err());
+    }
+
+    #[tokio::test]
+    async fn npm_metadata_preflight_decode_errors_never_quote_the_answer() {
+        let secret = "npm_PreflightSecretEchoedByAProxy";
+        for (tag_explicit, route, body) in [
+            (
+                true,
+                "/plain-pkg/1.0.0",
+                serde_json::json!(format!("Bearer {secret}")),
+            ),
+            (
+                false,
+                "/plain-pkg",
+                serde_json::json!(format!("Bearer {secret}")),
+            ),
+            (
+                false,
+                "/plain-pkg",
+                serde_json::json!({ "name": "plain-pkg", "versions": format!("Bearer {secret}") }),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .mount(&server)
+                .await;
+            let client = build_npm_publish_preflight_client(lpm_http::client_builder()).unwrap();
+
+            let error = preflight_npm_publish_version_with_client(
+                &client,
+                "npm-token",
+                "plain-pkg",
+                "1.0.0",
+                tag_explicit,
+                &server.uri(),
+            )
+            .await
+            .expect_err("a malformed answer must fail")
+            .to_string();
+
+            assert!(!error.contains(secret), "{body}: {error}");
+            assert!(error.contains("invalid JSON"), "{body}: {error}");
+        }
     }
 
     #[tokio::test]

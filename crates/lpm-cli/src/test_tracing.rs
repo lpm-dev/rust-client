@@ -12,6 +12,52 @@ where
     tracing::subscriber::with_default(subscriber, f)
 }
 
+/// What `f` returns, and every event this crate logs while it runs, at any
+/// level, as plain text.
+pub(crate) fn captured_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let buffer = CapturedLogs::default();
+    let layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(buffer.clone())
+        .with_filter(
+            tracing_subscriber::filter::Targets::new()
+                .with_target(env!("CARGO_CRATE_NAME"), tracing::Level::TRACE),
+        );
+    let value = with_default(tracing_subscriber::registry().with(layer), f);
+    let logs = String::from_utf8(buffer.0.lock().expect("log buffer poisoned").clone())
+        .expect("logs are UTF-8");
+    (value, logs)
+}
+
+#[derive(Clone, Default)]
+struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("log buffer poisoned")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for CapturedLogs {
+    type Writer = Self;
+
+    fn make_writer(&'writer self) -> Self::Writer {
+        self.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

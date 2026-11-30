@@ -970,13 +970,22 @@ struct RekorApiInclusionProof {
 /// verify, so the publish stops here instead.
 fn tlog_entry_from_rekor_response(response: &str) -> Result<TlogEntry, String> {
     let entries: std::collections::BTreeMap<String, serde_json::Value> =
-        serde_json::from_str(response).map_err(|e| format!("Rekor response parse error: {e}"))?;
+        serde_json::from_str(response).map_err(|e| {
+            format!(
+                "Rekor response parse error: {}",
+                lpm_registry::json_error_without_values(&e)
+            )
+        })?;
     let mut entries = entries.into_values();
     let (Some(entry), None) = (entries.next(), entries.next()) else {
         return Err("Rekor's response doesn't carry exactly one entry".into());
     };
-    let entry: RekorApiEntry = serde_json::from_value(entry)
-        .map_err(|e| format!("Rekor's response entry is incomplete or malformed: {e}"))?;
+    let entry: RekorApiEntry = serde_json::from_value(entry).map_err(|e| {
+        format!(
+            "Rekor's response entry is incomplete or malformed: {}",
+            lpm_registry::json_error_without_values(&e)
+        )
+    })?;
 
     let hash = |hex_hash: &str, what: &str| -> Result<Vec<u8>, String> {
         match hex::decode(hex_hash) {
@@ -996,8 +1005,13 @@ fn tlog_entry_from_rekor_response(response: &str) -> Result<TlogEntry, String> {
     let body = BASE64
         .decode(entry.body.as_bytes())
         .map_err(|e| format!("Rekor's entry body is not base64: {e}"))?;
-    let header: crate::sigstore_verify::EntryHeader = serde_json::from_slice(&body)
-        .map_err(|e| format!("Rekor's entry body doesn't name its kind and version: {e}"))?;
+    let header: crate::sigstore_verify::EntryHeader =
+        serde_json::from_slice(&body).map_err(|e| {
+            format!(
+                "Rekor's entry body doesn't name its kind and version: {}",
+                lpm_registry::json_error_without_values(&e)
+            )
+        })?;
     let signed_entry_timestamp = &entry.verification.signed_entry_timestamp;
     if BASE64
         .decode(signed_entry_timestamp.as_bytes())
@@ -2255,6 +2269,24 @@ mod tests {
         for response in [two_entries, no_entries] {
             let err = tlog_entry_from_rekor_response(&response.to_string()).unwrap_err();
             assert!(err.contains("exactly one entry"), "{err}");
+        }
+    }
+
+    #[test]
+    fn rekor_response_decode_errors_never_quote_the_answer() {
+        let secret = "X-Amz-Signature=npm_RekorSignedUrlSecret";
+        let signed_url = format!("https://storage.example.test/entry?{secret}");
+        let mut in_integrated_time = real_rekor_response();
+        entry_of(&mut in_integrated_time)["integratedTime"] = serde_json::json!(signed_url);
+        let mut in_body = real_rekor_response();
+        entry_of(&mut in_body)["body"] =
+            serde_json::json!(BASE64.encode(serde_json::json!(signed_url).to_string()));
+
+        for response in [in_integrated_time, in_body, serde_json::json!(signed_url)] {
+            let err = tlog_entry_from_rekor_response(&response.to_string()).unwrap_err();
+
+            assert!(!err.contains("npm_RekorSignedUrlSecret"), "{err}");
+            assert!(!err.contains("storage.example.test"), "{err}");
         }
     }
 
