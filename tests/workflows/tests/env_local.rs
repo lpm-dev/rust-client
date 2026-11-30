@@ -939,7 +939,11 @@ fn env_set_without_pairs_fails_with_usage_message() {
         .output()
         .expect("failed to run lpm env set (no args)");
 
-    assert_eq!(out.status.code(), Some(2), "env set with no pairs must fail");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "env set with no pairs must fail"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("Invalid command line") && stderr.contains("usage lpm env set"),
@@ -4788,29 +4792,39 @@ fn malformed_local_env_json_in_lpm_home_emits_single_json_error() {
 #[test]
 fn a_mistyped_env_subcommand_argument_never_repeats_url_credentials() {
     let project = TempProject::empty(r#"{"name":"env-redaction","version":"1.0.0"}"#);
-    let typo = "--https://lpm-test-user:lpm-test-secret@example.invalid/";
 
-    for json in [false, true] {
-        let mut command = lpm(&project);
-        if json {
-            command.arg("--json");
-        }
-        let output = command
-            .args(["env", "list", typo])
-            .output()
-            .expect("run lpm env list with a mistyped registry URL");
+    for (typo, secrets) in [
+        (
+            "--https://lpm-test-user:lpm-test-secret@example.invalid/",
+            &["lpm-test-user", "lpm-test-secret"][..],
+        ),
+        (
+            "--https://lpm-test-user:lpm-test-sec'ret-tail@example.invalid/",
+            &["lpm-test-user", "lpm-test-sec", "ret-tail"][..],
+        ),
+    ] {
+        for json in [false, true] {
+            let mut command = lpm(&project);
+            if json {
+                command.arg("--json");
+            }
+            let output = command
+                .args(["env", "list", typo])
+                .output()
+                .expect("run lpm env list with a mistyped registry URL");
 
-        assert_eq!(output.status.code(), Some(2), "json={json}");
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        for secret in ["lpm-test-user", "lpm-test-secret"] {
-            assert!(
-                !combined.contains(secret),
-                "json={json}: the parser error must not repeat {secret}:\n{combined}"
+            assert_eq!(output.status.code(), Some(2), "json={json}");
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             );
+            for secret in secrets {
+                assert!(
+                    !combined.contains(secret),
+                    "json={json}: the parser error must not repeat {secret}:\n{combined}"
+                );
+            }
         }
     }
 }
