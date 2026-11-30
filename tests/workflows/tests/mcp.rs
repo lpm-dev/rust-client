@@ -712,6 +712,31 @@ impl Drop for McpServer {
     }
 }
 
+#[tokio::test]
+async fn mcp_serve_refuses_a_client_that_skips_the_handshake_without_repeating_its_message() {
+    let registry = MockRegistry::start().await;
+    let project = TempProject::empty(r#"{"name":"mcp-handshake"}"#);
+    let mut server = McpServer::spawn(&project, &registry.url(), false);
+
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/workspace-source",
+        "params": {
+            "url": "https://x-access-token:MCP-HANDSHAKE-SECRET@github.com/org/repo.git?token=MCP-QUERY-SECRET",
+        },
+    }));
+    let (status, stderr) = server.stop();
+
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("couldn't start"), "{stderr}");
+    for secret in ["MCP-HANDSHAKE-SECRET", "MCP-QUERY-SECRET", "x-access-token"] {
+        assert!(
+            !stderr.contains(secret),
+            "stderr must not show {secret}:\n{stderr}"
+        );
+    }
+}
+
 /// Answers a JSON-RPC request to the hosted MCP server with `result`, under
 /// the request's own id.
 fn rpc_result(result: Value) -> impl Fn(&Request) -> ResponseTemplate {
