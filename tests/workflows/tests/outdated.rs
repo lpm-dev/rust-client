@@ -731,6 +731,47 @@ async fn outdated_metadata_lookup_failure_exits_nonzero_in_json_mode() {
 }
 
 #[tokio::test]
+async fn outdated_json_leaves_the_registry_url_query_and_rejected_values_out_of_a_parse_failure() {
+    let pkg = "@lpm.dev/owner.unparseable-outdated";
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"unparseable","version":"1.0.0","dependencies":{{"{pkg}":"^1.0.0"}}}}"#
+    ));
+    write_minimal_lockfile(&project, pkg, "1.0.0");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"{{"name":"{pkg}","dist-tags":"outdated-secret-value"}}"#
+        )))
+        .mount(&server)
+        .await;
+    let registry = format!("{}/?token=outdated-secret-token", server.uri());
+
+    let out = lpm(&project)
+        .args(["--registry", &registry, "--insecure", "outdated", "--json"])
+        .output()
+        .expect("spawn lpm outdated --json");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("outdated-secret") && !stderr.contains("outdated-secret"),
+        "the request's query or the rejected value was echoed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON failure envelope");
+    let reason = envelope["unresolved"][0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("failed to parse JSON") && reason.contains("expected a map"),
+        "the reason must still say what the answer got wrong: {reason}"
+    );
+}
+
+#[tokio::test]
 async fn outdated_reports_newer_version_for_outdated_lpm_dep() {
     let pkg = "@lpm.dev/owner.outdated-pkg";
     let project = TempProject::empty(&format!(
