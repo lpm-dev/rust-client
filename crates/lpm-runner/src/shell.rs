@@ -496,16 +496,21 @@ where
     });
 
     let mut shutdown_result = Ok(());
+    // Whether the server's exit followed a stop, decided as lpm gets its
+    // status: a stop that arrives during the cleanup after a server failed
+    // on its own didn't end it.
+    let mut stopped = false;
     #[cfg(windows)]
     let mut job_ended = false;
     let status_result = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                stopped = crate::execution::exit_follows_stop(status, || {
+                    stop_requested.load(std::sync::atomic::Ordering::Acquire)
+                });
                 // The tunnel acknowledges a stop before lpm ends what the
                 // server left running, as it does when lpm stops the server.
-                if crate::execution::exit_follows_stop(status, || {
-                    stop_requested.load(std::sync::atomic::Ordering::Acquire)
-                }) {
+                if stopped {
                     shutdown_result = crate::invoke_shutdown_started(&mut on_shutdown_started);
                     #[cfg(windows)]
                     await_dev_server_stop(&mut child, job.as_ref(), &*stopping.console_interrupted);
@@ -521,9 +526,9 @@ where
             }
         }
         let resolution_failed = resolution_failed.load(std::sync::atomic::Ordering::Acquire);
-        let stop_requested = stop_requested.load(std::sync::atomic::Ordering::Acquire);
-        if resolution_failed || stop_requested {
-            if stop_requested {
+        stopped = stop_requested.load(std::sync::atomic::Ordering::Acquire);
+        if resolution_failed || stopped {
+            if stopped {
                 shutdown_result = crate::invoke_shutdown_started(&mut on_shutdown_started);
                 #[cfg(windows)]
                 await_dev_server_stop(&mut child, job.as_ref(), &*stopping.console_interrupted);
@@ -597,6 +602,11 @@ where
                 .map(|_| ())
         },
     );
+    #[cfg(test)]
+    let owner_cleanup_result = match ON_OWNER_CLEANUP.take() {
+        Some(cleanup) => cleanup(),
+        None => owner_cleanup_result,
+    };
     if !join_output_readers(
         [stdout_handle, stderr_handle],
         std::time::Instant::now() + SERVICE_TREE_EXIT_TIMEOUT,
@@ -607,7 +617,7 @@ where
     }
     compose_shell_and_shutdown_result(
         status_result,
-        stop_requested.load(std::sync::atomic::Ordering::Acquire),
+        stopped,
         shutdown_result,
         owner_cleanup_result,
     )
@@ -635,6 +645,23 @@ fn join_output_readers<const N: usize>(
         }
     }
     all_finished
+}
+
+#[cfg(test)]
+type OwnerCleanup = Box<dyn FnOnce() -> Result<(), LpmError>>;
+
+#[cfg(test)]
+thread_local! {
+    static ON_OWNER_CLEANUP: std::cell::Cell<Option<OwnerCleanup>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Replaces the result of this thread's next cleanup of a verified endpoint
+/// owner with what `cleanup` returns, run once lpm has the dev server's exit
+/// status, so a test can fail the cleanup or stop the session during it.
+#[cfg(test)]
+fn on_next_owner_cleanup(cleanup: impl FnOnce() -> Result<(), LpmError> + 'static) {
+    ON_OWNER_CLEANUP.set(Some(Box::new(cleanup)));
 }
 
 fn cleanup_verified_endpoint_owner_with(
@@ -1706,6 +1733,52 @@ mod tests {
         assert!(
             shutdown_started.load(std::sync::atomic::Ordering::Acquire),
             "the tunnel was left out of the stop"
+        );
+    }
+
+    /// A stop that arrives once the server has exited on its own, while lpm
+    /// cleans up after it, didn't end the server: its exit status is still
+    /// what lpm reports when the cleanup then fails.
+    #[test]
+    fn a_stop_during_cleanup_keeps_the_exit_status_of_a_server_that_already_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        let envs = empty_envs();
+        let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let late_stop = std::sync::Arc::clone(&stop_requested);
+        on_next_owner_cleanup(move || {
+            late_stop.store(true, std::sync::atomic::Ordering::Release);
+            Err(LpmError::Dev(
+                "injected verified owner cleanup failure".to_string(),
+            ))
+        });
+
+        let mut result = None;
+        let warnings = crate::orchestrator::warnings(|| {
+            result = Some(spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: "exit 42",
+                    cwd: dir.path(),
+                    path: &path,
+                    envs: &envs,
+                },
+                None,
+                EndpointDiscovery::required(false),
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            ));
+        });
+
+        assert!(
+            matches!(result, Some(Err(LpmError::ExitCode(42)))),
+            "{result:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("injected verified owner cleanup failure")),
+            "{warnings:?}"
         );
     }
 
