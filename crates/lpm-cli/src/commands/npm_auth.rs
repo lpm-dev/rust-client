@@ -267,29 +267,35 @@ async fn exchange_trusted_publish_token(
         return Err(LpmError::Registry(npm_oidc_error_message(status)));
     }
 
-    // Read as a JSON value, whose errors quote nothing from the answer, so
-    // an answer that echoes the identity token can't put it in the error or
-    // the fallback's log.
-    let payload: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
+    // The decoder's errors are rendered without the values they quote, so an
+    // answer that echoes the identity token can't put it in the error or the
+    // fallback's log.
+    let payload: NpmOidcExchangeResponse = serde_json::from_slice(&body).map_err(|e| {
         LpmError::Registry(format!(
             "npm OIDC response parse error: {}",
             lpm_registry::json_error_without_values(&e)
         ))
     })?;
-    let token = payload
-        .get("token")
-        .and_then(serde_json::Value::as_str)
-        .filter(|token| !token.trim().is_empty())
-        .ok_or_else(|| {
-            LpmError::Registry("npm OIDC token exchange response missing token".into())
-        })?;
+    if payload.token.trim().is_empty() {
+        return Err(LpmError::Registry(
+            "npm OIDC token exchange response missing token".into(),
+        ));
+    }
 
     tracing::debug!(
         source = ?jwt.source,
         package = %npm_name,
         "npm Trusted Publishing token exchange succeeded",
     );
-    Ok(token.to_owned())
+    Ok(payload.token)
+}
+
+/// npm's answer to a Trusted Publishing exchange. Decoded as a type, an
+/// answer that names `token` twice is refused rather than one of them
+/// taken.
+#[derive(serde::Deserialize)]
+struct NpmOidcExchangeResponse {
+    token: String,
 }
 
 fn npm_oidc_exchange_url(registry_url: &str, npm_name: &str) -> String {
@@ -586,6 +592,61 @@ mod tests {
         assert_eq!(auth.expect("token fallback").token(), "fallback-npm-token");
         assert!(logs.contains("falling back to token auth"), "{logs}");
         assert!(!logs.contains(NPM_ID_TOKEN), "OIDC JWT leaked: {logs}");
+    }
+
+    #[test]
+    fn npm_oidc_exchange_answer_with_two_tokens_is_refused_so_the_npm_token_is_used() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = runtime.block_on(MockServer::start());
+        let uri = server.uri();
+        runtime.block_on(
+            Mock::given(method("POST"))
+                .and(path("/-/npm/v1/oidc/token/exchange/package/%40scope%2Fpkg"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    r#"{"token":"first-exchanged-token","token":"second-exchanged-token"}"#,
+                    "application/json",
+                ))
+                .mount(&server),
+        );
+
+        {
+            let _env = scoped(&[
+                ("NPM_ID_TOKEN", NPM_ID_TOKEN),
+                (NPM_OIDC_TEST_REGISTRY_ENV, &uri),
+            ]);
+            let tls = lpm_registry::RegistryClient::new();
+            let error = runtime
+                .block_on(exchange_trusted_publish_token(
+                    "@scope/pkg",
+                    &uri,
+                    OidcExchangeClient::Build(&tls),
+                    None,
+                ))
+                .expect_err("an answer with two tokens must be refused")
+                .to_string();
+            assert!(error.contains("duplicate field `token`"), "{error}");
+            assert!(!error.contains("exchanged-token"), "{error}");
+        }
+
+        let _env = scoped(&[
+            ("NPM_ID_TOKEN", NPM_ID_TOKEN),
+            ("NPM_TOKEN", "fallback-npm-token"),
+            (NPM_OIDC_TEST_REGISTRY_ENV, &uri),
+        ]);
+        let (auth, logs) = crate::test_tracing::captured_logs(|| {
+            runtime.block_on(resolve_publish_auth_with_policy(
+                &lpm_registry::RegistryClient::new(),
+                "@scope/pkg",
+                &uri,
+                NpmRegistryAuthPolicy::AllowAmbientNpmToken,
+            ))
+        });
+
+        assert_eq!(auth.expect("token fallback").token(), "fallback-npm-token");
+        assert!(!logs.contains("exchanged-token"), "{logs}");
     }
 
     #[tokio::test]
