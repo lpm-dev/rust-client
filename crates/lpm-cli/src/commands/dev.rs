@@ -1173,30 +1173,30 @@ fn build_consent(yes: bool) -> lpm_cert::TrustStoreConsent<'static> {
                 help: "Run `lpm cert trust` first, or run it again with `--yes`. It asks only in an interactive terminal.",
             });
         }
-        println!();
-        println!(
+        eprintln!();
+        eprintln!(
             "  {}",
             "LPM needs to install a local Certificate Authority into your".bold()
         );
-        println!(
+        eprintln!(
             "  {}",
             "system trust store to serve trusted HTTPS for development.".bold()
         );
-        println!();
+        eprintln!();
         print_cert_prompt_field("Subject:", "LPM Local Development CA");
         print_cert_prompt_field("Fingerprint:", &req.fingerprint);
         print_cert_prompt_field("Expires:", &req.expires);
         print_cert_prompt_field("Permitted:", &req.permitted_names.join(", "));
         if !req.name_constraints_enabled {
-            println!(
+            eprintln!(
                 "    {}",
                 "Note: this CA may sign any name; `lpm cert rotate --name-constraints` limits it to local ones"
                     .dimmed()
             );
         }
-        println!();
-        println!("  You can remove it at any time with `lpm cert uninstall`.");
-        println!();
+        eprintln!();
+        eprintln!("  You can remove it at any time with `lpm cert uninstall`.");
+        eprintln!();
         let answer = cliclack::confirm("Install now?")
             .initial_value(false)
             .interact()
@@ -1211,7 +1211,7 @@ fn build_consent(yes: bool) -> lpm_cert::TrustStoreConsent<'static> {
 }
 
 fn print_cert_prompt_field(label: &'static str, value: &str) {
-    println!("{}", format_cert_prompt_field(label, value));
+    eprintln!("{}", format_cert_prompt_field(label, value));
 }
 
 fn format_cert_prompt_field(label: &'static str, value: &str) -> install_ui::TerminalLine {
@@ -3046,16 +3046,16 @@ fn confirm_hosts_file_update(
         });
     }
 
-    println!();
-    println!(
+    eprintln!();
+    eprintln!(
         "  {}",
         "LPM needs to update your hosts file for local domains.".bold()
     );
-    println!();
+    eprintln!();
     print_cert_prompt_field("Hosts file:", &plan.path.display().to_string());
     print_cert_prompt_field("Backup:", &plan.backup_path.display().to_string());
     print_cert_prompt_field("Hosts:", &plan.hosts.join(", "));
-    println!();
+    eprintln!();
     let answer = cliclack::confirm("Update hosts file now?")
         .initial_value(false)
         .interact()
