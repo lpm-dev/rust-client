@@ -2427,7 +2427,12 @@ mod tests {
         .await;
         let error = result.unwrap_err();
         assert_eq!(error.error_code(), "ambiguous");
-        assert!(error.to_string().contains("ambiguous workspace root"));
+        assert!(
+            error
+                .to_string()
+                .starts_with("ambiguous name: workspace root: `lpm install <pkg>`"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

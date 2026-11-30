@@ -84,7 +84,7 @@ pub fn install_root_for(manifest: &Path) -> &Path {
 /// The argument parser rejects `-w` together with a filter, so no caller
 /// passes both.
 ///
-/// **Special case:** the "ambiguous workspace root" error only fires when
+/// **Special case:** the ambiguous workspace-root error only fires when
 /// the user is adding/removing packages. Bare `lpm install` (refresh from
 /// `package.json`) is allowed at the workspace root with no flags.
 ///
@@ -210,8 +210,8 @@ pub fn resolve_install_targets(
     if cwd_canonical == workspace_root_canonical {
         if has_packages {
             return Err(LpmError::Ambiguous(
-                "ambiguous workspace root: `lpm install <pkg>` (or uninstall) at the workspace root \
-                 needs to know WHERE to add the package. Use one of:\n  \
+                "workspace root: `lpm install <pkg>` (or uninstall) here needs to know WHERE to \
+                 add the package. Use one of:\n  \
                  - `-w` to add to the root package.json itself\n  \
                  - `--filter <member>` to add to a specific workspace member\n  \
                  - `cd packages/<member>` and run again"
@@ -550,7 +550,10 @@ mod tests {
 
         let err = resolve_install_targets(tmp.path(), &[], false, true).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("ambiguous workspace root"));
+        assert!(
+            msg.starts_with("ambiguous name: workspace root: `lpm install <pkg>`"),
+            "{msg}"
+        );
         assert!(msg.contains("`-w`"));
         assert!(msg.contains("`--filter"));
     }

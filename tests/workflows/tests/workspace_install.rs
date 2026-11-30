@@ -1251,6 +1251,12 @@ fn install_of_a_package_at_the_workspace_root_without_a_target_is_ambiguous() {
     assert!(
         envelope["error"]
             .as_str()
+            .is_some_and(|error| error.starts_with("ambiguous name: workspace root: ")),
+        "the error must carry the ambiguous label once: {envelope}"
+    );
+    assert!(
+        envelope["error"]
+            .as_str()
             .is_some_and(|error| error.contains("`-w`") && error.contains("`--filter <member>`")),
         "the error must name both ways to pick a target: {envelope}"
     );
