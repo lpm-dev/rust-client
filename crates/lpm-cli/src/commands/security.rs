@@ -92,68 +92,81 @@ struct ResolvedSecurityTarget {
     project_dir: Option<PathBuf>,
 }
 
-fn ensure_target_flags_are_mutually_exclusive(
-    project: Option<&str>,
-    global: bool,
-) -> Result<(), LpmError> {
-    if global && project.is_some() {
-        return Err(LpmError::Registry(
-            "use either `--global` or `--project`, not both".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn resolve_unlock_target(
-    project: Option<&str>,
-    global: bool,
-) -> Result<ResolvedSecurityTarget, LpmError> {
-    ensure_target_flags_are_mutually_exclusive(project, global)?;
+/// `--global` and `--project` conflict on the command line, so a target
+/// never has both.
+fn resolve_unlock_target(project: Option<&str>, global: bool) -> ResolvedSecurityTarget {
+    debug_assert!(
+        !(global && project.is_some()),
+        "clap rejects --global with --project"
+    );
     if let Some(path) = project {
-        return Ok(ResolvedSecurityTarget {
+        return ResolvedSecurityTarget {
             kind: UnlockTargetKind::Project,
             project_dir: Some(PathBuf::from(path)),
-        });
+        };
     }
-    Ok(ResolvedSecurityTarget {
+    ResolvedSecurityTarget {
         kind: UnlockTargetKind::Global,
         project_dir: None,
-    })
+    }
 }
 
 fn resolve_status_target(
     project: Option<&str>,
     global: bool,
     cwd: PathBuf,
-) -> Result<ResolvedSecurityTarget, LpmError> {
-    ensure_target_flags_are_mutually_exclusive(project, global)?;
+) -> ResolvedSecurityTarget {
+    debug_assert!(
+        !(global && project.is_some()),
+        "clap rejects --global with --project"
+    );
     if global {
-        return Ok(ResolvedSecurityTarget {
+        return ResolvedSecurityTarget {
             kind: UnlockTargetKind::Global,
             project_dir: None,
-        });
+        };
     }
-    Ok(ResolvedSecurityTarget {
+    ResolvedSecurityTarget {
         kind: UnlockTargetKind::Project,
         project_dir: Some(project.map_or(cwd, PathBuf::from)),
-    })
+    }
 }
 
+/// A bundle selector (`all`, `default`) covers scopes that take no package
+/// filter, which clap can't tell from the selector's value.
 fn ensure_supported_package_filters(
     selector: SecurityScopeSelector,
     packages: &[String],
 ) -> Result<(), LpmError> {
-    if packages.iter().any(|pkg| pkg.trim().is_empty()) {
-        return Err(LpmError::Registry(
-            "`--package` values must not be empty".into(),
-        ));
-    }
     if selector.is_bundle() && !packages.is_empty() {
-        return Err(LpmError::Registry(
-            "`--package` can only be used with concrete scopes; `all` and `default` must be unlocked or locked without package filters".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "`--package` can only be used with concrete scopes; `all` and `default` must be unlocked or locked without package filters".into(),
+        });
     }
     Ok(())
+}
+
+/// clap `value_parser` for `--package`: a package name, not blank.
+fn parse_package_filter(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err("`--package` values must not be empty".into());
+    }
+    Ok(raw.to_owned())
+}
+
+/// clap `value_parser` for `lpm security unlock --ttl`: a duration such as
+/// `10m`, `1h` or `30d`, of at most a year.
+fn parse_unlock_ttl(raw: &str) -> Result<u64, String> {
+    let secs = crate::release_age_config::parse_duration(raw)
+        .map_err(|_| "use a duration such as `10m`, `1h`, `30d` or `365d`".to_owned())?;
+    if !(1..=security_approval::MAX_UNLOCK_TTL_SECS).contains(&secs) {
+        return Err(format!(
+            "unlock ttl must be between 1 and {} seconds",
+            security_approval::MAX_UNLOCK_TTL_SECS
+        ));
+    }
+    Ok(secs)
 }
 
 #[derive(Debug, Subcommand)]
@@ -168,15 +181,15 @@ pub enum SecurityCmd {
         project: Option<String>,
 
         /// Create an unlock for global operations (including machine floor edits).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "project")]
         global: bool,
 
         /// Time to keep the unlock active (`10m`, `1h`, `30d`, `365d`).
-        #[arg(long, default_value = "10m")]
-        ttl: String,
+        #[arg(long, default_value = "10m", value_parser = parse_unlock_ttl)]
+        ttl: u64,
 
         /// Restrict the unlock to one or more package names.
-        #[arg(long = "package", value_name = "PKG")]
+        #[arg(long = "package", value_name = "PKG", value_parser = parse_package_filter)]
         packages: Vec<String>,
     },
 
@@ -190,11 +203,11 @@ pub enum SecurityCmd {
         project: Option<String>,
 
         /// Revoke a machine-global unlock.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "project")]
         global: bool,
 
         /// Restrict revocation to unlocks for exactly these package filters.
-        #[arg(long = "package", value_name = "PKG")]
+        #[arg(long = "package", value_name = "PKG", value_parser = parse_package_filter)]
         packages: Vec<String>,
     },
 
@@ -206,7 +219,7 @@ pub enum SecurityCmd {
         project: Option<String>,
 
         /// Show global unlock state instead of project unlocks.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "project")]
         global: bool,
     },
 
@@ -252,8 +265,8 @@ pub async fn run(
             packages,
         } => {
             ensure_supported_package_filters(*scope, packages)?;
-            let ttl_secs = crate::release_age_config::parse_duration(ttl)?;
-            let target = resolve_unlock_target(project.as_deref(), *global)?;
+            let ttl_secs = *ttl;
+            let target = resolve_unlock_target(project.as_deref(), *global);
             let grant = if target.kind == UnlockTargetKind::Global {
                 security_approval::unlock_global_scopes_command(
                     scope.as_str(),
@@ -309,7 +322,7 @@ pub async fn run(
             packages,
         } => {
             ensure_supported_package_filters(*scope, packages)?;
-            let target = resolve_unlock_target(project.as_deref(), *global)?;
+            let target = resolve_unlock_target(project.as_deref(), *global);
             let revocations = if target.kind == UnlockTargetKind::Global {
                 security_approval::lock_global_scopes_command(
                     scope.as_str(),
@@ -364,7 +377,7 @@ pub async fn run(
                 Some(directory) => directory,
                 None => std::env::current_dir().map_err(LpmError::Io)?,
             };
-            let target = resolve_status_target(project.as_deref(), *global, package_dir)?;
+            let target = resolve_status_target(project.as_deref(), *global, package_dir);
             let status = if target.kind == UnlockTargetKind::Global {
                 security_approval::load_security_status(None, true)?
             } else {
@@ -793,21 +806,21 @@ mod tests {
 
     #[test]
     fn unlock_target_defaults_to_global_without_flags() {
-        let target = resolve_unlock_target(None, false).unwrap();
+        let target = resolve_unlock_target(None, false);
         assert_eq!(target.kind, UnlockTargetKind::Global);
         assert!(target.project_dir.is_none());
     }
 
     #[test]
     fn explicit_project_target_overrides_global_default() {
-        let target = resolve_unlock_target(Some("./demo"), false).unwrap();
+        let target = resolve_unlock_target(Some("./demo"), false);
         assert_eq!(target.kind, UnlockTargetKind::Project);
         assert_eq!(target.project_dir, Some(PathBuf::from("./demo")));
     }
 
     #[test]
     fn status_target_stays_project_default() {
-        let target = resolve_status_target(None, false, PathBuf::from("/tmp/demo")).unwrap();
+        let target = resolve_status_target(None, false, PathBuf::from("/tmp/demo"));
         assert_eq!(target.kind, UnlockTargetKind::Project);
         assert_eq!(target.project_dir, Some(PathBuf::from("/tmp/demo")));
     }
@@ -827,10 +840,32 @@ mod tests {
     }
 
     #[test]
-    fn bundle_selectors_reject_package_filters() {
+    fn bundle_selectors_reject_package_filters_as_a_usage_error() {
         let err =
             ensure_supported_package_filters(SecurityScopeSelector::All, &["esbuild".to_string()])
                 .unwrap_err();
         assert!(err.to_string().contains("`--package`"));
+        assert_eq!(err.error_code(), "usage");
+    }
+
+    #[test]
+    fn unlock_ttl_accepts_a_year_and_refuses_zero_longer_or_unreadable_durations() {
+        assert_eq!(parse_unlock_ttl("10m"), Ok(600));
+        assert_eq!(
+            parse_unlock_ttl("365d"),
+            Ok(security_approval::MAX_UNLOCK_TTL_SECS)
+        );
+        for raw in ["0", "366d"] {
+            assert!(
+                parse_unlock_ttl(raw)
+                    .unwrap_err()
+                    .starts_with("unlock ttl must be between 1 and"),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            parse_unlock_ttl("soon"),
+            Err("use a duration such as `10m`, `1h`, `30d` or `365d`".to_owned())
+        );
     }
 }

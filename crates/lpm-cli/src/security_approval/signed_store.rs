@@ -284,7 +284,7 @@ fn sign_payload_value_with_secret(
 ) -> Result<String, LpmError> {
     let bytes = serde_json::to_vec(payload)?;
     let mut mac = HmacSha256::new_from_slice(secret)
-        .map_err(|e| LpmError::Registry(format!("security approval signer init failed: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("security approval signer init failed: {e}")))?;
     mac.update(&bytes);
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
@@ -305,7 +305,7 @@ fn verify_payload_value_with_secret(
     };
     let bytes = serde_json::to_vec(payload)?;
     let mut mac = HmacSha256::new_from_slice(secret)
-        .map_err(|e| LpmError::Registry(format!("security approval signer init failed: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("security approval signer init failed: {e}")))?;
     mac.update(&bytes);
     Ok(mac.verify_slice(&expected).is_ok())
 }

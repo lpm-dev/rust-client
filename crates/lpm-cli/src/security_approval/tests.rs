@@ -577,10 +577,7 @@ mode = "enforce"
 fn managed_firewall_protection_enforces_floor_when_lpm_home_changes() {
     let temp = tempdir().unwrap();
     with_test_env(temp.path(), || {
-        let report = install_managed_firewall_protection(
-            crate::npm_firewall_config::NpmFirewallMode::Enforce,
-        )
-        .unwrap();
+        let report = install_managed_firewall_protection(ProtectedFirewallMode::Enforce).unwrap();
 
         assert_eq!(report.change, ManagedProtectionChange::Enabled);
         assert_eq!(report.status.firewall_mode.as_deref(), Some("enforce"));
@@ -610,10 +607,7 @@ script-policy = "deny"
 "#,
         );
 
-        let report = install_managed_firewall_protection(
-            crate::npm_firewall_config::NpmFirewallMode::Monitor,
-        )
-        .unwrap();
+        let report = install_managed_firewall_protection(ProtectedFirewallMode::Monitor).unwrap();
 
         assert_eq!(report.change, ManagedProtectionChange::Enabled);
         let effective = load_effective_authorized_posture().unwrap();
@@ -3030,6 +3024,30 @@ fn tightening_the_approved_profile_restores_defaults_without_approval() {
             profile.lpm_ai_telemetry,
             lpm_registry::client::NpmFirewallPolicyAction::Block,
             "tightening never loosens a stricter approved group"
+        );
+    });
+}
+
+#[test]
+fn an_unlock_whose_native_approval_backend_fails_reports_native_approval() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        let err = with_test_native_auth_result("error", || {
+            unlock_global_scopes_command(
+                "cooldown-bypass",
+                &[ApprovalScope::CooldownBypass],
+                600,
+                false,
+                &[],
+            )
+        })
+        .unwrap_err();
+
+        assert_eq!(err.error_code(), "native_approval");
+        assert!(
+            err.to_string()
+                .contains("test native security approval backend forced an error"),
+            "{err}"
         );
     });
 }

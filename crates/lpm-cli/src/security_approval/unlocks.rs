@@ -178,7 +178,7 @@ fn revoke_unlocks(
 ) -> Result<Vec<UnlockRevocation>, LpmError> {
     let requested_scopes = normalized_scopes(scopes);
     if requested_scopes.is_empty() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Internal(
             "at least one unlock scope is required".into(),
         ));
     }
@@ -715,15 +715,14 @@ pub fn unlock_scopes_command(
 ) -> Result<UnlockGrant, LpmError> {
     let requested_scopes = normalized_scopes(scopes);
     if requested_scopes.is_empty() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Internal(
             "at least one unlock scope is required".into(),
         ));
     }
-    if !(1..=MAX_UNLOCK_TTL_SECS).contains(&ttl_secs) {
-        return Err(LpmError::Registry(format!(
-            "unlock ttl must be between 1 and {MAX_UNLOCK_TTL_SECS} seconds"
-        )));
-    }
+    debug_assert!(
+        (1..=MAX_UNLOCK_TTL_SECS).contains(&ttl_secs),
+        "`--ttl`'s parser keeps the unlock within a year"
+    );
     let effective = load_effective_authorized_posture()?;
     for scope in &requested_scopes {
         if let Some(err) = managed_policy_blocks_scope(&effective, *scope) {
@@ -795,15 +794,14 @@ pub fn unlock_global_scopes_command(
 ) -> Result<UnlockGrant, LpmError> {
     let requested_scopes = normalized_scopes(scopes);
     if requested_scopes.is_empty() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Internal(
             "at least one unlock scope is required".into(),
         ));
     }
-    if !(1..=MAX_UNLOCK_TTL_SECS).contains(&ttl_secs) {
-        return Err(LpmError::Registry(format!(
-            "unlock ttl must be between 1 and {MAX_UNLOCK_TTL_SECS} seconds"
-        )));
-    }
+    debug_assert!(
+        (1..=MAX_UNLOCK_TTL_SECS).contains(&ttl_secs),
+        "`--ttl`'s parser keeps the unlock within a year"
+    );
     let effective = load_effective_authorized_posture()?;
     for scope in &requested_scopes {
         if let Some(err) = managed_policy_blocks_scope(&effective, *scope) {

@@ -22,7 +22,7 @@ fn managed_policy_path() -> PathBuf {
 }
 
 pub(super) fn managed_policy_error(path: &Path, message: impl Into<String>) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Config(format!(
         "managed security policy {} {}",
         path.display(),
         message.into()
@@ -141,7 +141,7 @@ fn validate_managed_policy_parent_authority(_path: &Path) -> Result<(), LpmError
 }
 
 fn privileged_policy_io_error(path: &Path, action: &str, err: std::io::Error) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Config(format!(
         "could not {action} managed security policy {}: {err}",
         path.display()
     ))
@@ -283,7 +283,7 @@ fn set_aside_windows_policy_entry(policy: &Path, entry: &Path) -> Result<(), Lpm
     );
     std::fs::rename(entry, &aside).map_err(|err| {
         let held = matches!(err.raw_os_error(), Some(5 | 32));
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "could not move {} aside for managed security policy {}{}: {err}",
             entry.display(),
             policy.display(),
@@ -388,16 +388,22 @@ fn read_windows_policy_set_aside_record(policy: &Path, run: &str) -> Vec<String>
     lines.map(str::to_string).collect()
 }
 
-/// Adds to `error` what was moved aside before it happened.
+/// Adds to `error` what was moved aside before it happened, keeping its
+/// code; an error that can't carry it, such as a declined elevation prompt,
+/// is warned about instead.
 #[cfg(windows)]
 fn with_set_aside(error: LpmError, set_aside: &[String]) -> LpmError {
     if set_aside.is_empty() {
         return error;
     }
-    LpmError::Registry(format!(
-        "{error}; before that, LPM moved aside what it never applied: {}",
+    let (error, unreported) = error.with_note(format!(
+        "before that, LPM moved aside what it never applied: {}",
         set_aside.join(", ")
-    ))
+    ));
+    if let Some(note) = unreported {
+        crate::output::warn(&note);
+    }
+    error
 }
 
 /// Makes the Administrators the owner of the policy just written, which the
@@ -439,13 +445,23 @@ fn prepare_policy_location(path: &Path) -> Result<(), LpmError> {
 /// Adds how to get rid of a managed policy that fails its ownership checks
 /// on Windows, where any user can create one.
 fn with_policy_recovery_hint(error: LpmError) -> LpmError {
-    #[cfg(windows)]
-    if let LpmError::Registry(message) = error {
-        return LpmError::Registry(format!(
-            "{message}. If no administrator set this policy, an administrator can remove it with `lpm security protect disable`"
-        ));
+    if cfg!(windows) {
+        with_policy_recovery_hint_text(error)
+    } else {
+        error
     }
-    error
+}
+
+/// A policy that fails its checks, with how an administrator removes it.
+/// Other failures, such as the policy path being unreadable, keep their
+/// message.
+fn with_policy_recovery_hint_text(error: LpmError) -> LpmError {
+    match error {
+        LpmError::Config(message) => LpmError::Config(format!(
+            "{message}. If no administrator set this policy, an administrator can remove it with `lpm security protect disable`"
+        )),
+        other => other,
+    }
 }
 
 fn read_managed_policy_value(path: &Path) -> Result<toml::Value, LpmError> {
@@ -575,15 +591,27 @@ fn write_managed_policy_value(path: &Path, value: &toml::Value) -> Result<(), Lp
     validate_managed_policy_authority(path)
 }
 
-pub(crate) fn install_managed_firewall_protection(
-    mode: crate::npm_firewall_config::NpmFirewallMode,
-) -> Result<ManagedProtectionReport, LpmError> {
-    if matches!(mode, crate::npm_firewall_config::NpmFirewallMode::Off) {
-        return Err(LpmError::Registry(
-            "`lpm security protect enable` requires `--firewall monitor` or `--firewall enforce`; `off` would not protect against LPM_HOME bypass".into(),
-        ));
-    }
+/// The firewall modes a managed policy can protect: `off` would not protect
+/// against an `LPM_HOME` bypass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProtectedFirewallMode {
+    Monitor,
+    Enforce,
+}
 
+impl ProtectedFirewallMode {
+    const fn firewall_mode(self) -> crate::npm_firewall_config::NpmFirewallMode {
+        match self {
+            Self::Monitor => crate::npm_firewall_config::NpmFirewallMode::Monitor,
+            Self::Enforce => crate::npm_firewall_config::NpmFirewallMode::Enforce,
+        }
+    }
+}
+
+pub(crate) fn install_managed_firewall_protection(
+    mode: ProtectedFirewallMode,
+) -> Result<ManagedProtectionReport, LpmError> {
+    let mode = mode.firewall_mode();
     let path = managed_policy_path();
     prepare_policy_location(&path)?;
     let mut value = read_managed_policy_value(&path)?;
@@ -674,12 +702,12 @@ fn apply_managed_protection_action(
     action: ManagedProtectionAction,
 ) -> Result<ManagedProtectionReport, LpmError> {
     match action {
-        ManagedProtectionAction::EnableMonitor => install_managed_firewall_protection(
-            crate::npm_firewall_config::NpmFirewallMode::Monitor,
-        ),
-        ManagedProtectionAction::EnableEnforce => install_managed_firewall_protection(
-            crate::npm_firewall_config::NpmFirewallMode::Enforce,
-        ),
+        ManagedProtectionAction::EnableMonitor => {
+            install_managed_firewall_protection(ProtectedFirewallMode::Monitor)
+        }
+        ManagedProtectionAction::EnableEnforce => {
+            install_managed_firewall_protection(ProtectedFirewallMode::Enforce)
+        }
         ManagedProtectionAction::Disable => remove_managed_firewall_protection(),
     }
 }
@@ -770,7 +798,8 @@ pub(crate) fn apply_managed_protection_with_privilege(
             &args,
             "Password for LPM security-policy update: ",
             "security-policy",
-        );
+        )
+        .map_err(|error| error.into_error(LpmError::Config));
         #[cfg(all(windows, any(test, not(debug_assertions))))]
         let set_aside = read_windows_policy_set_aside_record(&managed_policy_path(), &run);
         #[cfg(all(windows, debug_assertions, not(test)))]
@@ -895,7 +924,7 @@ fn validate_windows_admin_owned_path(path: &Path, expect_dir: bool) -> Result<()
         let mut sid: PSID = std::ptr::null_mut();
         let ok = unsafe { ConvertStringSidToSidW(sddl.as_ptr(), &mut sid) };
         if ok == 0 || sid.is_null() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Internal(
                 "failed to initialize Windows managed-policy authority SID".into(),
             ));
         }
@@ -1920,6 +1949,30 @@ mod access_tests {
     fn policy_parent_child_deletion_is_a_modifying_permission() {
         assert!(super::windows_policy_access_can_modify(0x40));
         assert!(!super::windows_policy_access_can_modify(0x1));
+    }
+
+    #[test]
+    fn a_policy_failing_its_checks_keeps_its_config_code_and_says_how_to_remove_it() {
+        let error = super::with_policy_recovery_hint_text(super::managed_policy_error(
+            std::path::Path::new("C:\\ProgramData\\lpm\\security-policy.toml"),
+            "must be owned by the Administrators",
+        ));
+
+        assert_eq!(error.error_code(), "config");
+        assert_eq!(
+            error.to_string(),
+            "config error: managed security policy C:\\ProgramData\\lpm\\security-policy.toml must be owned by the Administrators. If no administrator set this policy, an administrator can remove it with `lpm security protect disable`"
+        );
+    }
+
+    #[test]
+    fn a_policy_path_that_cannot_be_read_gets_no_removal_hint() {
+        let error = super::with_policy_recovery_hint_text(lpm_common::LpmError::Io(
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied"),
+        ));
+
+        assert_eq!(error.error_code(), "io");
+        assert!(!error.to_string().contains("protect disable"), "{error}");
     }
 
     #[tokio::test]

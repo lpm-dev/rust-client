@@ -19,18 +19,18 @@ fn verify_audit_envelope(
     expected_previous: &Option<String>,
 ) -> Result<(), LpmError> {
     if &envelope.previous_entry_hash != expected_previous {
-        return Err(LpmError::Registry(
+        return Err(LpmError::SecurityApprovalStore(
             "security audit log hash chain is broken; possible tampering".into(),
         ));
     }
     let payload_value = audit_signature_payload(&envelope.payload, &envelope.previous_entry_hash);
     if hash_json_value(&payload_value)? != envelope.entry_hash {
-        return Err(LpmError::Registry(
+        return Err(LpmError::SecurityApprovalStore(
             "security audit log entry hash does not match payload; possible tampering".into(),
         ));
     }
     if !verify_payload_value(&payload_value, &envelope.signature)? {
-        return Err(LpmError::Registry(
+        return Err(LpmError::SecurityApprovalStore(
             "security audit log entry failed signature verification; possible tampering".into(),
         ));
     }
@@ -40,22 +40,26 @@ fn verify_audit_envelope(
 fn legacy_audit_entry_hash(parsed: &serde_json::Value) -> Result<String, LpmError> {
     let Some(signature) = parsed.get("signature").and_then(|value| value.as_str()) else {
         let _: AuditEvent = serde_json::from_value(parsed.clone()).map_err(|e| {
-            LpmError::Registry(format!("legacy security audit log entry parse error: {e}"))
+            LpmError::SecurityApprovalStore(format!(
+                "legacy security audit log entry parse error: {e}"
+            ))
         })?;
         return hash_json_value(parsed);
     };
 
     let payload = parsed.get("payload").cloned().ok_or_else(|| {
-        LpmError::Registry("legacy security audit log entry is missing a payload".into())
+        LpmError::SecurityApprovalStore(
+            "legacy security audit log entry is missing a payload".into(),
+        )
     })?;
     if !verify_payload_value(&payload, signature)? {
-        return Err(LpmError::Registry(
+        return Err(LpmError::SecurityApprovalStore(
             "legacy security audit log entry failed signature verification; possible tampering"
                 .into(),
         ));
     }
     let _: SignedEnvelope<AuditEvent> = serde_json::from_value(parsed.clone()).map_err(|e| {
-        LpmError::Registry(format!("legacy security audit log entry parse error: {e}"))
+        LpmError::SecurityApprovalStore(format!("legacy security audit log entry parse error: {e}"))
     })?;
     hash_json_value(parsed)
 }
@@ -69,11 +73,13 @@ pub(super) fn read_audit_log_tail(path: &Path) -> Result<(Option<String>, u64), 
     let mut count = 0;
     for line in body.lines().filter(|line| !line.trim().is_empty()) {
         let parsed: serde_json::Value = serde_json::from_str(line).map_err(|e| {
-            LpmError::Registry(format!("security audit log entry parse error: {e}"))
+            LpmError::SecurityApprovalStore(format!("security audit log entry parse error: {e}"))
         })?;
         if parsed.get("entry_hash").is_some() || parsed.get("previous_entry_hash").is_some() {
             let envelope: SignedAuditEnvelope = serde_json::from_value(parsed).map_err(|e| {
-                LpmError::Registry(format!("security audit log entry parse error: {e}"))
+                LpmError::SecurityApprovalStore(format!(
+                    "security audit log entry parse error: {e}"
+                ))
             })?;
             verify_audit_envelope(&envelope, &previous)?;
             previous = Some(envelope.entry_hash);
@@ -107,7 +113,7 @@ fn append_audit_event_locked(event: &AuditEvent) -> Result<(), LpmError> {
         && (head.last_entry_hash != previous_entry_hash.as_deref().unwrap_or_default()
             || head.entry_count != entry_count)
     {
-        return Err(LpmError::Registry(
+        return Err(LpmError::SecurityApprovalStore(
             "security audit log does not match the signed audit head; possible tampering".into(),
         ));
     }

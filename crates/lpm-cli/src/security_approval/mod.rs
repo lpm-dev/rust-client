@@ -68,13 +68,13 @@ pub(crate) use managed_policy::{
     ManagedPolicyCache, current_or_new_managed_policy_cache, new_managed_policy_cache,
     scope_managed_policy_cache,
 };
+#[cfg(test)]
+pub(crate) use managed_policy::{
+    ProtectedFirewallMode, install_managed_firewall_protection, remove_managed_firewall_protection,
+};
 pub(crate) use managed_policy::{
     apply_managed_protection_with_privilege, load_managed_protection_status,
     run_internal_managed_protection,
-};
-#[cfg(test)]
-pub(crate) use managed_policy::{
-    install_managed_firewall_protection, remove_managed_firewall_protection,
 };
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use native_auth::macos_local_auth_reason;

@@ -49,8 +49,8 @@ pub enum BypassCmd {
         project: Option<PathBuf>,
 
         /// Stop applying the rule after this long (`30m`, `12h`, `30d`).
-        #[arg(long, value_name = "DURATION")]
-        ttl: Option<String>,
+        #[arg(long, value_name = "DURATION", value_parser = parse_bypass_ttl)]
+        ttl: Option<u64>,
 
         /// A note `lpm firewall bypass list` shows with the rule.
         #[arg(long, value_name = "TEXT")]
@@ -128,7 +128,7 @@ pub async fn run(
             let request = AddRequest {
                 specs,
                 project: project.as_deref(),
-                ttl: ttl.as_deref(),
+                ttl_secs: *ttl,
                 reason: reason.as_deref(),
                 allow_malware: *allow_malware,
             };
@@ -147,7 +147,7 @@ pub async fn run(
 struct AddRequest<'a> {
     specs: &'a [String],
     project: Option<&'a Path>,
-    ttl: Option<&'a str>,
+    ttl_secs: Option<u64>,
     reason: Option<&'a str>,
     allow_malware: bool,
 }
@@ -548,39 +548,36 @@ fn print_add_request(
     }
 }
 
-fn parse_ttl(ttl: Option<&str>) -> Result<Option<u64>, LpmError> {
-    let Some(raw) = ttl else {
-        return Ok(None);
-    };
-    let secs = crate::release_age_config::parse_duration(raw).map_err(|_| invalid_ttl(raw))?;
-    if secs == 0 {
-        return Err(invalid_ttl(raw));
-    }
-    Ok(Some(secs))
+const BYPASS_TTL_ADVICE: &str = "use a positive duration such as `30m`, `12h` or `30d`";
+
+/// clap `value_parser` for `lpm firewall bypass add --ttl`: a positive
+/// duration whose expiry the timestamp range holds.
+fn parse_bypass_ttl(raw: &str) -> Result<u64, String> {
+    crate::release_age_config::parse_duration(raw)
+        .ok()
+        .filter(|&secs| secs > 0 && expiry(Timestamp::now(), secs).is_some())
+        .ok_or_else(|| BYPASS_TTL_ADVICE.to_owned())
+}
+
+fn expiry(now: Timestamp, ttl_secs: u64) -> Option<Timestamp> {
+    i64::try_from(ttl_secs)
+        .ok()
+        .and_then(|secs| now.checked_add(lpm_common::timestamp::Duration::seconds(secs)))
 }
 
 /// When a rule added `now` with `ttl_secs` expires. A duration past the
 /// timestamp range is refused rather than saved as a rule that never expires.
-fn expiry_after(
-    now: Timestamp,
-    ttl_secs: Option<u64>,
-    raw: &str,
-) -> Result<Option<Timestamp>, LpmError> {
+fn expiry_after(now: Timestamp, ttl_secs: Option<u64>) -> Result<Option<Timestamp>, LpmError> {
     let Some(secs) = ttl_secs else {
         return Ok(None);
     };
-    i64::try_from(secs)
-        .ok()
-        .and_then(|secs| now.checked_add(lpm_common::timestamp::Duration::seconds(secs)))
-        .map(Some)
-        .ok_or_else(|| invalid_ttl(raw))
-}
-
-fn invalid_ttl(raw: &str) -> LpmError {
-    LpmError::Registry(format!(
-        "invalid `--ttl` value `{}`; use a positive duration such as `30m`, `12h` or `30d`",
-        lpm_common::sanitize_server_text(raw, 40)
-    ))
+    expiry(now, secs).map(Some).ok_or_else(|| LpmError::Usage {
+        kind: lpm_common::UsageKind::InvalidValue,
+        message: format!(
+            "invalid `--ttl` value `{}`; {BYPASS_TTL_ADVICE}",
+            ttl_argument(secs)
+        ),
+    })
 }
 
 /// Why `add` refused before any prompt.
@@ -659,9 +656,9 @@ fn plan_add(
         ))
         .into());
     }
-    let ttl_secs = parse_ttl(request.ttl)?;
+    let ttl_secs = request.ttl_secs;
     let now = Timestamp::now();
-    let expires_at = expiry_after(now, ttl_secs, request.ttl.unwrap_or_default())?;
+    let expires_at = expiry_after(now, ttl_secs)?;
     let global = crate::commands::config::GlobalConfig::load_checked()
         .map_err(AddRefusal::settings_unreadable)?;
     let effective = security_approval::load_effective_authorized_posture()
@@ -1327,9 +1324,14 @@ mod tests {
     fn expiry_that_overflows_the_timestamp_range_is_refused() {
         let now = Timestamp::now();
 
-        assert!(expiry_after(now, Some(1_000_000_000_000), "1000000000000").is_err());
-        assert_eq!(expiry_after(now, None, "").unwrap(), None);
-        assert!(expiry_after(now, Some(60), "1m").unwrap().is_some());
+        let error = expiry_after(now, Some(1_000_000_000_000)).unwrap_err();
+        assert_eq!(error.error_code(), "usage");
+        assert_eq!(expiry_after(now, None).unwrap(), None);
+        assert!(expiry_after(now, Some(60)).unwrap().is_some());
+        assert_eq!(
+            parse_bypass_ttl("1000000000000d"),
+            Err(BYPASS_TTL_ADVICE.to_owned())
+        );
     }
 
     #[test]
@@ -1449,7 +1451,7 @@ mod tests {
     #[test]
     fn the_hinted_ttl_reads_back_as_the_same_duration() {
         for secs in [90, 60, 5_400, 86_400, 2 * 86_400 + 1] {
-            assert_eq!(parse_ttl(Some(&ttl_argument(secs))).unwrap(), Some(secs));
+            assert_eq!(parse_bypass_ttl(&ttl_argument(secs)), Ok(secs));
         }
     }
 
@@ -1597,7 +1599,7 @@ mod tests {
         words
     }
 
-    fn parse_hinted_add(words: Vec<String>) -> (Vec<String>, Option<String>, Option<String>) {
+    fn parse_hinted_add(words: Vec<String>) -> (Vec<String>, Option<String>, Option<u64>) {
         use clap::Parser;
 
         #[derive(Parser)]
@@ -1652,7 +1654,7 @@ mod tests {
 
                 assert_eq!(specs, specs_text, "{hint}");
                 assert_eq!(reason.as_deref(), Some(note), "{hint}");
-                assert_eq!(ttl.as_deref(), Some("30m"), "{hint}");
+                assert_eq!(ttl, Some(1_800), "{hint}");
             }
         }
     }
@@ -1671,7 +1673,7 @@ mod tests {
 
                 assert_eq!(specs, specs_text, "{hint}");
                 assert_eq!(reason.as_deref(), Some(note), "{hint}");
-                assert_eq!(ttl.as_deref(), Some("30m"), "{hint}");
+                assert_eq!(ttl, Some(1_800), "{hint}");
             }
         }
     }
@@ -1688,7 +1690,7 @@ mod tests {
         let now = Timestamp::now();
         let mut rule =
             FirewallBypassRule::new(spec, FirewallBypassScope::Global, None, allow_malware, now);
-        rule.expires_at = expiry_after(now, ttl_secs, "").unwrap();
+        rule.expires_at = expiry_after(now, ttl_secs).unwrap();
         rule
     }
 
@@ -2040,7 +2042,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         security_approval::test_support::with_test_env(temp.path(), || {
             let specs = vec!["left-pad@1.3.0".to_string()];
-            let run_add_command = |ttl: Option<&str>| {
+            let run_add_command = |ttl_secs: Option<u64>| {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -2051,7 +2053,7 @@ mod tests {
                         &AddRequest {
                             specs: &specs,
                             project: None,
-                            ttl,
+                            ttl_secs,
                             reason: None,
                             allow_malware: false,
                         },
@@ -2060,7 +2062,7 @@ mod tests {
                     .unwrap_err()
             };
 
-            let invalid_ttl = run_add_command(Some("soon"));
+            let invalid_ttl = run_add_command(Some(u64::MAX));
             let lpm_home = temp.path().join("lpm-home");
             std::fs::create_dir_all(&lpm_home).unwrap();
             std::fs::write(
@@ -2077,10 +2079,10 @@ mod tests {
             let unparsable = run_add_command(None);
 
             assert!(
-                invalid_ttl
-                    .to_string()
-                    .contains("invalid `--ttl` value `soon`")
+                invalid_ttl.to_string().contains("invalid `--ttl` value"),
+                "{invalid_ttl}"
             );
+            assert_eq!(invalid_ttl.error_code(), "usage");
             assert!(
                 invalid_mode.to_string().contains("sometimes"),
                 "{invalid_mode}"

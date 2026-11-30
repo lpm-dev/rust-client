@@ -5,10 +5,10 @@ pub(super) fn request_native_approval(prompt: &str) -> Result<bool, LpmError> {
         return match result.as_str() {
             "approve" => Ok(true),
             "deny" => Ok(false),
-            "error" => Err(LpmError::Registry(
+            "error" => Err(LpmError::NativeApproval(
                 "test native security approval backend forced an error".into(),
             )),
-            other => Err(LpmError::Registry(format!(
+            other => Err(LpmError::Internal(format!(
                 "test native security approval override must be one of: approve | deny | error (got `{other}`)"
             ))),
         };
@@ -36,7 +36,7 @@ fn linux_native_auth_command() -> Result<std::process::Command, LpmError> {
         "/run/current-system/sw/bin/pkexec",
     ];
     let program = BACKENDS.iter().find(|path| trusted_native_auth_program(std::path::Path::new(path)))
-        .ok_or_else(|| LpmError::Registry("native security approval requires an administrator-owned polkit pkexec executable in a system directory".into()))?;
+        .ok_or_else(|| LpmError::NativeApproval("native security approval requires an administrator-owned polkit pkexec executable in a system directory".into()))?;
     let mut command = std::process::Command::new(program);
     command.arg("/bin/true");
     Ok(command)
@@ -88,7 +88,7 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
-    Err(LpmError::Registry(format!(
+    Err(LpmError::NativeApproval(format!(
         "native security approval is not implemented for this platform; prompt was: {prompt}"
     )))
 }
@@ -97,10 +97,10 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
 fn run_native_auth_command(mut command: std::process::Command) -> Result<bool, LpmError> {
     match command.status() {
         Ok(status) => Ok(status.success()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(LpmError::Registry(
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(LpmError::NativeApproval(
             "native security approval is unavailable on this machine; use managed policy or install a supported desktop auth backend".into(),
         )),
-        Err(err) => Err(LpmError::Registry(format!(
+        Err(err) => Err(LpmError::NativeApproval(format!(
             "native security approval failed to launch: {err}"
         ))),
     }
@@ -121,7 +121,7 @@ fn request_windows_hello_approval(
     let availability = UserConsentVerifier::CheckAvailabilityAsync()
         .and_then(|operation| operation.join())
         .map_err(|err| {
-            LpmError::Registry(format!(
+            LpmError::NativeApproval(format!(
                 "native Windows security approval could not check Windows Hello availability: {err}"
             ))
         })?;
@@ -143,7 +143,7 @@ fn request_windows_hello_approval(
     } else {
         let interop =
             factory::<UserConsentVerifier, IUserConsentVerifierInterop>().map_err(|err| {
-                LpmError::Registry(format!(
+                LpmError::NativeApproval(format!(
                     "native Windows security approval could not load Windows Hello interop: {err}"
                 ))
             })?;
@@ -156,13 +156,13 @@ fn request_windows_hello_approval(
         }
     }
     .map_err(|err| {
-        LpmError::Registry(format!(
+        LpmError::NativeApproval(format!(
             "native Windows security approval could not open Windows Hello: {err}"
         ))
     })?;
 
     let result = operation.join().map_err(|err| {
-        LpmError::Registry(format!(
+        LpmError::NativeApproval(format!(
             "native Windows security approval did not return a result: {err}"
         ))
     })?;
@@ -193,7 +193,7 @@ impl WindowsRuntimeApartment {
             Err(err) if err.code() == changed_mode => Ok(Self {
                 should_uninitialize: false,
             }),
-            Err(err) => Err(LpmError::Registry(format!(
+            Err(err) => Err(LpmError::NativeApproval(format!(
                 "native Windows security approval could not initialize Windows Runtime: {err}"
             ))),
         }
@@ -275,7 +275,7 @@ pub(super) fn windows_hello_verification_action(code: i32) -> WindowsHelloVerifi
 
 #[cfg(target_os = "windows")]
 fn windows_hello_unavailable_error(reason: &str) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::NativeApproval(format!(
         "native Windows security approval is unavailable: {reason}"
     ))
 }
@@ -309,7 +309,7 @@ fn request_macos_local_authentication(prompt: &str) -> Result<bool, LpmError> {
     let policy = macos_local_auth_policy();
     // SAFETY: The context is valid and `policy` is a public LA policy.
     if let Err(error) = unsafe { context.canEvaluatePolicy_error(policy) } {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::NativeApproval(format!(
             "native macOS authentication is unavailable: {}",
             format_macos_auth_error(&error)
         )));
@@ -337,7 +337,7 @@ fn request_macos_local_authentication(prompt: &str) -> Result<bool, LpmError> {
     }
 
     rx.recv().map_err(|err| {
-        LpmError::Registry(format!(
+        LpmError::NativeApproval(format!(
             "native macOS authentication did not return a result: {err}"
         ))
     })
@@ -513,7 +513,8 @@ mod windows_runtime_apartment_tests {
 
             // With S_OK as the reusable code, the RPC_E_CHANGED_MODE that the
             // single-threaded apartment produces is an unexpected failure.
-            let Err(LpmError::Registry(message)) = WindowsRuntimeApartment::initialize(S_OK) else {
+            let Err(LpmError::NativeApproval(message)) = WindowsRuntimeApartment::initialize(S_OK)
+            else {
                 panic!("an unexpected RoInitialize failure must fail closed");
             };
             assert!(
