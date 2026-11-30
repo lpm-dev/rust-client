@@ -705,35 +705,32 @@ async fn configure_swift_authentication_with_cache(
             secrecy::SecretString::from(token),
         ));
     }
-
-    if can_refresh {
-        let refreshed = async {
-            session.refresh_now().await?;
-            session
-                .bearer_string_for(lpm_auth::AuthRequirement::TokenRequired)
-                .await
-        }
-        .await
-        .map_err(|error| first.reported_with(error))?;
-        let retry = run_swift_login(swift_registry_url, &refreshed, package_dir, output)
-            .await
-            .map_err(|error| first.reported_with(error))?;
-        if retry.status.success() {
-            first.token_file_removed()?;
-            retry.token_file_removed()?;
-            return Ok(SwiftAuthenticationOutcome::Configured(
-                secrecy::SecretString::from(refreshed),
-            ));
-        }
-        return Err(retry.reported_with(first.reported_with(LpmError::Swift(format!(
-            "swift package-registry login failed with status {} after refreshing the LPM session",
-            retry.status
-        )))));
+    // A rejected login that left its token file behind is reported before
+    // a refresh, whose own failure would otherwise take its place.
+    if !can_refresh || first.token_file_left.is_some() {
+        return Err(first.reported_with(LpmError::Swift(format!(
+            "swift package-registry login failed with status {}",
+            first.status
+        ))));
     }
 
-    Err(first.reported_with(LpmError::Swift(format!(
-        "swift package-registry login failed with status {}",
-        first.status
+    let refreshed = async {
+        session.refresh_now().await?;
+        session
+            .bearer_string_for(lpm_auth::AuthRequirement::TokenRequired)
+            .await
+    }
+    .await?;
+    let retry = run_swift_login(swift_registry_url, &refreshed, package_dir, output).await?;
+    if retry.status.success() {
+        retry.token_file_removed()?;
+        return Ok(SwiftAuthenticationOutcome::Configured(
+            secrecy::SecretString::from(refreshed),
+        ));
+    }
+    Err(retry.reported_with(LpmError::Swift(format!(
+        "swift package-registry login failed with status {} after refreshing the LPM session",
+        retry.status
     ))))
 }
 

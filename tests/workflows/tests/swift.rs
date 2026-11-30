@@ -852,6 +852,77 @@ async fn swift_registry_reports_a_rejected_login_and_the_token_file_it_could_not
     assert!(std::path::Path::new(token_file).exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn swift_registry_reports_a_rejected_login_and_its_token_file_before_refreshing_a_session() {
+    let mock = MockRegistry::start().await;
+    let registry_url = mock.url().replacen("http://", "https://", 1);
+    let project = TempProject::empty(r#"{"name":"swift-auth","version":"1.0.0"}"#);
+    seed_sessions(
+        project.home(),
+        &[support::auth_state::SessionSeed {
+            registry_url: &registry_url,
+            access_token: Some("rejected-session-token"),
+            refresh_token: Some("session-refresh-token"),
+            session_access_expires_at: Some("2099-01-01T00:00:00Z"),
+        }],
+    );
+    let temporary = project.path().join("swift-tmp");
+    std::fs::create_dir_all(&temporary).unwrap();
+    if removes_files_from_read_only_directories(&temporary) {
+        return;
+    }
+    let login_args_path = project.path().join("swift-login-args.json");
+    let command_log = project.path().join("swift-commands.log");
+    let mut command = lpm(&project);
+    configure_fake_swift(&mut command, &project, &[], 0);
+    configure_fake_swift_login_capture(&mut command, &login_args_path);
+    configure_fake_swift_command_log(&mut command, &command_log);
+    command
+        .env("TMPDIR", &temporary)
+        .env("LPM_TEST_SWIFT_LOGIN_LOCKS_TOKEN_DIRECTORY", "1")
+        .env("LPM_TEST_SWIFT_LOGIN_EXIT_CODE", "1");
+
+    let output = {
+        let _writable_again = WritableAgain(&temporary);
+        command
+            .args(["--json", "--registry", &registry_url, "swift-registry"])
+            .output()
+            .expect("run swift-registry with a refreshable session SwiftPM rejects")
+    };
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        combined_output(&output)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "swift", "{envelope}");
+    let error = envelope["error"].as_str().unwrap_or_default();
+    let login_args: Vec<String> =
+        serde_json::from_slice(&std::fs::read(&login_args_path).unwrap()).unwrap();
+    let token_file = &login_args[2];
+    assert!(
+        error.contains("swift package-registry login failed with status"),
+        "the rejected login must stay the reported error: {envelope}"
+    );
+    assert!(
+        error.contains("temporary SwiftPM token file") && error.contains(token_file.as_str()),
+        "the token file left behind must be named: {envelope}"
+    );
+    assert!(!error.contains("rejected-session-token"), "{envelope}");
+    let logins = std::fs::read_to_string(&command_log)
+        .unwrap()
+        .lines()
+        .filter(|command| *command == "package-registry login")
+        .count();
+    assert_eq!(
+        logins, 1,
+        "LPM must not refresh the session and log in again after leaving a token file"
+    );
+}
+
 #[test]
 fn swift_registry_url_with_a_query_is_usage_when_typed_and_config_from_the_environment() {
     let project = TempProject::empty(r#"{"name":"swift-url","version":"1.0.0"}"#);
