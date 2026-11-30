@@ -10,20 +10,6 @@ use super::*;
 /// accepts it. `*` is the canonical "any version" spec.
 pub(super) const STAGE_PLACEHOLDER: &str = "*";
 
-/// `installed`, an install's result, with a failure that leaves the install
-/// finished, where only its Pool attribution report failed, as
-/// `Ok(Some(..))`: the caller keeps what the install changed and reports
-/// that failure once it has.
-fn split_pool_attribution_failure(
-    installed: Result<(), LpmError>,
-) -> Result<Option<LpmError>, LpmError> {
-    match installed {
-        Ok(()) => Ok(None),
-        Err(error) if super::accounting::only_pool_attribution_failed(&error) => Ok(Some(error)),
-        Err(error) => Err(error),
-    }
-}
-
 fn read_manifest_text(path: &Path) -> Result<String, LpmError> {
     match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
         Ok(content) => Ok(content),
@@ -1550,9 +1536,7 @@ pub async fn run_add_packages(
 
     let mutation = async {
         validate_source_targets(&packages, &manifests, save_dev, save_flags, &source_targets)?;
-        // A failure that leaves the install finished keeps its manifest
-        // edits and is reported once they're committed.
-        let mut pool_attribution_failure = None;
+        let mut completion = InstallCompletion::confirmed();
         let mut swift_transaction = None;
         let swift_report = if swift_packages.is_empty() {
             None
@@ -1616,7 +1600,7 @@ pub async fn run_add_packages(
                     requirement: package.requirement.clone(),
                 })
                 .collect::<Vec<_>>();
-            let report = match run_swift_install_batch(
+            let installed = run_swift_install_batch(
                 project_dir,
                 &requests,
                 SwiftInstallOptions {
@@ -1627,31 +1611,24 @@ pub async fn run_add_packages(
                     client,
                 },
             )
-            .await
-            {
-                Ok(report) => Some(report),
-                Err(error) if super::accounting::only_pool_attribution_failed(&error) => {
-                    pool_attribution_failure = Some(error);
-                    None
-                }
-                Err(error) => return Err(error),
-            };
+            .await?;
+            completion.merge(installed.completion);
 
             swift_transaction = Some(transaction);
-            report
+            Some(installed.report)
         };
 
         if js_packages.is_empty() {
             if let Some(transaction) = swift_transaction.take() {
                 workspace_lockfile::commit_manifest_transaction(transaction);
             }
-            if let Some(error) = pool_attribution_failure {
-                return Err(error);
-            }
-            if json_output && let Some(report) = &swift_report {
+            if json_output
+                && completion.is_confirmed()
+                && let Some(report) = &swift_report
+            {
                 report_capture::emit_install_json(report);
             }
-            return Ok(());
+            return Ok(completion);
         }
 
         // ── stage → install → finalize, wrapped in a transaction
@@ -1780,8 +1757,7 @@ pub async fn run_add_packages(
                 Some(caller_context),
                 lpm_common::LpmRoot::from_env()?,
             )
-            .await;
-            let pool_attribution_failure = split_pool_attribution_failure(installed)?;
+            .await?;
             maybe_test_panic("after-install");
 
             if !finalized_in_pipeline.load(std::sync::atomic::Ordering::Acquire) {
@@ -1801,8 +1777,7 @@ pub async fn run_add_packages(
             }
 
             // 6. The install finished — commit the transaction so the
-            // manifest edits persist, also when only its Pool attribution
-            // failed.
+            // manifest edits persist.
             tx.commit();
             Ok::<_, LpmError>((
                 staged
@@ -1810,7 +1785,7 @@ pub async fn run_add_packages(
                     .iter()
                     .map(|entry| entry.name.clone())
                     .collect::<Vec<_>>(),
-                pool_attribution_failure,
+                installed,
             ))
         });
         let javascript_result = if let Some(capture) = javascript_capture.as_ref() {
@@ -1818,9 +1793,8 @@ pub async fn run_add_packages(
         } else {
             javascript_install.await
         };
-        let (requested, javascript_pool_attribution_failure) = javascript_result?;
-        let pool_attribution_failure =
-            pool_attribution_failure.or(javascript_pool_attribution_failure);
+        let (requested, javascript_completion) = javascript_result?;
+        completion.merge(javascript_completion);
         let dependency_skills = reconciles_skills.then(|| {
             super::reconcile_dependency_skills(
                 project_dir,
@@ -1829,7 +1803,7 @@ pub async fn run_add_packages(
                 false,
             )
         });
-        if !json_output {
+        if !json_output && completion.is_confirmed() {
             if let Some(reconciled) = &dependency_skills {
                 crate::dependency_skills::print_report(reconciled);
             }
@@ -1843,11 +1817,8 @@ pub async fn run_add_packages(
         if let Some(transaction) = swift_transaction.take() {
             workspace_lockfile::commit_manifest_transaction(transaction);
         }
-        if let Some(error) = pool_attribution_failure {
-            return Err(error);
-        }
 
-        if json_output {
+        if json_output && completion.is_confirmed() {
             let mut javascript_report = javascript_capture.as_ref().and_then(report_capture::take);
             if let (Some(report), Some(reconciled)) =
                 (javascript_report.as_mut(), dependency_skills.as_ref())
@@ -1866,10 +1837,12 @@ pub async fn run_add_packages(
             };
             report_capture::emit_install_json(&report);
         }
-        Ok(())
+        Ok(completion)
     };
 
-    workspace_lockfile::scope_member_project_mutation(project_dir, mutation).await
+    workspace_lockfile::scope_member_project_mutation(project_dir, mutation)
+        .await?
+        .into_result()
 }
 
 /// workspace-aware install entry point.
@@ -2145,9 +2118,7 @@ pub async fn run_install_filtered_add(
             audit_after_install,
             client,
         };
-        // A failure that leaves an install finished keeps its manifest edits
-        // and is reported once they're committed.
-        let mut pool_attribution_failure = None;
+        let mut completion = InstallCompletion::confirmed();
         let mut swift_reports = Vec::with_capacity(swift_locations.len());
         for location in &swift_locations {
             let installed = match location {
@@ -2159,29 +2130,21 @@ pub async fn run_install_filtered_add(
                         ))
                     })?;
                     run_swift_install_spm_batch(manifest_dir, manifest_path, &requests, options)
-                        .await
+                        .await?
                 }
                 SwiftInstallLocation::Xcode { xcodeproj_path } => {
-                    run_swift_install_xcode_batch(cwd, xcodeproj_path, &requests, options).await
+                    run_swift_install_xcode_batch(cwd, xcodeproj_path, &requests, options).await?
                 }
             };
-            match installed {
-                Ok(report) => swift_reports.push(report),
-                Err(error) if super::accounting::only_pool_attribution_failed(&error) => {
-                    pool_attribution_failure.get_or_insert(error);
-                }
-                Err(error) => return Err(error),
-            }
+            completion.merge(installed.completion);
+            swift_reports.push(installed.report);
         }
 
         if js_packages.is_empty() {
             if let Some(transaction) = swift_transaction.take() {
                 workspace_lockfile::commit_manifest_transaction(transaction);
             }
-            if let Some(error) = pool_attribution_failure {
-                return Err(error);
-            }
-            if json_output {
+            if json_output && completion.is_confirmed() {
                 let report = if swift_reports.len() == 1 {
                     swift_reports.remove(0)
                 } else {
@@ -2192,7 +2155,7 @@ pub async fn run_install_filtered_add(
                 };
                 report_capture::emit_install_json(&report);
             }
-            return Ok(());
+            return Ok(completion);
         }
         let packages = js_packages;
 
@@ -2311,7 +2274,7 @@ pub async fn run_install_filtered_add(
                 &optional_refs,
                 &invalidate_refs,
             )?;
-            let mut pool_failure = None;
+            let mut javascript_completion = InstallCompletion::confirmed();
 
             let mut staged_manifests: Vec<StagedManifest> =
                 Vec::with_capacity(targets.member_manifests.len());
@@ -2519,21 +2482,17 @@ pub async fn run_install_filtered_add(
                                                             resolution_shared,
                                                             idx,
                                                             async {
-                                                                let installed =
-                                                                    if let Some(capture) =
-                                                                        capture.as_ref()
-                                                                    {
-                                                                        report_capture::scope(
-                                                                            Arc::clone(capture),
-                                                                            install,
-                                                                        )
-                                                                        .await
-                                                                    } else {
-                                                                        install.await
-                                                                    };
-                                                                split_pool_attribution_failure(
-                                                                    installed,
-                                                                )
+                                                                if let Some(capture) =
+                                                                    capture.as_ref()
+                                                                {
+                                                                    report_capture::scope(
+                                                                        Arc::clone(capture),
+                                                                        install,
+                                                                    )
+                                                                    .await
+                                                                } else {
+                                                                    install.await
+                                                                }
                                                             },
                                                         ),
                                                     ),
@@ -2543,9 +2502,9 @@ pub async fn run_install_filtered_add(
                                     ),
                                 ),
                             );
-                            let pool_attribution_failure = scoped.await?;
+                            let member_completion = scoped.await?;
                             let report = capture.as_ref().and_then(report_capture::take);
-                            Ok((report, direct_versions, pool_attribution_failure))
+                            Ok((report, direct_versions, member_completion))
                         });
                     }
 
@@ -2553,10 +2512,8 @@ pub async fn run_install_filtered_add(
                         break;
                     };
                     match joined {
-                        Ok((report, direct_versions, failure)) => {
-                            if let Some(failure) = failure {
-                                pool_failure.get_or_insert(failure);
-                            }
+                        Ok((report, direct_versions, member_completion)) => {
+                            javascript_completion.merge(member_completion);
                             outcomes.push((idx, report, direct_versions));
                         }
                         Err(error) => {
@@ -2642,11 +2599,8 @@ pub async fn run_install_filtered_add(
                         install.await
                     };
 
-                    match split_pool_attribution_failure(result) {
-                        Ok(Some(failure)) => {
-                            pool_failure.get_or_insert(failure);
-                        }
-                        Ok(None) => {}
+                    match result {
+                        Ok(member_completion) => javascript_completion.merge(member_completion),
                         Err(e) => {
                             last_err = Some(e);
                             break;
@@ -2688,16 +2642,14 @@ pub async fn run_install_filtered_add(
             // Every member's install finished — persist every staged +
             // finalized manifest.
             workspace_lockfile::commit_manifest_transaction(tx);
-            Ok(pool_failure)
+            Ok(javascript_completion)
         })
-        .await
-        .map(|failure| pool_attribution_failure.or(failure));
-        if js_result.is_ok()
-            && let Some(transaction) = swift_transaction.take()
-        {
+        .await;
+        completion.merge(js_result?);
+        if let Some(transaction) = swift_transaction.take() {
             workspace_lockfile::commit_manifest_transaction(transaction);
         }
-        let dependency_skills = (js_result.is_ok() && reconciles_skills).then(|| {
+        let dependency_skills = reconciles_skills.then(|| {
             super::reconcile_dependency_skills(
                 &workspace_root_for_config,
                 lpm_skills_preference,
@@ -2705,8 +2657,8 @@ pub async fn run_install_filtered_add(
                 false,
             )
         });
-        if json_output {
-            if matches!(js_result, Ok(None)) {
+        if completion.is_confirmed() {
+            if json_output {
                 let mut report = serde_json::json!({
                     "success": true,
                     "swift": swift_reports,
@@ -2716,27 +2668,28 @@ pub async fn run_install_filtered_add(
                     super::attach_dependency_skills(&mut report, reconciled);
                 }
                 report_capture::emit_install_json(&report);
+            } else if let Some(reconciled) = &dependency_skills {
+                crate::dependency_skills::print_report(reconciled);
             }
-        } else if let Some(reconciled) = &dependency_skills {
-            crate::dependency_skills::print_report(reconciled);
         }
-        js_result.and_then(|failure| failure.map_or(Ok(()), Err))
+        Ok(completion)
     };
-    if requires_workspace_lockfile {
+    let completion = if requires_workspace_lockfile {
         workspace_lockfile::scope_workspace_mutation(
             &workspace_root_for_config,
             &member_install_roots,
             mutation,
         )
-        .await
+        .await?
     } else {
         workspace_lockfile::scope_workspace_mutation_if_present(
             &workspace_root_for_config,
             &member_install_roots,
             mutation,
         )
-        .await
-    }
+        .await?
+    };
+    completion.into_result()
 }
 
 #[allow(clippy::too_many_arguments)]

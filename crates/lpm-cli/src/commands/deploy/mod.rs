@@ -246,7 +246,7 @@ pub async fn run(
     let firewall_bypass_report =
         std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default());
 
-    crate::commands::install::run_with_options_with_lpm_root(
+    let completion = crate::commands::install::run_with_options_with_lpm_root(
         client,
         &plan.output_dir,
         json_output,
@@ -354,6 +354,7 @@ pub async fn run(
     output.verify()?;
     let dependency_ignore_files = tree.dependency_ignore_files;
     drop(deploy_progress);
+    completion.into_result()?;
 
     let elapsed = start.elapsed();
 

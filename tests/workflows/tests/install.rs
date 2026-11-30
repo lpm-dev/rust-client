@@ -19299,15 +19299,6 @@ async fn install_over_the_pool_accounting_limit_succeeds_and_warns_that_its_pool
     assert_eq!(reports, 0, "a graph over the limit is never sent");
 }
 
-/// Answers the Pool install report with the status the test sets.
-struct PoolReportStatus(std::sync::Arc<std::sync::atomic::AtomicU16>);
-
-impl wiremock::Respond for PoolReportStatus {
-    fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
-        ResponseTemplate::new(self.0.load(std::sync::atomic::Ordering::SeqCst))
-    }
-}
-
 #[tokio::test]
 async fn json_install_of_a_package_keeps_its_manifest_edit_when_only_pool_attribution_fails() {
     for workspace in [false, true] {
@@ -19316,11 +19307,7 @@ async fn json_install_of_a_package_keeps_its_manifest_edit_when_only_pool_attrib
         mock.with_package(name, "1.0.0", &make_tarball(name, "1.0.0"))
             .await;
         let report_status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(503));
-        Mock::given(method("POST"))
-            .and(path("/api/registry/pool/install-report"))
-            .respond_with(PoolReportStatus(std::sync::Arc::clone(&report_status)))
-            .with_priority(1)
-            .mount(mock.server())
+        mock.with_pool_install_report_status(std::sync::Arc::clone(&report_status))
             .await;
         let (project, member) = if workspace {
             let project = TempProject::empty(
@@ -19401,6 +19388,123 @@ async fn json_install_of_a_package_keeps_its_manifest_edit_when_only_pool_attrib
             "workspace={workspace}: the rerun reuses the installed package"
         );
     }
+}
+
+#[tokio::test]
+async fn first_install_of_a_package_whose_pool_report_fails_is_up_to_date_on_the_rerun_that_reports_it()
+ {
+    let mock = MockRegistry::start().await;
+    let name = "@lpm.dev/alice.pool-first";
+    mock.with_package(name, "1.0.0", &make_tarball(name, "1.0.0"))
+        .await;
+    let report_status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(503));
+    mock.with_pool_install_report_status(std::sync::Arc::clone(&report_status))
+        .await;
+    let project = TempProject::empty(r#"{"name":"pool-first-consumer","version":"1.0.0"}"#);
+    let install = || {
+        lpm_with_registry(&project, &mock.url())
+            .env("LPM_TOKEN", "pool-first-fixture")
+            .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+            .args([
+                "--json",
+                "install",
+                name,
+                "--no-skills",
+                "--no-security-summary",
+            ])
+            .output()
+            .expect("install a package")
+    };
+
+    let output = install();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope = assertions::parse_json_output(&output.stdout);
+    assert_eq!(
+        envelope["error_code"], "pool_attribution_unconfirmed",
+        "{envelope}"
+    );
+    assert!(
+        project.file_exists(".lpm/install-hash"),
+        "the finished install records its install hash"
+    );
+    let reports_before = mock.pool_install_report_count().await;
+    assert!(reports_before >= 1, "the first install sends its report");
+
+    report_status.store(200, std::sync::atomic::Ordering::SeqCst);
+    let output = install();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = assertions::parse_json_output(&output.stdout);
+    assert_eq!(report["up_to_date"], true, "{report}");
+    assert_eq!(
+        mock.pool_install_report_count().await,
+        reports_before + 1,
+        "the up-to-date rerun sends the report once"
+    );
+}
+
+#[tokio::test]
+async fn json_install_of_a_missing_npm_package_restores_package_json_and_lpm_lock_byte_for_byte() {
+    let mock = MockRegistry::start().await;
+    let installed = "@lpm.dev/alice.pool-kept";
+    mock.with_package(installed, "1.0.0", &make_tarball(installed, "1.0.0"))
+        .await;
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"restore-consumer","version":"1.0.0","dependencies":{{"{installed}":"^1.0.0"}}}}"#
+    ));
+    project.write_file(".npmrc", &format!("registry={}/\n", mock.url()));
+    let install = |args: &[&str]| {
+        lpm_with_registry(&project, &mock.url())
+            .env("LPM_TOKEN", "restore-fixture")
+            .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+            .args(args)
+            .output()
+            .expect("run lpm install")
+    };
+    let output = install(&["install", "--no-skills", "--no-security-summary"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest = std::fs::read(project.path().join("package.json")).unwrap();
+    let lockfile = std::fs::read(project.path().join("lpm.lock")).unwrap();
+
+    let output = install(&[
+        "--json",
+        "install",
+        "restore-missing-npm-package",
+        "--no-skills",
+        "--no-security-summary",
+    ]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope = assertions::parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], "resolution_failed", "{envelope}");
+    assert_eq!(
+        std::fs::read(project.path().join("package.json")).unwrap(),
+        manifest
+    );
+    assert_eq!(
+        std::fs::read(project.path().join("lpm.lock")).unwrap(),
+        lockfile
+    );
 }
 
 #[tokio::test]

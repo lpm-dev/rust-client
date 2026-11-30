@@ -66,7 +66,7 @@ pub async fn run(
     } else {
         super::install::workspace_lockfile::with_project_install_lock(cwd, migration).await?
     };
-    let Some((result, mut migration_backup, registry_changes)) = migrated else {
+    let Some((result, mut migration_backup, registry_changes, completion)) = migrated else {
         return Ok(());
     };
 
@@ -104,6 +104,7 @@ pub async fn run(
     if wrote_after_install_seal {
         migration_backup.seal()?;
     }
+    completion.into_result()?;
 
     // Summary
     if json {
@@ -185,6 +186,7 @@ async fn migrate_and_install(
         lpm_migrate::MigrateResult,
         MigrationBackup,
         Vec<RegistryChange>,
+        super::install::InstallCompletion,
     )>,
     LpmError,
 > {
@@ -415,7 +417,7 @@ async fn migrate_and_install(
     migration_backup.backup_files(cwd, &backup_paths)?;
     // Every exit that keeps the migration records what it wrote, so a later
     // `--rollback` can tell LPM's writes from the user's.
-    let applied: Result<(), LpmError> = async {
+    let applied: Result<super::install::InstallCompletion, LpmError> = async {
         // Copy patch files and record lockfile patch hashes before writing
         // lpm.lock once so patch migrations never write the lockfile twice.
         if patches_plan.has_entries()
@@ -585,11 +587,12 @@ async fn migrate_and_install(
                 .await
             };
             match install_result {
-                Ok(()) => {
+                Ok(completion) => {
                     if workspace.is_none() {
                         super::root_lifecycle::RootProjectLifecycle::load(cwd)?
                             .run_after_successful_install(cwd, json)?;
                     }
+                    return Ok(completion);
                 }
                 Err(e) => {
                     if !json {
@@ -607,14 +610,19 @@ async fn migrate_and_install(
             }
         }
 
-        Ok(())
+        Ok(super::install::InstallCompletion::confirmed())
     }
     .await;
     let sealed = migration_backup.seal();
-    applied?;
+    let completion = applied?;
     sealed?;
 
-    Ok(Some((result, migration_backup, registry_changes)))
+    Ok(Some((
+        result,
+        migration_backup,
+        registry_changes,
+        completion,
+    )))
 }
 
 fn render_detected_source(result: &lpm_migrate::MigrateResult, dry_run: bool) {

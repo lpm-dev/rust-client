@@ -303,7 +303,7 @@ pub(in crate::commands::install) async fn run(
     dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
     install_accounting: ManagedInstallAccounting,
     emit_install_report: bool,
-) -> Result<(), LpmError> {
+) -> Result<InstallCompletion, LpmError> {
     if !json_output {
         output::info("using experimental resolver path");
     }
@@ -765,15 +765,17 @@ pub(in crate::commands::install) async fn run(
     let link_ms = link_start.elapsed().as_millis();
     let total_ms = start.elapsed().as_millis();
 
-    let pool_warning = report_pool_install_attribution(
+    let attribution = report_pool_install_attribution(
         client.as_ref(),
         &install_packages,
         install_accounting,
         json_output && emit_install_report,
     )
-    .await?;
+    .await;
+    let pool_warning = attribution.warning;
+    let reports = emit_install_report && attribution.completion.is_confirmed();
 
-    if emit_install_report && json_output {
+    if reports && json_output {
         let package_json: Vec<serde_json::Value> = install_packages
             .iter()
             .map(|package| {
@@ -863,7 +865,7 @@ pub(in crate::commands::install) async fn run(
             fingerprint_json_value(current_patches.len(), current_patch_fingerprint);
         crate::security_floor::attach_security_posture(&mut json, false);
         println!("{}", serde_json::to_string_pretty(&json).unwrap());
-    } else if emit_install_report {
+    } else if reports {
         output::success_line(crate::install_ui::terminal_line!(
             "{} packages installed in {}s",
             install_ui::bold(&install_packages.len().to_string()),
@@ -871,7 +873,7 @@ pub(in crate::commands::install) async fn run(
         ));
     }
 
-    Ok(())
+    Ok(attribution.completion)
 }
 
 fn experimental_resolver_fetch_concurrency() -> usize {

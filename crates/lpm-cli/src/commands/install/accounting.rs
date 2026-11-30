@@ -118,53 +118,108 @@ impl InstallRequestClient for RegistryClient {
     }
 }
 
+/// A finished install: every step it runs on success ran, so what it
+/// changed is the caller's to commit. It still says whether LPM.dev confirmed
+/// the report crediting its Pool use; [`Self::into_result`] returns that
+/// failure, which a caller does once it has committed, so a rerun of the
+/// same command finds the install done and only sends the report again.
+#[must_use = "commit what the install changed, then return `into_result()`"]
+#[derive(Debug)]
+pub(crate) struct InstallCompletion {
+    unconfirmed_attribution: Option<String>,
+}
+
+impl InstallCompletion {
+    /// An install with nothing left unconfirmed.
+    #[inline]
+    pub(crate) const fn confirmed() -> Self {
+        Self {
+            unconfirmed_attribution: None,
+        }
+    }
+
+    /// An install whose Pool attribution report failed with `error`.
+    pub(super) fn attribution_unconfirmed(error: &LpmError) -> Self {
+        Self {
+            unconfirmed_attribution: Some(error.to_string()),
+        }
+    }
+
+    /// Whether LPM.dev confirmed the attribution, so the command reports
+    /// success.
+    #[inline]
+    pub(crate) fn is_confirmed(&self) -> bool {
+        self.unconfirmed_attribution.is_none()
+    }
+
+    /// Adds `other`, an install the same command finished too, keeping the
+    /// first attribution left unconfirmed.
+    pub(crate) fn merge(&mut self, other: Self) {
+        if self.unconfirmed_attribution.is_none() {
+            self.unconfirmed_attribution = other.unconfirmed_attribution;
+        }
+    }
+
+    /// The command's result once it has committed what the install changed:
+    /// [`LpmError::PoolAttributionUnconfirmed`] when the report failed.
+    pub(crate) fn into_result(self) -> Result<(), LpmError> {
+        match self.unconfirmed_attribution {
+            None => Ok(()),
+            Some(reason) => Err(LpmError::PoolAttributionUnconfirmed { reason }),
+        }
+    }
+}
+
+/// What reporting a finished install's Pool use came to.
+pub(super) struct PoolAttribution {
+    /// The accounting-limit warning, for a JSON report to list.
+    pub(super) warning: Option<String>,
+    pub(super) completion: InstallCompletion,
+}
+
+impl PoolAttribution {
+    /// `reported`, the Registry's answer to a Pool report: a graph over the
+    /// accounting limit comes back as a warning for a JSON report to list
+    /// when `listed`, and is printed otherwise, as [`pool_limit_warning`]
+    /// does; any failure leaves the attribution unconfirmed.
+    pub(super) fn from_report(
+        reported: Result<lpm_registry::PoolInstallReport, LpmError>,
+        listed: bool,
+    ) -> Self {
+        match reported {
+            Ok(report) => Self {
+                warning: pool_limit_warning(report, listed),
+                completion: InstallCompletion::confirmed(),
+            },
+            Err(error) => Self {
+                warning: None,
+                completion: InstallCompletion::attribution_unconfirmed(&error),
+            },
+        }
+    }
+}
+
 /// Reports a finished install's Pool use, so the packages it reused or
-/// downloaded are credited to their authors. A graph over the Pool
-/// accounting limit can never be reported, so it doesn't fail the install:
-/// it comes back as a warning for a JSON report to list when `listed`, and
-/// is printed otherwise, as [`pool_limit_warning`] does. Any other failure
-/// leaves the attribution unconfirmed.
+/// downloaded are credited to their authors. Never fails the install: what
+/// the report comes to is a [`PoolAttribution`].
 pub(super) async fn report_pool_install_attribution(
     client: &(dyn InstallRequestClient + Sync),
     packages: &[InstallPackage],
     accounting: ManagedInstallAccounting,
     listed: bool,
-) -> Result<Option<String>, LpmError> {
+) -> PoolAttribution {
     let graph = build_managed_install_graph(packages);
     if graph.nodes.is_empty() {
-        return Ok(None);
+        return PoolAttribution {
+            warning: None,
+            completion: InstallCompletion::confirmed(),
+        };
     }
-    let report = client
-        .request_client()?
-        .report_managed_pool_install(&graph, accounting)
-        .await
-        .map_err(pool_attribution_unconfirmed)?;
-    Ok(pool_limit_warning(report, listed))
-}
-
-/// Whether `error` came after the install finished: only the report that
-/// credits its Pool use failed. The install keeps its packages, lockfile and
-/// manifest edits, and running the same command again sends the report
-/// again.
-pub(crate) fn only_pool_attribution_failed(error: &LpmError) -> bool {
-    matches!(error, LpmError::PoolAttributionUnconfirmed { .. })
-}
-
-/// Whether the install `result` came from finished, so what it wrote is
-/// kept: it succeeded, or [only its Pool attribution
-/// failed](only_pool_attribution_failed).
-pub(crate) fn install_finished<T>(result: &Result<T, LpmError>) -> bool {
-    result
-        .as_ref()
-        .map_or_else(only_pool_attribution_failed, |_| true)
-}
-
-/// `error`, a failed Pool attribution report of a finished install, as the
-/// attribution it leaves unconfirmed.
-pub(super) fn pool_attribution_unconfirmed(error: LpmError) -> LpmError {
-    LpmError::PoolAttributionUnconfirmed {
-        reason: error.to_string(),
-    }
+    let reported = match client.request_client() {
+        Ok(client) => client.report_managed_pool_install(&graph, accounting).await,
+        Err(error) => Err(error),
+    };
+    PoolAttribution::from_report(reported, listed)
 }
 
 /// The warning for a Pool report the accounting limit kept from being

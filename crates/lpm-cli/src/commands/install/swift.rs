@@ -9,6 +9,14 @@ pub(super) struct SwiftInstallOptions<'a> {
     pub(super) client: &'a RegistryClient,
 }
 
+/// A finished Swift install: its JSON report, which the command prints only
+/// when the install's Pool attribution is confirmed.
+#[must_use = "commit the Swift manifest edits, then return the completion's result"]
+pub(super) struct SwiftInstalled {
+    pub(super) report: serde_json::Value,
+    pub(super) completion: InstallCompletion,
+}
+
 pub(super) struct SwiftInstallRequest<'a> {
     pub(super) name: &'a lpm_common::PackageName,
     pub(super) version: &'a str,
@@ -133,9 +141,12 @@ pub(super) async fn run_swift_install_batch(
     project_dir: &Path,
     requests: &[SwiftInstallRequest<'_>],
     options: SwiftInstallOptions<'_>,
-) -> Result<serde_json::Value, LpmError> {
+) -> Result<SwiftInstalled, LpmError> {
     if requests.is_empty() {
-        return Ok(serde_json::json!({"packages": []}));
+        return Ok(SwiftInstalled {
+            report: serde_json::json!({"packages": []}),
+            completion: InstallCompletion::confirmed(),
+        });
     }
     let manifest_path = crate::swift_manifest::find_package_swift(project_dir);
     let xcodeproj_path = crate::xcode_project::find_xcodeproj(project_dir)?;
@@ -157,7 +168,7 @@ pub(super) async fn run_swift_install_spm_batch(
     manifest_path: &Path,
     requests: &[SwiftInstallRequest<'_>],
     options: SwiftInstallOptions<'_>,
-) -> Result<serde_json::Value, LpmError> {
+) -> Result<SwiftInstalled, LpmError> {
     let manifest_dir = manifest_path.parent().unwrap_or(project_dir);
     {
         let base_url = options.client.base_url().to_owned();
@@ -239,7 +250,7 @@ pub(super) async fn run_swift_install_xcode_batch(
     xcodeproj_path: &Path,
     requests: &[SwiftInstallRequest<'_>],
     options: SwiftInstallOptions<'_>,
-) -> Result<serde_json::Value, LpmError> {
+) -> Result<SwiftInstalled, LpmError> {
     let project_root = xcodeproj_path.parent().unwrap_or(project_dir);
     let (containers, wrapper) = run_xcode_preflight_and_wrapper_blocking(
         project_dir,
@@ -335,7 +346,7 @@ pub(super) async fn run_swift_install_xcode_batch(
         crate::swift_manifest::LPM_DEPS_REL_PATH,
     )?;
     let wrapper_dir = wrapper.manifest_path.parent().unwrap_or(project_root);
-    let report = finish_swift_batch(
+    let installed = finish_swift_batch(
         wrapper_dir,
         &prepared,
         &edits,
@@ -352,7 +363,7 @@ pub(super) async fn run_swift_install_xcode_batch(
     if link_result.package_ref_added && !options.json_output {
         output::warn("If Xcode is open, close and reopen the project to pick up changes.");
     }
-    Ok(report)
+    Ok(installed)
 }
 
 struct FinishOnDrop(std::sync::Arc<crate::swift_manifest::ProcessCancellation>);
@@ -497,7 +508,7 @@ async fn finish_swift_batch(
     target_name: &str,
     xcode: Option<XcodeInstallContext<'_>>,
     options: SwiftInstallOptions<'_>,
-) -> Result<serde_json::Value, LpmError> {
+) -> Result<SwiftInstalled, LpmError> {
     let coordinates = packages
         .iter()
         .map(|package| {
@@ -622,17 +633,19 @@ async fn finish_swift_batch(
         }
     }
 
-    if !coordinates.is_empty() {
-        let report = options
-            .client
-            .report_managed_pool_install(&resolved, lpm_registry::ManagedInstallAccounting)
-            .await
-            .map_err(super::accounting::pool_attribution_unconfirmed)?;
-        report_warnings.extend(super::accounting::pool_limit_warning(
-            report,
+    let completion = if coordinates.is_empty() {
+        InstallCompletion::confirmed()
+    } else {
+        let attribution = super::accounting::PoolAttribution::from_report(
+            options
+                .client
+                .report_managed_pool_install(&resolved, lpm_registry::ManagedInstallAccounting)
+                .await,
             options.json_output,
-        ));
-    }
+        );
+        report_warnings.extend(attribution.warning);
+        attribution.completion
+    };
 
     let package_reports = packages
         .iter()
@@ -663,7 +676,7 @@ async fn finish_swift_batch(
         })
         .collect::<Vec<_>>();
 
-    if !options.json_output {
+    if !options.json_output && completion.is_confirmed() {
         for (package, edit) in packages.iter().zip(edits) {
             if edit.already_exists {
                 output::info_line(crate::install_ui::terminal_line!(
@@ -719,7 +732,7 @@ async fn finish_swift_batch(
         report["wrapper_package"] = serde_json::json!("Packages/LPMDependencies");
         report["xcode_target"] = serde_json::json!(link.target_name);
     }
-    Ok(report)
+    Ok(SwiftInstalled { report, completion })
 }
 
 // the legacy `parse_package_spec` was deleted. Its replacement
@@ -1104,7 +1117,7 @@ exit 0
             client: &client,
         };
 
-        finish_swift_batch(
+        let installed = finish_swift_batch(
             &wrapper_dir,
             &[],
             &[],
@@ -1119,6 +1132,7 @@ exit 0
         )
         .await
         .expect("xcode resolve should invalidate cached auth, re-login, and retry");
+        installed.completion.into_result().unwrap();
 
         let logins = std::fs::read_to_string(&login_count_file)
             .unwrap()

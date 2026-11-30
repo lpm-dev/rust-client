@@ -832,10 +832,15 @@ where
         )?;
     let lock_directory =
         lpm_common::ProjectLockDirectory::open_or_create(&project_directory, &canonical_root)?;
-    let transaction = ACTIVE_PROJECT_INSTALL_ROOT.scope(canonical_root.clone(), async {
-        crate::release_plan::ensure_no_pending_release_transaction(&canonical_root)?;
-        crate::install_recovery::scope(&canonical_root, project_directory, future).await
-    });
+    // The trust snapshots an install stages are written only once everything
+    // the locked transaction holds, such as a workspace's lockfile, commits.
+    let transaction = crate::trust_snapshot::scope_install(ACTIVE_PROJECT_INSTALL_ROOT.scope(
+        canonical_root.clone(),
+        async {
+            crate::release_plan::ensure_no_pending_release_transaction(&canonical_root)?;
+            crate::install_recovery::scope(&canonical_root, project_directory, future).await
+        },
+    ));
     lpm_common::with_project_exclusive_lock_async(
         lock_directory,
         lpm_common::ProjectLockKind::Install,
@@ -1013,14 +1018,12 @@ where
                     manifest_transactions: Mutex::new(Vec::new()),
                 },
                 async {
-                    let result = finished_install(
-                        scope(
-                            Arc::clone(&coordinator),
-                            Arc::<str>::from(importer.as_str()),
-                            future,
-                        )
-                        .await,
-                    )?;
+                    let result = scope(
+                        Arc::clone(&coordinator),
+                        Arc::<str>::from(importer.as_str()),
+                        future,
+                    )
+                    .await?;
                     let has_staged_projection = !coordinator
                         .staged
                         .lock()
@@ -1039,20 +1042,9 @@ where
         if remove_legacy_importers {
             remove_member_lockfiles(&legacy_importers);
         }
-        result
+        Ok(result)
     };
     with_project_install_lock(&workspace_root, transaction).await
-}
-
-/// `result`, an install's, split by what its failure leaves behind: the
-/// outer `Err` undoes the install, and an inner one came after the install
-/// finished, so its lockfile projection and manifest edits are committed as
-/// a success's are before it's reported.
-fn finished_install<T>(result: Result<T, LpmError>) -> Result<Result<T, LpmError>, LpmError> {
-    match result {
-        Err(error) if !super::accounting::only_pool_attribution_failed(&error) => Err(error),
-        result => Ok(result),
-    }
 }
 
 pub(crate) async fn scope_member_project_mutation<F, T>(
@@ -1174,17 +1166,17 @@ where
                     manifest_transactions: Mutex::new(Vec::new()),
                 },
                 async {
-                    let result = finished_install(future.await)?;
+                    let result = future.await?;
                     let remove_legacy_importers = coordinator.commit(&required_importers)?;
                     commit_pending_manifest_transactions()?;
-                    Ok::<_, LpmError>((result, remove_legacy_importers))
+                    Ok::<(T, bool), LpmError>((result, remove_legacy_importers))
                 },
             )
             .await?;
         if remove_legacy_importers {
             remove_member_lockfiles(&legacy_importers);
         }
-        result
+        Ok(result)
     };
     with_project_install_lock(&workspace_root, transaction).await
 }
@@ -1716,6 +1708,49 @@ mod tests {
                 .name,
             "replacement"
         );
+    }
+
+    #[tokio::test]
+    async fn an_installs_trust_snapshot_is_written_only_once_its_workspace_transaction_succeeds() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let member = root.join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let snapshot = member.join(".lpm").join("trust-snapshot.json");
+        let install = || {
+            crate::trust_snapshot::scope_install(async {
+                crate::trust_snapshot::stage_install_snapshot(
+                    &member,
+                    crate::trust_snapshot::TrustSnapshot::capture_current(
+                        &lpm_workspace::TrustedDependencies::default(),
+                    ),
+                )
+            })
+        };
+
+        let failed =
+            scope_workspace_mutation_if_present(&root, std::slice::from_ref(&member), async {
+                install().await?;
+                Err::<(), _>(LpmError::Workspace("a later step failed".into()))
+            })
+            .await;
+        assert!(failed.is_err());
+        assert!(!snapshot.exists(), "a failed transaction writes nothing");
+
+        scope_workspace_mutation_if_present(&root, std::slice::from_ref(&member), install())
+            .await
+            .unwrap();
+        assert!(snapshot.exists());
     }
 
     #[tokio::test]

@@ -234,7 +234,7 @@ async fn apply_one(
             if !json_output {
                 firewall_bypassed.print();
             }
-            install.result?;
+            install.result?.into_result()?;
             Ok(Some("lpm install".into()))
         }
         DoctorFix::RemoveObsoleteBinaryLockfile => {

@@ -3923,10 +3923,12 @@ async fn auto_install_if_stale(
     // A failed install can have let a version through before it failed.
     firewall_bypass_report.take().print();
     match nested_install_result {
-        Ok(()) => {
+        // The install finished; only its Pool attribution can still fail
+        // the command, with its own error.
+        Ok(completion) => completion.into_result().map(|()| {
             let elapsed = start.elapsed();
-            Ok(format!("installed in {}", format_duration(elapsed)))
-        }
+            format!("installed in {}", format_duration(elapsed))
+        }),
         Err(error) => Err(auto_install_failure(error)),
     }
 }

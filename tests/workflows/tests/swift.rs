@@ -2249,6 +2249,47 @@ async fn swift_resolve_failure_points_to_inherited_output_and_optional_repair() 
 }
 
 #[tokio::test]
+async fn json_swift_install_whose_pool_report_fails_keeps_the_package_in_package_swift() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    mock.with_pool_install_report_status(std::sync::Arc::new(std::sync::atomic::AtomicU16::new(
+        503,
+    )))
+    .await;
+    let project = swift_project();
+    configure_existing_registry(&project, &mock.url());
+
+    let mut command = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut command, &project, &["FirstTarget"], 0);
+    let output = command
+        .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+        .env("LPM_TEST_SWIFT_GRAPH", swift_graph_with_lpm_dependencies(0))
+        .args(["--json", "install", "--yes", SWIFT_PACKAGE])
+        .output()
+        .expect("run a Swift install whose Pool report fails");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        combined_output(&output)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("one JSON document: {error}\n{}", combined_output(&output)));
+    assert_eq!(
+        envelope["error_code"], "pool_attribution_unconfirmed",
+        "{envelope}"
+    );
+    assert!(
+        project
+            .read_file("Package.swift")
+            .contains(&format!(".product(name: \"{SWIFT_PRODUCT}\"")),
+        "{}",
+        project.read_file("Package.swift")
+    );
+}
+
+#[tokio::test]
 async fn swift_install_reports_native_resolved_graph_and_retries_without_changing_the_manifest() {
     let mock = MockRegistry::start().await;
     mount_swift_package(&mock).await;

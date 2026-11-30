@@ -17,6 +17,8 @@ pub(super) struct DependencyRequirement {
 pub(super) struct DependencyOutcome {
     pub requirements: Vec<DependencyRequirement>,
     pub inserted: Vec<(String, String)>,
+    /// The install that delivered the dependencies, when one ran.
+    pub completion: crate::commands::install::InstallCompletion,
 }
 
 /// Collect every dependency the source package would install into the
@@ -339,6 +341,7 @@ pub(super) async fn handle_dependencies(
         return Ok(DependencyOutcome {
             requirements: Vec::new(),
             inserted: Vec::new(),
+            completion: crate::commands::install::InstallCompletion::confirmed(),
         });
     }
 
@@ -359,6 +362,7 @@ pub(super) async fn handle_dependencies(
             return Ok(DependencyOutcome {
                 requirements: Vec::new(),
                 inserted: Vec::new(),
+                completion: crate::commands::install::InstallCompletion::confirmed(),
             });
         }
         Err(e) => {
@@ -624,7 +628,7 @@ pub(super) async fn handle_dependencies(
     // `.lpm/install-hash`. Warning and continuing here would leave users with a
     // half-applied manifest the trailing install never finished
     // filling in.
-    refresh_dependency_install(
+    let completion = refresh_dependency_install(
         client,
         project_dir,
         json_output,
@@ -638,6 +642,7 @@ pub(super) async fn handle_dependencies(
     Ok(DependencyOutcome {
         requirements,
         inserted,
+        completion,
     })
 }
 
@@ -651,7 +656,7 @@ pub(super) async fn refresh_dependency_install(
     lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference,
     effective_pm: PackageManager,
     firewall_bypass_report: &std::sync::Arc<crate::commands::install::FirewallBypassReport>,
-) -> Result<(), LpmError> {
+) -> Result<crate::commands::install::InstallCompletion, LpmError> {
     match effective_pm {
         PackageManager::Lpm => {
             // Use the injected client so post-add `lpm install` carries
@@ -709,7 +714,7 @@ pub(super) async fn refresh_dependency_install(
                 ),
             )
             .await
-            .map_err(nested_install_failure)?;
+            .map_err(nested_install_failure)
         }
         PackageManager::Npm | PackageManager::Pnpm | PackageManager::Yarn | PackageManager::Bun => {
             let pm_name = effective_pm.command();
@@ -730,10 +735,9 @@ pub(super) async fn refresh_dependency_install(
                      package.json + lockfile rolled back to pre-add state."
                 )));
             }
+            Ok(crate::commands::install::InstallCompletion::confirmed())
         }
     }
-
-    Ok(())
 }
 
 /// Lockfile paths to snapshot for the selected package manager.

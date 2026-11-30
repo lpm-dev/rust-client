@@ -4027,6 +4027,40 @@ impl MockRegistry {
             .as_ref()
             .expect("a mock registry keeps its server until it drops")
     }
+
+    /// Answers every Pool install report with the status `status` holds when
+    /// the report arrives, so a test can fail the report and accept it later.
+    pub async fn with_pool_install_report_status(
+        &self,
+        status: Arc<std::sync::atomic::AtomicU16>,
+    ) -> &Self {
+        Mock::given(method("POST"))
+            .and(path("/api/registry/pool/install-report"))
+            .respond_with(PoolInstallReportStatus(status))
+            .with_priority(1)
+            .mount(self.server())
+            .await;
+        self
+    }
+
+    /// How many Pool install reports the mock has received.
+    pub async fn pool_install_report_count(&self) -> usize {
+        self.server()
+            .received_requests()
+            .await
+            .expect("the mock records requests")
+            .iter()
+            .filter(|request| request.url.path() == "/api/registry/pool/install-report")
+            .count()
+    }
+}
+
+struct PoolInstallReportStatus(Arc<std::sync::atomic::AtomicU16>);
+
+impl Respond for PoolInstallReportStatus {
+    fn respond(&self, _request: &Request) -> ResponseTemplate {
+        ResponseTemplate::new(self.0.load(Ordering::SeqCst))
+    }
 }
 
 /// Compute sha512 SRI integrity hash for tarball bytes.

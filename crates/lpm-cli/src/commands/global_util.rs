@@ -52,7 +52,7 @@ pub(super) struct InnerGlobalInstallOptions<'a> {
 pub(super) async fn run_inner_global_install(
     registry: &RegistryClient,
     options: InnerGlobalInstallOptions<'_>,
-) -> crate::commands::install::InstallOutcome {
+) -> crate::commands::install::InstallOutcome<()> {
     let firewall_bypass_report =
         std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default());
     let result = install_into_global_root(registry, options, &firewall_bypass_report).await;
@@ -133,7 +133,11 @@ async fn install_into_global_root(
         ),
         lpm_common::LpmRoot::from_env()?,
     )
-    .await
+    .await?
+    // A rerun never installs a committed global package again, so it could
+    // not confirm the attribution later: an unconfirmed one fails the
+    // install, which the next global command rolls back.
+    .into_result()
 }
 
 /// The global command picking a version, which decides what a missing

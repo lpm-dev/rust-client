@@ -537,13 +537,14 @@ pub async fn run(
             return Err(LpmError::Registry("source preview requires completed recovery; run lpm add without --dry-run or lpm remove to recover first".into()));
         }
         crate::release_plan::ensure_no_pending_release_transaction(root)?;
-        operation.await
+        operation.await?.into_result()
     } else {
         crate::commands::install::workspace_lockfile::scope_member_source_delivery(
             project_dir,
             operation,
         )
-        .await
+        .await?
+        .into_result()
     }
 }
 
@@ -568,7 +569,7 @@ async fn run_locked(
     swift_target: Option<&str>,
     swift_traversal: &mut SwiftTraversal,
     emit_output: bool,
-) -> Result<(), LpmError> {
+) -> Result<crate::commands::install::InstallCompletion, LpmError> {
     let add_started = std::time::Instant::now();
     let no_skills = !skills.resolve(&crate::commands::config::GlobalConfig::load_checked()?)?;
     let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
@@ -700,7 +701,7 @@ async fn run_locked(
         )?
     };
     if !swift_traversal.record_resolution(&target.json_name(), &version)? {
-        return Ok(());
+        return Ok(crate::commands::install::InstallCompletion::confirmed());
     }
 
     let ver_meta = metadata
@@ -1168,7 +1169,8 @@ async fn run_locked(
                 pm,
                 swift_traversal,
             )
-            .await?;
+            .await?
+            .into_result()?;
         }
         if emit_output {
             swift_traversal.preview.ensure_unchanged()?;
@@ -1179,7 +1181,7 @@ async fn run_locked(
                 firewall_bypass_report.take().security_json(),
             )?;
         }
-        return Ok(());
+        return Ok(crate::commands::install::InstallCompletion::confirmed());
     }
 
     // Destination validation first runs without filesystem mutations.
@@ -1606,6 +1608,7 @@ async fn run_locked(
         DependencyOutcome {
             requirements: Vec::new(),
             inserted: Vec::new(),
+            completion: crate::commands::install::InstallCompletion::confirmed(),
         }
     } else {
         let count = planned_dependency_entries.len();
@@ -1617,21 +1620,25 @@ async fn run_locked(
         DependencyOutcome {
             requirements: Vec::new(),
             inserted: Vec::new(),
+            completion: crate::commands::install::InstallCompletion::confirmed(),
         }
     };
     let installed_with_lpm = effective_pm == PackageManager::Lpm
         && (removed_stale_dependencies || !dependency_outcome.requirements.is_empty());
+    let mut completion = dependency_outcome.completion;
     if removed_stale_dependencies && dependency_outcome.requirements.is_empty() {
-        refresh_dependency_install(
-            client,
-            project_dir,
-            json_output,
-            no_engine_strict,
-            skills,
-            effective_pm,
-            &firewall_bypass_report,
-        )
-        .await?;
+        completion.merge(
+            refresh_dependency_install(
+                client,
+                project_dir,
+                json_output,
+                no_engine_strict,
+                skills,
+                effective_pm,
+                &firewall_bypass_report,
+            )
+            .await?,
+        );
     }
     let installed_deps = &dependency_outcome.inserted;
     let dep_count = installed_deps.len();
@@ -1864,24 +1871,30 @@ async fn run_locked(
 
     // For Swift, handle recursive LPM dependencies.
     if ecosystem == "swift" {
-        handle_swift_lpm_deps(
-            client,
-            project_dir,
-            &ver_meta,
-            yes,
-            json_output,
-            force,
-            dry_run,
-            no_install_deps,
-            skills,
-            no_engine_strict,
-            pm,
-            swift_traversal,
-        )
-        .await?;
+        completion.merge(
+            handle_swift_lpm_deps(
+                client,
+                project_dir,
+                &ver_meta,
+                yes,
+                json_output,
+                force,
+                dry_run,
+                no_install_deps,
+                skills,
+                no_engine_strict,
+                pm,
+                swift_traversal,
+            )
+            .await?,
+        );
     }
 
-    // Output.
+    // Output. An unconfirmed Pool attribution is the command's error, so
+    // nothing reports success.
+    if !completion.is_confirmed() {
+        return Ok(completion);
+    }
     if json_output && emit_output {
         let output = AddJsonOutput {
             success: true,
@@ -1937,5 +1950,5 @@ async fn run_locked(
         ));
     }
 
-    Ok(())
+    Ok(completion)
 }

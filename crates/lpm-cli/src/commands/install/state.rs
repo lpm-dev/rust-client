@@ -370,7 +370,8 @@ pub(super) struct InstallFreshnessInput<'a> {
 pub(super) struct InstallFreshnessResult {
     pub(super) setup_install_state_ms: u128,
     pub(super) cleanup_catalogs_in_pipeline: bool,
-    pub(super) completed: bool,
+    /// The install the up-to-date path finished, when it did.
+    pub(super) completed: Option<InstallCompletion>,
 }
 
 fn validated_lockfile_deps_for_freshness<'a>(
@@ -409,7 +410,7 @@ pub(super) async fn run_install_freshness_phase(
         return Ok(InstallFreshnessResult {
             setup_install_state_ms: 0,
             cleanup_catalogs_in_pipeline,
-            completed: false,
+            completed: None,
         });
     }
     if input.release_age_policy_key.is_some() {
@@ -425,7 +426,7 @@ pub(super) async fn run_install_freshness_phase(
             return Ok(InstallFreshnessResult {
                 setup_install_state_ms: 0,
                 cleanup_catalogs_in_pipeline,
-                completed: false,
+                completed: None,
             });
         }
     }
@@ -665,18 +666,17 @@ pub(super) async fn run_install_freshness_phase(
                 input.dependency_engine_policy,
             );
         }
-        warnings.extend(
-            report_pool_install_attribution(
-                &request_client,
-                fast_path_packages,
-                input.install_accounting,
-                input.json_output && input.emit_install_report,
-            )
-            .await?,
-        );
+        let attribution = report_pool_install_attribution(
+            &request_client,
+            fast_path_packages,
+            input.install_accounting,
+            input.json_output && input.emit_install_report,
+        )
+        .await;
+        warnings.extend(attribution.warning);
         let elapsed = input.start.elapsed();
         let total_ms = elapsed.as_millis();
-        if input.emit_install_report {
+        if input.emit_install_report && attribution.completion.is_confirmed() {
             if input.json_output {
                 let mut json = serde_json::json!({
                     "schema_version": crate::json_contract::INSTALL_JSON_SCHEMA_VERSION,
@@ -747,14 +747,14 @@ pub(super) async fn run_install_freshness_phase(
         return Ok(InstallFreshnessResult {
             setup_install_state_ms,
             cleanup_catalogs_in_pipeline,
-            completed: true,
+            completed: Some(attribution.completion),
         });
     }
 
     Ok(InstallFreshnessResult {
         setup_install_state_ms,
         cleanup_catalogs_in_pipeline,
-        completed: false,
+        completed: None,
     })
 }
 

@@ -355,16 +355,19 @@ async fn an_up_to_date_install_that_sends_nothing_builds_no_client_and_warns_abo
         crate::commands::install::accounting::verify_lpm_install_access(&client, &[], true)
             .await
             .expect("an install without LPM.dev packages checks no access");
-    let pool_warning = crate::commands::install::accounting::report_pool_install_attribution(
+    let attribution = crate::commands::install::accounting::report_pool_install_attribution(
         &client,
         &[],
         lpm_registry::ManagedInstallAccounting,
         true,
     )
-    .await
-    .expect("an install without packages reports no attribution");
+    .await;
 
-    assert_eq!(pool_warning, None);
+    attribution
+        .completion
+        .into_result()
+        .expect("an install without packages reports no attribution");
+    assert_eq!(attribution.warning, None);
 
     assert!(warnings.is_empty());
     assert!(strict_ssl_warning_is_pending(&routes));

@@ -779,12 +779,15 @@ pub async fn run(
                 let install_result = crate::commands::install::root_versions::scope(
                     project_dir, root_versions, install,
                 ).await;
-                if let Err(error) = install_result {
-                    if !json_output {
-                        install_ui::warn("install failed — restored original package.json");
+                let completion = match install_result {
+                    Ok(completion) => completion,
+                    Err(error) => {
+                        if !json_output {
+                            install_ui::warn("install failed — restored original package.json");
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
+                };
 
                 crate::commands::root_lifecycle::RootProjectLifecycle::load(project_dir)?
                     .run_after_successful_install(project_dir, json_output)?;
@@ -792,12 +795,12 @@ pub async fn run(
                 crate::commands::install::workspace_lockfile::commit_manifest_transaction_checked(
                     transaction,
                 )?;
-                Ok(())
+                Ok(completion)
             },
         )
         .await;
 
-    install_result?;
+    let completion = install_result?;
     let dependency_skills = reconciles_skills.then(|| {
         crate::commands::install::reconcile_dependency_skills(
             project_dir,
@@ -806,6 +809,7 @@ pub async fn run(
             false,
         )
     });
+    completion.into_result()?;
 
     if json_output {
         emit_upgrade_json(

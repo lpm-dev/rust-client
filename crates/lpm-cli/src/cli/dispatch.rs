@@ -834,7 +834,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             commands::resolve::run(&client, &cwd, &packages, cli.json).await
         }
-        Commands::Install(args) => crate::trust_snapshot::scope_install(async {
+        Commands::Install(args) => async {
             let lifecycle_args::InstallArgs {
                 packages,
                 recursive,
@@ -968,13 +968,13 @@ async fn async_main(cli: Cli) -> Result<()> {
                 overrides.no_sandbox = no_sandbox;
                 overrides.no_skills = no_skills;
 
-                return commands::install_global::run(
+                return crate::trust_snapshot::scope_install(commands::install_global::run(
                     &client,
                     package,
                     resolution,
                     cli.json,
                     overrides,
-                )
+                ))
                 .await;
             }
 
@@ -1283,13 +1283,14 @@ async fn async_main(cli: Cli) -> Result<()> {
                             },
                         )
                         .await
+                        .and_then(commands::install::InstallCompletion::into_result)
                     } else {
                         let root_lifecycle =
                             commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
                         root_lifecycle.run_dev_preinstall(&cwd, cli.json)?;
 
                         commands::install::with_deferred_report(async {
-                        commands::install::run_with_options(
+                        let completion = commands::install::run_with_options(
                             &client,
                             &cwd,
                             cli.json,
@@ -1324,7 +1325,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                         .await?;
 
                         commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?
-                            .run_after_successful_install(&cwd, cli.json)
+                            .run_after_successful_install(&cwd, cli.json)?;
+                        Ok(completion)
                         }).await
                     }
                 }
@@ -1442,7 +1444,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     .await
                 }
             }
-        }).await,
+        }.await,
         Commands::Uninstall(args) => {
             let lifecycle_args::UninstallArgs {
                 packages,
@@ -2011,7 +2013,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Commands::Upgrade(args) => crate::trust_snapshot::scope_install(async {
+        Commands::Upgrade(args) => async {
             let lifecycle_args::UpgradeArgs {
                 packages,
                 major,
@@ -2034,7 +2036,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 cli.json,
             )
             .await
-        }).await,
+        }.await,
         Commands::Init(args) => {
             let lifecycle_args::InitArgs {
                 yes,
@@ -2985,7 +2987,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Commands::Ci(args) => crate::trust_snapshot::scope_install(async {
+        Commands::Ci(args) => async {
             let build_args::CiArgs {
                 omit,
                 prod,
@@ -3170,12 +3172,13 @@ async fn async_main(cli: Cli) -> Result<()> {
                     },
                 )
                 .await
+                .and_then(commands::install::InstallCompletion::into_result)
             } else {
                 let root_lifecycle = commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
                 root_lifecycle.run_dev_preinstall(&cwd, cli.json)?;
 
                 commands::install::with_deferred_report(async {
-                    commands::install::run_with_options(
+                    let completion = commands::install::run_with_options(
                         &client,
                         &cwd,
                         cli.json,
@@ -3210,11 +3213,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                     .await?;
 
                     commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?
-                        .run_after_successful_install(&cwd, cli.json)
+                        .run_after_successful_install(&cwd, cli.json)?;
+                    Ok(completion)
                 })
                 .await
             }
-        }).await,
+        }.await,
         Commands::Dev(args) => {
             let build_args::DevArgs {
                 https,
