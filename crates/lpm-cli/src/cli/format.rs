@@ -455,7 +455,8 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "source": auth_source,
             }
         }),
-        lpm_common::LpmError::BrowserApprovalRequired { action, .. } => serde_json::json!({
+        lpm_common::LpmError::BrowserApprovalRequired { action, .. }
+        | lpm_common::LpmError::BrowserApprovalUnavailable { action, .. } => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
             "error_code": error.error_code(),
@@ -465,7 +466,7 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "action": action,
             }
         }),
-        lpm_common::LpmError::OtpRequired { command }
+        lpm_common::LpmError::OtpRequired { command, .. }
         | lpm_common::LpmError::OtpInvalid { command } => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
@@ -915,6 +916,9 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::AuthRequired => {
             diagnostic_lines("Authentication required", None, error)
         }
+        lpm_common::LpmError::CredentialRequired(reason) => {
+            diagnostic_lines("Authentication required", Some(reason), error)
+        }
         lpm_common::LpmError::EnvTokenRejected => {
             diagnostic_lines("LPM_TOKEN was rejected", None, error)
         }
@@ -963,7 +967,7 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
             push_diagnostic_help(&mut lines, error);
             lines
         }
-        lpm_common::LpmError::OtpRequired { command } => {
+        lpm_common::LpmError::OtpRequired { command, .. } => {
             let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
                 "One-time password required",
             ))];
@@ -971,7 +975,8 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
             push_diagnostic_help(&mut lines, error);
             lines
         }
-        lpm_common::LpmError::BrowserApprovalRequired { action, .. } => {
+        lpm_common::LpmError::BrowserApprovalRequired { action, .. }
+        | lpm_common::LpmError::BrowserApprovalUnavailable { action, .. } => {
             let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
                 "Approval required in the browser",
             ))];
@@ -1197,6 +1202,40 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::Internal(reason) => {
             diagnostic_lines("Internal error", Some(reason), error)
         }
+        lpm_common::LpmError::Archive(reason) => {
+            diagnostic_lines("Archive error", Some(reason), error)
+        }
+        lpm_common::LpmError::DependencySource(reason) => {
+            diagnostic_lines("Dependency source error", Some(reason), error)
+        }
+        lpm_common::LpmError::SourcePackage(reason) => {
+            diagnostic_lines("Source package error", Some(reason), error)
+        }
+        lpm_common::LpmError::InstallPolicy(reason) => {
+            diagnostic_lines("Install policy error", Some(reason), error)
+        }
+        lpm_common::LpmError::Skills(reason) => {
+            diagnostic_lines("Skills error", Some(reason), error)
+        }
+        lpm_common::LpmError::Swift(reason) => diagnostic_lines("Swift error", Some(reason), error),
+        lpm_common::LpmError::Mcp(reason) => diagnostic_lines("MCP error", Some(reason), error),
+        lpm_common::LpmError::Publish(reason) => {
+            diagnostic_lines("Publish error", Some(reason), error)
+        }
+        lpm_common::LpmError::VersionExists(reason) => {
+            diagnostic_lines("Version already published", Some(reason), error)
+        }
+        lpm_common::LpmError::ProvenanceSigning(reason) => {
+            diagnostic_lines("Provenance signing error", Some(reason), error)
+        }
+        lpm_common::LpmError::Oidc(reason) => diagnostic_lines("OIDC error", Some(reason), error),
+        lpm_common::LpmError::NativeApproval(reason) => {
+            diagnostic_lines("Native approval error", Some(reason), error)
+        }
+        lpm_common::LpmError::BrowserAuth(reason) => {
+            diagnostic_lines("Browser authentication failed", Some(reason), error)
+        }
+        lpm_common::LpmError::Tidy(reason) => diagnostic_lines("Tidy error", Some(reason), error),
         lpm_common::LpmError::Usage { message, .. } => {
             diagnostic_lines("Invalid command line", Some(message), error)
         }
@@ -2438,6 +2477,96 @@ mod tests {
                 "review_required",
                 "review required: x",
             ),
+            (
+                LpmError::Archive("x".into()),
+                "Archive error",
+                "archive",
+                "archive error: x",
+            ),
+            (
+                LpmError::DependencySource("x".into()),
+                "Dependency source error",
+                "dependency_source",
+                "dependency source error: x",
+            ),
+            (
+                LpmError::SourcePackage("x".into()),
+                "Source package error",
+                "source_package",
+                "source package error: x",
+            ),
+            (
+                LpmError::InstallPolicy("x".into()),
+                "Install policy error",
+                "install_policy",
+                "install policy error: x",
+            ),
+            (
+                LpmError::Skills("x".into()),
+                "Skills error",
+                "skills",
+                "skills error: x",
+            ),
+            (
+                LpmError::Swift("x".into()),
+                "Swift error",
+                "swift",
+                "Swift error: x",
+            ),
+            (
+                LpmError::Mcp("x".into()),
+                "MCP error",
+                "mcp",
+                "MCP error: x",
+            ),
+            (
+                LpmError::Publish("x".into()),
+                "Publish error",
+                "publish",
+                "publish error: x",
+            ),
+            (
+                LpmError::VersionExists("x".into()),
+                "Version already published",
+                "version_exists",
+                "x",
+            ),
+            (
+                LpmError::ProvenanceSigning("x".into()),
+                "Provenance signing error",
+                "provenance_signing",
+                "provenance signing error: x",
+            ),
+            (
+                LpmError::Oidc("x".into()),
+                "OIDC error",
+                "oidc",
+                "OIDC error: x",
+            ),
+            (
+                LpmError::NativeApproval("x".into()),
+                "Native approval error",
+                "native_approval",
+                "native approval error: x",
+            ),
+            (
+                LpmError::BrowserAuth("x".into()),
+                "Browser authentication failed",
+                "browser_auth",
+                "browser authentication failed: x",
+            ),
+            (
+                LpmError::Tidy("x".into()),
+                "Tidy error",
+                "tidy",
+                "tidy error: x",
+            ),
+            (
+                LpmError::CredentialRequired("x".into()),
+                "Authentication required",
+                "auth_required",
+                "authentication required: x",
+            ),
         ] {
             let plain: Vec<_> = slim_error_lines(&error)
                 .iter()
@@ -2449,6 +2578,39 @@ mod tests {
             assert_eq!(json["error"], envelope);
             assert_eq!(exit_status(&error), 1, "{code}");
         }
+    }
+
+    #[test]
+    fn a_missing_credential_for_another_target_suggests_no_lpm_login() {
+        let error = lpm_common::LpmError::CredentialRequired("set GITHUB_TOKEN".into());
+
+        let json = json_error_value(&error);
+        assert_eq!(json["error_code"], "auth_required");
+        assert!(json.get("next_steps").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_browser_approval_this_run_cannot_wait_for_renders_its_own_help() {
+        let error = lpm_common::LpmError::BrowserApprovalUnavailable {
+            action: "stage publish".into(),
+            help: "Run the command again in a terminal without `--yes`.",
+        };
+
+        let plain: Vec<_> = slim_error_lines(&error)
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert_eq!(plain[0], "Approval required in the browser");
+        assert!(
+            plain
+                .iter()
+                .any(|line| line.contains("in a terminal without `--yes`")),
+            "{plain:?}"
+        );
+        let json = json_error_value(&error);
+        assert_eq!(json["error_code"], "browser_approval_required");
+        assert_eq!(json["error"]["code"], "BROWSER_APPROVAL_REQUIRED");
+        assert_eq!(json["error"]["action"], "stage publish");
     }
 
     #[test]

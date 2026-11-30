@@ -93,7 +93,7 @@ pub use command_name::{PortableCommandNameError, validate_portable_command_name}
 pub use error::{
     ArtifactUnavailableErrorContext, ArtifactUnavailableKind, EngineMismatchErrorContext, LpmError,
     NpmFirewallBlockSource, NpmFirewallBlockedErrorContext, NpmFirewallBlockedPackage,
-    NpmFirewallBypassedPackage, ResolutionErrorContext, ResolutionFailureKind,
+    NpmFirewallBypassedPackage, OTP_REQUIRED_HELP, ResolutionErrorContext, ResolutionFailureKind,
     SecurityApprovalRequiredErrorContext, TyposquatErrorContext, TyposquatErrorFinding, UsageKind,
 };
 pub use global_fs::{

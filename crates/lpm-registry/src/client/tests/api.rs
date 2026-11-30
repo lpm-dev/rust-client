@@ -2273,7 +2273,8 @@ async fn publish_package_reports_a_code_the_registry_asks_for() {
     assert!(matches!(
         result,
         Err(LpmError::OtpRequired {
-            command: "lpm publish"
+            command: "lpm publish",
+            ..
         })
     ));
 }

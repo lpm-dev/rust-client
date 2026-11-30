@@ -50,7 +50,10 @@ pub(super) fn second_factor_unauthorized_error(
         };
     }
     match text("code") {
-        Some("OTP_REQUIRED") => LpmError::OtpRequired { command },
+        Some("OTP_REQUIRED") => LpmError::OtpRequired {
+            command,
+            help: lpm_common::OTP_REQUIRED_HELP,
+        },
         Some("OTP_INVALID") => LpmError::OtpInvalid { command },
         Some("APPROVAL_INVALID") => LpmError::Registry(
             text("error")

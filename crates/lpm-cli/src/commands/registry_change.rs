@@ -74,6 +74,7 @@ pub(crate) async fn send_with_second_factor<T>(
                 if json_output || !interactive {
                     return Err(LpmError::OtpRequired {
                         command: change.command,
+                        help: lpm_common::OTP_REQUIRED_HELP,
                     });
                 }
                 let code = prompt_otp(change.command)?;

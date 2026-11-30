@@ -395,6 +395,9 @@ pub enum LpmError {
     )]
     InvalidVersionRange(String),
 
+    /// A package registry (LPM.dev, npm, or one a project or `.npmrc`
+    /// names) refused a request in a way no status code describes, sent an
+    /// answer LPM can't use, or broke its protocol.
     #[error("registry error: {0}")]
     #[diagnostic(code(lpm::registry))]
     Registry(String),
@@ -473,6 +476,12 @@ pub enum LpmError {
         help("Run `lpm login` or set the LPM_TOKEN environment variable.")
     )]
     AuthRequired,
+
+    /// A target outside LPM.dev, such as GitHub Packages, GitLab or npm,
+    /// needs a credential that isn't set. The message names it.
+    #[error("authentication required: {0}")]
+    #[diagnostic(code(lpm::auth_required))]
+    CredentialRequired(String),
 
     #[error("the registry rejected LPM_TOKEN; it may be expired, revoked, or invalid")]
     #[diagnostic(
@@ -553,14 +562,15 @@ pub enum LpmError {
         auth_source: &'static str,
     },
 
+    /// The registry wants a one-time password the command can't ask for.
+    /// `help` says how to give one; [`OTP_REQUIRED_HELP`] fits commands
+    /// that take `--otp`.
     #[error("one-time password required for `{command}`")]
-    #[diagnostic(
-        code(lpm::otp_required),
-        help(
-            "Pass a fresh 6-digit authenticator code with `--otp <CODE>`, or run the command in an interactive terminal."
-        )
-    )]
-    OtpRequired { command: &'static str },
+    #[diagnostic(code(lpm::otp_required), help("{help}"))]
+    OtpRequired {
+        command: &'static str,
+        help: &'static str,
+    },
 
     /// The registry asks for the account's second factor as a browser
     /// approval of this request: `auth_url` is where the user approves it,
@@ -583,6 +593,13 @@ pub enum LpmError {
         accepts_code: bool,
         has_passkey: bool,
     },
+
+    /// `action` needs a browser approval that this run can't wait for, as
+    /// with `--json`, `--yes` or no terminal, before the registry offered
+    /// one to wait for. `help` says how to run it instead.
+    #[error("{action} needs your approval in the browser")]
+    #[diagnostic(code(lpm::browser_approval_required), help("{help}"))]
+    BrowserApprovalUnavailable { action: String, help: &'static str },
 
     #[error("invalid or expired one-time password for `{command}`")]
     #[diagnostic(
@@ -939,6 +956,95 @@ pub enum LpmError {
     )]
     Internal(String),
 
+    /// LPM refused or couldn't unpack a package archive: it is over a size
+    /// or entry limit, isn't gzip, has unsafe or colliding paths, or its
+    /// extraction directory changed while it was written.
+    #[error("archive error: {0}")]
+    #[diagnostic(code(lpm::archive))]
+    Archive(String),
+
+    /// A `file:`, `link:`, Git, GitHub or tarball-URL dependency can't be
+    /// read, resolved or used.
+    #[error("dependency source error: {0}")]
+    #[diagnostic(code(lpm::dependency_source))]
+    DependencySource(String),
+
+    /// `lpm add` or `lpm remove` refused or couldn't deliver, track or remove
+    /// a source package's files, or its `lpm-sources.json` record.
+    #[error("source package error: {0}")]
+    #[diagnostic(code(lpm::source_package))]
+    SourcePackage(String),
+
+    /// An install policy the user or project turned on refused packages, or
+    /// couldn't evaluate them and failed closed.
+    #[error("install policy error: {0}")]
+    #[diagnostic(code(lpm::install_policy))]
+    InstallPolicy(String),
+
+    /// An `lpm skills` command, or the skills step of another command,
+    /// couldn't read, check, install, link or remove agent skills.
+    #[error("skills error: {0}")]
+    #[diagnostic(code(lpm::skills))]
+    Skills(String),
+
+    /// Swift Package Manager or Xcode couldn't be set up for LPM.dev
+    /// packages, or a `swift` or `xcodebuild` run failed.
+    #[error("Swift error: {0}")]
+    #[diagnostic(code(lpm::swift))]
+    Swift(String),
+
+    /// `lpm mcp` couldn't read or change an editor's MCP configuration, or
+    /// start its stdio server.
+    #[error("MCP error: {0}")]
+    #[diagnostic(code(lpm::mcp))]
+    Mcp(String),
+
+    /// A publish refused the package or couldn't prepare it: its settings,
+    /// contents or limits, the secret scan, the quality gate, or a version
+    /// policy.
+    #[error("publish error: {0}")]
+    #[diagnostic(code(lpm::publish))]
+    Publish(String),
+
+    /// The version is already published on the target, so a publish can't
+    /// add it again.
+    #[error("{0}")]
+    #[diagnostic(code(lpm::version_exists))]
+    VersionExists(String),
+
+    /// A publish couldn't create or attach the provenance it was asked for:
+    /// signing failed, or a provenance bundle is unreadable or doesn't match
+    /// the package.
+    #[error("provenance signing error: {0}")]
+    #[diagnostic(code(lpm::provenance_signing))]
+    ProvenanceSigning(String),
+
+    /// No usable CI identity (OIDC) token: the CI provides none, its token
+    /// endpoint failed, or the token is malformed or from an issuer LPM
+    /// doesn't accept.
+    #[error("OIDC error: {0}")]
+    #[diagnostic(code(lpm::oidc))]
+    Oidc(String),
+
+    /// This machine's own approval (Touch ID, Windows Hello or polkit) isn't
+    /// available, or failed.
+    #[error("native approval error: {0}")]
+    #[diagnostic(code(lpm::native_approval))]
+    NativeApproval(String),
+
+    /// A sign-in or approval in the browser timed out, or was denied or
+    /// expired.
+    #[error("browser authentication failed: {0}")]
+    #[diagnostic(code(lpm::browser_auth))]
+    BrowserAuth(String),
+
+    /// `lpm tidy` couldn't complete its analysis, so its answer would be
+    /// incomplete. Unused or undeclared dependencies are its report, not
+    /// errors.
+    #[error("tidy error: {0}")]
+    #[diagnostic(code(lpm::tidy))]
+    Tidy(String),
+
     #[error(
         "invalid recursive catalog entry for dependency '{dependency}' in catalog '{catalog}': catalog entry value '{specifier}' cannot use the catalog protocol recursively"
     )]
@@ -1152,6 +1258,9 @@ impl UsageKind {
     }
 }
 
+/// How to give a one-time password to a command that takes `--otp`.
+pub const OTP_REQUIRED_HELP: &str = "Pass a fresh 6-digit authenticator code with `--otp <CODE>`, or run the command in an interactive terminal.";
+
 /// Relay codes that mean the account can't run a tunnel.
 pub const TUNNEL_ACCESS_CODES: [&str; 3] =
     ["plan_required", "billing_inactive", "account_not_found"];
@@ -1230,6 +1339,21 @@ impl LpmError {
                 Ambiguous,
                 ReviewRequired,
                 Internal,
+                Archive,
+                DependencySource,
+                SourcePackage,
+                InstallPolicy,
+                Skills,
+                Swift,
+                Mcp,
+                Publish,
+                VersionExists,
+                ProvenanceSigning,
+                Oidc,
+                NativeApproval,
+                BrowserAuth,
+                Tidy,
+                CredentialRequired,
                 SelfUpdatePaused,
                 SelfUpdateRateLimited,
                 ProvenanceVerification,
@@ -1268,7 +1392,10 @@ impl LpmError {
     pub fn is_credential_failure(&self) -> bool {
         matches!(
             self,
-            LpmError::AuthRequired | LpmError::SessionExpired | LpmError::EnvTokenRejected
+            LpmError::AuthRequired
+                | LpmError::CredentialRequired(_)
+                | LpmError::SessionExpired
+                | LpmError::EnvTokenRejected
         ) || matches!(self, LpmError::RegistryHttp(answer) if answer.status == 401)
     }
 
@@ -1380,7 +1507,7 @@ impl LpmError {
                 429 => "rate_limited",
                 _ => "http",
             },
-            LpmError::AuthRequired => "auth_required",
+            LpmError::AuthRequired | LpmError::CredentialRequired(_) => "auth_required",
             LpmError::EnvTokenRejected => "env_token_rejected",
             LpmError::CredentialStorage(_) => "credential_storage",
             LpmError::CredentialStorageLocked(_) => "credential_storage_locked",
@@ -1390,7 +1517,8 @@ impl LpmError {
             LpmError::CredentialImportUnavailable { .. } => "credential_import_unavailable",
             LpmError::CredentialImportRejected { .. } => "credential_import_rejected",
             LpmError::OtpRequired { .. } => "otp_required",
-            LpmError::BrowserApprovalRequired { .. } => "browser_approval_required",
+            LpmError::BrowserApprovalRequired { .. }
+            | LpmError::BrowserApprovalUnavailable { .. } => "browser_approval_required",
             LpmError::OtpInvalid { .. } => "otp_invalid",
             LpmError::ConfirmationRequired { .. } => "confirmation_required",
             LpmError::ConfirmationDeclined(_) => "confirmation_declined",
@@ -1445,6 +1573,20 @@ impl LpmError {
             LpmError::Ambiguous(_) => "ambiguous",
             LpmError::ReviewRequired(_) => "review_required",
             LpmError::Internal(_) => "internal",
+            LpmError::Archive(_) => "archive",
+            LpmError::DependencySource(_) => "dependency_source",
+            LpmError::SourcePackage(_) => "source_package",
+            LpmError::InstallPolicy(_) => "install_policy",
+            LpmError::Skills(_) => "skills",
+            LpmError::Swift(_) => "swift",
+            LpmError::Mcp(_) => "mcp",
+            LpmError::Publish(_) => "publish",
+            LpmError::VersionExists(_) => "version_exists",
+            LpmError::ProvenanceSigning(_) => "provenance_signing",
+            LpmError::Oidc(_) => "oidc",
+            LpmError::NativeApproval(_) => "native_approval",
+            LpmError::BrowserAuth(_) => "browser_auth",
+            LpmError::Tidy(_) => "tidy",
             LpmError::CatalogEntryInvalidRecursiveDefinition { .. } => {
                 "catalog_entry_invalid_recursive_definition"
             }
@@ -1742,6 +1884,7 @@ mod tests {
             },
             LpmError::OtpRequired {
                 command: "lpm token-rotate",
+                help: OTP_REQUIRED_HELP,
             },
             LpmError::OtpInvalid {
                 command: "lpm token-rotate",
@@ -1856,6 +1999,25 @@ mod tests {
             LpmError::SecurityFloor("x".into()),
             LpmError::SecurityApprovalStore("x".into()),
             LpmError::SudoNotSupported,
+            LpmError::CredentialRequired("x".into()),
+            LpmError::BrowserApprovalUnavailable {
+                action: "publish".into(),
+                help: "x",
+            },
+            LpmError::Archive("x".into()),
+            LpmError::DependencySource("x".into()),
+            LpmError::SourcePackage("x".into()),
+            LpmError::InstallPolicy("x".into()),
+            LpmError::Skills("x".into()),
+            LpmError::Swift("x".into()),
+            LpmError::Mcp("x".into()),
+            LpmError::Publish("x".into()),
+            LpmError::VersionExists("x".into()),
+            LpmError::ProvenanceSigning("x".into()),
+            LpmError::Oidc("x".into()),
+            LpmError::NativeApproval("x".into()),
+            LpmError::BrowserAuth("x".into()),
+            LpmError::Tidy("x".into()),
         ];
 
         for variant in &variants {
@@ -1996,6 +2158,7 @@ mod tests {
         assert_eq!(
             LpmError::OtpRequired {
                 command: "lpm token-rotate",
+                help: OTP_REQUIRED_HELP,
             }
             .error_code(),
             "otp_required"
@@ -2222,6 +2385,24 @@ mod tests {
             (LpmError::Query("x".into()), "query"),
             (LpmError::Ambiguous("x".into()), "ambiguous"),
             (LpmError::ReviewRequired("x".into()), "review_required"),
+            (LpmError::Archive("x".into()), "archive"),
+            (LpmError::DependencySource("x".into()), "dependency_source"),
+            (LpmError::SourcePackage("x".into()), "source_package"),
+            (LpmError::InstallPolicy("x".into()), "install_policy"),
+            (LpmError::Skills("x".into()), "skills"),
+            (LpmError::Swift("x".into()), "swift"),
+            (LpmError::Mcp("x".into()), "mcp"),
+            (LpmError::Publish("x".into()), "publish"),
+            (LpmError::VersionExists("x".into()), "version_exists"),
+            (
+                LpmError::ProvenanceSigning("x".into()),
+                "provenance_signing",
+            ),
+            (LpmError::Oidc("x".into()), "oidc"),
+            (LpmError::NativeApproval("x".into()), "native_approval"),
+            (LpmError::BrowserAuth("x".into()), "browser_auth"),
+            (LpmError::Tidy("x".into()), "tidy"),
+            (LpmError::CredentialRequired("x".into()), "auth_required"),
             (
                 LpmError::ConfirmationDeclined("x".into()),
                 "confirmation_declined",
@@ -2289,6 +2470,95 @@ mod tests {
                 .ends_with("disk full; the journal was preserved")
         );
         assert!(unreported.is_none());
+    }
+
+    #[test]
+    fn a_missing_credential_for_another_target_is_auth_required_without_lpm_login_advice() {
+        let error = LpmError::CredentialRequired(
+            "GitHub Packages needs a token; set GITHUB_TOKEN or NODE_AUTH_TOKEN".into(),
+        );
+
+        assert_eq!(error.error_code(), "auth_required");
+        assert!(error.help().is_none());
+        assert!(error.is_credential_failure());
+        assert!(!error.is_lpm_credential_failure());
+        assert_eq!(
+            error.to_string(),
+            "authentication required: GitHub Packages needs a token; set GITHUB_TOKEN or NODE_AUTH_TOKEN"
+        );
+    }
+
+    #[test]
+    fn a_one_time_password_request_carries_the_help_its_command_gives() {
+        let lpm = LpmError::OtpRequired {
+            command: "lpm publish",
+            help: OTP_REQUIRED_HELP,
+        };
+        let npm = LpmError::OtpRequired {
+            command: "lpm verify-npm",
+            help: "Run the command again in an interactive terminal to enter the code.",
+        };
+
+        assert_eq!(lpm.error_code(), "otp_required");
+        assert!(lpm.help().unwrap().to_string().contains("--otp <CODE>"));
+        assert_eq!(npm.error_code(), "otp_required");
+        assert!(!npm.help().unwrap().to_string().contains("--otp"));
+    }
+
+    #[test]
+    fn a_browser_approval_this_run_cannot_wait_for_shares_the_approval_code() {
+        let error = LpmError::BrowserApprovalUnavailable {
+            action: "stage publish".into(),
+            help: "Run the command again in a terminal without `--yes`.",
+        };
+
+        assert_eq!(error.error_code(), "browser_approval_required");
+        assert_eq!(
+            error.to_string(),
+            "stage publish needs your approval in the browser"
+        );
+        assert_eq!(
+            error.help().unwrap().to_string(),
+            "Run the command again in a terminal without `--yes`."
+        );
+    }
+
+    #[test]
+    fn an_already_published_version_reads_as_its_own_message() {
+        let error = LpmError::VersionExists("version 1.0.0 already exists on npm for pkg".into());
+
+        assert_eq!(error.error_code(), "version_exists");
+        assert_eq!(
+            error.to_string(),
+            "version 1.0.0 already exists on npm for pkg"
+        );
+    }
+
+    #[test]
+    fn a_note_joins_every_new_area_code_without_changing_it() {
+        for error in [
+            LpmError::Archive("x".into()),
+            LpmError::DependencySource("x".into()),
+            LpmError::SourcePackage("x".into()),
+            LpmError::InstallPolicy("x".into()),
+            LpmError::Skills("x".into()),
+            LpmError::Swift("x".into()),
+            LpmError::Mcp("x".into()),
+            LpmError::Publish("x".into()),
+            LpmError::VersionExists("x".into()),
+            LpmError::ProvenanceSigning("x".into()),
+            LpmError::Oidc("x".into()),
+            LpmError::NativeApproval("x".into()),
+            LpmError::BrowserAuth("x".into()),
+            LpmError::Tidy("x".into()),
+            LpmError::CredentialRequired("x".into()),
+        ] {
+            let code = error.error_code();
+            let (error, unreported) = error.with_note("cleanup also failed");
+            assert_eq!(error.error_code(), code);
+            assert!(error.to_string().ends_with("x; cleanup also failed"));
+            assert!(unreported.is_none(), "{code} must carry its note");
+        }
     }
 
     #[test]
