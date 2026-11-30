@@ -1254,20 +1254,37 @@ fn dump_swift_manifest_from_publish_artifact_with_command(
         "Swift manifest output exceeded the configured limit",
     )
     .map_err(swift_inspection_error)?;
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| swift_inspection_error("Swift output reader failed"))?
-        .map_err(swift_inspection_error)?;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| swift_inspection_error("Swift diagnostic reader failed"))?
-        .map_err(swift_inspection_error)?;
+    let stdout = joined_swift_output(stdout_reader, "Swift output reader failed")?;
+    let stderr = joined_swift_output(stderr_reader, "Swift diagnostic reader failed")?;
     if !status.success() {
-        return Err(swift_inspection_error(
-            crate::swift_manifest::swift_failure_reason(&status, &stderr),
-        ));
+        return Err(swift_manifest_failure(&status, &stderr));
     }
     serde_json::from_slice::<serde_json::Value>(&stdout).map_err(swift_inspection_error)
+}
+
+/// What a Swift output reader read. A reader that panicked is LPM's own
+/// failure, not the manifest's, and is reported as `failure`.
+fn joined_swift_output(
+    reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
+    failure: &str,
+) -> Result<Vec<u8>, LpmError> {
+    reader
+        .join()
+        .map_err(|_| LpmError::Internal(format!("Swift manifest inspection failed: {failure}")))?
+        .map_err(swift_inspection_error)
+}
+
+/// The error a Swift manifest inspection that exited with `status` reports,
+/// with the compiler's diagnostic. A diagnostic can echo a dependency URL,
+/// so the URLs in it lose their userinfo and query before it's cut to
+/// length, which could leave part of a secret no longer reading as a URL.
+fn swift_manifest_failure(status: &std::process::ExitStatus, stderr: &[u8]) -> LpmError {
+    let diagnostic = String::from_utf8_lossy(stderr);
+    let diagnostic = lpm_http::redact_urls_in_text(&diagnostic);
+    swift_inspection_error(crate::swift_manifest::swift_failure_reason(
+        status,
+        diagnostic.as_bytes(),
+    ))
 }
 
 fn swift_inspection_error(error: impl std::fmt::Display) -> LpmError {
@@ -1350,6 +1367,55 @@ fn terminate_swift_manifest_child(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_swift_diagnostic_is_reported_without_the_secrets_of_its_urls() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let secret_url =
+            "https://swift-user:swift-secret@git.example.test/dependency.git?token=swift-query";
+        // A diagnostic the reported length cuts inside the URL's userinfo.
+        let cut_inside_the_userinfo =
+            "x".repeat(4096 - "error: cannot fetch https://swift-user:swi".len());
+        for (diagnostic, kept) in [
+            (
+                format!("error: cannot fetch {secret_url}: authentication failed"),
+                "error: cannot fetch https://git.example.test/dependency.git authentication failed",
+            ),
+            (
+                format!("{cut_inside_the_userinfo}error: cannot fetch {secret_url}"),
+                "error: cannot fetch https://git.example",
+            ),
+        ] {
+            let error = swift_manifest_failure(
+                &std::process::ExitStatus::from_raw(256),
+                diagnostic.as_bytes(),
+            );
+
+            let message = error.to_string();
+            for secret in ["swift-user", "swift-secret", "swift-query"] {
+                assert!(!message.contains(secret), "{message}");
+            }
+            assert!(message.contains(kept), "{message}");
+            assert_eq!(error.error_code(), "swift");
+        }
+    }
+
+    #[test]
+    fn a_swift_output_reader_that_panicked_is_an_internal_failure() {
+        let reader = std::thread::spawn(|| -> std::io::Result<Vec<u8>> {
+            panic!("reader panicked");
+        });
+
+        let error = joined_swift_output(reader, "Swift output reader failed").unwrap_err();
+
+        assert_eq!(error.error_code(), "internal");
+        assert!(
+            error.to_string().contains("Swift output reader failed"),
+            "{error}"
+        );
+    }
 
     #[cfg(unix)]
     fn write_executable(path: &Path, content: &str) {
