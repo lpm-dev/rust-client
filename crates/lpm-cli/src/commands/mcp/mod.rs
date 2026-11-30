@@ -75,7 +75,7 @@ fn get_editors() -> Result<Vec<EditorConfig>, LpmError> {
     let home = dirs::home_dir()
         .filter(|path| path.is_absolute())
         .ok_or_else(|| {
-            LpmError::Registry("MCP configuration requires an absolute home directory".into())
+            LpmError::Mcp("MCP configuration requires an absolute home directory".into())
         })?;
 
     #[allow(unused_mut)] // Mutated on macOS via cfg-gated .push() calls below
@@ -148,7 +148,7 @@ fn default_server_config() -> Result<Value, LpmError> {
     let executable = std::env::current_exe()?;
     let command = executable
         .to_str()
-        .ok_or_else(|| LpmError::Registry("MCP launcher path must contain valid UTF-8".into()))?;
+        .ok_or_else(|| LpmError::Mcp("MCP launcher path must contain valid UTF-8".into()))?;
     // Editors must not resolve a project-controlled PATH entry.
     Ok(serde_json::json!({
         "command": command,
@@ -158,13 +158,15 @@ fn default_server_config() -> Result<Value, LpmError> {
 
 fn require_stdio_transport(stdin_is_terminal: bool, json_output: bool) -> Result<(), LpmError> {
     if json_output {
-        return Err(LpmError::Registry(
-            "`lpm mcp serve` owns stdout for MCP JSON-RPC and cannot be combined with `--json`"
-                .into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message:
+                "`lpm mcp serve` owns stdout for MCP JSON-RPC and cannot be combined with `--json`"
+                    .into(),
+        });
     }
     if stdin_is_terminal {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Mcp(
             "`lpm mcp serve` is a stdio transport launched by an MCP client; run `lpm mcp setup` to configure an editor"
                 .into(),
         ));
@@ -209,10 +211,10 @@ fn load_config(path: &Path) -> Result<Value, LpmError> {
             Err(lpm_common::BoundedReadError::NotFound { .. }) => {
                 return Ok(serde_json::json!({}));
             }
-            Err(error) => return Err(LpmError::Registry(error.to_string())),
+            Err(error) => return Err(error.into()),
         };
     serde_json::from_str(&content).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Mcp(format!(
             "failed to parse MCP config at {}: {error}",
             path.display()
         ))
@@ -226,7 +228,7 @@ fn existing_writable_config(path: &Path) -> Result<bool, LpmError> {
         Err(error) => return Err(error.into()),
     };
     if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Mcp(format!(
             "MCP config at {} must be a regular file, not a symlink or directory junction",
             path.display()
         )));
@@ -240,8 +242,7 @@ fn write_config(path: &Path, config: &Value) -> Result<(), LpmError> {
         std::fs::create_dir_all(parent)?;
     }
 
-    let content =
-        serde_json::to_string_pretty(config).map_err(|e| LpmError::Registry(e.to_string()))?;
+    let content = serde_json::to_string_pretty(config)?;
     lpm_common::write_file_atomic(path, format!("{content}\n"))?;
     Ok(())
 }
@@ -251,7 +252,7 @@ fn ensure_server_map<'a>(
     server_key: &str,
 ) -> Result<&'a mut Map<String, Value>, LpmError> {
     if !config.is_object() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Mcp(
             "MCP config root must be a JSON object".to_string(),
         ));
     }
@@ -261,7 +262,7 @@ fn ensure_server_map<'a>(
     }
 
     config[server_key].as_object_mut().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Mcp(format!(
             "MCP config key \"{server_key}\" must be a JSON object"
         ))
     })
@@ -273,7 +274,7 @@ fn read_server_map<'a>(
 ) -> Result<Option<&'a Map<String, Value>>, LpmError> {
     match config.get(server_key) {
         Some(value) => value.as_object().map(Some).ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Mcp(format!(
                 "MCP config key \"{server_key}\" must be a JSON object"
             ))
         }),

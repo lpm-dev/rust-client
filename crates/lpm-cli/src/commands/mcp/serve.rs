@@ -60,11 +60,11 @@ pub(super) async fn serve(
     let running = server
         .serve(rmcp::transport::stdio_pipes())
         .await
-        .map_err(|error| LpmError::Registry(format!("the MCP server couldn't start: {error}")))?;
+        .map_err(|error| LpmError::Mcp(format!("the MCP server couldn't start: {error}")))?;
     running
         .waiting()
         .await
-        .map_err(|error| LpmError::Registry(format!("the MCP server stopped: {error}")))?;
+        .map_err(|error| LpmError::Mcp(format!("the MCP server stopped: {error}")))?;
     let _ = retired.await;
     Ok(())
 }

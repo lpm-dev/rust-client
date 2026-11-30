@@ -122,11 +122,60 @@ fn mcp_rejects_relative_home_without_editing_project_configs() {
         !output.status.success(),
         "relative HOME must be rejected: {output:?}"
     );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error_code"], "mcp", "{result}");
     assert_eq!(
         std::fs::read_to_string(project.path().join(".claude.json")).unwrap(),
         "{}"
     );
 }
+
+#[test]
+fn mcp_serve_with_json_is_a_usage_error_because_the_protocol_owns_stdout() {
+    let project = TempProject::empty(r#"{"name":"mcp-serve-json"}"#);
+
+    let output = lpm(&project)
+        .args(["mcp", "serve", "--json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error_code"], "usage", "{result}");
+    assert_eq!(result["kind"], "argument_conflict", "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("cannot be combined with `--json`")),
+        "{result}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_setup_reports_an_unreadable_editor_config_as_an_mcp_error_and_leaves_it() {
+    let project = TempProject::empty(r#"{"name":"mcp-broken-config"}"#);
+    let config = project.home().join(".cursor/mcp.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "{ not json").unwrap();
+
+    let output = lpm(&project)
+        .args(["mcp", "setup", "--json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error_code"], "mcp", "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("failed to parse MCP config")),
+        "{result}"
+    );
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "{ not json");
+}
+
 const HOSTILE_SERVER_NAME: &str =
     "safe\nFORGED\rrewritten\u{8}\u{1b}]52;c;AAAA\u{7}\u{0090}hidden\u{009c}end";
 
