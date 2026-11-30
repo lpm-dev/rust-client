@@ -863,11 +863,11 @@ pub(crate) struct UseArgs {
     pub(crate) list: bool,
 
     /// Write the project pin without downloading a runtime.
-    #[arg(long, conflicts_with_all = ["list", "remove"])]
+    #[arg(long, conflicts_with_all = ["list", "remove"], requires = "args")]
     pub(crate) pin: bool,
 
     /// Remove installed managed runtimes matching a spec.
-    #[arg(long, conflicts_with_all = ["list", "pin"])]
+    #[arg(long, conflicts_with_all = ["list", "pin"], requires = "args")]
     pub(crate) remove: bool,
 }
 

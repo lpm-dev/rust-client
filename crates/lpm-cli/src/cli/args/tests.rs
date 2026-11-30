@@ -180,6 +180,20 @@ fn setup_ci_env_distinguishes_default_from_explicit_production() {
 }
 
 #[test]
+fn use_pin_and_remove_require_a_spec() {
+    for flag in ["--pin", "--remove"] {
+        let error = Cli::try_parse_from(["lpm", "use", flag])
+            .err()
+            .unwrap_or_else(|| panic!("`lpm use {flag}` must not parse"));
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(Cli::try_parse_from(["lpm", "use", flag, "node@22"]).is_ok());
+    }
+}
+
+#[test]
 fn login_rejects_multiple_registry_targets() {
     let error = match Cli::try_parse_from(["lpm", "login", "--github", "--gitlab"]) {
         Ok(_) => panic!("login must reject ambiguous registry targets"),
