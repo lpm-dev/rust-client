@@ -105,14 +105,35 @@ pub(super) fn read_open_provenance_file(
     file: std::fs::File,
     path: &Path,
 ) -> Result<Vec<u8>, LpmError> {
-    let metadata = file.metadata().map_err(LpmError::Io)?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| provenance_file_unreadable(path, &error))?;
     if !metadata.is_file() || provenance_metadata_is_link_or_reparse(&metadata) {
-        return Err(LpmError::ProvenanceSigning(format!(
-            "provenance file {} must be a regular file",
-            path.display()
-        )));
+        return Err(provenance_file_not_regular(path));
     }
     read_open_provenance_file_with_known_size(file, path, metadata.len())
+}
+
+/// The provenance bundle at `path` couldn't be opened, for `cause`.
+pub(super) fn provenance_file_unopenable(path: &Path, cause: &std::io::Error) -> LpmError {
+    LpmError::ProvenanceSigning(format!(
+        "could not open provenance file {}: {cause}",
+        path.display()
+    ))
+}
+
+fn provenance_file_unreadable(path: &Path, cause: &std::io::Error) -> LpmError {
+    LpmError::ProvenanceSigning(format!(
+        "could not read provenance file {}: {cause}",
+        path.display()
+    ))
+}
+
+pub(super) fn provenance_file_not_regular(path: &Path) -> LpmError {
+    LpmError::ProvenanceSigning(format!(
+        "provenance file {} must be a regular file",
+        path.display()
+    ))
 }
 
 pub(super) fn read_open_provenance_file_with_known_size(
@@ -125,7 +146,9 @@ pub(super) fn read_open_provenance_file_with_known_size(
     }
     let mut limited = file.by_ref().take(PROVENANCE_FILE_MAX_BYTES + 1);
     let mut bytes = Vec::with_capacity(known_size.min(PROVENANCE_FILE_MAX_BYTES) as usize);
-    limited.read_to_end(&mut bytes).map_err(LpmError::Io)?;
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| provenance_file_unreadable(path, &error))?;
     if bytes.len() as u64 > PROVENANCE_FILE_MAX_BYTES {
         return Err(LpmError::ProvenanceSigning(format!(
             "provenance file {} is too large (read more than {PROVENANCE_FILE_MAX_BYTES} bytes)",
@@ -196,7 +219,7 @@ fn open_provenance_file(path: &Path) -> Result<std::fs::File, LpmError> {
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(path)
-        .map_err(LpmError::Io)
+        .map_err(|error| provenance_file_unopenable(path, &error))
 }
 
 #[cfg(windows)]
@@ -208,12 +231,12 @@ fn open_provenance_file(path: &Path) -> Result<std::fs::File, LpmError> {
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-        .map_err(LpmError::Io)
+        .map_err(|error| provenance_file_unopenable(path, &error))
 }
 
 #[cfg(not(any(unix, windows)))]
 fn open_provenance_file(path: &Path) -> Result<std::fs::File, LpmError> {
-    std::fs::File::open(path).map_err(LpmError::Io)
+    std::fs::File::open(path).map_err(|error| provenance_file_unopenable(path, &error))
 }
 
 #[cfg(not(windows))]

@@ -6099,6 +6099,53 @@ async fn publish_provenance_file_invalid_json_fails_before_npm_auth() {
 }
 
 #[tokio::test]
+async fn publish_check_reports_a_provenance_file_it_cannot_open_as_provenance_signing() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{"name":"missing-provenance-file-pkg","version":"1.0.0","main":"index.js","license":"MIT"}"#,
+    );
+    project.write_file("index.js", "module.exports = {}");
+    project.write_file(
+        "lpm.json",
+        &format!(r#"{{"publish":{{"npm":{{"registry":"{}"}}}}}}"#, mock.url()),
+    );
+    let absolute = project.path().join("absent").join("absolute.sigstore");
+    for (argument, named) in [
+        ("missing.sigstore".to_owned(), "missing.sigstore"),
+        (absolute.display().to_string(), "absolute.sigstore"),
+    ] {
+        let output = lpm(&project)
+            .args([
+                "--json",
+                "publish",
+                "--check",
+                "--npm",
+                "--provenance-file",
+                &argument,
+            ])
+            .output()
+            .expect("run lpm publish --check --provenance-file");
+
+        let envelope = parse_json_output(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{argument}: {envelope:#}");
+        assert_eq!(
+            envelope["error_code"], "provenance_signing",
+            "{argument}: {envelope:#}"
+        );
+        assert!(
+            envelope["error"].as_str().is_some_and(|error| {
+                error.contains("could not open provenance file") && error.contains(named)
+            }),
+            "{argument}: {envelope:#}"
+        );
+    }
+    assert!(
+        mock.server().received_requests().await.unwrap().is_empty(),
+        "an unreadable provenance file must stop the publish before any request"
+    );
+}
+
+#[tokio::test]
 async fn publish_check_provenance_file_invalid_json_fails_before_success() {
     let mock = MockRegistry::start().await;
     let package = "check-invalid-file-provenance-pkg";

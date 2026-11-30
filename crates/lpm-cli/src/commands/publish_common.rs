@@ -1376,34 +1376,61 @@ pub(crate) fn open_tarball_source_file(
     relative: &Path,
     archive_path: &str,
 ) -> Result<(std::fs::File, u64), LpmError> {
+    open_source_file_nofollow(source_root, relative).map_err(|error| match error {
+        SourceFileOpenError::Unreachable(_) | SourceFileOpenError::NotRegularFile => {
+            unsafe_publish_file_error(archive_path)
+        }
+        SourceFileOpenError::Io(error) => LpmError::Io(error),
+    })
+}
+
+/// Why [`open_source_file_nofollow`] didn't open a file.
+#[derive(Debug)]
+pub(crate) enum SourceFileOpenError {
+    /// The path has a component that isn't a plain name, or a component
+    /// couldn't be opened without following a link: the operating system's
+    /// cause, where it gave one.
+    Unreachable(Option<std::io::Error>),
+    /// The path names something other than a regular file.
+    NotRegularFile,
+    /// Reading the source directory or the opened file failed.
+    Io(std::io::Error),
+}
+
+/// Opens `relative`, a path of plain names below `source_root`, for reading
+/// without following a link at any component, with its length when opened.
+pub(crate) fn open_source_file_nofollow(
+    source_root: &Dir,
+    relative: &Path,
+) -> Result<(std::fs::File, u64), SourceFileOpenError> {
     use cap_fs_ext::{
         DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _,
     };
 
     let mut components = relative.components().peekable();
-    let mut parent = source_root.try_clone().map_err(LpmError::Io)?;
+    let mut parent = source_root.try_clone().map_err(SourceFileOpenError::Io)?;
     while let Some(component) = components.next() {
         let std::path::Component::Normal(name) = component else {
-            return Err(unsafe_publish_file_error(archive_path));
+            return Err(SourceFileOpenError::Unreachable(None));
         };
         if components.peek().is_some() {
             parent = parent
                 .open_dir_nofollow(name)
-                .map_err(|_| unsafe_publish_file_error(archive_path))?;
+                .map_err(|error| SourceFileOpenError::Unreachable(Some(error)))?;
             continue;
         }
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No).nonblock(true);
         let file = parent
             .open_with(name, &options)
-            .map_err(|_| unsafe_publish_file_error(archive_path))?;
-        let metadata = file.metadata().map_err(LpmError::Io)?;
+            .map_err(|error| SourceFileOpenError::Unreachable(Some(error)))?;
+        let metadata = file.metadata().map_err(SourceFileOpenError::Io)?;
         if metadata_is_link_or_reparse(&metadata) || !metadata.is_file() {
-            return Err(unsafe_publish_file_error(archive_path));
+            return Err(SourceFileOpenError::NotRegularFile);
         }
         return Ok((file.into_std(), metadata.len()));
     }
-    Err(unsafe_publish_file_error(archive_path))
+    Err(SourceFileOpenError::Unreachable(None))
 }
 
 #[cfg(unix)]

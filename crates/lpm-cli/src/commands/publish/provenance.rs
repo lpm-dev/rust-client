@@ -1,7 +1,9 @@
 use super::npm_artifact::{
-    load_provenance_bytes, load_provenance_file, read_open_provenance_file_with_known_size,
+    load_provenance_bytes, load_provenance_file, provenance_file_not_regular,
+    provenance_file_unopenable, read_open_provenance_file_with_known_size,
 };
 use super::types::{ProvenanceContext, ResolvedProvenance};
+use crate::commands::publish_common::{SourceFileOpenError, open_source_file_nofollow};
 use crate::oidc;
 use lpm_common::LpmError;
 use std::path::{Path, PathBuf};
@@ -70,11 +72,18 @@ pub(super) async fn load_provenance_request_file(
             relative_path,
             source_dir,
         } => {
-            let (file, known_size) = crate::commands::publish_common::open_tarball_source_file(
-                source_dir,
-                relative_path,
-                &display_path.to_string_lossy(),
-            )?;
+            let (file, known_size) = open_source_file_nofollow(source_dir, relative_path)
+                .map_err(|error| match error {
+                    SourceFileOpenError::Unreachable(Some(cause))
+                    | SourceFileOpenError::Io(cause) => {
+                        provenance_file_unopenable(display_path, &cause)
+                    }
+                    SourceFileOpenError::Unreachable(None) => LpmError::ProvenanceSigning(format!(
+                        "provenance file path {} is unsafe: relative paths must stay inside the selected project",
+                        display_path.display()
+                    )),
+                    SourceFileOpenError::NotRegularFile => provenance_file_not_regular(display_path),
+                })?;
             let bytes = read_open_provenance_file_with_known_size(file, display_path, known_size)?;
             load_provenance_bytes(display_path, bytes).await
         }
