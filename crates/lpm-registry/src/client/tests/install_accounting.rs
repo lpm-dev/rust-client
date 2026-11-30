@@ -365,6 +365,42 @@ async fn a_graph_past_the_pool_accounting_limit_is_unconfirmed_before_any_reques
 }
 
 #[tokio::test]
+async fn an_anonymous_install_check_refused_by_a_bare_rate_limit_hands_back_the_check_it_names() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/install-check"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "7"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let failure = RegistryClient::new()
+        .with_base_url(server.uri())
+        .can_install_anonymously(&[ManagedInstallRoot::new("@lpm.dev/alice.root", "1.0.0")])
+        .await
+        .unwrap_err();
+
+    assert_eq!(failure.error.error_code(), "rate_limited");
+    assert!(
+        matches!(
+            failure.error,
+            LpmError::RateLimited {
+                retry_after_secs: 7
+            }
+        ),
+        "{:?}",
+        failure.error
+    );
+    assert_eq!(
+        failure.unreported_note.as_deref(),
+        Some("anonymous install access could not be verified")
+    );
+}
+
+#[tokio::test]
 async fn an_anonymous_install_check_the_registry_fails_is_its_refusal_with_status() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -379,12 +415,14 @@ async fn an_anonymous_install_check_the_registry_fails_is_its_refusal_with_statu
         .mount(&server)
         .await;
 
-    let error = RegistryClient::new()
+    let failure = RegistryClient::new()
         .with_base_url(server.uri())
         .can_install_anonymously(&[ManagedInstallRoot::new("@lpm.dev/alice.root", "1.0.0")])
         .await
         .unwrap_err();
 
+    assert!(failure.unreported_note.is_none(), "{failure:?}");
+    let error = failure.error;
     assert_eq!(error.http_status(), Some(500));
     assert!(error.to_string().contains("check failed"), "{error}");
     assert!(

@@ -59,7 +59,7 @@ pub use self::firewall::{
     NpmFirewallMatchSources, NpmFirewallPolicyAction, NpmFirewallPolicyProfile, NpmFirewallSummary,
 };
 pub use self::install_accounting::{
-    MANAGED_INSTALL_ACCOUNTING_HEADER, MANAGED_INSTALL_ACCOUNTING_VERSION,
+    InstallCheckError, MANAGED_INSTALL_ACCOUNTING_HEADER, MANAGED_INSTALL_ACCOUNTING_VERSION,
     MAX_MANAGED_POOL_INSTALL_EDGES, MAX_MANAGED_POOL_INSTALL_LPM_NODES,
     MAX_MANAGED_POOL_INSTALL_NODES, ManagedInstallAccounting, ManagedInstallGraph,
     ManagedInstallNode, ManagedInstallRoot,

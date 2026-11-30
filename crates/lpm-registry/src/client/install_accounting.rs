@@ -174,13 +174,31 @@ struct InstallAccessDecision {
     deprecated: Option<String>,
 }
 
+/// Why [`RegistryClient::can_install_anonymously`] couldn't tell: the
+/// error, and the note naming the check when the error's message can't
+/// carry it, as a bare rate limit's can't, for the caller to report.
+#[derive(Debug)]
+pub struct InstallCheckError {
+    pub error: LpmError,
+    pub unreported_note: Option<String>,
+}
+
+impl From<LpmError> for InstallCheckError {
+    fn from(error: LpmError) -> Self {
+        Self {
+            error,
+            unreported_note: None,
+        }
+    }
+}
+
 impl RegistryClient {
     /// Check whether exact releases can be installed without a credential.
     /// A protected or older registry response keeps authenticated Swift setup enabled.
     pub async fn can_install_anonymously(
         &self,
         packages: &[ManagedInstallRoot],
-    ) -> Result<bool, LpmError> {
+    ) -> Result<bool, InstallCheckError> {
         if packages.is_empty() {
             return Ok(true);
         }
@@ -207,11 +225,12 @@ impl RegistryClient {
                     &reqwest::header::HeaderMap::new(),
                 )
                 .await;
-                // A bare rate limit has no message to carry the note; its
-                // code already says to wait and retry.
-                let (refusal, _) =
+                let (error, unreported_note) =
                     refusal.with_note("anonymous install access could not be verified");
-                return Err(refusal);
+                return Err(InstallCheckError {
+                    error,
+                    unreported_note,
+                });
             }
             let response: InstallAccessResponse =
                 parse_capped_api_json(response, "anonymous install access check").await?;
@@ -226,14 +245,16 @@ impl RegistryClient {
                 if !expected.contains(&identity) || !received.insert(identity) {
                     return Err(LpmError::Registry(
                         "Invalid anonymous install access decision".into(),
-                    ));
+                    )
+                    .into());
                 }
                 allowed &= decision.allowed;
             }
             if received.len() != expected.len() {
                 return Err(LpmError::Registry(
                     "Incomplete anonymous install access response".into(),
-                ));
+                )
+                .into());
             }
             if !allowed {
                 return Ok(false);
