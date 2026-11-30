@@ -2506,7 +2506,8 @@ fn source_dep_specs_from_value_with_bundled(
             let normalized_spec = lpm_resolver::normalize_jsr_dependency(local_name, raw_str)
                 .map_err(|e| {
                     LpmError::DependencySource(format!(
-                        "invalid transitive dep spec for `{local_name}` (\"{raw_str}\") declared in {}: {e}",
+                        "invalid transitive dep spec for `{local_name}` (\"{}\") declared in {}: {e}",
+                        lpm_http::redact_urls_in_text(raw_str),
                         source_dir.display(),
                     ))
                 })?;
@@ -2646,7 +2647,9 @@ fn collect_archive_source_dependencies_from_value(
             DepKind::Workspace | DepKind::FileDir | DepKind::Link | DepKind::Git => {
                 return Err(LpmError::DependencySource(format!(
                     "Archive dependency {:?} declares unsupported nested non-registry dependency {:?} ({:?}); publish or vendor that nested source",
-                    parent_source, spec.local_name, spec.raw_spec
+                    lpm_http::redact_urls_in_text(parent_source),
+                    spec.local_name,
+                    lpm_http::redact_urls_in_text(&spec.raw_spec)
                 )));
             }
         }
@@ -2699,6 +2702,7 @@ pub(super) fn classify_source_dep(
     }
 
     let unsupported_transitive = |kind: &str| -> LpmError {
+        let raw = lpm_http::redact_urls_in_text(raw);
         LpmError::DependencySource(format!(
             "transitive non-registry dep `{dep_name}` (\"{raw}\", a {kind}) declared in \
              {} is not supported in a local-source dependency graph. Remote and file: \
@@ -2742,7 +2746,8 @@ pub(super) fn classify_source_dep(
         Ok(lpm_resolver::Specifier::Tarball { .. }) => Err(unsupported_transitive("tarball URL")),
         Ok(lpm_resolver::Specifier::Git { .. }) => Ok(DepKind::Git),
         Err(e) => Err(LpmError::DependencySource(format!(
-            "invalid transitive dep spec for `{dep_name}` (\"{raw}\") declared in {}: {e}",
+            "invalid transitive dep spec for `{dep_name}` (\"{}\") declared in {}: {e}",
+            lpm_http::redact_urls_in_text(raw),
             base_dir.display(),
         ))),
     }

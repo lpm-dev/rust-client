@@ -1139,6 +1139,65 @@ fn classify_source_dep_rejects_unsupported_transitive_specs() {
     }
 }
 
+#[test]
+fn classify_source_dep_refusal_leaves_out_url_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let error = classify_source_dep(
+        dir.path(),
+        "https://lpm-test-user:lpm-test-secret@example.invalid/x.tgz?token=lpm-test-token",
+        "child",
+    )
+    .expect_err("a nested tarball URL must be refused");
+
+    let message = error.to_string();
+    assert_eq!(error.error_code(), "dependency_source", "{message}");
+    assert!(
+        message.contains("https://example.invalid/x.tgz"),
+        "{message}"
+    );
+    for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+        assert!(!message.contains(secret), "{message}");
+    }
+}
+
+#[test]
+fn archive_nested_source_refusal_leaves_out_url_credentials() {
+    let package = tempfile::tempdir().unwrap();
+    std::fs::write(
+        package.path().join("package.json"),
+        br#"{
+          "name": "archive-package",
+          "version": "1.0.0",
+          "dependencies": {
+            "nested": "git+https://lpm-test-user:lpm-test-secret@example.invalid/nested.git?token=lpm-test-token"
+          }
+        }"#,
+    )
+    .unwrap();
+    let mut resolver_dependencies = HashMap::new();
+    let mut source_dependencies = HashMap::new();
+
+    let error = collect_archive_source_dependencies(
+        package.path(),
+        "tarball+https://lpm-test-user:lpm-test-secret@example.invalid/x.tgz?token=lpm-test-token",
+        &mut resolver_dependencies,
+        &mut source_dependencies,
+        false,
+    )
+    .expect_err("a nested Git source in an archive must be refused");
+
+    let message = error.to_string();
+    assert_eq!(error.error_code(), "dependency_source", "{message}");
+    assert!(
+        message.contains("tarball+https://example.invalid/x.tgz"),
+        "{message}"
+    );
+    for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+        assert!(!message.contains(secret), "{message}");
+    }
+}
+
 /// the supported
 /// transitive shapes (registry semver / npm-alias / workspace,
 /// file: directory, link:, and Git) all classify correctly without error.

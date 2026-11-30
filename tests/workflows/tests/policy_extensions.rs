@@ -124,6 +124,47 @@ async fn install_policy_extension_rejects_remote_tarball_url_dependency_before_d
     );
 }
 
+#[test]
+fn json_install_policy_extension_tarball_url_refusal_leaves_out_the_url_credentials() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "policy-extension-tarball-secret",
+  "version": "1.0.0",
+  "dependencies": {
+    "policy-pkg": "https://lpm-test-user:lpm-test-secret@example.invalid/x.tgz?token=lpm-test-token"
+  }
+}"#,
+    );
+    write_policy_extension_config(
+        &project,
+        &policy_extension_command(&["--action", "allow"]),
+        "enforce",
+        None,
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("failed to run install with policy extension");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "install_policy", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.invalid"),
+        "{envelope}"
+    );
+    for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+        assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+        assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+    }
+}
+
 #[tokio::test]
 async fn install_policy_extension_blocks_up_to_date_install_from_lockfile_candidates() {
     let mock = MockRegistry::start().await;

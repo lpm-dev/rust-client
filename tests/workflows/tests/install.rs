@@ -8559,6 +8559,39 @@ async fn install_file_local_dependency_links_into_node_modules() {
     assert_eq!(pkg_json["version"].as_str(), Some("0.1.0"));
 }
 
+#[test]
+fn json_install_refuses_a_nested_tarball_url_in_a_local_dependency_without_its_credentials() {
+    let project = TempProject::empty(
+        r#"{"name":"file-dep-test","version":"1.0.0","dependencies":{"local-pkg":"file:./packages/local-pkg"}}"#,
+    );
+    project.write_file(
+        "packages/local-pkg/package.json",
+        r#"{"name":"local-pkg","version":"0.1.0","dependencies":{"nested":"https://lpm-test-user:lpm-test-secret@example.invalid/x.tgz?token=lpm-test-token"}}"#,
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    let json = assertions::parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "dependency_source", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.invalid/x.tgz"),
+        "{json}"
+    );
+    for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+        assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+        assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+    }
+}
+
 #[tokio::test]
 async fn install_v2_links_same_name_version_edges_to_their_declared_sources() {
     let mock = MockRegistry::start().await;

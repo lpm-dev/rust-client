@@ -389,8 +389,9 @@ pub(super) fn reject_remote_tarball_url_deps_with_policy_extensions(
     }
 
     if let Some((name, url)) = remote_tarball_deps.into_iter().next() {
+        let origin = lpm_common::safe_url_origin(&url);
         return Err(LpmError::InstallPolicy(format!(
-            "policy extensions do not support remote tarball URL dependency `{name}` ({url}) because package identity requires downloading the tarball before policy evaluation"
+            "policy extensions do not support remote tarball URL dependency `{name}` ({origin}) because package identity requires downloading the tarball before policy evaluation"
         )));
     }
 
@@ -1369,6 +1370,26 @@ command = ["./policy-extension"]
             err.to_string()
                 .contains("do not support remote tarball URL dependency `tarball-pkg`")
         );
+    }
+
+    #[test]
+    fn reject_remote_tarball_url_deps_with_policy_extensions_leaves_out_url_credentials() {
+        let configs = [policy_config_fixture()];
+        let deps = HashMap::from([(
+            "tarball-pkg".to_string(),
+            "https://lpm-test-user:lpm-test-secret@example.invalid/x.tgz?token=lpm-test-token"
+                .to_string(),
+        )]);
+
+        let err =
+            reject_remote_tarball_url_deps_with_policy_extensions(&configs, &deps).unwrap_err();
+
+        let message = err.to_string();
+        assert_eq!(err.error_code(), "install_policy", "{message}");
+        assert!(message.contains("https://example.invalid"), "{message}");
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(!message.contains(secret), "{message}");
+        }
     }
 
     #[test]
