@@ -132,7 +132,11 @@ pub fn parse_patch_key(key: &str) -> Result<(String, String), LpmError> {
         ));
     }
     let (name, version) = split_name_version(key).map_err(LpmError::Patch)?;
-    validate_patch_package_name(&name).map_err(LpmError::InvalidPackageName)?;
+    validate_patch_package_name(&name).map_err(|reason| {
+        LpmError::Patch(format!(
+            "`lpm.patchedDependencies` key {key:?} has an invalid package name {reason}"
+        ))
+    })?;
     let parsed = lpm_semver::Version::parse(&version).map_err(|_| {
         LpmError::Patch(format!(
             "patch key {key:?} version {version:?} is not an exact pin; \
@@ -1986,11 +1990,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_key_rejects_unsafe_package_name() {
+    fn a_persisted_key_with_an_unsafe_package_name_is_a_patch_error_naming_the_key() {
         let error = parse_patch_key("../escape@1.0.0").unwrap_err();
-        assert!(format!("{error}").contains("invalid package"));
         assert!(
-            matches!(&error, LpmError::InvalidPackageName(reason) if reason.starts_with("\"../escape\": ")),
+            matches!(&error, LpmError::Patch(message)
+            if message.starts_with(
+                "`lpm.patchedDependencies` key \"../escape@1.0.0\" has an invalid package name \"../escape\": "
+            )),
             "{error:?}"
         );
     }
