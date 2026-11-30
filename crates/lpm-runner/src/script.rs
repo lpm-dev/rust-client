@@ -2735,47 +2735,94 @@ fn validate_env_mode(mode: &str) -> bool {
         && !mode.contains('\0')
 }
 
-/// List available scripts from package.json and lpm.json tasks.
-/// Returns (script_name, command) pairs, sorted alphabetically.
-pub fn list_scripts(project_dir: &Path) -> Result<Vec<(String, String)>, LpmError> {
-    let mut all_scripts: HashMap<String, String> = HashMap::new();
+/// Where the definition `lpm run <name>` runs comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptSource {
+    PackageJson,
+    LpmJson,
+}
 
-    // Load from package.json
-    let pkg_json_path = project_dir.join("package.json");
-    match read_package_json(&pkg_json_path) {
-        Ok(pkg) => {
-            all_scripts.extend(
-                pkg.scripts
-                    .into_iter()
-                    .filter(|(name, _)| !is_hidden_script_name(name)),
-            );
+impl ScriptSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PackageJson => "package.json",
+            Self::LpmJson => "lpm.json",
         }
-        Err(lpm_workspace::WorkspaceError::NotFound(_)) => {}
+    }
+}
+
+/// A name `lpm run <name>` accepts and what it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedScript {
+    pub name: String,
+    /// The command it runs; `None` for an lpm.json task that only runs its
+    /// `dependsOn`.
+    pub command: Option<String>,
+    pub source: ScriptSource,
+}
+
+/// The names `lpm run <name>` accepts, sorted: package.json scripts, and
+/// lpm.json tasks with a command or a `dependsOn`, without hidden names. A
+/// task's command runs instead of a package.json script of the same name,
+/// as `lpm run` runs it; a task with only a `dependsOn` doesn't replace one.
+pub fn list_scripts(project_dir: &Path) -> Result<Vec<ListedScript>, LpmError> {
+    let pkg_json_path = project_dir.join("package.json");
+    let package_scripts = match read_package_json(&pkg_json_path) {
+        Ok(pkg) => pkg.scripts,
+        Err(lpm_workspace::WorkspaceError::NotFound(_)) => HashMap::new(),
         Err(error) => {
             return Err(LpmError::PackageJson(format!(
                 "failed to read package.json: {error}"
             )));
         }
-    }
+    };
+    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let tasks = config.as_ref().map(|config| &config.tasks);
 
-    if let Some(config) = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)? {
-        for (name, task) in &config.tasks {
-            if let Some(cmd) = &task.command {
-                all_scripts
-                    .entry(name.clone())
-                    .or_insert_with(|| cmd.clone());
-            }
+    let mut listed: HashMap<String, ListedScript> =
+        HashMap::with_capacity(package_scripts.len() + tasks.map_or(0, HashMap::len));
+    for (name, command) in package_scripts {
+        if !is_hidden_script_name(&name) {
+            listed.insert(
+                name.clone(),
+                ListedScript {
+                    name,
+                    command: Some(command),
+                    source: ScriptSource::PackageJson,
+                },
+            );
+        }
+    }
+    for (name, task) in tasks.into_iter().flatten() {
+        if is_hidden_script_name(name) {
+            continue;
+        }
+        if let Some(command) = &task.command {
+            listed.insert(
+                name.clone(),
+                ListedScript {
+                    name: name.clone(),
+                    command: Some(command.clone()),
+                    source: ScriptSource::LpmJson,
+                },
+            );
+        } else if !task.depends_on.is_empty() {
+            listed.entry(name.clone()).or_insert_with(|| ListedScript {
+                name: name.clone(),
+                command: None,
+                source: ScriptSource::LpmJson,
+            });
         }
     }
 
-    if all_scripts.is_empty() {
+    if listed.is_empty() {
         return Err(LpmError::NotFound(
             "no scripts found in package.json or lpm.json".into(),
         ));
     }
 
-    let mut scripts: Vec<(String, String)> = all_scripts.into_iter().collect();
-    scripts.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut scripts: Vec<ListedScript> = listed.into_values().collect();
+    scripts.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     Ok(scripts)
 }
 
@@ -3328,10 +3375,8 @@ mod tests {
         .unwrap();
 
         let scripts = list_scripts(dir.path()).unwrap();
-        assert_eq!(scripts.len(), 3);
-        assert_eq!(scripts[0].0, "build");
-        assert_eq!(scripts[1].0, "dev");
-        assert_eq!(scripts[2].0, "test");
+        let names: Vec<&str> = scripts.iter().map(|script| script.name.as_str()).collect();
+        assert_eq!(names, ["build", "dev", "test"]);
     }
 
     #[test]
@@ -3344,7 +3389,50 @@ mod tests {
         .unwrap();
 
         let scripts = list_scripts(dir.path()).unwrap();
-        assert_eq!(scripts, vec![("build".to_string(), "tsup".to_string())]);
+        assert_eq!(
+            scripts,
+            [ListedScript {
+                name: "build".to_string(),
+                command: Some("tsup".to_string()),
+                source: ScriptSource::PackageJson,
+            }]
+        );
+    }
+
+    #[test]
+    fn list_scripts_shows_what_lpm_run_runs_for_each_name() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts": {"lint": "eslint .", "test": "vitest", ".gen": "node gen.js"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("lpm.json"),
+            r#"{"tasks": {"lint": {"command": "oxlint ."}, "test": {"dependsOn": ["lint"]}, "ci": {"dependsOn": ["lint", "test"]}, ".gen": {"command": "x"}}}"#,
+        )
+        .unwrap();
+
+        let scripts = list_scripts(dir.path()).unwrap();
+
+        let listed: Vec<(&str, Option<&str>, ScriptSource)> = scripts
+            .iter()
+            .map(|script| {
+                (
+                    script.name.as_str(),
+                    script.command.as_deref(),
+                    script.source,
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("ci", None, ScriptSource::LpmJson),
+                ("lint", Some("oxlint ."), ScriptSource::LpmJson),
+                ("test", Some("vitest"), ScriptSource::PackageJson),
+            ]
+        );
     }
 
     #[test]

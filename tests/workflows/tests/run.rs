@@ -1588,12 +1588,24 @@ fn run_of_a_missing_script_is_not_found_and_points_at_lpm_run() {
     );
 }
 
-#[test]
-fn bare_run_lists_the_project_scripts_and_lpm_json_tasks() {
-    let project = TempProject::empty(
-        r#"{"name":"list-scripts","version":"1.0.0","scripts":{"build":"tsup","test":"vitest",".internal":"node x.js"}}"#,
+/// A project whose names cover every way `lpm run <name>` resolves one: a
+/// package.json script, a name both manifests define (lpm.json's command
+/// runs), an lpm.json task that only runs its `dependsOn`, hidden names in
+/// both, and a command holding URL credentials.
+fn project_with_every_kind_of_script(name: &str) -> TempProject {
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"{name}","version":"1.0.0","scripts":{{"build":"tsup","lint":"oxlint .","test":"vitest",".internal":"node x.js","deploy":"curl https://deploy-user:deploy-secret@example.invalid/hook"}}}}"#
+    ));
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"ci":{"dependsOn":["lint","test"]},".gen":{"command":"x"},"test":{"command":"vitest run"}}}"#,
     );
-    project.write_file("lpm.json", r#"{"tasks":{"lint":{"command":"oxlint ."}}}"#);
+    project
+}
+
+#[test]
+fn bare_run_lists_what_each_name_runs_without_hidden_names_or_url_credentials() {
+    let project = project_with_every_kind_of_script("list-scripts");
 
     let output = lpm(&project).arg("run").output().expect("run bare lpm run");
 
@@ -1603,23 +1615,32 @@ fn bare_run_lists_the_project_scripts_and_lpm_json_tasks() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for (name, command) in [("build", "tsup"), ("lint", "oxlint ."), ("test", "vitest")] {
-        assert!(
-            stdout
-                .lines()
-                .any(|line| line.contains(name) && line.contains(command)),
-            "{name} missing from:\n{stdout}"
-        );
+    let row = |name: &str| {
+        stdout
+            .lines()
+            .map(str::split_whitespace)
+            .find_map(|mut cells| {
+                (cells.next() == Some(name)).then(|| cells.collect::<Vec<_>>().join(" "))
+            })
+            .unwrap_or_else(|| panic!("{name} missing from:\n{stdout}"))
+    };
+    assert_eq!(row("build"), "tsup", "{stdout}");
+    assert_eq!(row("lint"), "oxlint .", "{stdout}");
+    assert_eq!(row("test"), "vitest run", "{stdout}");
+    assert_eq!(row("ci"), "", "{stdout}");
+    assert_eq!(
+        row("deploy"),
+        "curl https://example.invalid/hook",
+        "{stdout}"
+    );
+    for hidden in [".internal", ".gen", "deploy-user", "deploy-secret"] {
+        assert!(!stdout.contains(hidden), "{hidden}:\n{stdout}");
     }
-    assert!(!stdout.contains(".internal"), "{stdout}");
 }
 
 #[test]
-fn bare_run_json_lists_each_script_by_name() {
-    let project = TempProject::empty(
-        r#"{"name":"list-scripts-json","version":"1.0.0","scripts":{"test":"vitest","build":"tsup"}}"#,
-    );
-    project.write_file("lpm.json", r#"{"tasks":{"lint":{"command":"oxlint ."}}}"#);
+fn bare_run_json_lists_each_name_and_its_source_without_commands() {
+    let project = project_with_every_kind_of_script("list-scripts-json");
 
     let output = lpm(&project)
         .args(["--json", "run"])
@@ -1627,25 +1648,37 @@ fn bare_run_json_lists_each_script_by_name() {
         .expect("run bare lpm run --json");
 
     assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for command in ["tsup", "vitest", "deploy-secret"] {
+        assert!(!stdout.contains(command), "{command}:\n{stdout}");
+    }
     let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     insta::assert_json_snapshot!(envelope, @r#"
     {
       "success": true,
-      "tasks": [
+      "scripts": [
         {
           "name": "build",
-          "command": "tsup"
+          "source": "package.json"
+        },
+        {
+          "name": "ci",
+          "source": "lpm.json"
+        },
+        {
+          "name": "deploy",
+          "source": "package.json"
         },
         {
           "name": "lint",
-          "command": "oxlint ."
+          "source": "package.json"
         },
         {
           "name": "test",
-          "command": "vitest"
+          "source": "lpm.json"
         }
       ],
-      "total": 3
+      "total": 5
     }
     "#);
 }
@@ -1677,6 +1710,33 @@ fn run_without_a_script_name_refuses_workspace_selection_and_extra_arguments() {
     for args in [&["run", "--all"][..], &["run", "--", "--flag"][..]] {
         let output = lpm(&project).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn run_without_a_script_name_refuses_every_option_that_only_running_uses() {
+    let project = TempProject::empty(
+        r#"{"name":"needs-a-script","version":"1.0.0","scripts":{"build":"tsup"}}"#,
+    );
+    for option in [
+        "--parallel",
+        "--no-bail",
+        "--stream",
+        "--no-cache",
+        "--env=staging",
+        "--no-env-check",
+        "--fail-if-no-match",
+        "--base=develop",
+        "--changed-files-ignore-pattern=*.md",
+        "--test-pattern=*.test.ts",
+    ] {
+        let output = lpm(&project)
+            .args(["--json", "run", option])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{option}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], "usage", "{option}: {envelope}");
     }
 }
 

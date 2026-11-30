@@ -18,20 +18,20 @@ pub(crate) struct EnvArgs {
 ))]
 pub(crate) struct RunArgs {
     /// Script name(s) to run. Multiple scripts separated by spaces. Without
-    /// one, lists the project's scripts and lpm.json tasks.
+    /// one, lists the names `lpm run` accepts.
     #[arg(num_args = 0..)]
     pub(crate) scripts: Vec<String>,
 
     /// Load a specific .env file by mode (e.g., --env=staging loads .env.staging).
-    #[arg(long)]
+    #[arg(long, requires = "scripts")]
     pub(crate) env: Option<String>,
 
     /// Run scripts in parallel (respects task dependencies from lpm.json).
-    #[arg(long, short = 'p')]
+    #[arg(long, short = 'p', requires = "scripts")]
     pub(crate) parallel: bool,
 
     /// Do not bail after a task or selected workspace package fails.
-    #[arg(long = "no-bail")]
+    #[arg(long = "no-bail", requires = "scripts")]
     pub(crate) continue_on_error: bool,
 
     /// Limit concurrently running workspace packages.
@@ -44,7 +44,7 @@ pub(crate) struct RunArgs {
     pub(crate) workspace_concurrency: Option<std::num::NonZeroUsize>,
 
     /// Stream output with task prefixes instead of buffering.
-    #[arg(long)]
+    #[arg(long, requires = "scripts")]
     pub(crate) stream: bool,
 
     /// Run in all workspace packages (topological order). Mutually
@@ -74,7 +74,7 @@ pub(crate) struct RunArgs {
 
     /// Exit with a non-zero status if no workspace package matches the
     /// filter set. Recommended in CI to catch typo'd filters early.
-    #[arg(long)]
+    #[arg(long, requires = "scripts")]
     pub(crate) fail_if_no_match: bool,
 
     /// Run only in packages affected by git changes (vs base branch).
@@ -82,26 +82,26 @@ pub(crate) struct RunArgs {
     pub(crate) affected: bool,
 
     /// Git base ref for --affected (default: main).
-    #[arg(long, default_value = "main")]
+    #[arg(long, default_value = "main", requires = "scripts")]
     pub(crate) base: String,
 
     /// Ignore changed files matching this git-diff glob when evaluating
     /// `--affected` or `[git-ref]` filters. Can be passed multiple times.
-    #[arg(long = "changed-files-ignore-pattern")]
+    #[arg(long = "changed-files-ignore-pattern", requires = "scripts")]
     pub(crate) changed_files_ignore_pattern: Vec<String>,
 
     /// Treat changed files matching this git-diff glob as tests, so
     /// `--affected` and reverse git-ref closures do not fan out to
     /// dependents from them.
-    #[arg(long = "test-pattern")]
+    #[arg(long = "test-pattern", requires = "scripts")]
     pub(crate) test_pattern: Vec<String>,
 
     /// Disable task caching (force re-execution).
-    #[arg(long)]
+    #[arg(long, requires = "scripts")]
     pub(crate) no_cache: bool,
 
     /// Skip environment value checks and schema defaults. Declarations must remain valid.
-    #[arg(long)]
+    #[arg(long, requires = "scripts")]
     pub(crate) no_env_check: bool,
 
     /// Re-run on file changes.

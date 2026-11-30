@@ -126,20 +126,23 @@ pub async fn run_multi(
     )
 }
 
-/// Bare `lpm run`: the project's package.json scripts and lpm.json task
-/// commands, by name.
+/// Bare `lpm run`: the names `lpm run <name>` accepts. The terminal shows
+/// what each runs, URL credentials removed; JSON lists names and where each
+/// is defined, without commands, which can hold credentials.
 fn list_scripts(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
     let scripts = lpm_runner::script::list_scripts(project_dir)?;
     if json_output {
-        let tasks = scripts
+        let listed = scripts
             .iter()
-            .map(|(name, command)| serde_json::json!({"name": name, "command": command}))
+            .map(
+                |script| serde_json::json!({"name": script.name, "source": script.source.as_str()}),
+            )
             .collect::<Vec<_>>();
         println!(
             "{}",
             crate::output::format_json_answer(&serde_json::json!({
                 "success": true,
-                "tasks": tasks,
+                "scripts": listed,
                 "total": scripts.len(),
             }))?
         );
@@ -147,8 +150,13 @@ fn list_scripts(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
     }
     println!("{}", install_ui::section("Scripts"));
     let mut table = install_ui::Table::new();
-    for (name, command) in &scripts {
-        table.row([install_ui::cyan(name), install_ui::dim(command)]);
+    for script in &scripts {
+        let command = script
+            .command
+            .as_deref()
+            .map(lpm_http::redact_urls_in_text)
+            .unwrap_or_default();
+        table.row([install_ui::cyan(&script.name), install_ui::dim(&command)]);
     }
     table.print_stdout();
     Ok(())
@@ -296,6 +304,12 @@ fn prepare_single_package_task_plan_with_loaded(
                 lpm_runner::task_graph::TaskScheduleError::UnknownTask(message)
                     if all_scripts
                         .keys()
+                        .chain(
+                            tasks
+                                .iter()
+                                .filter(|(_, task)| !task.depends_on.is_empty())
+                                .map(|(name, _)| name),
+                        )
                         .any(|name| !lpm_runner::script::is_hidden_script_name(name)) =>
                 {
                     LpmError::NotFound(format!("{message}. Run `lpm run` to list scripts."))
