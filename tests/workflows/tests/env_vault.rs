@@ -4173,7 +4173,10 @@ async fn env_push_and_pull_need_yes_without_a_terminal_or_with_json_and_change_n
             .expect("run env action with --json");
         assert_eq!(output.status.code(), Some(1), "{action}");
         let json = parse_json_output(&output.stdout);
-        assert_eq!(json["error_code"], "confirmation_required", "{action}: {json}");
+        assert_eq!(
+            json["error_code"], "confirmation_required",
+            "{action}: {json}"
+        );
     }
 }
 

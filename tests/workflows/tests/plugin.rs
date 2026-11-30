@@ -618,7 +618,11 @@ fn plugin_list_and_outdated_reject_a_name_while_parsing() {
             "{action} must reject the name as a usage error"
         );
         let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(envelope["error_code"], serde_json::json!("usage"), "{action}");
+        assert_eq!(
+            envelope["error_code"],
+            serde_json::json!("usage"),
+            "{action}"
+        );
     }
 }
 

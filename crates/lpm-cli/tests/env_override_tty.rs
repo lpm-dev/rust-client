@@ -218,7 +218,7 @@ mod tty {
             &[(b"Remove 3 personal overrides", b"n\r")],
         );
 
-        assert!(declined.status.success(), "{}", declined.transcript);
+        assert_eq!(declined.status.code(), Some(1), "{}", declined.transcript);
         assert!(
             declined
                 .transcript

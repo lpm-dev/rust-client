@@ -422,8 +422,7 @@ fn install_global_rejects_the_yes_flag_while_parsing() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let combined = format!("{stderr}\n{stdout}");
     assert!(
-        out.status.code() == Some(2)
-            && combined.contains("'--global' cannot be used with '--yes'"),
+        out.status.code() == Some(2) && combined.contains("'--global' cannot be used with '--yes'"),
         "`-y` must still hard-error on `-g` (genuinely project-only). \
          stderr:\n{stderr}\nstdout:\n{stdout}"
     );
