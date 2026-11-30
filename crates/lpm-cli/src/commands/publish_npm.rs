@@ -438,7 +438,7 @@ pub(crate) fn validate_npm_access(access: &str, source: &str) -> Result<(), LpmE
         return Ok(());
     }
     Err(LpmError::Registry(format!(
-        "{source} must be \"public\" or \"restricted\" (got \"{access}\")"
+        "{source} must be \"public\" or \"restricted\""
     )))
 }
 
@@ -1242,7 +1242,7 @@ fn handle_npm_response_body(
     let duration = start.elapsed();
 
     let error_msg = body.get("error").and_then(|e| e.as_str()).unwrap_or("");
-    let error_msg = lpm_common::redact_exact_secrets(error_msg, secrets);
+    let error_msg = crate::outbound_http::server_text(error_msg, secrets);
 
     if status.is_success() {
         return NpmPublishResult {
@@ -1441,6 +1441,24 @@ mod tests {
         let error = validate_npm_access("private", "publish.npm.access").unwrap_err();
 
         assert!(error.to_string().contains("publish.npm.access"));
+    }
+
+    #[test]
+    fn validate_npm_access_names_the_field_without_its_value() {
+        let error = validate_npm_access("npm_AccessTokenPastedByMistake", "publish.npm.access")
+            .unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            !message.contains("npm_AccessToken"),
+            "value echoed: {message}"
+        );
+        assert!(
+            message.contains("publish.npm.access")
+                && message.contains("\"public\"")
+                && message.contains("\"restricted\""),
+            "{message}"
+        );
     }
 
     #[test]

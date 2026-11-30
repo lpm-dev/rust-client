@@ -255,7 +255,12 @@ async fn exchange_trusted_publish_token(
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|e| LpmError::Registry(format!("npm OIDC token exchange failed: {e}")))?;
+        .map_err(|e| {
+            LpmError::Registry(format!(
+                "npm OIDC token exchange failed: {}",
+                lpm_http::display_error(&e)
+            ))
+        })?;
 
     let status = response.status();
     let body = read_response_body_capped(response, "npm OIDC token exchange").await?;
@@ -354,8 +359,12 @@ async fn read_response_body_capped(
     let mut bytes = Vec::with_capacity(8 * 1024);
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|e| LpmError::Registry(format!("{label} body read failed: {e}")))?;
+        let chunk = chunk.map_err(|e| {
+            LpmError::Registry(format!(
+                "{label} body read failed: {}",
+                lpm_http::display_error(&e)
+            ))
+        })?;
         if bytes.len() as u64 + chunk.len() as u64 > NPM_OIDC_EXCHANGE_RESPONSE_CAP_BYTES {
             return Err(LpmError::Registry(format!(
                 "{label} response exceeds {} B cap mid-stream",

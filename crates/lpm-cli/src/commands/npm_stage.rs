@@ -600,7 +600,10 @@ pub(crate) async fn download_staged_package(
     use tokio::io::AsyncWriteExt as _;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
-            LpmError::Registry(format!("npm stage download body failed: {error}"))
+            LpmError::Registry(format!(
+                "npm stage download body failed: {}",
+                lpm_http::display_error(&error)
+            ))
         })?;
         bytes = bytes
             .checked_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX))
@@ -1003,7 +1006,7 @@ fn stage_error_message(
         .or_else(|| body.get("message"))
         .and_then(|value| value.as_str())
         .unwrap_or("");
-    let error = lpm_common::redact_exact_secrets(error, secrets);
+    let error = crate::outbound_http::server_text(error, secrets);
     match status.as_u16() {
         401 => format!(
             "{action} failed: authentication failed. For public npm, run `lpm login --npm` or set NPM_TOKEN. For a custom registry, run `lpm login --login-registry <configured-registry-url> --token <token>`."
@@ -1471,6 +1474,48 @@ mod tests {
             "reflected bearer leaked through the error: {error}"
         );
         assert!(error.contains("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn stage_list_bounds_a_non_json_refusal_and_leaves_its_quoted_credentials_out() {
+        let token = "stage+bearer/secret";
+        let encoded = urlencoding::encode(token).into_owned();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/-/stage"))
+            .respond_with(ResponseTemplate::new(403).set_body_string(format!(
+                "<html>proxy saw Authorization: Bearer {encoded} from \
+                 https://user:proxy-pass@proxy.example/?sig=proxy-sig\n{}</html>",
+                "x".repeat(64 * 1024)
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = list_staged_packages(
+            &lpm_registry::RegistryClient::new(),
+            token,
+            &server.uri(),
+            None,
+        )
+        .await
+        .expect_err("registry rejection must remain an error");
+
+        let message = error.to_string();
+        assert!(
+            !message.contains(&encoded),
+            "encoded bearer leaked: {message}"
+        );
+        assert!(
+            !message.contains("proxy-pass"),
+            "URL userinfo leaked: {message}"
+        );
+        assert!(
+            !message.contains("proxy-sig"),
+            "URL query leaked: {message}"
+        );
+        assert!(!message.contains('\n'), "{message}");
+        assert!(message.len() < 2048, "the whole body was echoed: {message}");
     }
 
     #[tokio::test]

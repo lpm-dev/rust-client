@@ -197,7 +197,12 @@ async fn fetch_github_runtime_jwt(audience: &str) -> Result<String, LpmError> {
         .bearer_auth(&request_token)
         .send()
         .await
-        .map_err(|e| LpmError::Registry(format!("GitHub OIDC fetch failed: {e}")))?;
+        .map_err(|e| {
+            LpmError::Registry(format!(
+                "GitHub OIDC fetch failed: {}",
+                lpm_http::display_error(&e)
+            ))
+        })?;
 
     if !response.status().is_success() {
         return Err(LpmError::Registry(format!(
@@ -219,8 +224,12 @@ async fn fetch_github_runtime_jwt(audience: &str) -> Result<String, LpmError> {
     let mut stream = response.bytes_stream();
     use futures::StreamExt;
     while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|e| LpmError::Registry(format!("GitHub OIDC body read failed: {e}")))?;
+        let chunk = chunk.map_err(|e| {
+            LpmError::Registry(format!(
+                "GitHub OIDC body read failed: {}",
+                lpm_http::display_error(&e)
+            ))
+        })?;
         if bytes.len() as u64 + chunk.len() as u64 > GITHUB_OIDC_MAX_BODY_BYTES {
             return Err(LpmError::Registry(format!(
                 "GitHub OIDC response exceeds {} B cap mid-stream",
@@ -1185,6 +1194,26 @@ mod tests {
         assert!(validate_github_runtime_url("javascript:alert(1)").is_err());
         assert!(validate_github_runtime_url("not a url").is_err());
     }
+    #[tokio::test]
+    async fn github_runtime_fetch_failure_leaves_the_runtime_url_query_out() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let runtime_url = format!("http://127.0.0.1:{port}/oidc?sig=runtime-query-secret");
+        let _env = scoped(&[
+            ("ACTIONS_ID_TOKEN_REQUEST_URL", runtime_url.as_str()),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runtime-bearer"),
+        ]);
+
+        let error = fetch_github_runtime_jwt("sigstore").await.unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            !message.contains("runtime-query-secret"),
+            "runtime URL query leaked: {message}"
+        );
+    }
+
     #[tokio::test]
     async fn blank_oidc_tokens_do_not_mask_valid_sources() {
         for blank in ["", " \t "] {

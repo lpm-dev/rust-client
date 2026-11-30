@@ -695,7 +695,8 @@ async fn fulcio_get_certificate(
             .await
             .unwrap_or_default();
         return Err(LpmError::Registry(format!(
-            "Fulcio certificate exchange failed ({status}): {text}"
+            "Fulcio certificate exchange failed ({status}): {}",
+            crate::outbound_http::server_text(&text, &[oidc_token])
         )));
     }
 
@@ -770,7 +771,8 @@ async fn fulcio_get_certificate(
                 .and_then(|v| v.as_array())
                 .ok_or_else(|| {
                     LpmError::Registry(format!(
-                        "Fulcio response missing certificate chain: {response_text}"
+                        "Fulcio response missing certificate chain: {}",
+                        crate::outbound_http::server_text(&response_text, &[oidc_token])
                     ))
                 })?;
 
@@ -877,7 +879,8 @@ async fn rekor_upload(
             .await
             .unwrap_or_default();
         return Err(LpmError::Registry(format!(
-            "Rekor transparency log upload failed ({status}): {text}"
+            "Rekor transparency log upload failed ({status}): {}",
+            crate::outbound_http::server_text(&text, &[])
         )));
     }
 
@@ -1732,6 +1735,59 @@ mod tests {
             msg.contains("upstream broken"),
             "expected body echoed, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn fulcio_refusal_leaves_the_reflected_identity_token_out() {
+        let server = MockServer::start().await;
+        let identity_token = "ci-identity-token-secret";
+        Mock::given(method("POST"))
+            .and(match_path("/api/v2/signingCert"))
+            .respond_with(ResponseTemplate::new(401).set_body_string(format!(
+                "invalid token {identity_token} (as %22{identity_token}%22)\n{}",
+                "x".repeat(4096)
+            )))
+            .mount(&server)
+            .await;
+
+        let err = fulcio_get_certificate(&server.uri(), identity_token, "key", "proof")
+            .await
+            .expect_err("expected error");
+
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(identity_token),
+            "identity token leaked: {msg}"
+        );
+        assert!(!msg.contains('\n'), "{msg}");
+        assert!(msg.len() < 1024, "Fulcio's whole body was echoed: {msg}");
+        assert!(msg.contains("invalid token <redacted>"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn fulcio_answer_without_a_chain_leaves_the_reflected_identity_token_out() {
+        let server = MockServer::start().await;
+        let identity_token = "ci-identity-token-secret";
+        Mock::given(method("POST"))
+            .and(match_path("/api/v2/signingCert"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_json(serde_json::json!({ "echo": identity_token })),
+            )
+            .mount(&server)
+            .await;
+
+        let err = fulcio_get_certificate(&server.uri(), identity_token, "key", "proof")
+            .await
+            .expect_err("expected error");
+
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(identity_token),
+            "identity token leaked: {msg}"
+        );
+        assert!(msg.contains("missing certificate chain"), "{msg}");
     }
 
     #[tokio::test]
