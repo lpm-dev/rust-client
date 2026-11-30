@@ -424,7 +424,8 @@ pub async fn run(
             serde_json::Value::String(hex::encode(Sha256::digest(previous_bearer.as_bytes())));
     }
     let url = registry.token_url("replace-project");
-    let (mut response, mut sent) = send_token_replacement(client, &url, &body, rollback).await?;
+    let (mut response, mut sent) =
+        send_token_replacement(client, &url, &body, &pending.token, rollback).await?;
     let mut warnings = ignore_warnings;
     if response.status() == reqwest::StatusCode::NOT_FOUND && pending.previous_bearer.is_some() {
         let status = response.status();
@@ -443,7 +444,8 @@ pub async fn run(
             fields.remove("previousTokenHash");
         }
         warnings.push(INACTIVE_PREDECESSOR_WARNING.to_string());
-        (response, sent) = send_token_replacement(client, &url, &body, rollback).await?;
+        (response, sent) =
+            send_token_replacement(client, &url, &body, &pending.token, rollback).await?;
     }
     let secrets = ReplacementSecrets {
         pending_token: &pending.token,
@@ -991,19 +993,25 @@ fn same_file_location(left: &Path, right: &Path) -> bool {
 
 const INACTIVE_PREDECESSOR_WARNING: &str = "The token .npmrc held is no longer active for this account, so LPM CLI set up a new one instead of replacing it. If it was revoked in the dashboard, nothing else is needed.";
 
-/// Sends the setup-token replacement. A response that never arrives leaves
-/// the pending token in `.npmrc` for a rerun to finish.
+/// Sends the setup-token replacement, which carries `pending_token`. A
+/// response that never arrives leaves the pending token in `.npmrc` for a
+/// rerun to finish; a refusal restores `.npmrc`, as it replaced nothing.
 async fn send_token_replacement(
     client: &lpm_registry::RegistryClient,
     url: &str,
     body: &serde_json::Value,
+    pending_token: &str,
     rollback: SetupRollback<'_>,
 ) -> Result<(reqwest::Response, lpm_registry::SentCredentials), LpmError> {
-    match client.post_json_raw_status_with_recovery(url, body).await {
+    match client
+        .post_json_raw_status_with_recovery(url, body, &[pending_token])
+        .await
+    {
         Ok(answer) => Ok(answer),
         Err(error @ (LpmError::AuthRequired | LpmError::SessionExpired)) => {
             Err(rollback_files(error, rollback))
         }
+        Err(error) if error.http_status().is_some() => Err(rollback_files(error, rollback)),
         Err(error) => Err(pending_recovery_error_after(
             error,
             "the setup-token replacement response was not received",
@@ -1076,11 +1084,17 @@ struct ReplacementSecrets<'a> {
 }
 
 impl ReplacementSecrets<'_> {
-    /// `message`, from the Registry, on one line and without the secrets.
+    /// `message`, from the Registry, on one bounded line and without the
+    /// secrets or any URL's credentials.
     fn sanitize(&self, message: &str) -> String {
-        let mut text = lpm_common::redact_exact_secret(message, self.pending_token).into_owned();
-        self.sent.redact(&mut text);
-        lpm_common::sanitize_terminal_inline(&text).into_owned()
+        lpm_registry::registry_text_without_secrets(message, |text| {
+            if let std::borrow::Cow::Owned(redacted) =
+                lpm_common::redact_exact_secret(text, self.pending_token)
+            {
+                *text = redacted;
+            }
+            self.sent.redact(text);
+        })
     }
 
     /// `error`, a failure reading the Registry's answer, without the
@@ -1094,9 +1108,14 @@ impl ReplacementSecrets<'_> {
     }
 }
 
+/// `message`, from the Registry, on one bounded line and without `secret`
+/// or any URL's credentials.
 fn sanitize_registry_message(message: &str, secret: &str) -> String {
-    lpm_common::sanitize_terminal_inline(&lpm_common::redact_exact_secret(message, secret))
-        .into_owned()
+    lpm_registry::registry_text_without_secrets(message, |text| {
+        if let std::borrow::Cow::Owned(redacted) = lpm_common::redact_exact_secret(text, secret) {
+            *text = redacted;
+        }
+    })
 }
 
 pub(super) struct SelfRevokeError {

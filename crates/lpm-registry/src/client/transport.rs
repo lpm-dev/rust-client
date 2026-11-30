@@ -6,6 +6,7 @@ mod error_redaction;
 pub use error_redaction::SentCredentials;
 use error_redaction::{
     answer_facts, read_error_text_redacting, read_request_error_text, redact_credentials,
+    redact_refusal_text, redact_secret,
 };
 
 pub(super) enum PublishSafeResponse {
@@ -292,11 +293,14 @@ impl RegistryClient {
     /// POST JSON once, refresh on a bearer 401, then retry the operation once.
     /// Every non-401 HTTP status remains available to the caller, with the
     /// credentials the request carried, for the caller to keep out of
-    /// anything it shows from the answer.
+    /// anything it shows from the answer. `body_secrets` are what `body`
+    /// carries that no answer may repeat, such as a token it hands over; a
+    /// 401's refusal leaves them out, with the request's credentials.
     pub async fn post_json_raw_status_with_recovery(
         &self,
         url: &str,
         body: &serde_json::Value,
+        body_secrets: &[&str],
     ) -> Result<(reqwest::Response, SentCredentials), LpmError> {
         self.execute_with_recovery(AuthPosture::AuthRequired, || async {
             let request = self.post_json_request(url, body).await?;
@@ -305,8 +309,21 @@ impl RegistryClient {
             if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                 let origin = self.registry_origin(response.url());
                 let facts = answer_facts(response.headers(), &sent);
-                let body = read_error_text_redacting(response, &sent).await;
-                return Err(unauthorized(&facts, &body, &origin));
+                let redact = |text: &mut String| {
+                    redact_credentials(text, &sent);
+                    for secret in body_secrets {
+                        redact_secret(text, secret);
+                    }
+                };
+                let mut text = read_capped_error_text(response).await;
+                redact(&mut text);
+                // Decoding removes terminal escapes, which can join a secret
+                // the registry split with one, so what it decoded is
+                // redacted again.
+                return Err(redact_refusal_text(
+                    unauthorized(&facts, &text, &origin),
+                    redact,
+                ));
             }
             Ok((response, SentCredentials::of(&sent)))
         })
