@@ -41,11 +41,66 @@ fn validate_string(path: &Path, value: &Value, key: &str, location: &str) -> Res
     Ok(())
 }
 
-/// An `authentication` entry's field path. SwiftPM keys the entries by
-/// host, and a key written as a URL loses its userinfo and query, which can
-/// hold a credential.
-fn authentication_location(authority: &str) -> String {
-    format!("authentication.{}", lpm_http::redact_url_secrets(authority))
+/// How an error names the `authentication` entry at `index`, in file
+/// order: by its key when the key is a bare host, as SwiftPM keys these
+/// entries, and otherwise by its position, since a key that isn't one can
+/// be a pasted token or a URL with a credential in its userinfo, path or
+/// query.
+fn authentication_location(index: usize, authority: &str) -> String {
+    if is_bare_host(authority) {
+        format!("authentication.{authority}")
+    } else {
+        format!("authentication[{index}]")
+    }
+}
+
+/// Whether `authority` is a host with an optional port: an IP address,
+/// `localhost`, or a domain name. A pasted token reads as none of these.
+fn is_bare_host(authority: &str) -> bool {
+    if authority.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        return bracketed.split_once(']').is_some_and(|(address, rest)| {
+            address.parse::<std::net::Ipv6Addr>().is_ok()
+                && (rest.is_empty() || rest.strip_prefix(':').is_some_and(is_port))
+        });
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    port.is_none_or(is_port)
+        && (host == "localhost"
+            || host.parse::<std::net::Ipv4Addr>().is_ok()
+            || is_domain_name(host))
+}
+
+fn is_port(port: &str) -> bool {
+    (1..=5).contains(&port.len())
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+/// Whether `host` is a domain name of at least two labels, each of
+/// letters, digits and inner hyphens, under a top-level label that is
+/// alphabetic or an IDN label, as a top-level domain is.
+fn is_domain_name(host: &str) -> bool {
+    let is_label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+    let Some((_, top_level)) = host.rsplit_once('.') else {
+        return false;
+    };
+    host.len() <= 253
+        && host.split('.').all(is_label)
+        && (top_level.bytes().all(|byte| byte.is_ascii_alphabetic())
+            || top_level.starts_with("xn--"))
 }
 
 fn validate(path: &Path, value: &Value, host: &str) -> Result<(), LpmError> {
@@ -57,15 +112,15 @@ fn validate(path: &Path, value: &Value, host: &str) -> Result<(), LpmError> {
         return Err(invalid(path, "version must be 1"));
     }
     if let Some(authentication) = validate_object(path, value, &["authentication"])? {
-        for (authority, entry) in authentication.as_object().into_iter().flatten() {
+        for (index, (authority, entry)) in
+            authentication.as_object().into_iter().flatten().enumerate()
+        {
+            let location = authentication_location(index, authority);
             if !entry.is_object() {
-                return Err(invalid(
-                    path,
-                    format!("{} must be an object", authentication_location(authority)),
-                ));
+                return Err(invalid(path, format!("{location} must be an object")));
             }
             for key in ["type", "loginAPIPath"] {
-                validate_string(path, entry, key, &authentication_location(authority))?;
+                validate_string(path, entry, key, &location)?;
             }
         }
     }
@@ -520,23 +575,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_malformed_authentication_entry_is_named_without_its_credentials() {
+    fn a_malformed_authentication_entry_not_keyed_by_a_bare_host_is_named_by_position() {
         let path = Path::new("registries.json");
         for authority in [
             "https://x-access-token:SWIFT-AUTH-SECRET@registry.example.com/?token=SWIFT-QUERY-SECRET",
             "x-access-token:SWIFT-AUTH-SECRET@registry.example.com",
+            "SWIFTBARETOKENSECRET",
+            "ghp_SWIFTBARETOKENSECRET",
+            "registry.example.com/SWIFT-PATH-SECRET",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJTV0lGVCJ9.SWIFT4SIGNATURE9SECRET",
         ] {
-            for entry in [serde_json::json!("token"), serde_json::json!({"type": 7})] {
-                let config = serde_json::json!({ "authentication": { (authority): entry } });
+            for (entry, expected) in [
+                (
+                    serde_json::json!("token"),
+                    "authentication[1] must be an object",
+                ),
+                (
+                    serde_json::json!({"type": 7}),
+                    "authentication[1].type must be a string",
+                ),
+            ] {
+                let config = serde_json::json!({
+                    "authentication": {
+                        "lpm.dev": { "type": "token" },
+                        (authority): entry,
+                    }
+                });
 
                 let error = validate(path, &config, "lpm.dev").unwrap_err();
 
                 let message = error.to_string();
-                assert!(message.contains("registry.example.com"), "{message}");
-                for secret in ["SWIFT-AUTH-SECRET", "SWIFT-QUERY-SECRET", "x-access-token"] {
+                assert!(message.contains(expected), "{message}");
+                for secret in ["SECRET", "x-access-token", "registry.example.com", "eyJ"] {
                     assert!(!message.contains(secret), "{message}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_malformed_authentication_entry_keyed_by_a_bare_host_is_named_by_its_host() {
+        let path = Path::new("registries.json");
+        for host in [
+            "registry.example.com",
+            "registry.example.com:8443",
+            "localhost",
+            "127.0.0.1:8080",
+            "::1",
+            "[::1]:8443",
+            "xn--bcher-kva.example",
+        ] {
+            let config = serde_json::json!({ "authentication": { (host): {"type": 7} } });
+
+            let error = validate(path, &config, "lpm.dev").unwrap_err();
+
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("authentication.{host}.type must be a string")),
+                "{message}"
+            );
         }
     }
 }
