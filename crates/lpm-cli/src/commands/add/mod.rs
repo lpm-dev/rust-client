@@ -10,6 +10,7 @@ mod source;
 mod swift;
 mod target;
 
+pub use project::PackageManagerChoice;
 pub use security::{print_install_security_warnings, print_security_warnings};
 
 use crate::commands::install::{
@@ -31,8 +32,8 @@ use paths::{
     validate_extracted_paths, validate_source_delivery_namespace,
 };
 use project::{
-    RELATIVE_IMPORTS_ANSWER, alias_from_prompt, detect_buyer_alias, detect_default_install_dir,
-    detect_framework, detect_package_manager, planned_target_root, resolve_target_dir,
+    PackageManager, RELATIVE_IMPORTS_ANSWER, alias_from_prompt, detect_buyer_alias,
+    detect_default_install_dir, detect_framework, planned_target_root, resolve_target_dir,
     validate_target_dir,
 };
 use serde::ser::SerializeSeq;
@@ -426,17 +427,19 @@ fn reconcile_stale_dependencies(
     }
 
     let manifest_path = project_dir.join("package.json");
-    let content =
-        lpm_common::read_text_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-            .map_err(|error| LpmError::Registry(format!("failed to read package.json: {error}")))?;
+    let content = lpm_common::read_text_file_capped(
+        &manifest_path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .map_err(|error| LpmError::PackageJson(format!("failed to read package.json: {error}")))?;
     let mut manifest: serde_json::Value =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&content)).map_err(|error| {
-            LpmError::Registry(format!("failed to parse package.json: {error}"))
+            LpmError::PackageJson(format!("failed to parse package.json: {error}"))
         })?;
     let changed = !plan::remove_unchanged_dependencies(&mut manifest, &stale)?.is_empty();
     if changed {
         let mut body = serde_json::to_vec_pretty(&manifest).map_err(|error| {
-            LpmError::Registry(format!("failed to serialize package.json: {error}"))
+            LpmError::PackageJson(format!("failed to serialize package.json: {error}"))
         })?;
         body.push(b'\n');
         crate::install_recovery::write_manifest(&manifest_path, &content, body)
@@ -491,7 +494,7 @@ pub async fn run(
     no_install_deps: bool,
     skills: crate::lpm_skills_config::LpmSkillsPreference,
     no_engine_strict: bool,
-    pm: &str,
+    pm: &PackageManagerChoice,
     alias_override: Option<&str>,
     swift_target: Option<&str>,
 ) -> Result<(), LpmError> {
@@ -516,7 +519,7 @@ pub async fn run(
             no_install_deps,
             skills,
             no_engine_strict,
-            pm,
+            *pm,
             alias_override,
             swift_target,
             &mut swift_traversal,
@@ -560,7 +563,7 @@ async fn run_locked(
     no_install_deps: bool,
     skills: crate::lpm_skills_config::LpmSkillsPreference,
     no_engine_strict: bool,
-    pm: &str,
+    pm: PackageManagerChoice,
     alias_override: Option<&str>,
     swift_target: Option<&str>,
     swift_traversal: &mut SwiftTraversal,
@@ -1198,12 +1201,8 @@ async fn run_locked(
     let (mut added_sources_state, added_sources_state_snapshot) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)?;
     let install_hash_path = project_dir.join(".lpm").join("install-hash");
-    let effective_pm = if pm == "auto" {
-        detect_package_manager(project_dir)
-    } else {
-        pm.to_string()
-    };
-    let pm_lockfiles = pm_lockfile_paths(&effective_pm, project_dir);
+    let effective_pm = PackageManager::resolve(pm, project_dir);
+    let pm_lockfiles = pm_lockfile_paths(effective_pm, project_dir);
 
     // The package manifest is optional because dependency-free source can be
     // delivered before project initialization.
@@ -1597,7 +1596,7 @@ async fn run_locked(
             json_output,
             no_engine_strict,
             skills,
-            &effective_pm,
+            effective_pm,
             &mut tx,
             &firewall_bypass_report,
         )
@@ -1621,7 +1620,7 @@ async fn run_locked(
             inserted: Vec::new(),
         }
     };
-    let installed_with_lpm = effective_pm == "lpm"
+    let installed_with_lpm = effective_pm == PackageManager::Lpm
         && (removed_stale_dependencies || !dependency_outcome.requirements.is_empty());
     if removed_stale_dependencies && dependency_outcome.requirements.is_empty() {
         refresh_dependency_install(
@@ -1630,7 +1629,7 @@ async fn run_locked(
             json_output,
             no_engine_strict,
             skills,
-            &effective_pm,
+            effective_pm,
             &firewall_bypass_report,
         )
         .await?;

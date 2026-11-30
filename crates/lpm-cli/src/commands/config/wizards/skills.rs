@@ -23,13 +23,13 @@ pub(in crate::commands::config) async fn run_skills_wizard(
     json_output: bool,
 ) -> Result<(), LpmError> {
     if set.is_some() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "lpm config skills is an interactive editor; use `lpm config lpm-skills --set true|false` or `lpm config npm-skills --set true|false` for scripts"
                 .to_string(),
         ));
     }
     if json_output || !std::io::stdin().is_terminal() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "lpm config skills requires a TTY; use the focused `lpm-skills` or `npm-skills` setters instead"
                 .to_string(),
         ));
@@ -79,7 +79,7 @@ pub(in crate::commands::config) async fn persist_security_provider(
     value: &str,
 ) -> Result<SecurityProvider, LpmError> {
     let provider = SecurityProvider::parse(value).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "`{SECURITY_PROVIDER_SETTING}` must be \"none\" or \"socket\""
         ))
     })?;
@@ -97,12 +97,11 @@ pub(in crate::commands::config) async fn run_npm_skills_wizard(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let enabled = if let Some(value) = set {
-        parse_config_bool(value).map_err(|message| {
-            LpmError::Registry(format!("`{OTHER_PACKAGES_SETTING}` {message}"))
-        })?
+        parse_config_bool(value)
+            .map_err(|message| LpmError::Config(format!("`{OTHER_PACKAGES_SETTING}` {message}")))?
     } else {
         if !std::io::stdin().is_terminal() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Config(
                 "lpm config npm-skills requires a TTY; use `--set true|false` instead".to_string(),
             ));
         }
@@ -124,9 +123,8 @@ pub(in crate::commands::config) async fn run_npm_skills_wizard(
                 .initial_value(if current { "true" } else { "false" })
                 .interact()
                 .map_err(prompt_err)?;
-        parse_config_bool(selected).map_err(|message| {
-            LpmError::Registry(format!("`{OTHER_PACKAGES_SETTING}` {message}"))
-        })?
+        parse_config_bool(selected)
+            .map_err(|message| LpmError::Config(format!("`{OTHER_PACKAGES_SETTING}` {message}")))?
     };
     persist_skill_settings(config_path, None, Some(enabled)).await?;
     announce_bool_set(OTHER_PACKAGES_SETTING, enabled, json_output);

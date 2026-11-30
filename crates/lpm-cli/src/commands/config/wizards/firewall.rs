@@ -56,7 +56,7 @@ pub(in crate::commands::config) async fn run_firewall_wizard(
         FirewallWizardSelection::Mode(parse_firewall_mode_selection(value)?)
     } else {
         if !std::io::stdin().is_terminal() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Config(
                 "lpm config firewall requires a TTY; use `--set off|monitor|enforce` instead"
                     .to_string(),
             ));
@@ -108,8 +108,9 @@ pub(in crate::commands::config) async fn run_firewall_wizard(
         .interact()
         .map_err(prompt_err)?;
         if !confirmed {
-            println!("  Aborted. No config change.");
-            return Ok(());
+            return Err(LpmError::ConfirmationDeclined(
+                "Aborted. No config change.".into(),
+            ));
         }
     }
 
@@ -186,7 +187,7 @@ fn validate_firewall_selection_target(
         return Ok(());
     };
     let firewall = firewall.as_table().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "`{FIREWALL_CONFIG_SECTION}` is not a TOML table — refusing to clobber"
         ))
     })?;
@@ -198,12 +199,12 @@ fn validate_firewall_selection_target(
     };
     let npm = npm
         .as_table()
-        .ok_or_else(|| LpmError::Registry("`firewall.npm` is not a TOML table".to_string()))?;
+        .ok_or_else(|| LpmError::Config("`firewall.npm` is not a TOML table".to_string()))?;
     if npm
         .get(crate::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_SECTION)
         .is_some_and(|policies| !policies.is_table())
     {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "`firewall.npm.policies` is not a TOML table".to_string(),
         ));
     }
@@ -214,7 +215,7 @@ pub(in crate::commands::config) fn parse_firewall_mode_selection(
     input: &str,
 ) -> Result<NpmFirewallMode, LpmError> {
     NpmFirewallMode::parse(input).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "invalid firewall mode '{input}'; must be one of: off | monitor | enforce (`report` is accepted as a legacy alias)"
         ))
     })
@@ -240,7 +241,7 @@ pub(in crate::commands::config) fn persist_firewall_mode_in_config_value(
         .entry(FIREWALL_CONFIG_SECTION.to_string())
         .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
     let firewall_table = firewall_section.as_table_mut().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "`{FIREWALL_CONFIG_SECTION}` is not a TOML table — refusing to clobber"
         ))
     })?;
@@ -261,7 +262,7 @@ pub(in crate::commands::config) fn persist_firewall_policy_profile_in_config_val
         .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
         .as_table_mut()
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "`{FIREWALL_CONFIG_SECTION}` is not a TOML table — refusing to clobber"
             ))
         })?;
@@ -269,13 +270,13 @@ pub(in crate::commands::config) fn persist_firewall_policy_profile_in_config_val
         .entry(crate::npm_firewall_config::FIREWALL_NPM_CONFIG_SECTION.to_string())
         .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
         .as_table_mut()
-        .ok_or_else(|| LpmError::Registry("`firewall.npm` is not a TOML table".to_string()))?;
+        .ok_or_else(|| LpmError::Config("`firewall.npm` is not a TOML table".to_string()))?;
     let policies_table = npm_table
         .entry(crate::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_SECTION.to_string())
         .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
         .as_table_mut()
         .ok_or_else(|| {
-            LpmError::Registry("`firewall.npm.policies` is not a TOML table".to_string())
+            LpmError::Config("`firewall.npm.policies` is not a TOML table".to_string())
         })?;
     policies_table.insert(
         crate::npm_firewall_config::TRUSTED_PUBLIC_MALICIOUS_ADVISORIES_POLICY_KEY.to_string(),

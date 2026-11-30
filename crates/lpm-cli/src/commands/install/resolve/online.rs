@@ -779,7 +779,9 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 &r.allow_any,
                             )
                             .map_err(|e| {
-                                LpmError::Script(format!("invalid lpm.peerDependencyRules: {e}"))
+                                LpmError::PackageJson(format!(
+                                    "invalid lpm.peerDependencyRules: {e}"
+                                ))
                             })?,
                             None => CompiledPeerRules::default(),
                         };

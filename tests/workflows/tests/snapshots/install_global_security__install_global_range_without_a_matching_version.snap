@@ -1,0 +1,20 @@
+---
+source: tests/workflows/tests/install_global_security.rs
+expression: envelope
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "error_code": "resolution_failed",
+  "error": {
+    "code": "RESOLUTION_FAILED",
+    "message": "failed to resolve @lpm.dev/acme.global-tool@^9.0.0: no version of '@lpm.dev/acme.global-tool' satisfies '^9.0.0'. Available: 1.0.1",
+    "package": "@lpm.dev/acme.global-tool",
+    "requested": "^9.0.0",
+    "dependency": "@lpm.dev/acme.global-tool",
+    "kind": "no_matching_version",
+    "reason": "no version of '@lpm.dev/acme.global-tool' satisfies '^9.0.0'. Available: 1.0.1",
+    "available_versions": 1,
+    "newest_version": "1.0.1"
+  }
+}

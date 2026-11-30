@@ -843,7 +843,13 @@ fn confirm_multi_member_mutation_with_yes_flag_bypasses_prompt() {
         PathBuf::from("/tmp/workspace/packages/a/package.json"),
         PathBuf::from("/tmp/workspace/packages/b/package.json"),
     ];
-    let result = confirm_multi_member_mutation("Adding", 1, &manifests, /* yes */ true, false);
+    let result = confirm_multi_member_mutation(
+        MemberMutation::Add,
+        1,
+        &manifests,
+        /* yes */ true,
+        false,
+    );
     assert!(
         result.is_ok(),
         "--yes must bypass the prompt and return Ok regardless of stdin state"
@@ -858,7 +864,11 @@ fn confirm_multi_member_mutation_in_json_mode_bypasses_prompt() {
         PathBuf::from("/tmp/workspace/packages/b/package.json"),
     ];
     let result = confirm_multi_member_mutation(
-        "Removing", 2, &manifests, /* yes */ false, /* json_output */ true,
+        MemberMutation::Remove,
+        2,
+        &manifests,
+        /* yes */ false,
+        /* json_output */ true,
     );
     assert!(
         result.is_ok(),
@@ -878,7 +888,11 @@ fn confirm_multi_member_mutation_with_non_tty_stdin_bypasses_prompt() {
         PathBuf::from("/tmp/workspace/packages/b/package.json"),
     ];
     let result = confirm_multi_member_mutation(
-        "Adding", 1, &manifests, /* yes */ false, /* json_output */ false,
+        MemberMutation::Add,
+        1,
+        &manifests,
+        /* yes */ false,
+        /* json_output */ false,
     );
     assert!(
         result.is_ok(),
@@ -895,7 +909,7 @@ fn confirm_multi_member_mutation_accepts_empty_manifest_list() {
     // (length ≥ 2), but the helper must still behave sanely on 0-1
     // entries rather than panicking or over-indexing.
     let empty: Vec<PathBuf> = Vec::new();
-    let result = confirm_multi_member_mutation("Adding", 0, &empty, true, false);
+    let result = confirm_multi_member_mutation(MemberMutation::Add, 0, &empty, true, false);
     assert!(
         result.is_ok(),
         "empty manifest list with --yes must not error"
@@ -904,7 +918,7 @@ fn confirm_multi_member_mutation_accepts_empty_manifest_list() {
 
 #[cfg(unix)]
 #[test]
-fn confirm_multi_member_mutation_decline_on_tty_returns_abort_error() {
+fn confirm_multi_member_mutation_decline_on_tty_is_a_declined_confirmation() {
     let manifests = vec![
         PathBuf::from("/tmp/workspace/packages/a/package.json"),
         PathBuf::from("/tmp/workspace/packages/b/package.json"),
@@ -912,19 +926,50 @@ fn confirm_multi_member_mutation_decline_on_tty_returns_abort_error() {
 
     let err = with_tty_stdin_input("n\n", || {
         confirm_multi_member_mutation(
-            "Removing", 2, &manifests, /* yes */ false, /* json_output */ false,
+            MemberMutation::Remove,
+            2,
+            &manifests,
+            /* yes */ false,
+            /* json_output */ false,
         )
         .unwrap_err()
     });
 
     match err {
-        LpmError::Script(message) => {
+        LpmError::ConfirmationDeclined(message) => {
             assert!(message.contains("aborted by user"));
             assert!(message.contains("no package.json was modified"));
             assert!(message.contains("\"n\""));
         }
-        other => panic!("expected Script error, got {other:?}"),
+        other => panic!("expected a declined confirmation, got {other:?}"),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn confirm_multi_member_mutation_without_an_answer_on_tty_requires_yes() {
+    let manifests = vec![
+        PathBuf::from("/tmp/workspace/packages/a/package.json"),
+        PathBuf::from("/tmp/workspace/packages/b/package.json"),
+    ];
+
+    // Ctrl-D at the start of a line is end of input on a canonical-mode TTY.
+    let err = with_tty_stdin_input("\u{4}", || {
+        confirm_multi_member_mutation(
+            MemberMutation::Add,
+            3,
+            &manifests,
+            /* yes */ false,
+            /* json_output */ false,
+        )
+        .unwrap_err()
+    });
+
+    assert_eq!(err.error_code(), "confirmation_required");
+    assert_eq!(
+        err.to_string(),
+        "`lpm install` needs `--yes` to add 3 package(s) across 2 workspace members without asking"
+    );
 }
 
 fn member_link(name: &str, dir: &Path) -> WorkspaceMemberLink {

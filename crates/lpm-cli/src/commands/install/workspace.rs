@@ -332,6 +332,36 @@ pub(super) fn is_declared_workspace_package_source(
     })
 }
 
+/// What a command about to change several workspace members does to them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MemberMutation {
+    Add,
+    Remove,
+}
+
+impl MemberMutation {
+    const fn command(self) -> &'static str {
+        match self {
+            Self::Add => "lpm install",
+            Self::Remove => "lpm uninstall",
+        }
+    }
+
+    const fn verb(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Remove => "remove",
+        }
+    }
+
+    const fn progressive(self) -> &'static str {
+        match self {
+            Self::Add => "Adding",
+            Self::Remove => "Removing",
+        }
+    }
+}
+
 /// Interactive confirmation for multi-member workspace mutations.
 ///
 /// Prints the target set (always, in human mode) and asks "Proceed? [y/N]"
@@ -341,15 +371,11 @@ pub(super) fn is_declared_workspace_package_source(
 /// preview still prints so terminal users and log readers see what's about
 /// to happen.
 ///
-/// Returns `Err(LpmError::Script)` with a clear "aborted by user" message
-/// when the user declines, so callers propagate via `?` and no manifest is
-/// touched. I/O errors on stdin fall through to abort for safety.
-///
-/// closes the gap between the
-/// original plan (which specified a prompt) and the initial ship
-/// (which was preview-only). See the install step status doc's entry.
+/// Returns `Err(LpmError::ConfirmationDeclined)` when the user declines and
+/// `Err(LpmError::ConfirmationRequired)` when stdin ends or fails before an
+/// answer, so callers propagate via `?` and no manifest is touched.
 pub(crate) fn confirm_multi_member_mutation(
-    verb: &str,
+    mutation: MemberMutation,
     package_count: usize,
     manifests: &[PathBuf],
     yes: bool,
@@ -362,7 +388,7 @@ pub(crate) fn confirm_multi_member_mutation(
     if !json_output {
         output::info(&format!(
             "{} {} package(s) across {} workspace member(s):",
-            verb,
+            mutation.progressive(),
             package_count,
             manifests.len(),
         ));
@@ -390,7 +416,7 @@ pub(crate) fn confirm_multi_member_mutation(
     // every destructive prompt in the codebase.
     let prompt = format!(
         "Proceed with {} {} package(s) across {} members? [y/N] ",
-        verb.to_lowercase(),
+        mutation.progressive().to_lowercase(),
         package_count,
         manifests.len(),
     );
@@ -400,10 +426,15 @@ pub(crate) fn confirm_multi_member_mutation(
     let mut line = String::new();
     match std::io::stdin().lock().read_line(&mut line) {
         Ok(0) | Err(_) => {
-            // EOF or I/O error — treat as decline for safety.
-            return Err(LpmError::Script(
-                "aborted: no input received on stdin (use `--yes` to skip the confirmation)".into(),
-            ));
+            return Err(LpmError::ConfirmationRequired {
+                command: mutation.command(),
+                change: format!(
+                    "{} {package_count} package(s) across {} workspace members",
+                    mutation.verb(),
+                    manifests.len(),
+                ),
+                help: "No input was received on stdin. Check the members listed above, then run it again with `--yes`.",
+            });
         }
         Ok(_) => {}
     }
@@ -411,7 +442,7 @@ pub(crate) fn confirm_multi_member_mutation(
     if answer == "y" || answer == "yes" {
         Ok(())
     } else {
-        Err(LpmError::Script(format!(
+        Err(LpmError::ConfirmationDeclined(format!(
             "aborted by user; no package.json was modified. Pass `--yes` / `-y` to \
              skip this prompt in scripts (got: {:?})",
             line.trim()

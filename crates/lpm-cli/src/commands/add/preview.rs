@@ -161,13 +161,13 @@ impl PreviewState {
             );
             self.manifest = Some(
                 serde_json::from_str(lpm_common::strip_utf8_bom_str(&content)).map_err(
-                    |error| LpmError::Registry(format!("failed to parse package.json: {error}")),
+                    |error| LpmError::PackageJson(format!("failed to parse package.json: {error}")),
                 )?,
             );
         }
         self.manifest
             .as_mut()
-            .ok_or_else(|| LpmError::Registry("source preview requires package.json".into()))
+            .ok_or_else(|| LpmError::PackageJson("source preview requires package.json".into()))
     }
 
     pub fn ensure_unchanged(&self) -> Result<(), LpmError> {

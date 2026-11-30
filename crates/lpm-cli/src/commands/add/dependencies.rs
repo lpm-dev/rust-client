@@ -1,3 +1,4 @@
+use super::project::PackageManager;
 use crate::{install_ui, output};
 use futures::{StreamExt, TryStreamExt};
 use lpm_common::{LpmError, PackageName};
@@ -171,7 +172,7 @@ pub(super) fn preflight_no_manifest_with_deps(
         return Ok(());
     }
 
-    Err(LpmError::Script(
+    Err(LpmError::ProjectFile(
         "this source package declares dependencies, but the project has no \
          `package.json` to record them in.\n\n  \
          Run `lpm init` (or `npm init -y`) first to create a manifest, \
@@ -313,8 +314,7 @@ fn resolve_source_dependency_version(
 /// the caller's `?` propagates and the caller's tx Drops.
 ///
 /// `effective_pm` is pre-resolved at the call site (handles
-/// `--pm auto`) so this function picks dispatch arms by exact match
-/// without re-running detection.
+/// `--pm auto`), so this function doesn't re-run detection.
 #[expect(
     clippy::too_many_arguments,
     reason = "dependency delivery requires explicit registry, policy, output, and install context"
@@ -330,7 +330,7 @@ pub(super) async fn handle_dependencies(
     json_output: bool,
     no_engine_strict: bool,
     lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference,
-    effective_pm: &str,
+    effective_pm: PackageManager,
     transaction: &mut crate::manifest_tx::ManifestTransaction,
     firewall_bypass_report: &std::sync::Arc<crate::commands::install::FirewallBypassReport>,
 ) -> Result<DependencyOutcome, LpmError> {
@@ -361,13 +361,13 @@ pub(super) async fn handle_dependencies(
             });
         }
         Err(e) => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::PackageJson(format!(
                 "failed to read package.json: {e}"
             )));
         }
     };
     let mut doc: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| LpmError::Registry(format!("failed to parse package.json: {e}")))?;
+        .map_err(|e| LpmError::PackageJson(format!("failed to parse package.json: {e}")))?;
 
     enum PlannedEntry {
         RetainExisting {
@@ -389,7 +389,7 @@ pub(super) async fn handle_dependencies(
     let mut entries_needing_spec = Vec::with_capacity(entries.len());
     {
         let object = doc.as_object().ok_or_else(|| {
-            LpmError::Registry("package.json root must be a JSON object".to_string())
+            LpmError::PackageJson("package.json root must be a JSON object".to_string())
         })?;
         for (name, intent) in entries {
             let existing = [
@@ -528,7 +528,7 @@ pub(super) async fn handle_dependencies(
     let mut inserted = Vec::with_capacity(entries_needing_spec.len());
     {
         let object = doc.as_object_mut().ok_or_else(|| {
-            LpmError::Registry("package.json root must be a JSON object".to_string())
+            LpmError::PackageJson("package.json root must be a JSON object".to_string())
         })?;
         let mut doc_mutated = false;
         for entry in planned {
@@ -577,7 +577,7 @@ pub(super) async fn handle_dependencies(
                         .or_insert_with(|| serde_json::json!({}))
                         .as_object_mut()
                         .ok_or_else(|| {
-                            LpmError::Registry(
+                            LpmError::PackageJson(
                                 "package.json dependencies must be an object".to_string(),
                             )
                         })?
@@ -599,18 +599,18 @@ pub(super) async fn handle_dependencies(
 
         if doc_mutated {
             let updated = serde_json::to_string_pretty(&doc).map_err(|e| {
-                LpmError::Registry(format!("failed to serialize package.json: {e}"))
+                LpmError::PackageJson(format!("failed to serialize package.json: {e}"))
             })?;
             crate::install_recovery::write_manifest(
                 &pkg_json_path,
                 &content,
                 format!("{updated}\n"),
             )
-            .map_err(|e| LpmError::Registry(format!("failed to write package.json: {e}")))?;
+            .map_err(|e| LpmError::PackageJson(format!("failed to write package.json: {e}")))?;
             transaction
                 .restore_only_if_current(&pkg_json_path)
                 .map_err(|error| {
-                    LpmError::Registry(format!(
+                    LpmError::PackageJson(format!(
                         "failed to protect package.json from concurrent edits: {error}"
                     ))
                 })?;
@@ -648,11 +648,11 @@ pub(super) async fn refresh_dependency_install(
     json_output: bool,
     no_engine_strict: bool,
     lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference,
-    effective_pm: &str,
+    effective_pm: PackageManager,
     firewall_bypass_report: &std::sync::Arc<crate::commands::install::FirewallBypassReport>,
 ) -> Result<(), LpmError> {
     match effective_pm {
-        "lpm" => {
+        PackageManager::Lpm => {
             // Use the injected client so post-add `lpm install` carries
             // the selected registry and shared session.
             let lpm_root = lpm_common::LpmRoot::from_env()?;
@@ -710,7 +710,8 @@ pub(super) async fn refresh_dependency_install(
             .await
             .map_err(nested_install_failure)?;
         }
-        pm_name @ ("npm" | "pnpm" | "yarn" | "bun") => {
+        PackageManager::Npm | PackageManager::Pnpm | PackageManager::Yarn | PackageManager::Bun => {
+            let pm_name = effective_pm.command();
             let mut command = std::process::Command::new(pm_name);
             command.arg("install").current_dir(project_dir);
             if json_output {
@@ -729,11 +730,6 @@ pub(super) async fn refresh_dependency_install(
                 )));
             }
         }
-        other => {
-            return Err(LpmError::Script(format!(
-                "unknown package manager: {other}. Use: lpm, npm, pnpm, yarn, bun, auto"
-            )));
-        }
     }
 
     Ok(())
@@ -747,16 +743,15 @@ pub(super) async fn refresh_dependency_install(
 /// alone would leave a manifest/lockfile split-brain on `--pm npm`,
 /// `--pm pnpm`, `--pm yarn`, or `--pm bun`.
 ///
-/// Returns an empty vec for `lpm` (its lockfiles `lpm.lock` and
-/// `lpm.lockb` are already snapshotted by the caller) and for unknown
-/// values (the dispatch arm errors on those before any tx mutation).
-pub(super) fn pm_lockfile_paths(pm: &str, project_dir: &Path) -> Vec<PathBuf> {
+/// Returns an empty vec for `lpm`: its lockfiles `lpm.lock` and
+/// `lpm.lockb` are already snapshotted by the caller.
+pub(super) fn pm_lockfile_paths(pm: PackageManager, project_dir: &Path) -> Vec<PathBuf> {
     let names: &[&str] = match pm {
-        "npm" => &["package-lock.json", "npm-shrinkwrap.json"],
-        "pnpm" => &["pnpm-lock.yaml"],
-        "yarn" => &["yarn.lock"],
-        "bun" => &["bun.lock", "bun.lockb"],
-        _ => return Vec::new(),
+        PackageManager::Npm => &["package-lock.json", "npm-shrinkwrap.json"],
+        PackageManager::Pnpm => &["pnpm-lock.yaml"],
+        PackageManager::Yarn => &["yarn.lock"],
+        PackageManager::Bun => &["bun.lock", "bun.lockb"],
+        PackageManager::Lpm => return Vec::new(),
     };
     let mut roots = Vec::with_capacity(2);
     roots.push(project_dir.to_path_buf());
@@ -776,17 +771,21 @@ pub(super) fn pm_lockfile_paths(pm: &str, project_dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// The error `lpm add` reports when its nested install fails. A firewall
-/// block keeps its kind, and a prompt the user cancelled keeps its exit
-/// status, so neither turns into a generic failure.
+/// The error `lpm add` reports when its nested install fails: the install's
+/// own, so a firewall block, a resolution failure or a cancelled prompt keeps
+/// its code and exit status. The caller's transaction restores the project
+/// once the error propagates past it, which a failure, unlike a cancel, also
+/// says; the restore's outcome isn't known yet here.
 fn nested_install_failure(error: LpmError) -> LpmError {
-    match error {
-        blocked @ LpmError::NpmFirewallBlocked(_) => blocked,
-        cancelled @ LpmError::ExitCode(_) => cancelled,
-        error => LpmError::Script(format!(
-            "lpm install failed: {error}. package.json + lockfiles rolled back to pre-add state."
-        )),
+    if matches!(error, LpmError::ExitCode(_)) {
+        return error;
     }
+    let (error, unreported) =
+        error.with_note("restoring package.json and lockfiles to their pre-add state");
+    if let Some(note) = unreported {
+        output::warn(&note);
+    }
+    error
 }
 
 #[cfg(test)]
@@ -800,6 +799,18 @@ mod tests {
         let cancelled = nested_install_failure(LpmError::ExitCode(130));
 
         assert!(matches!(cancelled, LpmError::ExitCode(130)));
+    }
+
+    #[test]
+    fn a_failed_nested_install_keeps_the_install_error_code() {
+        let failure = nested_install_failure(LpmError::Lockfile("lpm.lock is out of date".into()));
+
+        assert_eq!(failure.error_code(), "lockfile");
+        assert_eq!(
+            failure.to_string(),
+            "lockfile error: lpm.lock is out of date; restoring package.json and lockfiles to \
+             their pre-add state"
+        );
     }
 
     // -----------------------------------------------------------------
@@ -1512,14 +1523,14 @@ mod tests {
             // caller (the LPM lockfiles are the manifest-tx defaults);
             // returning them here would double-list and is needless.
             let dir = tempfile::tempdir().unwrap();
-            let paths = pm_lockfile_paths("lpm", dir.path());
+            let paths = pm_lockfile_paths(PackageManager::Lpm, dir.path());
             assert!(paths.is_empty(), "{paths:?}");
         }
 
         #[test]
         fn pm_lockfile_paths_npm_returns_package_lock() {
             let dir = tempfile::tempdir().unwrap();
-            let paths = pm_lockfile_paths("npm", dir.path());
+            let paths = pm_lockfile_paths(PackageManager::Npm, dir.path());
             assert_eq!(
                 paths,
                 vec![
@@ -1541,7 +1552,7 @@ mod tests {
             .unwrap();
             std::fs::write(member.join("package.json"), r#"{"name":"app"}"#).unwrap();
 
-            let paths = pm_lockfile_paths("pnpm", &member);
+            let paths = pm_lockfile_paths(PackageManager::Pnpm, &member);
 
             assert_eq!(
                 paths,
@@ -1555,14 +1566,14 @@ mod tests {
         #[test]
         fn pm_lockfile_paths_pnpm_returns_pnpm_lock_yaml() {
             let dir = tempfile::tempdir().unwrap();
-            let paths = pm_lockfile_paths("pnpm", dir.path());
+            let paths = pm_lockfile_paths(PackageManager::Pnpm, dir.path());
             assert_eq!(paths, vec![dir.path().join("pnpm-lock.yaml")]);
         }
 
         #[test]
         fn pm_lockfile_paths_yarn_returns_yarn_lock() {
             let dir = tempfile::tempdir().unwrap();
-            let paths = pm_lockfile_paths("yarn", dir.path());
+            let paths = pm_lockfile_paths(PackageManager::Yarn, dir.path());
             assert_eq!(paths, vec![dir.path().join("yarn.lock")]);
         }
 
@@ -1573,24 +1584,11 @@ mod tests {
             // version + flags. Snapshot both as optional so whichever
             // bun touches is rolled back.
             let dir = tempfile::tempdir().unwrap();
-            let paths = pm_lockfile_paths("bun", dir.path());
+            let paths = pm_lockfile_paths(PackageManager::Bun, dir.path());
             assert_eq!(
                 paths,
                 vec![dir.path().join("bun.lock"), dir.path().join("bun.lockb"),]
             );
-        }
-
-        #[test]
-        fn pm_lockfile_paths_unknown_returns_empty() {
-            // Defensive: `auto` is resolved to a concrete PM before the
-            // snapshot, so this branch isn't reached in production.
-            // But returning empty for unknown values keeps the
-            // contract simple — the dispatch arm handles the unknown-
-            // pm error message.
-            let dir = tempfile::tempdir().unwrap();
-            assert!(pm_lockfile_paths("unknown", dir.path()).is_empty());
-            assert!(pm_lockfile_paths("auto", dir.path()).is_empty());
-            assert!(pm_lockfile_paths("", dir.path()).is_empty());
         }
 
         #[tokio::test]

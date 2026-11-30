@@ -63,7 +63,7 @@ impl SaveConfigLoader {
     /// then merges with built-in defaults. Per-project values win over
     /// per-user values; either may be partially specified.
     ///
-    /// Returns `Err(LpmError::Registry)` if either file exists but is
+    /// Returns `Err(LpmError::Config)` if either file exists but is
     /// malformed (e.g. invalid TOML, `save-prefix = "*"`, unknown
     /// `save-prefix` value). Missing files are NOT errors — they fall
     /// through to the next tier.
@@ -105,16 +105,16 @@ fn read_save_keys_from_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
         Err(lpm_common::BoundedReadError::NotFound { .. }) => {
             return Ok(RawSaveKeys::default());
         }
-        Err(error) => return Err(LpmError::Registry(error.to_string())),
+        Err(error) => return Err(LpmError::Config(error.to_string())),
     };
 
     let parsed: toml::Value = toml::from_str(&raw)
-        .map_err(|e| LpmError::Registry(format!("failed to parse {}: {e}", path.display())))?;
+        .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
 
     let table = match parsed {
         toml::Value::Table(t) => t,
         _ => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "{} must be a TOML table at the top level",
                 path.display()
             )));
@@ -125,20 +125,20 @@ fn read_save_keys_from_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
 
     if let Some(value) = table.get("save-prefix") {
         let s = value.as_str().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "{}: `save-prefix` must be a string (\"^\", \"~\", or \"\"), got {value}",
                 path.display()
             ))
         })?;
         keys.save_prefix = Some(
             SavePrefix::parse(s)
-                .map_err(|e| LpmError::Registry(format!("{}: {e}", path.display())))?,
+                .map_err(|e| LpmError::Config(format!("{}: {e}", path.display())))?,
         );
     }
 
     if let Some(value) = table.get("save-exact") {
         keys.save_exact = Some(coerce_bool(value).ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "{}: `save-exact` must be a boolean (`true`, `false`) or one of \
                  the string aliases (\"true\", \"false\", \"1\", \"0\", \"yes\", \
                  \"no\"), got {value}",

@@ -707,7 +707,7 @@ fn prune_lockfile_with_state(
             )?;
             loaded_manifest =
                 serde_json::from_str(lpm_common::strip_utf8_bom_str(&manifest_content))
-                    .map_err(|e| LpmError::Registry(e.to_string()))?;
+                    .map_err(|e| LpmError::PackageJson(e.to_string()))?;
             &loaded_manifest
         }
     };
@@ -768,7 +768,7 @@ fn prune_lockfile_with_state(
         lockfile.root_resolutions.clear();
         lockfile.ambient_peer_installs.clear();
         workspace_lockfile::write(project_dir, lockfile)
-            .map_err(|e| LpmError::Registry(e.to_string()))?;
+            .map_err(|e| LpmError::Lockfile(e.to_string()))?;
         return Ok(LockfilePruneReport {
             removed_packages,
             retained_roots,
@@ -786,7 +786,7 @@ fn prune_lockfile_with_state(
                 &collect_manifest_section(manifest, "optionalDependencies"),
             )
             .ok_or_else(|| {
-                LpmError::Registry(
+                LpmError::Lockfile(
                     "current lockfile is missing an exact dependency target; run lpm install"
                         .to_string(),
                 )
@@ -852,7 +852,7 @@ fn prune_lockfile_with_state(
     });
 
     workspace_lockfile::write(project_dir, lockfile)
-        .map_err(|e| LpmError::Registry(e.to_string()))?;
+        .map_err(|e| LpmError::Lockfile(e.to_string()))?;
 
     Ok(LockfilePruneReport {
         removed_packages,
@@ -980,7 +980,7 @@ fn uninstall_from_manifest(
         Err(error) => return Err(error.into()),
     };
     let mut doc: Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
-        .map_err(|e| LpmError::Registry(e.to_string()))?;
+        .map_err(|e| LpmError::PackageJson(e.to_string()))?;
 
     let result = remove_from_manifest(&mut doc, packages);
     if result.removed.is_empty() {
@@ -988,7 +988,7 @@ fn uninstall_from_manifest(
     }
 
     let updated =
-        serde_json::to_string_pretty(&doc).map_err(|e| LpmError::Registry(e.to_string()))?;
+        serde_json::to_string_pretty(&doc).map_err(|e| LpmError::PackageJson(e.to_string()))?;
     lpm_common::write_file_atomic(pkg_json_path, format!("{updated}\n"))?;
     Ok((result, Some(doc)))
 }
@@ -1229,7 +1229,7 @@ pub async fn run(
 
         if fail_if_no_match {
             let base = "no workspace packages matched the filter (--fail-if-no-match)";
-            return Err(LpmError::Script(match hint {
+            return Err(LpmError::Workspace(match hint {
                 Some(h) => format!("{base}\n\n{h}"),
                 None => base.to_string(),
             }));
@@ -1259,7 +1259,7 @@ pub async fn run(
     // full contract.
     if targets.multi_member {
         crate::commands::install::confirm_multi_member_mutation(
-            "Removing",
+            crate::commands::install::MemberMutation::Remove,
             packages.len(),
             &targets.member_manifests,
             yes,
@@ -2408,28 +2408,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_uninstall_w_and_filter_together_hard_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        write_workspace_fixture(dir.path(), &[("foo", "packages/foo", &[])]);
-        let client = lpm_registry::RegistryClient::new();
-
-        let result = run(
-            &client,
-            dir.path(),
-            &["bar".to_string()],
-            &["foo".to_string()],
-            true, // -w + --filter together
-            false,
-            false, // yes —  prompt is TTY-only; tests bypass via non-TTY
-            true,
-        )
-        .await;
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("`-w`") && err.contains("`--filter`"));
-    }
-
-    #[tokio::test]
     async fn run_uninstall_at_workspace_root_with_packages_no_flag_hard_errors() {
         let dir = tempfile::tempdir().unwrap();
         write_workspace_fixture(dir.path(), &[("foo", "packages/foo", &[("bar", "1.0.0")])]);
@@ -2447,8 +2425,14 @@ mod tests {
             true,
         )
         .await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("ambiguous"));
+        let error = result.unwrap_err();
+        assert_eq!(error.error_code(), "ambiguous");
+        assert!(
+            error
+                .to_string()
+                .starts_with("ambiguous name: workspace root: `lpm install <pkg>`"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

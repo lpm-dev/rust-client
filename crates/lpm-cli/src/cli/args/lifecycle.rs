@@ -392,7 +392,11 @@ pub(crate) struct InstallArgs {
     /// current member. Mutually exclusive with `--filter`. Use when
     /// adding tooling packages that belong at the root rather than
     /// in a specific member (e.g., shared dev dependencies).
-    #[arg(short = 'w', long = "workspace-root")]
+    #[arg(
+        short = 'w',
+        long = "workspace-root",
+        conflicts_with_all = ["filter", "filter_prod", "changed_files_ignore_pattern", "test_pattern"]
+    )]
     pub(crate) workspace_root: bool,
 
     /// Exit non-zero if `--filter` matches no members. Recommended
@@ -551,7 +555,11 @@ pub(crate) struct UninstallArgs {
 
     /// target the workspace root `package.json` instead
     /// of the current member.
-    #[arg(short = 'w', long = "workspace-root")]
+    #[arg(
+        short = 'w',
+        long = "workspace-root",
+        conflicts_with_all = ["filter", "filter_prod", "changed_files_ignore_pattern", "test_pattern"]
+    )]
     pub(crate) workspace_root: bool,
 
     /// exit non-zero if `--filter` matches no members.
@@ -611,8 +619,8 @@ pub(crate) struct AddArgs {
     pub(crate) no_skills: bool,
 
     /// Package manager for dependency installation (lpm, npm, pnpm, yarn, bun, auto).
-    #[arg(long, default_value = "lpm", value_parser = ["lpm", "npm", "pnpm", "yarn", "bun", "auto"])]
-    pub(crate) pm: String,
+    #[arg(long, value_enum, default_value_t = commands::add::PackageManagerChoice::Lpm)]
+    pub(crate) pm: commands::add::PackageManagerChoice,
 
     /// Import alias prefix (e.g., @/components). Overrides auto-detection.
     #[arg(long)]
@@ -657,7 +665,7 @@ pub(crate) struct UpgradeArgs {
     #[arg(long)]
     pub(crate) dry_run: bool,
     /// Force interactive mode even without a TTY.
-    #[arg(long, short = 'i')]
+    #[arg(long, short = 'i', conflicts_with_all = ["yes", "major"])]
     pub(crate) interactive: bool,
     /// Skip interactive prompts (today's behavior). Useful to
     /// force non-interactive when at a TTY.

@@ -20,7 +20,7 @@ pub(in crate::commands::config) async fn run_sandbox_wizard(
     }
 
     if !std::io::stdin().is_terminal() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "lpm config sandbox requires a TTY; use `--set default|strict|none` instead"
                 .to_string(),
         ));
@@ -71,8 +71,9 @@ pub(in crate::commands::config) async fn run_sandbox_wizard(
         .interact()
         .map_err(prompt_err)?;
         if !confirmed {
-            println!("  Aborted. No config change.");
-            return Ok(());
+            return Err(LpmError::ConfirmationDeclined(
+                "Aborted. No config change.".into(),
+            ));
         }
     }
 
@@ -94,13 +95,13 @@ pub(in crate::commands::config) async fn apply_sandbox_mode(
     proposed_command: &str,
 ) -> Result<(), LpmError> {
     if !SANDBOX_MODE_VALUES.contains(&value) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "invalid sandbox mode '{value}'; must be one of: {}",
             SANDBOX_MODE_VALUES.join(" | ")
         )));
     }
     let requested = ResolvedSandboxMode::parse_for_security_floor(value)
-        .ok_or_else(|| LpmError::Registry(format!("invalid sandbox mode '{value}'")))?;
+        .ok_or_else(|| LpmError::Config(format!("invalid sandbox mode '{value}'")))?;
     update_config(config_path, |config| {
         validate_sandbox_table(config, config_path)?;
         crate::security_floor::reject_looser_sandbox_mode_write(config, requested)?;
@@ -114,7 +115,7 @@ pub(in crate::commands::config) async fn apply_sandbox_mode(
             .entry("sandbox".to_string())
             .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
         let sandbox_table = sandbox_section.as_table_mut().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "{}: `[sandbox]` is not a TOML table — refusing to clobber",
                 config_path.display(),
             ))
@@ -133,7 +134,7 @@ fn validate_sandbox_table(
         .get_value("sandbox")
         .is_some_and(|section| !section.is_table())
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{}: `[sandbox]` is not a TOML table — refusing to clobber",
             config_path.display(),
         )));

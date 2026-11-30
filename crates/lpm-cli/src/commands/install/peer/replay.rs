@@ -37,7 +37,9 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
             &config.peer_dependency_rules.allowed_versions,
             &config.peer_dependency_rules.allow_any,
         )
-        .map_err(|error| LpmError::Script(format!("invalid lpm.peerDependencyRules: {error}")))?,
+        .map_err(|error| {
+            LpmError::PackageJson(format!("invalid lpm.peerDependencyRules: {error}"))
+        })?,
         None => CompiledPeerRules::default(),
     };
     let by_instance: HashMap<_, _> = packages

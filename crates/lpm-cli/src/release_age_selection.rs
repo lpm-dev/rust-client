@@ -1,4 +1,4 @@
-use lpm_common::LpmError;
+use lpm_common::{LpmError, ResolutionErrorContext, ResolutionFailureKind};
 use lpm_registry::PackageMetadata;
 use lpm_resolver::{CanonicalKey, ReleaseTimeStatus, ResolverPolicy, TrustPolicyMode};
 use lpm_semver::{Version, VersionReq};
@@ -142,10 +142,10 @@ impl AllowedVersionLookup {
         if let Some(result) = resolve_direct_tag_or_exact(metadata, spec, policy) {
             return result;
         }
-        if let Some(versions) = self.versions.as_deref() {
-            return resolve_range_against_versions(metadata, spec, versions);
+        match self.versions.as_deref() {
+            Some(versions) => resolve_range_against_versions(metadata, spec, versions, policy),
+            None => resolve_range_with_policy(metadata, spec, policy),
         }
-        allowed_version_index(metadata, policy)?.resolve_spec(metadata, spec, policy)
     }
 }
 
@@ -159,7 +159,7 @@ impl AllowedVersionIndex {
         if let Some(result) = resolve_direct_tag_or_exact(metadata, spec, policy) {
             return result;
         }
-        resolve_range_against_versions(metadata, spec, &self.versions)
+        resolve_range_against_versions(metadata, spec, &self.versions, policy)
     }
 }
 
@@ -188,12 +188,14 @@ fn resolve_direct_tag_or_exact(
             {
                 Ok(version.clone())
             } else if !metadata.versions.contains_key(version) {
-                Err(LpmError::Script(format!(
+                Err(LpmError::Registry(format!(
                     "registry tag '{spec}' for '{}' points to missing version '{version}'",
                     metadata.name
                 )))
             } else {
-                Err(policy_blocked_error(&canonical, metadata, version, policy))
+                Err(policy_blocked_error(
+                    &canonical, metadata, spec, version, policy,
+                ))
             },
         );
     }
@@ -203,7 +205,9 @@ fn resolve_direct_tag_or_exact(
             if version_allowed_by_policy(&canonical, metadata, spec, policy) {
                 Ok(spec.to_string())
             } else {
-                Err(policy_blocked_error(&canonical, metadata, spec, policy))
+                Err(policy_blocked_error(
+                    &canonical, metadata, spec, spec, policy,
+                ))
             },
         );
     }
@@ -211,20 +215,44 @@ fn resolve_direct_tag_or_exact(
     None
 }
 
+fn resolve_range_with_policy(
+    metadata: &PackageMetadata,
+    spec: &str,
+    policy: &ResolverPolicy,
+) -> Result<String, LpmError> {
+    let canonical = CanonicalKey::from_dep_name(&metadata.name);
+    let allowed = AllowedVersions::collect(metadata, &canonical, policy)?;
+    resolve_range_against_versions(metadata, spec, &allowed.versions, policy)
+}
+
+/// The newest version in `allowed` that satisfies `spec`. When none does but
+/// a published version would, the policy blocked the request rather than no
+/// version matching it.
 fn resolve_range_against_versions(
     metadata: &PackageMetadata,
     spec: &str,
-    versions: &[Version],
+    allowed: &[Version],
+    policy: &ResolverPolicy,
 ) -> Result<String, LpmError> {
-    let req = VersionReq::parse(spec)
-        .map_err(|e| LpmError::Script(format!("could not parse version token '{spec}': {e}")))?;
-    if let Some(version) = versions.iter().rev().find(|version| req.matches(version)) {
+    let req = VersionReq::parse(spec).map_err(|e| {
+        LpmError::InvalidVersionRange(format!("could not parse version token '{spec}': {e}"))
+    })?;
+    if let Some(version) = allowed.iter().rev().find(|version| req.matches(version)) {
         return Ok(version.to_string());
+    }
+    if let Some(blocked) = newest_published_version(metadata, |version| req.matches(version)) {
+        return Err(policy_blocked_error(
+            &CanonicalKey::from_dep_name(&metadata.name),
+            metadata,
+            spec,
+            blocked,
+            policy,
+        ));
     }
 
     let mut available = parse_versions(metadata);
     available.sort();
-    Err(LpmError::Script(format!(
+    let reason = format!(
         "no version of '{}' satisfies '{}'. Available: {}",
         metadata.name,
         spec,
@@ -235,41 +263,98 @@ fn resolve_range_against_versions(
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ")
-    )))
+    );
+    Err(resolution_error(
+        metadata,
+        spec,
+        ResolutionFailureKind::NoMatchingVersion,
+        reason,
+        Some(&available),
+    ))
 }
 
+fn resolution_error(
+    metadata: &PackageMetadata,
+    requested: &str,
+    kind: ResolutionFailureKind,
+    reason: String,
+    sorted_available: Option<&[Version]>,
+) -> LpmError {
+    LpmError::Resolution(Box::new(ResolutionErrorContext {
+        package: metadata.name.clone(),
+        requested: requested.to_string(),
+        dependency: metadata.name.clone(),
+        required_by: None,
+        kind,
+        reason,
+        available_versions: sorted_available.map(<[Version]>::len),
+        newest_version: sorted_available
+            .and_then(<[Version]>::last)
+            .map(ToString::to_string),
+        derivation: None,
+    }))
+}
+
+/// The versions a release-age policy allows, oldest first, and the version
+/// a well-formed `latest` tag points to.
+struct AllowedVersions {
+    versions: Vec<Version>,
+    tagged_latest: Option<Version>,
+}
+
+impl AllowedVersions {
+    fn collect(
+        metadata: &PackageMetadata,
+        canonical: &CanonicalKey,
+        policy: &ResolverPolicy,
+    ) -> Result<Self, LpmError> {
+        let tagged_latest = if let Some(latest) = metadata.latest_version_tag() {
+            if !metadata.versions.contains_key(latest) {
+                return Err(LpmError::Registry(format!(
+                    "registry tag 'latest' for '{}' points to missing version '{latest}'",
+                    metadata.name
+                )));
+            }
+            Some(Version::parse(latest).map_err(|error| {
+                LpmError::Registry(format!(
+                    "registry tag 'latest' for '{}' contains invalid version '{latest}': {error}",
+                    metadata.name
+                ))
+            })?)
+        } else {
+            None
+        };
+
+        let mut versions = Vec::with_capacity(metadata.versions.len());
+        for version in metadata.versions.keys() {
+            let Ok(parsed) = Version::parse(version) else {
+                continue;
+            };
+            if version_allowed_by_policy(canonical, metadata, version, policy) {
+                versions.push(parsed);
+            }
+        }
+        versions.sort();
+        Ok(Self {
+            versions,
+            tagged_latest,
+        })
+    }
+}
+
+/// Every version the policy allows, and the newest of them a bare request
+/// may install, which never passes the `latest` tag. When the policy allows
+/// none, the error names the version a bare request would otherwise get,
+/// with `latest` as the request.
 pub(crate) fn allowed_version_index(
     metadata: &PackageMetadata,
     policy: &ResolverPolicy,
 ) -> Result<AllowedVersionIndex, LpmError> {
     let canonical = CanonicalKey::from_dep_name(&metadata.name);
-    let parsed_latest = if let Some(latest) = metadata.latest_version_tag() {
-        if !metadata.versions.contains_key(latest) {
-            return Err(LpmError::Script(format!(
-                "registry tag 'latest' for '{}' points to missing version '{latest}'",
-                metadata.name
-            )));
-        }
-        Some(Version::parse(latest).map_err(|error| {
-            LpmError::Script(format!(
-                "registry tag 'latest' for '{}' contains invalid version '{latest}': {error}",
-                metadata.name
-            ))
-        })?)
-    } else {
-        None
-    };
-
-    let mut versions = Vec::with_capacity(metadata.versions.len());
-    for version in metadata.versions.keys() {
-        let Ok(parsed) = Version::parse(version) else {
-            continue;
-        };
-        if version_allowed_by_policy(&canonical, metadata, version, policy) {
-            versions.push(parsed);
-        }
-    }
-    versions.sort();
+    let AllowedVersions {
+        versions,
+        tagged_latest,
+    } = AllowedVersions::collect(metadata, &canonical, policy)?;
 
     let latest = metadata
         .latest_version_tag()
@@ -280,7 +365,7 @@ pub(crate) fn allowed_version_index(
                 .iter()
                 .rev()
                 .find(|version| {
-                    parsed_latest
+                    tagged_latest
                         .as_ref()
                         .is_none_or(|latest| *version <= latest)
                 })
@@ -290,21 +375,37 @@ pub(crate) fn allowed_version_index(
         return Ok(AllowedVersionIndex { latest, versions });
     }
 
-    let candidate = metadata
+    let Some(candidate) = metadata
         .latest_version_tag()
-        .filter(|version| metadata.versions.contains_key(*version))
-        .and_then(|version| Version::parse(version).ok())
-        .or_else(|| parse_versions(metadata).into_iter().max());
-    let Some(candidate) = candidate else {
-        return Err(LpmError::Script(format!(
+        .or_else(|| newest_published_version(metadata, |_| true))
+    else {
+        return Err(LpmError::Registry(format!(
             "registry returned no parseable versions for '{}'",
             metadata.name
         )));
     };
-    let candidate = candidate.to_string();
     Err(policy_blocked_error(
-        &canonical, metadata, &candidate, policy,
+        &canonical, metadata, "latest", candidate, policy,
     ))
+}
+
+/// The newest published version `accepts` takes, spelled as the metadata
+/// keys it, so its publish time can be looked up.
+fn newest_published_version(
+    metadata: &PackageMetadata,
+    accepts: impl Fn(&Version) -> bool,
+) -> Option<&str> {
+    metadata
+        .versions
+        .keys()
+        .filter_map(|key| {
+            Version::parse(key)
+                .ok()
+                .filter(|version| accepts(version))
+                .map(|version| (version, key.as_str()))
+        })
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, key)| key)
 }
 
 pub(crate) async fn hydrate_release_times_if_needed(
@@ -419,23 +520,10 @@ pub(crate) fn resolve_version_spec_with_policy(
     spec: &str,
     policy: &ResolverPolicy,
 ) -> Result<String, LpmError> {
-    if let Some(version) = metadata.dist_tags.get(spec) {
-        let canonical = CanonicalKey::from_dep_name(&metadata.name);
-        return if version_allowed_by_policy(&canonical, metadata, version, policy) {
-            Ok(version.clone())
-        } else {
-            Err(policy_blocked_error(&canonical, metadata, version, policy))
-        };
+    if let Some(result) = resolve_direct_tag_or_exact(metadata, spec, policy) {
+        return result;
     }
-    if metadata.versions.contains_key(spec) {
-        let canonical = CanonicalKey::from_dep_name(&metadata.name);
-        return if version_allowed_by_policy(&canonical, metadata, spec, policy) {
-            Ok(spec.to_string())
-        } else {
-            Err(policy_blocked_error(&canonical, metadata, spec, policy))
-        };
-    }
-    allowed_version_index(metadata, policy)?.resolve_spec(metadata, spec, policy)
+    resolve_range_with_policy(metadata, spec, policy)
 }
 
 fn parse_versions(metadata: &PackageMetadata) -> Vec<Version> {
@@ -468,6 +556,7 @@ fn version_allowed_by_policy(
 fn policy_blocked_error(
     canonical: &CanonicalKey,
     metadata: &PackageMetadata,
+    requested: &str,
     version: &str,
     policy: &ResolverPolicy,
 ) -> LpmError {
@@ -497,7 +586,13 @@ fn policy_blocked_error(
             policy.minimum_release_age_secs()
         ),
     };
-    LpmError::Script(format!("{}@{version} is blocked: {detail}", metadata.name))
+    resolution_error(
+        metadata,
+        requested,
+        ResolutionFailureKind::PolicyBlocked,
+        format!("{}@{version} is blocked: {detail}", metadata.name),
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -615,6 +710,139 @@ mod tests {
         let lookup = AllowedVersionLookup::for_specs(&metadata, &policy, false).unwrap();
         assert_eq!(lookup.latest, "1.0.0");
         assert_eq!(lookup.versions().len(), 1);
+    }
+
+    fn old_and_fresh_metadata() -> PackageMetadata {
+        serde_json::from_value(serde_json::json!({
+            "name": "cooldown",
+            "dist-tags": { "latest": "2.0.0", "next": "9.9.9" },
+            "versions": {
+                "1.0.0": { "name": "cooldown", "version": "1.0.0" },
+                "2.0.0": { "name": "cooldown", "version": "2.0.0" }
+            },
+            "time": {
+                "1.0.0": "2025-01-01T00:00:00.000Z",
+                "2.0.0": "9999-01-01T00:00:00.000Z",
+                "9.9.9": "9999-01-01T00:00:00.000Z"
+            }
+        }))
+        .unwrap()
+    }
+
+    fn every_version_fresh_metadata() -> PackageMetadata {
+        serde_json::from_value(serde_json::json!({
+            "name": "all-fresh",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": {
+                "1.0.0": { "name": "all-fresh", "version": "1.0.0" },
+                "2.0.0": { "name": "all-fresh", "version": "2.0.0" }
+            },
+            "time": {
+                "1.0.0": "9999-01-01T00:00:00.000Z",
+                "2.0.0": "9999-01-01T00:00:00.000Z"
+            }
+        }))
+        .unwrap()
+    }
+
+    fn day_cooldown() -> ResolverPolicy {
+        ResolverPolicy::new(86_400, TrustPolicyMode::Off)
+    }
+
+    fn resolution_context(result: Result<String, LpmError>) -> ResolutionErrorContext {
+        match result {
+            Err(LpmError::Resolution(context)) => *context,
+            other => panic!("expected a resolution failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_range_only_cooldown_blocked_versions_satisfy_is_policy_blocked_for_the_requested_range() {
+        let metadata = old_and_fresh_metadata();
+        let policy = day_cooldown();
+        let lookup = AllowedVersionLookup::for_specs(&metadata, &policy, true).unwrap();
+
+        for context in [
+            resolution_context(resolve_version_spec_with_policy(&metadata, "^2", &policy)),
+            resolution_context(lookup.resolve_spec(&metadata, "^2", &policy)),
+        ] {
+            assert_eq!(context.kind, ResolutionFailureKind::PolicyBlocked);
+            assert_eq!(context.requested, "^2");
+            assert!(
+                context.reason.starts_with("cooldown@2.0.0 is blocked"),
+                "{}",
+                context.reason
+            );
+        }
+    }
+
+    #[test]
+    fn a_range_no_published_version_satisfies_stays_no_matching_version() {
+        let metadata = old_and_fresh_metadata();
+        let policy = day_cooldown();
+        let lookup = AllowedVersionLookup::for_specs(&metadata, &policy, true).unwrap();
+
+        for context in [
+            resolution_context(resolve_version_spec_with_policy(&metadata, "^9", &policy)),
+            resolution_context(lookup.resolve_spec(&metadata, "^9", &policy)),
+        ] {
+            assert_eq!(context.kind, ResolutionFailureKind::NoMatchingVersion);
+            assert_eq!(context.requested, "^9");
+            assert_eq!(context.available_versions, Some(2));
+        }
+    }
+
+    #[test]
+    fn a_range_with_every_version_blocked_names_the_newest_version_it_matches() {
+        let metadata = every_version_fresh_metadata();
+        let policy = day_cooldown();
+
+        let blocked =
+            resolution_context(resolve_version_spec_with_policy(&metadata, "^1", &policy));
+        assert_eq!(blocked.kind, ResolutionFailureKind::PolicyBlocked);
+        assert_eq!(blocked.requested, "^1");
+        assert!(
+            blocked.reason.starts_with("all-fresh@1.0.0 is blocked"),
+            "{}",
+            blocked.reason
+        );
+
+        let missing =
+            resolution_context(resolve_version_spec_with_policy(&metadata, "^9", &policy));
+        assert_eq!(missing.kind, ResolutionFailureKind::NoMatchingVersion);
+    }
+
+    #[test]
+    fn a_bare_request_with_every_version_blocked_reports_latest_as_requested() {
+        let metadata = every_version_fresh_metadata();
+
+        let context = resolution_context(latest_allowed_version_or_policy_error(
+            &metadata,
+            &day_cooldown(),
+        ));
+
+        assert_eq!(context.kind, ResolutionFailureKind::PolicyBlocked);
+        assert_eq!(context.requested, "latest");
+        assert!(
+            context.reason.starts_with("all-fresh@2.0.0 is blocked"),
+            "{}",
+            context.reason
+        );
+    }
+
+    #[test]
+    fn an_explicit_dist_tag_pointing_to_an_unpublished_version_is_a_registry_error() {
+        let error =
+            resolve_version_spec_with_policy(&old_and_fresh_metadata(), "next", &day_cooldown())
+                .unwrap_err();
+
+        assert_eq!(error.error_code(), "registry", "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("registry tag 'next' for 'cooldown' points to missing version '9.9.9'"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

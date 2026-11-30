@@ -9,7 +9,7 @@ pub(in crate::commands::config) async fn run_triage_wizard(
 ) -> Result<(), LpmError> {
     if let Some(v) = set {
         if !TRIAGE_ADVISOR_VALUES.contains(&v) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "invalid triage-advisor '{v}'; must be one of: {}",
                 TRIAGE_ADVISOR_VALUES.join(" | ")
             )));
@@ -21,7 +21,7 @@ pub(in crate::commands::config) async fn run_triage_wizard(
     }
 
     if !std::io::stdin().is_terminal() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "lpm config triage requires a TTY; use `--set none|claude-cli|codex|ollama` instead"
                 .to_string(),
         ));
@@ -114,8 +114,9 @@ pub(in crate::commands::config) async fn run_triage_wizard(
                 .interact()
                 .map_err(prompt_err)?;
                 if !save {
-                    println!("  Aborted. No config change.");
-                    return Ok(());
+                    return Err(LpmError::ConfirmationDeclined(
+                        "Aborted. No config change.".into(),
+                    ));
                 }
             }
             Err(lpm_triage_advisor::AdvisorFailure::IntegrationFailure(msg)) => {

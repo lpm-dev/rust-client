@@ -14,7 +14,7 @@ fn read_project_trusted_dependencies(
         return Ok(lpm_workspace::TrustedDependencies::default());
     }
     let pkg = lpm_workspace::read_package_json(&pkg_json_path)
-        .map_err(|e| LpmError::Registry(format!("failed to read package.json: {e}")))?;
+        .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
     Ok(pkg
         .lpm
         .map(|lpm| lpm.trusted_dependencies)
@@ -47,7 +47,7 @@ fn current_capability_request_hash(project_dir: &Path) -> Result<Option<String>,
     let user_bound = authorized_capability_user_bound();
     let capability_set =
         crate::capability::CapabilitySet::from_project(&project_dir.join("package.json"))
-            .map_err(|e| LpmError::Registry(format!("{e}")))?;
+            .map_err(|e| LpmError::PackageJson(format!("{e}")))?;
     Ok(if capability_set.loosens_beyond(&user_bound) {
         Some(capability_set.canonical_hash())
     } else {

@@ -184,7 +184,7 @@ pub(crate) fn config_mode(global: &GlobalConfig) -> Result<Option<NpmFirewallMod
         return Ok(None);
     };
     let table = section.as_table().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "`[{FIREWALL_CONFIG_SECTION}]` must be a TOML table"
         ))
     })?;
@@ -192,12 +192,12 @@ pub(crate) fn config_mode(global: &GlobalConfig) -> Result<Option<NpmFirewallMod
         return Ok(None);
     };
     let raw = value.as_str().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "`{FIREWALL_CONFIG_PATH}` must be a string: off | monitor | enforce"
         ))
     })?;
     NpmFirewallMode::parse(raw).map(Some).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "invalid `{FIREWALL_CONFIG_PATH}` value `{raw}`; must be one of: off | monitor | enforce (`report` is accepted as a legacy alias)"
         ))
     })
@@ -282,7 +282,7 @@ fn policy_request_over(
                 .map(|policies| parse_policy_table_over(policies, base, telemetry_floor))
                 .transpose()
         })
-        .map_err(LpmError::Registry)
+        .map_err(LpmError::Config)
 }
 
 /// What a command asks for: the groups `~/.lpm/config.toml` names, and for
@@ -672,12 +672,12 @@ pub(crate) fn env_mode() -> Result<Option<NpmFirewallMode>, LpmError> {
 fn parse_env_mode(key: &str) -> Result<Option<NpmFirewallMode>, LpmError> {
     match std::env::var(key) {
         Ok(raw) => NpmFirewallMode::parse(&raw).map(Some).ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "invalid `{key}` value `{raw}`; must be one of: off | monitor | enforce (`report` is accepted as a legacy alias)"
             ))
         }),
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(LpmError::Registry(format!(
+        Err(std::env::VarError::NotUnicode(_)) => Err(LpmError::Config(format!(
             "`{key}` must be valid UTF-8: off | monitor | enforce"
         ))),
     }

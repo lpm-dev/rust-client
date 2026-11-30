@@ -25,7 +25,7 @@
 //!
 //! Unknown values from any non-CLI surface return an error pointing at the
 //! offending surface so the install pipeline can surface them as
-//! `LpmError::Script` BEFORE any work begins. The CLI flag never reaches
+//! `LpmError::Config` BEFORE any work begins. The CLI flag never reaches
 //! this module as a free string — clap rejects bad values at parse time.
 //!
 //! Living here (not on `main.rs`) keeps the module callable from inside

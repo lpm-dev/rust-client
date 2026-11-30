@@ -192,7 +192,7 @@ pub async fn run(
             )
         )
     {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "focused config commands require --set <VALUE> with --json".into(),
         ));
     }
@@ -266,7 +266,7 @@ pub async fn run(
 
     match action {
         "get" => {
-            let key = key.ok_or_else(|| LpmError::Registry("missing key".into()))?;
+            let key = key.ok_or_else(|| LpmError::Config("missing key".into()))?;
             let config = read_config(&config_path)?;
             let value = config
                 .as_table()
@@ -294,17 +294,17 @@ pub async fn run(
             }
         }
         "set" => {
-            let key = key.ok_or_else(|| LpmError::Registry("missing key".into()))?;
-            let value = value.ok_or_else(|| LpmError::Registry("missing value".into()))?;
+            let key = key.ok_or_else(|| LpmError::Config("missing key".into()))?;
+            let value = value.ok_or_else(|| LpmError::Config("missing value".into()))?;
             match generic_set_target(key) {
                 GenericSetTarget::ReleaseAgeExcludeList => {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Config(format!(
                         "`lpm config set {key} {value}` cannot write an array setting. Use `lpm config release-age-exclude add {value}` instead"
                     )));
                 }
                 GenericSetTarget::SkillSetting => {
                     let enabled = parse_config_bool(value)
-                        .map_err(|message| LpmError::Registry(format!("`{key}` {message}")))?;
+                        .map_err(|message| LpmError::Config(format!("`{key}` {message}")))?;
                     let other = key == OTHER_PACKAGES_SETTING;
                     persist_skill_settings(
                         &config_path,
@@ -378,12 +378,12 @@ pub async fn run(
                     return Ok(());
                 }
                 GenericSetTarget::SkillsSection => {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Config(format!(
                         "`{key}` holds several settings; use `lpm config set {LPM_DEV_PACKAGES_SETTING} <true|false>`, `lpm config set {OTHER_PACKAGES_SETTING} <true|false>`, `lpm config set {SECURITY_PROVIDER_SETTING} <none|socket>`, or `lpm config skills`"
                     )));
                 }
                 GenericSetTarget::UnsupportedNested => {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Config(format!(
                         "`lpm config set` cannot write nested section `{key}` from one value. Edit `~/.lpm/config.toml` instead."
                     )));
                 }
@@ -398,7 +398,7 @@ pub async fn run(
                 match key {
                     SCRIPT_POLICY_KEY => {
                         let requested = crate::script_policy_config::ScriptPolicy::parse(value)
-                            .map_err(|e| LpmError::Registry(e.to_string()))?;
+                            .map_err(|e| LpmError::Config(e.to_string()))?;
                         crate::security_approval::authorize_persistent_script_policy(
                             requested,
                             json_output,
@@ -410,7 +410,7 @@ pub async fn run(
                             value,
                         )
                         .ok_or_else(|| {
-                            LpmError::Registry(format!(
+                            LpmError::Config(format!(
                                 "`{RELEASE_AGE_KEY}` must be a non-negative integer second count"
                             ))
                         })?;
@@ -431,11 +431,11 @@ pub async fn run(
                     }
                     SIGNATURES_KEY | FETCH_LPM_SECURITY_INSIGHTS_KEY => {
                         parse_config_bool(value)
-                            .map_err(|message| LpmError::Registry(format!("`{key}` {message}")))?;
+                            .map_err(|message| LpmError::Config(format!("`{key}` {message}")))?;
                     }
                     INSTALL_TIME_SOURCE_ANALYSIS_KEY => {
                         let requested = parse_config_bool(value)
-                            .map_err(|message| LpmError::Registry(format!("`{key}` {message}")))?;
+                            .map_err(|message| LpmError::Config(format!("`{key}` {message}")))?;
                         crate::security_approval::authorize_persistent_install_time_source_analysis(
                         requested,
                         json_output,
@@ -471,7 +471,7 @@ pub async fn run(
                                 | INSTALL_TIME_SOURCE_ANALYSIS_KEY
                         ) {
                             toml::Value::Boolean(parse_config_bool(value).map_err(|message| {
-                                LpmError::Registry(format!("`{key}` {message}"))
+                                LpmError::Config(format!("`{key}` {message}"))
                             })?)
                         } else if key == RELEASE_AGE_POLICY_KEY {
                             toml::Value::String(
@@ -503,7 +503,7 @@ pub async fn run(
                 ) {
                     serde_json::Value::Bool(
                         parse_config_bool(value)
-                            .map_err(|message| LpmError::Registry(format!("`{key}` {message}")))?,
+                            .map_err(|message| LpmError::Config(format!("`{key}` {message}")))?,
                     )
                 } else if key == RELEASE_AGE_POLICY_KEY {
                     serde_json::Value::String(
@@ -533,7 +533,7 @@ pub async fn run(
             announce_generic_set(key, value, json_value, json_output);
         }
         "delete" | "unset" => {
-            let key = key.ok_or_else(|| LpmError::Registry("missing key".into()))?;
+            let key = key.ok_or_else(|| LpmError::Config("missing key".into()))?;
             let (existed, floor_weakened) =
                 if matches!(key, AUTO_INSTALL_LPM_SKILLS_KEY | LPM_DEV_PACKAGES_SETTING) {
                     update_config(&config_path, |config| {
@@ -650,7 +650,7 @@ pub async fn run(
             }
         }
         _ => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "unknown config action: {action}. \
                  Use: get, set, delete (alias: unset), list (alias: ls), \
                  scripts, triage, sandbox, sigstore, signatures, trust-policy, typosquat, firewall, integrity, release-age, release-age-policy, release-age-exclude, source-analysis, skills, lpm-skills, npm-skills, lpm-dev, lpm-insights"
@@ -713,7 +713,7 @@ fn validate_action_arguments(
     };
     if invalid {
         let action = action.unwrap_or("guided editor");
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "invalid arguments for `lpm config {action}`; run `lpm config --help` for the supported command shape"
         )));
     }
@@ -728,17 +728,17 @@ async fn run_guided_config_menu(
     json_output: bool,
 ) -> Result<(), LpmError> {
     if key.is_some() || value.is_some() || set.is_some() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "lpm config needs a setting before --set; use `lpm config scripts --set triage` or run `lpm config` interactively".into(),
         ));
     }
     if json_output {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "lpm config requires an interactive terminal; use `lpm config list --json` for machine-readable config".into(),
         ));
     }
     if !std::io::stdin().is_terminal() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "lpm config requires an interactive terminal; use `lpm config list` or `lpm config <setting> --set <value>` instead".into(),
         ));
     }
@@ -818,27 +818,34 @@ async fn run_guided_config_menu(
             .interact()
             .map_err(prompt_err)?;
 
-        match choice {
+        let outcome = match choice {
             "scripts" => {
-                run_scripts_wizard(config_path, None, false).await?;
-                maybe_offer_triage_advisor(config_path).await?;
+                async {
+                    run_scripts_wizard(config_path, None, false).await?;
+                    maybe_offer_triage_advisor(config_path).await
+                }
+                .await
             }
-            "triage" => run_triage_wizard(config_path, None, false).await?,
-            "sandbox" => run_sandbox_wizard(config_path, None, false).await?,
-            "sigstore" => run_sigstore_wizard(config_path, None, false).await?,
-            "signatures" => run_signatures_wizard(config_path, None, false).await?,
-            "trust-policy" => run_trust_policy_wizard(config_path, None, false).await?,
-            "typosquat" => run_typosquat_wizard(config_path, None, false).await?,
-            "firewall" => run_firewall_wizard(config_path, None, false).await?,
-            "integrity" => run_integrity_wizard(config_path, None, false).await?,
-            "release-age-configuration" => {
-                run_release_age_configuration_wizard(config_path).await?
-            }
-            "source-analysis" => run_source_analysis_wizard(config_path, None, false).await?,
-            "skills" => run_skills_wizard(config_path, None, false).await?,
-            "lpm-insights" => run_lpm_insights_wizard(config_path, None, false).await?,
+            "triage" => run_triage_wizard(config_path, None, false).await,
+            "sandbox" => run_sandbox_wizard(config_path, None, false).await,
+            "sigstore" => run_sigstore_wizard(config_path, None, false).await,
+            "signatures" => run_signatures_wizard(config_path, None, false).await,
+            "trust-policy" => run_trust_policy_wizard(config_path, None, false).await,
+            "typosquat" => run_typosquat_wizard(config_path, None, false).await,
+            "firewall" => run_firewall_wizard(config_path, None, false).await,
+            "integrity" => run_integrity_wizard(config_path, None, false).await,
+            "release-age-configuration" => run_release_age_configuration_wizard(config_path).await,
+            "source-analysis" => run_source_analysis_wizard(config_path, None, false).await,
+            "skills" => run_skills_wizard(config_path, None, false).await,
+            "lpm-insights" => run_lpm_insights_wizard(config_path, None, false).await,
             "done" => return Ok(()),
             _ => unreachable!("guided config select returned unexpected setting"),
+        };
+        match outcome {
+            Ok(()) => {}
+            // A "no" to one setting's confirmation returns to the menu.
+            Err(LpmError::ConfirmationDeclined(message)) => println!("  {message}"),
+            Err(error) => return Err(error),
         }
     }
 }

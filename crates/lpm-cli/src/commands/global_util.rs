@@ -451,7 +451,12 @@ mod tests {
     fn pick_version_dist_tag_resolves() {
         let mut dist_tags = HashMap::new();
         dist_tags.insert("latest".to_string(), "9.24.0".to_string());
-        let metadata = package_metadata("x", dist_tags, HashMap::new());
+        let mut versions = HashMap::new();
+        versions.insert(
+            "9.24.0".to_string(),
+            lpm_registry::VersionMetadata::default(),
+        );
+        let metadata = package_metadata("x", dist_tags, versions);
 
         let version = pick_version(
             &metadata,

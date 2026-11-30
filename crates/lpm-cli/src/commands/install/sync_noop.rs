@@ -63,7 +63,7 @@ pub(crate) fn is_up_to_date(
         &global,
         false,
     )
-    .map_err(LpmError::Registry)?;
+    .map_err(LpmError::Config)?;
     let integrity = crate::commands::config::resolve_object_integrity_policy(&global)?;
     let store_version = lpm_store::StoreVersion::from_env();
     let hash_context = crate::install_state::InstallHashContext {
@@ -1118,7 +1118,7 @@ pub(crate) fn try_workspace_up_to_date(
         &global,
         true,
     )
-    .map_err(LpmError::Registry)?;
+    .map_err(LpmError::Config)?;
     let integrity = crate::commands::config::resolve_object_integrity_policy(&global)?;
     let store_version = lpm_store::StoreVersion::from_env();
     let platform = current_platform_key();

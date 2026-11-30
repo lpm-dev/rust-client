@@ -364,7 +364,7 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
 
     let requested_capabilities =
         crate::capability::CapabilitySet::from_project(&policy_project_dir.join("package.json"))
-            .map_err(|e| LpmError::Registry(format!("{e}")))?;
+            .map_err(|e| LpmError::PackageJson(format!("{e}")))?;
     let user_bound = crate::security_approval::authorized_capability_user_bound();
 
     let script_policy_cfg =

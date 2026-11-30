@@ -404,16 +404,28 @@ async fn dlx_rejects_registry_integrity_that_differs_from_the_project_lock() {
         support::VALID_TEST_INTEGRITY,
     );
     let output = lpm_with_registry(&project, &mock.url())
-        .args(["dlx", "dlx-identity-tool"])
+        .args(["--json", "dlx", "dlx-identity-tool"])
         .output()
         .unwrap();
-    assert!(
-        !output.status.success(),
-        "a different registry artifact ran: {}",
-        String::from_utf8_lossy(&output.stdout)
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a different registry artifact ran: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains("version:"));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("integrity"));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON error envelope");
+    assert_eq!(envelope["error_code"], "exec", "{envelope}");
+    let expected = "dlx installation of 'dlx-identity-tool' differs from the project lockfile \
+                    version, source, or integrity";
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains(expected)),
+        "{envelope}"
+    );
 }
 
 #[tokio::test]

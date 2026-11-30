@@ -132,7 +132,7 @@ pub(super) fn prepare_install_setup_context(
     }
 
     let pkg = lpm_workspace::read_package_json(&pkg_json_path)
-        .map_err(|e| LpmError::Registry(format!("failed to read package.json: {e}")))?;
+        .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
 
     let crate::npm_firewall_config::RuntimeFirewall {
         mode: npm_firewall_mode,
@@ -204,7 +204,7 @@ pub(super) fn prepare_install_setup_context(
             input.project_dir,
         )
         .map_err(|e| {
-            LpmError::Script(format!(
+            LpmError::Config(format!(
                 "{e} \
              Update the offending surface or override with \
              `--linker=<isolated|hoisted>`."

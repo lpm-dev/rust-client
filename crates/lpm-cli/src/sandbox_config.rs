@@ -54,7 +54,7 @@ use std::path::Path;
 ///
 /// Missing files / missing keys fall through to defaults.
 ///
-/// Returns `Err(LpmError::Registry)` only if a file exists but is
+/// Returns `Err(LpmError::Config)` only if a file exists but is
 /// malformed (invalid TOML, non-bool `allow-degraded` value,
 /// unknown `mode` string). The error names the offending file
 /// path so the user sees which side needs editing.
@@ -477,16 +477,16 @@ fn read_sandbox_keys_from_file(path: &Path) -> Result<RawSandboxKeys, LpmError> 
         Err(lpm_common::BoundedReadError::NotFound { .. }) => {
             return Ok(RawSandboxKeys::default());
         }
-        Err(error) => return Err(LpmError::Registry(error.to_string())),
+        Err(error) => return Err(LpmError::Config(error.to_string())),
     };
 
     let parsed: toml::Value = toml::from_str(&raw)
-        .map_err(|e| LpmError::Registry(format!("failed to parse {}: {e}", path.display())))?;
+        .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
 
     let table = match parsed {
         toml::Value::Table(t) => t,
         _ => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "{} must be a TOML table at the top level",
                 path.display()
             )));
@@ -520,7 +520,7 @@ fn read_sandbox_keys_from_table(
     // top-level config keys (e.g. `save-prefix`, `script-policy`).
     if let Some(sandbox_section) = table.get("sandbox") {
         let sb_table = sandbox_section.as_table().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "{}: `[sandbox]` must be a TOML table, got {sandbox_section}",
                 source,
             ))
@@ -528,7 +528,7 @@ fn read_sandbox_keys_from_table(
 
         if let Some(value) = sb_table.get("allow-degraded") {
             keys.allow_degraded = Some(coerce_bool(value).ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Config(format!(
                     "{}: `[sandbox] allow-degraded` must be a boolean (`true`, `false`) or one \
                      of the string aliases (\"true\", \"false\", \"1\", \"0\", \"yes\", \"no\"), \
                      got {value}",
@@ -543,13 +543,13 @@ fn read_sandbox_keys_from_table(
         // know why strict mode wasn't engaging.
         if let Some(value) = sb_table.get("mode") {
             let raw = value.as_str().ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Config(format!(
                     "{}: `[sandbox] mode` must be a string, got {value}",
                     source,
                 ))
             })?;
             let parsed = SandboxModeKey::parse(raw).ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Config(format!(
                     "{}: `[sandbox] mode` must be one of \"default\", \"strict\", \"none\", \
                      got {raw:?}",
                     source,
@@ -937,11 +937,11 @@ allow-degraded = "maybe"
 "#,
         ));
         match read_project_only(&env) {
-            Err(LpmError::Registry(msg)) => {
+            Err(LpmError::Config(msg)) => {
                 assert!(msg.contains("allow-degraded"));
                 assert!(msg.contains("boolean"));
             }
-            other => panic!("expected Registry error, got {other:?}"),
+            other => panic!("expected Config error, got {other:?}"),
         }
     }
 
@@ -949,11 +949,11 @@ allow-degraded = "maybe"
     fn lpm_toml_non_table_sandbox_errors() {
         let env = fixture(Some(r#"sandbox = "not-a-table""#));
         match read_project_only(&env) {
-            Err(LpmError::Registry(msg)) => {
+            Err(LpmError::Config(msg)) => {
                 assert!(msg.contains("`[sandbox]`"));
                 assert!(msg.contains("table"));
             }
-            other => panic!("expected Registry error, got {other:?}"),
+            other => panic!("expected Config error, got {other:?}"),
         }
     }
 
@@ -961,11 +961,11 @@ allow-degraded = "maybe"
     fn lpm_toml_malformed_toml_errors_with_filepath() {
         let env = fixture(Some(r#"[sandbox INVALID"#));
         match read_project_only(&env) {
-            Err(LpmError::Registry(msg)) => {
+            Err(LpmError::Config(msg)) => {
                 assert!(msg.contains("parse"));
                 assert!(msg.contains("lpm.toml"), "must name the source file: {msg}");
             }
-            other => panic!("expected Registry error, got {other:?}"),
+            other => panic!("expected Config error, got {other:?}"),
         }
     }
 

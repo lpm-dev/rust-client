@@ -538,10 +538,10 @@ impl TyposquatPolicy {
         ) {
             Ok(raw) => raw,
             Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(Self::default()),
-            Err(error) => return Err(LpmError::Registry(error.to_string())),
+            Err(error) => return Err(LpmError::Config(error.to_string())),
         };
         let parsed: toml::Value = toml::from_str(&raw)
-            .map_err(|e| LpmError::Registry(format!("failed to parse {}: {e}", path.display())))?;
+            .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
         let mut policy = Self::default();
 
         let mut section = &parsed;
@@ -550,7 +550,7 @@ impl TyposquatPolicy {
                 return Ok(policy);
             };
             if !value.is_table() {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Config(format!(
                     "{}: `policy.typosquat` sections must be TOML tables",
                     path.display()
                 )));
@@ -562,7 +562,7 @@ impl TyposquatPolicy {
             return Ok(policy);
         };
         let Some(entries) = allow.as_array() else {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "{}: `policy.typosquat.allow` must be an array of tables",
                 path.display()
             )));
@@ -573,13 +573,13 @@ impl TyposquatPolicy {
                 .get("package")
                 .and_then(toml::Value::as_str)
                 .ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::Config(format!(
                         "{}: each `policy.typosquat.allow` entry needs `package`",
                         path.display()
                     ))
                 })?;
             if validate_package_name(package).is_err() || package.chars().any(char::is_whitespace) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Config(format!(
                     "{}: `policy.typosquat.allow.package` must be a nonempty package name",
                     path.display()
                 )));
@@ -590,13 +590,13 @@ impl TyposquatPolicy {
                 .unwrap_or_default()
                 .trim();
             if reason.is_empty() {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Config(format!(
                     "{}: `policy.typosquat.allow` entry for `{package}` needs a non-empty `reason`",
                     path.display()
                 )));
             }
             if entry.get("similar-to").is_some() && entry.get("similar_to").is_some() {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Config(format!(
                     "{}: use only one of `similar-to` or `similar_to` in `policy.typosquat.allow`",
                     path.display()
                 )));
@@ -606,7 +606,7 @@ impl TyposquatPolicy {
                 .or_else(|| entry.get("similar_to"))
                 .map(|value| {
                     value.as_str().map(str::to_string).ok_or_else(|| {
-                        LpmError::Registry(format!(
+                        LpmError::Config(format!(
                             "{}: `policy.typosquat.allow.similar-to` must be a string when present",
                             path.display()
                         ))
@@ -647,17 +647,17 @@ fn append_allow_entry(
     ) {
         Ok(raw) => raw,
         Err(lpm_common::BoundedReadError::NotFound { .. }) => String::new(),
-        Err(error) => return Err(LpmError::Registry(error.to_string())),
+        Err(error) => return Err(LpmError::Config(error.to_string())),
     };
     let mut doc = raw
         .parse::<DocumentMut>()
-        .map_err(|e| LpmError::Registry(format!("failed to parse {}: {e}", path.display())))?;
+        .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
 
     ensure_allow_array(&mut doc)?;
     let allow = doc["policy"]["typosquat"]["allow"]
         .as_array_of_tables_mut()
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "{}: `policy.typosquat.allow` must be an array of tables",
                 path.display()
             ))
@@ -695,7 +695,7 @@ fn ensure_allow_array(doc: &mut DocumentMut) -> Result<(), LpmError> {
     ensure_table(doc, "policy")?;
     {
         let policy = doc["policy"].as_table_mut().ok_or_else(|| {
-            LpmError::Registry("lpm.toml: `policy` must be a TOML table".to_string())
+            LpmError::Config("lpm.toml: `policy` must be a TOML table".to_string())
         })?;
         if policy.get("typosquat").is_none() {
             policy.insert("typosquat", Item::Table(Table::new()));
@@ -703,7 +703,7 @@ fn ensure_allow_array(doc: &mut DocumentMut) -> Result<(), LpmError> {
     }
     {
         let typosquat = doc["policy"]["typosquat"].as_table_mut().ok_or_else(|| {
-            LpmError::Registry("lpm.toml: `policy.typosquat` must be a TOML table".to_string())
+            LpmError::Config("lpm.toml: `policy.typosquat` must be a TOML table".to_string())
         })?;
         if typosquat.get("allow").is_none() {
             typosquat.insert("allow", Item::ArrayOfTables(ArrayOfTables::new()));
@@ -720,7 +720,7 @@ fn ensure_table(doc: &mut DocumentMut, key: &str) -> Result<(), LpmError> {
     if doc[key].is_table() {
         Ok(())
     } else {
-        Err(LpmError::Registry(format!(
+        Err(LpmError::Config(format!(
             "lpm.toml: `{key}` must be a TOML table"
         )))
     }

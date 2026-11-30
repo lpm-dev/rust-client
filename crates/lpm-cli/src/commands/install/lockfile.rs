@@ -76,7 +76,7 @@ pub(super) fn select_lockfile_install_plan(
             && lockfile.metadata.lockfile_version
                 < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Lockfile(format!(
                 "Frozen lockfile mismatch\n  lockfile    v{}\n  required    v{}\n  hint        this lockfile has no exact package-instance graph; run `lpm install` locally and commit the upgraded lpm.lock",
                 lockfile.metadata.lockfile_version,
                 lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
@@ -96,20 +96,20 @@ pub(super) fn select_lockfile_install_plan(
             },
         )
         .ok_or_else(|| {
-            LpmError::Registry(
+            LpmError::Lockfile(
                 "Frozen lockfile mismatch\n  lockfile    lpm.lock\n  hint        lockfile cannot satisfy the current manifest; run `lpm install` locally and commit lpm.lock, or pass --no-frozen-lockfile"
                     .into(),
             )
         })?;
         if lockfile_needs_peer_state_repair(&candidate.lockfile, input.auto_install_peers) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Lockfile(format!(
                 "Frozen lockfile mismatch\n  lockfile    v{}\n  required    v{}\n  hint        run `lpm install` locally and commit the upgraded lpm.lock",
                 candidate.lockfile.metadata.lockfile_version,
                 lpm_lockfile::LOCKFILE_VERSION,
             )));
         }
         if lockfile_needs_dependency_engine_repair(&candidate.lockfile) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Lockfile(format!(
                 "Frozen lockfile mismatch\n  lockfile    v{}\n  required    v{}\n  hint        run `lpm install` locally and commit the upgraded lpm.lock",
                 candidate.lockfile.metadata.lockfile_version,
                 lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES,
@@ -578,7 +578,7 @@ fn rewrite_fast_path_lockfile_if_needed(
     if !reasons.requires_write() {
         if obsolete_binary_lockfile {
             lpm_lockfile::remove_obsolete_binary_lockfile(lockfile_path)
-                .map_err(|error| LpmError::Registry(error.to_string()))?;
+                .map_err(|error| LpmError::Lockfile(error.to_string()))?;
             emit_obsolete_binary_lockfile_notice(json_output);
         }
         return Ok((lockfile, None));
@@ -587,7 +587,7 @@ fn rewrite_fast_path_lockfile_if_needed(
     if workspace_lockfile::active() {
         let root_resolutions = lockfile.root_resolutions.clone();
         lockfile = workspace_lockfile::read_full_shared(lockfile_path).map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Lockfile(format!(
                 "failed to materialize workspace lockfile projection for writeback: {error}"
             ))
         })?;
@@ -673,7 +673,7 @@ fn refreshed_tarball_urls(
         urls_other_than_locked(rows.iter().copied(), served)
     })
     .map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Lockfile(format!(
             "failed to read workspace lockfile packages for writeback: {error}"
         ))
     })
@@ -805,7 +805,7 @@ fn write_lockfile_and_measure(
     }
     lockfile
         .write_all(lockfile_path)
-        .map_err(|e| LpmError::Registry(format!("failed to {verb} lockfile: {e}")))?;
+        .map_err(|e| LpmError::Lockfile(format!("failed to {verb} lockfile: {e}")))?;
     Ok(lockfile_write_start.elapsed().as_millis())
 }
 
@@ -1208,21 +1208,21 @@ pub(super) async fn run_offline_install_phase(
     } = input;
 
     if override_drift.changed() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Lockfile(format!(
             "--offline: {}. Run `lpm install` online to re-resolve, then retry --offline.",
             override_drift.offline_detail(override_set)
         )));
     }
 
     let offline_lockfile = workspace_lockfile::read_full_shared(lockfile_path).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Lockfile(format!(
             "--offline could not load the lockfile: {error}. Run `lpm install` online to repair it, then retry --offline."
         ))
     })?;
     if offline_lockfile.metadata.lockfile_version
         < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Lockfile(format!(
             "--offline cannot safely replay lockfile v{} because it has no exact package-instance graph. Run `lpm install` online once to upgrade to v{}, then retry --offline.",
             offline_lockfile.metadata.lockfile_version,
             lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
@@ -1242,7 +1242,7 @@ pub(super) async fn run_offline_install_phase(
         accept_unsafe_sources: true,
     })
     .ok_or_else(|| {
-        LpmError::Registry(
+        LpmError::Lockfile(
             "--offline could not load the lockfile. Possible causes: (1) lpm.lock is \
                      missing — run `lpm install` online first; (2) lpm.lock is corrupted — \
                      delete it and re-run online; (3) a root dependency in package.json is \
@@ -1253,7 +1253,7 @@ pub(super) async fn run_offline_install_phase(
     })?;
 
     if lockfile_needs_peer_state_repair(&fast.lockfile, auto_install_peers) {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Lockfile(
             "--offline cannot use a pre-R2.5 lockfile under \
              `lpm.autoInstallPeers = true`: the lockfile may be missing \
              ambient-peer-install state. Run \
@@ -1265,7 +1265,7 @@ pub(super) async fn run_offline_install_phase(
         ));
     }
     if lockfile_needs_dependency_engine_repair(&fast.lockfile) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Lockfile(format!(
             "--offline cannot use lockfile v{} because it predates dependency engine metadata. Run `lpm install` online once to upgrade to v{}, then retry --offline.",
             fast.lockfile.metadata.lockfile_version,
             lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES,
@@ -1284,13 +1284,13 @@ pub(super) async fn run_offline_install_phase(
             .workspace_root_peer_providers_fingerprint
             .as_deref();
         if current_root_providers != locked_root_providers {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Lockfile(
                 "--offline: workspace root peer-provider state differs from this importer's lockfile. Run `lpm install --recursive` online to reconcile the workspace, then retry --offline."
                     .to_string(),
             ));
         }
         if locked_importer != current_importer_snapshot {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Lockfile(
                 "--offline: package.json differs from this importer's lockfile. Run `lpm install` online to reconcile the manifest, then retry --offline."
                     .to_string(),
             ));
@@ -1611,7 +1611,7 @@ pub(super) fn prepare_override_resolution_state<'a>(
         overrides_map.as_ref(),
         resolutions_map.as_ref(),
     )
-    .map_err(|error| LpmError::Script(format!("invalid override in package.json: {error}")))?;
+    .map_err(|error| LpmError::PackageJson(format!("invalid override in package.json: {error}")))?;
 
     Ok(OverrideResolutionState {
         lpm_overrides: lpm_overrides_map.into_owned(),
@@ -1677,7 +1677,7 @@ pub(super) fn resolve_catalog_protocol_in_override_map<'a>(
 
         let target_name =
             lpm_resolver::override_selector_target_name(raw_key).map_err(|error| {
-                LpmError::Script(format!("invalid override in package.json: {error}"))
+                LpmError::PackageJson(format!("invalid override in package.json: {error}"))
             })?;
         let mut catalog_dep = HashMap::with_capacity(1);
         catalog_dep.insert(target_name.clone(), raw_target.clone());

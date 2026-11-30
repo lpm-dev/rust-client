@@ -8,11 +8,11 @@ pub(in crate::commands::config) async fn run_source_analysis_wizard(
 ) -> Result<(), LpmError> {
     let enabled = if let Some(value) = set {
         parse_config_bool(value).map_err(|message| {
-            LpmError::Registry(format!("`{INSTALL_TIME_SOURCE_ANALYSIS_KEY}` {message}"))
+            LpmError::Config(format!("`{INSTALL_TIME_SOURCE_ANALYSIS_KEY}` {message}"))
         })?
     } else {
         if !std::io::stdin().is_terminal() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Config(
                 "lpm config source-analysis requires a TTY; use `--set true|false` instead"
                     .to_string(),
             ));
@@ -35,7 +35,7 @@ pub(in crate::commands::config) async fn run_source_analysis_wizard(
             .interact()
             .map_err(prompt_err)?;
         parse_config_bool(selected).map_err(|message| {
-            LpmError::Registry(format!("`{INSTALL_TIME_SOURCE_ANALYSIS_KEY}` {message}"))
+            LpmError::Config(format!("`{INSTALL_TIME_SOURCE_ANALYSIS_KEY}` {message}"))
         })?
     };
 

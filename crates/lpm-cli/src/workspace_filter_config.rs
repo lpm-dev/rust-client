@@ -37,7 +37,7 @@ fn read_project_changed_files_ignore_patterns_from_file(
     };
 
     let workspace_table = workspace.as_table().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "{}: `workspace` must be a TOML table when present",
             path.display()
         ))
@@ -60,7 +60,7 @@ fn read_project_test_patterns_from_file(path: &Path) -> Result<Option<Vec<String
     };
 
     let workspace_table = workspace.as_table().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "{}: `workspace` must be a TOML table when present",
             path.display()
         ))
@@ -78,14 +78,14 @@ fn read_toml_table(path: &Path) -> Result<Option<toml::map::Map<String, toml::Va
     {
         Ok(raw) => raw,
         Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
-        Err(error) => return Err(LpmError::Registry(error.to_string())),
+        Err(error) => return Err(LpmError::Config(error.to_string())),
     };
     let parsed: toml::Value = toml::from_str(&raw)
-        .map_err(|e| LpmError::Registry(format!("failed to parse {}: {e}", path.display())))?;
+        .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
 
     match parsed {
         toml::Value::Table(table) => Ok(Some(table)),
-        _ => Err(LpmError::Registry(format!(
+        _ => Err(LpmError::Config(format!(
             "{} must be a TOML table at the top level",
             path.display()
         ))),
@@ -103,14 +103,14 @@ fn parse_changed_files_ignore_patterns(
             .iter()
             .map(|value| {
                 value.as_str().map(str::to_string).ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::Config(format!(
                         "{}: `{key}` entries must be strings, got {value}",
                         path.display()
                     ))
                 })
             })
             .collect(),
-        _ => Err(LpmError::Registry(format!(
+        _ => Err(LpmError::Config(format!(
             "{}: `{key}` must be a string or an array of strings, got {value}",
             path.display()
         ))),

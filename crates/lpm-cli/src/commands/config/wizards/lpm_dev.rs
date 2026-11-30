@@ -23,13 +23,13 @@ pub(in crate::commands::config) async fn run_lpm_dev_wizard(
     json_output: bool,
 ) -> Result<(), LpmError> {
     if set.is_some() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "lpm config lpm-dev is a combined interactive editor; use `lpm config lpm-skills --set true|false` or `lpm config lpm-insights --set true|false` for scripts"
                 .to_string(),
         ));
     }
     if json_output || !std::io::stdin().is_terminal() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "lpm config lpm-dev requires a TTY; use the focused `lpm-skills` or `lpm-insights` setters instead"
                 .to_string(),
         ));
@@ -50,11 +50,11 @@ pub(in crate::commands::config) async fn run_lpm_insights_wizard(
 ) -> Result<(), LpmError> {
     let enabled = if let Some(value) = set {
         parse_config_bool(value).map_err(|message| {
-            LpmError::Registry(format!("`{FETCH_LPM_SECURITY_INSIGHTS_KEY}` {message}"))
+            LpmError::Config(format!("`{FETCH_LPM_SECURITY_INSIGHTS_KEY}` {message}"))
         })?
     } else {
         if !std::io::stdin().is_terminal() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Config(
                 "lpm config lpm-insights requires a TTY; use `--set true|false` instead"
                     .to_string(),
             ));
@@ -79,7 +79,7 @@ pub(in crate::commands::config) async fn run_lpm_insights_wizard(
         .interact()
         .map_err(prompt_err)?;
         parse_config_bool(selected).map_err(|message| {
-            LpmError::Registry(format!("`{FETCH_LPM_SECURITY_INSIGHTS_KEY}` {message}"))
+            LpmError::Config(format!("`{FETCH_LPM_SECURITY_INSIGHTS_KEY}` {message}"))
         })?
     };
 

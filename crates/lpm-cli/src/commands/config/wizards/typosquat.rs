@@ -53,7 +53,7 @@ pub(in crate::commands::config) async fn run_typosquat_wizard(
         parse_typosquat_guard_selection(value)?
     } else {
         if !std::io::stdin().is_terminal() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Config(
                 "lpm config typosquat requires a TTY; use `--set default|on|off` instead"
                     .to_string(),
             ));
@@ -100,8 +100,9 @@ pub(in crate::commands::config) async fn run_typosquat_wizard(
         .interact()
         .map_err(prompt_err)?;
         if !confirmed {
-            println!("  Aborted. No config change.");
-            return Ok(());
+            return Err(LpmError::ConfirmationDeclined(
+                "Aborted. No config change.".into(),
+            ));
         }
     }
 
@@ -132,7 +133,7 @@ pub(in crate::commands::config) fn parse_typosquat_guard_selection(
     input: &str,
 ) -> Result<TyposquatGuardSelection, LpmError> {
     TyposquatGuardSelection::parse(input).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "invalid typosquat-guard '{input}'; must be one of: {}",
             TYPOSQUAT_GUARD_VALUES.join(" | ")
         ))

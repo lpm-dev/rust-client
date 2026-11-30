@@ -7,7 +7,7 @@ pub(in crate::commands::config) async fn run_scripts_wizard(
 ) -> Result<(), LpmError> {
     if let Some(v) = set {
         if !SCRIPT_POLICY_VALUES.contains(&v) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "invalid script-policy '{v}'; must be one of: {}",
                 SCRIPT_POLICY_VALUES.join(" | ")
             )));
@@ -21,7 +21,7 @@ pub(in crate::commands::config) async fn run_scripts_wizard(
     }
 
     if !std::io::stdin().is_terminal() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "lpm config scripts requires a TTY; use `--set deny|triage|allow` instead".to_string(),
         ));
     }
@@ -68,7 +68,7 @@ pub(in crate::commands::config) async fn persist_script_policy(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let requested = crate::script_policy_config::ScriptPolicy::parse(value)
-        .map_err(|e| LpmError::Registry(e.to_string()))?;
+        .map_err(|e| LpmError::Config(e.to_string()))?;
     update_config(config_path, |config| {
         crate::security_floor::reject_looser_script_policy_write(config, requested)?;
         crate::security_approval::authorize_persistent_script_policy(

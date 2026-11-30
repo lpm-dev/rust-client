@@ -231,7 +231,7 @@ pub(super) fn validate_store_graph_compatibility(
             instance_id,
         ) && existing != instance_id
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "legacy store v1 cannot safely link multiple dependency contexts for {}@{}; unset LPM_STORE_VERSION or set LPM_STORE_VERSION=v2",
                 package.name, package.version
             )));
@@ -824,7 +824,7 @@ pub(super) async fn run_link_and_finish(
     // and leave approve-scripts with nothing actionable.
     let offline_requested_capabilities =
         crate::capability::CapabilitySet::from_project(&project_dir.join("package.json"))
-            .map_err(|e| LpmError::Registry(format!("{e}")))?;
+            .map_err(|e| LpmError::PackageJson(format!("{e}")))?;
     let offline_user_bound = crate::security_approval::authorized_capability_user_bound();
     let all_trusted_for_auto_build =
         crate::commands::rebuild::all_scripted_packages_trusted_in_context(

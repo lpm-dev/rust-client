@@ -10,11 +10,11 @@ pub(in crate::commands::config) async fn run_lpm_skills_wizard(
 ) -> Result<(), LpmError> {
     let enabled = if let Some(value) = set {
         parse_config_bool(value).map_err(|message| {
-            LpmError::Registry(format!("`{LPM_DEV_PACKAGES_SETTING}` {message}"))
+            LpmError::Config(format!("`{LPM_DEV_PACKAGES_SETTING}` {message}"))
         })?
     } else {
         if !std::io::stdin().is_terminal() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Config(
                 "lpm config lpm-skills requires a TTY; use `--set true|false` instead".to_string(),
             ));
         }
@@ -39,7 +39,7 @@ pub(in crate::commands::config) async fn run_lpm_skills_wizard(
         .interact()
         .map_err(prompt_err)?;
         parse_config_bool(new_value).map_err(|message| {
-            LpmError::Registry(format!("`{LPM_DEV_PACKAGES_SETTING}` {message}"))
+            LpmError::Config(format!("`{LPM_DEV_PACKAGES_SETTING}` {message}"))
         })?
     };
 

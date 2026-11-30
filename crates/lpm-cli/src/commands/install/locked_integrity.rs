@@ -72,7 +72,7 @@ impl LockedIntegrities {
         // Install would otherwise resolve again with nothing held to the
         // recorded integrities, as after a merge left conflict markers.
         let lockfile = lpm_lockfile::Lockfile::from_toml_shared(&content).map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Lockfile(format!(
                 "{} was written by `lpm migrate`, but it can't be read: {error}. Fix the file, \
                  or restore the original lockfile with `lpm migrate --rollback` and migrate \
                  again.",

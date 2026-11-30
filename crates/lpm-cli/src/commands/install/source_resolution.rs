@@ -954,7 +954,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                 | lpm_resolver::SpecifierParseError::InvalidJsrPackageName { .. }
                 | lpm_resolver::SpecifierParseError::JsrMissingPackageName { .. }),
             ) => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::PackageJson(format!(
                     "dep '{local_name}' in package.json has invalid spec '{raw}': {err}"
                 )));
             }
@@ -981,7 +981,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     }
                     Ok(_) => {
                         // Symlink-to-something-else / device file / etc.
-                        return Err(LpmError::Registry(format!(
+                        return Err(LpmError::PackageJson(format!(
                             "dep '{local_name}' uses file: specifier '{path}' which \
                              resolves to neither a regular file nor a directory ({}). \
                              Expected a `.tgz` tarball or a directory containing \
@@ -1025,7 +1025,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                         // Valid link: target — processed below.
                     }
                     Ok(meta) if meta.is_file() => {
-                        return Err(LpmError::Registry(format!(
+                        return Err(LpmError::PackageJson(format!(
                             "dep '{local_name}' uses link: specifier '{path}' which \
                              resolves to a regular file ({}). link: requires a directory \
                              containing package.json. Use `file:./<name>.tgz` for a local \
@@ -1035,7 +1035,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     }
                     Ok(_) => {
                         // Symlink-to-something-else / device file / etc.
-                        return Err(LpmError::Registry(format!(
+                        return Err(LpmError::PackageJson(format!(
                             "dep '{local_name}' uses link: specifier '{path}' which \
                              resolves to neither a regular file nor a directory ({}). \
                              link: requires a directory containing package.json.",
@@ -1617,7 +1617,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         let mut extraction_tasks = Vec::with_capacity(file_tarball_specs.len());
         for (index, (local_name, raw_path)) in file_tarball_specs.into_iter().enumerate() {
             if let Err(reason) = validate_local_tarball_raw_path(&raw_path) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::PackageJson(format!(
                     "dep '{local_name}' has invalid file: path '{raw_path}': {reason}"
                 )));
             }

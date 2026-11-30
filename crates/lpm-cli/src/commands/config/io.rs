@@ -17,9 +17,9 @@ pub(super) fn read_config(path: &std::path::Path) -> Result<toml::Value, LpmErro
         Err(lpm_common::BoundedReadError::NotFound { .. }) => {
             return Ok(toml::Value::Table(toml::map::Map::new()));
         }
-        Err(error) => return Err(LpmError::Registry(error.to_string())),
+        Err(error) => return Err(LpmError::Config(error.to_string())),
     };
-    toml::from_str(&content).map_err(|e| LpmError::Registry(format!("config parse error: {e}")))
+    toml::from_str(&content).map_err(|e| LpmError::Config(format!("config parse error: {e}")))
 }
 
 pub(crate) async fn update_config<R>(
@@ -40,14 +40,26 @@ pub(crate) async fn update_config<R>(
         write_config(path, &config, snapshot.content.as_deref())?;
     }
     if let Err(error) = posture_transaction.commit() {
-        if config_changed && let Err(rollback_error) = snapshot.restore(path) {
-            return Err(LpmError::Registry(format!(
-                "failed to commit approved security posture: {error}; config rollback also failed: {rollback_error}"
-            )));
-        }
-        return Err(error);
+        let rollback = if config_changed {
+            snapshot.restore(path)
+        } else {
+            Ok(())
+        };
+        return Err(posture_commit_failure(error, rollback));
     }
     Ok(result)
+}
+
+fn posture_commit_failure(error: LpmError, config_rollback: Result<(), LpmError>) -> LpmError {
+    let Err(rollback_error) = config_rollback else {
+        return error;
+    };
+    let (error, unreported) =
+        error.with_note(format!("config rollback also failed: {rollback_error}"));
+    if let Some(note) = unreported {
+        crate::output::warn(&note);
+    }
+    error
 }
 
 /// Runs `body` holding the transaction lock every config write takes, so
@@ -127,7 +139,7 @@ async fn acquire_config_lock_with_timeout(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(path.to_path_buf());
         if started.elapsed() >= timeout {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "timed out after {} seconds waiting for the config transaction lock {}. Another \
                  LPM command is changing your settings, possibly waiting at an approval prompt; \
                  finish or cancel it, then retry.",
@@ -168,7 +180,7 @@ impl ConfigFileSnapshot {
                 #[cfg(unix)]
                 mode: None,
             }),
-            Err(error) => Err(LpmError::Registry(error.to_string())),
+            Err(error) => Err(LpmError::Config(error.to_string())),
         }
     }
 
@@ -191,13 +203,11 @@ impl ConfigFileSnapshot {
     fn parse(&self, path: &std::path::Path) -> Result<toml::Value, LpmError> {
         match self.content.as_deref() {
             Some(content) => toml::from_str(content)
-                .map_err(|error| LpmError::Registry(format!("config parse error: {error}"))),
+                .map_err(|error| LpmError::Config(format!("config parse error: {error}"))),
             None => Ok(toml::Value::Table(toml::map::Map::new())),
         }
         .map_err(|error| match error {
-            LpmError::Registry(message) => {
-                LpmError::Registry(format!("{}: {message}", path.display()))
-            }
+            LpmError::Config(message) => LpmError::Config(format!("{}: {message}", path.display())),
             error => error,
         })
     }
@@ -206,7 +216,7 @@ impl ConfigFileSnapshot {
         match self.content.as_deref() {
             Some(content) => {
                 let current: toml::Value = toml::from_str(content).map_err(|error| {
-                    LpmError::Registry(format!("config parse error in {}: {error}", path.display()))
+                    LpmError::Config(format!("config parse error in {}: {error}", path.display()))
                 })?;
                 Ok(current != *config)
             }
@@ -223,7 +233,7 @@ fn write_config(
     ensure_config_parent(path)?;
     let content = render_config_preserving_layout(path, existing.unwrap_or_default(), config)?;
     if content.len() as u64 > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "config serialize error: {} exceeds the {}-byte limit after serialization",
             path.display(),
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
@@ -245,12 +255,12 @@ fn render_config_preserving_layout(
     let mut document = existing
         .parse::<toml_edit::DocumentMut>()
         .map_err(|error| {
-            LpmError::Registry(format!("config parse error in {}: {error}", path.display()))
+            LpmError::Config(format!("config parse error in {}: {error}", path.display()))
         })?;
     let replacement = toml::to_string_pretty(config)
-        .map_err(|error| LpmError::Registry(format!("config serialize error: {error}")))?
+        .map_err(|error| LpmError::Config(format!("config serialize error: {error}")))?
         .parse::<toml_edit::DocumentMut>()
-        .map_err(|error| LpmError::Registry(format!("config serialize error: {error}")))?;
+        .map_err(|error| LpmError::Config(format!("config serialize error: {error}")))?;
     merge_document_table(document.as_table_mut(), replacement.as_table());
     Ok(document.to_string())
 }
@@ -811,6 +821,39 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_failed_config_rollback_after_a_failed_posture_commit_keeps_the_commit_error_code() {
+        let error = posture_commit_failure(
+            LpmError::SecurityApprovalStore("approved posture write failed".into()),
+            Err(LpmError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "config.toml is read-only",
+            ))),
+        );
+
+        assert_eq!(error.error_code(), "security_approval_store");
+        assert!(
+            error.to_string().contains(
+                "approved posture write failed; config rollback also failed: \
+                 IO error: config.toml is read-only"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_restored_config_after_a_failed_posture_commit_reports_the_commit_error_alone() {
+        let error = posture_commit_failure(
+            LpmError::SecurityApprovalStore("approved posture write failed".into()),
+            Ok(()),
+        );
+
+        assert_eq!(
+            error.to_string(),
+            LpmError::SecurityApprovalStore("approved posture write failed".into()).to_string()
+        );
+    }
 
     #[test]
     fn config_writer_rejects_serialized_output_above_the_read_cap() {

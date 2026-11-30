@@ -342,13 +342,13 @@ fn add_script_entries(
     } = context;
     if let Some(value) = global.get_value("script-policy") {
         let raw = value.as_str().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "`script-policy` in {} must be a string",
                 global_path.display()
             ))
         })?;
         crate::script_policy_config::ScriptPolicy::parse(raw)
-            .map_err(|error| LpmError::Registry(error.to_string()))?;
+            .map_err(|error| LpmError::Config(error.to_string()))?;
     }
     let resolution = crate::script_policy_config::resolve_script_policy_raw_with_global(
         None,
@@ -392,7 +392,7 @@ fn add_script_entries(
     if let Some(value) = script_config.triage_advisor.as_deref()
         && !["none", "claude-cli", "codex", "ollama"].contains(&value)
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::PackageJson(format!(
             "invalid package.json > lpm > triageAdvisor value `{value}`; must be none | claude-cli | codex | ollama"
         )));
     }
@@ -468,7 +468,7 @@ fn add_script_entries(
         .transpose()?
         .unwrap_or_default();
     lpm_sandbox::resolve_sandbox_read_allow(project_dir, &project_read_allow, &user_read_allow)
-        .map_err(|error| LpmError::Registry(error.to_string()))?;
+        .map_err(|error| LpmError::Config(error.to_string()))?;
     let read_allow = merge_unique(project_read_allow, user_read_allow);
     let read_allow_source = merged_source([
         package_json
@@ -559,7 +559,7 @@ fn add_security_entries(
         .get_value(crate::release_age_config::GLOBAL_POLICY_KEY)
         .map(|value| {
             value.as_str().ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Config(format!(
                     "`release-age-policy` in {} must be a string",
                     global_path.display()
                 ))
@@ -1168,7 +1168,7 @@ fn add_install_entries(
             global,
             workspace_detected,
         )
-        .map_err(LpmError::Script)?;
+        .map_err(LpmError::Config)?;
     entries.push(EffectiveConfigEntry::new(
         "linker",
         linker.as_str(),
@@ -1280,7 +1280,7 @@ fn add_policy_extension_entries(
             continue;
         }
         let config = active.remove(name).ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "active policy extension `{name}` did not resolve to an effective configuration"
             ))
         })?;
@@ -1389,14 +1389,14 @@ fn read_package_json(
             Err(lpm_common::BoundedReadError::NotFound { .. }) => {
                 return Ok((lpm_workspace::PackageJson::default(), serde_json::json!({})));
             }
-            Err(error) => return Err(LpmError::Registry(error.to_string())),
+            Err(error) => return Err(LpmError::PackageJson(error.to_string())),
         };
     let value: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
         .map_err(|error| {
-        LpmError::Registry(format!("failed to parse {}: {error}", path.display()))
+        LpmError::PackageJson(format!("failed to parse {}: {error}", path.display()))
     })?;
     let package = lpm_workspace::package_json_from_value(&value).map_err(|error| {
-        LpmError::Registry(format!("failed to parse {}: {error}", path.display()))
+        LpmError::PackageJson(format!("failed to parse {}: {error}", path.display()))
     })?;
     Ok((package, value))
 }
@@ -1406,15 +1406,15 @@ fn read_optional_toml_table(path: &Path) -> Result<toml::map::Map<String, toml::
         match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
             Ok(content) => content,
             Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(toml::map::Map::new()),
-            Err(error) => return Err(LpmError::Registry(error.to_string())),
+            Err(error) => return Err(LpmError::Config(error.to_string())),
         };
     let parsed: toml::Value = toml::from_str(&content).map_err(|error| {
-        LpmError::Registry(format!("failed to parse {}: {error}", path.display()))
+        LpmError::Config(format!("failed to parse {}: {error}", path.display()))
     })?;
     parsed
         .as_table()
         .cloned()
-        .ok_or_else(|| LpmError::Registry(format!("{} must contain a TOML table", path.display())))
+        .ok_or_else(|| LpmError::Config(format!("{} must contain a TOML table", path.display())))
 }
 
 fn global_source_label() -> String {
@@ -1432,7 +1432,7 @@ fn global_source_label() -> String {
 }
 
 fn invalid_global_value(path: &Path, key: &str, expected: &str) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Config(format!(
         "invalid `{key}` in {}; must be {expected}",
         path.display()
     ))
@@ -1477,7 +1477,7 @@ fn read_save_prefix(
         .ok_or_else(|| invalid_global_value(path, "save-prefix", "\"^\", \"~\", or \"\""))?;
     crate::save_spec::SavePrefix::parse(raw)
         .map(Some)
-        .map_err(|error| LpmError::Registry(format!("{}: {error}", path.display())))
+        .map_err(|error| LpmError::Config(format!("{}: {error}", path.display())))
 }
 
 fn read_optional_string_choice<'a>(
@@ -1553,7 +1553,7 @@ fn read_optional_u64(
         return Ok(None);
     };
     global.get_u64(key).map(Some).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "invalid `{key}` in {}; must be a non-negative integer",
             global_path.display()
         ))
@@ -1569,7 +1569,7 @@ fn read_string_array(
         return Ok(Vec::new());
     };
     let array = value.as_array().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "invalid `{key}` in {}; must be an array of strings",
             global_path.display()
         ))
@@ -1579,7 +1579,7 @@ fn read_string_array(
         .enumerate()
         .map(|(index, value)| {
             value.as_str().map(str::to_string).ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Config(format!(
                     "invalid `{key}[{index}]` in {}; must be a string",
                     global_path.display()
                 ))
@@ -1614,7 +1614,7 @@ fn effective_max_write_roots(
 fn json_string_array(value: &serde_json::Value, source: &str) -> Result<Vec<String>, LpmError> {
     let array = value
         .as_array()
-        .ok_or_else(|| LpmError::Registry(format!("{source} must be an array of strings")))?;
+        .ok_or_else(|| LpmError::PackageJson(format!("{source} must be an array of strings")))?;
     array
         .iter()
         .enumerate()
@@ -1622,7 +1622,7 @@ fn json_string_array(value: &serde_json::Value, source: &str) -> Result<Vec<Stri
             value
                 .as_str()
                 .map(str::to_string)
-                .ok_or_else(|| LpmError::Registry(format!("{source}[{index}] must be a string")))
+                .ok_or_else(|| LpmError::PackageJson(format!("{source}[{index}] must be a string")))
         })
         .collect()
 }

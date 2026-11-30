@@ -541,7 +541,7 @@ fn generic_config_set_policy_rejects_scalar_without_mutation() {
 
     assert!(!output.status.success(), "nested policy set must fail");
     let envelope = assertions::parse_json_output(&output.stdout);
-    assert_eq!(envelope["error_code"], "registry");
+    assert_eq!(envelope["error_code"], "config");
     assert!(
         envelope["error"]
             .as_str()
@@ -568,7 +568,7 @@ fn generic_config_set_tunnel_rejects_scalar_without_mutation() {
 
     assert!(!output.status.success(), "nested tunnel set must fail");
     let envelope = assertions::parse_json_output(&output.stdout);
-    assert_eq!(envelope["error_code"], "registry");
+    assert_eq!(envelope["error_code"], "config");
     assert_eq!(
         std::fs::read_to_string(config_path(&project)).expect("read preserved tunnel config"),
         original
@@ -588,7 +588,7 @@ fn generic_config_set_sandbox_rejects_invalid_mode_without_mutation() {
 
     assert!(!output.status.success(), "invalid sandbox mode must fail");
     let envelope = assertions::parse_json_output(&output.stdout);
-    assert_eq!(envelope["error_code"], "registry");
+    assert_eq!(envelope["error_code"], "config");
     assert!(
         envelope["error"]
             .as_str()
@@ -1912,7 +1912,7 @@ fn config_list_rejects_a_malformed_known_value() {
         "config list must reject a malformed known value"
     );
     let envelope = assertions::parse_json_output(&output.stdout);
-    assert_eq!(envelope["error_code"], "registry");
+    assert_eq!(envelope["error_code"], "config");
     assert!(
         envelope["error"].as_str().is_some_and(|error| {
             error.contains("minimum-release-age-secs")

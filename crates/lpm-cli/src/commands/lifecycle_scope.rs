@@ -110,14 +110,14 @@ fn prepare_project_edit(
                     .into(),
             ));
         }
-        Err(error) => return Err(LpmError::Registry(error.to_string())),
+        Err(error) => return Err(LpmError::PackageJson(error.to_string())),
     };
     let manifest: serde_json::Value =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&content)).map_err(|error| {
-            LpmError::Registry(format!("failed to parse package.json: {error}"))
+            LpmError::PackageJson(format!("failed to parse package.json: {error}"))
         })?;
     if !manifest.is_object() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::PackageJson(
             "package.json must contain a JSON object at the top level".into(),
         ));
     }
@@ -219,7 +219,7 @@ fn project_scopes(manifest: &serde_json::Value) -> Result<Vec<String>, LpmError>
         return Ok(Vec::new());
     };
     let Some(lpm) = lpm.as_object() else {
-        return Err(LpmError::Registry(
+        return Err(LpmError::PackageJson(
             "package.json > lpm must be an object".into(),
         ));
     };
@@ -227,7 +227,7 @@ fn project_scopes(manifest: &serde_json::Value) -> Result<Vec<String>, LpmError>
         return Ok(Vec::new());
     };
     let Some(scripts) = scripts.as_object() else {
-        return Err(LpmError::Registry(
+        return Err(LpmError::PackageJson(
             "package.json > lpm > scripts must be an object".into(),
         ));
     };
@@ -235,7 +235,7 @@ fn project_scopes(manifest: &serde_json::Value) -> Result<Vec<String>, LpmError>
         return Ok(Vec::new());
     };
     let Some(scopes) = scopes.as_array() else {
-        return Err(LpmError::Registry(
+        return Err(LpmError::PackageJson(
             "package.json > lpm > scripts > trustedScopes must be an array of strings".into(),
         ));
     };
@@ -243,7 +243,7 @@ fn project_scopes(manifest: &serde_json::Value) -> Result<Vec<String>, LpmError>
         .iter()
         .map(|scope| {
             scope.as_str().map(str::to_string).ok_or_else(|| {
-                LpmError::Registry(
+                LpmError::PackageJson(
                     "package.json > lpm > scripts > trustedScopes must be an array of strings"
                         .into(),
                 )
@@ -254,16 +254,16 @@ fn project_scopes(manifest: &serde_json::Value) -> Result<Vec<String>, LpmError>
 
 fn set_project_scopes(manifest: &mut serde_json::Value, scopes: &[String]) -> Result<(), LpmError> {
     let root = manifest.as_object_mut().ok_or_else(|| {
-        LpmError::Registry("package.json must contain a JSON object at the top level".into())
+        LpmError::PackageJson("package.json must contain a JSON object at the top level".into())
     })?;
     if scopes.is_empty() {
         let remove_lpm = if let Some(lpm) = root.get_mut("lpm") {
-            let lpm = lpm
-                .as_object_mut()
-                .ok_or_else(|| LpmError::Registry("package.json > lpm must be an object".into()))?;
+            let lpm = lpm.as_object_mut().ok_or_else(|| {
+                LpmError::PackageJson("package.json > lpm must be an object".into())
+            })?;
             let remove_scripts = if let Some(scripts) = lpm.get_mut("scripts") {
                 let scripts = scripts.as_object_mut().ok_or_else(|| {
-                    LpmError::Registry("package.json > lpm > scripts must be an object".into())
+                    LpmError::PackageJson("package.json > lpm > scripts must be an object".into())
                 })?;
                 scripts.remove(TRUSTED_SCOPES_KEY);
                 scripts.is_empty()
@@ -287,13 +287,13 @@ fn set_project_scopes(manifest: &mut serde_json::Value, scopes: &[String]) -> Re
         .entry("lpm")
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
         .as_object_mut()
-        .ok_or_else(|| LpmError::Registry("package.json > lpm must be an object".into()))?;
+        .ok_or_else(|| LpmError::PackageJson("package.json > lpm must be an object".into()))?;
     let scripts = lpm
         .entry("scripts")
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
         .as_object_mut()
         .ok_or_else(|| {
-            LpmError::Registry("package.json > lpm > scripts must be an object".into())
+            LpmError::PackageJson("package.json > lpm > scripts must be an object".into())
         })?;
     scripts.insert(TRUSTED_SCOPES_KEY.to_string(), serde_json::json!(scopes));
     Ok(())
@@ -301,7 +301,7 @@ fn set_project_scopes(manifest: &mut serde_json::Value, scopes: &[String]) -> Re
 
 fn write_project_manifest(path: &Path, manifest: &serde_json::Value) -> Result<(), LpmError> {
     let content = serde_json::to_string_pretty(manifest).map_err(|error| {
-        LpmError::Registry(format!("failed to serialize package.json: {error}"))
+        LpmError::PackageJson(format!("failed to serialize package.json: {error}"))
     })?;
     lpm_common::write_file_atomic(path, format!("{content}\n")).map_err(LpmError::Io)
 }

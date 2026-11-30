@@ -344,13 +344,13 @@ pub(crate) fn load_policy_extension_configs(
         return Ok(Vec::new());
     };
     let policy = policy_value.as_table().ok_or_else(|| {
-        LpmError::Registry(format!("`[{POLICY_CONFIG_SECTION}]` must be a TOML table"))
+        LpmError::Config(format!("`[{POLICY_CONFIG_SECTION}]` must be a TOML table"))
     })?;
     let Some(extensions_value) = policy.get(POLICY_EXTENSIONS_KEY) else {
         return Ok(Vec::new());
     };
     let extensions = extensions_value.as_table().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "`[{POLICY_CONFIG_SECTION}.{POLICY_EXTENSIONS_KEY}]` must be a TOML table"
         ))
     })?;
@@ -535,12 +535,12 @@ fn parse_policy_extension_config(
     value: &toml::Value,
 ) -> Result<Option<PolicyExtensionConfig>, LpmError> {
     let table = value.as_table().ok_or_else(|| {
-        LpmError::Registry(format!("`[policy.extensions.{name}]` must be a TOML table"))
+        LpmError::Config(format!("`[policy.extensions.{name}]` must be a TOML table"))
     })?;
     validate_policy_extension_config_fields(name, table)?;
     if let Some(enabled) = table.get("enabled") {
         let Some(enabled) = enabled.as_bool() else {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "`[policy.extensions.{name}].enabled` must be a boolean"
             )));
         };
@@ -570,7 +570,7 @@ fn validate_policy_extension_config_fields(
         match key.as_str() {
             "command" | "enabled" | "events" | "mode" | "on-error" | "timeout-ms" => {}
             _ => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Config(format!(
                     "unsupported field `[policy.extensions.{name}].{key}`; supported fields: command, enabled, events, mode, on-error, timeout-ms"
                 )));
             }
@@ -584,34 +584,34 @@ fn parse_policy_extension_command(
     value: Option<&toml::Value>,
 ) -> Result<Vec<String>, LpmError> {
     let Some(value) = value else {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "`[policy.extensions.{name}].command` is required and must be an array of strings"
         )));
     };
     let args = value.as_array().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "`[policy.extensions.{name}].command` must be an array of strings"
         ))
     })?;
     if args.is_empty() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "`[policy.extensions.{name}].command` must include a program"
         )));
     }
     if args.len() > MAX_POLICY_EXTENSION_ARGS {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "`[policy.extensions.{name}].command` may contain at most {MAX_POLICY_EXTENSION_ARGS} entries"
         )));
     }
     let mut command = Vec::with_capacity(args.len());
     for arg in args {
         let raw = arg.as_str().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "`[policy.extensions.{name}].command` must contain only strings"
             ))
         })?;
         if raw.is_empty() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "`[policy.extensions.{name}].command` must not contain empty strings"
             )));
         }
@@ -628,7 +628,7 @@ fn validate_policy_extension_program_name(name: &str, raw: &str) -> Result<(), L
     if program.is_absolute() || !raw_contains_path_separator(raw) {
         return Ok(());
     }
-    Err(LpmError::Registry(format!(
+    Err(LpmError::Config(format!(
         "`[policy.extensions.{name}].command[0]` must be an absolute path or a program name on PATH; relative executable paths are not allowed"
     )))
 }
@@ -711,12 +711,12 @@ fn parse_policy_extension_mode(
         return Ok(PolicyExtensionMode::Report);
     };
     let raw = value.as_str().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "`[policy.extensions.{name}].mode` must be a string: report | enforce"
         ))
     })?;
     PolicyExtensionMode::parse(raw).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "invalid `[policy.extensions.{name}].mode` value `{raw}`; must be one of: report | enforce"
         ))
     })
@@ -731,12 +731,12 @@ fn parse_policy_extension_on_error(
         return Ok(mode.default_on_error());
     };
     let raw = value.as_str().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "`[policy.extensions.{name}].on-error` must be a string: warn | block"
         ))
     })?;
     PolicyExtensionOnError::parse(raw).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "invalid `[policy.extensions.{name}].on-error` value `{raw}`; must be one of: warn | block"
         ))
     })
@@ -758,12 +758,12 @@ fn parse_policy_extension_timeout(
                 .and_then(crate::release_age_config::parse_strict_u64_string)
         })
     else {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "`[policy.extensions.{name}].timeout-ms` must be a positive millisecond integer"
         )));
     };
     if timeout_ms == 0 || timeout_ms > MAX_POLICY_EXTENSION_TIMEOUT_MS {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "`[policy.extensions.{name}].timeout-ms` must be between 1 and {MAX_POLICY_EXTENSION_TIMEOUT_MS}"
         )));
     }
@@ -778,23 +778,23 @@ fn validate_policy_extension_events(
         return Ok(());
     };
     let events = value.as_array().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "`[policy.extensions.{name}].events` must be an array of strings"
         ))
     })?;
     if events.is_empty() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "`[policy.extensions.{name}].events` must include `{POLICY_EXTENSION_EVENT_PACKAGE_CANDIDATE}`"
         )));
     }
     for event in events {
         let raw = event.as_str().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "`[policy.extensions.{name}].events` must contain only strings"
             ))
         })?;
         if raw != POLICY_EXTENSION_EVENT_PACKAGE_CANDIDATE {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "unsupported `[policy.extensions.{name}].events` value `{raw}`; supported events: {POLICY_EXTENSION_EVENT_PACKAGE_CANDIDATE}"
             )));
         }

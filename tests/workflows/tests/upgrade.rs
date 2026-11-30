@@ -255,6 +255,7 @@ fn upgrade_package_argument_missing_manifest_dependency_fails_clearly() {
     let envelope: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("valid JSON error envelope");
     assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
     assert!(
         envelope["error"]
             .as_str()
@@ -278,11 +279,55 @@ fn upgrade_package_argument_unknown_registry_source_fails_clearly() {
     let envelope: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("valid JSON error envelope");
     assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(envelope["error_code"], "lockfile", "{envelope}");
     assert!(
         envelope["error"]
             .as_str()
             .is_some_and(|message| message.contains("recorded public npm")),
         "error must explain the missing source metadata: {envelope}"
+    );
+}
+
+#[test]
+fn upgrade_interactive_with_json_is_a_usage_error_before_reading_the_project() {
+    let project = TempProject::without_package_json();
+
+    let out = lpm(&project)
+        .args(["--json", "upgrade", "-i"])
+        .output()
+        .expect("spawn lpm upgrade -i --json");
+
+    assert_eq!(out.status.code(), Some(2));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON error envelope");
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "argument_conflict", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("`-i` cannot be combined with `--json`")),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn upgrade_reports_an_unparseable_package_json_as_a_package_json_error() {
+    let project = TempProject::empty("{ not json");
+
+    let out = lpm(&project)
+        .args(["--json", "upgrade", "-y"])
+        .output()
+        .expect("spawn lpm upgrade with a broken package.json");
+
+    assert_eq!(out.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON error envelope");
+    assert_eq!(envelope["error_code"], "package_json", "{envelope}");
+    assert!(
+        envelope["error"].as_str().is_some_and(
+            |message| message.starts_with("package.json error: failed to parse package.json")
+        ),
+        "{envelope}"
     );
 }
 
@@ -2583,8 +2628,8 @@ async fn upgrade_default_in_no_tty_matches_yes_output() {
     assert_eq!(yes_json, default_json);
 }
 
-/// `-i --json` is rejected at the validator: interactive prompts can't
-/// render JSON. Error message names both modes.
+/// `-i --json` is a usage error: interactive prompts can't render JSON.
+/// Error message names both modes.
 #[test]
 fn upgrade_interactive_with_json_is_hard_error() {
     let project = TempProject::empty("");
@@ -2594,11 +2639,12 @@ fn upgrade_interactive_with_json_is_hard_error() {
         .args(["--json", "upgrade", "-i"])
         .output()
         .expect("spawn lpm --json upgrade -i");
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(2));
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let envelope: serde_json::Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|e| panic!("--json upgrade -i must emit JSON: {e}\n---\n{stdout}"));
     assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
     let err = envelope["error"].as_str().unwrap_or_default();
     assert!(
         err.contains("interactive") || err.contains("-i"),
@@ -2610,8 +2656,7 @@ fn upgrade_interactive_with_json_is_hard_error() {
     );
 }
 
-/// `-i -y` is mutually exclusive — parse-layer rejection. Error names
-/// both flags.
+/// `-i -y` is rejected by the argument parser. Error names both flags.
 #[test]
 fn upgrade_interactive_and_yes_is_hard_error() {
     let project = TempProject::empty("");
@@ -2621,46 +2666,34 @@ fn upgrade_interactive_and_yes_is_hard_error() {
         .args(["upgrade", "-i", "-y"])
         .output()
         .expect("spawn lpm upgrade -i -y");
-    assert!(!out.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        combined.contains("mutually exclusive"),
-        "error must name mutual exclusion: {combined}"
+        stderr.contains("'--interactive' cannot be used with '--yes'"),
+        "error must name both flags: {stderr}"
     );
-    assert!(combined.contains("-i"));
-    assert!(combined.contains("-y"));
 }
 
-/// `--major -i` is rejected by `validate_major_for_mode`: major
-/// upgrades render as separate rows in interactive mode (toggle-on
-/// instead of `--major`). Error names both `--major` and "interactive
-/// mode".
+/// `--major -i` is rejected by the argument parser: major upgrades render
+/// as separate rows in interactive mode (toggle-on instead of `--major`).
 #[test]
 fn upgrade_major_in_interactive_mode_is_hard_error() {
     let project = TempProject::empty("");
     up7_write_manifest(&project, &up7_manifest_with_dependency("^1.2.0", false));
 
     let out = lpm(&project)
-        .args(["upgrade", "--major", "-i"])
+        .args(["--json", "upgrade", "--major", "-i"])
         .output()
         .expect("spawn lpm upgrade --major -i");
-    assert!(!out.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(2));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON error envelope");
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "argument_conflict", "{envelope}");
+    let error = envelope["error"].as_str().unwrap_or_default();
     assert!(
-        combined.contains("--major"),
-        "error must name --major: {combined}"
-    );
-    assert!(
-        combined.contains("interactive mode"),
-        "error must name interactive mode: {combined}"
+        error.contains("--major") && error.contains("--interactive"),
+        "error must name both flags: {envelope}"
     );
 }
 

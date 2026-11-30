@@ -39,19 +39,17 @@ fn resolve_mode(
     json_output: bool,
     is_tty: bool,
 ) -> Result<ResolvedMode, LpmError> {
-    if interactive && yes {
-        return Err(LpmError::Script(
-            "`-i` and `-y` are mutually exclusive \
-			 (one forces interactive, the other forces non-interactive)"
-                .into(),
-        ));
-    }
+    debug_assert!(
+        !(interactive && yes),
+        "the argument parser rejects `-i` with `-y`"
+    );
     if interactive && json_output {
-        return Err(LpmError::Script(
-            "`-i` cannot be combined with `--json` — \
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "`-i` cannot be combined with `--json` — \
 			 interactive prompts cannot render structured output"
                 .into(),
-        ));
+        });
     }
     if yes || json_output {
         return Ok(ResolvedMode::NonInteractive);
@@ -66,16 +64,19 @@ fn resolve_mode(
     }
 }
 
+/// `--major` applies every major upgrade at once, which interactive mode
+/// asks about row by row. The argument parser rejects an explicit `-i`, so
+/// this refuses the interactive mode a terminal implies.
 fn validate_major_for_mode(major: bool, mode: ResolvedMode) -> Result<(), LpmError> {
     if major && mode == ResolvedMode::Interactive {
-        return Err(LpmError::Script(
-            "`--major` cannot be combined with interactive mode. \
-			 In interactive mode, major upgrades appear as separate rows \
+        return Err(LpmError::ConfirmationRequired {
+            command: "lpm upgrade",
+            change: "apply major upgrades".into(),
+            help: "In interactive mode, major upgrades appear as separate rows \
 			 alongside the safe within-major option — toggle them on individually. \
 			 Pass `-y --major` for batch behavior, or just `lpm upgrade` \
-			 and select the MAJOR rows you want."
-                .into(),
-        ));
+			 and select the MAJOR rows you want.",
+        });
     }
     Ok(())
 }
@@ -181,6 +182,9 @@ pub async fn run(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let started_at = Instant::now();
+    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mode = resolve_mode(interactive, yes, json_output, is_tty)?;
+    validate_major_for_mode(major, mode)?;
     let pkg_json_path = project_dir.join("package.json");
     let original_content = match lpm_common::read_text_file_capped(
         &pkg_json_path,
@@ -191,16 +195,16 @@ pub async fn run(
             return Err(LpmError::NotFound("no package.json found".into()));
         }
         Err(error) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::PackageJson(format!(
                 "failed to read package.json: {error}"
             )));
         }
     };
     let mut doc: serde_json::Value =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&original_content))
-            .map_err(|e| LpmError::Script(format!("failed to parse package.json: {e}")))?;
+            .map_err(|e| LpmError::PackageJson(format!("failed to parse package.json: {e}")))?;
     let package_json = lpm_workspace::package_json_from_value(&doc)
-        .map_err(|error| LpmError::Script(format!("failed to parse package.json: {error}")))?;
+        .map_err(|error| LpmError::PackageJson(format!("failed to parse package.json: {error}")))?;
     let patched_deps = package_json
         .lpm
         .as_ref()
@@ -215,12 +219,10 @@ pub async fn run(
         &package_json.overrides,
         &package_json.resolutions,
     )
-    .map_err(|error| LpmError::Script(format!("failed to parse package overrides: {error}")))?;
+    .map_err(|error| {
+        LpmError::PackageJson(format!("failed to parse package overrides: {error}"))
+    })?;
 
-    // Resolve mode + validate flag combinations
-    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let mode = resolve_mode(interactive, yes, json_output, is_tty)?;
-    validate_major_for_mode(major, mode)?;
     let release_age_policy = crate::release_age_selection::resolver_policy_for_project(
         project_dir,
         None,
@@ -237,7 +239,7 @@ pub async fn run(
     let mut upgradeable_deps = Vec::with_capacity(all_deps.len());
     for (name, manifest_value, dependency_kind) in all_deps {
         let parsed_specifier = Specifier::parse(&manifest_value).map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::PackageJson(format!(
                 "dependency `{name}` uses invalid package specifier `{manifest_value}`: {error}"
             ))
         })?;
@@ -265,7 +267,7 @@ pub async fn run(
 
         if lookup_name.starts_with("@lpm.dev/") {
             PackageName::parse(&lookup_name).map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::InvalidPackageName(format!(
                     "invalid LPM dependency name `{name}` (registry name `{lookup_name}`): {error}"
                 ))
             })?;
@@ -303,13 +305,13 @@ pub async fn run(
     skipped_non_registry.sort();
 
     if !requested_packages.is_empty() && !skipped_non_registry.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::PackageJson(format!(
             "cannot upgrade requested non-registry package(s): {}. Update the local, git, tarball, workspace, or JSR spec directly in package.json. For a catalog reference, update the owning catalog.",
             skipped_non_registry.join(", ")
         )));
     }
     if !requested_packages.is_empty() && !skipped_private.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Lockfile(format!(
             "cannot upgrade requested package(s) without a recorded public npm or LPM-registry source: {}. Run `lpm install` to record sources in lpm.lock, then re-run.",
             skipped_private.join(", ")
         )));
@@ -668,8 +670,11 @@ pub async fn run(
     // ── Mutate package.json ─────────────────────────────────────────
 
     apply_upgrades_to_manifest(&mut doc, &deduped)?;
-    let mut updated_content = serde_json::to_string_pretty(&doc)
-        .map_err(|e| LpmError::Script(format!("failed to serialize package.json: {e}")))?;
+    let mut updated_content = serde_json::to_string_pretty(&doc).map_err(|e| {
+        LpmError::Json(serde::ser::Error::custom(format!(
+            "failed to serialize package.json: {e}"
+        )))
+    })?;
     updated_content.push('\n');
     let project_dirs = [project_dir.to_path_buf()];
     let firewall_bypass_report =
@@ -685,11 +690,11 @@ pub async fn run(
                     lockfile.as_ref(),
                 )
                 .map_err(|error| {
-                    LpmError::Script(format!(
+                    LpmError::Lockfile(format!(
                         "failed to re-read lpm.lock before applying upgrades: {error}"
                     ))
                 })? {
-                    return Err(LpmError::Script(
+                    return Err(LpmError::ProjectFile(
                         "lpm.lock changed while upgrades were being planned; no changes were applied"
                             .into(),
                     ));
@@ -706,20 +711,20 @@ pub async fn run(
                         &[install_hash_path.as_path()],
                     )
                     .map_err(|error| {
-                        LpmError::Script(format!(
+                        LpmError::ProjectFile(format!(
                             "package.json changed while upgrades were being planned; no changes were applied: {error}"
                         ))
                     })?;
                 transaction
                     .restore_only_if_unchanged(&pkg_json_path, updated_content.as_bytes())
                     .map_err(|error| {
-                        LpmError::Script(format!(
+                        LpmError::ProjectFile(format!(
                             "failed to protect package.json from concurrent edits: {error}"
                         ))
                     })?;
 
                 lpm_common::write_file_atomic(&pkg_json_path, &updated_content)
-                    .map_err(|e| LpmError::Script(format!("failed to write package.json: {e}")))?;
+                    .map_err(|e| LpmError::PackageJson(format!("failed to write package.json: {e}")))?;
 
                 crate::commands::root_lifecycle::RootProjectLifecycle::load(project_dir)?
                     .run_dev_preinstall(project_dir, json_output)?;
@@ -875,7 +880,9 @@ async fn fetch_metadata(
     match route {
         MetadataRoute::Lpm => {
             let package = PackageName::parse(name).map_err(|error| {
-                LpmError::Script(format!("invalid LPM dependency name `{name}`: {error}"))
+                LpmError::InvalidPackageName(format!(
+                    "invalid LPM dependency name `{name}`: {error}"
+                ))
             })?;
             client
                 .revalidate_package_metadata_with_timings(&package)
@@ -1162,7 +1169,9 @@ fn emit_upgrade_json(
         crate::commands::install::attach_dependency_skills(&mut json, reconciled);
     }
     let encoded = serde_json::to_string_pretty(&json).map_err(|error| {
-        LpmError::Script(format!("failed to serialize upgrade result: {error}"))
+        LpmError::Json(serde::ser::Error::custom(format!(
+            "failed to serialize upgrade result: {error}"
+        )))
     })?;
     println!("{encoded}");
     Ok(())
@@ -1440,7 +1449,7 @@ fn apply_upgrades_to_manifest(
             .get_mut(dep_key)
             .and_then(|value| value.as_object_mut())
             .ok_or_else(|| {
-                LpmError::Script(format!(
+                LpmError::ProjectFile(format!(
                     "package.json is missing `{dep_key}` while upgrading {}",
                     upgrade.name
                 ))
@@ -1449,7 +1458,7 @@ fn apply_upgrades_to_manifest(
         match deps.get_mut(&upgrade.name) {
             Some(serde_json::Value::String(current)) => {
                 if current != &upgrade.current_range {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::ProjectFile(format!(
                         "package.json drifted before upgrade could write {}: expected `{}`, found `{}`",
                         upgrade.name, upgrade.current_range, current
                     )));
@@ -1457,7 +1466,7 @@ fn apply_upgrades_to_manifest(
                 *current = upgrade.new_range.clone();
             }
             _ => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::ProjectFile(format!(
                     "package.json is missing string dependency entry `{}` in `{dep_key}`",
                     upgrade.name
                 )));
@@ -1537,7 +1546,7 @@ fn filter_requested_deps(
         .cloned()
         .collect::<Vec<_>>();
     if !missing.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::NotFound(format!(
             "package(s) not found in package.json dependencies, devDependencies, or optionalDependencies: {}",
             missing.join(", ")
         )));
@@ -1924,18 +1933,24 @@ mod tests {
     }
 
     #[test]
-    fn resolve_mode_interactive_and_yes_is_hard_error() {
-        assert!(resolve_mode(true, true, false, true).is_err());
+    fn resolve_mode_interactive_and_json_is_a_usage_conflict() {
+        let error = resolve_mode(true, false, true, false).unwrap_err();
+
+        assert!(matches!(
+            error,
+            LpmError::Usage {
+                kind: lpm_common::UsageKind::ArgumentConflict,
+                ..
+            }
+        ));
     }
 
     #[test]
-    fn resolve_mode_interactive_and_json_is_hard_error() {
-        assert!(resolve_mode(true, false, true, false).is_err());
-    }
+    fn validate_major_for_mode_asks_for_yes_in_interactive_mode() {
+        let error = validate_major_for_mode(true, ResolvedMode::Interactive).unwrap_err();
 
-    #[test]
-    fn validate_major_for_mode_rejects_major_in_interactive() {
-        assert!(validate_major_for_mode(true, ResolvedMode::Interactive).is_err());
+        assert_eq!(error.error_code(), "confirmation_required");
+        assert!(error.to_string().contains("--yes"), "{error}");
     }
 
     #[test]

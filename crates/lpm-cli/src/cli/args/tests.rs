@@ -1582,6 +1582,29 @@ fn install_workspace_root_long_flag_parses() {
 }
 
 #[test]
+fn workspace_root_flag_conflicts_with_every_workspace_filter() {
+    for command in ["install", "uninstall"] {
+        for filter in [
+            "--filter",
+            "--filter-prod",
+            "--changed-files-ignore-pattern",
+            "--test-pattern",
+        ] {
+            let error = match Cli::try_parse_from(["lpm", command, "zod", "-w", filter, "web"]) {
+                Ok(_) => panic!("`lpm {command} -w {filter}` must be rejected"),
+                Err(error) => error,
+            };
+
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "lpm {command} -w {filter}"
+            );
+        }
+    }
+}
+
+#[test]
 fn install_timing_flag_parses() {
     let cli = Cli::try_parse_from(["lpm", "install", "--json", "--timing"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
@@ -2635,6 +2658,39 @@ fn upgrade_package_arguments_parse_before_flags() {
         }
         _ => panic!("expected Upgrade command"),
     }
+}
+
+#[test]
+fn upgrade_interactive_flag_conflicts_with_yes_and_major() {
+    for other in ["-y", "--major"] {
+        let error = match Cli::try_parse_from(["lpm", "upgrade", "-i", other]) {
+            Ok(_) => panic!("`lpm upgrade -i {other}` must be rejected"),
+            Err(error) => error,
+        };
+
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "lpm upgrade -i {other}"
+        );
+    }
+}
+
+#[test]
+fn add_package_manager_flag_accepts_only_known_package_managers() {
+    let cli = Cli::try_parse_from(["lpm", "add", "@lpm.dev/acme.button", "--pm", "auto"]).unwrap();
+    match cli.command.expect("test parse missing subcommand") {
+        Commands::Add(args) => {
+            assert_eq!(args.pm, crate::commands::add::PackageManagerChoice::Auto);
+        }
+        _ => panic!("expected Add command"),
+    }
+
+    let error = match Cli::try_parse_from(["lpm", "add", "@lpm.dev/acme.button", "--pm", "deno"]) {
+        Ok(_) => panic!("`--pm deno` must be rejected"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
 }
 
 #[test]

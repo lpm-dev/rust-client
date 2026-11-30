@@ -4,7 +4,7 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
     let valid = match key {
         "" => false,
         "script-read-allow" | "max-sandbox-write-roots" => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "`{key}` requires a TOML array; edit ~/.lpm/config.toml instead"
             )));
         }
@@ -31,7 +31,7 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
     if valid {
         Ok(())
     } else {
-        Err(LpmError::Registry(format!(
+        Err(LpmError::Config(format!(
             "invalid value for configuration key `{key}`"
         )))
     }

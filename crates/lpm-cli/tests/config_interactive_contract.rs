@@ -221,6 +221,56 @@ mod unix {
     }
 
     #[test]
+    fn declining_a_weakening_setting_exits_cancelled_without_writing_config() {
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let command =
+            common::lpm_command(project.path(), home.path(), None, &["config", "typosquat"]);
+
+        let (status, transcript) = run_in_terminal(
+            command,
+            &[
+                ("How should LPM handle suspicious package names?", b"jjjj\r"),
+                ("Are you sure you want typosquat-guard = off", b"n"),
+            ],
+        );
+
+        assert_eq!(status.code(), Some(1), "{transcript}");
+        assert!(
+            transcript.contains("Aborted. No config change."),
+            "{transcript}"
+        );
+        assert!(!home.path().join("config.toml").exists(), "{transcript}");
+    }
+
+    #[test]
+    fn declining_a_weakening_setting_in_the_guided_menu_returns_to_the_menu() {
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let command = common::lpm_command(project.path(), home.path(), None, &["config"]);
+
+        let (status, transcript) = run_in_terminal(
+            command,
+            &[
+                ("What do you want to configure?", b"jjjjjj\r"),
+                ("How should LPM handle suspicious package names?", b"jjjj\r"),
+                ("Are you sure you want typosquat-guard = off", b"n"),
+                ("Aborted. No config change.", b"jjjjjjjjjjjjjjjjjjjj\r"),
+            ],
+        );
+
+        assert!(
+            status.success(),
+            "the menu must come back after the decline and end at Done: {transcript}"
+        );
+        assert!(
+            transcript.contains("Aborted. No config change."),
+            "{transcript}"
+        );
+        assert!(!home.path().join("config.toml").exists(), "{transcript}");
+    }
+
+    #[test]
     fn cancelling_triage_selection_preserves_the_original_script_policy() {
         use hmac::{Hmac, KeyInit, Mac};
         use sha2::Sha256;
