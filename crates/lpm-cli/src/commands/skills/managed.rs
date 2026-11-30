@@ -3349,7 +3349,9 @@ where
 /// What a skill error says in a warning, which already names the skill and
 /// what failed: the error's message without its kind. An invalid name,
 /// version, range or integrity keeps its kind, since its message may be
-/// only the value that was invalid.
+/// only the value that was invalid, and an error whose message is built
+/// from its fields reads as it always does. Every variant is listed, so a
+/// new one can't bring its kind into these warnings unnoticed.
 pub(crate) fn warning_detail(error: &LpmError) -> String {
     match error {
         LpmError::Registry(message)
@@ -3418,10 +3420,49 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::SelfUpdate(message)
         | LpmError::SecurityFloor(message)
         | LpmError::SecurityApprovalStore(message)
+        | LpmError::History { message, .. }
         | LpmError::Usage { message, .. } => message.clone(),
         LpmError::Io(error) => error.to_string(),
         LpmError::Json(error) => error.to_string(),
-        other => other.to_string(),
+        error @ (LpmError::InvalidPackageName(_)
+        | LpmError::InvalidIntegrity(_)
+        | LpmError::IntegrityMismatch { .. }
+        | LpmError::InvalidVersion(_)
+        | LpmError::InvalidVersionRange(_)
+        | LpmError::PackageInstallDenied { .. }
+        | LpmError::PoolAttributionUnconfirmed { .. }
+        | LpmError::Resolution(_)
+        | LpmError::TyposquatSuspected(_)
+        | LpmError::Http { .. }
+        | LpmError::RegistryHttp(_)
+        | LpmError::AuthRequired
+        | LpmError::EnvTokenRejected
+        | LpmError::SudoNotSupported
+        | LpmError::SessionExpired
+        | LpmError::UnsupportedAuthSource { .. }
+        | LpmError::CredentialImportUnavailable { .. }
+        | LpmError::CredentialImportRejected { .. }
+        | LpmError::OtpRequired { .. }
+        | LpmError::BrowserApprovalRequired { .. }
+        | LpmError::BrowserApprovalUnavailable { .. }
+        | LpmError::OtpInvalid { .. }
+        | LpmError::ConfirmationRequired { .. }
+        | LpmError::NpmFirewallBlocked(_)
+        | LpmError::NpmFirewallEntitlementRequired { .. }
+        | LpmError::UpstreamProxyEntitlementRequired { .. }
+        | LpmError::ArtifactUnavailable(_)
+        | LpmError::RateLimited { .. }
+        | LpmError::TunnelAccess { .. }
+        | LpmError::TunnelDomain { .. }
+        | LpmError::ScriptWithOutput { .. }
+        | LpmError::ScriptPhase { .. }
+        | LpmError::ExitCode(_)
+        | LpmError::CatalogEntryInvalidRecursiveDefinition { .. }
+        | LpmError::EnvGeneration { .. }
+        | LpmError::EngineMismatch(_)
+        | LpmError::RunEngineMismatch(_)
+        | LpmError::StandaloneSelfUpdate { .. }
+        | LpmError::SecurityApprovalRequired(_)) => error.to_string(),
     }
 }
 
@@ -6381,6 +6422,20 @@ mod tests {
             LpmError::Internal("managed skill restore planned no record".into()),
             LpmError::Registry("registry returned duplicate package skill name".into()),
             LpmError::Io(std::io::Error::other("failed to read SKILL.md")),
+            LpmError::Swift("Swift toolchain check failed".into()),
+            LpmError::Config("GitHub authentication token is invalid".into()),
+            LpmError::Usage {
+                kind: lpm_common::UsageKind::ValueValidation,
+                message: "GitHub blob skill URLs must point to a SKILL.md file".into(),
+            },
+            LpmError::History {
+                code: "history_unavailable",
+                message: "the skill's history could not be read".into(),
+            },
+            LpmError::Http {
+                status: 503,
+                message: "GitHub archive request failed".into(),
+            },
         ];
 
         let details: Vec<_> = errors.iter().map(warning_detail).collect();
@@ -6394,6 +6449,11 @@ mod tests {
                 "managed skill restore planned no record",
                 "registry returned duplicate package skill name",
                 "failed to read SKILL.md",
+                "Swift toolchain check failed",
+                "GitHub authentication token is invalid",
+                "GitHub blob skill URLs must point to a SKILL.md file",
+                "the skill's history could not be read",
+                "HTTP 503: GitHub archive request failed",
             ]
         );
         assert_eq!(
