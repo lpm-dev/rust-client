@@ -666,20 +666,18 @@ fn compose_shell_and_shutdown_result(
     let status_result = match (status_result, shutdown_result) {
         (Ok(status), Ok(())) => Ok(status),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(primary), Err(shutdown)) => {
-            crate::orchestrator::ui_warn(&format!("shutdown boundary also failed: {shutdown}"));
-            Err(primary)
-        }
+        (Err(primary), Err(shutdown)) => Err(crate::orchestrator::with_follow_up_failure(
+            primary,
+            format_args!("shutdown boundary also failed: {shutdown}"),
+        )),
     };
     match (status_result, owner_cleanup_result) {
         (Ok(status), Ok(())) => Ok(status),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(primary), Err(owner_cleanup)) => {
-            crate::orchestrator::ui_warn(&format!(
-                "verified endpoint owner cleanup also failed: {owner_cleanup}"
-            ));
-            Err(primary)
-        }
+        (Err(primary), Err(owner_cleanup)) => Err(crate::orchestrator::with_follow_up_failure(
+            primary,
+            format_args!("verified endpoint owner cleanup also failed: {owner_cleanup}"),
+        )),
     }
 }
 
@@ -1977,7 +1975,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn endpoint_aware_shell_keeps_the_process_tree_failure_and_warns_of_the_shutdown_failure() {
+    fn endpoint_aware_shell_keeps_the_process_tree_failure_and_names_the_shutdown_failure() {
         let dir = tempfile::tempdir().unwrap();
         let path = std::env::var("PATH").unwrap_or_default();
         let envs = empty_envs();
@@ -1994,50 +1992,43 @@ mod tests {
             controller_stop.store(true, std::sync::atomic::Ordering::Release);
         });
 
-        let mut result = None;
-        let warnings = crate::orchestrator::warnings(|| {
-            result = Some(spawn_shell_with_endpoint_using(
-                &ShellCommand {
-                    command: &format!(
-                        "touch '{}'; while :; do sleep 1; done",
-                        started_path.display()
-                    ),
-                    cwd: dir.path(),
-                    path: &path,
-                    envs: &envs,
-                },
-                None,
-                EndpointDiscovery::required(true),
-                stop_requested,
-                Box::new(|_| {}),
-                Some(Box::new(|| {
-                    Err(LpmError::Tunnel(
-                        "injected shutdown boundary failure".to_string(),
+        let error = spawn_shell_with_endpoint_using(
+            &ShellCommand {
+                command: &format!(
+                    "touch '{}'; while :; do sleep 1; done",
+                    started_path.display()
+                ),
+                cwd: dir.path(),
+                path: &path,
+                envs: &envs,
+            },
+            None,
+            EndpointDiscovery::required(true),
+            stop_requested,
+            Box::new(|_| {}),
+            Some(Box::new(|| {
+                Err(LpmError::Tunnel(
+                    "injected shutdown boundary failure".to_string(),
+                ))
+            })),
+            DevServerStopping {
+                terminate: |child: &mut std::process::Child| {
+                    let _ = crate::ports::terminate_child_process_tree(child);
+                    Err(std::io::Error::other(
+                        "injected endpoint process-tree termination failure",
                     ))
-                })),
-                DevServerStopping {
-                    terminate: |child: &mut std::process::Child| {
-                        let _ = crate::ports::terminate_child_process_tree(child);
-                        Err(std::io::Error::other(
-                            "injected endpoint process-tree termination failure",
-                        ))
-                    },
                 },
-            ));
-        });
-        let error = result.unwrap().unwrap_err();
+            },
+        )
+        .unwrap_err();
         controller.join().unwrap();
 
         assert!(
             matches!(&error, LpmError::Script(message)
-                if message.contains("injected endpoint process-tree termination failure")),
+                if message.contains("injected endpoint process-tree termination failure")
+                    && message.contains("shutdown boundary also failed")
+                    && message.contains("injected shutdown boundary failure")),
             "got {error:?}"
-        );
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("injected shutdown boundary failure")),
-            "got {warnings:?}"
         );
     }
 

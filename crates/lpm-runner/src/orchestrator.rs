@@ -1932,10 +1932,27 @@ fn compose_runtime_and_shutdown_error(
     primary: LpmError,
     shutdown_result: Result<(), LpmError>,
 ) -> LpmError {
-    if let Err(shutdown) = shutdown_result {
-        ui_warn(&format!("shutdown boundary also failed: {shutdown}"));
+    match shutdown_result {
+        Ok(()) => primary,
+        Err(shutdown) => with_follow_up_failure(
+            primary,
+            format_args!("shutdown boundary also failed: {shutdown}"),
+        ),
     }
-    primary
+}
+
+/// `primary`, keeping its code, with `follow_up`, a failure that came
+/// after it, in its message; when its message can't carry one, such as a
+/// child's exit status, the follow-up is warned about instead.
+pub(crate) fn with_follow_up_failure(
+    primary: LpmError,
+    follow_up: impl std::fmt::Display,
+) -> LpmError {
+    let (error, unreported) = primary.with_note(follow_up);
+    if let Some(note) = unreported {
+        ui_warn(&note);
+    }
+    error
 }
 
 fn invoke_all_ready_callback(
@@ -5983,7 +6000,7 @@ require('net').createServer().listen(Number(process.env.PORT), '127.0.0.1');
 
     #[cfg(unix)]
     #[test]
-    fn publication_failure_keeps_its_code_and_warns_of_the_shutdown_boundary_failure() {
+    fn publication_failure_keeps_its_code_and_names_the_shutdown_boundary_failure() {
         let dir = tempfile::TempDir::new().unwrap();
         let services = HashMap::from([(
             "web".to_string(),
@@ -6003,20 +6020,28 @@ require('net').createServer().listen(Number(process.env.PORT), '127.0.0.1');
             ..Default::default()
         };
 
-        let mut result = None;
-        let warnings = warnings(|| result = Some(run_services(dir.path(), &services, options)));
+        let error = run_services(dir.path(), &services, options).unwrap_err();
 
-        let error = result.unwrap().unwrap_err();
         assert!(
-            matches!(&error, LpmError::Dev(message) if message == "injected endpoint publication failure"),
+            matches!(&error, LpmError::Dev(message)
+                if message.starts_with("injected endpoint publication failure; ")
+                    && message.contains("injected shutdown boundary failure")),
             "got {error:?}"
         );
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("injected shutdown boundary failure")),
-            "got {warnings:?}"
-        );
+    }
+
+    #[test]
+    fn a_follow_up_failure_after_a_child_exit_status_is_warned_about_and_the_status_kept() {
+        let mut error = None;
+        let warnings = warnings(|| {
+            error = Some(with_follow_up_failure(
+                LpmError::ExitCode(3),
+                "shutdown boundary also failed: proxy stopped",
+            ));
+        });
+
+        assert!(matches!(error, Some(LpmError::ExitCode(3))), "{error:?}");
+        assert_eq!(warnings, ["shutdown boundary also failed: proxy stopped"]);
     }
 
     #[test]
