@@ -43,8 +43,9 @@ pub(super) struct AnswerFacts {
 
 impl AnswerFacts {
     /// What an error answer's `headers` say. `redact` takes the request's
-    /// credentials out of the text a server controls, as an echoed bearer in
-    /// a notice, before it's cleaned and cut, so no part of one survives.
+    /// secrets out of the text a server controls, as an echoed bearer in a
+    /// notice, which then loses any URL's userinfo and query, and is cleaned
+    /// and cut last, as [`registry_text_without_secrets`] does.
     pub(super) fn from_headers(headers: &HeaderMap, redact: impl Fn(&mut String)) -> Self {
         let text = |name: &str| {
             headers
@@ -53,11 +54,7 @@ impl AnswerFacts {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
         };
-        let shown = |value: &str, max_chars: usize| {
-            let mut value = value.to_owned();
-            redact(&mut value);
-            sanitize_server_text(&value, max_chars)
-        };
+        let shown = |value: &str, max_chars: usize| text_without_secrets(value, &redact, max_chars);
         Self {
             content_type: text("content-type").map(|value| value.to_ascii_lowercase()),
             request_id: [
@@ -122,16 +119,55 @@ impl RegistryOrigin {
 /// is, and without what `redact` removes or any URL's userinfo and query.
 /// Escapes, controls and invisible characters go first, since any of them
 /// can split a secret the registry echoed so that only removing it joins the
-/// halves. URLs lose their secrets before `redact` runs, since a marker it
-/// leaves inside a URL would read as the URL's end and keep the rest of it.
-/// Display sanitizing and the bound go last, since sanitizing can turn part
-/// of a URL into what reads as its end, and the bound can cut a secret so
-/// that redaction no longer finds it.
+/// halves. `redact` runs before URLs lose their secrets, so it finds a
+/// known secret whole even where it holds an `@`, `?` or `#` that would end
+/// a URL's userinfo or start its query. Display sanitizing and the bound go
+/// last, since sanitizing can turn part of a URL into what reads as its
+/// end, and the bound can cut a secret so that redaction no longer finds it.
 pub fn registry_text_without_secrets(text: &str, redact: impl FnOnce(&mut String)) -> String {
-    let prepared = lpm_common::untrusted_text_for_redaction(text);
-    let mut text = lpm_http::redact_urls_in_text(&prepared).into_owned();
+    text_without_secrets(text, redact, MAX_MESSAGE_CHARS)
+}
+
+/// [`registry_text_without_secrets`] bounded to `max_chars`.
+fn text_without_secrets(text: &str, redact: impl FnOnce(&mut String), max_chars: usize) -> String {
+    sanitize_server_text(&prepared_without_secrets(text, redact), max_chars)
+}
+
+/// `text` without its escapes and invisible characters, what `redact`
+/// removes, and any URL's userinfo and query, in that order, with its line
+/// breaks still in place.
+fn prepared_without_secrets(text: &str, redact: impl FnOnce(&mut String)) -> String {
+    let mut text = lpm_common::untrusted_text_for_redaction(text).into_owned();
     redact(&mut text);
-    sanitize_server_text(&text, MAX_MESSAGE_CHARS)
+    if let std::borrow::Cow::Owned(without_urls) = lpm_http::redact_urls_in_text(&text) {
+        text = without_urls;
+    }
+    text
+}
+
+/// The message a registry's JSON error answer gives: the first of npm's
+/// `error`, `message`, RFC 7807's `detail`, `reason` and `title` that holds
+/// text.
+pub fn registry_error_message(answer: &serde_json::Value) -> Option<&str> {
+    message_field(answer, false)
+}
+
+/// The first message field of `answer` holding text, after `error` when
+/// `skip_error` is set, as when `error` holds a code.
+fn message_field(answer: &serde_json::Value, skip_error: bool) -> Option<&str> {
+    ["error", "message", "detail", "reason", "title"]
+        .into_iter()
+        .skip(usize::from(skip_error))
+        .find_map(|key| string_field(answer, key))
+}
+
+/// `code` as [`clean_code`] keeps it, unless `redact` would change it: a
+/// code that repeats a request's secret isn't shown.
+fn shown_code(code: &str, redact: &dyn Fn(&mut String)) -> Option<String> {
+    let code = clean_code(code)?;
+    let mut redacted = code.clone();
+    redact(&mut redacted);
+    (redacted == code).then_some(code)
 }
 
 fn looks_like_code(value: &str) -> bool {
@@ -209,12 +245,16 @@ fn status_phrase(status: u16) -> &'static str {
         .unwrap_or("Error")
 }
 
-/// What a registry's error answer says.
+/// What a registry's error answer says. Every text it takes from `body`
+/// goes through [`registry_text_without_secrets`] with `redact`, which takes
+/// out the secrets the request carried, and a code `redact` would change
+/// isn't kept.
 pub(super) fn decode_registry_error(
     status: u16,
     facts: &AnswerFacts,
     body: &str,
     origin: &RegistryOrigin,
+    redact: &dyn Fn(&mut String),
 ) -> RegistryHttpError {
     let mut kind = body_kind(facts, body);
     let mut code = None;
@@ -224,42 +264,39 @@ pub(super) fn decode_registry_error(
     if kind == RegistryBodyKind::Json {
         match serde_json::from_str::<serde_json::Value>(body) {
             Ok(value) => {
-                code = string_field(&value, "code").and_then(clean_code);
+                code = string_field(&value, "code").and_then(|code| shown_code(code, redact));
                 let error = string_field(&value, "error");
                 // An lpm.dev Worker answer that put its code in `error`.
                 let error_is_code = code.is_none()
                     && origin.kind == RegistryKind::Lpm
                     && error.is_some_and(looks_like_code);
                 if error_is_code {
-                    code = error.and_then(clean_code);
+                    code = error.and_then(|code| shown_code(code, redact));
                 }
-                message = (!error_is_code)
-                    .then_some(error)
-                    .flatten()
-                    .or_else(|| string_field(&value, "message"))
-                    .or_else(|| string_field(&value, "detail"))
-                    .or_else(|| string_field(&value, "reason"))
-                    .or_else(|| string_field(&value, "title"))
-                    .map(|text| sanitize_server_text(text, MAX_MESSAGE_CHARS))
+                message = message_field(&value, error_is_code)
+                    .map(|text| text_without_secrets(text, redact, MAX_MESSAGE_CHARS))
                     .filter(|text| !text.is_empty());
                 if let Some(id) = string_field(&value, "requestId") {
-                    request_id = Some(sanitize_server_text(id, MAX_TOKEN_CHARS));
+                    request_id = Some(text_without_secrets(id, redact, MAX_TOKEN_CHARS));
                 }
             }
             Err(_) => kind = RegistryBodyKind::Text,
         }
     }
     if kind == RegistryBodyKind::Xml {
-        code = xml_element(body, "Code").and_then(|text| clean_code(&text));
+        code = xml_element(body, "Code").and_then(|text| shown_code(&text, redact));
         message = xml_element(body, "Message")
-            .map(|text| sanitize_server_text(&text, MAX_MESSAGE_CHARS))
+            .map(|text| text_without_secrets(&text, redact, MAX_MESSAGE_CHARS))
             .filter(|text| !text.is_empty());
         if let Some(id) = xml_element(body, "RequestId") {
-            request_id = request_id.or_else(|| Some(sanitize_server_text(&id, MAX_TOKEN_CHARS)));
+            request_id =
+                request_id.or_else(|| Some(text_without_secrets(&id, redact, MAX_TOKEN_CHARS)));
         }
     }
     if kind == RegistryBodyKind::Text {
-        message = body
+        // The whole body is redacted before its first line is taken, so a
+        // secret a line break splits is found whole.
+        message = prepared_without_secrets(body, redact)
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
@@ -315,12 +352,14 @@ pub(super) fn decode_registry_error(
 /// The error a registry's non-success answer is. A 403 from lpm.dev that
 /// names one of its firewall or entitlement codes keeps its typed error;
 /// no other registry can produce those, so a third party can't pose as
-/// LPM's firewall. A 429 keeps the full wait it asked for.
+/// LPM's firewall. A 429 keeps the full wait it asked for. `redact` takes
+/// the request's secrets out of what the answer says.
 pub(super) fn registry_refusal(
     status: u16,
     facts: &AnswerFacts,
     body: &str,
     origin: &RegistryOrigin,
+    redact: &dyn Fn(&mut String),
 ) -> LpmError {
     if status == 403
         && origin.kind == RegistryKind::Lpm
@@ -328,7 +367,7 @@ pub(super) fn registry_refusal(
     {
         return error;
     }
-    let answer = decode_registry_error(status, facts, body, origin);
+    let answer = decode_registry_error(status, facts, body, origin, redact);
     // A rate limit the registry explains keeps its explanation, such as a
     // quota and whom to ask; `is_rate_limited` and its `rate_limited` code
     // hold either way.
@@ -344,11 +383,16 @@ pub(super) fn registry_refusal(
 /// session and retries, unless its code names a kind of token no refresh
 /// changes; then the registry's reason is what the user needs to read. From
 /// another registry it's that registry's refusal.
-pub(super) fn unauthorized(facts: &AnswerFacts, body: &str, origin: &RegistryOrigin) -> LpmError {
+pub(super) fn unauthorized(
+    facts: &AnswerFacts,
+    body: &str,
+    origin: &RegistryOrigin,
+    redact: &dyn Fn(&mut String),
+) -> LpmError {
     if origin.kind != RegistryKind::Lpm {
-        return registry_refusal(401, facts, body, origin);
+        return registry_refusal(401, facts, body, origin, redact);
     }
-    let answer = decode_registry_error(401, facts, body, origin);
+    let answer = decode_registry_error(401, facts, body, origin, redact);
     if answer
         .code
         .as_deref()
@@ -364,6 +408,8 @@ pub(super) fn unauthorized(facts: &AnswerFacts, body: &str, origin: &RegistryOri
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    const NOTHING: fn(&mut String) = |_| {};
 
     fn without(secret: &'static str) -> impl FnOnce(&mut String) {
         move |text| {
@@ -415,6 +461,98 @@ mod tests {
         assert_eq!(shown.chars().count(), MAX_MESSAGE_CHARS);
     }
 
+    #[test]
+    fn text_a_caller_read_finds_a_password_holding_url_delimiters_whole() {
+        let shown = registry_text_without_secrets(
+            "login https://deploy:pa@ss?wo#rd@proxy.test/npm failed",
+            without("pa@ss?wo#rd"),
+        );
+
+        assert_eq!(shown, "login https://proxy.test/npm failed");
+    }
+
+    #[test]
+    fn text_a_caller_read_loses_a_secret_a_line_break_or_tab_splits() {
+        for split in [
+            "npm_0123\n456789abcdef",
+            "npm_0123\r\n456789abcdef",
+            "npm_0123\t456789abcdef",
+        ] {
+            let shown = registry_text_without_secrets(
+                &format!("refused {split} now"),
+                without("npm_0123456789abcdef"),
+            );
+
+            assert_eq!(shown, "refused <redacted> now", "{split:?}");
+        }
+    }
+
+    #[test]
+    fn reads_the_message_from_the_first_field_a_registry_puts_it_in() {
+        for (body, expected) in [
+            (serde_json::json!({"error": "e", "message": "m"}), Some("e")),
+            (
+                serde_json::json!({"message": "m", "detail": "d"}),
+                Some("m"),
+            ),
+            (
+                serde_json::json!({"type": "about:blank", "title": "Bad Request", "status": 400, "detail": "d"}),
+                Some("d"),
+            ),
+            (serde_json::json!({"reason": "r", "title": "t"}), Some("r")),
+            (serde_json::json!({"title": "t"}), Some("t")),
+            (serde_json::json!({"error": "  ", "detail": "d"}), Some("d")),
+            (serde_json::json!({"error": {"message": "nested"}}), None),
+            (serde_json::json!({}), None),
+        ] {
+            assert_eq!(registry_error_message(&body), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_code_that_repeats_a_request_secret_is_not_kept() {
+        let redact = |text: &mut String| *text = text.replace("lpm_secret123", "<redacted>");
+        for body in [
+            r#"{"error":"denied","code":"lpm_secret123"}"#,
+            r#"{"error":"denied","code":"X_lpm_secret123_Y"}"#,
+        ] {
+            let answer = decode_registry_error(401, &json(), body, &custom(), &redact);
+            assert_eq!(answer.code, None, "{body}");
+        }
+        let answer = decode_registry_error(
+            401,
+            &json(),
+            r#"{"error":"lpm_secret123"}"#,
+            &lpm(),
+            &redact,
+        );
+        assert_eq!(answer.code, None);
+        assert!(
+            !answer.message.contains("lpm_secret123"),
+            "{}",
+            answer.message
+        );
+    }
+
+    #[test]
+    fn a_text_answer_is_redacted_before_its_first_line_is_taken() {
+        let answer = decode_registry_error(
+            500,
+            &AnswerFacts::default(),
+            "denied npm_0123\n456789abcdef via https://u:p-s3cret@proxy.test/x?sig=q\nnext",
+            &custom(),
+            &|text: &mut String| {
+                if let std::borrow::Cow::Owned(redacted) =
+                    lpm_common::redact_exact_secret(text, "npm_0123456789abcdef")
+                {
+                    *text = redacted;
+                }
+            },
+        );
+
+        assert_eq!(answer.message, "denied <redacted> via https://proxy.test/x");
+    }
+
     fn lpm() -> RegistryOrigin {
         RegistryOrigin {
             origin: "https://lpm.dev".into(),
@@ -443,6 +581,7 @@ mod tests {
             &json(),
             r#"{"error":"@lpm.dev/acme.ui needs a license.","code":"LICENSE_REQUIRED"}"#,
             &lpm(),
+            &NOTHING,
         );
         assert_eq!(answer.message, "@lpm.dev/acme.ui needs a license.");
         assert_eq!(answer.code.as_deref(), Some("LICENSE_REQUIRED"));
@@ -459,7 +598,7 @@ mod tests {
             (r#"{"title":"t"}"#, "t"),
         ] {
             assert_eq!(
-                decode_registry_error(400, &json(), body, &custom()).message,
+                decode_registry_error(400, &json(), body, &custom(), &NOTHING).message,
                 expected
             );
         }
@@ -469,11 +608,11 @@ mod tests {
     fn takes_a_legacy_lpm_worker_code_from_error_only_from_lpm() {
         let body =
             r#"{"error":"npm_firewall_auth_required","message":"Sign in to use the firewall."}"#;
-        let answer = decode_registry_error(401, &json(), body, &lpm());
+        let answer = decode_registry_error(401, &json(), body, &lpm(), &NOTHING);
         assert_eq!(answer.code.as_deref(), Some("npm_firewall_auth_required"));
         assert_eq!(answer.message, "Sign in to use the firewall.");
 
-        let other = decode_registry_error(401, &json(), body, &custom());
+        let other = decode_registry_error(401, &json(), body, &custom(), &NOTHING);
         assert_eq!(other.code, None);
         assert_eq!(other.message, "npm_firewall_auth_required");
     }
@@ -489,6 +628,7 @@ mod tests {
             &facts,
             "<html><body><h1>502 Bad Gateway</h1>\n<p>cloudflare</p></body></html>",
             &custom(),
+            &NOTHING,
         );
         assert_eq!(answer.body_kind, RegistryBodyKind::Html);
         assert!(!answer.message_from_registry);
@@ -502,7 +642,7 @@ mod tests {
 
     #[test]
     fn says_an_empty_answer_gave_no_reason() {
-        let answer = decode_registry_error(404, &AnswerFacts::default(), "", &custom());
+        let answer = decode_registry_error(404, &AnswerFacts::default(), "", &custom(), &NOTHING);
         assert_eq!(
             answer.message,
             "npm.example.com answered HTTP 404 Not Found without saying why."
@@ -516,7 +656,7 @@ mod tests {
             "x".repeat(5000)
         );
         let body = serde_json::json!({ "error": message }).to_string();
-        let answer = decode_registry_error(403, &json(), &body, &custom());
+        let answer = decode_registry_error(403, &json(), &body, &custom(), &NOTHING);
         assert!(!answer.message.contains('\n'));
         assert!(!answer.message.contains('\u{1b}'));
         assert!(!answer.message.contains('\u{202e}'));
@@ -530,6 +670,7 @@ mod tests {
             &json(),
             r#"{"error":"bad","code":"\u001b[31mRED"}"#,
             &lpm(),
+            &NOTHING,
         );
         assert_eq!(answer.code, None);
     }
@@ -541,6 +682,7 @@ mod tests {
             &json(),
             r#"{"error":"failed","code":"INTERNAL_ERROR","requestId":"req_0123"}"#,
             &lpm(),
+            &NOTHING,
         );
         assert_eq!(answer.request_id.as_deref(), Some("req_0123"));
 
@@ -567,10 +709,10 @@ mod tests {
     fn only_lpm_can_answer_as_lpm_firewall() {
         let body = r#"{"error":"blocked_by_lpm_firewall","package":"evil","verdict":"malicious"}"#;
         assert!(matches!(
-            registry_refusal(403, &json(), body, &lpm()),
+            registry_refusal(403, &json(), body, &lpm(), &NOTHING),
             LpmError::NpmFirewallBlocked(_)
         ));
-        let spoof = registry_refusal(403, &json(), body, &custom());
+        let spoof = registry_refusal(403, &json(), body, &custom(), &NOTHING);
         assert!(matches!(spoof, LpmError::RegistryHttp(_)));
         assert!(spoof.is_forbidden());
     }
@@ -586,6 +728,7 @@ mod tests {
             &facts,
             r#"{"error":"Your organization used its monthly download quota. Ask its administrator to raise it.","code":"QUOTA_EXHAUSTED"}"#,
             &custom(),
+            &NOTHING,
         );
         assert!(error.is_rate_limited());
         assert_eq!(error.error_code(), "rate_limited");
@@ -619,7 +762,7 @@ mod tests {
             ..AnswerFacts::default()
         };
         assert!(matches!(
-            registry_refusal(429, &facts, "", &lpm()),
+            registry_refusal(429, &facts, "", &lpm(), &NOTHING),
             LpmError::RateLimited {
                 retry_after_secs: 3600
             }
@@ -633,7 +776,7 @@ mod tests {
             ..AnswerFacts::default()
         };
         let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>Request has expired &amp; can&apos;t be used</Message><RequestId>R2-7f</RequestId></Error>";
-        let answer = decode_registry_error(403, &facts, body, &custom());
+        let answer = decode_registry_error(403, &facts, body, &custom(), &NOTHING);
         assert_eq!(answer.body_kind, RegistryBodyKind::Xml);
         assert_eq!(answer.code.as_deref(), Some("AccessDenied"));
         assert_eq!(answer.message, "Request has expired & can't be used");
@@ -644,6 +787,7 @@ mod tests {
             &AnswerFacts::default(),
             "<Error><Code>NoSuchKey</Code></Error>",
             &custom(),
+            &NOTHING,
         );
         assert_eq!(sniffed.body_kind, RegistryBodyKind::Xml);
         assert!(!sniffed.message_from_registry);
@@ -660,11 +804,11 @@ mod tests {
             ..AnswerFacts::default()
         };
         assert_eq!(
-            decode_registry_error(503, &facts, "", &lpm()).retry_after_secs,
+            decode_registry_error(503, &facts, "", &lpm(), &NOTHING).retry_after_secs,
             Some(30)
         );
         assert_eq!(
-            decode_registry_error(403, &facts, "", &lpm()).retry_after_secs,
+            decode_registry_error(403, &facts, "", &lpm(), &NOTHING).retry_after_secs,
             None
         );
     }
@@ -677,7 +821,7 @@ mod tests {
                 "code": code,
             })
             .to_string();
-            let error = unauthorized(&json(), &body, &lpm());
+            let error = unauthorized(&json(), &body, &lpm(), &NOTHING);
             assert!(
                 matches!(&error, LpmError::RegistryHttp(answer) if answer.status == 401 && answer.code.as_deref() == Some(code)),
                 "{code}: {error:?}"
@@ -699,12 +843,15 @@ mod tests {
             "<html>401</html>",
         ] {
             assert!(
-                matches!(unauthorized(&json(), body, &lpm()), LpmError::AuthRequired),
+                matches!(
+                    unauthorized(&json(), body, &lpm(), &NOTHING),
+                    LpmError::AuthRequired
+                ),
                 "{body}"
             );
         }
         assert!(matches!(
-            unauthorized(&json(), r#"{"error":"bad token","code":"ORG_TOKEN_UNAVAILABLE"}"#, &custom()),
+            unauthorized(&json(), r#"{"error":"bad token","code":"ORG_TOKEN_UNAVAILABLE"}"#, &custom(), &NOTHING),
             LpmError::RegistryHttp(answer) if answer.registry_kind == RegistryKind::Custom
         ));
     }

@@ -1,5 +1,4 @@
 use base64::Engine as _;
-use lpm_common::LpmError;
 use reqwest::header::{AUTHORIZATION, HeaderMap, PROXY_AUTHORIZATION};
 
 use super::AnswerFacts;
@@ -83,31 +82,6 @@ pub(super) fn redact_credentials(text: &mut String, headers: &HeaderMap) {
         if let Some(secret) = headers.get(name).and_then(|value| value.to_str().ok()) {
             redact_secret(text, secret);
         }
-    }
-}
-
-/// `error`, a refusal decoded from an answer, with `redact` applied to the
-/// text it shows from that answer.
-pub(super) fn redact_refusal_text(error: LpmError, redact: impl Fn(&mut String)) -> LpmError {
-    match error {
-        LpmError::RegistryHttp(mut answer) => {
-            redact(&mut answer.message);
-            for text in [&mut answer.notice, &mut answer.request_id]
-                .into_iter()
-                .flatten()
-            {
-                redact(text);
-            }
-            LpmError::RegistryHttp(answer)
-        }
-        LpmError::Http {
-            status,
-            mut message,
-        } => {
-            redact(&mut message);
-            LpmError::Http { status, message }
-        }
-        other => other,
     }
 }
 
