@@ -605,7 +605,12 @@ where
             "a process the dev server started still holds its output open, so lpm stopped waiting for it"
         );
     }
-    compose_shell_and_shutdown_result(status_result, shutdown_result, owner_cleanup_result)
+    compose_shell_and_shutdown_result(
+        status_result,
+        stop_requested.load(std::sync::atomic::Ordering::Acquire),
+        shutdown_result,
+        owner_cleanup_result,
+    )
 }
 
 /// Joins the threads forwarding the dev server's output once they reach its
@@ -658,27 +663,39 @@ fn cleanup_verified_endpoint_owner_with(
     })
 }
 
+/// The dev server's result once lpm has stopped what it left running: the
+/// first failure keeps its code, with any later one in its message. A server
+/// that failed on its own, not because lpm stopped it (`stopped`), failed
+/// first, so its exit status is what lpm exits with.
 fn compose_shell_and_shutdown_result(
     status_result: Result<ExitStatus, LpmError>,
+    stopped: bool,
     shutdown_result: Result<(), LpmError>,
     owner_cleanup_result: Result<(), LpmError>,
 ) -> Result<ExitStatus, LpmError> {
-    let status_result = match (status_result, shutdown_result) {
-        (Ok(status), Ok(())) => Ok(status),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(primary), Err(shutdown)) => Err(crate::orchestrator::with_follow_up_failure(
+    let compose = |status_result: Result<ExitStatus, LpmError>,
+                   follow_up: Result<(), LpmError>,
+                   what: &str| {
+        let follow_up = match follow_up {
+            Ok(()) => return status_result,
+            Err(follow_up) => follow_up,
+        };
+        let primary = match status_result {
+            Ok(status) if status.success() || stopped => return Err(follow_up),
+            Ok(status) => LpmError::ExitCode(exit_code(&status)),
+            Err(primary) => primary,
+        };
+        Err(crate::orchestrator::with_follow_up_failure(
             primary,
-            format_args!("shutdown boundary also failed: {shutdown}"),
-        )),
+            format_args!("{what} also failed: {follow_up}"),
+        ))
     };
-    match (status_result, owner_cleanup_result) {
-        (Ok(status), Ok(())) => Ok(status),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(primary), Err(owner_cleanup)) => Err(crate::orchestrator::with_follow_up_failure(
-            primary,
-            format_args!("verified endpoint owner cleanup also failed: {owner_cleanup}"),
-        )),
-    }
+    let status_result = compose(status_result, shutdown_result, "shutdown boundary");
+    compose(
+        status_result,
+        owner_cleanup_result,
+        "verified endpoint owner cleanup",
+    )
 }
 
 #[cfg(unix)]
@@ -2145,6 +2162,7 @@ mod tests {
 
         let error = compose_shell_and_shutdown_result(
             Ok(status),
+            false,
             Ok(()),
             Err(LpmError::Dev(
                 "injected verified owner cleanup failure".to_string(),
@@ -2156,6 +2174,58 @@ mod tests {
             error
                 .to_string()
                 .contains("injected verified owner cleanup failure")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_dev_script_keeps_its_exit_status_when_owner_cleanup_also_fails() {
+        let status = Command::new("sh").args(["-c", "exit 42"]).status().unwrap();
+
+        let mut result = None;
+        let warnings = crate::orchestrator::warnings(|| {
+            result = Some(compose_shell_and_shutdown_result(
+                Ok(status),
+                false,
+                Ok(()),
+                Err(LpmError::Dev(
+                    "injected verified owner cleanup failure".to_string(),
+                )),
+            ));
+        });
+
+        assert!(
+            matches!(result, Some(Err(LpmError::ExitCode(42)))),
+            "{result:?}"
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("injected verified owner cleanup failure"),
+            "{warnings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_dev_script_reports_the_owner_cleanup_failure_instead_of_its_stop_status() {
+        let status = Command::new("sh")
+            .args(["-c", "kill -TERM $$"])
+            .status()
+            .unwrap();
+
+        let error = compose_shell_and_shutdown_result(
+            Ok(status),
+            true,
+            Ok(()),
+            Err(LpmError::Dev(
+                "injected verified owner cleanup failure".to_string(),
+            )),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, LpmError::Dev(message) if message.contains("injected verified owner cleanup failure")),
+            "{error:?}"
         );
     }
 

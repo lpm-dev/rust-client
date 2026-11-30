@@ -1950,7 +1950,7 @@ pub(crate) fn with_follow_up_failure(
 ) -> LpmError {
     let (error, unreported) = primary.with_note(follow_up);
     if let Some(note) = unreported {
-        ui_warn(&note);
+        ui_warn(&sanitize_terminal_inline(&note));
     }
     error
 }
@@ -6042,6 +6042,28 @@ require('net').createServer().listen(Number(process.env.PORT), '127.0.0.1');
 
         assert!(matches!(error, Some(LpmError::ExitCode(3))), "{error:?}");
         assert_eq!(warnings, ["shutdown boundary also failed: proxy stopped"]);
+    }
+
+    #[test]
+    fn a_warned_follow_up_failure_has_its_terminal_controls_removed() {
+        let warnings = warnings(|| {
+            let _ = with_follow_up_failure(
+                LpmError::ExitCode(3),
+                "cleanup also failed: \x1b]8;;https://evil.example\x07click\x1b]8;;\x07\nnext",
+            );
+        });
+
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            !warnings[0].chars().any(char::is_control),
+            "{:?}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].starts_with("cleanup also failed: "),
+            "{:?}",
+            warnings[0]
+        );
     }
 
     #[test]

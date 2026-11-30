@@ -196,9 +196,19 @@ fn cached_installed_versions(
     load: impl FnOnce() -> Result<Vec<String>, lpm_common::LpmError>,
 ) -> Result<&[String], lpm_common::LpmError> {
     cache
-        .get_or_init(|| load().map_err(|error| error.to_string()))
+        .get_or_init(|| load().map_err(runtime_message))
         .as_deref()
-        .map_err(|error| lpm_common::LpmError::Runtime(error.clone()))
+        .map_err(|message| lpm_common::LpmError::Runtime(message.clone()))
+}
+
+/// `error`'s message without the label of its own kind, which
+/// [`lpm_common::LpmError::Runtime`] replaces with its own.
+fn runtime_message(error: lpm_common::LpmError) -> String {
+    match error {
+        lpm_common::LpmError::Io(error) => error.to_string(),
+        lpm_common::LpmError::Runtime(message) => message,
+        other => other.to_string(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -574,6 +584,28 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(first, ["22.12.0"]);
         assert_eq!(second, ["22.12.0"]);
+    }
+
+    #[test]
+    fn a_cached_inventory_failure_is_a_runtime_error_without_a_second_label() {
+        let cache = OnceLock::new();
+        let load = || {
+            Err(lpm_common::LpmError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "runtimes directory is unreadable",
+            )))
+        };
+
+        for error in [
+            cached_installed_versions(&cache, load).unwrap_err(),
+            cached_installed_versions(&cache, load).unwrap_err(),
+        ] {
+            assert_eq!(error.error_code(), "runtime");
+            assert_eq!(
+                error.to_string(),
+                "runtime error: runtimes directory is unreadable"
+            );
+        }
     }
 
     #[test]
