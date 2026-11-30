@@ -687,7 +687,9 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
                         });
                 }
                 _ if !is_known_npm_config_key(attr) => {
-                    cfg.push_unknown_config(diagnostic_key, source_label, lineno);
+                    let shown = split_scoped_key(diagnostic_key)
+                        .is_some_and(|(_, attr)| reads_as_config_key_name(attr));
+                    cfg.push_unknown_config(shown.then_some(diagnostic_key), source_label, lineno);
                 }
                 _ => {}
             }
@@ -826,8 +828,31 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
     }
 
     if !is_known_npm_config_key(key) {
-        cfg.push_unknown_config(diagnostic_key, source_label, lineno);
+        cfg.push_unknown_config(
+            reads_as_config_key_name(diagnostic_key).then_some(diagnostic_key),
+            source_label,
+            lineno,
+        );
     }
+}
+
+/// Whether an unknown key reads as a config key name, as a misspelled one
+/// does, so a diagnostic can quote it: lowercase words joined by `-`, `_` or
+/// `.`, none of them long or mixing letters with digits. A token written on
+/// a line of its own, which `.npmrc` reads as a key, doesn't, and isn't
+/// repeated.
+fn reads_as_config_key_name(key: &str) -> bool {
+    const LONGEST_WORD: usize = 24;
+    key.len() <= 64
+        && key.bytes().any(|byte| byte.is_ascii_lowercase())
+        && key.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'.')
+        })
+        && key.split(['-', '_', '.']).all(|word| {
+            word.len() <= LONGEST_WORD
+                && !(word.bytes().any(|byte| byte.is_ascii_digit())
+                    && word.bytes().any(|byte| byte.is_ascii_lowercase()))
+        })
 }
 
 impl NpmrcConfig {
@@ -1245,6 +1270,37 @@ mod tests {
         assert!(cfg.warnings.is_empty(), "warnings: {:?}", cfg.warnings);
         assert_eq!(cfg.errors.len(), 1, "errors: {:?}", cfg.errors);
         assert!(cfg.errors[0].contains("registri"));
+    }
+
+    #[test]
+    fn a_token_on_a_line_of_its_own_is_not_echoed_as_an_unknown_key() {
+        for token in [
+            "npm_AbCdEf0123456789GhIjKlMnOpQrStUvWx",
+            "0b5a3f2e-9c1d-4e7a-8b6f-2d4c6a8e0f13",
+        ] {
+            for strict in [false, true] {
+                let content =
+                    format!("strict-npmrc={strict}\n{token}\n//registry.npmjs.org/:{token}\n");
+                let cfg = NpmrcConfig::parse(&content, "test", &no_env);
+                let diagnostics: Vec<&String> = cfg.warnings.iter().chain(&cfg.errors).collect();
+
+                for line in ["test:2", "test:3"] {
+                    assert!(
+                        diagnostics
+                            .iter()
+                            .any(|diagnostic| diagnostic.contains(line)
+                                && diagnostic.contains("unknown npm config")),
+                        "the unknown key on {line} must still be reported: {diagnostics:?}"
+                    );
+                }
+                assert!(
+                    diagnostics
+                        .iter()
+                        .all(|diagnostic| !diagnostic.contains(token)),
+                    "a token-shaped key leaked through npmrc diagnostics: {diagnostics:?}"
+                );
+            }
+        }
     }
 
     #[test]
