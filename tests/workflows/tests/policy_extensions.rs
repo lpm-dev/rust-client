@@ -167,6 +167,40 @@ fn json_install_policy_extension_tarball_url_refusal_leaves_out_the_url_credenti
 
 const CREDENTIAL_LOG_LINE: &str = "feed https://lpm-test-user:lpm-test-secret@example.invalid/feed?token=lpm-test-token unavailable";
 
+/// The bytes of an extension's stderr that an install reads before it stops.
+const POLICY_EXTENSION_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
+
+/// Child stderr that carries URL secrets, each with the text the reported
+/// failure keeps from it.
+fn credential_stderr_fixtures() -> Vec<(String, &'static str)> {
+    // Escape sequences take no room once removed, so the URL the capture
+    // limit cuts before its `@` would be the first thing the preview shows.
+    let mut straddling = String::from("feed unavailable\n");
+    let cut_url = "https://lpm-test-user:lpm-test";
+    let padding = POLICY_EXTENSION_STDERR_CAPTURE_BYTES - cut_url.len() - straddling.len();
+    straddling.push_str(&"\u{1b}[0m".repeat(padding / 4));
+    straddling.push_str(&" ".repeat(padding % 4));
+    straddling.push_str(
+        "https://lpm-test-user:lpm-test-secret@example.invalid/feed?token=lpm-test-token",
+    );
+    vec![
+        (
+            CREDENTIAL_LOG_LINE.to_owned(),
+            "feed https://example.invalid/feed unavailable",
+        ),
+        (
+            "feed https://example.invalid/feed?note=it's&sig=lpm-test-token unavailable".to_owned(),
+            "feed https://example.invalid/feed unavailable",
+        ),
+        (
+            "feed https://lpm-test-user:lpm-test-secret@example.invalid/feed\nretrying later"
+                .to_owned(),
+            "feed https://example.invalid/feed retrying later",
+        ),
+        (straddling, "feed unavailable"),
+    ]
+}
+
 fn assert_no_child_stderr_credentials(output: &std::process::Output) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -178,91 +212,89 @@ fn assert_no_child_stderr_credentials(output: &std::process::Output) {
 
 #[tokio::test]
 async fn json_install_policy_extension_failing_closed_leaves_child_stderr_credentials_out() {
-    let mock = MockRegistry::start().await;
-    mount_policy_package(&mock).await;
-    let project = TempProject::empty(&format!(
-        r#"{{
-  "name": "policy-extension-stderr-block",
-  "version": "1.0.0",
-  "dependencies": {{ "{POLICY_PACKAGE}": "{POLICY_VERSION}" }}
-}}"#
-    ));
-    write_policy_extension_config(
-        &project,
-        &policy_extension_command(&["--stderr", CREDENTIAL_LOG_LINE, "--exit", "3"]),
-        "enforce",
-        Some("block"),
-    );
-
-    let output = lpm_with_registry(&project, &mock.url())
-        .args(["--json", "install", "--no-security-summary", "--no-skills"])
-        .output()
-        .expect("failed to run install with a failing policy extension");
-
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let envelope = assertions::parse_json_output(&output.stdout);
-    assert_eq!(envelope["error_code"], "install_policy", "{envelope}");
-    let error = envelope["error"].as_str().unwrap();
-    assert!(error.contains("failed closed"), "{envelope}");
-    assert!(
-        error.contains("feed https://example.invalid/feed unavailable"),
-        "{envelope}"
-    );
-    assert_no_child_stderr_credentials(&output);
-}
-
-#[tokio::test]
-async fn install_policy_extension_warning_and_json_stats_leave_child_stderr_credentials_out() {
-    for json in [false, true] {
+    for (stderr_line, kept) in credential_stderr_fixtures() {
         let mock = MockRegistry::start().await;
         mount_policy_package(&mock).await;
         let project = TempProject::empty(&format!(
             r#"{{
-  "name": "policy-extension-stderr-warn",
+  "name": "policy-extension-stderr-block",
   "version": "1.0.0",
   "dependencies": {{ "{POLICY_PACKAGE}": "{POLICY_VERSION}" }}
 }}"#
         ));
         write_policy_extension_config(
             &project,
-            &policy_extension_command(&["--stderr", CREDENTIAL_LOG_LINE, "--exit", "3"]),
+            &policy_extension_command(&["--stderr", &stderr_line, "--exit", "3"]),
             "enforce",
-            Some("warn"),
+            Some("block"),
         );
 
-        let mut command = lpm_with_registry(&project, &mock.url());
-        command.args(["install", "--no-security-summary", "--no-skills"]);
-        if json {
-            command.args(["--json", "--timing"]);
-        }
-        let output = command
+        let output = lpm_with_registry(&project, &mock.url())
+            .args(["--json", "install", "--no-security-summary", "--no-skills"])
             .output()
             .expect("failed to run install with a failing policy extension");
 
-        assert!(
-            output.status.success(),
-            "on-error = warn must let the install continue (json={json}):\n{}",
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let reported = if json {
-            let envelope = assertions::parse_json_output(&output.stdout);
-            envelope["timing"]["policy_extensions"]["extensions"][0]["error"]
-                .as_str()
-                .unwrap_or_else(|| panic!("the extension's failure is reported: {envelope}"))
-                .to_owned()
-        } else {
-            String::from_utf8_lossy(&output.stderr).into_owned()
-        };
-        assert!(
-            reported.contains("feed https://example.invalid/feed unavailable"),
-            "json={json}: {reported}"
-        );
+        let envelope = assertions::parse_json_output(&output.stdout);
+        assert_eq!(envelope["error_code"], "install_policy", "{envelope}");
+        let error = envelope["error"].as_str().unwrap();
+        assert!(error.contains("failed closed"), "{envelope}");
+        assert!(error.contains(kept), "{kept}: {envelope}");
         assert_no_child_stderr_credentials(&output);
+    }
+}
+
+#[tokio::test]
+async fn install_policy_extension_warning_and_json_stats_leave_child_stderr_credentials_out() {
+    for (stderr_line, kept) in credential_stderr_fixtures() {
+        for json in [false, true] {
+            let mock = MockRegistry::start().await;
+            mount_policy_package(&mock).await;
+            let project = TempProject::empty(&format!(
+                r#"{{
+  "name": "policy-extension-stderr-warn",
+  "version": "1.0.0",
+  "dependencies": {{ "{POLICY_PACKAGE}": "{POLICY_VERSION}" }}
+}}"#
+            ));
+            write_policy_extension_config(
+                &project,
+                &policy_extension_command(&["--stderr", &stderr_line, "--exit", "3"]),
+                "enforce",
+                Some("warn"),
+            );
+
+            let mut command = lpm_with_registry(&project, &mock.url());
+            command.args(["install", "--no-security-summary", "--no-skills"]);
+            if json {
+                command.args(["--json", "--timing"]);
+            }
+            let output = command
+                .output()
+                .expect("failed to run install with a failing policy extension");
+
+            assert!(
+                output.status.success(),
+                "on-error = warn must let the install continue (json={json}):\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let reported = if json {
+                let envelope = assertions::parse_json_output(&output.stdout);
+                envelope["timing"]["policy_extensions"]["extensions"][0]["error"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("the extension's failure is reported: {envelope}"))
+                    .to_owned()
+            } else {
+                String::from_utf8_lossy(&output.stderr).into_owned()
+            };
+            assert!(reported.contains(kept), "json={json}, {kept}: {reported}");
+            assert_no_child_stderr_credentials(&output);
+        }
     }
 }
 

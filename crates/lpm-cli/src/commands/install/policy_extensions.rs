@@ -1027,15 +1027,44 @@ where
     Ok(LimitedOutput { bytes, truncated })
 }
 
+/// The extension's stderr as its failure reports it: one line, without URL
+/// secrets, cut to the preview length.
+///
+/// The order matters. A capture cut at its limit can end inside a URL
+/// before the `@` or `?` that marks its secrets, so its last, incomplete
+/// line is left out. Line breaks become spaces before anything else, since
+/// the sanitizer would turn them into `?`, which the redactor reads as the
+/// start of a query. Escape sequences go before redaction, as removing one
+/// can join a secret back together, and the preview is cut only once
+/// nothing secret is left in it.
 fn stderr_preview(stderr: &LimitedOutput) -> String {
-    if stderr.bytes.is_empty() {
+    let captured = if stderr.truncated {
+        let complete = stderr
+            .bytes
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .unwrap_or(0);
+        &stderr.bytes[..complete]
+    } else {
+        &stderr.bytes[..]
+    };
+    if captured.is_empty() && !stderr.truncated {
         return String::new();
     }
-    let lossy = String::from_utf8_lossy(&stderr.bytes);
-    // Redacted before the preview is cut, so the cut can't split a URL's
-    // userinfo or query from the part that marks it as one.
-    let sanitized = lpm_common::sanitize_terminal_inline(&lossy);
-    let mut preview = bounded(lpm_http::redact_urls_in_text(&sanitized).into_owned(), 512);
+    let flattened: String = String::from_utf8_lossy(captured)
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let stripped = lpm_common::strip_terminal_escapes(&flattened);
+    let redacted = lpm_http::redact_urls_in_text(&stripped);
+    let sanitized = lpm_common::sanitize_terminal_inline(&redacted);
+    let mut preview = bounded(sanitized.trim().to_owned(), 512);
     if stderr.truncated {
         preview.push_str("...");
     }
@@ -1373,6 +1402,45 @@ command = ["./policy-extension"]
             err.to_string()
                 .contains("do not support remote tarball URL dependency `tarball-pkg`")
         );
+    }
+
+    #[test]
+    fn stderr_preview_leaves_out_a_url_the_capture_limit_cut_before_its_userinfo_ends() {
+        let mut bytes = b"feed unavailable\n".to_vec();
+        bytes.extend_from_slice("\u{1b}[0m".repeat(64).as_bytes());
+        bytes.extend_from_slice(b"https://lpm-test-user:lpm-test");
+
+        let preview = stderr_preview(&LimitedOutput {
+            bytes,
+            truncated: true,
+        });
+
+        assert_eq!(preview, ": feed unavailable...");
+    }
+
+    #[test]
+    fn stderr_preview_keeps_the_line_after_a_url_that_ends_a_line() {
+        let preview = stderr_preview(&LimitedOutput {
+            bytes: b"feed https://lpm-test-user:lpm-test-secret@example.invalid/feed\r\nretrying\tlater\n"
+                .to_vec(),
+            truncated: false,
+        });
+
+        assert_eq!(
+            preview,
+            ": feed https://example.invalid/feed  retrying later"
+        );
+    }
+
+    #[test]
+    fn stderr_preview_redacts_a_secret_an_escape_sequence_split() {
+        let preview = stderr_preview(&LimitedOutput {
+            bytes: b"feed https://example.invalid/feed?sig=lpm-\x1b[0mtest-token unavailable"
+                .to_vec(),
+            truncated: false,
+        });
+
+        assert_eq!(preview, ": feed https://example.invalid/feed unavailable");
     }
 
     #[test]
