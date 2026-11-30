@@ -357,7 +357,7 @@ fn unlock_scopes_command_accepts_year_long_ttl() {
             "default",
             ApprovalScope::default_unlock_scopes(),
             &project,
-            MAX_UNLOCK_TTL_SECS,
+            UnlockTtl::from_secs(MAX_UNLOCK_TTL_SECS).unwrap(),
             false,
             None,
             &[],
@@ -3036,7 +3036,7 @@ fn an_unlock_whose_native_approval_backend_fails_reports_native_approval() {
             unlock_global_scopes_command(
                 "cooldown-bypass",
                 &[ApprovalScope::CooldownBypass],
-                600,
+                UnlockTtl::from_secs(600).unwrap(),
                 false,
                 &[],
             )
@@ -3057,7 +3057,13 @@ fn a_floor_edit_unlock_does_not_stand_in_for_firewall_bypass_approval() {
     let temp = tempdir().unwrap();
     with_test_env(temp.path(), || {
         with_test_native_auth_result("approve", || {
-            unlock_global_scopes_command("floor-edit", &[ApprovalScope::FloorEdit], 600, false, &[])
+            unlock_global_scopes_command(
+                "floor-edit",
+                &[ApprovalScope::FloorEdit],
+                UnlockTtl::from_secs(600).unwrap(),
+                false,
+                &[],
+            )
         })
         .unwrap();
 

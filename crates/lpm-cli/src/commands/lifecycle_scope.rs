@@ -7,10 +7,49 @@ const COMMAND: &str = "trust lifecycle-scope";
 const PROJECT_SCOPE: &str = "project";
 const TRUSTED_SCOPES_KEY: &str = "trustedScopes";
 
+const SCOPE_SELECTOR_EXPECTED: &str = "expected one lowercase npm scope wildcard such as `@company/*`. Use `lpm approve-scripts <package>` for one package";
+
+/// One npm scope wildcard, such as `@company/*`, as `trust lifecycle-scope
+/// add` and `remove` take it. Only [`ScopeSelectorArg`] makes one.
+#[derive(Clone, Debug)]
+pub(crate) struct ScopeSelector(String);
+
+impl ScopeSelector {
+    fn parse(raw: &str) -> Option<Self> {
+        is_scope_selector(raw).then(|| Self(raw.to_owned()))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The parser for a `trust lifecycle-scope` selector. Its error explains
+/// on its first line, which is all a JSON `error` keeps, and shows the
+/// selector apart, since one spanning lines would cut that line short.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScopeSelectorArg;
+
+impl clap::builder::TypedValueParser for ScopeSelectorArg {
+    type Value = ScopeSelector;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<ScopeSelector, clap::Error> {
+        let raw = clap::builder::StringValueParser::new().parse_ref(cmd, arg, value)?;
+        ScopeSelector::parse(&raw).ok_or_else(|| {
+            crate::cli::value_validation_error(cmd, arg, SCOPE_SELECTOR_EXPECTED, Some(raw))
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LifecycleScopeOperation<'a> {
-    Add(&'a str),
-    Remove(&'a str),
+    Add(&'a ScopeSelector),
+    Remove(&'a ScopeSelector),
     List,
 }
 
@@ -25,7 +64,7 @@ impl<'a> LifecycleScopeOperation<'a> {
 
     fn selector(self) -> Option<&'a str> {
         match self {
-            Self::Add(selector) | Self::Remove(selector) => Some(selector),
+            Self::Add(selector) | Self::Remove(selector) => Some(selector.as_str()),
             Self::List => None,
         }
     }
@@ -135,14 +174,7 @@ fn edit_scopes(
         validate_scope_selectors("package.json > lpm > scripts > trustedScopes", &existing)
             .map_err(LpmError::PackageJson)?;
     let normalized = operation.mutates() && scopes != existing;
-    let selector = operation
-        .selector()
-        .map(|selector| normalize_scope_selector("lifecycle scope selector", selector))
-        .transpose()
-        .map_err(|message| LpmError::Usage {
-            kind: lpm_common::UsageKind::InvalidValue,
-            message,
-        })?;
+    let selector = operation.selector().map(str::to_owned);
     let changed = match operation {
         LifecycleScopeOperation::Add(_) => {
             let selector = selector.as_ref().expect("add has a selector");
@@ -182,20 +214,21 @@ fn validate_scope_selectors(source: &str, scopes: &[String]) -> Result<Vec<Strin
 }
 
 fn normalize_scope_selector(source: &str, raw: &str) -> Result<String, String> {
-    let Some(scope) = raw
-        .strip_prefix('@')
-        .and_then(|value| value.strip_suffix("/*"))
-    else {
-        return Err(invalid_scope(source, raw));
-    };
-    if raw.trim() != raw
-        || raw.chars().any(char::is_whitespace)
-        || raw.len() > 214
-        || !is_valid_npm_scope(scope)
-    {
-        return Err(invalid_scope(source, raw));
+    if is_scope_selector(raw) {
+        Ok(raw.to_string())
+    } else {
+        Err(format!(
+            "{source} `{raw}` is invalid; {SCOPE_SELECTOR_EXPECTED}"
+        ))
     }
-    Ok(raw.to_string())
+}
+
+fn is_scope_selector(raw: &str) -> bool {
+    raw.strip_prefix('@')
+        .and_then(|value| value.strip_suffix("/*"))
+        .is_some_and(|scope| {
+            !raw.chars().any(char::is_whitespace) && raw.len() <= 214 && is_valid_npm_scope(scope)
+        })
 }
 
 fn is_valid_npm_scope(scope: &str) -> bool {
@@ -211,12 +244,6 @@ fn is_valid_npm_scope(scope: &str) -> bool {
             || byte.is_ascii_digit()
             || matches!(byte, b'-' | b'_' | b'.' | b'~')
     })
-}
-
-fn invalid_scope(source: &str, raw: &str) -> String {
-    format!(
-        "{source} `{raw}` is invalid; expected one lowercase npm scope wildcard such as `@company/*`. Use `lpm approve-scripts <package>` for one package"
-    )
 }
 
 fn project_scopes(manifest: &serde_json::Value) -> Result<Vec<String>, LpmError> {
@@ -433,26 +460,57 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_selector_argument_is_usage_and_an_invalid_stored_scope_is_package_json() {
-        let argument = edit_scopes(Vec::new(), LifecycleScopeOperation::Add("react")).unwrap_err();
+    fn the_selector_parser_explains_a_refusal_on_its_first_line_and_shows_the_value_apart() {
+        use clap::builder::TypedValueParser as _;
+        let command = clap::Command::new("lpm");
+        let argument = clap::Arg::new("selector").value_name("SCOPE");
+
+        for raw in ["react", "@company/\n*"] {
+            let error = ScopeSelectorArg
+                .parse_ref(&command, Some(&argument), std::ffi::OsStr::new(raw))
+                .unwrap_err();
+
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            let first_line = error.to_string();
+            let first_line = first_line.lines().next().unwrap_or_default();
+            assert!(
+                first_line.contains("expected one lowercase npm scope wildcard"),
+                "{raw:?}: {first_line}"
+            );
+            assert_eq!(
+                error
+                    .get(clap::error::ContextKind::InvalidValue)
+                    .map(ToString::to_string),
+                Some(raw.to_owned())
+            );
+        }
+        assert_eq!(
+            ScopeSelectorArg
+                .parse_ref(
+                    &command,
+                    Some(&argument),
+                    std::ffi::OsStr::new("@company/*")
+                )
+                .unwrap()
+                .as_str(),
+            "@company/*"
+        );
+    }
+
+    #[test]
+    fn an_invalid_stored_scope_is_a_package_json_error() {
         let stored =
             edit_scopes(vec!["react".to_string()], LifecycleScopeOperation::List).unwrap_err();
 
-        assert_eq!(argument.error_code(), "usage");
-        assert!(
-            argument
-                .to_string()
-                .contains("lifecycle scope selector `react` is invalid"),
-            "{argument}"
-        );
         assert_eq!(stored.error_code(), "package_json");
     }
 
     #[test]
     fn duplicate_add_reports_selector_unchanged_after_storage_normalization() {
+        let selector = ScopeSelector::parse("@company/*").unwrap();
         let result = edit_scopes(
             vec!["@company/*".to_string(), "@company/*".to_string()],
-            LifecycleScopeOperation::Add("@company/*"),
+            LifecycleScopeOperation::Add(&selector),
         )
         .unwrap();
 
@@ -463,9 +521,10 @@ mod tests {
 
     #[test]
     fn absent_remove_reports_selector_unchanged_after_storage_normalization() {
+        let selector = ScopeSelector::parse("@internal/*").unwrap();
         let result = edit_scopes(
             vec!["@company/*".to_string(), "@company/*".to_string()],
-            LifecycleScopeOperation::Remove("@internal/*"),
+            LifecycleScopeOperation::Remove(&selector),
         )
         .unwrap();
 

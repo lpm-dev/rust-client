@@ -157,16 +157,15 @@ fn parse_package_filter(raw: &str) -> Result<String, String> {
 
 /// clap `value_parser` for `lpm security unlock --ttl`: a duration such as
 /// `10m`, `1h` or `30d`, of at most a year.
-fn parse_unlock_ttl(raw: &str) -> Result<u64, String> {
+fn parse_unlock_ttl(raw: &str) -> Result<security_approval::UnlockTtl, String> {
     let secs = crate::release_age_config::parse_duration(raw)
         .map_err(|_| "use a duration such as `10m`, `1h`, `30d` or `365d`".to_owned())?;
-    if !(1..=security_approval::MAX_UNLOCK_TTL_SECS).contains(&secs) {
-        return Err(format!(
+    security_approval::UnlockTtl::from_secs(secs).ok_or_else(|| {
+        format!(
             "unlock ttl must be between 1 and {} seconds",
             security_approval::MAX_UNLOCK_TTL_SECS
-        ));
-    }
-    Ok(secs)
+        )
+    })
 }
 
 #[derive(Debug, Subcommand)]
@@ -186,7 +185,7 @@ pub enum SecurityCmd {
 
         /// Time to keep the unlock active (`10m`, `1h`, `30d`, `365d`).
         #[arg(long, default_value = "10m", value_parser = parse_unlock_ttl)]
-        ttl: u64,
+        ttl: security_approval::UnlockTtl,
 
         /// Restrict the unlock to one or more package names.
         #[arg(long = "package", value_name = "PKG", value_parser = parse_package_filter)]
@@ -265,13 +264,13 @@ pub async fn run(
             packages,
         } => {
             ensure_supported_package_filters(*scope, packages)?;
-            let ttl_secs = *ttl;
+            let ttl_secs = ttl.as_secs();
             let target = resolve_unlock_target(project.as_deref(), *global);
             let grant = if target.kind == UnlockTargetKind::Global {
                 security_approval::unlock_global_scopes_command(
                     scope.as_str(),
                     &scope.resolve_scopes(),
-                    ttl_secs,
+                    *ttl,
                     json_output,
                     packages,
                 )?
@@ -280,7 +279,7 @@ pub async fn run(
                     scope.as_str(),
                     &scope.resolve_scopes(),
                     target.project_dir.as_deref().expect("project target path"),
-                    ttl_secs,
+                    *ttl,
                     json_output,
                     None,
                     packages,
@@ -850,9 +849,12 @@ mod tests {
 
     #[test]
     fn unlock_ttl_accepts_a_year_and_refuses_zero_longer_or_unreadable_durations() {
-        assert_eq!(parse_unlock_ttl("10m"), Ok(600));
         assert_eq!(
-            parse_unlock_ttl("365d"),
+            parse_unlock_ttl("10m").map(security_approval::UnlockTtl::as_secs),
+            Ok(600)
+        );
+        assert_eq!(
+            parse_unlock_ttl("365d").map(security_approval::UnlockTtl::as_secs),
             Ok(security_approval::MAX_UNLOCK_TTL_SECS)
         );
         for raw in ["0", "366d"] {

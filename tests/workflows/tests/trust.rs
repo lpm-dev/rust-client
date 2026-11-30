@@ -1264,6 +1264,44 @@ fn trust_lifecycle_scope_add_and_list_write_only_project_scope_trust() {
 }
 
 #[test]
+fn trust_lifecycle_scope_with_a_package_selector_is_a_usage_error_before_reading_the_project() {
+    let project = TempProject::empty("{}");
+    std::fs::remove_file(project.path().join("package.json")).unwrap();
+
+    for action in ["add", "remove"] {
+        let output = lpm(&project)
+            .args(["--json", "trust", "lifecycle-scope", action, "react"])
+            .output()
+            .expect("failed to run trust lifecycle-scope with a package selector");
+
+        assert_eq!(output.status.code(), Some(2), "{action}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], "usage", "{action}: {envelope}");
+        assert_eq!(envelope["value"], "react", "{action}: {envelope}");
+        assert!(
+            envelope["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("expected one lowercase npm scope wildcard")),
+            "{action}: {envelope}"
+        );
+    }
+
+    let output = lpm(&project)
+        .args(["--json", "trust", "lifecycle-scope", "add", "@company/\n*"])
+        .output()
+        .expect("failed to run trust lifecycle-scope with a multi-line selector");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("expected one lowercase npm scope wildcard")),
+        "a multi-line selector must keep the explanation: {envelope}"
+    );
+}
+
+#[test]
 fn trust_lifecycle_scope_duplicate_add_is_a_byte_stable_noop() {
     let project = TempProject::empty(
         r#"{"name":"lifecycle-scope-trust","version":"1.0.0","lpm":{"scripts":{"trustedScopes":["@company/*"]}}}"#,
@@ -1507,7 +1545,7 @@ fn trust_lifecycle_scope_selector_that_is_not_a_scope_wildcard_is_a_usage_error(
     assert_eq!(output.status.code(), Some(2));
     let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(envelope["error_code"], "usage", "{envelope}");
-    assert_eq!(envelope["kind"], "invalid_value", "{envelope}");
+    assert_eq!(envelope["kind"], "value_validation", "{envelope}");
     assert_eq!(std::fs::read(path).unwrap(), before);
 }
 

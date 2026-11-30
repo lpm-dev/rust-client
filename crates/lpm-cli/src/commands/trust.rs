@@ -90,8 +90,11 @@ pub enum LifecycleScopeCmd {
     /// Trust all packages in one npm scope to run lifecycle scripts.
     Add {
         /// Scope wildcard to trust, such as @company/*.
-        #[arg(value_name = "SCOPE")]
-        selector: String,
+        #[arg(
+            value_name = "SCOPE",
+            value_parser = crate::commands::lifecycle_scope::ScopeSelectorArg
+        )]
+        selector: crate::commands::lifecycle_scope::ScopeSelector,
         /// Emit machine-readable JSON instead of human output.
         #[arg(long)]
         json: bool,
@@ -99,8 +102,11 @@ pub enum LifecycleScopeCmd {
     /// Remove lifecycle trust for one npm scope.
     Remove {
         /// Scope wildcard to remove, such as @company/*.
-        #[arg(value_name = "SCOPE")]
-        selector: String,
+        #[arg(
+            value_name = "SCOPE",
+            value_parser = crate::commands::lifecycle_scope::ScopeSelectorArg
+        )]
+        selector: crate::commands::lifecycle_scope::ScopeSelector,
         /// Emit machine-readable JSON instead of human output.
         #[arg(long)]
         json: bool,
