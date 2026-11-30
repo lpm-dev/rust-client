@@ -874,6 +874,36 @@ server.listen(port, '127.0.0.1', () => {
     );
 }
 
+#[test]
+fn dev_json_auto_install_against_an_unreachable_registry_keeps_the_install_error_code() {
+    let project = TempProject::empty(
+        r#"{"name":"dev-auto-install-offline","version":"1.0.0","scripts":{"dev":"node index.js"},"dependencies":{"dev-fixture-dep":"1.0.0"}}"#,
+    );
+    project.write_file("index.js", "console.log('must not start');\n");
+
+    let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+        .args(["--json", "dev", "--no-open", "--no-dashboard"])
+        .output()
+        .expect("run lpm --json dev against an unreachable registry");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "stdout must hold one JSON envelope ({error}); stdout:\n{}\nstderr:\n{stderr}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+    assert_eq!(output.status.code(), Some(1), "{envelope}\n{stderr}");
+    assert_eq!(envelope["error_code"], "resolution_failed", "{envelope}");
+    assert_eq!(envelope["error"]["kind"], "fetch_failed", "{envelope}");
+    assert!(
+        stderr.contains("auto-install failed; use --no-install to skip dependency installation"),
+        "a structured install error can't carry the step, so it is warned:\n{stderr}"
+    );
+    assert!(!project.file_exists("node_modules/dev-fixture-dep"));
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn dev_json_reports_the_dev_error_code_when_the_https_frontend_port_is_taken() {

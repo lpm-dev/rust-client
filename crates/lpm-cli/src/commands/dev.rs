@@ -3910,27 +3910,35 @@ async fn auto_install_if_stale(
             let elapsed = start.elapsed();
             Ok(format!("installed in {}", format_duration(elapsed)))
         }
+        Err(error) => Err(auto_install_failure(error)),
+    }
+}
+
+/// The error `lpm dev` reports when its dependency install fails: the
+/// install's own error, so its code survives, with the step it stopped
+/// and how to skip it joined to the message.
+fn auto_install_failure(error: LpmError) -> LpmError {
+    match error {
         // A firewall block keeps its kind, so the error names the command that
         // lets the versions through. The install showed the versions under
         // the gag, so they are shown here.
-        Err(LpmError::NpmFirewallBlocked(blocked)) => {
+        LpmError::NpmFirewallBlocked(blocked) => {
             for line in crate::cli::npm_firewall_block_package_lines(&blocked) {
                 crate::install_ui::detail_line(line);
             }
-            Err(LpmError::NpmFirewallBlocked(blocked))
+            LpmError::NpmFirewallBlocked(blocked)
         }
-        // A project the install refuses, as on a drive that can't hold
-        // node_modules, keeps the error's own kind, which names no script.
-        Err(LpmError::ProjectFile(message)) => Err(LpmError::ProjectFile(format!(
+        LpmError::ProjectFile(message) => LpmError::ProjectFile(format!(
             "auto-install failed: {message}\n    Use --no-install to skip dependency installation."
-        ))),
-        // A prompt cancelled inside the install keeps its exit status.
-        Err(cancelled @ LpmError::ExitCode(_)) => Err(cancelled),
-        Err(error) => {
-            crate::output::warn(
-                "auto-install failed. Use --no-install to skip dependency installation.",
-            );
-            Err(error)
+        )),
+        cancelled @ LpmError::ExitCode(_) => cancelled,
+        error => {
+            let (error, unreported) = error
+                .with_note("auto-install failed; use --no-install to skip dependency installation");
+            if let Some(note) = unreported {
+                crate::output::warn(&note);
+            }
+            error
         }
     }
 }
@@ -5174,6 +5182,23 @@ mod tests {
             "lpm dev error: update LPM dev frontend upstream failed; restoring local proxy \
              routes also failed: internal error: local proxy route publisher stopped before \
              rollback"
+        );
+        assert!(
+            matches!(cancelled, LpmError::ExitCode(130)),
+            "{cancelled:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_auto_install_keeps_the_install_error_code_and_names_the_step() {
+        let failed = auto_install_failure(LpmError::Network("registry unreachable".to_string()));
+        let cancelled = auto_install_failure(LpmError::ExitCode(130));
+
+        assert_eq!(failed.error_code(), "network", "{failed:?}");
+        assert_eq!(
+            failed.to_string(),
+            "network error: registry unreachable; auto-install failed; use --no-install to skip \
+             dependency installation"
         );
         assert!(
             matches!(cancelled, LpmError::ExitCode(130)),
