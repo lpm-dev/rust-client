@@ -287,7 +287,9 @@ pub(crate) fn write_refusal(
         checked_at: now_secs(),
     };
     let content = serde_json::to_vec_pretty(&record).map_err(|error| {
-        LpmError::Registry(format!("failed to serialize a skill review: {error}"))
+        LpmError::Json(serde::ser::Error::custom(format!(
+            "failed to serialize a skill review: {error}"
+        )))
     })?;
     with_record_locked(&path, || Ok(lpm_common::write_file_atomic(&path, content)?))
 }
@@ -358,7 +360,9 @@ fn mark_pending_for(
 
 fn save(path: &Path, record: &ReviewRecord) -> Result<(), LpmError> {
     let mut content = serde_json::to_vec_pretty(record).map_err(|error| {
-        LpmError::Registry(format!("failed to serialize a review record: {error}"))
+        LpmError::Json(serde::ser::Error::custom(format!(
+            "failed to serialize a review record: {error}"
+        )))
     })?;
     content.push(b'\n');
     lpm_common::write_file_atomic(path, content)?;

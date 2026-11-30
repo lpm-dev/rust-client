@@ -817,7 +817,7 @@ fn cache_path(scope: &str) -> Option<PathBuf> {
 /// Why the verdict cache couldn't be read.
 enum CacheReadError {
     /// Reading it failed, which may pass: what it holds is unknown.
-    Unreadable(String),
+    Unreadable(lpm_common::BoundedReadError),
     /// It holds something no LPM writes: too large, not UTF-8 or not JSON.
     Corrupt,
 }
@@ -837,7 +837,7 @@ fn read_cache_stamped(
         return Ok(None);
     };
     let unreadable = |error: lpm_common::BoundedReadError| match error {
-        lpm_common::BoundedReadError::Io { .. } => CacheReadError::Unreadable(error.to_string()),
+        lpm_common::BoundedReadError::Io { .. } => CacheReadError::Unreadable(error),
         _ => CacheReadError::Corrupt,
     };
     let Some((file, stamp)) = open_cache(&path).map_err(unreadable)? else {
@@ -862,7 +862,9 @@ fn read_cache_stamped(
 fn fitted_cache(file: &mut CacheFile) -> Result<Vec<u8>, lpm_common::LpmError> {
     loop {
         let mut content = serde_json::to_vec_pretty(&*file).map_err(|error| {
-            lpm_common::LpmError::Registry(format!("failed to serialize Socket verdicts: {error}"))
+            lpm_common::LpmError::Json(serde::ser::Error::custom(format!(
+                "failed to serialize Socket verdicts: {error}"
+            )))
         })?;
         content.push(b'\n');
         if content.len() as u64 <= MAX_CACHE_BYTES || file.verdicts.is_empty() {
@@ -901,8 +903,9 @@ fn with_cache(
             Ok(file) => file.unwrap_or_default(),
             Err(CacheReadError::Corrupt) => CacheFile::default(),
             Err(CacheReadError::Unreadable(error)) => {
-                return Err(lpm_common::LpmError::Registry(format!(
-                    "the verdict cache couldn't be read, so LPM left it as it is: {error}"
+                return Err(lpm_common::LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("the verdict cache couldn't be read, so LPM left it as it is: {error}"),
                 )));
             }
         };

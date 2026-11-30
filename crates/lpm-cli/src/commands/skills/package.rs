@@ -87,7 +87,7 @@ pub(crate) fn materialize(
     let target = root.join(&package);
     let had_previous = match std::fs::symlink_metadata(&target) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "refusing to replace package skill path that is not a regular directory: {}",
                 target.display()
             )));
@@ -101,7 +101,7 @@ pub(crate) fn materialize(
         .then(|| materialized_directory_manifest(&target, &package))
         .flatten();
     if had_previous && previous.is_none() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "package skills contain local changes or an invalid manifest: {}. Back up and move this directory before retrying",
             target.display()
         )));
@@ -146,9 +146,9 @@ pub(crate) fn materialize(
         (manifest.package.clone(), version.to_string(), approvals)
     });
     let mut manifest_content = serde_json::to_vec_pretty(&manifest).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Json(serde::ser::Error::custom(format!(
             "failed to serialize package skill manifest: {error}"
-        ))
+        )))
     })?;
     manifest_content.push(b'\n');
     std::fs::write(staging.path().join(MANIFEST_FILE), manifest_content)?;
@@ -166,9 +166,12 @@ pub(crate) fn materialize(
         if had_previous && let Err(restore_error) = std::fs::rename(&backup, &target) {
             let retained_backup = backup_root.keep();
             let _ = std::fs::remove_dir_all(&staging_path);
-            return Err(LpmError::Registry(format!(
-                "failed to replace package skills: {error}; failed to restore previous skills: {restore_error}. Previous files remain in {}",
-                retained_backup.join("previous").display()
+            return Err(LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "failed to replace package skills: {error}; failed to restore previous skills: {restore_error}. Previous files remain in {}",
+                    retained_backup.join("previous").display()
+                ),
             )));
         }
         let _ = std::fs::remove_dir_all(&staging_path);
@@ -198,9 +201,9 @@ pub(crate) fn mark_added(project_dir: &Path, package: &str) -> Result<(), LpmErr
     }
     manifest.origin = SetOrigin::Added;
     let mut content = serde_json::to_vec_pretty(&manifest).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Json(serde::ser::Error::custom(format!(
             "failed to serialize package skill manifest: {error}"
-        ))
+        )))
     })?;
     content.push(b'\n');
     lpm_common::write_file_atomic(&directory.join(MANIFEST_FILE), content)?;
@@ -256,7 +259,7 @@ pub(crate) fn validate_response(response: &SkillsResponse) -> Result<(), LpmErro
             Some(version) => format!("{}@{version}", response.name),
             None => response.name.clone(),
         };
-        return Err(LpmError::Registry(reason.message(&label)));
+        return Err(LpmError::Skills(reason.message(&label)));
     }
     validate(&response.skills)
 }
@@ -353,13 +356,13 @@ pub(crate) fn remove(project_dir: &Path, package: &str) -> Result<u64, LpmError>
         Err(error) => return Err(LpmError::Io(error)),
     };
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "refusing to remove package skill path that is not a regular directory: {}",
             directory.display()
         )));
     }
     if materialized_directory_manifest(&directory, &package).is_none() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "package skills contain local changes or an invalid manifest: {}. Back up and move this directory before retrying",
             directory.display()
         )));
@@ -713,9 +716,9 @@ fn materialized_content(skill: &Skill) -> Result<Cow<'_, str>, LpmError> {
 
 fn push_yaml_string(output: &mut String, value: &str) -> Result<(), LpmError> {
     let encoded = serde_json::to_string(value).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Json(serde::ser::Error::custom(format!(
             "failed to encode package skill frontmatter: {error}"
-        ))
+        )))
     })?;
     output.push_str(&encoded);
     Ok(())
@@ -838,9 +841,10 @@ mod tests {
     fn unavailable_skills_name_the_version_and_keep_existing_skills() {
         let error = validate_response(&response(Some("rejected"), Some(false), 1)).unwrap_err();
 
+        assert_eq!(error.error_code(), "skills");
         assert_eq!(
             error.to_string(),
-            "registry error: package skills for @lpm.dev/owner.package@1.0.0 were rejected by security review; existing skills were kept"
+            "skills error: package skills for @lpm.dev/owner.package@1.0.0 were rejected by security review; existing skills were kept"
         );
     }
 

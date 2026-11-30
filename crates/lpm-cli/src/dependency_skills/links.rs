@@ -308,9 +308,12 @@ impl TargetDir {
         self.directory
             .rename(skill, &store, &retired)
             .map_err(|error| {
-                LpmError::Registry(format!(
-                    "LPM's copy at {} couldn't be moved aside to remove it, so it stays for now: {error}",
-                    self.path.join(skill).display()
+                LpmError::Io(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "LPM's copy at {} couldn't be moved aside to remove it, so it stays for now: {error}",
+                        self.path.join(skill).display()
+                    ),
                 ))
             })?;
         let moved = store
@@ -325,10 +328,13 @@ impl TargetDir {
                 std::ffi::OsStr::new(skill),
             )
             .map_err(|error| {
-                LpmError::Registry(format!(
-                    "{} changed before LPM could remove it and couldn't be put back; it is at {}: {error}",
-                    self.path.join(skill).display(),
-                    site.store_dir().join(&retired).display()
+                LpmError::Io(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{} changed before LPM could remove it and couldn't be put back; it is at {}: {error}",
+                        self.path.join(skill).display(),
+                        site.store_dir().join(&retired).display()
+                    ),
                 ))
             })?;
             return Ok(false);

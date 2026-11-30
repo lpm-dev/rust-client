@@ -98,7 +98,7 @@ impl PolicyEdit {
         for selector in selectors {
             let canonical = parse_selector(selector)
                 .map_err(|error| {
-                    LpmError::Registry(format!(
+                    LpmError::Internal(format!(
                         "`{selector}` is not a valid selector: {}",
                         error.message
                     ))
@@ -106,7 +106,7 @@ impl PolicyEdit {
                 .to_string();
             if !present.contains(&canonical) {
                 if entries.len() >= MAX_POLICY_ENTRIES {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Skills(format!(
                         "{} already holds {MAX_POLICY_ENTRIES} selectors; remove some before adding `{canonical}`",
                         source.key(&format!(".{}", list.key()))
                     )));
@@ -171,10 +171,10 @@ impl PolicyEdit {
     /// read. A global policy left empty is removed.
     pub(crate) fn write(&self) -> Result<(), LpmError> {
         let text = serde_json::to_string_pretty(&self.value).map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Json(serde::ser::Error::custom(format!(
                 "failed to serialize {}: {error}",
                 self.path.display()
-            ))
+            )))
         })?;
         let Some(lpm_root) = &self.lpm_root else {
             let current = lpm_common::read_text_regular_file_capped_with_metadata(

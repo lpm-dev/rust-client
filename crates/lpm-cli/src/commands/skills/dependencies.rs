@@ -30,7 +30,7 @@ pub struct LinkArgs {
     /// Selectors to allow, such as `#agent-browser` or
     /// `#agent-browser:skill(agent-browser)`. Without one, pick from the
     /// skills installed dependencies ship.
-    #[arg(value_name = "SELECTOR")]
+    #[arg(value_name = "SELECTOR", value_parser = crate::dependency_skills::validate_selector)]
     pub selectors: Vec<String>,
     /// Print what would be allowed and linked without changing files.
     #[arg(long)]
@@ -48,7 +48,11 @@ pub struct LinkArgs {
 pub struct UnlinkArgs {
     /// Selectors to stop linking: an equal `allow` entry is removed, and
     /// anything else is added to `deny`.
-    #[arg(value_name = "SELECTOR", required_unless_present = "all")]
+    #[arg(
+        value_name = "SELECTOR",
+        required_unless_present = "all",
+        value_parser = crate::dependency_skills::validate_selector
+    )]
     pub selectors: Vec<String>,
     /// Stop linking every dependency skill: drop every `allow` entry, keep
     /// the `deny` entries, and deny the packages whose skills link without
@@ -295,17 +299,13 @@ fn permission_summary(permission: SkillPermission, tools: &[String]) -> String {
 pub(super) async fn link(
     client: &lpm_registry::RegistryClient,
     project_dir: &Path,
-    args: LinkArgs,
+    mut args: LinkArgs,
     json_output: bool,
 ) -> Result<(), LpmError> {
     let scope = Scope::resolve(project_dir, args.global)?;
     let settings = settings()?;
     scope.ensure_links_are_ours()?;
-    let mut selectors = args
-        .selectors
-        .iter()
-        .map(|text| crate::dependency_skills::validate_selector(text).map_err(LpmError::Registry))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut selectors = std::mem::take(&mut args.selectors);
     if selectors.is_empty() {
         selectors = pick_selectors(&scope, settings, json_output)?;
         if selectors.is_empty() {
@@ -398,17 +398,13 @@ fn new_grants(before: &Inspection, after: &Inspection) -> usize {
 
 pub(super) async fn unlink(
     project_dir: &Path,
-    args: UnlinkArgs,
+    mut args: UnlinkArgs,
     json_output: bool,
 ) -> Result<(), LpmError> {
     let scope = Scope::resolve(project_dir, args.global)?;
     let settings = settings()?;
     scope.ensure_links_are_ours()?;
-    let selectors = args
-        .selectors
-        .iter()
-        .map(|text| crate::dependency_skills::validate_selector(text).map_err(LpmError::Registry))
-        .collect::<Result<Vec<_>, _>>()?;
+    let selectors = std::mem::take(&mut args.selectors);
     let mut edit = scope.edit()?;
     let shared = Settings {
         lpm_dev_packages: true,
@@ -548,7 +544,7 @@ fn pick_selectors(
 ) -> Result<Vec<String>, LpmError> {
     if !super::is_interactive(json_output) {
         let flag = scope.flag();
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "pass a selector, such as `lpm skills link{flag} '#agent-browser'`; `lpm skills deps{flag}` lists the skills installed packages ship"
         )));
     }

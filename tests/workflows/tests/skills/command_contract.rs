@@ -317,3 +317,178 @@ fn materialized_skill_with_many_directories_remains_readable() {
         .assert()
         .success();
 }
+
+fn json_failure(project: &TempProject, args: &[&str]) -> (Option<i32>, serde_json::Value) {
+    let output = lpm(project)
+        .arg("--json")
+        .args(args)
+        .output()
+        .expect("run lpm --json");
+    let envelope = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "lpm --json {} did not print one JSON envelope: {error}\nstdout: {}\nstderr: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.code(), envelope)
+}
+
+#[test]
+fn skill_source_mistakes_on_the_command_line_are_usage_errors() {
+    let project = TempProject::empty(r#"{"name":"skills","version":"1.0.0"}"#);
+
+    for (args, kind, message) in [
+        (
+            vec![
+                "skills",
+                "add",
+                "https://github.com/owner/repo?ref=main",
+                "--agent",
+                "codex",
+                "--project",
+                "--yes",
+            ],
+            "value_validation",
+            "must not include query strings or fragments",
+        ),
+        (
+            vec![
+                "skills",
+                "add",
+                "git@github.com:owner/repo.git",
+                "--agent",
+                "codex",
+                "--project",
+                "--yes",
+            ],
+            "value_validation",
+            "must be HTTPS GitHub URLs",
+        ),
+        (
+            vec![
+                "skills",
+                "add",
+                "https://github.com/owner/repo/blob/main/README.md",
+                "--agent",
+                "codex",
+                "--project",
+                "--yes",
+            ],
+            "value_validation",
+            "must point to a SKILL.md file",
+        ),
+        (
+            vec!["skills", "add", "@lpm.dev/owner.package@^1.0.0", "--yes"],
+            "value_validation",
+            "package skills require an exact version",
+        ),
+        (
+            vec!["skills", "add", "@lpm.dev/owner.package", "--copy", "--yes"],
+            "argument_conflict",
+            "apply only to standalone skills",
+        ),
+    ] {
+        let (status, envelope) = json_failure(&project, &args);
+
+        assert_eq!(status, Some(2), "{args:?}: {envelope}");
+        assert_eq!(envelope["error_code"], "usage", "{args:?}: {envelope}");
+        assert_eq!(envelope["kind"], kind, "{args:?}: {envelope}");
+        assert!(
+            envelope["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(message)),
+            "{args:?}: {envelope}"
+        );
+    }
+    assert!(!project.path().join(".lpm").exists());
+}
+
+#[test]
+fn managed_skill_commands_reject_a_missing_selection_and_an_update_agent_filter_before_running() {
+    let project = managed_project(&["codex"]);
+    let state = project.read_file("lpm-agent-skills.json");
+
+    for args in [
+        vec!["skills", "remove", "--yes"],
+        vec!["skills", "disable"],
+        vec!["skills", "update", "--yes"],
+        vec![
+            "skills",
+            "update",
+            "release-notes",
+            "--agent",
+            "codex",
+            "--yes",
+        ],
+    ] {
+        let (status, envelope) = json_failure(&project, &args);
+
+        assert_eq!(status, Some(2), "{args:?}: {envelope}");
+        assert_eq!(envelope["error_code"], "usage", "{args:?}: {envelope}");
+    }
+    assert_eq!(project.read_file("lpm-agent-skills.json"), state);
+    assert!(project.file_exists(".agents/skills/release-notes/SKILL.md"));
+}
+
+#[test]
+fn adding_a_local_file_that_is_not_skill_md_is_a_skills_error() {
+    let project = TempProject::empty(r#"{"name":"skills","version":"1.0.0"}"#);
+    project.write_file("README.md", "# Not a skill\n");
+
+    let (status, envelope) = json_failure(
+        &project,
+        &[
+            "skills",
+            "add",
+            "./README.md",
+            "--agent",
+            "codex",
+            "--project",
+            "--yes",
+        ],
+    );
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "skills", "{envelope}");
+    assert_eq!(
+        envelope["error"],
+        "skills error: a local file source must be named SKILL.md"
+    );
+}
+
+#[test]
+fn adding_several_skills_without_a_selection_names_each_candidate() {
+    let project = TempProject::empty(r#"{"name":"skills","version":"1.0.0"}"#);
+    seed_standard_skill(
+        &project,
+        "team-skills",
+        "release-notes",
+        "Summarize commits.",
+    );
+    seed_standard_skill(&project, "team-skills", "review", "Review the change.");
+
+    let (status, envelope) = json_failure(
+        &project,
+        &[
+            "skills",
+            "add",
+            "./team-skills",
+            "--agent",
+            "codex",
+            "--project",
+            "--yes",
+        ],
+    );
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "ambiguous", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("(release-notes, review)")),
+        "{envelope}"
+    );
+    assert!(!project.path().join(".lpm/managed-skills").exists());
+}
