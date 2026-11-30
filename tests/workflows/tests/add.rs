@@ -2854,6 +2854,53 @@ async fn add_json_with_declared_dependency_emits_one_document() {
 }
 
 #[tokio::test]
+async fn json_add_reports_a_source_package_catalog_dependency_as_a_source_package_error() {
+    let mock = MockRegistry::start().await;
+    let package = "catalog-dependency-source";
+    let lpm_config = serde_json::to_vec_pretty(&json!({
+        "ecosystem": "js",
+        "files": [{"src": "Source.ts"}]
+    }))
+    .unwrap();
+    let tarball = make_tarball_from_pkg_json(
+        json!({
+            "name": package,
+            "version": "1.0.0",
+            "dependencies": {"helper": "catalog:ui"}
+        }),
+        &[
+            ("lpm.config.json", lpm_config.as_slice()),
+            ("Source.ts", b"export const source = true;\n"),
+        ],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let manifest = r#"{"name":"host","version":"1.0.0","dependencies":{}}"#;
+    let project = TempProject::empty(manifest);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "add", package, "--yes", "--no-skills"])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "source_package", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("catalog references are not accepted"),
+        "{envelope}"
+    );
+    assert_eq!(project.read_file("package.json"), manifest);
+}
+
+#[tokio::test]
 async fn add_noninteractive_required_config_without_default_fails() {
     let mock = MockRegistry::start().await;
     let package = "missing-required-config-source";

@@ -74,7 +74,8 @@ pub(super) fn collect_source_pkg_deps(
                        seen: &mut HashSet<String>,
                        raw: &str|
      -> Result<(), LpmError> {
-        let (name, intent) = crate::save_spec::parse_user_save_intent(raw)?;
+        let (name, intent) = crate::save_spec::parse_save_intent(raw)
+            .map_err(|error| error.into_error(LpmError::SourcePackage))?;
         if matches!(intent, crate::save_spec::UserSaveIntent::Workspace(_)) {
             return Err(LpmError::Registry(format!(
                 "source-package dependencies must use registry specifications, not workspace: selectors: {}",

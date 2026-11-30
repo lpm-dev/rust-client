@@ -573,6 +573,28 @@ fn store_path_or_err_returns_typed_error_for_tarball_without_sri() {
 }
 
 #[test]
+fn store_path_or_err_reports_a_vanished_directory_source_as_a_dependency_source_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = PackageStore::at(dir.path());
+    for source in ["directory+../vanished", "link+../vanished"] {
+        let mut pkg = install_package_for_tarball("ignored", None);
+        pkg.source = source.to_string();
+        pkg.name = "local-lib".to_string();
+        pkg.version = "1.0.0".to_string();
+        pkg.tarball_url = None;
+
+        let err = pkg
+            .store_path_or_err(&store, dir.path(), None)
+            .expect_err("a missing source directory can't be linked");
+
+        assert_eq!(err.error_code(), "dependency_source", "{source}: {err}");
+        let msg = err.to_string();
+        assert!(msg.contains("../vanished"), "{source}: {msg}");
+        assert!(!msg.contains("invariant"), "{source}: {msg}");
+    }
+}
+
+#[test]
 fn store_path_or_err_succeeds_when_sri_recorded() {
     use lpm_common::integrity::{HashAlgorithm, Integrity};
 

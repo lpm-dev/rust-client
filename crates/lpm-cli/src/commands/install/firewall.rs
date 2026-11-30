@@ -1335,9 +1335,12 @@ fn npm_firewall_preflight_enforce_error(error: LpmError) -> LpmError {
         | LpmError::SessionExpired
         | LpmError::NpmFirewallEntitlementRequired { .. }) => error,
         error if error.is_credential_storage_failure() => error,
-        error @ (LpmError::RateLimited { .. }
-        | LpmError::RegistryHttp(_)
-        | LpmError::Internal(_)) => error,
+        error @ (LpmError::RateLimited { .. } | LpmError::Internal(_)) => error,
+        error @ LpmError::RegistryHttp(_) => {
+            let (error, unreported) = error.with_note("npm firewall verdict preflight failed");
+            debug_assert!(unreported.is_none(), "a registry answer carries a note");
+            error
+        }
         LpmError::Network(message) => {
             LpmError::Network(format!("npm firewall verdict preflight failed: {message}"))
         }
@@ -1405,6 +1408,34 @@ mod error_tests {
 
             assert_eq!(error.error_code(), code, "{error}");
         }
+    }
+
+    #[test]
+    fn enforced_preflight_names_itself_in_a_registry_answer_it_keeps() {
+        let answer = LpmError::RegistryHttp(Box::new(lpm_common::RegistryHttpError {
+            status: 400,
+            registry: "https://lpm.dev".into(),
+            registry_kind: lpm_common::RegistryKind::Lpm,
+            code: None,
+            message: "packages must be an array".into(),
+            message_from_registry: true,
+            body_kind: lpm_common::RegistryBodyKind::Json,
+            request_id: None,
+            retry_after_secs: None,
+            notice: None,
+            subject: None,
+            note: None,
+        }));
+
+        let error = npm_firewall_preflight_enforce_error(answer);
+
+        assert_eq!(error.http_status(), Some(400), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("packages must be an array"), "{message}");
+        assert!(
+            message.contains("npm firewall verdict preflight failed"),
+            "{message}"
+        );
     }
 
     #[test]

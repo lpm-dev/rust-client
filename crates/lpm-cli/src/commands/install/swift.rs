@@ -177,7 +177,7 @@ pub(super) async fn run_swift_install_spm_batch(
                 LpmError::Internal(format!("Swift target discovery failed: {error}"))
             })?
     }?;
-    let target_name = select_spm_target(&targets, options.yes)?;
+    let target_name = select_spm_target(&targets, options.yes, options.json_output)?;
     let dependencies = prepared
         .iter()
         .map(|package| crate::swift_manifest::RegistryDependency {
@@ -195,13 +195,28 @@ pub(super) async fn run_swift_install_spm_batch(
     finish_swift_batch(manifest_dir, &prepared, &edits, &target_name, None, options).await
 }
 
-fn select_spm_target(targets: &[String], yes: bool) -> Result<String, LpmError> {
+fn select_spm_target(targets: &[String], yes: bool, json_output: bool) -> Result<String, LpmError> {
+    use std::io::IsTerminal;
+
     match targets {
         [] => Err(LpmError::Swift(
             "No non-test targets found in Package.swift (binary and system targets cannot consume package products).".into(),
         )),
         [target] => Ok(target.clone()),
         [first, ..] if yes => Ok(first.clone()),
+        [first, ..]
+            if json_output || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() =>
+        {
+            Err(LpmError::ConfirmationRequired {
+                command: "lpm install",
+                change: format!(
+                    "add the package to `{}`, the first of {} targets in Package.swift",
+                    lpm_common::sanitize_terminal_inline(first),
+                    targets.len(),
+                ),
+                help: "Package.swift has more than one target that can use the package. Run it in an interactive terminal to choose one, or pass `--yes` to use the first.",
+            })
+        }
         _ => {
             let mut selection = cliclack::select("Which target should use this dependency?");
             for (index, target) in targets.iter().enumerate() {
@@ -834,10 +849,24 @@ mod tests {
 
     #[test]
     fn a_package_swift_without_a_consuming_target_is_a_swift_error() {
-        let error = select_spm_target(&[], true).unwrap_err();
+        let error = select_spm_target(&[], true, false).unwrap_err();
 
         assert_eq!(error.error_code(), "swift", "{error}");
         assert!(error.to_string().contains("No non-test targets"), "{error}");
+    }
+
+    #[test]
+    fn json_target_selection_asks_for_yes_instead_of_prompting() {
+        let targets = ["FirstTarget".to_string(), "SecondTarget".to_string()];
+
+        let error = select_spm_target(&targets, false, true).unwrap_err();
+
+        assert_eq!(error.error_code(), "confirmation_required", "{error}");
+        assert!(error.to_string().contains("FirstTarget"), "{error}");
+        assert_eq!(
+            select_spm_target(&targets, true, true).unwrap(),
+            "FirstTarget"
+        );
     }
 
     #[test]

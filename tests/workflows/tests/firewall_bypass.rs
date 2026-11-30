@@ -402,6 +402,10 @@ async fn an_install_prints_a_lifted_version_it_downloaded_before_a_verdict_reque
     );
     let error = stderr.find("answered HTTP 400").expect(&stderr);
     assert!(
+        stderr[error..].contains("npm firewall verdict preflight failed"),
+        "{stderr}"
+    );
+    assert!(
         notice < error,
         "the notice must come before the error: {stderr}"
     );
@@ -418,7 +422,11 @@ async fn an_install_reports_no_lifted_version_held_back_after_a_verdict_request_
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
-    assert!(stderr.contains("answered HTTP 400"), "{stderr}");
+    assert!(
+        stderr.contains("answered HTTP 400")
+            && stderr.contains("npm firewall verdict preflight failed"),
+        "{stderr}"
+    );
     assert_eq!(verdict_requests_naming(&mock, "agent-tool").await, 1);
     assert_eq!(verdict_requests_naming(&mock, "unchecked-tool").await, 1);
     assert!(!stderr.contains("LPM Firewall allowed"), "{stderr}");
@@ -1811,6 +1819,12 @@ async fn an_install_whose_verdict_request_fails_first_reports_no_held_back_versi
     assert_eq!(envelope["success"], false, "{envelope:#}");
     assert_eq!(envelope["error_code"], "http", "{envelope:#}");
     assert_eq!(envelope["http_status"], 400, "{envelope:#}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("npm firewall verdict preflight failed")),
+        "{envelope:#}"
+    );
     assert_eq!(verdict_requests_naming(&mock, "agent-tool").await, 1);
     assert_eq!(verdict_requests_naming(&mock, "unchecked-tool").await, 1);
     assert!(envelope.get("security").is_none(), "{envelope:#}");
@@ -2089,7 +2103,8 @@ async fn a_wrapper_reports_no_lifted_version_held_back_after_a_verdict_request_f
     assert!(
         envelope["fixes_failed"][0]["error"]
             .as_str()
-            .is_some_and(|error| error.contains("answered HTTP 400")),
+            .is_some_and(|error| error.contains("answered HTTP 400")
+                && error.contains("npm firewall verdict preflight failed")),
         "{envelope:#}"
     );
     assert_eq!(
@@ -2099,7 +2114,11 @@ async fn a_wrapper_reports_no_lifted_version_held_back_after_a_verdict_request_f
     );
     assert!(envelope.get("security").is_none(), "{envelope:#}");
     let stderr = String::from_utf8_lossy(&terminal.stderr);
-    assert!(stderr.contains("answered HTTP 400"), "{stderr}");
+    assert!(
+        stderr.contains("answered HTTP 400")
+            && stderr.contains("npm firewall verdict preflight failed"),
+        "{stderr}"
+    );
     assert_eq!(
         terminal_requests,
         [1, 1],
