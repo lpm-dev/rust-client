@@ -463,6 +463,7 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "code": "BROWSER_APPROVAL_REQUIRED",
                 "message": error.to_string(),
                 "action": action,
+                "help": error.help().map(|help| help.to_string()),
             }
         }),
         lpm_common::LpmError::BrowserApprovalUnavailable { action, help } => serde_json::json!({
@@ -2668,6 +2669,23 @@ mod tests {
         let json = json_error_value(&error);
         assert_eq!(json["error_code"], "auth_required");
         assert!(json.get("next_steps").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_browser_approval_the_registry_offered_carries_its_help_in_json() {
+        let error = lpm_common::LpmError::BrowserApprovalRequired {
+            action: "publish".into(),
+            auth_url: "https://lpm.dev/cli/approve/x".into(),
+            done_url: "https://lpm.dev/api/auth/cli-approvals/x/y".into(),
+            accepts_code: true,
+            has_passkey: true,
+        };
+
+        let json = json_error_value(&error);
+        assert_eq!(json["error_code"], "browser_approval_required");
+        let help = json["error"]["help"].as_str().unwrap();
+        assert!(help.contains("without `--json`"), "{help}");
+        assert!(!json.to_string().contains("cli-approvals"), "{json}");
     }
 
     #[test]
