@@ -962,19 +962,23 @@ fn reads_as_config_key_name(key: &str) -> bool {
 
 /// Whether `scope` reads as a credential rather than a name: it starts as
 /// an LPM or npm token does, or holds a run of letters and digits as long
-/// as a generated token's, 16 of hex or with a digit, or 24 of any.
+/// as a generated token's, 16 of hex or with a digit, or 24 of any, as it
+/// is or with its `-`, `_` and `.` taken out, as a UUID's hyphens split it.
 /// `n8n`, `auth0` and `web3` don't.
 fn scope_reads_as_token(scope: &str) -> bool {
-    scope.starts_with("lpm_")
-        || scope.starts_with("npm_")
-        || scope
-            .split(|ch: char| !ch.is_ascii_alphanumeric())
+    let reads_as_token = |text: &str| {
+        text.split(|ch: char| !ch.is_ascii_alphanumeric())
             .any(|run| {
                 run.len() >= 24
                     || (run.len() >= 16
                         && (run.bytes().all(|byte| byte.is_ascii_hexdigit())
                             || run.bytes().any(|byte| byte.is_ascii_digit())))
             })
+    };
+    scope.starts_with("lpm_")
+        || scope.starts_with("npm_")
+        || reads_as_token(scope)
+        || (scope.contains(['-', '_', '.']) && reads_as_token(&scope.replace(['-', '_', '.'], "")))
 }
 
 /// Whether `scope`, without its `@`, is a name npm accepts for a scope,
@@ -1659,6 +1663,8 @@ mod tests {
             "0123456789abcdef0123".to_owned(),
             "org-a1b2c3d4e5f6a7b8c9d0".to_owned(),
             "abcdefghijklmnopqrstuvwxyzabcdef".to_owned(),
+            "3f2a1b4c-5d6e-4f80-9a1b-2c3d4e5f6071".to_owned(),
+            "a1b2c3d4.e5f6a7b8_c9d0e1f2".to_owned(),
         ] {
             for line in [
                 format!("@{scope}:registry="),
