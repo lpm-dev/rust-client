@@ -710,10 +710,10 @@ fn read_pinned_runtime_version(
     ) {
         Ok(content) => content,
         Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(LpmError::Io(std::io::Error::new(error.kind(), error))),
     };
     let config: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
-        .map_err(|e| LpmError::Runtime(format!("failed to parse lpm.json: {e}")))?;
+        .map_err(|e| LpmError::ProjectFile(format!("failed to parse lpm.json: {e}")))?;
 
     Ok(config["runtime"][runtime.as_str()]
         .as_str()
@@ -751,7 +751,7 @@ fn lpm_json_update_error(error: lpm_common::LpmJsonTransactionError) -> LpmError
         Transaction::ProjectDirectory { source, .. } | Transaction::Write { source, .. } => {
             Some(source.kind())
         }
-        Transaction::Read(_) | Transaction::ReadLocalState(_) => Some(std::io::ErrorKind::Other),
+        Transaction::Read(read) | Transaction::ReadLocalState(read) => Some(read.kind()),
         _ => None,
     };
     match kind {
@@ -968,5 +968,51 @@ mod tests {
             assert!(error.to_string().contains("lpm.json"));
             assert_eq!(std::fs::read_to_string(path).unwrap(), input);
         }
+    }
+
+    #[test]
+    fn lpm_json_read_failures_keep_their_io_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lpm.json"), [0xff, 0xfe]).unwrap();
+        let denied = || lpm_common::BoundedReadError::Io {
+            path: dir.path().join("lpm.json"),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        };
+        let kind_of = |error: LpmError| match error {
+            LpmError::Io(error) => error.kind(),
+            other => panic!("expected an I/O error, got {other:?}"),
+        };
+
+        assert_eq!(
+            kind_of(read_pinned_runtime_version(dir.path(), RuntimeKind::Node).unwrap_err()),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            kind_of(write_runtime_pin(dir.path(), RuntimeKind::Node, "22.5.0").unwrap_err()),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            kind_of(lpm_json_update_error(
+                lpm_common::LpmJsonTransactionError::Read(denied())
+            )),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            kind_of(lpm_json_update_error(
+                lpm_common::LpmJsonTransactionError::ReadLocalState(denied())
+            )),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn read_pinned_runtime_version_reports_malformed_lpm_json_as_a_project_file_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lpm.json"), "{ malformed").unwrap();
+
+        let error = read_pinned_runtime_version(dir.path(), RuntimeKind::Node).unwrap_err();
+
+        assert_eq!(error.error_code(), "project_file", "{error}");
+        assert!(error.to_string().contains("failed to parse lpm.json"));
     }
 }

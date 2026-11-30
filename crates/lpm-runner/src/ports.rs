@@ -4590,10 +4590,10 @@ fn clear_port_overrides_from(path: &Path, project_dir: &Path) -> Result<(), LpmE
             Ok(content) => content,
             Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(()),
             Err(error) => {
-                return Err(LpmError::Io(std::io::Error::other(format!(
-                    "read saved port state {}: {error}",
-                    path.display()
-                ))));
+                return Err(LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("read saved port state {}: {error}", path.display()),
+                )));
             }
         };
     let mut doc: toml::value::Table = toml::from_str(&content).map_err(|error| {
@@ -6442,6 +6442,25 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
         assert_eq!(error.error_code(), "ports");
         assert!(error.to_string().contains("parse saved port state"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[unterminated");
+    }
+
+    #[test]
+    fn clear_port_overrides_keeps_the_io_kind_of_an_unreadable_saved_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("ports.toml");
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+
+        let error = clear_port_overrides_from(&path, tmp.path()).unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                LpmError::Io(error)
+                    if error.kind() == std::io::ErrorKind::InvalidData
+                        && error.to_string().contains("read saved port state")
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]

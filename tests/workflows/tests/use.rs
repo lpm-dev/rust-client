@@ -1174,6 +1174,30 @@ fn use_pin_bun_lts_rejects_with_clear_message() {
 }
 
 #[test]
+fn use_remove_reports_a_malformed_lpm_json_as_a_project_file_error_and_keeps_the_runtime() {
+    let project = TempProject::empty(r#"{"name":"use-remove-bad-config","version":"1.0.0"}"#);
+    seed_installed_node(&project, "20.18.0");
+    project.write_file("lpm.json", "{ malformed");
+
+    let output = lpm(&project)
+        .args(["--json", "use", "remove", "node@20.18.0"])
+        .output()
+        .expect("failed to run lpm use remove with a malformed lpm.json");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the failure must be one JSON document");
+    assert_eq!(envelope["error_code"], "project_file", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("failed to parse lpm.json")),
+        "{envelope}"
+    );
+    assert!(managed_node_dir(&project, "20.18.0").exists());
+}
+
+#[test]
 fn use_remove_major_spec_removes_all_matching_installed_versions() {
     let project = TempProject::empty(r#"{"name":"use-remove","version":"1.0.0"}"#);
     seed_installed_node(&project, "22.12.0");
