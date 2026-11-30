@@ -827,6 +827,46 @@ fn swift_registry_url_with_a_query_is_usage_when_typed_and_config_from_the_envir
     assert!(!project.file_exists(".swiftpm"));
 }
 
+/// `0.0.0.0` reaches the mock registry, and SwiftPM setup refuses it: an
+/// HTTP registry has to be a loopback address.
+#[cfg(unix)]
+#[tokio::test]
+async fn swift_install_reports_a_typed_registry_swift_cannot_use_as_a_swift_error() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = swift_project();
+    let registry_url = mock.url().replacen("127.0.0.1", "0.0.0.0", 1);
+    let mut command = lpm(&project);
+    configure_fake_swift(&mut command, &project, &["FirstTarget"], 0);
+
+    let output = command
+        .args([
+            "--json",
+            "--registry",
+            &registry_url,
+            "--insecure",
+            "install",
+            SWIFT_PACKAGE,
+        ])
+        .output()
+        .expect("run Swift install with a registry Swift can't use");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        combined_output(&output)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "swift", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Swift registry setup requires an HTTPS base URL")),
+        "{envelope}"
+    );
+}
+
 #[tokio::test]
 async fn swift_install_uses_current_swift_project_before_parent_npm_manifest() {
     let mock = MockRegistry::start().await;

@@ -6,17 +6,30 @@ use lpm_common::LpmError;
 use signing::{RootsOutcome, SignerTrust};
 use std::path::Path;
 
-fn swift_registry_endpoint(registry_url: &str) -> Result<reqwest::Url, LpmError> {
+/// The command that reads the registry URL Swift setup uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndpointUse {
+    /// `lpm swift-registry`, whose subject is that URL.
+    SetupCommand,
+    /// Install and add, which set Swift up only when a requested package is
+    /// a Swift package.
+    PackageInstall,
+}
+
+fn swift_registry_endpoint(
+    registry_url: &str,
+    endpoint_use: EndpointUse,
+) -> Result<reqwest::Url, LpmError> {
+    let invalid = |message: String| invalid_registry_url(message, endpoint_use);
     if !lpm_common::lpm_registry_url_is_accepted(registry_url) {
-        return Err(invalid_registry_url(
+        return Err(invalid(
             "Swift registry setup requires an HTTPS base URL or an HTTP loopback base URL without embedded credentials".into(),
         ));
     }
-    let mut base = reqwest::Url::parse(registry_url).map_err(|error| {
-        invalid_registry_url(format!("invalid Swift registry base URL: {error}"))
-    })?;
+    let mut base = reqwest::Url::parse(registry_url)
+        .map_err(|error| invalid(format!("invalid Swift registry base URL: {error}")))?;
     if base.query().is_some() || base.fragment().is_some() {
-        return Err(invalid_registry_url(
+        return Err(invalid(
             "Swift registry base URL must not contain a query or fragment".into(),
         ));
     }
@@ -25,17 +38,20 @@ fn swift_registry_endpoint(registry_url: &str) -> Result<reqwest::Url, LpmError>
     Ok(base)
 }
 
-/// A registry URL Swift can't use: a usage error when it was typed as the
-/// global `--registry`, which clap prefers, and a config error when it came
-/// from `LPM_REGISTRY_URL`.
-fn invalid_registry_url(message: String) -> LpmError {
-    if crate::commands::npmrc::registry_flag_on_command_line(std::env::args_os()) {
-        LpmError::Usage {
+/// A registry URL Swift can't use. Typed as the global `--registry`, which
+/// clap prefers, it is a usage error for `lpm swift-registry`, and a Swift
+/// error for install and add, whose need for Swift depends on the project.
+/// From `LPM_REGISTRY_URL`, it is a config error.
+fn invalid_registry_url(message: String, endpoint_use: EndpointUse) -> LpmError {
+    if !crate::commands::npmrc::registry_flag_on_command_line(std::env::args_os()) {
+        return LpmError::Config(message);
+    }
+    match endpoint_use {
+        EndpointUse::SetupCommand => LpmError::Usage {
             kind: lpm_common::UsageKind::ValueValidation,
             message,
-        }
-    } else {
-        LpmError::Config(message)
+        },
+        EndpointUse::PackageInstall => LpmError::Swift(message),
     }
 }
 
@@ -375,7 +391,7 @@ fn invalidate_cached_auth_within(
     registry_url: &str,
     lock_timeout: std::time::Duration,
 ) -> Result<(), String> {
-    let Ok(endpoint) = swift_registry_endpoint(registry_url) else {
+    let Ok(endpoint) = swift_registry_endpoint(registry_url, EndpointUse::PackageInstall) else {
         return Ok(());
     };
     let Ok(cache_path) = swift_auth_cache_path() else {
@@ -756,7 +772,7 @@ async fn run_in_directory(
     force: bool,
     cwd: &Path,
 ) -> Result<(), LpmError> {
-    let endpoint = swift_registry_endpoint(registry_url)?;
+    let endpoint = swift_registry_endpoint(registry_url, EndpointUse::SetupCommand)?;
     let is_https = endpoint.scheme() == "https";
     let swift_registry_url = endpoint.to_string();
     let manifest = crate::swift_manifest::find_package_swift(cwd);
@@ -1001,7 +1017,7 @@ async fn ensure_configured_inner(
     anonymous: bool,
     allow_cached_auth: bool,
 ) -> Result<SwiftRegistrySetupOutcome, LpmError> {
-    let endpoint = swift_registry_endpoint(registry_url)?;
+    let endpoint = swift_registry_endpoint(registry_url, EndpointUse::PackageInstall)?;
     let is_https = endpoint.scheme() == "https";
     let swift_registry_url = endpoint.to_string();
     let host = swiftpm_registry_host(&endpoint).to_owned();
@@ -1215,7 +1231,7 @@ pub(crate) fn ensure_xcode_registry_scope_cancelable(
     registry_url: &str,
     cancel: Option<&crate::swift_manifest::ProcessCancellation>,
 ) -> Result<bool, LpmError> {
-    let endpoint = swift_registry_endpoint(registry_url)?;
+    let endpoint = swift_registry_endpoint(registry_url, EndpointUse::PackageInstall)?;
     let host = swiftpm_registry_host(&endpoint);
     configuration::update_cancelable(&configuration::global_path()?, host, cancel, |config| {
         apply_registry_scope(config, &endpoint)
@@ -1257,7 +1273,7 @@ fn preflight_project_configurations(
     registry_url: &str,
     project_configurations: impl IntoIterator<Item = std::path::PathBuf>,
 ) -> Result<(), LpmError> {
-    let endpoint = swift_registry_endpoint(registry_url)?;
+    let endpoint = swift_registry_endpoint(registry_url, EndpointUse::PackageInstall)?;
     let host = swiftpm_registry_host(&endpoint);
     configuration::load(&configuration::global_path()?, host)?;
     let trust = SignerTrust::for_host(host)?;
@@ -3533,7 +3549,7 @@ printf '%s' '{"version":1,"registries":{},"authentication":{"lpm.dev":{"type":"t
             .unwrap();
 
         // Now A performs a signing-trust repair (mutating registries.json).
-        let endpoint = swift_registry_endpoint(&registry_url).unwrap();
+        let endpoint = swift_registry_endpoint(&registry_url, EndpointUse::PackageInstall).unwrap();
         let security_dir = configuration::global_path()
             .unwrap()
             .parent()
