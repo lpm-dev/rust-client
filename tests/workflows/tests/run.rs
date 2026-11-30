@@ -1639,6 +1639,33 @@ fn bare_run_lists_what_each_name_runs_without_hidden_names_or_url_credentials() 
 }
 
 #[test]
+fn bare_run_lists_a_multiline_command_with_each_line_redacted_on_its_own() {
+    let project = TempProject::empty(
+        r#"{"name":"list-multiline","version":"1.0.0","scripts":{"hook":"curl https://h.example.invalid/x?token=tok-s3cret\necho done","quoted":"curl 'https://h.example.invalid/y?sig=sig-s3cret'\nnext step"}}"#,
+    );
+
+    let output = lpm(&project).arg("run").output().expect("run bare lpm run");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for secret in ["tok-s3cret", "sig-s3cret"] {
+        assert!(!stdout.contains(secret), "{secret}:\n{stdout}");
+    }
+    for kept in [
+        "curl https://h.example.invalid/x",
+        "echo done",
+        "curl 'https://h.example.invalid/y'",
+        "next step",
+    ] {
+        assert!(stdout.contains(kept), "{kept}:\n{stdout}");
+    }
+}
+
+#[test]
 fn bare_run_json_lists_each_name_and_its_source_without_commands() {
     let project = project_with_every_kind_of_script("list-scripts-json");
 

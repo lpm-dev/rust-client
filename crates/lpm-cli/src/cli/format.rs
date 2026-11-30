@@ -1890,7 +1890,7 @@ fn normalize_clap_program_name(usage: &str) -> String {
 fn clap_error_reason(error: &clap::Error) -> String {
     let rendered = error.render().to_string();
     let rendered = console::strip_ansi_codes(&rendered);
-    let rendered = lpm_http::redact_urls_in_text(&rendered);
+    let rendered = lpm_http::redact_urls_in_lines(&rendered);
     for line in rendered.lines() {
         let trimmed = line.trim();
         if let Some(reason) = trimmed.strip_prefix("error: ") {
@@ -2096,6 +2096,28 @@ mod tests {
         assert_eq!(json["value"], "https://example.invalid/", "{json:#}");
         assert!(json["valid_values"].is_array(), "{json:#}");
         assert!(terminal.contains("https://example.invalid/"), "{terminal}");
+    }
+
+    #[test]
+    fn a_url_ending_a_parse_error_line_keeps_its_closing_quote_and_not_the_next_line() {
+        let Err(error) = Cli::try_parse_from(["lpm", "store", CREDENTIAL_URL]) else {
+            panic!("a URL is not a store action");
+        };
+        assert!(
+            error.render().to_string().contains("'\n"),
+            "the URL ends its line in the parser's own error, so the line end is under test"
+        );
+
+        let (terminal, json) = clap_error_without_secrets(&error, None);
+
+        assert_eq!(
+            json["error"], "unrecognized subcommand 'https://example.invalid/'",
+            "{json:#}"
+        );
+        assert!(
+            terminal.contains("unrecognized subcommand 'https://example.invalid/'"),
+            "{terminal}"
+        );
     }
 
     #[test]

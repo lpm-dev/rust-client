@@ -215,3 +215,41 @@ fn a_parse_error_hint_names_only_a_real_subcommand_never_an_options_value() {
         }
     }
 }
+
+#[test]
+fn a_parse_error_naming_a_url_keeps_its_closing_quote_without_the_url_secrets() {
+    let project = TempProject::empty(r#"{"name":"slim-clap-url","version":"1.0.0"}"#);
+    let url = "https://deploy:pw-s3cret@registry.example.test/npm/?token=tok-s3cret";
+    let reason = "unrecognized subcommand 'https://registry.example.test/npm/'";
+
+    for json in [false, true] {
+        let mut command = lpm(&project);
+        command.arg("--color=never");
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args(["store", url])
+            .output()
+            .expect("run lpm store with a URL for its action");
+
+        assert_eq!(output.status.code(), Some(2), "json: {json}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for stream in [&stdout, &stderr] {
+            for secret in ["deploy", "pw-s3cret", "tok-s3cret"] {
+                assert!(
+                    !stream.contains(secret),
+                    "{secret} (json: {json}):\n{stream}"
+                );
+            }
+        }
+        if json {
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("stdout should be one JSON envelope");
+            assert_eq!(envelope["error"], serde_json::json!(reason), "{envelope:#}");
+        } else {
+            assert!(stderr.contains(reason), "{stderr}");
+        }
+    }
+}

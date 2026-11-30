@@ -154,7 +154,7 @@ fn list_scripts(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
         let command = script
             .command
             .as_deref()
-            .map(lpm_http::redact_urls_in_text)
+            .map(lpm_http::redact_urls_in_lines)
             .unwrap_or_default();
         table.row([install_ui::cyan(&script.name), install_ui::dim(&command)]);
     }
