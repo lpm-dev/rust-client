@@ -886,6 +886,19 @@ mod tests {
         assert!(long.chars().count() < 4_200, "{}", long.len());
     }
 
+    fn exited_with_code_one() -> std::process::ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(1 << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(1)
+        }
+    }
+
     fn forwarded(reads: &[&[u8]]) -> String {
         let mut lines = ToolOutputLines::default();
         let mut output = String::new();
@@ -938,15 +951,10 @@ mod tests {
                  error: https://github.com/org/quote.git?label=O'Reilly&token=QUOTE-TOKEN failed\n"
             );
 
-            let mut diagnostics = vec![tool_diagnostic(output.as_bytes())];
-            #[cfg(unix)]
-            diagnostics.push({
-                use std::os::unix::process::ExitStatusExt as _;
-                swift_failure_reason(
-                    &std::process::ExitStatus::from_raw(1 << 8),
-                    output.as_bytes(),
-                )
-            });
+            let diagnostics = [
+                tool_diagnostic(output.as_bytes()),
+                swift_failure_reason(&exited_with_code_one(), output.as_bytes()),
+            ];
 
             for diagnostic in diagnostics {
                 for shown in [
