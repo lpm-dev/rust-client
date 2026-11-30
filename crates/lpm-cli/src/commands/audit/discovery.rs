@@ -1482,7 +1482,8 @@ fn discover_from_npm_lockfile(
 ) -> Result<DiscoveryResult, LpmError> {
     let parsed = {
         let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
-        lpm_migrate::npm::parse_snapshot(&snapshot).map_err(foreign_lockfile_error)?
+        lpm_migrate::npm::parse_snapshot(&snapshot)
+            .map_err(foreign_lockfile_parse_error(lockfile_path))?
     };
     let packages = migrated_npm_to_discovered(project_root, parsed.packages)?;
 
@@ -1506,7 +1507,8 @@ fn discover_from_pnpm_lockfile(
 ) -> Result<DiscoveryResult, LpmError> {
     let migrated = {
         let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
-        lpm_migrate::pnpm::parse_str(&snapshot).map_err(foreign_lockfile_error)?
+        lpm_migrate::pnpm::parse_str(&snapshot)
+            .map_err(foreign_lockfile_parse_error(lockfile_path))?
     };
     let installed_paths = installed_pnpm_package_paths(project_root, &migrated)?;
     let packages = migrated_to_discovered_pnpm(project_root, migrated, installed_paths)?;
@@ -1535,7 +1537,8 @@ fn discover_from_yarn_lockfile(
 
     let migrated = {
         let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
-        lpm_migrate::yarn::parse_str(&snapshot).map_err(foreign_lockfile_error)?
+        lpm_migrate::yarn::parse_str(&snapshot)
+            .map_err(foreign_lockfile_parse_error(lockfile_path))?
     };
 
     let packages: Vec<DiscoveredPackage> = if is_yarn_pnp {
@@ -1589,9 +1592,11 @@ fn discover_from_bun_lockfile(
         .is_some_and(|extension| extension == "lock")
     {
         let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
-        lpm_migrate::bun::parse_json_str(&snapshot).map_err(foreign_lockfile_error)?
+        lpm_migrate::bun::parse_json_str(&snapshot)
+            .map_err(foreign_lockfile_parse_error(lockfile_path))?
     } else {
-        lpm_migrate::bun::parse_selected(lockfile_path).map_err(foreign_lockfile_error)?
+        lpm_migrate::bun::parse_selected(lockfile_path)
+            .map_err(foreign_lockfile_parse_error(lockfile_path))?
     };
     let packages = migrated_to_discovered(project_root, migrated)?;
 
@@ -1919,6 +1924,28 @@ fn read_foreign_lockfile_snapshot(path: &Path) -> Result<String, LpmError> {
 fn foreign_lockfile_error(error: LpmError) -> LpmError {
     match error {
         LpmError::Migrate(message) => LpmError::Audit(message),
+        error => error,
+    }
+}
+
+/// [`foreign_lockfile_error`] for a parser of `lockfile`, whose messages
+/// name the lockfile format but not the file: the audit failure starts with
+/// its path, unless the message has it already.
+fn foreign_lockfile_parse_error(lockfile: &Path) -> impl FnOnce(LpmError) -> LpmError + '_ {
+    move |error| match error {
+        LpmError::Migrate(message) => {
+            let path = lockfile.display().to_string();
+            if message.contains(&path) {
+                return LpmError::Audit(message);
+            }
+            let reason = lockfile
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| message.strip_prefix(name))
+                .and_then(|rest| rest.strip_prefix(": "))
+                .unwrap_or(&message);
+            LpmError::Audit(format!("{path}: {reason}"))
+        }
         error => error,
     }
 }
@@ -2339,6 +2366,47 @@ mod tests {
         );
         let internal = foreign_lockfile_error(LpmError::Internal("join failed".into()));
         assert_eq!(internal.error_code(), "internal");
+    }
+
+    #[test]
+    fn foreign_lockfile_parser_failures_name_the_lockfile_once() {
+        let pnpm = Path::new("/app").join("pnpm-lock.yaml");
+        let yarn = Path::new("/app").join("yarn.lock");
+        let bun = Path::new("/app").join("bun.lockb");
+        let named_read = format!(
+            "failed to read foreign lockfile {}: too large",
+            bun.display()
+        );
+        for (path, reason, expected) in [
+            (
+                &pnpm,
+                "unsupported pnpm lockfile version 4.0".to_owned(),
+                format!("{}: unsupported pnpm lockfile version 4.0", pnpm.display()),
+            ),
+            (
+                &yarn,
+                "yarn.lock: invalid specifier: notapackage".to_owned(),
+                format!("{}: invalid specifier: notapackage", yarn.display()),
+            ),
+            (&bun, named_read.clone(), named_read),
+        ] {
+            let error = foreign_lockfile_parse_error(path)(LpmError::Migrate(reason));
+
+            assert!(
+                matches!(&error, LpmError::Audit(message) if *message == expected),
+                "{}: {error:?}",
+                path.display()
+            );
+        }
+
+        let io = foreign_lockfile_parse_error(&pnpm)(LpmError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        )));
+        assert!(
+            matches!(&io, LpmError::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied),
+            "{io:?}"
+        );
     }
 
     #[test]

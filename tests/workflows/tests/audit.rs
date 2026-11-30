@@ -3193,12 +3193,11 @@ fn audit_fix_in_a_project_another_package_manager_installed_is_an_audit_error() 
     assert_eq!(project.read_file("package.json"), manifest);
 }
 
-#[test]
-fn audit_of_an_unsupported_pnpm_lockfile_is_an_audit_error_naming_the_lockfile() {
-    let project = TempProject::empty(r#"{"name":"pnpm-host","version":"1.0.0"}"#);
-    project.write_file("pnpm-lock.yaml", "lockfileVersion: '4.0'\n");
-
-    let output = lpm(&project)
+/// Runs `lpm --json audit` in `project`, expects it to fail with the
+/// `audit` code, and returns the error's message after checking that it
+/// starts with the path of `lockfile`, the file the parser refused.
+fn audit_error_naming_the_lockfile(project: &TempProject, lockfile: &str) -> String {
+    let output = lpm(project)
         .args(["--json", "audit"])
         .output()
         .expect("failed to run lpm --json audit");
@@ -3211,11 +3210,53 @@ fn audit_of_an_unsupported_pnpm_lockfile_is_an_audit_error_naming_the_lockfile()
         )
     });
     assert_eq!(json["error_code"], "audit", "{json}");
+    let error = json["error"].as_str().unwrap_or_default().to_owned();
+    let path = project.path().join(lockfile);
+    let canonical = std::fs::canonicalize(&path)
+        .expect("the lockfile exists")
+        .display()
+        .to_string();
+    let spellings = [
+        path.display().to_string(),
+        canonical.trim_start_matches(r"\\?\").to_owned(),
+        canonical,
+    ];
     assert!(
-        json["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("pnpm lockfile version 4")),
-        "the parser's reason must survive: {json}"
+        spellings
+            .iter()
+            .any(|spelling| error.contains(&format!("{spelling}: "))),
+        "the error must name the project's {lockfile}: {json}"
+    );
+    error
+}
+
+#[test]
+fn audit_of_an_unsupported_pnpm_lockfile_is_an_audit_error_naming_the_lockfile() {
+    let project = TempProject::empty(r#"{"name":"pnpm-host","version":"1.0.0"}"#);
+    project.write_file("pnpm-lock.yaml", "lockfileVersion: '4.0'\n");
+
+    let error = audit_error_naming_the_lockfile(&project, "pnpm-lock.yaml");
+
+    assert!(
+        error.contains("pnpm lockfile version 4"),
+        "the parser's reason must survive: {error}"
+    );
+}
+
+#[test]
+fn audit_of_a_yarn_lockfile_with_a_malformed_specifier_is_an_audit_error_naming_the_lockfile() {
+    let project = TempProject::empty(r#"{"name":"yarn-host","version":"1.0.0"}"#);
+    project.write_file(
+        "yarn.lock",
+        "# yarn lockfile v1\n\n\nnotapackage:\n  version \"1.0.0\"\n",
+    );
+
+    let error = audit_error_naming_the_lockfile(&project, "yarn.lock");
+
+    assert!(
+        error.ends_with("yarn.lock: invalid specifier: notapackage")
+            && !error.contains("yarn.lock: yarn.lock"),
+        "the parser's reason must survive once, after the path: {error}"
     );
 }
 
