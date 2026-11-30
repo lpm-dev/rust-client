@@ -51,10 +51,29 @@ const PROOF_PUBLISH_COMMAND: publish_npm::NpmPublishCommand = publish_npm::NpmPu
 };
 
 /// What became of the proof package after the proof.
+#[derive(Debug)]
 enum Cleanup {
     Removed,
     Kept,
     Failed(LpmError),
+    /// The person cancelled a prompt while it was being removed.
+    Cancelled,
+}
+
+/// What the command says once the proof is over.
+#[derive(Debug)]
+enum Conclusion {
+    /// The proof went through: its lines, then what became of the package.
+    Proved {
+        proof: Box<NpmVerificationResult>,
+        cleanup: Cleanup,
+    },
+    /// The proof failed: why, when the command ends with another status
+    /// and the failure would go unsaid, then what to do about the package.
+    Failed {
+        unsaid_error: Option<String>,
+        advice: String,
+    },
 }
 
 pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmError> {
@@ -114,11 +133,11 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
     }
     let proof = wait_for_proof(client, &npm_username, PROOF_WAIT, PROOF_CHECK_INTERVAL).await;
 
-    let cleanup = if proof.is_ok() || proof.as_ref().is_err_and(proof_is_final) {
+    let removed = if proof.is_ok() || proof.as_ref().is_err_and(proof_is_final) {
         if !json_output {
             install_ui::phase_untrusted(&format!("Removing {package_name}@{version} from npm"));
         }
-        let removed = if existed {
+        Some(if existed {
             unpublish_npm_version(
                 &http,
                 client,
@@ -139,35 +158,80 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
                 json_output,
             )
             .await
-        };
-        match cleanup_after(removed) {
-            Ok(cleanup) => cleanup,
-            Err(cancelled) => {
-                say_after_proof(
-                    &format!(
-                        "{package_name}@{version} stays on npm. Run `npm unpublish {package_name}@{version} --force` within 72 hours."
-                    ),
-                    json_output,
-                );
-                return Err(cancelled);
-            }
-        }
+        })
     } else {
-        Cleanup::Kept
+        None
     };
 
-    match proof {
-        Ok(proof) => {
-            report(&proof, &package_name, &version, &cleanup, json_output);
-            Ok(())
+    let (conclusion, ending) = conclude(proof, removed, &package_name, &version, &npm_username);
+    match &conclusion {
+        Conclusion::Proved { proof, cleanup } => {
+            report(proof, &package_name, &version, cleanup, json_output);
         }
+        Conclusion::Failed {
+            unsaid_error,
+            advice,
+        } => {
+            if let Some(error) = unsaid_error {
+                say_proof_failed(error, json_output);
+            }
+            say_after_proof(advice, json_output);
+        }
+    }
+    ending
+}
+
+/// What the command says after the proof and how it ends, from the proof
+/// and how removing its package went, if it was removed. A prompt the
+/// person cancelled while the package was being removed ends the command
+/// with the cancel's status, after the proof's outcome is said all the
+/// same.
+fn conclude(
+    proof: Result<NpmVerificationResult, LpmError>,
+    removed: Option<Result<(), LpmError>>,
+    package_name: &str,
+    version: &str,
+    npm_username: &str,
+) -> (Conclusion, Result<(), LpmError>) {
+    let (cleanup, cancelled) = match removed.map(cleanup_after) {
+        None => (Cleanup::Kept, None),
+        Some(Ok(cleanup)) => (cleanup, None),
+        Some(Err(cancelled)) => (Cleanup::Cancelled, Some(cancelled)),
+    };
+    let (conclusion, ending) = match proof {
+        Ok(proof) => (
+            Conclusion::Proved {
+                proof: Box::new(proof),
+                cleanup,
+            },
+            Ok(()),
+        ),
         Err(error) => {
-            say_after_proof(
-                &cleanup_advice(&package_name, &version, &npm_username, &cleanup),
-                json_output,
-            );
-            Err(error)
+            let advice = cleanup_advice(package_name, version, npm_username, &cleanup);
+            let unsaid_error = cancelled.is_some().then(|| error.to_string());
+            (
+                Conclusion::Failed {
+                    unsaid_error,
+                    advice,
+                },
+                Err(error),
+            )
         }
+    };
+    match cancelled {
+        Some(cancelled) => (conclusion, Err(cancelled)),
+        None => (conclusion, ending),
+    }
+}
+
+/// Tells the person why the proof failed when the command ends with
+/// another status, on stderr.
+fn say_proof_failed(error: &str, json_output: bool) {
+    let line = format!("The proof failed: {error}");
+    if json_output {
+        eprintln!("{}", lpm_common::sanitize_terminal_inline(&line));
+    } else {
+        install_ui::failed_untrusted(&line);
     }
 }
 
@@ -760,6 +824,9 @@ fn cleanup_advice(
         Cleanup::Failed(error) => format!(
             "Could not remove {package_name}@{version} from npm ({error}). Run `{unpublish}` within 72 hours."
         ),
+        Cleanup::Cancelled => {
+            format!("{package_name}@{version} stays on npm. Run `{unpublish}` within 72 hours.")
+        }
     }
 }
 
@@ -822,7 +889,8 @@ fn report(
     json_output: bool,
 ) {
     let unpublish_error = match cleanup {
-        Cleanup::Failed(error) => Some(error),
+        Cleanup::Failed(error) => Some(error.to_string()),
+        Cleanup::Cancelled => Some("removing it was cancelled".to_owned()),
         Cleanup::Removed | Cleanup::Kept => None,
     };
     if json_output {
@@ -838,7 +906,7 @@ fn report(
             "package": package_name,
             "version": version,
             "unpublished": matches!(cleanup, Cleanup::Removed),
-            "unpublishError": unpublish_error.map(ToString::to_string),
+            "unpublishError": unpublish_error,
         });
         println!(
             "{}",
@@ -858,10 +926,15 @@ fn report(
             Tone::Detail => install_ui::detail_untrusted(&line),
         }
     }
-    match unpublish_error {
-        None => install_ui::done_untrusted(&format!("Removed {package_name}@{version} from npm")),
-        Some(error) => install_ui::warn_untrusted(&format!(
-            "Could not remove {package_name}@{version} from npm ({error}). Run `npm unpublish {package_name}@{version} --force` within 72 hours."
+    match cleanup {
+        Cleanup::Removed | Cleanup::Kept => {
+            install_ui::done_untrusted(&format!("Removed {package_name}@{version} from npm"));
+        }
+        Cleanup::Failed(_) | Cleanup::Cancelled => install_ui::warn_untrusted(&cleanup_advice(
+            package_name,
+            version,
+            &proof.npm_username,
+            cleanup,
         )),
     }
 }
@@ -1104,6 +1177,67 @@ mod tests {
         ] {
             assert!(!message.contains("tomorrow"), "{message}");
         }
+    }
+
+    #[test]
+    fn a_cancelled_cleanup_still_says_how_the_proof_went_then_ends_with_the_cancel_status() {
+        let cancelled = || {
+            Some(Err(LpmError::ExitCode(
+                crate::prompt::PROMPT_CANCELLED_EXIT_CODE,
+            )))
+        };
+        let conclude = |proof, removed| conclude(proof, removed, "@me/lpm-verify", "1.0.7", "me");
+
+        let (said, ending) = conclude(Ok(proved("tolga")), cancelled());
+        assert!(
+            matches!(
+                &said,
+                Conclusion::Proved {
+                    cleanup: Cleanup::Cancelled,
+                    ..
+                }
+            ),
+            "{said:?}"
+        );
+        assert!(matches!(ending, Err(LpmError::ExitCode(130))), "{ending:?}");
+
+        let (said, ending) = conclude(Err(LpmError::Network("npm is down".into())), cancelled());
+        let Conclusion::Failed {
+            unsaid_error: Some(error),
+            advice,
+        } = &said
+        else {
+            panic!("a failed proof is said even when the command ends cancelled: {said:?}");
+        };
+        assert!(error.contains("npm is down"), "{error}");
+        assert!(
+            advice.contains("npm unpublish @me/lpm-verify@1.0.7 --force"),
+            "{advice}"
+        );
+        assert!(matches!(ending, Err(LpmError::ExitCode(130))), "{ending:?}");
+    }
+
+    #[test]
+    fn a_failed_proof_ends_the_command_with_its_own_error_when_nothing_was_cancelled() {
+        let (said, ending) = conclude(
+            Err(LpmError::Network("npm is down".into())),
+            Some(Ok(())),
+            "@me/lpm-verify",
+            "1.0.7",
+            "me",
+        );
+
+        assert!(
+            matches!(
+                &said,
+                Conclusion::Failed {
+                    unsaid_error: None,
+                    ..
+                }
+            ),
+            "{said:?}"
+        );
+        assert!(matches!(ending, Err(LpmError::Network(_))), "{ending:?}");
     }
 
     #[test]
