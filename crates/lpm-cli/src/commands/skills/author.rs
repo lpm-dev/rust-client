@@ -403,11 +403,21 @@ fn read_skill_file(
     Ok(bytes)
 }
 
-/// Reports a publish helper's refusal of a path the skills check opens as a
-/// skills failure, keeping its message.
+/// Reports a publish helper's refusal of a path the skills check opens, or
+/// its failure to open one, as a skills failure, keeping its message and,
+/// for an I/O failure whose message doesn't say it, its kind.
 fn skills_path_error(error: LpmError) -> LpmError {
     match error {
         LpmError::Publish(message) => LpmError::Skills(message),
+        LpmError::Io(error) => {
+            let message = error.to_string();
+            let kind = error.kind().to_string();
+            if message.to_lowercase().contains(&kind) {
+                LpmError::Skills(message)
+            } else {
+                LpmError::Skills(format!("{message} ({kind})"))
+            }
+        }
         other => other,
     }
 }
@@ -458,28 +468,20 @@ mod tests {
         project
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_project_directory_that_cannot_be_opened_is_a_skills_error() {
-        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        let not_a_directory = parent.path().join("project");
+        std::fs::write(&not_a_directory, "a file where the project should be").unwrap();
 
-        let project = project_with_skills(&[("usage.md", valid_skill("usage"))]);
-        std::fs::set_permissions(project.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
-        let readable_anyway = std::fs::read_dir(project.path()).is_ok();
+        let error = validate_project(&not_a_directory).unwrap_err();
 
-        let result = validate_project(project.path());
-        std::fs::set_permissions(project.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        if readable_anyway {
-            return;
-        }
-
-        let error = result.unwrap_err();
         assert_eq!(error.error_code(), "skills", "{error}");
+        let message = error.to_string();
         assert!(
-            error
-                .to_string()
-                .contains("failed to open publish source directory"),
-            "{error}"
+            message.contains("failed to open publish source directory")
+                && message.contains("project"),
+            "{message}"
         );
     }
 
