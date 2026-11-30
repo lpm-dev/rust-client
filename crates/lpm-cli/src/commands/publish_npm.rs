@@ -542,9 +542,7 @@ pub(crate) fn validate_npm_access(access: &str, source: &str) -> Result<(), LpmE
 
 pub(crate) fn validate_npm_tag(tag: &str) -> Result<(), LpmError> {
     match npm_dist_tag_problem(tag) {
-        Some(problem) => Err(LpmError::Config(format!(
-            "publish.npm.tag {problem} (got \"{tag}\")"
-        ))),
+        Some(problem) => Err(LpmError::Config(format!("publish.npm.tag {problem}"))),
         None => Ok(()),
     }
 }
@@ -1666,6 +1664,21 @@ mod tests {
         for tag in ["-canary", "_next", "~beta", "release!", "release(test)"] {
             assert!(validate_npm_tag(tag).is_ok(), "{tag}");
         }
+    }
+
+    #[test]
+    fn validate_npm_tag_names_the_field_and_rule_without_the_value() {
+        let error =
+            validate_npm_tag("https://user:npm_TagTokenPastedByMistake@example.test").unwrap_err();
+
+        let message = error.to_string();
+        assert!(!message.contains("npm_TagToken"), "value echoed: {message}");
+        assert!(!message.contains("example.test"), "value echoed: {message}");
+        assert!(
+            message.contains("publish.npm.tag") && message.contains("URL-safe dist-tag"),
+            "{message}"
+        );
+        assert_eq!(error.error_code(), "config", "{error}");
     }
 
     #[test]

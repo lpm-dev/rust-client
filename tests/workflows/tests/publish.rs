@@ -3280,6 +3280,25 @@ fn publish_check_rejects_semver_shaped_npm_tag() {
 }
 
 #[test]
+fn publish_check_names_an_invalid_npm_tag_without_its_value() {
+    let envelope = assert_npm_publish_check_rejected(
+        r#"{
+  "name": "invalid-tag-value-pkg",
+  "version": "1.0.0",
+  "main": "index.js"
+}"#,
+        Some(r#"{"publish":{"npm":{"tag":"npm_TagTokenPastedByMistake value"}}}"#),
+        "publish.npm.tag",
+    );
+
+    assert_eq!(envelope["error_code"], "config", "{envelope:#}");
+    assert!(
+        !envelope.to_string().contains("npm_TagToken"),
+        "the tag value must not be repeated: {envelope:#}"
+    );
+}
+
+#[test]
 fn publish_check_rejects_non_loopback_http_npm_registry() {
     assert_npm_publish_check_rejected(
         r#"{
