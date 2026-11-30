@@ -64,9 +64,10 @@ struct PatchBreadcrumb {
 /// read is project-scoped and unrelated to the global store. Holding
 /// the store lock during a "your selector matches three packages"
 /// error print would block other `lpm patch` / `lpm install`
-/// invocations for no reason. The structural seam — parse and
-/// resolve happen in this function, lock and staging happen in
-/// `run_patch_inner` — is the contract the unit tests exercise.
+/// invocations for no reason. The structural seam — the argument
+/// parser parses the selector, this function resolves it, and
+/// `run_patch_inner` locks and stages — is the contract the unit
+/// tests exercise.
 pub async fn run_patch(
     project_dir: &Path,
     selector: &PatchSelector,
@@ -911,7 +912,7 @@ fn apply_package_json_patch_removal(
     let mut delete_errors = Vec::new();
     for (relative, raw) in plan.files_to_delete {
         if let Err(error) = project_root.remove_regular_file(&relative) {
-            delete_errors.push(format!("{raw}: {error}"));
+            delete_errors.push(format!("{raw}: {}", error_detail(&error)));
         }
     }
     if !delete_errors.is_empty() {
@@ -1625,6 +1626,43 @@ mod tests {
             changed
         );
         assert!(dir.path().join("patches/a.patch").exists());
+    }
+
+    #[test]
+    fn a_patch_file_that_cannot_be_deleted_is_named_without_a_repeated_error_label() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("patches")).unwrap();
+        std::fs::write(dir.path().join("patches/a.patch"), "diff").unwrap();
+        write_pkg(
+            dir.path(),
+            r#"{
+  "name": "x",
+  "lpm": {
+    "patchedDependencies": {
+      "a@1.0.0": { "path": "patches/a.patch", "originalIntegrity": "sha512-a" }
+    }
+  }
+}"#,
+        );
+        let plan = plan_package_json_patch_removal(
+            dir.path(),
+            &remove_selectors(&["a@1.0.0"]),
+            false,
+            false,
+        )
+        .unwrap();
+        std::fs::remove_file(dir.path().join("patches/a.patch")).unwrap();
+        std::fs::create_dir(dir.path().join("patches/a.patch")).unwrap();
+
+        let error = apply_package_json_patch_removal(dir.path(), plan).unwrap_err();
+
+        assert_eq!(error.error_code(), "patch", "{error:?}");
+        let message = error.to_string();
+        assert_eq!(message.matches("patch error:").count(), 1, "{message}");
+        assert!(
+            message.contains("patches/a.patch: refusing to remove linked or non-file patch target"),
+            "{message}"
+        );
     }
 
     #[test]
