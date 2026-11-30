@@ -45,7 +45,7 @@ impl NpmScriptContext {
             Ok(package) => Some(package),
             Err(lpm_workspace::WorkspaceError::NotFound(_)) => None,
             Err(error) => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::PackageJson(format!(
                     "failed to read package.json: {error}"
                 )));
             }

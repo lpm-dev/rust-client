@@ -120,7 +120,7 @@ impl NestedPmSession {
             std::iter::once(self.shim_dir.clone()).chain(std::env::split_paths(&inherited)),
         )
         .map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Exec(format!(
                 "could not add package-manager shims to PATH: {error}"
             ))
         })?;
@@ -259,7 +259,7 @@ fn lpm_binary_for(exe: PathBuf) -> Result<PathBuf, LpmError> {
         .and_then(|bytes| decode_path(&bytes))
         .filter(|lpm| lpm.is_absolute())
         .ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Exec(format!(
                 "{} does not name the LPM binary its launchers belong to; run the tool through lpm again",
                 shim_dir.display()
             ))
@@ -342,7 +342,7 @@ fn ensure_launcher(lpm: &Path, target: &Path) -> Result<(), LpmError> {
 fn launcher_in_place(target: &Path) -> Result<bool, LpmError> {
     match std::fs::symlink_metadata(target) {
         Ok(metadata) if metadata.is_file() => Ok(true),
-        Ok(_) => Err(LpmError::Script(format!(
+        Ok(_) => Err(LpmError::Exec(format!(
             "{} is in the way of an LPM package-manager launcher",
             target.display()
         ))),
@@ -1134,7 +1134,7 @@ fn prepare_shim_command(manager: &str, args: Vec<OsString>) -> Result<Command, L
 
 fn path_without_shims(path: &OsStr) -> Result<OsString, LpmError> {
     std::env::join_paths(std::env::split_paths(path).filter(|dir| !is_shim_dir(dir)))
-        .map_err(|error| LpmError::Script(format!("could not rebuild PATH: {error}")))
+        .map_err(|error| LpmError::Exec(format!("could not rebuild PATH: {error}")))
 }
 
 /// A tool run with the user agent set and, when any package manager is

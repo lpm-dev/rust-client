@@ -147,9 +147,12 @@ pub(super) fn reject_direct_hidden_scripts(scripts: &[String]) -> Result<(), Lpm
     if hidden.is_empty() {
         return Ok(());
     }
-    Err(LpmError::Script(format!(
-        "hidden script{} {} cannot be invoked directly",
-        if hidden.len() == 1 { "" } else { "s" },
-        hidden.join(", ")
-    )))
+    Err(LpmError::Usage {
+        kind: lpm_common::UsageKind::InvalidValue,
+        message: format!(
+            "hidden script{} {} cannot be invoked directly",
+            if hidden.len() == 1 { "" } else { "s" },
+            hidden.join(", ")
+        ),
+    })
 }

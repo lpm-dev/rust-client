@@ -848,3 +848,47 @@ fn pack_wrapper_values_cannot_become_tsdown_options() {
         ]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pack_workspace_member_without_tsdown_reports_not_found_as_its_code() {
+    let project = TempProject::empty(r#"{"name":"pack-missing","workspaces":["packages/*"]}"#);
+    project.write_file("packages/a/package.json", r#"{"name":"a"}"#);
+
+    let output = lpm(&project)
+        .args(["pack", "--all", "--json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let value = parse_json_output(&output.stdout);
+    let member = &value["members"][0];
+    assert_eq!(member["error_code"], "not_found", "{value}");
+    assert!(
+        member["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Install tsdown")),
+        "{value}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_reports_an_unreadable_managed_runtime_inventory_as_a_runtime_error() {
+    let project = TempProject::empty(r#"{"name":"pack-runtime","version":"1.0.0"}"#);
+    project.write_file(".nvmrc", "22\n");
+    let runtimes = project.home().join(".lpm/runtimes");
+    std::fs::create_dir_all(&runtimes).unwrap();
+    std::fs::write(runtimes.join("node"), "not a directory").unwrap();
+
+    let output = lpm(&project).args(["--json", "pack"]).output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let value = parse_json_output(&output.stdout);
+    assert_eq!(value["error_code"], "runtime", "{value}");
+    let error = value["error"].as_str().expect("error message");
+    assert!(
+        error.starts_with("runtime error: ") && !error.contains("IO error"),
+        "{value}"
+    );
+}

@@ -65,7 +65,7 @@ fn load_workspace_member_task_config(
     package_scripts: HashMap<String, String>,
 ) -> Result<WorkspaceMemberTaskConfig, LpmError> {
     let lpm_config = lpm_runner::lpm_json::read_lpm_json(member_dir).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Task(format!(
             "failed to read {}: {error}",
             member_dir.join("lpm.json").display()
         ))
@@ -84,7 +84,7 @@ fn ensure_workspace_member_task_config(
 ) -> Result<(), LpmError> {
     if configs[member_idx].is_none() {
         let member_scripts = package_scripts[member_idx].take().ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Internal(format!(
                 "internal package scripts missing for workspace member '{}'",
                 workspace_graph.members[member_idx].name
             ))
@@ -137,7 +137,7 @@ fn build_workspace_task_schedule(
             &mut configs,
         )?;
         let config = configs[member_idx].as_ref().ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Internal(format!(
                 "internal task config missing for workspace member '{}'",
                 workspace_graph.members[member_idx].name
             ))
@@ -167,14 +167,14 @@ fn build_workspace_task_schedule(
         )?;
         let dependencies = {
             let config = configs[member_idx].as_ref().ok_or_else(|| {
-                LpmError::Script(format!(
+                LpmError::Internal(format!(
                     "internal task config missing for workspace member '{}'",
                     workspace_graph.members[member_idx].name
                 ))
             })?;
             if !config.has_task(&task_name) {
-                return Err(LpmError::Script(format!(
-                    "workspace member '{}' does not define requested task '{task_name}'",
+                return Err(LpmError::NotFound(format!(
+                    "workspace member '{}' does not define requested task '{task_name}'. Run `lpm run` to list scripts.",
                     workspace_graph.members[member_idx].name
                 )));
             }
@@ -187,7 +187,7 @@ fn build_workspace_task_schedule(
         for dependency in dependencies {
             if let Some(upstream_task) = dependency.strip_prefix('^') {
                 if upstream_task.is_empty() || upstream_task.starts_with('^') {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Task(format!(
                         "task '{}:{task_name}' has invalid upstream dependency '{dependency}'",
                         workspace_graph.members[member_idx].name
                     )));
@@ -216,13 +216,13 @@ fn build_workspace_task_schedule(
                         &mut configs,
                     )?;
                     let upstream_config = configs[upstream_idx].as_ref().ok_or_else(|| {
-                        LpmError::Script(format!(
+                        LpmError::Internal(format!(
                             "internal task config missing for workspace member '{}'",
                             workspace_graph.members[upstream_idx].name
                         ))
                     })?;
                     if !upstream_config.has_task(upstream_task) {
-                        return Err(LpmError::Script(format!(
+                        return Err(LpmError::Task(format!(
                             "task '{}:{dependent_task}' requires '^{upstream_task}', but workspace dependency '{}' does not define task '{upstream_task}'",
                             workspace_graph.members[dependent_idx].name,
                             workspace_graph.members[upstream_idx].name
@@ -238,13 +238,13 @@ fn build_workspace_task_schedule(
                 }
             } else {
                 let config = configs[member_idx].as_ref().ok_or_else(|| {
-                    LpmError::Script(format!(
+                    LpmError::Internal(format!(
                         "internal task config missing for workspace member '{}'",
                         workspace_graph.members[member_idx].name
                     ))
                 })?;
                 if !config.has_task(&dependency) {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Task(format!(
                         "task '{}:{task_name}' depends on '{dependency}', but that task is not defined",
                         workspace_graph.members[member_idx].name
                     )));
@@ -261,7 +261,7 @@ fn build_workspace_task_schedule(
             continue;
         }
         let config = configs[member_idx].take().ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Internal(format!(
                 "internal task config missing for workspace member '{}'",
                 workspace_graph.members[member_idx].name
             ))
@@ -275,7 +275,7 @@ fn build_workspace_task_schedule(
             &requested_tasks,
         )
         .map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Task(format!(
                 "task graph for workspace member '{}': {error}",
                 workspace_graph.members[member_idx].name
             ))
@@ -403,9 +403,9 @@ pub async fn run_workspace(
     let root_hint = Arc::new(ensure_runtime(project_dir).await?);
 
     let workspace = lpm_workspace::discover_workspace(project_dir)
-        .map_err(|e| LpmError::Script(format!("workspace error: {e}")))?
+        .map_err(|e| LpmError::Workspace(e.to_string()))?
         .ok_or_else(|| {
-            LpmError::Script(
+            LpmError::Workspace(
                 "no workspace found. --all/--filter/--affected require a monorepo".into(),
             )
         })?;
@@ -413,7 +413,7 @@ pub async fn run_workspace(
     let ws_graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
     let levels = ws_graph
         .topological_levels()
-        .map_err(|e| LpmError::Script(e.to_string()))?;
+        .map_err(|e| LpmError::Workspace(e.to_string()))?;
     let workspace_concurrency = crate::workspace_concurrency_config::resolve_workspace_concurrency(
         &workspace.root,
         workspace_concurrency,
@@ -438,7 +438,7 @@ pub async fn run_workspace(
 
         if fail_if_no_match {
             let base_msg = "no workspace packages matched the filter (--fail-if-no-match)";
-            return Err(LpmError::Script(match hint {
+            return Err(LpmError::Workspace(match hint {
                 Some(h) => format!("{base_msg}\n\n{h}"),
                 None => base_msg.to_string(),
             }));
@@ -583,7 +583,7 @@ pub async fn run_workspace(
                     break;
                 }
                 let member_task_plan = member_task_plans[idx].as_ref().ok_or_else(|| {
-                    LpmError::Script(format!(
+                    LpmError::Internal(format!(
                         "internal task plan missing for workspace member '{}'",
                         ws_graph.members[idx].name
                     ))
@@ -644,7 +644,7 @@ pub async fn run_workspace(
                     let member_name = ws_graph.members[idx].name.clone();
                     let member_task_plan =
                         member_task_plans[idx].as_ref().cloned().ok_or_else(|| {
-                            LpmError::Script(format!(
+                            LpmError::Internal(format!(
                                 "internal task plan missing for workspace member '{member_name}'"
                             ))
                         })?;

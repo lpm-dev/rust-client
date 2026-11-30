@@ -20039,3 +20039,39 @@ async fn incremental_install_preserves_required_peer_warning_when_registry_metad
         "installing an unrelated package must preserve unmet registry peer warning, got:\n{second_combined}"
     );
 }
+
+#[test]
+fn install_filter_in_a_project_without_workspaces_is_a_workspace_error() {
+    let project = TempProject::empty(r#"{"name":"plain","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "install", "--filter", "web"])
+        .output()
+        .expect("run install --filter in a plain project");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope = assertions::parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], "workspace", "{envelope}");
+    assert!(!project.file_exists("lpm.lock"));
+}
+
+#[test]
+fn install_filter_with_no_recursive_and_workspace_root_without_packages_are_usage_errors() {
+    let project =
+        TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0"}"#,
+    );
+    for args in [
+        &["--json", "install", "--no-recursive", "--filter", "web"][..],
+        &["--json", "install", "-w"],
+    ] {
+        let output = lpm(&project).args(args).output().unwrap();
+
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let envelope = assertions::parse_json_output(&output.stdout);
+        assert_eq!(envelope["error_code"], "usage", "{args:?}: {envelope}");
+    }
+    assert!(!project.file_exists("lpm.lock"));
+}

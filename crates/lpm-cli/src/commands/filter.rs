@@ -100,16 +100,15 @@ pub async fn run(
     fail_if_no_match: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    if exprs.is_empty() && filter_prod.is_empty() {
-        return Err(LpmError::Script(
-            "lpm filter requires at least one expression or --filter-prod <expr>".into(),
-        ));
-    }
+    debug_assert!(
+        !exprs.is_empty() || !filter_prod.is_empty(),
+        "the parser requires an expression or `--filter-prod`"
+    );
 
     let workspace = lpm_workspace::discover_workspace(project_dir)
-        .map_err(|e| LpmError::Script(format!("workspace error: {e}")))?
+        .map_err(|e| LpmError::Workspace(e.to_string()))?
         .ok_or_else(|| {
-            LpmError::Script("no workspace found. `lpm filter` requires a monorepo".into())
+            LpmError::Workspace("no workspace found. `lpm filter` requires a monorepo".into())
         })?;
 
     let graph = WorkspaceGraph::from_workspace(&workspace);
@@ -117,17 +116,17 @@ pub async fn run(
     // Parse all CLI exprs through the same parser as `lpm run --filter`.
     let mut parsed: Vec<FilterExpr> = Vec::with_capacity(exprs.len());
     for raw in exprs {
-        parsed.push(
-            FilterEngine::parse(raw)
-                .map_err(|e| LpmError::Script(format!("invalid filter {raw:?}: {e}")))?,
-        );
+        parsed.push(FilterEngine::parse(raw).map_err(|e| LpmError::Usage {
+            kind: lpm_common::UsageKind::ValueValidation,
+            message: format!("invalid filter {raw:?}: {e}"),
+        })?);
     }
     let mut parsed_prod: Vec<FilterExpr> = Vec::with_capacity(filter_prod.len());
     for raw in filter_prod {
-        parsed_prod.push(
-            FilterEngine::parse(raw)
-                .map_err(|e| LpmError::Script(format!("invalid --filter-prod {raw:?}: {e}")))?,
-        );
+        parsed_prod.push(FilterEngine::parse(raw).map_err(|e| LpmError::Usage {
+            kind: lpm_common::UsageKind::ValueValidation,
+            message: format!("invalid --filter-prod {raw:?}: {e}"),
+        })?);
     }
 
     let needs_changed_files = parsed.iter().any(FilterExpr::contains_git_ref)
@@ -172,14 +171,14 @@ pub async fn run(
         Some(
             engine
                 .explain(&parsed)
-                .map_err(|e| LpmError::Script(format!("filter error: {e}")))?,
+                .map_err(|e| LpmError::Workspace(format!("filter error: {e}")))?,
         )
     };
 
     if !parsed_prod.is_empty() {
         let mut prod_explain = prod_engine
             .explain(&parsed_prod)
-            .map_err(|e| LpmError::Script(format!("filter error: {e}")))?;
+            .map_err(|e| LpmError::Workspace(format!("filter error: {e}")))?;
         match &mut explain {
             Some(explain) => merge_explain(&graph, explain, &mut prod_explain),
             None => explain = Some(prod_explain),
@@ -235,7 +234,7 @@ pub async fn run(
     }
 
     if explain.selected.is_empty() && fail_if_no_match {
-        return Err(LpmError::Script(
+        return Err(LpmError::Workspace(
             "no workspace packages matched the filter (--fail-if-no-match)".into(),
         ));
     }

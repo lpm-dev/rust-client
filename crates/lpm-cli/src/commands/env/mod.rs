@@ -65,12 +65,38 @@ pub async fn run(
         .map_err(env_error)
 }
 
-/// `lpm env` runs no scripts, so a script error from a helper it shares
-/// with `lpm run`, such as dotenv or `lpm.json` parsing, is an env error.
+/// `lpm env` runs no scripts or tasks, so a script or task error from a
+/// helper it shares with `lpm run`, such as dotenv or `lpm.json` parsing,
+/// is an env error.
 fn env_error(error: LpmError) -> LpmError {
     match error {
-        LpmError::Script(message) => LpmError::Env(message),
+        LpmError::Script(message) | LpmError::Task(message) => LpmError::Env(message),
         other => other,
+    }
+}
+
+/// What `lpm env push` and `pull` do before overwriting one side with the
+/// other: `--yes` and JSON mode go ahead without asking, they ask wherever
+/// the prompt can show, and anywhere else they stop with
+/// `confirmation_required`. The prompt draws on standard error and reads
+/// keys from the terminal, so a redirected standard output doesn't stop it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncConfirmation {
+    Proceed,
+    Ask,
+    Required,
+}
+
+impl SyncConfirmation {
+    fn current(yes: bool, json_output: bool) -> Self {
+        use std::io::IsTerminal as _;
+        if yes || json_output {
+            Self::Proceed
+        } else if std::io::stderr().is_terminal() {
+            Self::Ask
+        } else {
+            Self::Required
+        }
     }
 }
 
@@ -453,11 +479,15 @@ mod tests {
     }
 
     #[test]
-    fn a_script_error_from_a_shared_helper_is_reported_as_an_env_error() {
+    fn a_script_or_task_error_from_a_shared_helper_is_reported_as_an_env_error() {
         use super::{LpmError, env_error};
         assert!(matches!(
             env_error(LpmError::Script("bad .env line".into())),
             LpmError::Env(message) if message == "bad .env line"
+        ));
+        assert!(matches!(
+            env_error(LpmError::Task("failed to parse lpm.json".into())),
+            LpmError::Env(message) if message == "failed to parse lpm.json"
         ));
         assert!(matches!(
             env_error(LpmError::Network("offline".into())),

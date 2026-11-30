@@ -121,7 +121,7 @@ fn schema_lpm_json_with_out_writes_to_file_and_silences_stdout() {
 // ─── unknown kind error ──────────────────────────────────────────────
 
 #[test]
-fn schema_unknown_kind_fails_with_helpful_message() {
+fn schema_unknown_kind_is_rejected_while_parsing_and_names_the_valid_kinds() {
     let project = TempProject::empty(r#"{"name":"schema","version":"1.0.0"}"#);
 
     let output = lpm(&project)
@@ -129,9 +129,10 @@ fn schema_unknown_kind_fails_with_helpful_message() {
         .output()
         .expect("failed to run lpm schema bogus");
 
-    assert!(
-        !output.status.success(),
-        "unknown schema kind must exit non-zero"
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "unknown schema kind is a usage error"
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);

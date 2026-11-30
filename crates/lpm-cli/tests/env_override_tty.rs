@@ -91,9 +91,11 @@ mod tty {
             &["env", "override", "clear", "--env", "default"],
             &[(b"Remove 1 personal override", b"n\r")],
         );
-        assert!(declined.status.success(), "{}", declined.transcript);
+        assert_eq!(declined.status.code(), Some(1), "{}", declined.transcript);
         assert!(
-            declined.transcript.contains("nothing was changed"),
+            declined
+                .transcript
+                .contains("Clearing personal overrides cancelled; nothing changed."),
             "{}",
             declined.transcript
         );
@@ -216,7 +218,7 @@ mod tty {
             &[(b"Remove 3 personal overrides", b"n\r")],
         );
 
-        assert!(declined.status.success(), "{}", declined.transcript);
+        assert_eq!(declined.status.code(), Some(1), "{}", declined.transcript);
         assert!(
             declined
                 .transcript

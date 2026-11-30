@@ -99,7 +99,7 @@ fn script_command_for_display(
         let pkg_json_path = project_dir.join("package.json");
         if pkg_json_path.exists() {
             let pkg = lpm_workspace::read_package_json(&pkg_json_path)
-                .map_err(|e| LpmError::Script(format!("failed to read package.json: {e}")))?;
+                .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
             if let Some(command) = pkg.scripts.get(script_name) {
                 return Ok(Some(command.clone()));
             }
@@ -141,7 +141,7 @@ pub(crate) async fn run_with_reserved_stdout(
     session: Option<Arc<lpm_auth::SessionManager>>,
     reserve_stdout: bool,
 ) -> Result<(), LpmError> {
-    let lpm_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let lpm_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     run_with_loaded_context(
         project_dir,
         script_name,
@@ -322,7 +322,7 @@ pub fn run_watch(
             )?;
             task_watch_filter(project_dir, &plan)?.with_config_dependencies(&error.requested_paths)
         }
-        Err(error) => return Err(LpmError::Script(error.to_string())),
+        Err(error) => return Err(LpmError::Task(error.to_string())),
     };
     let filter = lpm_task::watch::WatchFilterHandle::new(filter);
     let cycle_filter = filter.clone();
@@ -351,7 +351,7 @@ pub fn run_watch(
                         {
                             cycle_filter.replace_config_dependencies(&error.requested_paths);
                         }
-                        return Err(LpmError::Script(error.to_string()));
+                        return Err(LpmError::Task(error.to_string()));
                     }
                 };
                 let plan = super::prepare_single_package_task_plan_with_config(
@@ -395,7 +395,7 @@ pub fn run_watch(
         filter,
         || env_access.check().is_err(),
     )
-    .map_err(|error| LpmError::Script(format!("watch error: {error}")))?;
+    .map_err(|error| LpmError::Task(format!("watch error: {error}")))?;
     env_access.check()
 }
 
@@ -449,7 +449,7 @@ fn task_watch_filter(
             .unwrap_or_default();
         filter.with_config_files().with_config_dependencies(&paths)
     })
-    .map_err(LpmError::Script)
+    .map_err(LpmError::Task)
 }
 
 /// Run a project-local binary from node_modules/.bin.
@@ -617,9 +617,9 @@ pub async fn run_file_watch(
                     .captured
                     .take()
                     .ok_or_else(|| {
-                        LpmError::Script("missing file watch configuration snapshot".into())
+                        LpmError::Internal("missing file watch configuration snapshot".into())
                     })?
-                    .map_err(LpmError::Script)?;
+                    .map_err(LpmError::Task)?;
                 lpm_runner::exec::execute_exec_plan_with_config_and_signals(
                     &dir,
                     &plan_for_watch,
@@ -646,7 +646,7 @@ pub async fn run_file_watch(
         }),
         || signals.is_stopped() || env_access.check().is_err(),
     )
-    .map_err(|e| LpmError::Script(format!("watch error: {e}")))?;
+    .map_err(|e| LpmError::Task(format!("watch error: {e}")))?;
 
     env_access.check()?;
     signals.check()

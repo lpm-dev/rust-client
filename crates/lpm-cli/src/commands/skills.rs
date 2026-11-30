@@ -719,7 +719,7 @@ fn require_confirmation(
     if confirmed {
         Ok(())
     } else {
-        Err(LpmError::Script(
+        Err(LpmError::ConfirmationDeclined(
             "skill operation cancelled; no files changed".into(),
         ))
     }
@@ -1314,13 +1314,14 @@ fn validate_skills(project_dir: &Path, json_output: bool) -> Result<(), LpmError
     }
     if valid {
         Ok(())
-    } else if json_output {
-        Err(LpmError::ExitCode(1))
     } else {
-        Err(LpmError::Script(format!(
-            "{} skill validation error(s)",
-            report.error_count() + report.skill_directory_problems.len()
-        )))
+        if !json_output {
+            install_ui::failed_untrusted(&format!(
+                "{} skill validation error(s)",
+                report.error_count() + report.skill_directory_problems.len()
+            ));
+        }
+        Err(LpmError::ExitCode(1))
     }
 }
 

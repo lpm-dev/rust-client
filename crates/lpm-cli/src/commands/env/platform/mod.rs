@@ -2396,19 +2396,35 @@ pub(super) async fn vars_platform_push(
         println!();
     }
 
-    if !yes && !json_output {
-        let confirmed = cliclack::confirm(format!(
-            "Push {} added, {} changed, {} removed to {display_name}?",
-            diff.added_count(),
-            diff.updated_count(),
-            diff.removed_count()
-        ))
-        .initial_value(false)
-        .interact()
-        .map_prompt_err(|error| LpmError::Env(format!("prompt failed: {error}")))?;
-        if !confirmed {
-            output::info("cancelled");
-            return Ok(());
+    match super::SyncConfirmation::current(yes, json_output) {
+        super::SyncConfirmation::Proceed => {}
+        super::SyncConfirmation::Required => {
+            return Err(LpmError::ConfirmationRequired {
+                command: "lpm env push",
+                change: format!(
+                    "push {} added, {} changed and {} removed value(s) to {display_name}",
+                    diff.added_count(),
+                    diff.updated_count(),
+                    diff.removed_count()
+                ),
+                help: "Review the changes in an interactive terminal, then run it again with `--yes`. It asks only in an interactive terminal.",
+            });
+        }
+        super::SyncConfirmation::Ask => {
+            let confirmed = cliclack::confirm(format!(
+                "Push {} added, {} changed, {} removed to {display_name}?",
+                diff.added_count(),
+                diff.updated_count(),
+                diff.removed_count()
+            ))
+            .initial_value(false)
+            .interact()
+            .map_prompt_err(|error| LpmError::Env(format!("prompt failed: {error}")))?;
+            if !confirmed {
+                return Err(LpmError::ConfirmationDeclined(format!(
+                    "Push to {display_name} cancelled; nothing changed."
+                )));
+            }
         }
     }
 
@@ -2883,17 +2899,31 @@ pub(super) async fn vars_platform_pull(
         }
         println!();
     }
-    if !yes && !json_output {
-        let confirmed = cliclack::confirm(crate::prompt::untrusted(format!(
-            "Import {} value(s) from {display_name} into {env_name}?",
-            values.len()
-        )))
-        .initial_value(true)
-        .interact()
-        .map_prompt_err(|error| LpmError::Env(format!("prompt failed: {error}")))?;
-        if !confirmed {
-            output::info("cancelled");
-            return Ok(());
+    match super::SyncConfirmation::current(yes, json_output) {
+        super::SyncConfirmation::Proceed => {}
+        super::SyncConfirmation::Required => {
+            return Err(LpmError::ConfirmationRequired {
+                command: "lpm env pull",
+                change: format!(
+                    "import {} value(s) from {display_name} into {env_name}",
+                    values.len()
+                ),
+                help: "Review the keys in an interactive terminal, then run it again with `--yes`. It asks only in an interactive terminal.",
+            });
+        }
+        super::SyncConfirmation::Ask => {
+            let confirmed = cliclack::confirm(crate::prompt::untrusted(format!(
+                "Import {} value(s) from {display_name} into {env_name}?",
+                values.len()
+            )))
+            .initial_value(true)
+            .interact()
+            .map_prompt_err(|error| LpmError::Env(format!("prompt failed: {error}")))?;
+            if !confirmed {
+                return Err(LpmError::ConfirmationDeclined(format!(
+                    "Pull from {display_name} cancelled; nothing changed."
+                )));
+            }
         }
     }
     let pairs = values

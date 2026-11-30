@@ -293,7 +293,7 @@ impl GlobalSkills {
             return Ok(serde_json::Value::Object(serde_json::Map::new()));
         };
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&text)).map_err(|error| {
-            LpmError::Registry(format!("invalid {}: {error}", self.policy_path.display()))
+            LpmError::Config(format!("invalid {}: {error}", self.policy_path.display()))
         })
     }
 

@@ -38,6 +38,25 @@ fn dev_with_config_only_explains_how_to_define_the_missing_command() {
 }
 
 #[test]
+fn dev_without_a_dev_script_lists_lpm_json_tasks_and_points_at_lpm_run() {
+    let project = TempProject::empty(r#"{"name":"tasks-only","version":"1.0.0"}"#);
+    project.write_file("lpm.json", r#"{"tasks":{"lint":{"command":"oxlint ."}}}"#);
+
+    let output = lpm(&project)
+        .args(["dev", "--no-open", "--no-dashboard"])
+        .output()
+        .expect("run dev without a dev script");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("script 'dev' not found. Available: lint. Run `lpm run` to list scripts."),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("no scripts defined"), "{stderr}");
+}
+
+#[test]
 fn dev_without_dependencies_runs_without_initializing_install_state() {
     for dependencies in [
         "",
@@ -916,6 +935,42 @@ fn dev_json_reports_the_task_error_code_for_two_primary_services() {
             .contains("multiple services are marked `primary`"),
         "{envelope}"
     );
+}
+
+#[test]
+fn dev_json_reports_a_service_port_conflict_with_the_dev_code_before_spawning() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a managed service port");
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let project = TempProject::empty(r#"{"name":"dev-port-conflict","version":"1.0.0"}"#);
+    project.write_file(
+        "server.js",
+        "require('node:fs').writeFileSync('started', 'yes');",
+    );
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{"services":{{"api":{{"command":"node server.js --port=4321","port":{port},"primary":true}}}}}}"#
+        ),
+    );
+
+    let (status, envelope) = dev_json_failure(lpm(&project).args([
+        "--json",
+        "dev",
+        "--no-install",
+        "--no-open",
+        "--no-dashboard",
+    ]));
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "dev", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("conflicts with managed port")),
+        "{envelope}"
+    );
+    assert!(!project.file_exists("started"));
 }
 
 #[test]

@@ -123,7 +123,7 @@ impl Scope {
     /// links is in place: this LPM couldn't apply the change.
     pub(crate) fn ensure_links_are_ours(&self) -> Result<(), LpmError> {
         match super::state::read_state(&self.site()) {
-            StoredState::Newer(reason) => Err(LpmError::Script(format!(
+            StoredState::Newer(reason) => Err(LpmError::ProjectFile(format!(
                 "{reason}; update LPM before changing which dependency skills it links"
             ))),
             _ => Ok(()),

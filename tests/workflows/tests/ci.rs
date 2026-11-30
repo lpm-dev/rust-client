@@ -474,14 +474,15 @@ fn ci_setup_without_platform_arg_fails_with_usage_message() {
         .output()
         .expect("failed to run lpm setup ci (no platform)");
 
-    assert!(
-        !output.status.success(),
-        "setup ci without platform must exit non-zero"
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "setup ci without platform is a usage error"
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("usage:") || stderr.contains("Available"),
+        stderr.contains("usage lpm setup ci <TARGET>"),
         "stderr must show usage, got:\n{stderr}",
     );
 }

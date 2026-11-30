@@ -537,7 +537,7 @@ pub struct LpmConfig {
     ///
     /// **Fail-closed at install time.** Any unparseable selector key
     /// or widened range in `allowedVersions` aborts the install with
-    /// `LpmError::Script`, naming the offending entry — same posture
+    /// `LpmError::PackageJson`, naming the offending entry — same posture
     /// as `lpm.overrides`. Migrate validates pnpm-side keys via the
     /// same parser before any disk mutation, so the two surfaces
     /// can never disagree on what's accepted.

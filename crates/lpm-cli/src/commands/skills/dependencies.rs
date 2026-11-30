@@ -525,12 +525,13 @@ pub(super) async fn sync(
         for difference in &differences {
             install_ui::warn_untrusted(difference);
         }
-        return Err(LpmError::Script(format!(
+        install_ui::failed_untrusted(&format!(
             "{} dependency skill {} out of date; run `lpm skills sync{}`",
             differences.len(),
             plural(differences.len(), "link is", "links are"),
             scope.flag()
-        )));
+        ));
+        return Err(LpmError::ExitCode(1));
     }
     let report = scope.sync(settings, client).await?;
     print_mutation_result(&scope, json_output, &[], &[], &report, settings);

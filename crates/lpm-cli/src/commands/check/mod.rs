@@ -2,7 +2,7 @@ mod arguments;
 
 use self::arguments::Arguments;
 use super::tool_execution::{
-    StdioMode, ToolOutcome, emit_envelope, finish_single_tool, member_result,
+    PreparationFailure, StdioMode, ToolOutcome, emit_envelope, finish_single_tool, member_result,
     selected_schedule_state,
 };
 use super::tool_runtime::InstalledRuntimes;
@@ -26,7 +26,7 @@ fn preflight(cwd: &Path, args: &[String]) -> Result<(), LpmError> {
             .ancestors()
             .any(|dir| dir.join("tsconfig.json").is_file())
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::NotFound(format!(
             "no tsconfig.json found in {} or its ancestors. Add one or pass `-p <path>`",
             cwd.display()
         )));
@@ -42,7 +42,7 @@ fn prepare_tsc(
 ) -> Result<Prepared, LpmError> {
     let status = crate::tsc_status::TscStatus::probe_bounded(cwd, boundary);
     let entry = status.local_bin.or(status.system_bin).ok_or_else(|| {
-        LpmError::Script(if status.in_deps {
+        LpmError::NotFound(if status.in_deps {
             "typescript declared in package.json but not installed. Run: lpm install".into()
         } else {
             "typescript not installed. Run: lpm install -D typescript".into()
@@ -124,12 +124,13 @@ pub async fn check(
 
 fn validate_watch(watch: bool, selected: usize, json: bool) -> Result<(), LpmError> {
     if watch && json {
-        return Err(LpmError::Script(
-            "--watch cannot be combined with --json for lpm check".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "--watch cannot be combined with --json for lpm check".into(),
+        });
     }
     if watch && selected != 1 {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Workspace(format!(
             "check watch mode requires exactly one selected workspace member (selected {selected})"
         )));
     }
@@ -150,9 +151,9 @@ pub async fn workspace(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let workspace = lpm_workspace::discover_workspace(cwd)
-        .map_err(|error| LpmError::Script(format!("workspace error: {error}")))?
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
         .ok_or_else(|| {
-            LpmError::Script(
+            LpmError::Workspace(
                 "no workspace found. --all/--filter/--affected require a monorepo".into(),
             )
         })?;
@@ -171,7 +172,7 @@ pub async fn workspace(
         let arguments = Arguments::prepare(cwd, args, engine)?;
         validate_watch(arguments.watch, 0, json_output)?;
         if fail_if_no_match {
-            return Err(LpmError::Script(
+            return Err(LpmError::Workspace(
                 "no workspace packages matched the filter (--fail-if-no-match)".into(),
             ));
         }
@@ -196,21 +197,23 @@ pub async fn workspace(
     let mut arguments = Vec::with_capacity(graph.len());
     for (index, member) in graph.members.iter().enumerate() {
         if !targets.contains(&index) {
-            arguments.push(Err("member not selected".to_string()));
+            arguments.push(Err(PreparationFailure::from(LpmError::Internal(
+                "member not selected".into(),
+            ))));
             continue;
         }
         let value = Arguments::prepare(&member.path, args, engine);
         if let Ok(value) = &value {
             validate_watch(value.watch, targets.len(), json_output)?;
         }
-        arguments.push(value.map_err(|error| error.to_string()));
+        arguments.push(value.map_err(PreparationFailure::from));
     }
     let any_valid = arguments.iter().any(Result::is_ok);
     let native = if any_valid && matches!(engine, CheckEngine::Tsgo) {
         Some(
             lpm_plugin::ensure_engine("tsgo", None, json_output)
                 .await
-                .map_err(|error| error.to_string()),
+                .map_err(PreparationFailure::from),
         )
     } else {
         None
@@ -233,11 +236,11 @@ pub async fn workspace(
                 }),
                 None => runtimes
                     .as_ref()
-                    .ok_or_else(|| "runtime selection is unavailable".to_string())
+                    .ok_or_else(|| LpmError::Internal("runtime selection is unavailable".into()))
                     .and_then(|runtimes| {
                         prepare_tsc(&member.path, &workspace.root, runtimes, arguments)
-                            .map_err(|error| error.to_string())
-                    }),
+                    })
+                    .map_err(PreparationFailure::from),
             })
         })
         .collect::<Vec<_>>();
@@ -269,10 +272,7 @@ pub async fn workspace(
                 }
                 let outcome = match task {
                     Ok(task) => run(&member.path, task, stdio, signals).await,
-                    Err(error) => ToolOutcome {
-                        error: Some(error.clone()),
-                        ..Default::default()
-                    },
+                    Err(failure) => failure.outcome(),
                 };
                 (
                     index,

@@ -1,5 +1,5 @@
 use super::tool_execution::{
-    StdioMode, ToolOutcome, emit_envelope, finish_single_tool, member_result,
+    PreparationFailure, StdioMode, ToolOutcome, emit_envelope, finish_single_tool, member_result,
     selected_schedule_state,
 };
 use super::tool_runtime::InstalledRuntimes;
@@ -120,9 +120,10 @@ pub async fn dispatch(
     json_output: bool,
 ) -> Result<(), LpmError> {
     if args_imply_watch(&options.args) && json_output {
-        return Err(LpmError::Script(
-            "--watch cannot be combined with --json for lpm pack".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "--watch cannot be combined with --json for lpm pack".into(),
+        });
     }
     if all || affected || !filters.is_empty() || !filter_prod.is_empty() {
         pack_workspace(
@@ -148,9 +149,10 @@ pub async fn pack(
     json_output: bool,
 ) -> Result<(), LpmError> {
     if args_imply_watch(&options.args) && json_output {
-        return Err(LpmError::Script(
-            "--watch cannot be combined with --json for lpm pack".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "--watch cannot be combined with --json for lpm pack".into(),
+        });
     }
     let boundary = super::tool_runtime::boundary(project_dir)?;
     let runtimes = InstalledRuntimes::new(&boundary)?;
@@ -294,10 +296,12 @@ fn watch_path_is_truthy(value: &str) -> bool {
 
 fn resolve_local_pack_binary(project_dir: &Path, boundary: &Path) -> Result<PathBuf, LpmError> {
     lpm_runner::script::resolve_local_bin_path_bounded(project_dir, boundary, "tsdown").map_err(
-        |error| {
-            LpmError::Script(format!(
-                "{error}. Install tsdown with `lpm install -D tsdown`"
-            ))
+        |error| match error {
+            LpmError::NotFound(message) => LpmError::NotFound(format!(
+                "{}. Install tsdown with `lpm install -D tsdown`",
+                message.trim_end_matches('.')
+            )),
+            error => error,
         },
     )
 }
@@ -315,9 +319,9 @@ async fn pack_workspace(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let workspace = lpm_workspace::discover_workspace(project_dir)
-        .map_err(|error| LpmError::Script(format!("workspace error: {error}")))?
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
         .ok_or_else(|| {
-            LpmError::Script(
+            LpmError::Workspace(
                 "no workspace found. --all/--filter/--affected require a monorepo".into(),
             )
         })?;
@@ -333,7 +337,7 @@ async fn pack_workspace(
         affected_base.unwrap_or("main"),
     )?;
     if args_imply_watch(&options.args) && targets.len() != 1 {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Workspace(format!(
             "pack watch mode requires exactly one selected workspace member (selected {})",
             targets.len()
         )));
@@ -351,7 +355,7 @@ async fn pack_workspace(
                 crate::commands::filter::format_no_match_hint_for_sets(filters, filter_prod)
                     .map_or_else(|| base.into(), |hint| format!("{base}\n\n{hint}"))
             };
-            return Err(LpmError::Script(message));
+            return Err(LpmError::Workspace(message));
         }
         if json_output {
             emit_envelope(
@@ -383,7 +387,9 @@ async fn pack_workspace(
     let mut prepared = Vec::with_capacity(graph.len());
     for (index, member) in graph.members.iter().enumerate() {
         if !targets.contains(&index) {
-            prepared.push(Err("member not selected".into()));
+            prepared.push(Err(PreparationFailure::from(LpmError::Internal(
+                "member not selected".into(),
+            ))));
             continue;
         }
         let result = (|| {
@@ -391,7 +397,7 @@ async fn pack_workspace(
             let entry = resolve_local_pack_binary(&member.path, &workspace.root)?;
             Ok::<_, LpmError>((entry, path))
         })()
-        .map_err(|error| error.to_string());
+        .map_err(PreparationFailure::from);
         prepared.push(result);
     }
     let start = std::time::Instant::now();
@@ -433,10 +439,7 @@ async fn pack_workspace(
                         )
                         .await
                     }
-                    Err(error) => ToolOutcome {
-                        error: Some(error.clone()),
-                        ..Default::default()
-                    },
+                    Err(failure) => failure.outcome(),
                 };
                 (
                     index,

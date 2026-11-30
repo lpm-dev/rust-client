@@ -18,7 +18,7 @@ impl CallerPolicy {
         project_dir: &std::path::Path,
     ) -> Result<(), LpmError> {
         if caller_snapshot(client, project_dir)? != self.snapshot {
-            return Err(LpmError::Script(
+            return Err(LpmError::Exec(
                 "dlx caller policy or authorization changed while waiting; retry the command"
                     .into(),
             ));
@@ -98,7 +98,7 @@ fn optional_config(path: &std::path::Path) -> Result<Option<String>, LpmError> {
     match lpm_common::read_text_file_capped(path, CONFIG_FILE_SIZE_CAP_BYTES) {
         Ok(text) => Ok(Some(text)),
         Err(lpm_common::BoundedReadError::NotFound { .. }) => Ok(None),
-        Err(error) => Err(LpmError::Script(format!(
+        Err(error) => Err(LpmError::Exec(format!(
             "failed to read dlx caller configuration: {error}"
         ))),
     }

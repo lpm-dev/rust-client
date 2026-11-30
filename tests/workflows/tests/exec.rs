@@ -2157,11 +2157,54 @@ fn exec_missing_file_under_json_emits_error_envelope_on_stdout() {
     // error_code.
     let envelope = support::assertions::parse_json_output(&output.stdout);
     assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(envelope["error_code"], serde_json::json!("not_found"));
     assert!(
         envelope["error"]
             .as_str()
             .is_some_and(|s| s.contains("file not found") || s.contains("missing.js")),
         "error must reference the missing file path, got: {envelope}",
+    );
+}
+
+#[test]
+fn exec_of_a_file_type_lpm_cannot_run_is_a_usage_error_exiting_two() {
+    let project = TempProject::empty(r#"{"name":"exec-test","version":"1.0.0"}"#);
+    project.write_file("notes.txt", "not a script");
+
+    let output = lpm(&project)
+        .args(["--json", "./notes.txt"])
+        .output()
+        .expect("failed to run lpm on a text file");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope = support::assertions::parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], serde_json::json!("usage"));
+    assert_eq!(envelope["kind"], serde_json::json!("invalid_value"));
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("unsupported file type '.txt'")),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn exec_of_a_file_path_is_rejected_while_parsing() {
+    let project = TempProject::empty(r#"{"name":"exec-test","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "exec", "scripts/seed.ts"])
+        .output()
+        .expect("failed to run lpm exec with a path");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope = support::assertions::parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], serde_json::json!("usage"));
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Use `lpm scripts/seed.ts`")),
+        "{envelope}"
     );
 }
 

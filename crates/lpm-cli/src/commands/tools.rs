@@ -1,6 +1,6 @@
 use super::tool_execution::{
-    self as process, Captured, MemberResult, StdioMode, ToolOutcome, emit_envelope,
-    finish_single_tool, member_result, runner_error, selected_schedule_state,
+    self as process, Captured, MemberResult, PreparationFailure, StdioMode, ToolOutcome,
+    emit_envelope, finish_single_tool, member_result, runner_error, selected_schedule_state,
 };
 
 use super::tools_ui;
@@ -348,7 +348,15 @@ async fn run_single_runner(
                 LpmError::Internal(format!("{} runner task panicked: {error}", tool.label()))
             })?
         }
-        Err(error) => runner_error(error),
+        Err(error) => Err(error),
+    };
+    // The JSON envelope reports any failure as the member's; in a terminal,
+    // a failure other than the runner's own exit is reported as itself.
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error @ (LpmError::ExitCode(_) | LpmError::ScriptPhase { .. })) => runner_error(error),
+        Err(error) if json_output => runner_error(error),
+        Err(error) => return Err(error),
     };
     let elapsed = start.elapsed();
     let result = if json_output {
@@ -494,8 +502,8 @@ fn execute_runner(
     runtime_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
     signals: &lpm_runner::execution::ExecutionSignals,
     stage: lpm_env::EnvStage,
-) -> ToolOutcome {
-    let result = signals.check().and_then(|()| match &runner.invocation {
+) -> Result<ToolOutcome, LpmError> {
+    signals.check().and_then(|()| match &runner.invocation {
         RunnerInvocation::LocalBin { name, base_args } => execute_local_runner(
             project_dir,
             boundary,
@@ -516,8 +524,7 @@ fn execute_runner(
             runtime_hint,
             signals,
         ),
-    });
-    result.unwrap_or_else(runner_error)
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1081,33 +1088,6 @@ async fn prepare_member_plugins(
 /// A selected member's managed tool, or why it couldn't be prepared.
 type PreparedPlugin = Result<PathBuf, PreparationFailure>;
 
-/// Why LPM couldn't prepare a member's tool, kept as the error's text and
-/// code so one failure can be reported for every member that shares it.
-#[derive(Clone, Debug)]
-struct PreparationFailure {
-    message: String,
-    code: &'static str,
-}
-
-impl From<LpmError> for PreparationFailure {
-    fn from(error: LpmError) -> Self {
-        Self {
-            code: error.error_code(),
-            message: error.to_string(),
-        }
-    }
-}
-
-impl PreparationFailure {
-    fn into_outcome(self) -> ToolOutcome {
-        ToolOutcome {
-            error: Some(self.message),
-            error_code: Some(self.code),
-            ..Default::default()
-        }
-    }
-}
-
 /// Build per-member failure entries for the case where the root plugin
 /// prewarm failed. Every member that would have been targeted gets a
 /// failed `MemberResult` carrying the same prewarm error message —
@@ -1269,7 +1249,7 @@ async fn run_one_member(
                     };
                     run_tool_binary(&bin, &tool_args, member_dir, stdio, signals).await
                 }
-                Err(failure) => Ok(failure.into_outcome()),
+                Err(failure) => Ok(failure.outcome()),
             }
         }
         MemberTool::Runner(_) => Ok(run_runner_member(member_dir, args, stdio, runner_task).await),
@@ -1313,8 +1293,9 @@ async fn run_runner_member(
             &runtime_hint,
             &task.signals,
             task.stage,
-        ),
-        (Err(failure), _) | (_, Err(failure)) => failure.into_outcome(),
+        )
+        .unwrap_or_else(runner_error),
+        (Err(failure), _) | (_, Err(failure)) => failure.outcome(),
     })
     .await
     .unwrap_or_else(|error| {

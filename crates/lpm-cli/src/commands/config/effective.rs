@@ -1475,7 +1475,7 @@ fn read_save_prefix(
     let raw = value
         .as_str()
         .ok_or_else(|| invalid_global_value(path, "save-prefix", "\"^\", \"~\", or \"\""))?;
-    crate::save_spec::SavePrefix::parse(raw)
+    crate::save_spec::SavePrefix::parse_value(raw)
         .map(Some)
         .map_err(|error| LpmError::Config(format!("{}: {error}", path.display())))
 }
@@ -1737,6 +1737,22 @@ fn display_json_value(value: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_save_prefix_names_its_file_under_one_config_label() {
+        let mut table = toml::map::Map::new();
+        table.insert("save-prefix".into(), toml::Value::String("*".into()));
+
+        let message = read_save_prefix(&table, Path::new("/home/user/.lpm/config.toml"))
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(message.matches("config error:").count(), 1, "{message}");
+        assert!(
+            message.contains("config.toml: save-prefix '*' is not allowed"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn effective_config_reports_workspace_root_inherited_release_age_settings() {

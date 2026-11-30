@@ -131,7 +131,7 @@ fn read_save_keys_from_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
             ))
         })?;
         keys.save_prefix = Some(
-            SavePrefix::parse(s)
+            SavePrefix::parse_value(s)
                 .map_err(|e| LpmError::Config(format!("{}: {e}", path.display())))?,
         );
     }
@@ -262,6 +262,7 @@ mod tests {
             msg.contains("not allowed") || msg.contains("'*'"),
             "error must explain why `*` is rejected: {msg}"
         );
+        assert_eq!(msg.matches("config error:").count(), 1, "{msg}");
     }
 
     #[test]

@@ -631,12 +631,12 @@ impl PackageMetadata {
     /// 3. **Semver range** — parse `spec` as a `VersionReq` and return
     ///    the highest version in `versions` that satisfies it.
     ///
-    /// Error variants used by all call sites (behavior-preserving across
-    /// install, update, and global paths):
+    /// Errors, the same on the install, update and global paths:
     ///
-    /// - parse failure → `LpmError::Script("could not parse version token '{spec}': {e}")`
-    /// - empty parseable set → `LpmError::Script("registry returned no parseable versions for '{name}'")`
-    /// - no satisfying version → `LpmError::Script("no version of '{name}' satisfies '{spec}'. Available: {top-5-desc}")`
+    /// - parse failure → `LpmError::InvalidVersionRange("could not parse version token '{spec}': {e}")`
+    /// - empty parseable set → `LpmError::Registry("registry returned no parseable versions for '{name}'")`
+    /// - no satisfying version → `LpmError::Resolution` of kind `NoMatchingVersion`, its
+    ///   reason `"no version of '{name}' satisfies '{spec}'. Available: {top-5-desc}"`
     pub fn resolve_version_spec(&self, spec: &str) -> Result<String, lpm_common::LpmError> {
         // Tier 1: dist-tag fast path.
         if let Some(v) = self.dist_tags.get(spec) {
@@ -648,7 +648,9 @@ impl PackageMetadata {
         }
         // Tier 3: parse + max_satisfying.
         let req = lpm_semver::VersionReq::parse(spec).map_err(|e| {
-            lpm_common::LpmError::Script(format!("could not parse version token '{spec}': {e}"))
+            lpm_common::LpmError::InvalidVersionRange(format!(
+                "could not parse version token '{spec}': {e}"
+            ))
         })?;
         let mut versions: Vec<lpm_semver::Version> = self
             .versions
@@ -656,7 +658,7 @@ impl PackageMetadata {
             .filter_map(|s| lpm_semver::Version::parse(s).ok())
             .collect();
         if versions.is_empty() {
-            return Err(lpm_common::LpmError::Script(format!(
+            return Err(lpm_common::LpmError::Registry(format!(
                 "registry returned no parseable versions for '{}'",
                 self.name
             )));
@@ -666,7 +668,7 @@ impl PackageMetadata {
             Some(v) => Ok(v.to_string()),
             None => {
                 versions.sort();
-                Err(lpm_common::LpmError::Script(format!(
+                let reason = format!(
                     "no version of '{}' satisfies '{}'. Available: {}",
                     self.name,
                     spec,
@@ -677,6 +679,19 @@ impl PackageMetadata {
                         .map(|v| v.to_string())
                         .collect::<Vec<_>>()
                         .join(", ")
+                );
+                Err(lpm_common::LpmError::Resolution(Box::new(
+                    lpm_common::ResolutionErrorContext {
+                        package: self.name.clone(),
+                        requested: spec.to_string(),
+                        dependency: self.name.clone(),
+                        required_by: None,
+                        kind: lpm_common::ResolutionFailureKind::NoMatchingVersion,
+                        reason,
+                        available_versions: Some(versions.len()),
+                        newest_version: versions.last().map(ToString::to_string),
+                        derivation: None,
+                    },
                 )))
             }
         }
@@ -3201,36 +3216,44 @@ mod tests {
     }
 
     #[test]
-    fn resolve_version_spec_no_satisfying_version_errors_with_script_variant() {
+    fn resolve_version_spec_with_no_satisfying_version_is_a_no_matching_version_resolution() {
         let m = metadata_for_resolver_tests();
         let err = m.resolve_version_spec("99.99.99").unwrap_err();
-        // Error variant is Script (not NotFound) — all install paths use this
-        // helper so behavior is consistent across install/update/global.
         match &err {
-            lpm_common::LpmError::Script(msg) => {
-                assert!(msg.contains("no version of 'fixture' satisfies '99.99.99'"));
-                assert!(msg.contains("Available:"));
+            lpm_common::LpmError::Resolution(context) => {
+                assert_eq!(
+                    context.kind,
+                    lpm_common::ResolutionFailureKind::NoMatchingVersion
+                );
+                assert_eq!(context.package, "fixture");
+                assert_eq!(context.requested, "99.99.99");
+                assert!(
+                    context
+                        .reason
+                        .contains("no version of 'fixture' satisfies '99.99.99'")
+                );
+                assert!(context.reason.contains("Available:"));
             }
-            other => panic!("expected LpmError::Script, got {other:?}"),
+            other => panic!("expected LpmError::Resolution, got {other:?}"),
         }
     }
 
     #[test]
-    fn resolve_version_spec_unparseable_spec_errors_with_script_variant() {
+    fn resolve_version_spec_with_an_unparseable_spec_is_an_invalid_version_range() {
         let m = metadata_for_resolver_tests();
         let err = m
             .resolve_version_spec("not-a-version-or-range")
             .unwrap_err();
         match &err {
-            lpm_common::LpmError::Script(msg) => {
+            lpm_common::LpmError::InvalidVersionRange(msg) => {
                 assert!(msg.contains("could not parse version token 'not-a-version-or-range'"));
             }
-            other => panic!("expected LpmError::Script, got {other:?}"),
+            other => panic!("expected LpmError::InvalidVersionRange, got {other:?}"),
         }
     }
 
     #[test]
-    fn resolve_version_spec_empty_versions_errors_with_script_variant() {
+    fn resolve_version_spec_without_parseable_versions_is_a_registry_error() {
         let json = r#"{
             "name": "empty",
             "dist-tags": {},
@@ -3239,10 +3262,10 @@ mod tests {
         let m: PackageMetadata = serde_json::from_str(json).unwrap();
         let err = m.resolve_version_spec("^1").unwrap_err();
         match &err {
-            lpm_common::LpmError::Script(msg) => {
+            lpm_common::LpmError::Registry(msg) => {
                 assert!(msg.contains("no parseable versions for 'empty'"));
             }
-            other => panic!("expected LpmError::Script, got {other:?}"),
+            other => panic!("expected LpmError::Registry, got {other:?}"),
         }
     }
 }

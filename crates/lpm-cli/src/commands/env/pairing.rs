@@ -187,40 +187,51 @@ fn parse_pair_decision(input: &str) -> Option<PairDecision> {
     }
 }
 
+fn pair_confirmation_required(help: &'static str) -> LpmError {
+    LpmError::ConfirmationRequired {
+        command: "lpm env pair",
+        change: "send this account's key to the browser being paired".into(),
+        help,
+    }
+}
+
 fn prompt_pair_confirmation() -> Result<(), LpmError> {
-    use std::io::{BufRead, Write};
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    let mut handle = stdin.lock();
+    read_pair_confirmation(&mut std::io::stdin().lock(), &mut std::io::stdout())
+}
+
+fn read_pair_confirmation(
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+) -> Result<(), LpmError> {
     let mut line = String::new();
     loop {
-        print!(
+        write!(
+            output,
             "  {} {} ",
             "Type 'y' to approve, 'n' (or Enter) to abort:".bold(),
             "[y/N]".dimmed()
-        );
-        stdout
-            .flush()
-            .map_err(|e| LpmError::Env(format!("stdout flush failed: {e}")))?;
+        )
+        .and_then(|()| output.flush())
+        .map_err(|e| LpmError::Env(format!("stdout flush failed: {e}")))?;
         line.clear();
-        let bytes = handle
+        let bytes = input
             .read_line(&mut line)
             .map_err(|e| LpmError::Env(format!("read from stdin failed: {e}")))?;
         if bytes == 0 {
-            // EOF — treat as decline rather than approve.
-            return Err(LpmError::Env(
-                "pair aborted: no input received (stdin closed before a decision was made)".into(),
+            return Err(pair_confirmation_required(
+                "No input was received on stdin, so no wrapping key was sent. Run it from an interactive terminal to verify the browser's identity first; `--yes` skips that check and is not recommended.",
             ));
         }
         match parse_pair_decision(&line) {
             Some(PairDecision::Approve) => return Ok(()),
             Some(PairDecision::Decline) => {
-                return Err(LpmError::Env(
+                return Err(LpmError::ConfirmationDeclined(
                     "pair aborted by user. No wrapping key was sent.".into(),
                 ));
             }
             None => {
-                println!("  {}", "Please answer 'y' or 'n'.".yellow());
+                writeln!(output, "  {}", "Please answer 'y' or 'n'.".yellow())
+                    .map_err(|e| LpmError::Env(format!("stdout write failed: {e}")))?;
             }
         }
     }
@@ -240,11 +251,8 @@ pub(super) async fn env_pair(
     if !parsed.yes {
         use std::io::IsTerminal;
         if !std::io::stdin().is_terminal() {
-            return Err(LpmError::Env(
-                "`lpm env pair` requires an interactive terminal so you can verify the \
-                 browser identity. Re-run from a terminal directly (not from a pipe, \
-                 heredoc, or CI), or pass `--yes` to skip the prompt (NOT recommended)."
-                    .into(),
+            return Err(pair_confirmation_required(
+                "Run it from an interactive terminal to verify the browser's identity first; `--yes` skips that check and is not recommended.",
             ));
         }
     }
@@ -526,6 +534,39 @@ mod tests {
                 "input {input:?} must be Decline"
             );
         }
+    }
+
+    #[test]
+    fn pair_confirmation_at_end_of_input_requires_confirmation_instead_of_declining() {
+        let mut output = Vec::new();
+        let error = read_pair_confirmation(&mut std::io::Cursor::new(b""), &mut output)
+            .expect_err("end of input must not approve");
+        assert!(
+            matches!(
+                error,
+                LpmError::ConfirmationRequired {
+                    command: "lpm env pair",
+                    help,
+                    ..
+                } if help.contains("so no wrapping key was sent") && !help.contains("nothing was sent")
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn pair_confirmation_declines_on_no_and_approves_on_yes_after_reprompting() {
+        let mut output = Vec::new();
+        let error = read_pair_confirmation(&mut std::io::Cursor::new(b"maybe\nn\n"), &mut output)
+            .expect_err("a no must decline");
+        assert!(
+            matches!(error, LpmError::ConfirmationDeclined(ref message) if message.contains("No wrapping key was sent")),
+            "{error:?}"
+        );
+        assert!(String::from_utf8_lossy(&output).contains("Please answer 'y' or 'n'."));
+
+        read_pair_confirmation(&mut std::io::Cursor::new(b"yes\n"), &mut Vec::new())
+            .expect("a yes must approve");
     }
 
     #[test]

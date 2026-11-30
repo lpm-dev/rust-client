@@ -1222,3 +1222,30 @@ fn bundle_json_interruption_stops_descendants_and_reports_failure() {
 fn bundle_workspace_interruption_does_not_launch_waiting_dependents() {
     assert_bundle_stop(&["bundle", "--all", "--json"], true, true);
 }
+
+#[cfg(unix)]
+#[test]
+fn bundle_workspace_members_sharing_an_unapproved_pin_each_report_the_engine_code() {
+    let project = TempProject::empty(r#"{"name":"bundle-pin","workspaces":["packages/*"]}"#);
+    project.write_file("lpm.json", r#"{"tools":{"rolldown":"0.0.1"}}"#);
+    project.write_file("packages/a/package.json", r#"{"name":"a"}"#);
+    project.write_file("packages/b/package.json", r#"{"name":"b"}"#);
+
+    let output = lpm(&project)
+        .args(["bundle", "--all", "--json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let value = parse_json_output(&output.stdout);
+    let members = value["members"].as_array().expect("members");
+    assert_eq!(members.len(), 2, "{value}");
+    for member in members {
+        assert_eq!(member["error_code"], "engine", "{value}");
+        let error = member["error"].as_str().expect("member error");
+        assert!(
+            error.starts_with("engine error: tools.rolldown is pinned to 0.0.1"),
+            "{value}"
+        );
+    }
+}

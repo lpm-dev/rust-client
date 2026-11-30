@@ -100,11 +100,16 @@ mod tests {
         let result: std::io::Result<()> = Err(std::io::Error::other("terminal closed"));
 
         let error = result
-            .map_prompt_err(|error| LpmError::Script(format!("prompt failed: {error}")))
+            .map_prompt_err(|error| {
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("prompt failed: {error}"),
+                ))
+            })
             .unwrap_err();
 
         assert!(
-            matches!(&error, LpmError::Script(message) if message == "prompt failed: terminal closed"),
+            matches!(&error, LpmError::Io(inner) if inner.to_string() == "prompt failed: terminal closed"),
             "{error:?}"
         );
     }

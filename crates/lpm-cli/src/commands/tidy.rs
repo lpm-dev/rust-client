@@ -129,7 +129,7 @@ struct CompiledPattern {
 impl CompiledPattern {
     fn new(raw: String, path: &Path, key: &str) -> Result<Self, LpmError> {
         let pattern = Pattern::new(&raw).map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "invalid [tidy] {key} pattern `{raw}` in {}: {error}",
                 path.display()
             ))
@@ -165,14 +165,14 @@ pub async fn run(
         Err(error) => return Err(error.into()),
     };
     let manifest_text = std::str::from_utf8(&manifest_bytes).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::PackageJson(format!(
             "package.json at {} is not valid UTF-8: {error}",
             manifest_path.display()
         ))
     })?;
     let mut manifest: Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(manifest_text))
         .map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::PackageJson(format!(
             "failed to parse package.json at {}: {error}",
             manifest_path.display()
         ))
@@ -1305,7 +1305,7 @@ fn collect_workspace_member_names(
                 lpm_common::strip_utf8_bom_str(&content),
             )
             .map_err(|error| {
-                LpmError::Registry(format!(
+                LpmError::PackageJson(format!(
                     "failed to parse workspace package manifest {} during tidy analysis: {error}",
                     path.display()
                 ))
@@ -1336,7 +1336,7 @@ fn read_tidy_lpm_json(
     };
     lpm_runner::lpm_json::parse_lpm_json_in(project_dir, lpm_common::strip_utf8_bom_str(&content))
         .map(Some)
-        .map_err(LpmError::Script)
+        .map_err(LpmError::Task)
 }
 
 fn tidy_io_error(action: &str, path: &Path, source: std::io::Error) -> std::io::Error {
@@ -1396,7 +1396,7 @@ async fn apply_fix(
 
             let removed = remove_unused_from_manifest(manifest, &fixable);
             let updated = serde_json::to_string_pretty(manifest)
-                .map_err(|error| LpmError::Registry(error.to_string()))?;
+                .map_err(|error| LpmError::PackageJson(error.to_string()))?;
             write_file_atomic(manifest_path, format!("{updated}\n")).map_err(LpmError::Io)?;
 
             let firewall_bypassed = reconcile_install(client, project_dir, json_output).await?;
@@ -1536,13 +1536,13 @@ impl TidyConfig {
             Err(error) => return Err(error.into()),
         };
         let value: toml::Value = toml::from_str(&content).map_err(|error| {
-            LpmError::Registry(format!("failed to parse {}: {error}", path.display()))
+            LpmError::Config(format!("failed to parse {}: {error}", path.display()))
         })?;
         let Some(tidy) = value.get("tidy") else {
             return Ok(Self::default());
         };
         let table = tidy.as_table().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "invalid [tidy] configuration in {}: expected a table",
                 path.display()
             ))
@@ -1591,7 +1591,7 @@ fn read_pattern_list(
             .iter()
             .map(|item| {
                 item.as_str().map(str::to_owned).ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::Config(format!(
                         "[tidy] {key} in {} must contain only strings",
                         path.display()
                     ))
@@ -1599,7 +1599,7 @@ fn read_pattern_list(
             })
             .collect::<Result<Vec<_>, _>>()?,
         _ => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "[tidy] {key} in {} must be a string or array of strings",
                 path.display()
             )));

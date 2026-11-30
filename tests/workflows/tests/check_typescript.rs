@@ -1045,6 +1045,31 @@ fn check_and_doctor_resolve_relative_path_from_each_workspace_member() {
 }
 
 #[test]
+fn check_reports_a_response_file_that_is_a_directory_as_a_file_problem() {
+    let project = TempProject::empty(r#"{"name":"check-response-dir"}"#);
+    std::fs::create_dir_all(project.path().join("args.d")).unwrap();
+
+    let output = lpm(&project)
+        .args(["check", "--json", "--", "@args.d"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let value = parse_json_output(&output.stdout);
+    assert_eq!(value["error_code"], "io", "{value}");
+    // Windows refuses to open a directory as a file, so there lpm reports
+    // the response file as unreadable instead.
+    if cfg!(unix) {
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("response file is not a regular file")),
+            "{value}"
+        );
+    }
+}
+
+#[test]
 fn check_does_not_prepare_tsgo_when_every_response_file_is_invalid() {
     let project = TempProject::empty(r#"{"name":"root","workspaces":["packages/*"]}"#);
     project.write_file("packages/a/package.json", r#"{"name":"a"}"#);
@@ -1072,6 +1097,7 @@ fn check_does_not_prepare_tsgo_when_every_response_file_is_invalid() {
             .contains("missing.args"),
         "{value}"
     );
+    assert_eq!(value["members"][0]["error_code"], "io", "{value}");
     assert!(
         !project.home().join(".lpm/engines/tsgo").exists(),
         "invalid arguments must not prepare or download tsgo"

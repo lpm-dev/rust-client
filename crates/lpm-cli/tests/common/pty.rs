@@ -58,6 +58,12 @@ pub struct PtyOptions {
     pub term: Option<&'static str>,
     /// Signals lpm starts out ignoring, as under `nohup`.
     pub ignored_signals: &'static [libc::c_int],
+    /// The registry lpm talks to; `None` leaves it unset.
+    pub registry_url: Option<String>,
+    /// Answer a prompt once it shows, with echo on, as for a prompt that
+    /// reads a line in the terminal's cooked mode, rather than waiting for
+    /// echo to be off as a prompt in raw mode turns it.
+    pub line_prompts: bool,
 }
 
 impl Default for PtyOptions {
@@ -69,6 +75,8 @@ impl Default for PtyOptions {
             nonblocking_stdin: false,
             term: Some("xterm-256color"),
             ignored_signals: &[],
+            registry_url: None,
+            line_prompts: false,
         }
     }
 }
@@ -400,7 +408,7 @@ fn run(
             );
         }
     }
-    let mut command = super::lpm_command(cwd, lpm_home, None, args);
+    let mut command = super::lpm_command(cwd, lpm_home, options.registry_url.as_deref(), args);
     match options.term {
         Some(term) => command.env("TERM", term),
         None => command.env_remove("TERM"),
@@ -461,7 +469,7 @@ fn run(
             && let Some(found) = transcript[searched_from..]
                 .windows(prompt.len())
                 .position(|window| window == *prompt)
-            && terminal_echo_is_disabled(&master)
+            && (options.line_prompts || terminal_echo_is_disabled(&master))
         {
             let answering = Answering {
                 index: answered,

@@ -23,12 +23,11 @@ use super::format::{
 use super::helpers::{
     adds_no_secrets_to_the_lpm_home, argv_fast_internal_nested_pm, argv_fast_internal_ts_transform,
     argv_requests_top_level_version, build_install_global_overrides_with_excludes,
-    command_allows_background_update, command_needs_global_state, install_omit_policy_from_cli,
-    maybe_emit_network_fs_warning, npmrc_project_dir, package_root_for, print_version_with_notice,
-    project_relative_path, project_root_for, project_root_for_state, resolve_install_project_dir,
-    resolve_tunnel_bearer, should_suppress_update_banner, spawn_background_update_check,
-    tunnel_action_requires_session, validate_global_install_project_scoped_flags,
-    validate_global_install_unsupported_flags, validate_global_uninstall_project_scoped_flags,
+    cli_script_policy_override, command_allows_background_update, command_needs_global_state,
+    install_omit_policy_from_cli, maybe_emit_network_fs_warning, npmrc_project_dir,
+    package_root_for, print_version_with_notice, project_relative_path, project_root_for,
+    project_root_for_state, resolve_install_project_dir, resolve_tunnel_bearer,
+    should_suppress_update_banner, spawn_background_update_check, tunnel_action_requires_session,
 };
 
 pub(crate) fn run() -> Result<()> {
@@ -426,7 +425,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
 
     let allow_background_update = command_allows_background_update(command);
     let sync_result: Option<std::result::Result<(), lpm_common::LpmError>> = match command {
-        Commands::Schema(args) => Some(commands::schema::run(&args.kind, args.out.as_deref())),
+        Commands::Schema(args) => Some(commands::schema::run(args.kind, args.out.as_deref())),
         Commands::Env(args) => {
             let json = cli.json;
             commands::env::try_run_local_sync(
@@ -816,7 +815,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 platform,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            commands::fetch::run(&client, &cwd, platform.as_deref(), cli.json).await
+            commands::fetch::run(&client, &cwd, platform, cli.json).await
         }
         Commands::Tidy(args) => {
             let lifecycle_args::TidyArgs {
@@ -896,18 +895,14 @@ async fn async_main(cli: Cli) -> Result<()> {
                     _ => None,
                 };
             let omit_policy = install_omit_policy_from_cli(&omit, prod);
-            if recursive && global {
-                return Err(lpm_common::LpmError::Script(
-                    "`--recursive` cannot be combined with `--global`.".into(),
-                ));
-            }
             if save_dev && omit_policy.dev {
-                return Err(lpm_common::LpmError::Script(
-                    "`-D` / `--save-dev` cannot be combined with `--prod`, \
-                     `--production`, or `--omit dev`; a dev-only add would be \
-                     omitted from node_modules before it can be finalized."
+                return Err(lpm_common::LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message: "`-D` / `--save-dev` cannot be combined with `--prod`, \
+                              `--production`, or `--omit dev`; a dev-only add would be \
+                              omitted from node_modules before it can be finalized."
                         .into(),
-                ));
+                });
             }
 
             // Route `lpm install --global` / `-g` to the persistent
@@ -917,59 +912,34 @@ async fn async_main(cli: Cli) -> Result<()> {
             // commit) and the recovery hook above already handled
             // any prior crashed install for this command's package.
             if global {
-                if packages.is_empty() {
-                    return Err(lpm_common::LpmError::Script(
-                        "`lpm install --global` requires a package spec (e.g. \
-                         `lpm install -g eslint` or `lpm install -g typescript@^5`)"
-                            .into(),
-                    ));
-                }
-                if packages.len() > 1 {
-                    return Err(lpm_common::LpmError::Script(format!(
-                        "`lpm install --global` accepts a single package per invocation \
-                         (got {}). Run it once per package, or use \
-                         `lpm global update` for multi-package upgrades.",
-                        packages.len()
-                    )));
-                }
-                // Reject any project-install-only flag that's
-                // meaningless for global. Keeps the surface honest.
-                validate_global_install_project_scoped_flags(
-                    save_dev,
-                    &filter,
-                    &filter_prod,
-                    &changed_files_ignore_pattern,
-                    &test_pattern,
-                    workspace_root,
-                    fail_if_no_match,
-                    yes,
-                    catalog.is_some(),
-                    omit_policy != commands::install::InstallOmitPolicy::default(),
-                )?;
-                validate_global_install_unsupported_flags(
-                    offline,
-                    force,
-                    skills,
-                    timing,
-                    audit_after_install,
-                    no_audit_after_install,
-                    workspace_concurrency,
-                )?;
-                if frozen_lockfile || no_frozen_lockfile {
-                    return Err(lpm_common::LpmError::Script(
-                        "`--frozen-lockfile` and `--no-frozen-lockfile` only apply to project installs."
-                            .into(),
-                    ));
-                }
-                // parse collision-resolution flags. Syntactic
-                // validation only (no lookup against marker commands —
-                // that happens at commit time with authoritative data).
+                debug_assert!(
+                    !packages.is_empty(),
+                    "the parser requires a package spec with `--global`"
+                );
+                let [package] = packages.as_slice() else {
+                    return Err(lpm_common::LpmError::Usage {
+                        kind: lpm_common::UsageKind::TooManyValues,
+                        message: format!(
+                            "`lpm install --global` accepts a single package per invocation \
+                             (got {}). Run it once per package, or use \
+                             `lpm global update` for multi-package upgrades.",
+                            packages.len()
+                        ),
+                    });
+                };
+                // The parser checked each `--alias` value on its own; this
+                // checks them against each other and `--replace-bin`. No
+                // lookup against marker commands: that happens at commit
+                // time with authoritative data.
                 let resolution = commands::install_global::CollisionResolution::parse_from_flags(
                     &replace_bin,
                     &alias,
                 )
-                .map_err(lpm_common::LpmError::Script)?;
-                let _ = (no_security_summary, catalog);
+                .map_err(|message| lpm_common::LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message,
+                })?;
+                let _ = no_security_summary;
 
                 let mut overrides = build_install_global_overrides_with_excludes(
                     allow_new,
@@ -991,10 +961,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 overrides.save_flags = save_spec::SaveFlags {
                     exact,
                     tilde,
-                    save_prefix: save_prefix
-                        .as_deref()
-                        .map(save_spec::SavePrefix::parse)
-                        .transpose()?,
+                    save_prefix,
                 };
                 overrides.advisor_override = advisor;
                 overrides.strict_sandbox = strict_sandbox || paranoid;
@@ -1003,34 +970,12 @@ async fn async_main(cli: Cli) -> Result<()> {
 
                 return commands::install_global::run(
                     &client,
-                    &packages[0],
+                    package,
                     resolution,
                     cli.json,
                     overrides,
                 )
                 .await;
-            }
-
-            // Reject collision-resolution flags on the non-global
-            // install path. These flags only make sense for `-g`
-            // installs because only the global command-shim system can
-            // collide. Accepting them silently would drop the user's
-            // resolution intent.
-            if !replace_bin.is_empty() || !alias.is_empty() {
-                return Err(lpm_common::LpmError::Script(
-                    "`--replace-bin` and `--alias` are collision-resolution flags for global \
-                     installs (`-g`) only. Add `-g` to install globally, or drop the flags for \
-                     a project install."
-                        .into(),
-                ));
-            }
-
-            if offline && !packages.is_empty() {
-                return Err(lpm_common::LpmError::Script(
-                    "offline installs do not accept package specs. Run `lpm install --offline` \
-                     to replay the existing lockfile, or remove --offline to add packages."
-                        .into(),
-                ));
             }
 
             let packages = save_spec::normalize_explicit_package_specs(&packages)?;
@@ -1061,13 +1006,16 @@ async fn async_main(cli: Cli) -> Result<()> {
             } else {
                 commands::install::FrozenLockfileMode::Auto
             };
+            debug_assert!(
+                packages.is_empty() || !frozen_lockfile,
+                "the parser rejects `--frozen-lockfile` with package specs"
+            );
             if !packages.is_empty()
-                && frozen_lockfile_mode != commands::install::FrozenLockfileMode::Never
-                && (frozen_lockfile
-                    || (lpm_lockfile::Lockfile::read_for_project(&cwd).is_ok()
-                        && commands::install::install_running_in_ci()))
+                && frozen_lockfile_mode == commands::install::FrozenLockfileMode::Auto
+                && lpm_lockfile::Lockfile::read_for_project(&cwd).is_ok()
+                && commands::install::install_running_in_ci()
             {
-                return Err(lpm_common::LpmError::Script(
+                return Err(lpm_common::LpmError::Lockfile(
                     "frozen installs do not accept package specs. Run `lpm install` locally to update package.json and lpm.lock, or pass --no-frozen-lockfile for a mutable install."
                         .into(),
                 ));
@@ -1193,8 +1141,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             // `effective_script_policy` below is the CWD-level view
             // used for logging; each install target resolves its own.
             let cli_script_policy_override =
-                script_policy_config::collapse_policy_flags(policy.as_deref(), yolo, triage_alias)
-                    .map_err(lpm_common::LpmError::Script)?;
+                cli_script_policy_override(policy.as_deref(), yolo, triage_alias)?;
             let effective_script_policy =
                 script_policy_config::resolve_script_policy_with_security(
                     &cwd,
@@ -1208,28 +1155,13 @@ async fn async_main(cli: Cli) -> Result<()> {
             );
 
 
-            // build the SaveFlags struct from the per-command CLI
-            // overrides. clap already enforces mutual exclusion between
-            // `--exact`, `--tilde`, and `--save-prefix`, so at most one of
-            // these is set. `--save-prefix` strings are validated here so
-            // bad values fail before we touch the install pipeline.
-            let parsed_save_prefix = match save_prefix.as_deref() {
-                Some(s) => Some(save_spec::SavePrefix::parse(s)?),
-                None => None,
-            };
+            // clap already enforces mutual exclusion between `--exact`,
+            // `--tilde`, and `--save-prefix`, so at most one of these is set.
             let save_flags = save_spec::SaveFlags {
                 exact,
                 tilde,
-                save_prefix: parsed_save_prefix,
+                save_prefix,
             };
-
-            if recursive && !packages.is_empty() {
-                return Err(lpm_common::LpmError::Script(
-                    "`--recursive` refreshes workspace package manifests and cannot be combined \
-                     with package specs. Use `lpm install <pkg> --filter <member>` to add packages."
-                        .into(),
-                ));
-            }
 
             let add_options = commands::install::AddInstallOptions {
                 strict_integrity,
@@ -1244,7 +1176,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     &cwd.join("package.json"),
                 )
                 .map_err(|error| {
-                    lpm_common::LpmError::Script(format!(
+                    lpm_common::LpmError::PackageJson(format!(
                         "failed to read package.json while detecting workspace install mode: {error}"
                     ))
                 })?
@@ -1269,26 +1201,31 @@ async fn async_main(cli: Cli) -> Result<()> {
                 let recursive_install = recursive
                     || (!no_recursive && (manifest_declares_workspaces || pnpm_workspace_active));
 
-                if catalog.is_some() {
-                    return Err(lpm_common::LpmError::Script(
-                        "`--catalog` only applies when adding packages. Pass package specs \
-                         (e.g., `lpm install --catalog react`) or run `lpm install` alone \
-                         to refresh from package.json."
+                debug_assert!(
+                    catalog.is_none(),
+                    "the parser requires package specs with `--catalog`"
+                );
+                let selects_members = !filter.is_empty()
+                    || !filter_prod.is_empty()
+                    || !changed_files_ignore_pattern.is_empty()
+                    || !test_pattern.is_empty()
+                    || fail_if_no_match;
+                if workspace_root || (no_recursive && selects_members) {
+                    Err(lpm_common::LpmError::Usage {
+                        kind: lpm_common::UsageKind::MissingRequiredArgument,
+                        message: "`--filter`, `--filter-prod`, `--changed-files-ignore-pattern`, \
+                                  `--test-pattern`, and `--fail-if-no-match` require `--recursive` \
+                                  when refreshing from package.json. `-w` only applies when adding \
+                                  packages."
                             .into(),
-                    ));
-                }
-                if workspace_root
-                    || (!recursive_install
-                        && (!filter.is_empty()
-                            || !filter_prod.is_empty()
-                            || !changed_files_ignore_pattern.is_empty()
-                            || !test_pattern.is_empty()
-                            || fail_if_no_match))
-                {
-                    Err(lpm_common::LpmError::Script(
+                    })
+                } else if !recursive_install && selects_members {
+                    // Whether a refresh is recursive depends on the project:
+                    // only one that declares workspaces refreshes them all.
+                    Err(lpm_common::LpmError::Workspace(
                         "`--filter`, `--filter-prod`, `--changed-files-ignore-pattern`, \
-                         `--test-pattern`, and `--fail-if-no-match` require `--recursive` when \
-                         refreshing from package.json. `-w` only applies when adding packages."
+                         `--test-pattern`, and `--fail-if-no-match` require `--recursive` \
+                         when refreshing from a package.json that declares no workspaces."
                             .into(),
                     ))
                 } else {
@@ -1525,30 +1462,21 @@ async fn async_main(cli: Cli) -> Result<()> {
             // workspace dimension. Equivalent to
             // `lpm global remove <pkg>` (both paths share one impl).
             if global {
-                if packages.is_empty() {
-                    Err(lpm_common::LpmError::Script(
-                        "`lpm uninstall --global` requires a package spec (e.g. \
-                         `lpm uninstall -g eslint`)"
-                            .into(),
-                    ))
-                } else if packages.len() > 1 {
-                    Err(lpm_common::LpmError::Script(format!(
-                        "`lpm uninstall --global` accepts a single package per invocation \
-                         (got {}). Run it once per package.",
-                        packages.len()
-                    )))
-                } else if let Err(error) = validate_global_uninstall_project_scoped_flags(
-                    &filter,
-                    &filter_prod,
-                    &changed_files_ignore_pattern,
-                    &test_pattern,
-                    workspace_root,
-                    fail_if_no_match,
-                    yes,
-                ) {
-                    Err(error)
+                debug_assert!(
+                    !packages.is_empty(),
+                    "the parser requires a package spec with `--global`"
+                );
+                if let [package] = packages.as_slice() {
+                    commands::uninstall_global::run(package, cli.json).await
                 } else {
-                    commands::uninstall_global::run(&packages[0], cli.json).await
+                    Err(lpm_common::LpmError::Usage {
+                        kind: lpm_common::UsageKind::TooManyValues,
+                        message: format!(
+                            "`lpm uninstall --global` accepts a single package per invocation \
+                             (got {}). Run it once per package.",
+                            packages.len()
+                        ),
+                    })
                 }
             } else {
                 let cwd = package_root_for(
@@ -1946,10 +1874,11 @@ async fn async_main(cli: Cli) -> Result<()> {
             } = args;
             let has_specific = npm || github || gitlab || socket || logout_registry.is_some();
             if revoke && has_specific && !all {
-                return Err(lpm_common::LpmError::Script(
-                    "--revoke can only be used for the LPM.dev session; use `lpm logout --revoke` or `lpm logout --all --revoke`"
+                return Err(lpm_common::LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message: "--revoke can only be used for the LPM.dev session; use `lpm logout --revoke` or `lpm logout --all --revoke`"
                         .into(),
-                ));
+                });
             }
 
             let registry = cli
@@ -2236,26 +2165,30 @@ async fn async_main(cli: Cli) -> Result<()> {
             );
             if let Some(commands::audit::AuditCmd::Fix { dry_run }) = action.as_ref() {
                 if fix {
-                    return Err(lpm_common::LpmError::Script(
-                        "use either `lpm audit fix` or `lpm audit --fix`, not both".into(),
-                    ));
+                    return Err(lpm_common::LpmError::Usage {
+                        kind: lpm_common::UsageKind::ArgumentConflict,
+                        message: "use either `lpm audit fix` or `lpm audit --fix`, not both".into(),
+                    });
                 }
                 if secrets {
-                    return Err(lpm_common::LpmError::Script(
-                        "`lpm audit fix` cannot be combined with `--secrets`".into(),
-                    ));
+                    return Err(lpm_common::LpmError::Usage {
+                        kind: lpm_common::UsageKind::ArgumentConflict,
+                        message: "`lpm audit fix` cannot be combined with `--secrets`".into(),
+                    });
                 }
                 commands::audit::run_fix(&client, &cwd, cli.json, *dry_run).await
             } else if let Some(commands::audit::AuditCmd::Signatures) = action.as_ref() {
                 if fix {
-                    return Err(lpm_common::LpmError::Script(
-                        "`lpm audit signatures` cannot be combined with `--fix`".into(),
-                    ));
+                    return Err(lpm_common::LpmError::Usage {
+                        kind: lpm_common::UsageKind::ArgumentConflict,
+                        message: "`lpm audit signatures` cannot be combined with `--fix`".into(),
+                    });
                 }
                 if secrets {
-                    return Err(lpm_common::LpmError::Script(
-                        "`lpm audit signatures` cannot be combined with `--secrets`".into(),
-                    ));
+                    return Err(lpm_common::LpmError::Usage {
+                        kind: lpm_common::UsageKind::ArgumentConflict,
+                        message: "`lpm audit signatures` cannot be combined with `--secrets`".into(),
+                    });
                 }
                 commands::audit::run_signatures(&client, &cwd, cli.json).await
             } else if fix {
@@ -2342,9 +2275,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             // effect.
             let script_policy_cfg =
                 script_policy_config::ScriptPolicyConfig::try_from_package_json(&cwd)?;
-            let cli_override =
-                script_policy_config::collapse_policy_flags(policy.as_deref(), yolo, triage_alias)
-                    .map_err(lpm_common::LpmError::Script)?;
+            let cli_override = cli_script_policy_override(policy.as_deref(), yolo, triage_alias)?;
             let effective = script_policy_config::resolve_script_policy_with_security(
                 &cwd,
                 cli_override,
@@ -2477,28 +2408,26 @@ async fn async_main(cli: Cli) -> Result<()> {
             if !workspace_mode {
                 commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             }
-            if workspace_concurrency.is_some() && !workspace_mode {
-                return Err(lpm_common::LpmError::Script(
-                    "--workspace-concurrency requires --all, --filter, --filter-prod, or --affected"
-                        .into(),
-                ));
-            }
+            debug_assert!(
+                workspace_concurrency.is_none() || workspace_mode,
+                "the parser requires a workspace selector with `--workspace-concurrency`"
+            );
             if watch {
+                debug_assert!(
+                    !workspace_mode,
+                    "the parser rejects workspace selectors with `--watch`"
+                );
                 if cli.json {
-                    return Err(lpm_common::LpmError::Script(
-                        "--watch cannot be combined with --json; run without --watch for one JSON result".into(),
-                    ));
+                    return Err(lpm_common::LpmError::Usage {
+                        kind: lpm_common::UsageKind::ArgumentConflict,
+                        message: "--watch cannot be combined with --json; run without --watch for one JSON result".into(),
+                    });
                 }
                 if scripts.len() != 1 {
-                    return Err(lpm_common::LpmError::Script(
-                        "--watch supports exactly one script".into(),
-                    ));
-                }
-                if all || !filter.is_empty() || !filter_prod.is_empty() || affected {
-                    return Err(lpm_common::LpmError::Script(
-                        "--watch does not support --all/--filter/--filter-prod/--affected; run the watcher inside a single package instead"
-                            .into(),
-                    ));
+                    return Err(lpm_common::LpmError::Usage {
+                        kind: lpm_common::UsageKind::WrongNumberOfValues,
+                        message: "--watch supports exactly one script".into(),
+                    });
                 }
                 let bin_hint = commands::run::prepare_runtime(&cwd, cli.json).await?;
                 commands::run::run_watch(&cwd, &scripts[0], &args, env.as_deref(), bin_hint, parallel, continue_on_error, stream)
@@ -2619,14 +2548,13 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Commands::Create(args) => {
             let network_args::CreateArgs {
-                initializer,
+                package,
                 refresh,
                 allow_new,
                 min_release_age,
                 min_release_age_exclude,
                 args,
             } = args;
-            let package = commands::run::initializer_package(&initializer)?;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let min_release_age_override = match min_release_age.as_deref() {
                 Some(s) => Some(release_age_config::parse_duration(s)?),
@@ -2780,11 +2708,8 @@ async fn async_main(cli: Cli) -> Result<()> {
             commands::sbom::run(&client, &cwd, format, output.as_deref(), registry_metadata).await
         }
         Commands::Plugin(args) => {
-            let build_args::PluginArgs {
-                action,
-                name,
-            } = args;
-            commands::plugin::run(&action, name.as_deref(), cli.json).await
+            let build_args::PluginArgs { action } = args;
+            commands::plugin::run(action, cli.json).await
         }
         Commands::Lint(args) => {
             let build_args::LintArgs {
@@ -3179,8 +3104,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             let script_policy_cfg =
                 script_policy_config::ScriptPolicyConfig::try_from_package_json(&cwd)?;
             let cli_script_policy_override =
-                script_policy_config::collapse_policy_flags(policy.as_deref(), yolo, triage_alias)
-                    .map_err(lpm_common::LpmError::Script)?;
+                cli_script_policy_override(policy.as_deref(), yolo, triage_alias)?;
             let effective_script_policy =
                 script_policy_config::resolve_script_policy_with_security(
                     &cwd,
@@ -3321,7 +3245,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             )?;
             commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             let lpm_config = lpm_runner::lpm_json::read_lpm_json(&cwd)
-                .map_err(lpm_common::LpmError::Script)?;
+                .map_err(lpm_common::LpmError::Task)?;
             let runtime_spec = |runtime| {
                 lpm_config
                     .as_ref()
@@ -3456,7 +3380,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 package.as_deref(),
                 why.as_deref(),
                 why_path_limit,
-                &format,
+                format,
                 depth.map(std::num::NonZeroUsize::get),
                 filter.as_deref(),
                 prod,
@@ -3478,7 +3402,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 None,
                 Some(package.as_str()),
                 paths.limit(),
-                "tree",
+                commands::graph::GraphFormat::Tree,
                 depth.map(std::num::NonZeroUsize::get),
                 None,
                 false,
@@ -3674,7 +3598,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             commands::self_update::run(cli.json, args.refresh, args.channel).await
         }
         Commands::Completions(_) => unreachable!("completions returned before startup"),
-        Commands::Schema(args) => commands::schema::run(&args.kind, args.out.as_deref()),
+        Commands::Schema(args) => commands::schema::run(args.kind, args.out.as_deref()),
         Commands::InternalUpdateCheck => {
             // hidden subcommand — unconditionally refresh the
             // update cache. The parent already checked is_stale() before
@@ -3756,8 +3680,8 @@ fn preflight_setup_ci(
     };
 
     let raw_target = target.as_deref().ok_or_else(|| {
-        lpm_common::LpmError::Script(
-            "usage: lpm setup ci <target>. Available: npmrc, github-actions, gitlab".into(),
+        lpm_common::LpmError::Internal(
+            "the parser let `lpm setup ci` through without a target".into(),
         )
     })?;
     let target = commands::setup::CiSetupTarget::parse(raw_target)?;

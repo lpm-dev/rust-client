@@ -524,15 +524,27 @@ pub(super) fn parse(args: &[&str], json_output: bool) -> Result<Option<LocalActi
     LocalCommand::try_parse_from(std::iter::once("lpm env").chain(args.iter().copied()))
         .map(|command| Some(command.action))
         .map_err(|error| {
-            let status = if error.use_stderr() { 2 } else { 0 };
-            if json_output && error.use_stderr() {
-                let action = if args[0] == "cp" { "copy" } else { args[0] };
-                let hint = format!("Run `lpm env {action} --help` for usage.");
+            if !error.use_stderr() {
+                let _ = error.print();
+                return LpmError::ExitCode(0);
+            }
+            // The help a missing subcommand shows holds nothing typed.
+            if !json_output
+                && error.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            {
+                let _ = error.print();
+                return LpmError::ExitCode(2);
+            }
+            let action = if args[0] == "cp" { "copy" } else { args[0] };
+            let hint = format!("Run `lpm env {action} --help` for usage.");
+            // Both renderers redact URL credentials, which clap's own
+            // rendering would repeat from a mistyped argument.
+            if json_output {
                 crate::cli::print_json_clap_error(&error, Some(&hint));
             } else {
-                let _ = error.print();
+                crate::cli::render_slim_clap_error(&error, Some(&hint));
             }
-            LpmError::ExitCode(status)
+            LpmError::ExitCode(2)
         })
 }
 

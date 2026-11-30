@@ -239,7 +239,7 @@ pub fn execute_exec_plan_with_signals(
     plan: &ExecPlan,
     signals: &crate::execution::ExecutionSignals,
 ) -> Result<(), LpmError> {
-    let config = crate::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let config = crate::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     execute_exec_plan_with_config_and_signals(project_dir, plan, config.as_ref(), signals)
 }
 
@@ -311,7 +311,7 @@ fn resolve_exec_path(project_dir: &Path, file_path: &str) -> Result<PathBuf, Lpm
     };
 
     if !resolved.exists() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::NotFound(format!(
             "file not found: {}",
             resolved.display()
         )));
@@ -332,9 +332,12 @@ fn detect_file_kind(path: &Path) -> Result<ExecFileKind, LpmError> {
             } else {
                 format!("'.{ext}'")
             };
-            Err(LpmError::Script(format!(
-                "unsupported file type {file_type} - supported: {SUPPORTED_FILE_TYPES}"
-            )))
+            Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message: format!(
+                    "unsupported file type {file_type} - supported: {SUPPORTED_FILE_TYPES}"
+                ),
+            })
         }
     }
 }
@@ -398,8 +401,9 @@ fn lpm_typescript_strategy(
     let loader = ensure_lpm_ts_runtime_loader(&runtime_root)?;
     let cache_dir = runtime_root.join("transform-cache");
     let transformer = std::env::current_exe().map_err(|e| {
-        LpmError::Script(format!(
-            "failed to resolve LPM TS runtime transformer executable: {e}"
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!("failed to resolve LPM TS runtime transformer executable: {e}"),
         ))
     })?;
 
@@ -441,7 +445,7 @@ fn lpm_ts_runtime_root(options: &ExecOptions) -> Result<PathBuf, LpmError> {
 
 fn ensure_lpm_ts_runtime_loader(runtime_root: &Path) -> Result<PathBuf, LpmError> {
     fs::create_dir_all(runtime_root).map_err(|e| {
-        LpmError::Script(format!(
+        LpmError::Exec(format!(
             "failed to create LPM TS runtime cache at {}: {e}",
             runtime_root.display()
         ))
@@ -475,7 +479,7 @@ fn ensure_lpm_ts_runtime_asset(
         Ok(existing) => sha256_hex(&existing) != desired_hash,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(e) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Exec(format!(
                 "failed to read LPM TS runtime {label} at {}: {e}",
                 asset_path.display()
             )));
@@ -484,7 +488,7 @@ fn ensure_lpm_ts_runtime_asset(
 
     if needs_write {
         lpm_common::write_file_atomic(&asset_path, source.as_bytes()).map_err(|e| {
-            LpmError::Script(format!(
+            LpmError::Exec(format!(
                 "failed to install LPM TS runtime {label} at {}: {e}",
                 asset_path.display()
             ))
@@ -701,7 +705,7 @@ fn no_safe_typescript_runtime_error(node_version: Option<&str>) -> LpmError {
         || "no compatible Node.js runtime was detected".to_string(),
         |version| format!("detected Node.js {version}, which cannot safely execute TypeScript"),
     );
-    LpmError::Script(format!(
+    LpmError::Exec(format!(
         "{runtime_detail}. LPM will not fall back to `npx tsx` because that can download and execute npm code outside LPM's install-policy/security model. Run `lpm use node@22.18+` to use the LPM-owned TS runtime, or install and pin a local `tsx` dev dependency with LPM, then retry."
     ))
 }
@@ -711,14 +715,14 @@ fn no_plain_node_typescript_runtime_error(node_version: Option<&str>) -> LpmErro
         || "no compatible Node.js runtime was detected".to_string(),
         |version| format!("detected Node.js {version}, which cannot execute TypeScript directly"),
     );
-    LpmError::Script(format!(
+    LpmError::Exec(format!(
         "{runtime_detail}. `--plain-node` disables the LPM TS runtime and project-local TypeScript tools, so LPM will not run project-local `tsx`. Run without `--plain-node`, use `lpm use node@22.18+` for Node's built-in TypeScript support, or invoke an explicit local tool yourself."
     ))
 }
 
 fn no_safe_tsx_runtime_error(node_version: Option<&str>, plain_node: bool) -> LpmError {
     if plain_node {
-        return LpmError::Script(
+        return LpmError::Exec(
             "`--plain-node` disables the LPM TS runtime, and Node.js built-in TypeScript execution does not support .tsx files. Run without `--plain-node`, or install and invoke a project-pinned TSX runtime explicitly.".to_string(),
         );
     }
@@ -731,7 +735,7 @@ fn no_safe_tsx_runtime_error(node_version: Option<&str>, plain_node: bool) -> Lp
             )
         },
     );
-    LpmError::Script(format!(
+    LpmError::Exec(format!(
         "{runtime_detail}. LPM will not fall back to `npx tsx` because that can download and execute npm code outside LPM's install-policy/security model. Run `lpm use node@22.18+` or install and pin a local `tsx` dev dependency with LPM, then retry."
     ))
 }

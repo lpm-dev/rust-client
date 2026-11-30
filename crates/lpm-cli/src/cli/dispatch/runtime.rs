@@ -430,7 +430,6 @@ mod tests {
         for args in [
             vec!["lpm", "install", "react"],
             vec!["lpm", "install", "--global", "react"],
-            vec!["lpm", "install", "--global"],
             vec!["lpm", "install", "--recursive"],
             vec!["lpm", "install", "--workspace-concurrency", "4"],
             vec!["lpm", "install", "--filter", "app"],

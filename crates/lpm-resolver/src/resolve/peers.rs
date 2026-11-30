@@ -206,7 +206,7 @@ impl std::fmt::Display for PeerWarning {
 /// Build with [`CompiledPeerRules::compile`] from raw string inputs.
 /// Compile is **fail-closed**: any unparseable selector key or version
 /// range in `allowed_versions` returns an `Err`. The install path
-/// propagates this as `LpmError::Script`, matching the
+/// propagates this as `LpmError::PackageJson`, matching the
 /// [`crate::OverrideSet`] fail-closed posture for `lpm.overrides` —
 /// silent typos in hand-authored manifest config are more dangerous
 /// than a hard install error. Pass [`CompiledPeerRules::default`]
@@ -585,7 +585,7 @@ impl CompiledPeerRules {
     /// **Fail-closed.** Any unparseable selector key or version range
     /// in `allowed_versions` returns an `Err` carrying a human-readable
     /// message naming the offending entry. The install path propagates
-    /// this as `LpmError::Script`, matching the [`crate::OverrideSet`]
+    /// this as `LpmError::PackageJson`, matching the [`crate::OverrideSet`]
     /// fail-closed posture for `lpm.overrides`. A silent typo in
     /// hand-authored manifest config is more dangerous than a hard
     /// install error.

@@ -99,7 +99,7 @@ fn invoke_endpoint_changed_callback(
     std::thread::scope(
         |scope| match scope.spawn(move || callback(endpoint)).join() {
             Ok(result) => result,
-            Err(_) => Err(LpmError::Script(
+            Err(_) => Err(LpmError::Internal(
                 "endpoint-changed callback panicked".to_string(),
             )),
         },
@@ -960,9 +960,9 @@ fn settle_restart_job(
     let worker = job
         .readiness
         .take()
-        .ok_or_else(|| LpmError::Script("restart readiness worker is unavailable".into()))?;
+        .ok_or_else(|| LpmError::Internal("restart readiness worker is unavailable".into()))?;
     let readiness = worker.join().map_err(|_| {
-        LpmError::Script(format!(
+        LpmError::Internal(format!(
             "service `{}` readiness worker panicked during restart",
             job.name
         ))

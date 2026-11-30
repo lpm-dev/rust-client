@@ -671,7 +671,7 @@ fn require_complete_analysis(inventory: &PackageInventory) -> Result<(), LpmErro
             Some(_) => None,
         };
         if let Some(reason) = reason {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Query(format!(
                 "query analysis is incomplete for {}@{}: {reason}. Restore package sources or review unsupported inputs before rerunning the query.",
                 package.name, package.version
             )));
@@ -1048,7 +1048,7 @@ fn read_root_dependencies(project_dir: &Path) -> Result<HashSet<String>, LpmErro
     )?;
     let parsed: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&content)).map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::PackageJson(format!(
                 "cannot read query root dependencies from {}: {error}",
                 path.display()
             ))
@@ -1122,16 +1122,18 @@ fn load_package_disk_state(
             baseline_index,
         )
         .map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Query(format!(
                 "query disk state is incomplete for {}@{}: {error}",
                 package.name, package.version
             ))
         })?;
         let has_scripts = if requirements.scripts {
             check_has_lifecycle_scripts(&directory).map_err(|error| {
-                LpmError::Script(format!(
-                    "cannot read scripts for {}@{}: {error}",
-                    package.name, package.version
+                LpmError::Query(format!(
+                    "cannot read scripts for {}@{}: {}",
+                    package.name,
+                    package.version,
+                    query_error_detail(&error)
                 ))
             })?
         } else {
@@ -1144,7 +1146,7 @@ fn load_package_disk_state(
         };
         let skill_names = if requirements.skills {
             crate::dependency_skills::skill_directory_names(&directory).map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::Query(format!(
                     "cannot read skills for {}@{}: {error}",
                     package.name, package.version
                 ))
@@ -1242,6 +1244,15 @@ impl<'de> serde::Deserialize<'de> for LifecycleScriptManifest {
     }
 }
 
+/// What went wrong reading a dependency's own files, without a second
+/// "query error:" when the cause was already one.
+fn query_error_detail(error: &LpmError) -> std::borrow::Cow<'_, str> {
+    match error {
+        LpmError::Query(message) => std::borrow::Cow::Borrowed(message),
+        error => std::borrow::Cow::Owned(error.to_string()),
+    }
+}
+
 fn check_has_lifecycle_scripts(package_dir: &cap_std::fs::Dir) -> Result<bool, LpmError> {
     use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
     let mut options = cap_std::fs::OpenOptions::new();
@@ -1249,9 +1260,7 @@ fn check_has_lifecycle_scripts(package_dir: &cap_std::fs::Dir) -> Result<bool, L
     let file = package_dir.open_with("package.json", &options)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(LpmError::Script(
-            "package.json is not a regular file".into(),
-        ));
+        return Err(LpmError::Query("package.json is not a regular file".into()));
     }
     let content = lpm_common::read_text_file_capped_from_open_file_with_known_size(
         file.into_std(),
@@ -1261,7 +1270,7 @@ fn check_has_lifecycle_scripts(package_dir: &cap_std::fs::Dir) -> Result<bool, L
     )?;
     let parsed: LifecycleScriptManifest =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
-            .map_err(|error| LpmError::Script(format!("invalid package.json: {error}")))?;
+            .map_err(|error| LpmError::Query(format!("invalid package.json: {error}")))?;
     let scripts = parsed
         .scripts
         .as_ref()
@@ -1596,7 +1605,13 @@ mod tests {
         let package_dir =
             cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
         std::fs::write(dir.path().join("package.json"), "{not json").unwrap();
-        assert!(check_has_lifecycle_scripts(&package_dir).is_err());
+        assert_eq!(
+            check_has_lifecycle_scripts(&package_dir)
+                .unwrap_err()
+                .error_code(),
+            "query",
+            "a dependency's broken manifest makes the query incomplete"
+        );
 
         std::fs::write(dir.path().join("package.json"), "[]").unwrap();
         assert!(check_has_lifecycle_scripts(&package_dir).is_err());

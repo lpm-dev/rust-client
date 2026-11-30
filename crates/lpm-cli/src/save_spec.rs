@@ -97,13 +97,6 @@ pub struct SaveConfig {
 }
 
 /// The valid save prefixes — never `*`. `Empty` means "exact, no prefix".
-//
-// variants are constructed by `SavePrefix::parse` (called by the
-// CLI flag parser in Step 5 and the config loader in Step 6). Until those
-// steps land, the helper is exercised only by tests, so the dead-code lint
-// flags the variants as unused. Safe to remove the allow once `--save-prefix`
-// is wired through clap.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SavePrefix {
     Caret,
@@ -120,22 +113,24 @@ impl SavePrefix {
         }
     }
 
-    /// Parse from a config / CLI string. Accepts `^`, `~`, and `""` only.
-    /// Rejects `*` — wildcards are an explicit-per-package opt-in, not a
-    /// default save policy.
-    #[allow(dead_code)] // Wired in Step 5 (CLI flag) + Step 6 (config loader).
-    pub fn parse(s: &str) -> Result<Self, LpmError> {
+    /// Parse a save-prefix. Accepts `^`, `~`, and `""` only. Rejects `*` —
+    /// wildcards are an explicit-per-package opt-in, not a default save
+    /// policy. The error is the bare message, for the caller to place: the
+    /// `--save-prefix` flag's parser, or a config file's error naming the
+    /// file.
+    pub fn parse_value(s: &str) -> Result<Self, String> {
         match s {
-			"^" => Ok(SavePrefix::Caret),
-			"~" => Ok(SavePrefix::Tilde),
-			"" => Ok(SavePrefix::Empty),
-			"*" => Err(LpmError::Registry(
-				"save-prefix '*' is not allowed: wildcards must be requested per-package via `pkg@*`".into(),
-			)),
-			other => Err(LpmError::Registry(format!(
-				"invalid save-prefix '{other}': expected '^', '~', or empty"
-			))),
-		}
+            "^" => Ok(SavePrefix::Caret),
+            "~" => Ok(SavePrefix::Tilde),
+            "" => Ok(SavePrefix::Empty),
+            "*" => Err(
+                "save-prefix '*' is not allowed: wildcards must be requested per-package via `pkg@*`"
+                    .into(),
+            ),
+            other => Err(format!(
+                "invalid save-prefix '{other}': expected '^', '~', or empty"
+            )),
+        }
     }
 
     fn render(self, resolved: &Version) -> String {
@@ -1022,36 +1017,35 @@ mod tests {
         );
     }
 
-    // ─── SavePrefix::parse ──────────────────────────────────────
+    // ─── SavePrefix::parse_value ────────────────────────────────
 
     #[test]
     fn save_prefix_parse_caret() {
-        assert_eq!(SavePrefix::parse("^").unwrap(), SavePrefix::Caret);
+        assert_eq!(SavePrefix::parse_value("^").unwrap(), SavePrefix::Caret);
     }
 
     #[test]
     fn save_prefix_parse_tilde() {
-        assert_eq!(SavePrefix::parse("~").unwrap(), SavePrefix::Tilde);
+        assert_eq!(SavePrefix::parse_value("~").unwrap(), SavePrefix::Tilde);
     }
 
     #[test]
     fn save_prefix_parse_empty() {
-        assert_eq!(SavePrefix::parse("").unwrap(), SavePrefix::Empty);
+        assert_eq!(SavePrefix::parse_value("").unwrap(), SavePrefix::Empty);
     }
 
     #[test]
-    fn save_prefix_parse_rejects_wildcard() {
-        let err = SavePrefix::parse("*").unwrap_err();
-        let msg = err.to_string();
+    fn save_prefix_parse_rejects_wildcard_with_a_bare_message() {
+        let msg = SavePrefix::parse_value("*").unwrap_err();
         assert!(
-            msg.contains("not allowed") || msg.contains("'*'"),
-            "expected wildcard rejection message, got: {msg}"
+            msg.starts_with("save-prefix '*' is not allowed"),
+            "expected a bare wildcard rejection message, got: {msg}"
         );
     }
 
     #[test]
     fn save_prefix_parse_rejects_other_garbage() {
-        assert!(SavePrefix::parse(">=").is_err());
-        assert!(SavePrefix::parse("foo").is_err());
+        assert!(SavePrefix::parse_value(">=").is_err());
+        assert!(SavePrefix::parse_value("foo").is_err());
     }
 }

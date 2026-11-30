@@ -187,18 +187,30 @@ pub(super) async fn vars_pull(
         .map(|env| env.len())
         .sum::<usize>();
 
-    // Confirmation prompt
-    if !yes && !json_output {
-        output::warn("this will overwrite your local secrets with the cloud vault");
-        output::field("project", &project_name);
-        output::field("local keys", &format!("{local_key_count}"));
-        let confirm = cliclack::confirm("Continue?")
-            .initial_value(false)
-            .interact()
-            .map_prompt_err(|e| LpmError::Env(format!("prompt failed: {e}")))?;
-        if !confirm {
-            output::info("cancelled");
-            return Ok(());
+    match super::SyncConfirmation::current(yes, json_output) {
+        super::SyncConfirmation::Proceed => {}
+        super::SyncConfirmation::Required => {
+            return Err(LpmError::ConfirmationRequired {
+                command: "lpm env pull",
+                change: format!(
+                    "overwrite the local secrets of {project_name} with the cloud vault"
+                ),
+                help: "Compare them with `lpm env diff`, then run it again with `--yes`. It asks only in an interactive terminal.",
+            });
+        }
+        super::SyncConfirmation::Ask => {
+            output::warn("this will overwrite your local secrets with the cloud vault");
+            output::field("project", &project_name);
+            output::field("local keys", &format!("{local_key_count}"));
+            let confirm = cliclack::confirm("Continue?")
+                .initial_value(false)
+                .interact()
+                .map_prompt_err(|e| LpmError::Env(format!("prompt failed: {e}")))?;
+            if !confirm {
+                return Err(LpmError::ConfirmationDeclined(
+                    "Pull cancelled; nothing changed.".into(),
+                ));
+            }
         }
     }
 

@@ -771,6 +771,28 @@ async fn workspace_root_selector_uses_the_owning_root_exact_instances_from_membe
 // ─── basic selector ───────────────────────────────────────────────────
 
 #[test]
+fn query_with_a_locked_package_whose_source_is_missing_reports_the_query_code() {
+    let project =
+        TempProject::empty(r#"{"name":"q","version":"1.0.0","dependencies":{"gone":"1.0.0"}}"#);
+    write_lpm_lockfile(&project, &[("gone", "1.0.0", &integrity_for(b"gone"))]);
+
+    let output = lpm(&project)
+        .args(["--json", "query", ":eval"])
+        .output()
+        .expect("run lpm query without the package source");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "query", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("gone@1.0.0")),
+        "{envelope}"
+    );
+}
+
+#[test]
 fn query_eval_selects_only_packages_with_eval_tag() {
     let project = TempProject::empty(
         r#"{"name":"q","version":"1.0.0","dependencies":{"eval-pkg":"^1.0.0","clean-pkg":"^1.0.0"}}"#,

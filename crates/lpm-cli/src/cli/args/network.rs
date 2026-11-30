@@ -10,29 +10,41 @@ pub(crate) struct EnvArgs {
 }
 
 #[derive(Args)]
+#[command(group(
+    clap::ArgGroup::new("workspace_selection")
+        .args(["all", "filter", "filter_prod", "affected"])
+        .multiple(true)
+        .requires("scripts")
+))]
 pub(crate) struct RunArgs {
-    /// Script name(s) to run. Multiple scripts separated by spaces.
-    #[arg(required = true, num_args = 1..)]
+    /// Script name(s) to run. Multiple scripts separated by spaces. Without
+    /// one, lists the names `lpm run` accepts.
+    #[arg(num_args = 0..)]
     pub(crate) scripts: Vec<String>,
 
     /// Load a specific .env file by mode (e.g., --env=staging loads .env.staging).
-    #[arg(long)]
+    #[arg(long, requires = "scripts")]
     pub(crate) env: Option<String>,
 
     /// Run scripts in parallel (respects task dependencies from lpm.json).
-    #[arg(long, short = 'p')]
+    #[arg(long, short = 'p', requires = "scripts")]
     pub(crate) parallel: bool,
 
     /// Do not bail after a task or selected workspace package fails.
-    #[arg(long = "no-bail")]
+    #[arg(long = "no-bail", requires = "scripts")]
     pub(crate) continue_on_error: bool,
 
     /// Limit concurrently running workspace packages.
-    #[arg(long = "workspace-concurrency", value_name = "N", value_parser = parse_workspace_concurrency)]
+    #[arg(
+        long = "workspace-concurrency",
+        value_name = "N",
+        value_parser = parse_workspace_concurrency,
+        requires = "workspace_selection"
+    )]
     pub(crate) workspace_concurrency: Option<std::num::NonZeroUsize>,
 
     /// Stream output with task prefixes instead of buffering.
-    #[arg(long)]
+    #[arg(long, requires = "scripts")]
     pub(crate) stream: bool,
 
     /// Run in all workspace packages (topological order). Mutually
@@ -51,18 +63,18 @@ pub(crate) struct RunArgs {
     /// Note: removed the legacy substring matcher per design
     /// decision D2. `--filter core` no longer matches `@babel/core` —
     /// write `--filter '*/core'` for that.
-    #[arg(long)]
+    #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
 
     /// Filter workspace packages with production dependency closures.
     /// Same grammar as `--filter`, but `...` and `^...` do not walk
     /// `devDependencies` edges.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
 
     /// Exit with a non-zero status if no workspace package matches the
     /// filter set. Recommended in CI to catch typo'd filters early.
-    #[arg(long)]
+    #[arg(long, requires = "scripts")]
     pub(crate) fail_if_no_match: bool,
 
     /// Run only in packages affected by git changes (vs base branch).
@@ -70,34 +82,34 @@ pub(crate) struct RunArgs {
     pub(crate) affected: bool,
 
     /// Git base ref for --affected (default: main).
-    #[arg(long, default_value = "main")]
+    #[arg(long, default_value = "main", requires = "scripts")]
     pub(crate) base: String,
 
     /// Ignore changed files matching this git-diff glob when evaluating
     /// `--affected` or `[git-ref]` filters. Can be passed multiple times.
-    #[arg(long = "changed-files-ignore-pattern")]
+    #[arg(long = "changed-files-ignore-pattern", requires = "scripts")]
     pub(crate) changed_files_ignore_pattern: Vec<String>,
 
     /// Treat changed files matching this git-diff glob as tests, so
     /// `--affected` and reverse git-ref closures do not fan out to
     /// dependents from them.
-    #[arg(long = "test-pattern")]
+    #[arg(long = "test-pattern", requires = "scripts")]
     pub(crate) test_pattern: Vec<String>,
 
     /// Disable task caching (force re-execution).
-    #[arg(long)]
+    #[arg(long, requires = "scripts")]
     pub(crate) no_cache: bool,
 
     /// Skip environment value checks and schema defaults. Declarations must remain valid.
-    #[arg(long)]
+    #[arg(long, requires = "scripts")]
     pub(crate) no_env_check: bool,
 
     /// Re-run on file changes.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "workspace_selection", requires = "scripts")]
     pub(crate) watch: bool,
 
     /// Extra arguments passed to scripts (after --).
-    #[arg(last = true, allow_hyphen_values = true)]
+    #[arg(last = true, allow_hyphen_values = true, requires = "scripts")]
     pub(crate) args: Vec<String>,
 }
 
@@ -112,6 +124,7 @@ pub(crate) struct ExecArgs {
     pub(crate) no_env_check: bool,
 
     /// Project-local binary to execute.
+    #[arg(value_parser = super::parsers::parse_local_bin_name)]
     pub(crate) command: String,
 
     /// Extra arguments passed to the binary.
@@ -150,7 +163,8 @@ pub(crate) struct CreateArgs {
     /// Initializer to run: `vite` runs `create-vite`, `@scope` runs
     /// `@scope/create`, and `@scope/app` runs `@scope/create-app`. A
     /// version or tag stays on the package (`vite@6` runs `create-vite@6`).
-    pub(crate) initializer: String,
+    #[arg(value_name = "INITIALIZER", value_parser = super::parsers::parse_initializer)]
+    pub(crate) package: String,
     /// Force reinstall (ignore cache).
     #[arg(long)]
     pub(crate) refresh: bool,

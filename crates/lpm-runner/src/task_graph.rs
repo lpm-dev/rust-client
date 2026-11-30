@@ -6,6 +6,26 @@ use crate::dag;
 use crate::lpm_json::TaskConfig;
 use std::collections::{HashMap, HashSet};
 
+/// Why a run's tasks can't be put in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskScheduleError {
+    /// A requested name is no script, task with a command, or meta-task.
+    UnknownTask(String),
+    /// lpm.json's `dependsOn` can't be followed: a dependency is missing or
+    /// malformed, or the tasks depend on each other in a cycle.
+    Invalid(String),
+}
+
+impl std::fmt::Display for TaskScheduleError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownTask(message) | Self::Invalid(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for TaskScheduleError {}
+
 /// Build a task dependency graph for the requested scripts.
 ///
 /// Resolves transitive local dependencies (same-package tasks).
@@ -17,7 +37,7 @@ pub fn build_task_graph(
     tasks: &HashMap<String, TaskConfig>,
     requested: &[String],
 ) -> Result<HashMap<String, Vec<String>>, String> {
-    let graph = build_task_graph_nodes(scripts, tasks, requested)?;
+    let graph = build_task_graph_nodes(scripts, tasks, requested).map_err(|e| e.to_string())?;
     dag::topological_levels(&graph)?;
     Ok(graph)
 }
@@ -26,7 +46,7 @@ fn build_task_graph_nodes(
     scripts: &HashMap<String, String>,
     tasks: &HashMap<String, TaskConfig>,
     requested: &[String],
-) -> Result<HashMap<String, Vec<String>>, String> {
+) -> Result<HashMap<String, Vec<String>>, TaskScheduleError> {
     let mut graph: HashMap<String, Vec<String>> = HashMap::new();
     let mut to_process: Vec<String> = requested.to_vec();
     let mut seen: HashSet<String> = HashSet::new();
@@ -50,19 +70,19 @@ fn build_task_graph_nodes(
                 .collect();
             available.sort_unstable();
             available.dedup();
-            return Err(format!(
+            return Err(TaskScheduleError::UnknownTask(format!(
                 "task '{task_name}' is not a script in package.json, a task with a command, or a meta-task with dependsOn in lpm.json. Available: {}",
                 available.join(", ")
-            ));
+            )));
         }
         if let Some(task) = task {
             for dependency in &task.depends_on {
                 if let Some(upstream) = dependency.strip_prefix('^')
                     && (upstream.is_empty() || upstream.starts_with('^'))
                 {
-                    return Err(format!(
+                    return Err(TaskScheduleError::Invalid(format!(
                         "task '{task_name}' has invalid upstream dependency '{dependency}'"
-                    ));
+                    )));
                 }
             }
         }
@@ -88,9 +108,9 @@ fn build_task_graph_nodes(
             let is_meta_task = tasks.get(dep).is_some_and(|t| !t.depends_on.is_empty());
 
             if !is_script && !is_task_with_command && !is_meta_task {
-                return Err(format!(
+                return Err(TaskScheduleError::Invalid(format!(
                     "task '{task_name}' depends on '{dep}', but '{dep}' is not a script in package.json, a task with a command, or a meta-task with dependsOn in lpm.json"
-                ));
+                )));
             }
             to_process.push(dep.clone());
         }
@@ -109,7 +129,9 @@ pub fn task_levels(
     tasks: &HashMap<String, TaskConfig>,
     requested: &[String],
 ) -> Result<Vec<Vec<String>>, String> {
-    task_schedule(scripts, tasks, requested).map(|schedule| schedule.levels)
+    task_schedule(scripts, tasks, requested)
+        .map(|schedule| schedule.levels)
+        .map_err(|error| error.to_string())
 }
 
 /// The two ways a run can order its tasks.
@@ -127,9 +149,9 @@ pub fn task_schedule(
     scripts: &HashMap<String, String>,
     tasks: &HashMap<String, TaskConfig>,
     requested: &[String],
-) -> Result<TaskSchedule, String> {
+) -> Result<TaskSchedule, TaskScheduleError> {
     let graph = build_task_graph_nodes(scripts, tasks, requested)?;
-    let levels = sorted_levels(&graph, requested)?;
+    let levels = sorted_levels(&graph, requested).map_err(TaskScheduleError::Invalid)?;
     let mut sequential = Vec::with_capacity(graph.len());
     let mut visited = HashSet::with_capacity(graph.len());
     for task in requested {
@@ -302,6 +324,21 @@ mod tests {
         let err = result.unwrap_err();
         assert!(err.contains("nonexistent"), "got: {err}");
         assert!(err.contains("not a script"), "got: {err}");
+    }
+
+    #[test]
+    fn an_unknown_requested_task_is_told_apart_from_a_broken_dependency() {
+        let s = scripts(&[("test", "vitest")]);
+        let t = tasks(&[("test", &["nonexistent"])]);
+
+        assert!(matches!(
+            task_schedule(&s, &t, &["missing".into()]),
+            Err(TaskScheduleError::UnknownTask(message)) if message.contains("Available: test")
+        ));
+        assert!(matches!(
+            task_schedule(&s, &t, &["test".into()]),
+            Err(TaskScheduleError::Invalid(message)) if message.contains("nonexistent")
+        ));
     }
 
     #[test]

@@ -338,7 +338,9 @@ fn assert_validator_no_longer_rejects(args: &[&str]) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        !stderr.contains("not supported on `lpm install -g`")
+        out.status.code() != Some(2)
+            && !stderr.contains("cannot be used with")
+            && !stderr.contains("not supported on `lpm install -g`")
             && !stdout.contains("not supported on `lpm install -g`"),
         "validator must no longer reject {args:?} on `-g`. \
          stderr:\n{stderr}\nstdout:\n{stdout}"
@@ -407,10 +409,10 @@ fn install_global_validator_accepts_yolo_flag() {
     assert_validator_no_longer_rejects(&["install", "-g", "global-security-stub", "--yolo"]);
 }
 
-/// `-y` is genuinely project-scoped on `-g`. The validator must
-/// still reject it. Negative companion to the positive tests above.
+/// `-y` is genuinely project-scoped on `-g`, so the parser rejects it.
+/// Negative companion to the positive tests above.
 #[test]
-fn install_global_validator_still_rejects_yes_flag() {
+fn install_global_rejects_the_yes_flag_while_parsing() {
     let project = TempProject::empty(r#"{ "name": "global-security-test", "version": "0.0.0" }"#);
     let out = lpm(&project)
         .args(["install", "-g", "global-security-stub", "-y"])
@@ -420,7 +422,7 @@ fn install_global_validator_still_rejects_yes_flag() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let combined = format!("{stderr}\n{stdout}");
     assert!(
-        combined.contains("project") && combined.contains("scoped"),
+        out.status.code() == Some(2) && combined.contains("'--global' cannot be used with '--yes'"),
         "`-y` must still hard-error on `-g` (genuinely project-only). \
          stderr:\n{stderr}\nstdout:\n{stdout}"
     );

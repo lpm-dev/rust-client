@@ -1077,9 +1077,11 @@ fn redact_unparsed_url_secrets(url: &str) -> std::borrow::Cow<'_, str> {
 
 /// Rewrites every `scheme://` URL in `text` without its userinfo, query and
 /// fragment, as [`redact_url_secrets`] does, and leaves the text around it
-/// as it was. A URL ends at whitespace, a quote or an angle bracket, less
-/// trailing punctuation and unbalanced closing brackets. Text without a URL
-/// secret is returned borrowed.
+/// as it was. The userinfo runs to the last `@` before the URL's path,
+/// query, fragment or whitespace, whatever characters it holds; after it, a
+/// URL ends at whitespace, a quote or an angle bracket, less trailing
+/// punctuation and unbalanced closing brackets. Text without a URL secret is
+/// returned borrowed.
 pub fn redact_urls_in_text(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains("://") {
         return std::borrow::Cow::Borrowed(text);
@@ -1095,11 +1097,12 @@ pub fn redact_urls_in_text(text: &str) -> std::borrow::Cow<'_, str> {
             continue;
         };
         let rest = &text[start..];
-        let token_len = rest
+        let host_start = userinfo_end(&text[search..]).map_or(search, |at| search + at + 1) - start;
+        let token_len = rest[host_start..]
             .find(|c: char| {
                 c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`' | '<' | '>')
             })
-            .unwrap_or(rest.len());
+            .map_or(rest.len(), |len| host_start + len);
         let url = trim_url_token(&rest[..token_len]);
         if let std::borrow::Cow::Owned(without_secrets) = redact_url_secrets(url) {
             if redacted.is_empty() {
@@ -1116,6 +1119,18 @@ pub fn redact_urls_in_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
     redacted.push_str(&text[copied..]);
     std::borrow::Cow::Owned(redacted)
+}
+
+/// Where the userinfo of the URL whose authority starts `authority` ends:
+/// the offset of its last `@` before the path, query, fragment or
+/// whitespace. RFC 3986 lets a userinfo hold quotes and other characters
+/// that end a URL in prose, and a URL parser takes a password holding them
+/// too, so none of them ends it here.
+fn userinfo_end(authority: &str) -> Option<usize> {
+    let authority_len = authority
+        .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#'))
+        .unwrap_or(authority.len());
+    authority[..authority_len].rfind('@')
 }
 
 /// Where the URL scheme that ends `prefix` begins: the first letter of the
@@ -2489,12 +2504,42 @@ mod permanent_tls_failure_tests {
     }
 
     #[test]
+    fn redact_urls_in_text_strips_userinfo_spelled_with_any_character() {
+        for (input, expected) in [
+            (
+                "unexpected argument '--https://lpm-user:lpm-sec'ret@example.invalid/?token=lpm-token' found",
+                "unexpected argument '--https://example.invalid/' found",
+            ),
+            (
+                "unexpected argument '--https://lpm-user:lpm-sec'ret@example.invalid' found",
+                "unexpected argument '--https://example.invalid/' found",
+            ),
+            (
+                "rejected https://lpm-user:!$&'()*+,;=%41-secret@example.invalid/a",
+                "rejected https://example.invalid/a",
+            ),
+            (
+                "rejected \"https://lpm-user:lpm\"secret@example.invalid/a\"",
+                "rejected \"https://example.invalid/a\"",
+            ),
+            (
+                "rejected <https://lpm-user:lpm`sec<ret>@example.invalid/a>",
+                "rejected <https://example.invalid/a>",
+            ),
+        ] {
+            assert_eq!(redact_urls_in_text(input), expected, "{input}");
+        }
+    }
+
+    #[test]
     fn redact_urls_in_text_borrows_text_without_url_secrets() {
         for input in [
             "no url here",
             "https://example.invalid/api/registry and https://a.invalid:8443/x",
             "a bare separator :// and --flag://",
             "http://[::1]:8080/",
+            "'https://example.invalid' and 'https://b.invalid/x'",
+            "see https://example.invalid and write to me@example.invalid",
         ] {
             assert!(
                 matches!(redact_urls_in_text(input), std::borrow::Cow::Borrowed(text) if text == input),

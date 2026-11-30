@@ -485,7 +485,7 @@ pub(crate) fn dependency_policy_for_command(
     let path = command
         .get_envs()
         .find_map(|(key, value)| (key == "PATH").then_some(value).flatten())
-        .ok_or_else(|| LpmError::Script("tool command has no execution PATH".into()))?;
+        .ok_or_else(|| LpmError::Internal("tool command has no execution PATH".into()))?;
     Ok(DependencyEnginePolicy::new(
         cwd.to_path_buf(),
         path.to_os_string(),

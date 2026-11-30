@@ -50,10 +50,8 @@ async fn assert_offline_add_rejected_without_requests(workspace: bool) {
     add_command(&project, &registry, workspace)
         .args(["option-probe@1.0.0", "--offline"])
         .assert()
-        .failure()
-        .stderr(predicates::str::contains(
-            "offline installs do not accept package specs",
-        ));
+        .code(2)
+        .stderr(predicates::str::contains("--offline"));
     assert_eq!(project.read_file(&manifest), before);
     assert!(
         registry
@@ -254,4 +252,34 @@ async fn standalone_add_auto_build_runs_only_approved_scripts() {
 #[tokio::test]
 async fn workspace_add_auto_build_runs_only_approved_scripts() {
     assert_add_auto_build(true).await;
+}
+
+#[test]
+fn install_global_with_two_packages_is_a_usage_error_exiting_two() {
+    let project = TempProject::empty(r#"{"name":"global-two","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "install", "-g", "eslint", "prettier"])
+        .output()
+        .expect("failed to run lpm install -g with two packages");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "too_many_values", "{envelope}");
+}
+
+#[test]
+fn install_global_with_a_project_flag_is_rejected_while_parsing() {
+    let project = TempProject::empty(r#"{"name":"global-flag","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "install", "-g", "eslint", "--save-dev"])
+        .output()
+        .expect("failed to run lpm install -g --save-dev");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "argument_conflict", "{envelope}");
 }

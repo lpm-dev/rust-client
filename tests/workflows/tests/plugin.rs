@@ -602,7 +602,7 @@ fn plugin_list_orders_installed_versions_semantically() {
 }
 
 #[test]
-fn plugin_list_and_outdated_reject_an_ignored_name() {
+fn plugin_list_and_outdated_reject_a_name_while_parsing() {
     let project = TempProject::empty(r#"{"name":"plugin-names"}"#);
     for action in ["list", "ls", "outdated"] {
         let output = lpm(&project)
@@ -612,9 +612,16 @@ fn plugin_list_and_outdated_reject_an_ignored_name() {
             .args(["plugin", action, "biome", "--json"])
             .output()
             .unwrap();
-        assert!(
-            !output.status.success(),
-            "{action} silently ignored the name"
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{action} must reject the name as a usage error"
+        );
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            envelope["error_code"],
+            serde_json::json!("usage"),
+            "{action}"
         );
     }
 }

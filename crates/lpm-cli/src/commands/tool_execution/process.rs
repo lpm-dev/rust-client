@@ -28,7 +28,7 @@ pub(in crate::commands) async fn run(
         result.unwrap_or_else(runner_error)
     })
     .await
-    .unwrap_or_else(|error| runner_error(LpmError::Script(format!("tool task failed: {error}"))))
+    .unwrap_or_else(|error| runner_error(LpmError::Internal(format!("tool task failed: {error}"))))
 }
 
 pub(in crate::commands) fn write_json(

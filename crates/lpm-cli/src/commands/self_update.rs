@@ -3989,14 +3989,14 @@ fn detect_platform_for(
         ("macos", "x86_64") => Ok(("darwin-x64", "")),
         ("linux", "x86_64") if libc == Some("musl") => Ok(("linux-x64-musl", "")),
         ("linux", "x86_64") => Ok(("linux-x64", "")),
-        ("linux", "aarch64") if libc == Some("musl") => Err(LpmError::Script(
+        ("linux", "aarch64") if libc == Some("musl") => Err(LpmError::SelfUpdate(
             "unsupported platform: linux-aarch64-musl. Official musl releases currently support x86_64; build from source on ARM64"
                 .to_string(),
         )),
         ("linux", "aarch64") => Ok(("linux-arm64", "")),
         ("windows", "x86_64") => Ok(("win32-x64", ".exe")),
         ("windows", "aarch64") => Ok(("win32-arm64", ".exe")),
-        _ => Err(LpmError::Script(format!(
+        _ => Err(LpmError::SelfUpdate(format!(
             "unsupported platform: {os}-{arch}. Download manually from https://github.com/lpm-dev/rust-client/releases"
         ))),
     }

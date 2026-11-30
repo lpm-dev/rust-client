@@ -197,7 +197,7 @@ pub(crate) fn register_stop_signals(
     for signal in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
         let registration =
             signal_hook::flag::register(signal, std::sync::Arc::clone(stop_requested)).map_err(
-                |error| LpmError::Script(format!("failed to install dev signal handlers: {error}")),
+                |error| LpmError::Dev(format!("failed to install dev signal handlers: {error}")),
             )?;
         registrations.0.push(registration);
     }
@@ -496,16 +496,21 @@ where
     });
 
     let mut shutdown_result = Ok(());
+    // Whether the server's exit followed a stop, decided as lpm gets its
+    // status: a stop that arrives during the cleanup after a server failed
+    // on its own didn't end it.
+    let mut stopped = false;
     #[cfg(windows)]
     let mut job_ended = false;
     let status_result = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                stopped = crate::execution::exit_follows_stop(status, || {
+                    stop_requested.load(std::sync::atomic::Ordering::Acquire)
+                });
                 // The tunnel acknowledges a stop before lpm ends what the
                 // server left running, as it does when lpm stops the server.
-                if crate::execution::exit_follows_stop(status, || {
-                    stop_requested.load(std::sync::atomic::Ordering::Acquire)
-                }) {
+                if stopped {
                     shutdown_result = crate::invoke_shutdown_started(&mut on_shutdown_started);
                     #[cfg(windows)]
                     await_dev_server_stop(&mut child, job.as_ref(), &*stopping.console_interrupted);
@@ -521,9 +526,9 @@ where
             }
         }
         let resolution_failed = resolution_failed.load(std::sync::atomic::Ordering::Acquire);
-        let stop_requested = stop_requested.load(std::sync::atomic::Ordering::Acquire);
-        if resolution_failed || stop_requested {
-            if stop_requested {
+        stopped = stop_requested.load(std::sync::atomic::Ordering::Acquire);
+        if resolution_failed || stopped {
+            if stopped {
                 shutdown_result = crate::invoke_shutdown_started(&mut on_shutdown_started);
                 #[cfg(windows)]
                 await_dev_server_stop(&mut child, job.as_ref(), &*stopping.console_interrupted);
@@ -597,6 +602,11 @@ where
                 .map(|_| ())
         },
     );
+    #[cfg(test)]
+    let owner_cleanup_result = match ON_OWNER_CLEANUP.take() {
+        Some(cleanup) => cleanup(),
+        None => owner_cleanup_result,
+    };
     if !join_output_readers(
         [stdout_handle, stderr_handle],
         std::time::Instant::now() + SERVICE_TREE_EXIT_TIMEOUT,
@@ -605,7 +615,12 @@ where
             "a process the dev server started still holds its output open, so lpm stopped waiting for it"
         );
     }
-    compose_shell_and_shutdown_result(status_result, shutdown_result, owner_cleanup_result)
+    compose_shell_and_shutdown_result(
+        status_result,
+        stopped,
+        shutdown_result,
+        owner_cleanup_result,
+    )
 }
 
 /// Joins the threads forwarding the dev server's output once they reach its
@@ -632,6 +647,23 @@ fn join_output_readers<const N: usize>(
     all_finished
 }
 
+#[cfg(test)]
+type OwnerCleanup = Box<dyn FnOnce() -> Result<(), LpmError>>;
+
+#[cfg(test)]
+thread_local! {
+    static ON_OWNER_CLEANUP: std::cell::Cell<Option<OwnerCleanup>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Replaces the result of this thread's next cleanup of a verified endpoint
+/// owner with what `cleanup` returns, run once lpm has the dev server's exit
+/// status, so a test can fail the cleanup or stop the session during it.
+#[cfg(test)]
+fn on_next_owner_cleanup(cleanup: impl FnOnce() -> Result<(), LpmError> + 'static) {
+    ON_OWNER_CLEANUP.set(Some(Box::new(cleanup)));
+}
+
 fn cleanup_verified_endpoint_owner_with(
     owner: Option<&DevEndpoint>,
     root_pid: u32,
@@ -647,36 +679,50 @@ fn cleanup_verified_endpoint_owner_with(
         return Ok(());
     }
     let owner_identity = owner.owner_identity.as_ref().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Dev(format!(
             "failed to stop verified endpoint owner PID {owner_pid}: process identity is unavailable"
         ))
     })?;
     cleanup(owner_pid, owner_identity, owner.target.port).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Dev(format!(
             "failed to stop verified endpoint owner PID {owner_pid}: {error}"
         ))
     })
 }
 
+/// The dev server's result once lpm has stopped what it left running: the
+/// first failure keeps its code, with any later one in its message. A server
+/// that failed on its own, not because lpm stopped it (`stopped`), failed
+/// first, so its exit status is what lpm exits with.
 fn compose_shell_and_shutdown_result(
     status_result: Result<ExitStatus, LpmError>,
+    stopped: bool,
     shutdown_result: Result<(), LpmError>,
     owner_cleanup_result: Result<(), LpmError>,
 ) -> Result<ExitStatus, LpmError> {
-    let status_result = match (status_result, shutdown_result) {
-        (Ok(status), Ok(())) => Ok(status),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(primary), Err(shutdown)) => Err(LpmError::Script(format!(
-            "{primary}; shutdown boundary also failed: {shutdown}"
-        ))),
+    let compose = |status_result: Result<ExitStatus, LpmError>,
+                   follow_up: Result<(), LpmError>,
+                   what: &str| {
+        let follow_up = match follow_up {
+            Ok(()) => return status_result,
+            Err(follow_up) => follow_up,
+        };
+        let primary = match status_result {
+            Ok(status) if status.success() || stopped => return Err(follow_up),
+            Ok(status) => LpmError::ExitCode(exit_code(&status)),
+            Err(primary) => primary,
+        };
+        Err(crate::orchestrator::with_follow_up_failure(
+            primary,
+            format_args!("{what} also failed: {follow_up}"),
+        ))
     };
-    match (status_result, owner_cleanup_result) {
-        (Ok(status), Ok(())) => Ok(status),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(primary), Err(owner_cleanup)) => Err(LpmError::Script(format!(
-            "{primary}; verified endpoint owner cleanup also failed: {owner_cleanup}"
-        ))),
-    }
+    let status_result = compose(status_result, shutdown_result, "shutdown boundary");
+    compose(
+        status_result,
+        owner_cleanup_result,
+        "verified endpoint owner cleanup",
+    )
 }
 
 #[cfg(unix)]
@@ -998,8 +1044,9 @@ pub fn spawn_shell_prefixed(
 pub fn reach_directory_through_drive(
     command: &mut Command,
 ) -> Result<Option<lpm_common::script_directory::ScriptDirectory>, LpmError> {
-    lpm_common::script_directory::ScriptDirectory::reach_for(command)
-        .map_err(|error| LpmError::Script(error.to_string()))
+    Ok(lpm_common::script_directory::ScriptDirectory::reach_for(
+        command,
+    )?)
 }
 
 #[cfg(not(windows))]
@@ -1041,9 +1088,10 @@ pub(crate) fn shell_process(command: &str) -> Result<Command, LpmError> {
     use std::os::windows::process::CommandExt;
 
     let mut cmd = lpm_common::platform::windows_system_directory().map_err(|error| {
-        LpmError::Script(format!(
-            "failed to resolve Windows system directory: {error}"
-        ))
+        std::io::Error::new(
+            error.kind(),
+            format!("failed to resolve Windows system directory: {error}"),
+        )
     })?;
     cmd.push("cmd.exe");
     let mut process = Command::new(cmd);
@@ -1688,6 +1736,52 @@ mod tests {
         );
     }
 
+    /// A stop that arrives once the server has exited on its own, while lpm
+    /// cleans up after it, didn't end the server: its exit status is still
+    /// what lpm reports when the cleanup then fails.
+    #[test]
+    fn a_stop_during_cleanup_keeps_the_exit_status_of_a_server_that_already_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        let envs = empty_envs();
+        let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let late_stop = std::sync::Arc::clone(&stop_requested);
+        on_next_owner_cleanup(move || {
+            late_stop.store(true, std::sync::atomic::Ordering::Release);
+            Err(LpmError::Dev(
+                "injected verified owner cleanup failure".to_string(),
+            ))
+        });
+
+        let mut result = None;
+        let warnings = crate::orchestrator::warnings(|| {
+            result = Some(spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: "exit 42",
+                    cwd: dir.path(),
+                    path: &path,
+                    envs: &envs,
+                },
+                None,
+                EndpointDiscovery::required(false),
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            ));
+        });
+
+        assert!(
+            matches!(result, Some(Err(LpmError::ExitCode(42)))),
+            "{result:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("injected verified owner cleanup failure")),
+            "{warnings:?}"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_script_in_a_network_folder_runs_there_instead_of_the_windows_directory() {
@@ -1971,7 +2065,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn endpoint_aware_shell_preserves_shutdown_and_process_tree_failures() {
+    fn endpoint_aware_shell_keeps_the_process_tree_failure_and_names_the_shutdown_failure() {
         let dir = tempfile::tempdir().unwrap();
         let path = std::env::var("PATH").unwrap_or_default();
         let envs = empty_envs();
@@ -2018,10 +2112,14 @@ mod tests {
         )
         .unwrap_err();
         controller.join().unwrap();
-        let message = error.to_string();
 
-        assert!(message.contains("injected endpoint process-tree termination failure"));
-        assert!(message.contains("injected shutdown boundary failure"));
+        assert!(
+            matches!(&error, LpmError::Script(message)
+                if message.contains("injected endpoint process-tree termination failure")
+                    && message.contains("shutdown boundary also failed")
+                    && message.contains("injected shutdown boundary failure")),
+            "got {error:?}"
+        );
     }
 
     #[test]
@@ -2137,8 +2235,9 @@ mod tests {
 
         let error = compose_shell_and_shutdown_result(
             Ok(status),
+            false,
             Ok(()),
-            Err(LpmError::Script(
+            Err(LpmError::Dev(
                 "injected verified owner cleanup failure".to_string(),
             )),
         )
@@ -2148,6 +2247,58 @@ mod tests {
             error
                 .to_string()
                 .contains("injected verified owner cleanup failure")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_dev_script_keeps_its_exit_status_when_owner_cleanup_also_fails() {
+        let status = Command::new("sh").args(["-c", "exit 42"]).status().unwrap();
+
+        let mut result = None;
+        let warnings = crate::orchestrator::warnings(|| {
+            result = Some(compose_shell_and_shutdown_result(
+                Ok(status),
+                false,
+                Ok(()),
+                Err(LpmError::Dev(
+                    "injected verified owner cleanup failure".to_string(),
+                )),
+            ));
+        });
+
+        assert!(
+            matches!(result, Some(Err(LpmError::ExitCode(42)))),
+            "{result:?}"
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("injected verified owner cleanup failure"),
+            "{warnings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_dev_script_reports_the_owner_cleanup_failure_instead_of_its_stop_status() {
+        let status = Command::new("sh")
+            .args(["-c", "kill -TERM $$"])
+            .status()
+            .unwrap();
+
+        let error = compose_shell_and_shutdown_result(
+            Ok(status),
+            true,
+            Ok(()),
+            Err(LpmError::Dev(
+                "injected verified owner cleanup failure".to_string(),
+            )),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, LpmError::Dev(message) if message.contains("injected verified owner cleanup failure")),
+            "{error:?}"
         );
     }
 

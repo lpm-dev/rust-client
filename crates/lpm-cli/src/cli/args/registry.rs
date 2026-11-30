@@ -414,7 +414,7 @@ pub(crate) enum SetupAction {
     /// Generate `.npmrc` for CI/CD.
     Ci {
         /// Setup target: npmrc, github-actions, gitlab.
-        #[arg(value_parser = crate::commands::setup::ci_target_parser())]
+        #[arg(required = true, value_parser = crate::commands::setup::ci_target_parser())]
         target: Option<String>,
 
         /// Environment name for workflow snippets (default: production).

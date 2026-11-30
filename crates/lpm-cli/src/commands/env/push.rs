@@ -78,22 +78,34 @@ pub(super) async fn vars_push(
         .personal_expected_principal_for_registry(client.base_url())
         .map_err(LpmError::Env)?;
 
-    // Confirmation prompt
-    if !yes && !json_output {
-        output::warn("this will overwrite the cloud vault with your local secrets");
-        output::field("project", &project_name);
-        output::field("environments", &format!("{environment_count}"));
-        output::field("total keys", &format!("{}", total_keys));
-        if force {
-            output::field("mode", "force (overwrite regardless of version)");
+    match super::SyncConfirmation::current(yes, json_output) {
+        super::SyncConfirmation::Proceed => {}
+        super::SyncConfirmation::Required => {
+            return Err(LpmError::ConfirmationRequired {
+                command: "lpm env push",
+                change: format!(
+                    "overwrite the cloud vault of {project_name} with your local secrets"
+                ),
+                help: "Compare them with `lpm env diff`, then run it again with `--yes`. It asks only in an interactive terminal.",
+            });
         }
-        let confirm = cliclack::confirm("Continue?")
-            .initial_value(false)
-            .interact()
-            .map_prompt_err(|e| LpmError::Env(format!("prompt failed: {e}")))?;
-        if !confirm {
-            output::info("cancelled");
-            return Ok(());
+        super::SyncConfirmation::Ask => {
+            output::warn("this will overwrite the cloud vault with your local secrets");
+            output::field("project", &project_name);
+            output::field("environments", &format!("{environment_count}"));
+            output::field("total keys", &format!("{}", total_keys));
+            if force {
+                output::field("mode", "force (overwrite regardless of version)");
+            }
+            let confirm = cliclack::confirm("Continue?")
+                .initial_value(false)
+                .interact()
+                .map_prompt_err(|e| LpmError::Env(format!("prompt failed: {e}")))?;
+            if !confirm {
+                return Err(LpmError::ConfirmationDeclined(
+                    "Push cancelled; nothing changed.".into(),
+                ));
+            }
         }
     }
 

@@ -100,7 +100,7 @@ pub(crate) fn read_json_file(path: &Path) -> Result<Value, LpmError> {
     )?;
     let object: serde_json::Map<String, Value> =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&content)).map_err(|e| {
-            LpmError::Registry(format!("failed to parse JSON from {}: {e}", path.display()))
+            LpmError::PackageJson(format!("failed to parse JSON from {}: {e}", path.display()))
         })?;
     Ok(Value::Object(object))
 }

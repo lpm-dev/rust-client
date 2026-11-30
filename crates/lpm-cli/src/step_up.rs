@@ -39,7 +39,7 @@ pub async fn request_cli_step_up_proof(
     // without a TTY would either block on stdin forever or silently
     // accept whatever's piped in — both are worse than a clear refusal.
     if !std::io::stdin().is_terminal() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Env(format!(
             "step-up reauth is required for `{scope}` but stdin is not a TTY. \
              Run this command from an interactive terminal."
         )));
@@ -67,7 +67,7 @@ pub async fn request_cli_step_up_proof(
             );
             let password: String = cliclack::password("Password")
                 .interact()
-                .map_prompt_err(|e| LpmError::Script(format!("password prompt failed: {e}")))?;
+                .map_prompt_err(prompt_failure("password"))?;
 
             crate::commands::env::auth::execute_sync_with_bearer(
                 client,
@@ -91,7 +91,7 @@ pub async fn request_cli_step_up_proof(
         "totp" => totp_step_up(client, scope).await,
         "unavailable" => {
             let reason = policy.reason.as_deref().unwrap_or("unknown");
-            Err(LpmError::Script(format!(
+            Err(LpmError::Env(format!(
                 "step-up reauth is unavailable for this account: {reason}. \
                  Set an account password or enroll an authenticator in the dashboard \
                  (Settings → Security) and retry."
@@ -101,8 +101,18 @@ pub async fn request_cli_step_up_proof(
     }
 }
 
+/// A step-up prompt that failed other than by being cancelled.
+fn prompt_failure(prompt: &'static str) -> impl FnOnce(std::io::Error) -> LpmError {
+    move |error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("{prompt} prompt failed: {error}"),
+        ))
+    }
+}
+
 fn unknown_step_up_method(method: &str) -> LpmError {
-    LpmError::Script(format!(
+    LpmError::Env(format!(
         "server returned unknown step-up method `{method}`. This LPM CLI may be too old: \
          update it with `lpm self-update`"
     ))
@@ -121,7 +131,7 @@ fn approve_in_browser() -> Result<bool, LpmError> {
         .item("totp", "Type your password and an authenticator code", "")
         .initial_value("approval")
         .interact()
-        .map_prompt_err(|e| LpmError::Script(format!("method prompt failed: {e}")))?;
+        .map_prompt_err(prompt_failure("method"))?;
     Ok(choice == "approval")
 }
 
@@ -177,7 +187,7 @@ async fn totp_step_up(
     );
     let password: String = cliclack::password("Password")
         .interact()
-        .map_prompt_err(|e| LpmError::Script(format!("password prompt failed: {e}")))?;
+        .map_prompt_err(prompt_failure("password"))?;
     let code: String = cliclack::input("Authenticator code (6 digits)")
         .validate(|input: &String| {
             if input.chars().all(|c| c.is_ascii_digit()) && input.len() == 6 {
@@ -187,7 +197,7 @@ async fn totp_step_up(
             }
         })
         .interact()
-        .map_prompt_err(|e| LpmError::Script(format!("totp prompt failed: {e}")))?;
+        .map_prompt_err(prompt_failure("totp"))?;
 
     crate::commands::env::auth::execute_sync_with_bearer(client, |registry_url, auth_token| {
         let password = password.clone();

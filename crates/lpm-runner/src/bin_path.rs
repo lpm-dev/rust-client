@@ -50,7 +50,7 @@ pub fn find_bin_dirs_bounded(
     boundary: &Path,
 ) -> Result<Vec<PathBuf>, lpm_common::LpmError> {
     if !start_dir.starts_with(boundary) {
-        return Err(lpm_common::LpmError::Script(format!(
+        return Err(lpm_common::LpmError::Internal(format!(
             "binary lookup boundary {} is not an ancestor of {}",
             boundary.display(),
             start_dir.display()
@@ -72,7 +72,7 @@ pub fn find_bin_dirs_bounded(
             break;
         }
         if !current.pop() {
-            return Err(lpm_common::LpmError::Script(format!(
+            return Err(lpm_common::LpmError::Internal(format!(
                 "binary lookup escaped its boundary at {}",
                 boundary.display()
             )));
@@ -127,8 +127,8 @@ pub enum ManagedRuntimeHint {
 /// Per-command cache of installed managed runtimes used while building child PATH values.
 #[derive(Debug, Default)]
 pub struct ManagedRuntimeInventory {
-    node: OnceLock<Result<Vec<String>, String>>,
-    bun: OnceLock<Result<Vec<String>, String>>,
+    node: OnceLock<Result<Vec<String>, InventoryFailure>>,
+    bun: OnceLock<Result<Vec<String>, InventoryFailure>>,
 }
 
 impl ManagedRuntimeInventory {
@@ -191,14 +191,55 @@ impl ManagedRuntimeInventory {
     }
 }
 
+/// Loads an installed-runtime inventory once per command. A failure the
+/// cache can keep comes back as the same error on every call; any other is
+/// returned as it is, uncached, for a later call to load again.
 fn cached_installed_versions(
-    cache: &OnceLock<Result<Vec<String>, String>>,
+    cache: &OnceLock<Result<Vec<String>, InventoryFailure>>,
     load: impl FnOnce() -> Result<Vec<String>, lpm_common::LpmError>,
 ) -> Result<&[String], lpm_common::LpmError> {
-    cache
-        .get_or_init(|| load().map_err(|error| error.to_string()))
-        .as_deref()
-        .map_err(|error| lpm_common::LpmError::Script(error.clone()))
+    let cached = match cache.get() {
+        Some(cached) => cached,
+        None => {
+            let loaded = match load() {
+                Ok(versions) => Ok(versions),
+                Err(error) => Err(InventoryFailure::try_from(error)?),
+            };
+            cache.get_or_init(move || loaded)
+        }
+    };
+    cached.as_deref().map_err(InventoryFailure::to_error)
+}
+
+/// An inventory failure as the cache keeps it: the error's kind and its
+/// message without the kind's label, so it comes back as itself. Failing to
+/// read the runtimes directory is a runtime error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InventoryFailure {
+    Runtime(String),
+    LpmHome(String),
+}
+
+impl TryFrom<lpm_common::LpmError> for InventoryFailure {
+    type Error = lpm_common::LpmError;
+
+    fn try_from(error: lpm_common::LpmError) -> Result<Self, Self::Error> {
+        match error {
+            lpm_common::LpmError::Io(error) => Ok(Self::Runtime(error.to_string())),
+            lpm_common::LpmError::Runtime(message) => Ok(Self::Runtime(message)),
+            lpm_common::LpmError::LpmHome(message) => Ok(Self::LpmHome(message)),
+            other => Err(other),
+        }
+    }
+}
+
+impl InventoryFailure {
+    fn to_error(&self) -> lpm_common::LpmError {
+        match self {
+            Self::Runtime(message) => lpm_common::LpmError::Runtime(message.clone()),
+            Self::LpmHome(message) => lpm_common::LpmError::LpmHome(message.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -574,6 +615,72 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(first, ["22.12.0"]);
         assert_eq!(second, ["22.12.0"]);
+    }
+
+    #[test]
+    fn a_cached_inventory_failure_is_a_runtime_error_without_a_second_label() {
+        let cache = OnceLock::new();
+        let load = || {
+            Err(lpm_common::LpmError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "runtimes directory is unreadable",
+            )))
+        };
+
+        for error in [
+            cached_installed_versions(&cache, load).unwrap_err(),
+            cached_installed_versions(&cache, load).unwrap_err(),
+        ] {
+            assert_eq!(error.error_code(), "runtime");
+            assert_eq!(
+                error.to_string(),
+                "runtime error: runtimes directory is unreadable"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cached_lpm_home_failure_comes_back_as_itself() {
+        let cache = OnceLock::new();
+        let calls = std::cell::Cell::new(0);
+        let load = || {
+            calls.set(calls.get() + 1);
+            Err(lpm_common::LpmError::LpmHome(
+                "LPM_HOME is not a directory".to_string(),
+            ))
+        };
+
+        for error in [
+            cached_installed_versions(&cache, load).unwrap_err(),
+            cached_installed_versions(&cache, load).unwrap_err(),
+        ] {
+            assert_eq!(error.error_code(), "lpm_home");
+            assert_eq!(
+                error.to_string(),
+                "LPM home error: LPM_HOME is not a directory"
+            );
+        }
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn an_inventory_failure_the_cache_cannot_keep_comes_back_as_itself_and_loads_again() {
+        let cache = OnceLock::new();
+        let calls = std::cell::Cell::new(0);
+        let load = || {
+            calls.set(calls.get() + 1);
+            Err(lpm_common::LpmError::Internal(
+                "inventory lock poisoned".to_string(),
+            ))
+        };
+
+        for error in [
+            cached_installed_versions(&cache, load).unwrap_err(),
+            cached_installed_versions(&cache, load).unwrap_err(),
+        ] {
+            assert_eq!(error.error_code(), "internal");
+        }
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
