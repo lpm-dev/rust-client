@@ -188,7 +188,9 @@ impl<'a> LogSigner<'a> {
 }
 
 /// The signature lines of a note, each its key name and the decoded
-/// key ID and signature, after checking there aren't too many.
+/// key ID and signature, after checking there aren't too many. A line
+/// that doesn't parse is named by its position, never quoted: the note is
+/// untrusted text.
 fn signature_lines(
     signatures: &str,
 ) -> Result<impl Iterator<Item = Result<(&str, Vec<u8>), String>>, String> {
@@ -197,7 +199,10 @@ fn signature_lines(
             "the checkpoint carries more than {MAX_SIGNATURES} signatures"
         ));
     }
-    Ok(signatures.split_terminator('\n').map(parse_signature_line))
+    Ok(signatures
+        .split_terminator('\n')
+        .enumerate()
+        .map(|(index, line)| parse_signature_line(index + 1, line)))
 }
 
 /// The name a Rekor v2 log signs its checkpoints with unless its key ID
@@ -234,24 +239,25 @@ fn split_note(envelope: &str) -> Result<(&str, &str), String> {
     Ok((text, signatures))
 }
 
-/// `— <key name> base64(key ID || signature)`.
-fn parse_signature_line(line: &str) -> Result<(&str, Vec<u8>), String> {
+/// `— <key name> base64(key ID || signature)`, the `number`th signature
+/// line.
+fn parse_signature_line(number: usize, line: &str) -> Result<(&str, Vec<u8>), String> {
     let rest = line
         .strip_prefix(SIGNATURE_PREFIX)
-        .ok_or_else(|| format!("checkpoint signature line `{line}` doesn't start with `— `"))?;
+        .ok_or_else(|| format!("checkpoint signature line {number} doesn't start with `— `"))?;
     let (name, encoded) = rest
         .split_once(' ')
-        .ok_or_else(|| format!("checkpoint signature line `{line}` has no signature"))?;
+        .ok_or_else(|| format!("checkpoint signature line {number} has no signature"))?;
     if !is_valid_key_name(name) {
         return Err(format!(
-            "checkpoint signature line `{line}` has an invalid key name"
+            "checkpoint signature line {number} has an invalid key name"
         ));
     }
     let decoded = BASE64
         .decode(encoded)
-        .map_err(|e| format!("checkpoint signature line `{line}` is not base64: {e}"))?;
+        .map_err(|_| format!("checkpoint signature line {number} is not base64"))?;
     if decoded.len() < 5 {
-        return Err(format!("checkpoint signature line `{line}` is too short"));
+        return Err(format!("checkpoint signature line {number} is too short"));
     }
     Ok((name, decoded))
 }
@@ -281,14 +287,14 @@ fn parse_checkpoint_text(text: &str) -> Result<CheckpointText, String> {
         || (size.len() > 1 && size.starts_with('0'))
         || !size.bytes().all(|byte| byte.is_ascii_digit())
     {
-        return Err(format!("the checkpoint's tree size `{size}` is malformed"));
+        return Err("the checkpoint's tree size is malformed".into());
     }
     let size = size
         .parse::<u64>()
-        .map_err(|e| format!("the checkpoint's tree size `{size}` is out of range: {e}"))?;
+        .map_err(|_| "the checkpoint's tree size is out of range".to_string())?;
     let root_hash = BASE64
         .decode(root_hash)
-        .map_err(|e| format!("the checkpoint's root hash is not base64: {e}"))?;
+        .map_err(|_| "the checkpoint's root hash is not base64".to_string())?;
     if root_hash.len() != 32 {
         return Err(format!(
             "the checkpoint's root hash is {} bytes where SHA-256 is 32",

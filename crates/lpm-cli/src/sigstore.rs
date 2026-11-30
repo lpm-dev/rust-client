@@ -2289,6 +2289,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rekor_checkpoint_errors_name_the_malformed_part_without_its_value() {
+        let secret = "npm_RekorCheckpointSecret";
+        type Change = fn(&str, &str) -> String;
+        let cases: [(&str, Change); 5] = [
+            (
+                "a signature line that isn't base64",
+                |checkpoint, secret| {
+                    format!("{checkpoint}\u{2014} witness.example X-Amz-Signature={secret}\n")
+                },
+            ),
+            ("a signature line without its dash", |checkpoint, secret| {
+                format!("{checkpoint}{secret} wNI9ag==\n")
+            }),
+            (
+                "a signature line without a signature",
+                |checkpoint, secret| format!("{checkpoint}\u{2014} {secret}\n"),
+            ),
+            ("a short signature line", |checkpoint, secret| {
+                format!("{checkpoint}\u{2014} {secret} AAAA\n")
+            }),
+            ("a malformed tree size", |checkpoint, secret| {
+                checkpoint.replacen("\n3995884690\n", &format!("\n3995884690{secret}\n"), 1)
+            }),
+        ];
+        for (what, change) in cases {
+            let mut response = real_rekor_response();
+            let entry = entry_of(&mut response);
+            let checkpoint = entry["verification"]["inclusionProof"]["checkpoint"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            entry["verification"]["inclusionProof"]["checkpoint"] =
+                serde_json::json!(change(&checkpoint, secret));
+
+            let err = tlog_entry_from_rekor_response(&response.to_string()).expect_err(what);
+
+            assert!(err.contains("checkpoint is malformed"), "{what}: {err}");
+            assert!(!err.contains(secret), "{what}: {err}");
+        }
+    }
+
     // ─── TlogEntry schema: spec-compliant vs legacy-nested ────────
 
     #[test]
