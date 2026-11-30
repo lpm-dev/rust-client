@@ -864,6 +864,43 @@ async fn setup_ci_propagates_a_stored_session_refresh_failure() {
     );
 }
 
+#[tokio::test]
+async fn setup_ci_reports_a_rejected_stored_session_as_expired() {
+    let project = TempProject::empty(r#"{"name":"setup","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/cli/refresh"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(mock.server())
+        .await;
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: Some("expired-access-token"),
+            refresh_token: Some("refresh-token"),
+            session_access_expires_at: Some("2000-01-01T00:00:00Z"),
+        }],
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "setup", "ci", "npmrc"])
+        .output()
+        .expect("run setup ci with a rejected session");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!project.file_exists(".npmrc"));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "setup ci must print one JSON document: {error}\nstdout: {}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+    assert_eq!(envelope["error_code"], "session_expired", "{envelope}");
+}
+
 #[test]
 fn setup_ci_replaces_unterminated_generated_block_without_dropping_following_config() {
     let project = TempProject::empty(r#"{"name":"setup","version":"1.0.0"}"#);

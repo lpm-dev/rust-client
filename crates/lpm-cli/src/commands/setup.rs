@@ -108,16 +108,9 @@ async fn resolve_lpm_bearer(
     session: &lpm_auth::SessionManager,
     registry_url: &str,
 ) -> Result<ResolvedSetupBearer, LpmError> {
-    let token = match session
+    let token = session
         .bearer_string_for(lpm_auth::AuthRequirement::TokenRequired)
-        .await
-    {
-        Ok(token) => token,
-        Err(LpmError::AuthRequired | LpmError::SessionExpired) => {
-            return Err(LpmError::AuthRequired);
-        }
-        Err(error) => return Err(error),
-    };
+        .await?;
     let source = session.current_source()?;
     let storage = match source {
         Some(lpm_auth::TokenSource::StoredSession) => lpm_auth::auth_storage_status(registry_url),
