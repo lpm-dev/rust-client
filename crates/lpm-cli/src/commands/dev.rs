@@ -3519,31 +3519,43 @@ fn release_hosts_file_after(
     result: Result<(), LpmError>,
     hosts_file: Option<lpm_runner::local_domains::ManagedHostsFile>,
 ) -> Result<(), LpmError> {
-    let release_result = release_hosts_file(hosts_file);
+    let release_result = match hosts_file {
+        Some(hosts_file) => crate::commands::hosts::release_hosts_file_with_permission(hosts_file),
+        None => Ok(()),
+    };
+    finish_hosts_file_release(result, release_result)
+}
+
+/// `result`, the session's, after the hosts file was released, or failed to
+/// be: a release failure ends a session that succeeded, and joins one that
+/// failed as a note under its code.
+fn finish_hosts_file_release(
+    result: Result<(), LpmError>,
+    release_result: Result<(), crate::elevation::ElevationError>,
+) -> Result<(), LpmError> {
+    use crate::elevation::ElevationError;
     match (result, release_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Ok(()), Err(release_err)) => Err(release_err),
-        (Err(primary), Ok(())) => Err(primary),
-        (Err(primary), Err(release_err)) => {
-            Err(with_cleanup_note(primary, error_detail(&release_err)))
-        }
+        (result, Ok(())) => result,
+        (Ok(()), Err(ElevationError::Declined(message))) => Err(LpmError::ConfirmationDeclined(
+            format!("{message}; {HOSTS_ENTRIES_LEFT}"),
+        )),
+        (Ok(()), Err(ElevationError::Failed(reason))) => Err(LpmError::Hosts(format!(
+            "local hosts file cleanup failed: {reason}"
+        ))),
+        (Err(primary), Err(ElevationError::Declined(message))) => Err(with_cleanup_note(
+            primary,
+            format!("local hosts file cleanup failed: {message}; {HOSTS_ENTRIES_LEFT}"),
+        )),
+        (Err(primary), Err(ElevationError::Failed(reason))) => Err(with_cleanup_note(
+            primary,
+            format!("local hosts file cleanup failed: {reason}"),
+        )),
     }
 }
 
-fn release_hosts_file(
-    hosts_file: Option<lpm_runner::local_domains::ManagedHostsFile>,
-) -> Result<(), LpmError> {
-    if let Some(hosts_file) = hosts_file {
-        crate::commands::hosts::release_hosts_file_with_permission(hosts_file).map_err(
-            |error| {
-                error.into_error(|reason| {
-                    LpmError::Hosts(format!("local hosts file cleanup failed: {reason}"))
-                })
-            },
-        )?;
-    }
-    Ok(())
-}
+/// What a declined hosts-file release leaves, and how to remove it.
+const HOSTS_ENTRIES_LEFT: &str =
+    "LPM's entries remain in the hosts file; run `lpm hosts clean` to remove them";
 
 async fn release_proxy_lease(proxy_lease: &ProxyLeaseSlot) -> Result<(), LpmError> {
     let publisher = {
@@ -4564,6 +4576,41 @@ async fn serve_ca_cert(listener: tokio::net::TcpListener, ca_cert_data: Arc<[u8]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_declined_hosts_cleanup_says_lpms_entries_remain_and_how_to_remove_them() {
+        let error = finish_hosts_file_release(
+            Ok(()),
+            Err(crate::elevation::ElevationError::Declined(
+                "Windows elevation was cancelled for the privileged hosts-file helper".into(),
+            )),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.error_code(), "confirmation_declined");
+        let message = error.to_string();
+        assert!(message.contains("remain in the hosts file"), "{message}");
+        assert!(message.contains("`lpm hosts clean`"), "{message}");
+    }
+
+    #[test]
+    fn a_declined_hosts_cleanup_after_a_failed_session_joins_it_as_a_failed_cleanup() {
+        let error = finish_hosts_file_release(
+            Err(LpmError::Dev("the dev server exited".into())),
+            Err(crate::elevation::ElevationError::Declined(
+                "Windows elevation was cancelled for the privileged hosts-file helper".into(),
+            )),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.error_code(), "dev");
+        let message = error.to_string();
+        assert!(
+            message.contains("local hosts file cleanup failed: Windows elevation was cancelled"),
+            "{message}"
+        );
+        assert!(message.contains("`lpm hosts clean`"), "{message}");
+    }
 
     #[test]
     fn tunnel_failure_hints_explain_account_refusals_by_their_code() {
