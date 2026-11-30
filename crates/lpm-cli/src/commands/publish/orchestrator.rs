@@ -387,7 +387,17 @@ impl PublishIntent {
                 }
                 // Any other refusal is the error the request's failure is,
                 // as `--json` reports it.
-                if !verdict.into_result()?.package_exists {
+                let accepted = verdict.into_result().map_err(|error| {
+                    relayed_with_context(
+                        error,
+                        &preflight_subject(&resolved.name, &self.package_version),
+                        format_args!(
+                            "LPM.dev publish preflight failed for {}@{}",
+                            resolved.name, self.package_version
+                        ),
+                    )
+                })?;
+                if !accepted.package_exists {
                     false
                 } else {
                     let _metadata_permit = permits.acquire_heavy_metadata().await?;
@@ -1670,41 +1680,36 @@ async fn execute_prepared_inner(
     if dry_run {
         if targets_lpm {
             let request = lpm_target_request(lpm_source)?;
-            match client
+            let failed = |error: LpmError| {
+                relayed_with_context(
+                    error,
+                    &preflight_subject(request.name, &version),
+                    format_args!(
+                        "LPM.dev publish preflight failed for {}@{version}",
+                        request.name
+                    ),
+                )
+            };
+            let verdict = client
                 .publish_preflight(request.name, &version, Some(request.tarball.len() as u64))
                 .await
+                .map_err(failed)?;
+            if let PublishPreflightVerdict::Refused {
+                status,
+                code,
+                error,
+                ..
+            } = &verdict
             {
-                Ok(PublishPreflightVerdict::Accepted(_)) => {}
-                Ok(PublishPreflightVerdict::Refused {
-                    status,
-                    code,
-                    error,
-                    ..
-                }) => {
-                    let refusal = lpm_common::sanitize_terminal_inline(&error);
-                    let message = format!(
+                let refusal = lpm_common::sanitize_terminal_inline(error);
+                if lpm_dev_has_the_version(*status, code.as_deref(), &refusal, &version) {
+                    return Err(LpmError::VersionExists(format!(
                         "LPM.dev publish preflight failed for {}@{version}: {refusal}",
                         request.name
-                    );
-                    return Err(
-                        if lpm_dev_has_the_version(status, code.as_deref(), &refusal, &version) {
-                            LpmError::VersionExists(message)
-                        } else {
-                            LpmError::Registry(message)
-                        },
-                    );
-                }
-                Err(error) => {
-                    return Err(relayed_with_context(
-                        error,
-                        &format!("{}@{version}", request.name),
-                        format_args!(
-                            "LPM.dev publish preflight failed for {}@{version}",
-                            request.name
-                        ),
-                    ));
+                    )));
                 }
             }
+            verdict.into_result().map_err(failed)?;
         }
         if !npm_version_preflighted && targets.iter().any(is_npm_compatible_target) {
             let owned_preflight_clients;
@@ -2692,29 +2697,44 @@ async fn refuse_before_any_publish_what_lpm_dev_refuses(
     version: &str,
 ) -> Result<Option<String>, LpmError> {
     let request = lpm_target_request(source)?;
-    let verdict = client
+    let Ok(verdict) = client
         .publish_preflight(request.name, version, Some(request.tarball.len() as u64))
-        .await;
-    let Ok(PublishPreflightVerdict::Refused {
+        .await
+    else {
+        return Ok(None);
+    };
+    let PublishPreflightVerdict::Refused {
         status,
         code,
         error,
         ..
-    }) = verdict
+    } = &verdict
     else {
         return Ok(None);
     };
-    let error = lpm_common::sanitize_terminal_inline(&error).into_owned();
-    if lpm_dev_has_the_version(status, code.as_deref(), &error, version) {
-        return Ok(Some(error));
+    let refusal = lpm_common::sanitize_terminal_inline(error).into_owned();
+    if lpm_dev_has_the_version(*status, code.as_deref(), &refusal, version) {
+        return Ok(Some(refusal));
     }
-    if refusal_stops_every_target(status, code.as_deref(), &error, version) {
-        return Err(LpmError::Registry(format!(
-            "LPM.dev refuses {}@{version}, so no target was published: {error}",
-            request.name,
-        )));
+    if !refusal_stops_every_target(*status, code.as_deref(), &refusal, version) {
+        return Ok(None);
     }
+    verdict.into_result().map_err(|error| {
+        relayed_with_context(
+            error,
+            &preflight_subject(request.name, version),
+            format_args!(
+                "LPM.dev refuses {}@{version}, so no target was published",
+                request.name
+            ),
+        )
+    })?;
     Ok(None)
+}
+
+/// What a preflight's refusal names as the request it refused.
+fn preflight_subject(name: &str, version: &str) -> String {
+    format!("publish preflight for {name}@{version}")
 }
 
 /// Room a `--provenance` publish keeps for its Sigstore bundle, which goes
@@ -3725,16 +3745,5 @@ mod relayed_error_tests {
                 .starts_with("previously published skills of @lpm.dev/acme.widget: "),
             "{error}"
         );
-    }
-
-    #[test]
-    fn a_relayed_rate_limit_keeps_its_code() {
-        let error = relayed_with_context(
-            LpmError::RegistryHttp(Box::new(lpm_dev_answer(429))),
-            "@lpm.dev/acme.widget@1.0.0",
-            format_args!("LPM.dev publish preflight failed for @lpm.dev/acme.widget@1.0.0"),
-        );
-
-        assert_eq!(error.error_code(), "rate_limited");
     }
 }

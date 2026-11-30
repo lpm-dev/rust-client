@@ -1905,7 +1905,9 @@ async fn release_publish_redacts_lpm_dev_s_reflection_of_its_bearer_from_a_refus
             r#"{"name":"@lpm.dev/acme.reflected","version":"1.0.0"}"#,
         );
         let server = MockServer::start().await;
-        let reflected = format!("Authorization: Bearer {token} may not publish");
+        let reflected = format!(
+            "Authorization: Bearer {token} may not publish; approve it at https://approve-user:approve-secret@approvals.example.test/publish?signature=approve-signature"
+        );
         let response = if json_body {
             ResponseTemplate::new(status).set_body_json(serde_json::json!({ "error": reflected }))
         } else {
@@ -1931,10 +1933,12 @@ async fn release_publish_redacts_lpm_dev_s_reflection_of_its_bearer_from_a_refus
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(!output.status.success(), "{status}: {stdout}");
-            assert!(
-                !stdout.contains(token) && !stderr.contains(token),
-                "bearer leaked ({status}, JSON body: {json_body}, --json: {json})\nstdout: {stdout}\nstderr: {stderr}"
-            );
+            for secret in [token, "approve-user", "approve-secret", "approve-signature"] {
+                assert!(
+                    !stdout.contains(secret) && !stderr.contains(secret),
+                    "{secret} leaked ({status}, JSON body: {json_body}, --json: {json})\nstdout: {stdout}\nstderr: {stderr}"
+                );
+            }
             if json_body {
                 assert!(
                     format!("{stdout}{stderr}").contains("Bearer <redacted> may not publish"),

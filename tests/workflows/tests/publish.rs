@@ -628,33 +628,43 @@ async fn preflight_sizes(mock: &MockRegistry) -> Vec<u64> {
 
 #[tokio::test]
 async fn publish_publishes_no_target_when_lpm_dev_refuses_it_for_good() {
-    for (status, code, error) in [
+    for (status, code, error, error_code) in [
         (
             403,
             Some("STORAGE_LIMIT_EXCEEDED"),
             "Storage limit exceeded (100 MiB). Upgrade to Pro for more storage.",
+            "forbidden",
         ),
         (
             402,
             Some("STORAGE_OVERAGE_PAUSED"),
             "Storage past what your plan includes is refused until billing is active again.",
+            "http",
         ),
         (
             402,
             Some("ORG_BILLING_LAPSED"),
             "Organization billing is past due. Package publishing is blocked.",
+            "http",
         ),
         (
             403,
             Some("PACKAGE_LIMIT_EXCEEDED"),
             "Private package limit exceeded (2). Upgrade to Pro for unlimited packages.",
+            "forbidden",
         ),
         (
             413,
             Some("TARBALL_TOO_LARGE"),
             "Tarball too large (251 MiB). Maximum single package size is 250 MiB.",
+            "http",
         ),
-        (403, None, "Token does not have publish permissions"),
+        (
+            403,
+            None,
+            "Token does not have publish permissions",
+            "forbidden",
+        ),
     ] {
         let mock = MockRegistry::start().await;
         let mut body = serde_json::json!({ "error": error });
@@ -673,13 +683,21 @@ async fn publish_publishes_no_target_when_lpm_dev_refuses_it_for_good() {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(!output.status.success(), "{code:?}: {stdout}");
+        let envelope = parse_json_output(&output.stdout);
+        assert_eq!(envelope["error_code"], error_code, "{code:?}: {stdout}");
+        assert_eq!(envelope["http_status"], status, "{code:?}: {stdout}");
+        assert_eq!(
+            envelope["package"], "publish preflight for @lpm.dev/testuser.refused@1.0.0",
+            "{code:?}: {stdout}"
+        );
         assert!(
-            stdout.contains(
-                "LPM.dev refuses @lpm.dev/testuser.refused@1.0.0, so no target was published"
-            ) && stdout.contains(error),
+            envelope["error"]
+                .as_str()
+                .is_some_and(|message| message.contains(error)),
             "{code:?}: {stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        assert!(envelope.get("results").is_none(), "{code:?}: {stdout}");
         assert_eq!(preflight_sizes(&mock).await.len(), 1, "{code:?}");
     }
 }
@@ -1300,7 +1318,7 @@ async fn publish_dry_run_retries_lpm_dev_s_preflight_and_names_its_status() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!output.status.success(), "{stdout}");
     assert!(
-        stdout.contains("LPM.dev publish preflight failed for @lpm.dev/testuser.unavailable@1.0.0")
+        stdout.contains("publish preflight for @lpm.dev/testuser.unavailable@1.0.0")
             && stdout.contains("HTTP 503")
             && !stdout.contains("<html>"),
         "{stdout}"
@@ -1353,46 +1371,106 @@ async fn publish_dry_run_reports_what_lpm_dev_refuses() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!output.status.success(), "{stdout}");
     assert!(
-        stdout.contains("LPM.dev publish preflight failed for @lpm.dev/testuser.paused@1.0.0")
+        stdout.contains("publish preflight for @lpm.dev/testuser.paused@1.0.0")
             && stdout.contains("refused until billing is active again"),
         "{stdout}"
     );
 }
 
 #[tokio::test]
+async fn publish_dry_run_reports_lpm_dev_s_preflight_refusal_under_its_status_s_code() {
+    for (status, error_code) in [(429, "rate_limited"), (403, "forbidden")] {
+        let mock = MockRegistry::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/registry/-/package/publish-preflight"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("retry-after", "120")
+                    .set_body_json(serde_json::json!({ "error": "Refused by the registry" })),
+            )
+            .mount(mock.server())
+            .await;
+        let project = lpm_dev_only_project("preflight-status");
+
+        let output = lpm_with_registry(&project, &mock.url())
+            .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "0")
+            .args([
+                "--json",
+                "publish",
+                "--dry-run",
+                "--yes",
+                "--token",
+                "test-token-123",
+            ])
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{status}: {stdout}");
+        let envelope = parse_json_output(&output.stdout);
+        assert_eq!(envelope["error_code"], error_code, "{status}: {stdout}");
+        assert_eq!(envelope["http_status"], status, "{stdout}");
+        assert_eq!(
+            envelope["package"], "publish preflight for @lpm.dev/testuser.preflight-status@1.0.0",
+            "{stdout}"
+        );
+        assert!(
+            envelope["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("Refused by the registry")),
+            "{stdout}"
+        );
+        if status == 429 {
+            assert_eq!(envelope["retry_after_secs"], 120, "{stdout}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn publish_redacts_lpm_dev_s_reflection_of_its_bearer_from_a_refusal() {
     let token = "test-token-123";
+    let signed_link = "https://approve-user:approve-secret@approvals.example.test/publish?signature=approve-signature";
     let mock = MockRegistry::start().await;
     mount_preflight(
         &mock,
         403,
-        serde_json::json!({ "error": format!("Bearer {token} may not publish") }),
+        serde_json::json!({
+            "error": format!("Bearer {token} may not publish; approve it at {signed_link}"),
+        }),
     )
     .await;
     let project = lpm_and_npm_project("reflected", &mock.url());
 
-    for json in [true, false] {
-        let mut command = lpm_with_registry(&project, &mock.url());
-        if json {
-            command.arg("--json");
-        }
-        let output = command
-            .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "0")
-            .args(["publish", "--yes", "--token", token, "--lpm", "--npm"])
-            .output()
-            .expect("run publish");
+    for dry_run in [false, true] {
+        for json in [true, false] {
+            let mut command = lpm_with_registry(&project, &mock.url());
+            if json {
+                command.arg("--json");
+            }
+            command
+                .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "0")
+                .args(["publish", "--yes", "--token", token, "--lpm", "--npm"]);
+            if dry_run {
+                command.arg("--dry-run");
+            }
+            let output = command.output().expect("run publish");
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{stdout}");
-        assert!(
-            !stdout.contains(token) && !stderr.contains(token),
-            "bearer leaked (json: {json})\nstdout: {stdout}\nstderr: {stderr}"
-        );
-        assert!(
-            format!("{stdout}{stderr}").contains("Bearer <redacted> may not publish"),
-            "json: {json}\nstdout: {stdout}\nstderr: {stderr}"
-        );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{stdout}");
+            for secret in [token, "approve-user", "approve-secret", "approve-signature"] {
+                assert!(
+                    !stdout.contains(secret) && !stderr.contains(secret),
+                    "{secret} leaked (json: {json}, dry run: {dry_run})\nstdout: {stdout}\nstderr: {stderr}"
+                );
+            }
+            let output = format!("{stdout}{stderr}");
+            assert!(
+                output.contains("Bearer <redacted> may not publish")
+                    && output.contains("https://approvals.example.test/publish"),
+                "json: {json}, dry run: {dry_run}\nstdout: {stdout}\nstderr: {stderr}"
+            );
+        }
     }
 }
 
