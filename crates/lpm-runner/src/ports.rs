@@ -4590,14 +4590,14 @@ fn clear_port_overrides_from(path: &Path, project_dir: &Path) -> Result<(), LpmE
             Ok(content) => content,
             Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(()),
             Err(error) => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Io(std::io::Error::other(format!(
                     "read saved port state {}: {error}",
                     path.display()
-                )));
+                ))));
             }
         };
     let mut doc: toml::value::Table = toml::from_str(&content).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Ports(format!(
             "parse saved port state {}: {error}",
             path.display()
         ))
@@ -4606,15 +4606,15 @@ fn clear_port_overrides_from(path: &Path, project_dir: &Path) -> Result<(), LpmE
         return Ok(());
     }
     let content = toml::to_string_pretty(&doc).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Ports(format!(
             "serialize saved port state {}: {error}",
             path.display()
         ))
     })?;
     lpm_common::write_file_atomic(path, content).map_err(|error| {
-        LpmError::Script(format!(
-            "write saved port state {}: {error}",
-            path.display()
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("write saved port state {}: {error}", path.display()),
         ))
     })
 }
@@ -6429,6 +6429,19 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
 
         assert!(allocation.read_overrides(&project_dir).is_empty());
         assert_eq!(allocation.read_overrides(&other_project_dir)["api"], 5000);
+    }
+
+    #[test]
+    fn clear_port_overrides_reports_unparseable_saved_state_as_a_ports_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("ports.toml");
+        std::fs::write(&path, "[unterminated").unwrap();
+
+        let error = clear_port_overrides_from(&path, tmp.path()).unwrap_err();
+
+        assert_eq!(error.error_code(), "ports");
+        assert!(error.to_string().contains("parse saved port state"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[unterminated");
     }
 
     #[test]

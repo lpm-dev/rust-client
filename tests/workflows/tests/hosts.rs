@@ -89,9 +89,10 @@ fn hosts_clean_rejects_malformed_blocks_without_editing_the_file() {
             .env("LPM_HOSTS_FILE", &hosts_path)
             .output()
             .unwrap();
-        assert!(!output.status.success());
+        assert_eq!(output.status.code(), Some(1));
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["success"], false);
+        assert_eq!(value["error_code"], "hosts");
         assert_eq!(std::fs::read_to_string(&hosts_path).unwrap(), block);
         assert!(!project.home().join(".lpm/hosts.bak").exists());
     }
@@ -116,7 +117,23 @@ fn hosts_clean_rejects_linked_backup_without_editing_either_target() {
     assert!(!output.status.success());
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["success"], false);
+    assert_eq!(value["error_code"], "hosts");
     assert!(value["error"].as_str().unwrap().contains("regular file"));
     assert_eq!(std::fs::read_to_string(&hosts_path).unwrap(), block);
     assert!(!target.exists());
+}
+
+#[test]
+fn hosts_unknown_action_is_rejected_by_the_parser() {
+    let project = TempProject::empty(r#"{"name":"hosts-test","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "hosts", "purge"])
+        .output()
+        .expect("run lpm hosts purge");
+
+    assert_eq!(output.status.code(), Some(2));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error_code"], "usage");
+    assert_eq!(value["kind"], "invalid_value");
 }

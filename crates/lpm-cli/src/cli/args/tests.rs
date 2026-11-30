@@ -243,6 +243,49 @@ fn setup_ci_rejects_an_unknown_target_bad_env_name_and_bad_registry_while_parsin
 }
 
 #[test]
+fn hosts_and_internal_hosts_file_reject_bad_values_while_parsing() {
+    for (argv, kind) in [
+        (
+            &["lpm", "hosts", "purge"][..],
+            clap::error::ErrorKind::InvalidValue,
+        ),
+        (
+            &["lpm", "internal-hosts-file", "rewrite"],
+            clap::error::ErrorKind::InvalidValue,
+        ),
+        (
+            &[
+                "lpm",
+                "internal-hosts-file",
+                "upsert",
+                "--block-id",
+                "a b",
+                "--host",
+                "app.test",
+            ],
+            clap::error::ErrorKind::ValueValidation,
+        ),
+        (
+            &[
+                "lpm",
+                "internal-hosts-file",
+                "upsert",
+                "--block-id",
+                "block",
+                "--host",
+                "bad/host.test",
+            ],
+            clap::error::ErrorKind::ValueValidation,
+        ),
+    ] {
+        let error = Cli::try_parse_from(argv)
+            .err()
+            .unwrap_or_else(|| panic!("`{}` must not parse", argv.join(" ")));
+        assert_eq!(error.kind(), kind, "{}", argv.join(" "));
+    }
+}
+
+#[test]
 fn use_pin_and_remove_require_a_spec() {
     for flag in ["--pin", "--remove"] {
         let error = Cli::try_parse_from(["lpm", "use", flag])

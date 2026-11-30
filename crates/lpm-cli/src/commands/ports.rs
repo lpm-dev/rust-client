@@ -1,5 +1,5 @@
 use crate::install_ui;
-use lpm_common::LpmError;
+use lpm_common::{LpmError, UsageKind};
 use lpm_runner::lpm_json;
 use lpm_runner::ports::{self, ListeningPort, ProcessIdentity};
 use std::borrow::Cow;
@@ -57,20 +57,32 @@ fn parse_command(
     all: bool,
     pid: Option<u32>,
 ) -> Result<PortsCommand, LpmError> {
+    // The parser rejects `--all` with a target or `--pid`, and `--pid` with
+    // a target; the action is a free positional it can't tell apart.
+    debug_assert!(
+        !all || (target.is_none() && pid.is_none()),
+        "the parser rejects `--all` with a target or `--pid`"
+    );
+    debug_assert!(
+        pid.is_none() || target.is_none(),
+        "the parser rejects `--pid` with a target"
+    );
     if all {
-        if action != "list" || target.is_some() || pid.is_some() {
-            return Err(LpmError::Script(
-                "`--all` cannot be combined with another ports action".into(),
-            ));
+        if action != "list" {
+            return Err(LpmError::Usage {
+                kind: UsageKind::ArgumentConflict,
+                message: "`--all` cannot be combined with another ports action".into(),
+            });
         }
         return Ok(PortsCommand::List { all: true });
     }
 
     if let Some(pid) = pid {
-        if action != "kill" || target.is_some() {
-            return Err(LpmError::Script(
-                "`--pid` is only valid as `lpm ports kill --pid <pid>`".into(),
-            ));
+        if action != "kill" {
+            return Err(LpmError::Usage {
+                kind: UsageKind::ArgumentConflict,
+                message: "`--pid` is only valid as `lpm ports kill --pid <pid>`".into(),
+            });
         }
         return Ok(PortsCommand::Kill(KillTarget::Pid(pid)));
     }
@@ -78,48 +90,55 @@ fn parse_command(
     match action {
         "list" | "" => {
             if target.is_some() {
-                return Err(LpmError::Script(
-                    "`lpm ports list` does not accept a port argument".into(),
-                ));
+                return Err(LpmError::Usage {
+                    kind: UsageKind::TooManyValues,
+                    message: "`lpm ports list` does not accept a port argument".into(),
+                });
             }
             Ok(PortsCommand::List { all: false })
         }
         "all" => {
             if target.is_some() {
-                return Err(LpmError::Script(
-                    "`lpm ports all` does not accept a port argument".into(),
-                ));
+                return Err(LpmError::Usage {
+                    kind: UsageKind::TooManyValues,
+                    message: "`lpm ports all` does not accept a port argument".into(),
+                });
             }
             Ok(PortsCommand::List { all: true })
         }
         "inspect" => {
-            let raw = target.ok_or_else(|| {
-                LpmError::Script("missing port number. Usage: lpm ports inspect <port>".into())
+            let raw = target.ok_or_else(|| LpmError::Usage {
+                kind: UsageKind::MissingRequiredArgument,
+                message: "missing port number. Usage: lpm ports inspect <port>".into(),
             })?;
             Ok(PortsCommand::Inspect(parse_port(raw)?))
         }
         "kill" => {
-            let raw = target.ok_or_else(|| {
-                LpmError::Script(
+            let raw = target.ok_or_else(|| LpmError::Usage {
+                kind: UsageKind::MissingRequiredArgument,
+                message:
                     "missing target. Usage: lpm ports kill <port|start-end> or lpm ports kill --pid <pid>"
                         .into(),
-                )
             })?;
             Ok(PortsCommand::Kill(parse_kill_target(raw)?))
         }
         "reset" => {
             if target.is_some() {
-                return Err(LpmError::Script(
-                    "`lpm ports reset` does not accept a port argument".into(),
-                ));
+                return Err(LpmError::Usage {
+                    kind: UsageKind::TooManyValues,
+                    message: "`lpm ports reset` does not accept a port argument".into(),
+                });
             }
             Ok(PortsCommand::Reset)
         }
         maybe_port => {
             if target.is_some() {
-                return Err(LpmError::Script(format!(
-                    "unknown ports action '{maybe_port}'. Available: list, all, inspect, kill, reset"
-                )));
+                return Err(LpmError::Usage {
+                    kind: UsageKind::InvalidValue,
+                    message: format!(
+                        "unknown ports action '{maybe_port}'. Available: list, all, inspect, kill, reset"
+                    ),
+                });
             }
             Ok(PortsCommand::Inspect(parse_port(maybe_port)?))
         }
@@ -127,8 +146,10 @@ fn parse_command(
 }
 
 fn parse_port(raw: &str) -> Result<u16, LpmError> {
-    raw.parse::<u16>()
-        .map_err(|_| LpmError::Script(format!("invalid port '{raw}'")))
+    raw.parse::<u16>().map_err(|_| LpmError::Usage {
+        kind: UsageKind::ValueValidation,
+        message: format!("invalid port '{raw}'"),
+    })
 }
 
 fn parse_kill_target(raw: &str) -> Result<KillTarget, LpmError> {
@@ -147,17 +168,19 @@ fn parse_port_range(raw: &str) -> Result<Option<(u16, u16)>, LpmError> {
         return Ok(None);
     };
     if start.is_empty() || end.is_empty() || end.contains('-') {
-        return Err(LpmError::Script(format!(
-            "invalid port range '{raw}'. Use start-end, for example 3000-3010"
-        )));
+        return Err(LpmError::Usage {
+            kind: UsageKind::ValueValidation,
+            message: format!("invalid port range '{raw}'. Use start-end, for example 3000-3010"),
+        });
     }
 
     let start = parse_port(start)?;
     let end = parse_port(end)?;
     if start > end {
-        return Err(LpmError::Script(format!(
-            "invalid port range '{raw}': start must be <= end"
-        )));
+        return Err(LpmError::Usage {
+            kind: UsageKind::ValueValidation,
+            message: format!("invalid port range '{raw}': start must be <= end"),
+        });
     }
     Ok(Some((start, end)))
 }
@@ -169,7 +192,7 @@ fn run_list(project_dir: &Path, json_output: bool, all: bool) -> Result<(), LpmE
         return Ok(());
     }
 
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Ports)?;
     let services = config
         .as_ref()
         .map(|c| &c.services)
@@ -552,7 +575,7 @@ fn run_kill_port(port: u16, json_output: bool) -> Result<(), LpmError> {
         }
         ports::PortStatus::InUse { pid, process_name } => {
             let owner = owner_display(pid, process_name.as_deref());
-            ports::kill_port_owner(port).map_err(LpmError::Script)?;
+            ports::kill_port_owner(port).map_err(LpmError::Ports)?;
 
             if json_output {
                 println!(
@@ -579,7 +602,7 @@ fn run_kill_pid(pid: u32, json_output: bool) -> Result<(), LpmError> {
         .find(|row| row.pid == Some(pid))
         .and_then(|row| row.process.clone());
 
-    ports::kill_pid(pid).map_err(LpmError::Script)?;
+    ports::kill_pid(pid).map_err(LpmError::Ports)?;
 
     if json_output {
         println!(
@@ -627,7 +650,7 @@ fn run_kill_range(start: u16, end: u16, json_output: bool, yes: bool) -> Result<
                 candidate.ports.as_slice(),
             )
         }))
-        .map_err(LpmError::Script)?;
+        .map_err(LpmError::Ports)?;
     let mut killed = Vec::new();
     for (candidate, still_owned_ports) in candidates.into_iter().zip(still_owned) {
         if still_owned_ports.is_empty() {
@@ -699,7 +722,7 @@ fn kill_candidates_from_rows(
         .into_iter()
         .map(|(pid, (process, mut ports))| {
             let identity = process_identity(pid).ok_or_else(|| {
-                LpmError::Script(format!(
+                LpmError::Ports(format!(
                     "cannot verify the identity of PID {pid} before range-kill confirmation"
                 ))
             })?;
@@ -748,7 +771,7 @@ fn confirm_range_kill(
     .interact()
     .map_err(crate::prompt::prompt_err)?;
     if !confirmed {
-        return Err(LpmError::Script(
+        return Err(LpmError::ConfirmationDeclined(
             "aborted by user; no processes were killed".into(),
         ));
     }
