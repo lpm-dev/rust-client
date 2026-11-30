@@ -272,7 +272,7 @@ fn validate_provenance_bundle_media_type(bundle: &serde_json::Value) -> Result<&
         sigstore::SIGSTORE_BUNDLE_MEDIA_TYPE | SIGSTORE_BUNDLE_V03_MEDIA_TYPE
     ) {
         return Err(LpmError::ProvenanceSigning(format!(
-            "provenance bundle mediaType {media_type:?} is not supported (expected {:?} or {SIGSTORE_BUNDLE_V03_MEDIA_TYPE:?})",
+            "provenance bundle mediaType is not supported (expected {:?} or {SIGSTORE_BUNDLE_V03_MEDIA_TYPE:?})",
             sigstore::SIGSTORE_BUNDLE_MEDIA_TYPE
         )));
     }
@@ -291,7 +291,7 @@ fn provenance_statement_from_bundle(
         })?;
     if payload_type != IN_TOTO_PAYLOAD_TYPE {
         return Err(LpmError::ProvenanceSigning(format!(
-            "provenance bundle payloadType {payload_type:?} is not supported (expected {IN_TOTO_PAYLOAD_TYPE:?})"
+            "provenance bundle dsseEnvelope.payloadType is not supported (expected {IN_TOTO_PAYLOAD_TYPE:?})"
         )));
     }
     let payload = bundle
@@ -318,7 +318,7 @@ fn validate_slsa_provenance_statement(statement: &serde_json::Value) -> Result<(
         })?;
     if !matches!(statement_type, IN_TOTO_STATEMENT_V1 | IN_TOTO_STATEMENT_V01) {
         return Err(LpmError::ProvenanceSigning(format!(
-            "provenance statement _type {statement_type:?} is not supported (expected {IN_TOTO_STATEMENT_V1:?} or {IN_TOTO_STATEMENT_V01:?})"
+            "provenance statement _type is not supported (expected {IN_TOTO_STATEMENT_V1:?} or {IN_TOTO_STATEMENT_V01:?})"
         )));
     }
     let predicate_type = statement
@@ -329,7 +329,7 @@ fn validate_slsa_provenance_statement(statement: &serde_json::Value) -> Result<(
         })?;
     if !matches!(predicate_type, SLSA_PROVENANCE_V1 | SLSA_PROVENANCE_V02) {
         return Err(LpmError::ProvenanceSigning(format!(
-            "provenance statement predicateType {predicate_type:?} is not supported (expected {SLSA_PROVENANCE_V1:?} or {SLSA_PROVENANCE_V02:?})"
+            "provenance statement predicateType is not supported (expected {SLSA_PROVENANCE_V1:?} or {SLSA_PROVENANCE_V02:?})"
         )));
     }
     statement
@@ -373,7 +373,9 @@ fn validate_identity_matches_predicate(
         })?;
     if actual_repository != expected_repository {
         return Err(LpmError::ProvenanceSigning(format!(
-            "provenance statement workflow repository {actual_repository:?} does not match signing identity {expected_repository:?}"
+            "provenance statement workflow repository {:?} does not match signing identity {:?}",
+            lpm_http::redact_url_secrets(&actual_repository),
+            lpm_http::redact_url_secrets(&expected_repository),
         )));
     }
     if let Some(expected_path) = verified.snapshot.workflow_path.as_deref()
@@ -673,6 +675,80 @@ mod tests {
         let err = validate_identity_matches_predicate(&statement, &verified).unwrap_err();
 
         assert!(err.to_string().contains("does not match signing identity"));
+    }
+
+    const CREDENTIAL_URL: &str =
+        "https://bundle-user:bundle-secret@github.com/other/repo?token=bundle-query";
+
+    fn assert_without_credentials(error: &LpmError) {
+        let message = error.to_string();
+        for secret in ["bundle-user", "bundle-secret", "bundle-query"] {
+            assert!(!message.contains(secret), "{message}");
+        }
+    }
+
+    #[test]
+    fn unsupported_bundle_metadata_names_the_field_and_accepted_values_without_the_value() {
+        let statement = statement_with_subject("pkg:npm/pkg@1.0.0", "abc123");
+        let mut bundle = bundle_with_statement(&statement);
+        bundle["mediaType"] = serde_json::json!(CREDENTIAL_URL);
+        let media_type = validate_provenance_bundle_media_type(&bundle).unwrap_err();
+        let mut bundle = bundle_with_statement(&statement);
+        bundle["dsseEnvelope"]["payloadType"] = serde_json::json!(CREDENTIAL_URL);
+        let payload_type = provenance_statement_from_bundle(&bundle).unwrap_err();
+        let mut wrong_type = statement.clone();
+        wrong_type["_type"] = serde_json::json!(CREDENTIAL_URL);
+        let statement_type = validate_slsa_provenance_statement(&wrong_type).unwrap_err();
+        let mut wrong_predicate = statement;
+        wrong_predicate["predicateType"] = serde_json::json!(CREDENTIAL_URL);
+        let predicate_type = validate_slsa_provenance_statement(&wrong_predicate).unwrap_err();
+
+        for (error, field, accepted) in [
+            (media_type, "mediaType", SIGSTORE_BUNDLE_V03_MEDIA_TYPE),
+            (payload_type, "payloadType", IN_TOTO_PAYLOAD_TYPE),
+            (statement_type, "_type", IN_TOTO_STATEMENT_V1),
+            (predicate_type, "predicateType", SLSA_PROVENANCE_V1),
+        ] {
+            assert_without_credentials(&error);
+            let message = error.to_string();
+            assert!(
+                message.contains(field) && message.contains(accepted),
+                "{message}"
+            );
+            assert_eq!(error.error_code(), "provenance_signing");
+        }
+    }
+
+    #[test]
+    fn a_mismatched_workflow_repository_is_named_without_its_credentials() {
+        let mut statement = statement_with_subject("pkg:npm/pkg@1.0.0", "abc123");
+        statement["predicate"]["buildDefinition"]["externalParameters"]["workflow"]["repository"] =
+            serde_json::json!(CREDENTIAL_URL);
+        let verified = crate::sigstore_verify::VerifiedProvenance {
+            snapshot: lpm_workspace::ProvenanceSnapshot {
+                present: true,
+                publisher: Some("github:owner/repo".into()),
+                workflow_path: Some(".github/workflows/publish.yml".into()),
+                workflow_ref: Some("refs/heads/main".into()),
+                attestation_cert_sha256: Some("sha256-test".into()),
+            },
+            build: Default::default(),
+            statement: statement.clone(),
+            signed_at: std::time::SystemTime::UNIX_EPOCH,
+            leaf_cert_sha256: "sha256-test".into(),
+            log_id: "log".into(),
+            log_index: 1,
+        };
+
+        let error = validate_identity_matches_predicate(&statement, &verified).unwrap_err();
+
+        assert_without_credentials(&error);
+        let message = error.to_string();
+        assert!(
+            message.contains("https://github.com/other/repo")
+                && message.contains("does not match signing identity"),
+            "{message}"
+        );
     }
 
     #[test]
