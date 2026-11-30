@@ -793,6 +793,65 @@ async fn swift_registry_reports_a_token_file_it_could_not_remove_after_a_failed_
     assert!(std::path::Path::new(token_file).exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn swift_registry_reports_a_rejected_login_and_the_token_file_it_could_not_remove() {
+    let mock = MockRegistry::start().await;
+    let registry_url = mock.url().replacen("http://", "https://", 1);
+    let project = TempProject::empty(r#"{"name":"swift-auth","version":"1.0.0"}"#);
+    let temporary = project.path().join("swift-tmp");
+    std::fs::create_dir_all(&temporary).unwrap();
+    if removes_files_from_read_only_directories(&temporary) {
+        return;
+    }
+    let login_args_path = project.path().join("swift-login-args.json");
+    let mut command = lpm(&project);
+    configure_fake_swift(&mut command, &project, &[], 0);
+    configure_fake_swift_login_capture(&mut command, &login_args_path);
+    command
+        .env("TMPDIR", &temporary)
+        .env("LPM_TEST_SWIFT_LOGIN_LOCKS_TOKEN_DIRECTORY", "1")
+        .env("LPM_TEST_SWIFT_LOGIN_EXIT_CODE", "1");
+
+    let output = {
+        let _writable_again = WritableAgain(&temporary);
+        command
+            .args([
+                "--json",
+                "--registry",
+                &registry_url,
+                "--token",
+                "rejected-swift-token",
+                "swift-registry",
+            ])
+            .output()
+            .expect("run swift-registry with a rejected login and a token file it can't remove")
+    };
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        combined_output(&output)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "swift", "{envelope}");
+    let error = envelope["error"].as_str().unwrap_or_default();
+    let login_args: Vec<String> =
+        serde_json::from_slice(&std::fs::read(&login_args_path).unwrap()).unwrap();
+    let token_file = &login_args[2];
+    assert!(
+        error.contains("swift package-registry login failed with status"),
+        "the rejected login must stay the reported error: {envelope}"
+    );
+    assert!(
+        error.contains("temporary SwiftPM token file") && error.contains(token_file.as_str()),
+        "the token file left behind must be named: {envelope}"
+    );
+    assert!(!error.contains("rejected-swift-token"), "{envelope}");
+    assert!(std::path::Path::new(token_file).exists());
+}
+
 #[test]
 fn swift_registry_url_with_a_query_is_usage_when_typed_and_config_from_the_environment() {
     let project = TempProject::empty(r#"{"name":"swift-url","version":"1.0.0"}"#);

@@ -429,12 +429,48 @@ fn invalidate_cached_auth_within(
     Ok(())
 }
 
+/// How a native `swift package-registry login` ended, and whether the
+/// temporary file that handed it the token was removed after.
+#[derive(Debug)]
+struct SwiftLogin {
+    status: std::process::ExitStatus,
+    /// Why the token file couldn't be removed, when it couldn't.
+    token_file_left: Option<String>,
+}
+
+impl SwiftLogin {
+    /// A credential-storage error naming the token file, if it was left.
+    fn token_file_removed(&self) -> Result<(), LpmError> {
+        match &self.token_file_left {
+            None => Ok(()),
+            Some(cleanup) => Err(LpmError::CredentialStorage(format!(
+                "failed to remove the temporary SwiftPM token file: {cleanup}"
+            ))),
+        }
+    }
+
+    /// `error`, the failure this login is part of, noting the token file
+    /// if it was left.
+    fn reported_with(&self, error: LpmError) -> LpmError {
+        let Some(cleanup) = &self.token_file_left else {
+            return error;
+        };
+        let (error, unreported) = error.with_note(format!(
+            "removing the temporary SwiftPM token file also failed: {cleanup}"
+        ));
+        if let Some(note) = unreported {
+            crate::output::warn(&note);
+        }
+        error
+    }
+}
+
 async fn run_swift_login(
     swift_registry_url: &str,
     token: &str,
     package_dir: Option<&Path>,
     output: SwiftLoginOutput,
-) -> Result<std::process::ExitStatus, LpmError> {
+) -> Result<SwiftLogin, LpmError> {
     use std::io::Write;
 
     let mut token_file = tempfile::Builder::new()
@@ -586,12 +622,11 @@ async fn run_swift_login(
                 Err(error)
             }
             (Err(error), Ok(())) => Err(error),
-            (Ok(_), Err(error)) => Err(LpmError::CredentialStorage(format!(
-                "failed to remove the temporary SwiftPM token file: {error}"
-            ))),
-            (Ok(_), Ok(())) => {
-                status.ok_or_else(|| LpmError::Internal("Swift login did not run".into()))
-            }
+            (Ok(_), cleanup) => Ok(SwiftLogin {
+                status: status
+                    .ok_or_else(|| LpmError::Internal("Swift login did not run".into()))?,
+                token_file_left: cleanup.err().map(|error| error.to_string()),
+            }),
         }
     })
     .await
@@ -663,34 +698,43 @@ async fn configure_swift_authentication_with_cache(
     } else {
         output
     };
-    let first_status =
-        run_swift_login(swift_registry_url, &token, package_dir, first_output).await?;
-    if first_status.success() {
+    let first = run_swift_login(swift_registry_url, &token, package_dir, first_output).await?;
+    if first.status.success() {
+        first.token_file_removed()?;
         return Ok(SwiftAuthenticationOutcome::Configured(
             secrecy::SecretString::from(token),
         ));
     }
 
     if can_refresh {
-        session.refresh_now().await?;
-        let refreshed = session
-            .bearer_string_for(lpm_auth::AuthRequirement::TokenRequired)
-            .await?;
-        let retry_status =
-            run_swift_login(swift_registry_url, &refreshed, package_dir, output).await?;
-        if retry_status.success() {
+        let refreshed = async {
+            session.refresh_now().await?;
+            session
+                .bearer_string_for(lpm_auth::AuthRequirement::TokenRequired)
+                .await
+        }
+        .await
+        .map_err(|error| first.reported_with(error))?;
+        let retry = run_swift_login(swift_registry_url, &refreshed, package_dir, output)
+            .await
+            .map_err(|error| first.reported_with(error))?;
+        if retry.status.success() {
+            first.token_file_removed()?;
+            retry.token_file_removed()?;
             return Ok(SwiftAuthenticationOutcome::Configured(
                 secrecy::SecretString::from(refreshed),
             ));
         }
-        return Err(LpmError::Swift(format!(
-            "swift package-registry login failed with status {retry_status} after refreshing the LPM session"
-        )));
+        return Err(retry.reported_with(first.reported_with(LpmError::Swift(format!(
+            "swift package-registry login failed with status {} after refreshing the LPM session",
+            retry.status
+        )))));
     }
 
-    Err(LpmError::Swift(format!(
-        "swift package-registry login failed with status {first_status}"
-    )))
+    Err(first.reported_with(LpmError::Swift(format!(
+        "swift package-registry login failed with status {}",
+        first.status
+    ))))
 }
 
 /// Whether `configure_signing_trust` changed the configuration.
@@ -1922,6 +1966,7 @@ printf '%s' '{"version":1,"registries":{},"authentication":{"::1:8443":{"type":"
             )
             .await
             .unwrap()
+            .status
             .success()
         );
         configure_signing_trust("::1", &SignerTrust::Unpinned, true).unwrap();
@@ -1953,6 +1998,7 @@ printf '%s' '{"version":1,"registries":{},"authentication":{"::1:8443":{"type":"
             )
             .await
             .unwrap()
+            .status
             .success()
         );
         assert!(!configuration::global_path().unwrap().exists());
@@ -1978,6 +2024,7 @@ printf '%s' '{"version":1,"registries":{},"authentication":{"::1:8443":{"type":"
             )
             .await
             .unwrap()
+            .status
             .success()
         );
         let config =
@@ -2022,6 +2069,7 @@ printf '%s' '{"version":1,"registries":{},"authentication":{"lpm.dev":{"type":"t
             )
             .await
             .unwrap()
+            .status
             .success()
         );
         let config: serde_json::Value =
