@@ -1216,22 +1216,26 @@ fn recursive_install_rejects_standalone_project() {
 }"#,
     );
     let output = lpm(&project)
-        .arg("install")
-        .arg("--recursive")
+        .args(["--json", "install", "--recursive"])
         .args(INSTALL_FLAGS)
         .output()
         .expect("run recursive install outside a workspace");
 
-    assert!(
-        !output.status.success(),
+    assert_eq!(
+        output.status.code(),
+        Some(1),
         "standalone recursive install should fail\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON error envelope");
+    assert_eq!(envelope["error_code"], "workspace", "{envelope}");
     assert!(
-        stderr.contains("requires a workspace"),
-        "error should explain the workspace requirement: {stderr}",
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("requires a workspace")),
+        "error should explain the workspace requirement: {envelope}",
     );
 }
 
