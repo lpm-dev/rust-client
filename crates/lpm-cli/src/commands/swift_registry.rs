@@ -3312,7 +3312,6 @@ printf '%s' '{"version":1,"registries":{},"authentication":{"lpm.dev":{"type":"t
         fs::create_dir_all(&bin_dir).unwrap();
         let config_path =
             write_global_signing_trust(home.path(), &pinned_signing_trust(home.path()));
-        signing::install_roots(&lpm_dev_trust(), false).unwrap();
 
         // Fake `swift` mutates global registries.json during `configure_project_scope`
         // (`swift --version`), removing the signing trust override mid-flight.
@@ -3337,6 +3336,7 @@ printf '%s' '{"version":1,"registries":{},"authentication":{"lpm.dev":{"type":"t
             ("XDG_CONFIG_HOME", None),
             ("PATH", Some(combined)),
         ]);
+        signing::install_roots(&lpm_dev_trust(), false).unwrap();
 
         // No project scope exists yet, so `configure_project_scope` invokes `swift --version`,
         // which strips signing trust from global `registries.json`.
