@@ -685,6 +685,14 @@ fn parse_binary_lockfile(
 }
 
 fn run_bun_converter(path: &Path, timeout: Duration) -> Result<String, LpmError> {
+    run_bun_converter_with(path, timeout, signal_bun_converter)
+}
+
+fn run_bun_converter_with(
+    path: &Path,
+    timeout: Duration,
+    mut stop: impl FnMut(&mut std::process::Child) -> std::io::Result<()>,
+) -> Result<String, LpmError> {
     let mut command = std::process::Command::new("bun");
     command
         .arg(path)
@@ -751,8 +759,16 @@ fn run_bun_converter(path: &Path, timeout: Duration) -> Result<String, LpmError>
                 stderr_result = Some(result);
             }
         }
-        if stream_error.is_some() {
-            break terminate_bun_converter(&mut child)?;
+        if let Some((is_stdout, error)) = &stream_error {
+            match terminate_bun_converter_with(&mut child, &mut stop) {
+                Ok(status) => break status,
+                Err(stop_error) => {
+                    return Err(with_cleanup_failure(
+                        stream_limit_message(*is_stdout, error),
+                        Err(stop_error),
+                    ));
+                }
+            }
         }
         // Keep the child unreaped while descendants may hold its pipes, so its
         // process-group identifier cannot be reused before timeout cleanup.
@@ -763,27 +779,18 @@ fn run_bun_converter(path: &Path, timeout: Duration) -> Result<String, LpmError>
             break status;
         }
         if started.elapsed() >= timeout {
-            terminate_bun_converter(&mut child)?;
-            stdout_reader
-                .join()
-                .map_err(|_| LpmError::Internal("Bun converter stdout reader panicked".into()))?;
-            stderr_reader
-                .join()
-                .map_err(|_| LpmError::Internal("Bun converter stderr reader panicked".into()))?;
-            return Err(LpmError::Migrate(format!(
+            let timed_out = format!(
                 "Bun lockfile conversion timed out after {} seconds",
                 timeout.as_secs_f64()
-            )));
+            );
+            let cleanup = terminate_bun_converter_with(&mut child, &mut stop)
+                .and_then(|_| join_bun_converter_readers(stdout_reader, stderr_reader));
+            return Err(with_cleanup_failure(timed_out, cleanup));
         }
         std::thread::sleep(Duration::from_millis(10));
     };
 
-    stdout_reader
-        .join()
-        .map_err(|_| LpmError::Internal("Bun converter stdout reader panicked".into()))?;
-    stderr_reader
-        .join()
-        .map_err(|_| LpmError::Internal("Bun converter stderr reader panicked".into()))?;
+    let joined = join_bun_converter_readers(stdout_reader, stderr_reader);
     while let Ok((is_stdout, result)) = receiver.try_recv() {
         if let Err(error) = &result {
             stream_error = Some((
@@ -798,16 +805,12 @@ fn run_bun_converter(path: &Path, timeout: Duration) -> Result<String, LpmError>
         }
     }
     if let Some((is_stdout, error)) = stream_error {
-        let stream = if is_stdout { "stdout" } else { "stderr" };
-        let limit = if is_stdout {
-            crate::FOREIGN_LOCKFILE_SIZE_CAP_BYTES
-        } else {
-            BUN_CONVERSION_STDERR_LIMIT_BYTES
-        };
-        return Err(LpmError::Migrate(format!(
-            "Bun converter {stream} exceeds the {limit}-byte limit: {error}"
-        )));
+        return Err(with_cleanup_failure(
+            stream_limit_message(is_stdout, &error),
+            joined,
+        ));
     }
+    joined?;
     let stdout = stdout_result
         .ok_or_else(|| LpmError::Internal("Bun converter produced no stdout result".into()))?
         .map_err(|error| {
@@ -834,26 +837,58 @@ fn run_bun_converter(path: &Path, timeout: Duration) -> Result<String, LpmError>
         .map_err(|error| LpmError::Migrate(format!("Bun converter output is not UTF-8: {error}")))
 }
 
+fn stream_limit_message(is_stdout: bool, error: &std::io::Error) -> String {
+    let stream = if is_stdout { "stdout" } else { "stderr" };
+    let limit = if is_stdout {
+        crate::FOREIGN_LOCKFILE_SIZE_CAP_BYTES
+    } else {
+        BUN_CONVERSION_STDERR_LIMIT_BYTES
+    };
+    format!("Bun converter {stream} exceeds the {limit}-byte limit: {error}")
+}
+
+/// The converter's own failure, with any failure to stop or join it after
+/// that appended.
+fn with_cleanup_failure(failure: String, cleanup: Result<(), LpmError>) -> LpmError {
+    match cleanup {
+        Ok(()) => LpmError::Migrate(failure),
+        Err(cleanup) => LpmError::Migrate(format!("{failure}; {cleanup}")),
+    }
+}
+
+fn join_bun_converter_readers(
+    stdout_reader: std::thread::JoinHandle<()>,
+    stderr_reader: std::thread::JoinHandle<()>,
+) -> Result<(), LpmError> {
+    let stdout = stdout_reader.join();
+    let stderr = stderr_reader.join();
+    stdout.map_err(|_| LpmError::Internal("Bun converter stdout reader panicked".into()))?;
+    stderr.map_err(|_| LpmError::Internal("Bun converter stderr reader panicked".into()))
+}
+
+#[cfg(all(test, unix))]
 fn terminate_bun_converter(
     child: &mut std::process::Child,
 ) -> Result<std::process::ExitStatus, LpmError> {
-    terminate_bun_converter_with(child, |child| {
-        #[cfg(unix)]
-        {
-            let process_group = i32::try_from(child.id()).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Bun converter process identifier exceeds i32",
-                )
-            })?;
-            if unsafe { libc::kill(-process_group, libc::SIGKILL) } != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
+    terminate_bun_converter_with(child, signal_bun_converter)
+}
+
+fn signal_bun_converter(child: &mut std::process::Child) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let process_group = i32::try_from(child.id()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Bun converter process identifier exceeds i32",
+            )
+        })?;
+        if unsafe { libc::kill(-process_group, libc::SIGKILL) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        #[cfg(not(unix))]
-        child.kill()
-    })
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    child.kill()
 }
 
 fn terminate_bun_converter_with(
@@ -1368,6 +1403,59 @@ mod tests {
 
             assert!(error.to_string().contains("timed out after 0.5 seconds"));
         });
+    }
+
+    #[cfg(unix)]
+    fn stop_then_report_failure(child: &mut std::process::Child) -> std::io::Result<()> {
+        signal_bun_converter(child)?;
+        Err(std::io::Error::other("injected stop failure"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_converter_that_cannot_be_stopped_reports_the_timeout_and_the_stop_failure() {
+        with_fake_bun("#!/bin/sh\nsleep 5\n", || {
+            let input = tempfile::NamedTempFile::new().expect("converter input");
+
+            let error = run_bun_converter_with(
+                input.path(),
+                Duration::from_millis(200),
+                stop_then_report_failure,
+            )
+            .unwrap_err();
+
+            assert!(
+                matches!(&error, LpmError::Migrate(message)
+                    if message == "Bun lockfile conversion timed out after 0.2 seconds; IO error: failed to stop Bun lockfile converter: injected stop failure"),
+                "{error:?}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_converter_over_its_output_cap_that_cannot_be_stopped_reports_the_cap_and_the_stop_failure()
+    {
+        with_fake_bun(
+            "#!/bin/sh\ndd if=/dev/zero bs=1024 count=65 1>&2\nsleep 5\n",
+            || {
+                let input = tempfile::NamedTempFile::new().expect("converter input");
+
+                let error = run_bun_converter_with(
+                    input.path(),
+                    Duration::from_secs(4),
+                    stop_then_report_failure,
+                )
+                .unwrap_err();
+
+                assert!(
+                    matches!(&error, LpmError::Migrate(message)
+                        if message.starts_with("Bun converter stderr exceeds the 65536-byte limit: ")
+                            && message.ends_with("; IO error: failed to stop Bun lockfile converter: injected stop failure")),
+                    "{error:?}"
+                );
+            },
+        );
     }
 
     #[cfg(unix)]
