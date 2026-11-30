@@ -1205,14 +1205,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                     catalog.is_none(),
                     "the parser requires package specs with `--catalog`"
                 );
-                if workspace_root
-                    || (!recursive_install
-                        && (!filter.is_empty()
-                            || !filter_prod.is_empty()
-                            || !changed_files_ignore_pattern.is_empty()
-                            || !test_pattern.is_empty()
-                            || fail_if_no_match))
-                {
+                let selects_members = !filter.is_empty()
+                    || !filter_prod.is_empty()
+                    || !changed_files_ignore_pattern.is_empty()
+                    || !test_pattern.is_empty()
+                    || fail_if_no_match;
+                if workspace_root || (no_recursive && selects_members) {
                     Err(lpm_common::LpmError::Usage {
                         kind: lpm_common::UsageKind::MissingRequiredArgument,
                         message: "`--filter`, `--filter-prod`, `--changed-files-ignore-pattern`, \
@@ -1221,6 +1219,15 @@ async fn async_main(cli: Cli) -> Result<()> {
                                   packages."
                             .into(),
                     })
+                } else if !recursive_install && selects_members {
+                    // Whether a refresh is recursive depends on the project:
+                    // only one that declares workspaces refreshes them all.
+                    Err(lpm_common::LpmError::Workspace(
+                        "`--filter`, `--filter-prod`, `--changed-files-ignore-pattern`, \
+                         `--test-pattern`, and `--fail-if-no-match` require `--recursive` \
+                         when refreshing from a package.json that declares no workspaces."
+                            .into(),
+                    ))
                 } else {
                     let eff_no_sec =
                         no_security_summary || cfg.get_bool("noSecuritySummary").unwrap_or(false);
