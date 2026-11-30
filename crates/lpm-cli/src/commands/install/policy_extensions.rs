@@ -1032,7 +1032,10 @@ fn stderr_preview(stderr: &LimitedOutput) -> String {
         return String::new();
     }
     let lossy = String::from_utf8_lossy(&stderr.bytes);
-    let mut preview = bounded_sanitized(&lossy, 512);
+    // Redacted before the preview is cut, so the cut can't split a URL's
+    // userinfo or query from the part that marks it as one.
+    let sanitized = lpm_common::sanitize_terminal_inline(&lossy);
+    let mut preview = bounded(lpm_http::redact_urls_in_text(&sanitized).into_owned(), 512);
     if stderr.truncated {
         preview.push_str("...");
     }
@@ -1183,14 +1186,14 @@ fn print_policy_decisions(decisions: &[&PolicyExtensionDecision]) {
 }
 
 fn bounded_sanitized(value: &str, max_chars: usize) -> String {
-    let sanitized = lpm_common::sanitize_for_terminal(value);
-    if sanitized.chars().count() <= max_chars {
-        return sanitized;
+    bounded(lpm_common::sanitize_for_terminal(value), max_chars)
+}
+
+fn bounded(value: String, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value;
     }
-    let mut out: String = sanitized
-        .chars()
-        .take(max_chars.saturating_sub(3))
-        .collect();
+    let mut out: String = value.chars().take(max_chars.saturating_sub(3)).collect();
     out.push_str("...");
     out
 }

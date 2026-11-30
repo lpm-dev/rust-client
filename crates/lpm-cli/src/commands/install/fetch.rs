@@ -4797,7 +4797,10 @@ pub(super) async fn speculative_download_and_store(
 
     let cancellation = tokio_util::sync::CancellationToken::new();
     let cancellation_guard = cancellation.clone().drop_guard();
-    let (byte_stream, _) = cancellable_tarball_stream(response.bytes_stream(), cancellation);
+    let (byte_stream, _) = cancellable_tarball_stream(
+        futures::TryStreamExt::map_err(response.bytes_stream(), reqwest::Error::without_url),
+        cancellation,
+    );
     let async_reader = StreamReader::new(Box::pin(byte_stream));
     let download_elapsed_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let download_elapsed_for_reader = Arc::clone(&download_elapsed_ms);
@@ -5773,8 +5776,10 @@ async fn extract_v2_registry_response(
     let cancellation = tokio_util::sync::CancellationToken::new();
     let cancellation_guard = cancellation.clone().drop_guard();
     let cancel_decoder_input = cancellation.clone();
-    let (cancellable_stream, body_interrupted) =
-        cancellable_tarball_stream(response.bytes_stream(), cancellation);
+    let (cancellable_stream, body_interrupted) = cancellable_tarball_stream(
+        futures::TryStreamExt::map_err(response.bytes_stream(), reqwest::Error::without_url),
+        cancellation,
+    );
     let async_reader = StreamReader::new(Box::pin(cancellable_stream));
     let store_v2 = store_v2.clone();
     let expected_integrity = expected_integrity.map(str::to_owned);
@@ -6172,6 +6177,16 @@ pub(super) async fn fetch_and_store_streaming(
     Ok((computed_sri, timings, final_url, None))
 }
 
+/// A dropped connection while a tarball streamed in, which a new request can
+/// get past. The tarball URL stays out: it can carry a signed download's
+/// token.
+pub(super) fn tarball_stream_error(error: reqwest::Error) -> TarballBodyError {
+    TarballBodyError::Transport(LpmError::Network(format!(
+        "tarball stream failed: {}",
+        error.without_url()
+    )))
+}
+
 pub(super) async fn read_buffered_tarball_body(
     response: reqwest::Response,
     max_compressed_size: u64,
@@ -6198,11 +6213,7 @@ pub(super) async fn read_buffered_tarball_body(
     let mut body = Vec::with_capacity(initial_capacity);
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| {
-            TarballBodyError::Transport(LpmError::Network(format!(
-                "tarball stream failed: {error}"
-            )))
-        })?;
+        let chunk = chunk.map_err(tarball_stream_error)?;
         let new_len = body.len().checked_add(chunk.len()).ok_or_else(|| {
             LpmError::Archive("tarball compressed size overflowed platform limits".to_string())
         })?;

@@ -263,7 +263,8 @@ async fn spool_github_archive(
     let mut compressed_size = 0_u64;
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         TarballBodyError::Transport(LpmError::Network(format!(
-            "failed to read GitHub archive response: {error}"
+            "failed to read GitHub archive response: {}",
+            error.without_url()
         )))
     })? {
         compressed_size = compressed_size
@@ -349,7 +350,10 @@ async fn read_response_body_limited(
         .unwrap_or(0);
     let mut body = Vec::with_capacity(initial_capacity);
     while let Some(chunk) = response.chunk().await.map_err(|error| {
-        LpmError::Network(format!("failed to read {operation} response: {error}"))
+        LpmError::Network(format!(
+            "failed to read {operation} response: {}",
+            error.without_url()
+        ))
     })? {
         let next_size = body
             .len()

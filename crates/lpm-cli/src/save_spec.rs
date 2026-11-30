@@ -341,18 +341,30 @@ fn classify_version_token(token: &str) -> Result<UserSaveIntent, String> {
         Ok(_) => {
             return Err(format!(
                 "unsupported package source in package version token '{}'",
-                lpm_common::sanitize_terminal_inline(token),
+                lpm_common::sanitize_terminal_inline(&spec_without_url_secrets(token)),
             ));
         }
         Err(error) => {
             return Err(format!(
                 "invalid version token '{}': {}",
-                lpm_common::sanitize_terminal_inline(token),
-                lpm_common::sanitize_terminal_inline(&error.to_string()),
+                lpm_common::sanitize_terminal_inline(&spec_without_url_secrets(token)),
+                lpm_common::sanitize_terminal_inline(&lpm_http::redact_urls_in_text(
+                    &error.to_string()
+                )),
             ));
         }
     }
     Ok(UserSaveIntent::DistTag(token.to_string()))
+}
+
+/// A dependency spec as an error or warning may show it: a tarball or Git
+/// source loses its URL's userinfo, query and fragment, and any other spec
+/// loses those of every URL written in it.
+pub(crate) fn spec_without_url_secrets(spec: &str) -> std::borrow::Cow<'_, str> {
+    match Specifier::parse(spec) {
+        Ok(Specifier::Tarball { .. } | Specifier::Git { .. }) => lpm_http::redact_url_secrets(spec),
+        _ => lpm_http::redact_urls_in_text(spec),
+    }
 }
 
 /// Compute the spec to write into `package.json` for a single dependency.

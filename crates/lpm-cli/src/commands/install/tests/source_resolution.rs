@@ -1162,6 +1162,44 @@ fn classify_source_dep_refusal_leaves_out_url_credentials() {
 }
 
 #[test]
+fn classify_source_dep_parser_error_leaves_out_url_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let error = classify_source_dep(
+        dir.path(),
+        "github:https://lpm-test-user:lpm-test-secret@example.invalid/x?token=lpm-test-token",
+        "child",
+    )
+    .expect_err("a shorthand that is not user/repo must be refused");
+
+    let message = error.to_string();
+    assert_eq!(error.error_code(), "dependency_source", "{message}");
+    assert!(message.contains("https://example.invalid/x"), "{message}");
+    for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+        assert!(!message.contains(secret), "{message}");
+    }
+}
+
+#[test]
+fn classify_source_dep_tarball_refusal_leaves_out_a_query_holding_a_quote() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let error = classify_source_dep(
+        dir.path(),
+        "https://example.invalid/x.tgz?sig=a'lpm-test-token",
+        "child",
+    )
+    .expect_err("a nested tarball URL must be refused");
+
+    let message = error.to_string();
+    assert!(
+        message.contains("https://example.invalid/x.tgz"),
+        "{message}"
+    );
+    assert!(!message.contains("lpm-test-token"), "{message}");
+}
+
+#[test]
 fn archive_nested_source_refusal_leaves_out_url_credentials() {
     let package = tempfile::tempdir().unwrap();
     std::fs::write(

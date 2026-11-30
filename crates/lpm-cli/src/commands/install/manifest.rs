@@ -824,10 +824,13 @@ pub(super) fn resolve_catalog_policy_manifest_spec(
 }
 
 fn parse_manifest_spec(package: &str, spec: &str) -> Result<lpm_resolver::Specifier, LpmError> {
-    let normalized = lpm_resolver::normalize_jsr_dependency(package, spec)
-        .map_err(|error| LpmError::PackageJson(error.to_string()))?;
+    let invalid = |error: &dyn std::fmt::Display| {
+        LpmError::PackageJson(lpm_http::redact_urls_in_text(&error.to_string()).into_owned())
+    };
+    let normalized =
+        lpm_resolver::normalize_jsr_dependency(package, spec).map_err(|error| invalid(&error))?;
     lpm_resolver::Specifier::parse(normalized.as_deref().unwrap_or(spec))
-        .map_err(|error| LpmError::PackageJson(error.to_string()))
+        .map_err(|error| invalid(&error))
 }
 
 fn manifest_spec_has_source(package: &str, spec: &str) -> Result<bool, LpmError> {
@@ -850,7 +853,7 @@ fn catalog_save_targets_registry(
             "{} cannot replace a source dependency: {}@{}",
             forced_catalog_flag(catalog),
             lpm_common::sanitize_terminal_inline(package),
-            lpm_common::sanitize_terminal_inline(spec),
+            lpm_common::sanitize_terminal_inline(&crate::save_spec::spec_without_url_secrets(spec)),
         )));
     }
     // A range policy cannot replace a local, aliased, or remote source identity.

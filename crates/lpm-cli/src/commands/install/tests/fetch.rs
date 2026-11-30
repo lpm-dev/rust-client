@@ -2813,3 +2813,30 @@ async fn registry_fetch_fails_after_three_interrupted_bodies() {
         assert_eq!(served, 3, "{lane:?}: {error}");
     }
 }
+
+#[test]
+fn a_tarball_stream_failure_leaves_the_request_url_out() {
+    let url = reqwest::Url::parse(
+        "https://lpm-test-user:lpm-test-secret@example.invalid/x.tgz?token=lpm-test-token",
+    )
+    .unwrap();
+    let error = reqwest::Client::new()
+        .get("http://[::1")
+        .build()
+        .unwrap_err()
+        .with_url(url);
+
+    let failure = super::super::fetch::tarball_stream_error(error);
+
+    assert!(failure.is_retryable(), "{failure}");
+    let message = failure.to_string();
+    assert!(message.contains("tarball stream failed"), "{message}");
+    for leaked in [
+        "example.invalid",
+        "lpm-test-user",
+        "lpm-test-secret",
+        "lpm-test-token",
+    ] {
+        assert!(!message.contains(leaked), "{message}");
+    }
+}

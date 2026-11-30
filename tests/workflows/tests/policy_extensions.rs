@@ -165,6 +165,107 @@ fn json_install_policy_extension_tarball_url_refusal_leaves_out_the_url_credenti
     }
 }
 
+const CREDENTIAL_LOG_LINE: &str = "feed https://lpm-test-user:lpm-test-secret@example.invalid/feed?token=lpm-test-token unavailable";
+
+fn assert_no_child_stderr_credentials(output: &std::process::Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+        assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+        assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+    }
+}
+
+#[tokio::test]
+async fn json_install_policy_extension_failing_closed_leaves_child_stderr_credentials_out() {
+    let mock = MockRegistry::start().await;
+    mount_policy_package(&mock).await;
+    let project = TempProject::empty(&format!(
+        r#"{{
+  "name": "policy-extension-stderr-block",
+  "version": "1.0.0",
+  "dependencies": {{ "{POLICY_PACKAGE}": "{POLICY_VERSION}" }}
+}}"#
+    ));
+    write_policy_extension_config(
+        &project,
+        &policy_extension_command(&["--stderr", CREDENTIAL_LOG_LINE, "--exit", "3"]),
+        "enforce",
+        Some("block"),
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("failed to run install with a failing policy extension");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope = assertions::parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], "install_policy", "{envelope}");
+    let error = envelope["error"].as_str().unwrap();
+    assert!(error.contains("failed closed"), "{envelope}");
+    assert!(
+        error.contains("feed https://example.invalid/feed unavailable"),
+        "{envelope}"
+    );
+    assert_no_child_stderr_credentials(&output);
+}
+
+#[tokio::test]
+async fn install_policy_extension_warning_and_json_stats_leave_child_stderr_credentials_out() {
+    for json in [false, true] {
+        let mock = MockRegistry::start().await;
+        mount_policy_package(&mock).await;
+        let project = TempProject::empty(&format!(
+            r#"{{
+  "name": "policy-extension-stderr-warn",
+  "version": "1.0.0",
+  "dependencies": {{ "{POLICY_PACKAGE}": "{POLICY_VERSION}" }}
+}}"#
+        ));
+        write_policy_extension_config(
+            &project,
+            &policy_extension_command(&["--stderr", CREDENTIAL_LOG_LINE, "--exit", "3"]),
+            "enforce",
+            Some("warn"),
+        );
+
+        let mut command = lpm_with_registry(&project, &mock.url());
+        command.args(["install", "--no-security-summary", "--no-skills"]);
+        if json {
+            command.args(["--json", "--timing"]);
+        }
+        let output = command
+            .output()
+            .expect("failed to run install with a failing policy extension");
+
+        assert!(
+            output.status.success(),
+            "on-error = warn must let the install continue (json={json}):\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reported = if json {
+            let envelope = assertions::parse_json_output(&output.stdout);
+            envelope["timing"]["policy_extensions"]["extensions"][0]["error"]
+                .as_str()
+                .unwrap_or_else(|| panic!("the extension's failure is reported: {envelope}"))
+                .to_owned()
+        } else {
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        };
+        assert!(
+            reported.contains("feed https://example.invalid/feed unavailable"),
+            "json={json}: {reported}"
+        );
+        assert_no_child_stderr_credentials(&output);
+    }
+}
+
 #[tokio::test]
 async fn install_policy_extension_blocks_up_to_date_install_from_lockfile_candidates() {
     let mock = MockRegistry::start().await;

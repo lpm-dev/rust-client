@@ -8592,6 +8592,50 @@ fn json_install_refuses_a_nested_tarball_url_in_a_local_dependency_without_its_c
     }
 }
 
+#[test]
+fn json_install_refuses_an_invalid_direct_dependency_spec_without_its_credentials() {
+    for (spec, shown) in [
+        (
+            "ssh://git:lpm-test-token@example.invalid/repo.git",
+            "ssh://example.invalid/repo.git",
+        ),
+        (
+            "htps://lpm-test-user:lpm-test-secret@example.invalid/x",
+            "htps://example.invalid/x",
+        ),
+    ] {
+        let project = TempProject::empty(
+            &serde_json::json!({
+                "name": "invalid-spec-secret",
+                "version": "1.0.0",
+                "dependencies": {"widget": spec}
+            })
+            .to_string(),
+        );
+
+        let output = lpm(&project)
+            .args(["--json", "install", "--no-security-summary", "--no-skills"])
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+        let json = assertions::parse_json_output(&output.stdout);
+        assert_eq!(json["error_code"], "package_json", "{json}");
+        assert!(
+            json["error"].as_str().unwrap().contains(&format!(
+                "dep 'widget' in package.json has invalid spec '{shown}'"
+            )),
+            "{json}"
+        );
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+            assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn install_v2_links_same_name_version_edges_to_their_declared_sources() {
     let mock = MockRegistry::start().await;
