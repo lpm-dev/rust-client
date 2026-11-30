@@ -221,7 +221,7 @@ fn prepare_single_package_task_plan(
 ) -> Result<SinglePackageTaskPlan, LpmError> {
     reject_direct_hidden_scripts(scripts)?;
     // Read lpm.json for task dependencies
-    let lpm_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let lpm_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     prepare_single_package_task_plan_with_config(project_dir, scripts, lpm_config)
 }
 
@@ -271,12 +271,12 @@ fn prepare_single_package_task_plan_with_loaded(
     // test.dependsOn includes "check".
     let lpm_runner::task_graph::TaskSchedule { levels, sequential } =
         lpm_runner::task_graph::task_schedule(&all_scripts, tasks, scripts)
-            .map_err(LpmError::Script)?;
+            .map_err(LpmError::Task)?;
     for name in levels.iter().flatten() {
         if let Some(task) = tasks.get(name)
             && let Some(dependency) = task.depends_on.iter().find(|dep| dep.starts_with('^'))
         {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Task(format!(
                 "task '{name}' requires workspace dependency '{dependency}'; use --filter or --all to select workspace tasks"
             )));
         }
@@ -404,8 +404,9 @@ pub fn try_run_external_shortcut_sync(
         let pkg_json_path = project_dir.join("package.json");
         if pkg_json_path.exists() {
             Some(
-                lpm_workspace::read_package_json(&pkg_json_path)
-                    .map_err(|e| LpmError::Script(format!("failed to read package.json: {e}")))?,
+                lpm_workspace::read_package_json(&pkg_json_path).map_err(|e| {
+                    LpmError::PackageJson(format!("failed to read package.json: {e}"))
+                })?,
             )
         } else {
             None
@@ -414,7 +415,7 @@ pub fn try_run_external_shortcut_sync(
     let in_pkg_scripts = package
         .as_ref()
         .is_some_and(|pkg| pkg.scripts.contains_key(command_name));
-    let lpm_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let lpm_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     let in_lpm_tasks = lpm_config
         .as_ref()
         .and_then(|config| config.tasks.get(command_name))
@@ -537,7 +538,9 @@ fn script_or_task_exists(project_dir: &Path, name: &str) -> Result<bool, LpmErro
         if pkg_json_path.exists() {
             Some(
                 lpm_workspace::read_package_json(&pkg_json_path)
-                    .map_err(|e| LpmError::Script(format!("failed to read package.json: {e}")))?
+                    .map_err(|e| {
+                        LpmError::PackageJson(format!("failed to read package.json: {e}"))
+                    })?
                     .scripts,
             )
         } else {
@@ -551,8 +554,7 @@ fn script_or_task_exists(project_dir: &Path, name: &str) -> Result<bool, LpmErro
         return Ok(true);
     }
 
-    let Some(config) =
-        lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?
+    let Some(config) = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?
     else {
         return Ok(false);
     };
@@ -564,8 +566,8 @@ fn script_or_task_exists(project_dir: &Path, name: &str) -> Result<bool, LpmErro
 }
 
 fn missing_external_shortcut_error(command_name: &str) -> LpmError {
-    LpmError::Script(format!(
-        "command '{command_name}' was not found as a package.json script, lpm.json task, or project-local binary in node_modules/.bin"
+    LpmError::NotFound(format!(
+        "command '{command_name}' was not found as a package.json script, lpm.json task, or project-local binary in node_modules/.bin. Run `lpm run` to list scripts, or `lpm --help` to list commands."
     ))
 }
 

@@ -361,7 +361,7 @@ fn ui_phase(msg: &str) {
     terminal_eprintln!("  {} {msg}", ui_paint(CYAN, "›"));
 }
 
-fn ui_warn(msg: &str) {
+pub(crate) fn ui_warn(msg: &str) {
     #[cfg(test)]
     WARNINGS.with(|warnings| {
         if let Some(warnings) = warnings.borrow_mut().as_mut() {
@@ -402,6 +402,16 @@ std::thread_local! {
     /// The warnings given on this thread, while a test records them.
     static WARNINGS: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// The warnings given while `run` runs on this thread.
+#[cfg(test)]
+pub(crate) fn warnings(run: impl FnOnce()) -> Vec<String> {
+    WARNINGS.with(|warnings| *warnings.borrow_mut() = Some(Vec::new()));
+    run();
+    WARNINGS
+        .with(|warnings| warnings.borrow_mut().take())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -462,7 +472,7 @@ pub fn safe_resolve_cwd(project_root: &Path, cwd_str: &str) -> Result<PathBuf, L
             if resolved_canon.starts_with(&project_canon) {
                 Ok(resolved_canon)
             } else {
-                Err(LpmError::Script(format!(
+                Err(LpmError::Dev(format!(
                     "service cwd '{cwd_str}' resolves to '{}' which is outside the project directory",
                     resolved_canon.display()
                 )))
@@ -473,7 +483,7 @@ pub fn safe_resolve_cwd(project_root: &Path, cwd_str: &str) -> Result<PathBuf, L
                 && let Ok(ancestor_canon) = existing_ancestor.canonicalize()
                 && !ancestor_canon.starts_with(&project_canon)
             {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Dev(format!(
                     "service cwd '{cwd_str}' resolves through '{}' which is outside the project directory",
                     ancestor_canon.display()
                 )));
@@ -486,7 +496,7 @@ pub fn safe_resolve_cwd(project_root: &Path, cwd_str: &str) -> Result<PathBuf, L
                 // Also check against un-canonicalized project_root for cases where
                 // project_root itself can't be canonicalized
                 if !normalized.starts_with(project_root) {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Dev(format!(
                         "service cwd '{cwd_str}' escapes the project directory"
                     )));
                 }
@@ -497,7 +507,7 @@ pub fn safe_resolve_cwd(project_root: &Path, cwd_str: &str) -> Result<PathBuf, L
                 .components()
                 .any(|c| matches!(c, Component::ParentDir))
             {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Dev(format!(
                     "service cwd '{cwd_str}' contains '..' components which are not allowed"
                 )));
             }
@@ -509,7 +519,7 @@ pub fn safe_resolve_cwd(project_root: &Path, cwd_str: &str) -> Result<PathBuf, L
                 .components()
                 .any(|c| matches!(c, Component::ParentDir))
             {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Dev(format!(
                     "service cwd '{cwd_str}' contains '..' components which are not allowed"
                 )));
             }
@@ -754,8 +764,10 @@ fn service_working_directories_with(
     let mut default_cwd = None;
     for (name, config) in services {
         let cwd = if let Some(subdirectory) = &config.cwd {
-            safe_resolve_cwd(project_dir, subdirectory)
-                .map_err(|error| LpmError::Script(format!("service '{name}': {error}")))?
+            safe_resolve_cwd(project_dir, subdirectory).map_err(|error| match error {
+                LpmError::Dev(message) => LpmError::Dev(format!("service '{name}': {message}")),
+                error => error,
+            })?
         } else {
             default_cwd
                 .get_or_insert_with(|| resolve_default(project_dir))
@@ -1262,7 +1274,7 @@ fn find_available_service_port(
 fn primary_service_name(
     services: &HashMap<String, ServiceConfig>,
 ) -> Result<Option<&str>, LpmError> {
-    service_graph::primary_service_name(services).map_err(LpmError::Script)
+    service_graph::primary_service_name(services).map_err(LpmError::Dev)
 }
 
 fn assign_service_ports(
@@ -1325,7 +1337,7 @@ fn assign_service_ports(
                     None => None,
                 }
                 .ok_or_else(|| {
-                    LpmError::Script(format!(
+                    LpmError::Dev(format!(
                         "no available port found near {port} for service '{name}'"
                     ))
                 })?;
@@ -1376,7 +1388,7 @@ pub fn run_services(
     services: &HashMap<String, ServiceConfig>,
     options: OrchestratorOptions,
 ) -> Result<(), LpmError> {
-    let config = crate::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let config = crate::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     run_services_with_config(project_dir, services, config.as_ref(), options)
 }
 
@@ -1391,10 +1403,10 @@ pub fn run_services_with_config(
     }
 
     let active_services = service_graph::select_active_services_ref(services, &options.filter)
-        .map_err(LpmError::Script)?;
+        .map_err(LpmError::Dev)?;
     let primary_service = primary_service_name(&active_services)?;
     if options.manage_primary_endpoint && primary_service.is_none() {
-        return Err(LpmError::Script(
+        return Err(LpmError::Dev(
             "multi-service dev features require exactly one active service marked `primary`"
                 .to_string(),
         ));
@@ -1404,17 +1416,17 @@ pub fn run_services_with_config(
     for (name, config) in active_services.iter() {
         for dep in &config.depends_on {
             if dep.trim().is_empty() {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Dev(format!(
                     "service '{name}' has an empty dependency in dependsOn — remove it from lpm.json"
                 )));
             }
             if dep == name {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Dev(format!(
                     "service '{name}' depends on itself — remove '{name}' from dependsOn"
                 )));
             }
             if !active_services.contains_key(dep) {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Dev(format!(
                     "service '{name}' depends on '{dep}', but '{dep}' is not defined in lpm.json services.\n    Available services: {}",
                     active_services
                         .keys()
@@ -1436,11 +1448,10 @@ pub fn run_services_with_config(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .map(|cwd| lpm_common::script_directory::ScriptDirectory::for_shell(cwd))
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(|error| LpmError::Script(error.to_string()))?;
+        .collect::<std::io::Result<Vec<_>>>()?;
 
     // Topological sort
-    let groups = service_graph::topological_sort(&active_services).map_err(LpmError::Script)?;
+    let groups = service_graph::topological_sort(&active_services).map_err(LpmError::Dev)?;
 
     let mut port_allocation = ports::acquire_port_allocation()?;
     let AssignedServicePorts {
@@ -1636,7 +1647,7 @@ pub fn run_services_with_config(
                     command_port_planners.get(&cwd),
                     port_map.get(name).copied(),
                 )
-                .map_err(|error| LpmError::Script(format!("service '{name}': {error}")))?;
+                .map_err(|error| LpmError::Dev(format!("service '{name}': {error}")))?;
                 let service_path = &service_paths[name];
                 let assigned_port = port_map.get(name).copied();
                 // Spawn the service process
@@ -1840,7 +1851,7 @@ pub fn run_services_with_config(
                         ui_service_status(RESET, &name, RED, "✗", "readiness check panicked");
                         if shutdown_state.load(Ordering::Relaxed) == 0 {
                             shutdown_state.store(1, Ordering::Relaxed);
-                            return Err(LpmError::Script(format!(
+                            return Err(LpmError::Internal(format!(
                                 "service '{name}' readiness check panicked"
                             )));
                         }
@@ -1921,12 +1932,10 @@ fn compose_runtime_and_shutdown_error(
     primary: LpmError,
     shutdown_result: Result<(), LpmError>,
 ) -> LpmError {
-    match shutdown_result {
-        Ok(()) => primary,
-        Err(shutdown) => LpmError::Script(format!(
-            "{primary}; shutdown boundary also failed: {shutdown}"
-        )),
+    if let Err(shutdown) = shutdown_result {
+        ui_warn(&format!("shutdown boundary also failed: {shutdown}"));
     }
+    primary
 }
 
 fn invoke_all_ready_callback(
@@ -1935,7 +1944,7 @@ fn invoke_all_ready_callback(
 ) -> Result<(), LpmError> {
     match std::thread::spawn(move || callback(endpoints)).join() {
         Ok(result) => result,
-        Err(_) => Err(LpmError::Script(
+        Err(_) => Err(LpmError::Internal(
             "all-services-ready callback panicked".to_string(),
         )),
     }
@@ -3359,15 +3368,6 @@ mod tests {
 
     fn reported(name: &str, msg: &str) -> (String, String) {
         (name.to_string(), msg.to_string())
-    }
-
-    /// The warnings given while `run` runs on this thread.
-    fn warnings(run: impl FnOnce()) -> Vec<String> {
-        WARNINGS.with(|warnings| *warnings.borrow_mut() = Some(Vec::new()));
-        run();
-        WARNINGS
-            .with(|warnings| warnings.borrow_mut().take())
-            .unwrap_or_default()
     }
 
     /// A service, started as `lpm dev` starts one, that runs until stopped.
@@ -4870,7 +4870,7 @@ mod tests {
             simple_service(&format!("touch {}", marker_path.display())),
         );
         let options = OrchestratorOptions {
-            on_ports_assigned: Some(Box::new(|_| Err(LpmError::Script("proxy failed".into())))),
+            on_ports_assigned: Some(Box::new(|_| Err(LpmError::Proxy("proxy failed".into())))),
             ..Default::default()
         };
         let dir = tempfile::TempDir::new().unwrap();
@@ -5983,7 +5983,7 @@ require('net').createServer().listen(Number(process.env.PORT), '127.0.0.1');
 
     #[cfg(unix)]
     #[test]
-    fn publication_failure_preserves_the_shutdown_boundary_failure() {
+    fn publication_failure_keeps_its_code_and_warns_of_the_shutdown_boundary_failure() {
         let dir = tempfile::TempDir::new().unwrap();
         let services = HashMap::from([(
             "web".to_string(),
@@ -5991,7 +5991,7 @@ require('net').createServer().listen(Number(process.env.PORT), '127.0.0.1');
         )]);
         let options = OrchestratorOptions {
             on_all_ready: Some(Box::new(|_| {
-                Err(LpmError::Script(
+                Err(LpmError::Dev(
                     "injected endpoint publication failure".to_string(),
                 ))
             })),
@@ -6003,12 +6003,20 @@ require('net').createServer().listen(Number(process.env.PORT), '127.0.0.1');
             ..Default::default()
         };
 
-        let error = run_services(dir.path(), &services, options)
-            .unwrap_err()
-            .to_string();
+        let mut result = None;
+        let warnings = warnings(|| result = Some(run_services(dir.path(), &services, options)));
 
-        assert!(error.contains("injected endpoint publication failure"));
-        assert!(error.contains("injected shutdown boundary failure"));
+        let error = result.unwrap().unwrap_err();
+        assert!(
+            matches!(&error, LpmError::Dev(message) if message == "injected endpoint publication failure"),
+            "got {error:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("injected shutdown boundary failure")),
+            "got {warnings:?}"
+        );
     }
 
     #[test]

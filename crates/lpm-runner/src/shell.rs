@@ -197,7 +197,7 @@ pub(crate) fn register_stop_signals(
     for signal in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
         let registration =
             signal_hook::flag::register(signal, std::sync::Arc::clone(stop_requested)).map_err(
-                |error| LpmError::Script(format!("failed to install dev signal handlers: {error}")),
+                |error| LpmError::Dev(format!("failed to install dev signal handlers: {error}")),
             )?;
         registrations.0.push(registration);
     }
@@ -647,12 +647,12 @@ fn cleanup_verified_endpoint_owner_with(
         return Ok(());
     }
     let owner_identity = owner.owner_identity.as_ref().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Dev(format!(
             "failed to stop verified endpoint owner PID {owner_pid}: process identity is unavailable"
         ))
     })?;
     cleanup(owner_pid, owner_identity, owner.target.port).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Dev(format!(
             "failed to stop verified endpoint owner PID {owner_pid}: {error}"
         ))
     })
@@ -666,16 +666,20 @@ fn compose_shell_and_shutdown_result(
     let status_result = match (status_result, shutdown_result) {
         (Ok(status), Ok(())) => Ok(status),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(primary), Err(shutdown)) => Err(LpmError::Script(format!(
-            "{primary}; shutdown boundary also failed: {shutdown}"
-        ))),
+        (Err(primary), Err(shutdown)) => {
+            crate::orchestrator::ui_warn(&format!("shutdown boundary also failed: {shutdown}"));
+            Err(primary)
+        }
     };
     match (status_result, owner_cleanup_result) {
         (Ok(status), Ok(())) => Ok(status),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(primary), Err(owner_cleanup)) => Err(LpmError::Script(format!(
-            "{primary}; verified endpoint owner cleanup also failed: {owner_cleanup}"
-        ))),
+        (Err(primary), Err(owner_cleanup)) => {
+            crate::orchestrator::ui_warn(&format!(
+                "verified endpoint owner cleanup also failed: {owner_cleanup}"
+            ));
+            Err(primary)
+        }
     }
 }
 
@@ -998,8 +1002,9 @@ pub fn spawn_shell_prefixed(
 pub fn reach_directory_through_drive(
     command: &mut Command,
 ) -> Result<Option<lpm_common::script_directory::ScriptDirectory>, LpmError> {
-    lpm_common::script_directory::ScriptDirectory::reach_for(command)
-        .map_err(|error| LpmError::Script(error.to_string()))
+    Ok(lpm_common::script_directory::ScriptDirectory::reach_for(
+        command,
+    )?)
 }
 
 #[cfg(not(windows))]
@@ -1041,9 +1046,10 @@ pub(crate) fn shell_process(command: &str) -> Result<Command, LpmError> {
     use std::os::windows::process::CommandExt;
 
     let mut cmd = lpm_common::platform::windows_system_directory().map_err(|error| {
-        LpmError::Script(format!(
-            "failed to resolve Windows system directory: {error}"
-        ))
+        std::io::Error::new(
+            error.kind(),
+            format!("failed to resolve Windows system directory: {error}"),
+        )
     })?;
     cmd.push("cmd.exe");
     let mut process = Command::new(cmd);
@@ -1971,7 +1977,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn endpoint_aware_shell_preserves_shutdown_and_process_tree_failures() {
+    fn endpoint_aware_shell_keeps_the_process_tree_failure_and_warns_of_the_shutdown_failure() {
         let dir = tempfile::tempdir().unwrap();
         let path = std::env::var("PATH").unwrap_or_default();
         let envs = empty_envs();
@@ -1988,40 +1994,51 @@ mod tests {
             controller_stop.store(true, std::sync::atomic::Ordering::Release);
         });
 
-        let error = spawn_shell_with_endpoint_using(
-            &ShellCommand {
-                command: &format!(
-                    "touch '{}'; while :; do sleep 1; done",
-                    started_path.display()
-                ),
-                cwd: dir.path(),
-                path: &path,
-                envs: &envs,
-            },
-            None,
-            EndpointDiscovery::required(true),
-            stop_requested,
-            Box::new(|_| {}),
-            Some(Box::new(|| {
-                Err(LpmError::Tunnel(
-                    "injected shutdown boundary failure".to_string(),
-                ))
-            })),
-            DevServerStopping {
-                terminate: |child: &mut std::process::Child| {
-                    let _ = crate::ports::terminate_child_process_tree(child);
-                    Err(std::io::Error::other(
-                        "injected endpoint process-tree termination failure",
-                    ))
+        let mut result = None;
+        let warnings = crate::orchestrator::warnings(|| {
+            result = Some(spawn_shell_with_endpoint_using(
+                &ShellCommand {
+                    command: &format!(
+                        "touch '{}'; while :; do sleep 1; done",
+                        started_path.display()
+                    ),
+                    cwd: dir.path(),
+                    path: &path,
+                    envs: &envs,
                 },
-            },
-        )
-        .unwrap_err();
+                None,
+                EndpointDiscovery::required(true),
+                stop_requested,
+                Box::new(|_| {}),
+                Some(Box::new(|| {
+                    Err(LpmError::Tunnel(
+                        "injected shutdown boundary failure".to_string(),
+                    ))
+                })),
+                DevServerStopping {
+                    terminate: |child: &mut std::process::Child| {
+                        let _ = crate::ports::terminate_child_process_tree(child);
+                        Err(std::io::Error::other(
+                            "injected endpoint process-tree termination failure",
+                        ))
+                    },
+                },
+            ));
+        });
+        let error = result.unwrap().unwrap_err();
         controller.join().unwrap();
-        let message = error.to_string();
 
-        assert!(message.contains("injected endpoint process-tree termination failure"));
-        assert!(message.contains("injected shutdown boundary failure"));
+        assert!(
+            matches!(&error, LpmError::Script(message)
+                if message.contains("injected endpoint process-tree termination failure")),
+            "got {error:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("injected shutdown boundary failure")),
+            "got {warnings:?}"
+        );
     }
 
     #[test]
@@ -2138,7 +2155,7 @@ mod tests {
         let error = compose_shell_and_shutdown_result(
             Ok(status),
             Ok(()),
-            Err(LpmError::Script(
+            Err(LpmError::Dev(
                 "injected verified owner cleanup failure".to_string(),
             )),
         )

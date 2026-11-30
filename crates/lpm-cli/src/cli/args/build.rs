@@ -456,6 +456,7 @@ pub(crate) struct CiArgs {
         long,
         id = "ci_policy",
         value_name = "deny|allow|triage",
+        value_parser = super::parsers::parse_script_policy,
         conflicts_with_all = ["ci_yolo", "ci_triage_alias"],
     )]
     pub(crate) policy: Option<String>,

@@ -26,7 +26,7 @@ const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600)
 /// full semantics.
 pub fn dlx_cache_dir(package_spec: &str) -> Result<PathBuf, LpmError> {
     let root = LpmRoot::from_env()
-        .map_err(|e| LpmError::Script(format!("could not determine LPM home: {e}")))?;
+        .map_err(|e| LpmError::LpmHome(format!("could not determine LPM home: {e}")))?;
 
     let target = dlx_cache_dir_at(&root, package_spec);
     if let Some(_lock) =
@@ -386,7 +386,7 @@ fn resolve_dlx_bin_name(cache_dir: &Path, package_spec: &str) -> Result<String, 
             .join("package.json"),
     );
     let package = read_package_json(&pkg_json_path).map_err(|e| {
-        LpmError::Script(format!(
+        LpmError::Exec(format!(
             "could not read installed package.json at {}: {e}",
             pkg_json_path.display()
         ))
@@ -398,7 +398,7 @@ fn resolve_dlx_bin_name(cache_dir: &Path, package_spec: &str) -> Result<String, 
         .filter(|name| !name.is_empty())
         .unwrap_or(&package_name);
     let Some(bin_config) = package.bin.as_ref() else {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Exec(format!(
             "package '{manifest_name}' does not expose a binary"
         )));
     };
@@ -413,7 +413,7 @@ fn resolve_dlx_bin_name(cache_dir: &Path, package_spec: &str) -> Result<String, 
     bin_names.dedup();
 
     if bin_names.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Exec(format!(
             "package '{manifest_name}' does not expose a binary"
         )));
     }
@@ -426,7 +426,7 @@ fn resolve_dlx_bin_name(cache_dir: &Path, package_spec: &str) -> Result<String, 
         return Ok(preferred.to_string());
     }
 
-    Err(LpmError::Script(format!(
+    Err(LpmError::Exec(format!(
         "package '{manifest_name}' exposes multiple binaries ({}); lpm dlx needs an unambiguous default",
         bin_names.join(", ")
     )))
@@ -457,7 +457,7 @@ pub fn build_dlx_command(
     let bin_name = resolve_dlx_bin_name(cache_dir, package_spec)?;
     let bin_path = dlx_program_path(&bin_dir, &bin_name, cfg!(windows));
     if !bin_path.is_file() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Exec(format!(
             "package '{package_spec}' has no installed executable for '{bin_name}'"
         )));
     }
@@ -504,7 +504,7 @@ fn build_dlx_path(
     }
 
     std::env::join_paths(path_parts)
-        .map_err(|error| LpmError::Script(format!("could not construct dlx PATH: {error}")))
+        .map_err(|error| LpmError::Exec(format!("could not construct dlx PATH: {error}")))
 }
 
 /// Execute the dlx binary from the cache directory.

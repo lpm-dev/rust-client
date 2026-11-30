@@ -97,18 +97,15 @@ pub fn run_stdio() -> Result<(), LpmError> {
     let mut input = String::new();
     std::io::stdin()
         .read_to_string(&mut input)
-        .map_err(|e| LpmError::Script(format!("failed to read LPM TS transform request: {e}")))?;
+        .map_err(|e| transform_io_error("failed to read LPM TS transform request", &e))?;
 
-    let request: TsTransformRequest = serde_json::from_str(&input)
-        .map_err(|e| LpmError::Script(format!("failed to decode LPM TS transform request: {e}")))?;
+    let request: TsTransformRequest = serde_json::from_str(&input)?;
     let response = transform_request(&request)?;
     let mut stdout = std::io::stdout().lock();
-    serde_json::to_writer(&mut stdout, &response).map_err(|e| {
-        LpmError::Script(format!("failed to encode LPM TS transform response: {e}"))
-    })?;
+    serde_json::to_writer(&mut stdout, &response)?;
     stdout
         .write_all(b"\n")
-        .map_err(|e| LpmError::Script(format!("failed to write LPM TS transform response: {e}")))?;
+        .map_err(|e| transform_io_error("failed to write LPM TS transform response", &e))?;
     Ok(())
 }
 
@@ -126,9 +123,9 @@ where
     let mut line = String::new();
     loop {
         line.clear();
-        let bytes_read = reader.read_line(&mut line).map_err(|e| {
-            LpmError::Script(format!("failed to read LPM TS transform request: {e}"))
-        })?;
+        let bytes_read = reader
+            .read_line(&mut line)
+            .map_err(|e| transform_io_error("failed to read LPM TS transform request", &e))?;
         if bytes_read == 0 {
             return Ok(());
         }
@@ -152,16 +149,21 @@ where
             )),
         };
 
-        serde_json::to_writer(&mut writer, &response).map_err(|e| {
-            LpmError::Script(format!("failed to encode LPM TS transform response: {e}"))
-        })?;
-        writer.write_all(b"\n").map_err(|e| {
-            LpmError::Script(format!("failed to write LPM TS transform response: {e}"))
-        })?;
-        writer.flush().map_err(|e| {
-            LpmError::Script(format!("failed to flush LPM TS transform response: {e}"))
-        })?;
+        serde_json::to_writer(&mut writer, &response)?;
+        writer
+            .write_all(b"\n")
+            .map_err(|e| transform_io_error("failed to write LPM TS transform response", &e))?;
+        writer
+            .flush()
+            .map_err(|e| transform_io_error("failed to flush LPM TS transform response", &e))?;
     }
+}
+
+fn transform_io_error(action: &str, error: &std::io::Error) -> LpmError {
+    LpmError::Io(std::io::Error::new(
+        error.kind(),
+        format!("{action}: {error}"),
+    ))
 }
 
 fn persistent_error_response(message: String) -> PersistentTsTransformResponse {
@@ -174,7 +176,7 @@ fn persistent_error_response(message: String) -> PersistentTsTransformResponse {
 
 pub fn transform_request(request: &TsTransformRequest) -> Result<TsTransformResponse, LpmError> {
     if request.schema_version != TRANSFORM_PROTOCOL_VERSION {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Exec(format!(
             "unsupported LPM TS transform protocol {}",
             request.schema_version
         )));
@@ -230,7 +232,7 @@ fn transform_source(request: &TsTransformRequest) -> Result<String, LpmError> {
 
 fn source_type_for(path: &Path, format: TsModuleFormat) -> Result<SourceType, LpmError> {
     let source_type = SourceType::from_path(path).map_err(|e| {
-        LpmError::Script(format!(
+        LpmError::Exec(format!(
             "unsupported TypeScript source path '{}': {e}",
             path.display()
         ))

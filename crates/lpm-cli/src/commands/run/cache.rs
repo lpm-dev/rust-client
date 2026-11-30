@@ -356,7 +356,7 @@ fn build_task_context(
             });
         if !captured_sources_unchanged {
             let current_config =
-                lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+                lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
             if current_config
                 .as_ref()
                 .and_then(|config| config.env_schema_resolution.as_ref())
@@ -387,8 +387,7 @@ fn build_task_context(
     let config_ref = if let Some(cfg) = lpm_config {
         Some(cfg)
     } else {
-        owned_config =
-            lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+        owned_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
         owned_config.as_ref()
     };
 
@@ -408,11 +407,11 @@ fn build_task_context(
             &pkg_json_path,
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
         )
-        .map_err(|error| LpmError::Script(format!("failed to read package.json: {error}")))?;
+        .map_err(|error| LpmError::PackageJson(format!("failed to read package.json: {error}")))?;
         let package: lpm_workspace::PackageJson = serde_json::from_str(
             lpm_common::strip_utf8_bom_str(&package_json),
         )
-        .map_err(|error| LpmError::Script(format!("failed to parse package.json: {error}")))?;
+        .map_err(|error| LpmError::PackageJson(format!("failed to parse package.json: {error}")))?;
         (Some(package), package_json)
     } else {
         (None, "{}".into())

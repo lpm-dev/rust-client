@@ -10,6 +10,11 @@ pub(crate) struct EnvArgs {
 }
 
 #[derive(Args)]
+#[command(group(
+    clap::ArgGroup::new("workspace_selection")
+        .args(["all", "filter", "filter_prod", "affected"])
+        .multiple(true)
+))]
 pub(crate) struct RunArgs {
     /// Script name(s) to run. Multiple scripts separated by spaces.
     #[arg(required = true, num_args = 1..)]
@@ -28,7 +33,12 @@ pub(crate) struct RunArgs {
     pub(crate) continue_on_error: bool,
 
     /// Limit concurrently running workspace packages.
-    #[arg(long = "workspace-concurrency", value_name = "N", value_parser = parse_workspace_concurrency)]
+    #[arg(
+        long = "workspace-concurrency",
+        value_name = "N",
+        value_parser = parse_workspace_concurrency,
+        requires = "workspace_selection"
+    )]
     pub(crate) workspace_concurrency: Option<std::num::NonZeroUsize>,
 
     /// Stream output with task prefixes instead of buffering.
@@ -93,7 +103,7 @@ pub(crate) struct RunArgs {
     pub(crate) no_env_check: bool,
 
     /// Re-run on file changes.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "workspace_selection")]
     pub(crate) watch: bool,
 
     /// Extra arguments passed to scripts (after --).
@@ -112,6 +122,7 @@ pub(crate) struct ExecArgs {
     pub(crate) no_env_check: bool,
 
     /// Project-local binary to execute.
+    #[arg(value_parser = super::parsers::parse_local_bin_name)]
     pub(crate) command: String,
 
     /// Extra arguments passed to the binary.
@@ -150,7 +161,8 @@ pub(crate) struct CreateArgs {
     /// Initializer to run: `vite` runs `create-vite`, `@scope` runs
     /// `@scope/create`, and `@scope/app` runs `@scope/create-app`. A
     /// version or tag stays on the package (`vite@6` runs `create-vite@6`).
-    pub(crate) initializer: String,
+    #[arg(value_name = "INITIALIZER", value_parser = super::parsers::parse_initializer)]
+    pub(crate) package: String,
     /// Force reinstall (ignore cache).
     #[arg(long)]
     pub(crate) refresh: bool,

@@ -50,7 +50,7 @@ pub fn find_bin_dirs_bounded(
     boundary: &Path,
 ) -> Result<Vec<PathBuf>, lpm_common::LpmError> {
     if !start_dir.starts_with(boundary) {
-        return Err(lpm_common::LpmError::Script(format!(
+        return Err(lpm_common::LpmError::Internal(format!(
             "binary lookup boundary {} is not an ancestor of {}",
             boundary.display(),
             start_dir.display()
@@ -72,7 +72,7 @@ pub fn find_bin_dirs_bounded(
             break;
         }
         if !current.pop() {
-            return Err(lpm_common::LpmError::Script(format!(
+            return Err(lpm_common::LpmError::Internal(format!(
                 "binary lookup escaped its boundary at {}",
                 boundary.display()
             )));
@@ -198,7 +198,7 @@ fn cached_installed_versions(
     cache
         .get_or_init(|| load().map_err(|error| error.to_string()))
         .as_deref()
-        .map_err(|error| lpm_common::LpmError::Script(error.clone()))
+        .map_err(|error| lpm_common::LpmError::Runtime(error.clone()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

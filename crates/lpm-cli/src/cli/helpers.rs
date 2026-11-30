@@ -515,6 +515,17 @@ pub(super) fn build_install_global_overrides(
     )
 }
 
+/// The lifecycle-script policy `--policy`, `--yolo` or `--triage` asks for.
+/// The parser has already rejected an unknown `--policy` value.
+pub(super) fn cli_script_policy_override(
+    policy: Option<&str>,
+    yolo: bool,
+    triage_alias: bool,
+) -> Result<Option<crate::script_policy_config::ScriptPolicy>, lpm_common::LpmError> {
+    crate::script_policy_config::collapse_policy_flags(policy, yolo, triage_alias)
+        .map_err(lpm_common::LpmError::Internal)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_install_global_overrides_with_excludes(
     allow_new: bool,
@@ -529,9 +540,7 @@ pub(super) fn build_install_global_overrides_with_excludes(
     unverified_provenance: Vec<String>,
     unverified_provenance_all: bool,
 ) -> Result<commands::install_global::InstallGlobalOverrides, lpm_common::LpmError> {
-    let cli_policy_override =
-        crate::script_policy_config::collapse_policy_flags(policy, yolo, triage_alias)
-            .map_err(lpm_common::LpmError::Script)?;
+    let cli_policy_override = cli_script_policy_override(policy, yolo, triage_alias)?;
     let global_policy_cfg = crate::script_policy_config::ScriptPolicyConfig::default();
     let resolved_policy =
         crate::script_policy_config::resolve_script_policy(cli_policy_override, &global_policy_cfg);
@@ -572,111 +581,6 @@ pub(super) fn build_install_global_overrides_with_excludes(
         no_sandbox: false,
         no_skills: false,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn validate_global_install_project_scoped_flags(
-    save_dev: bool,
-    filter: &[String],
-    filter_prod: &[String],
-    changed_files_ignore_pattern: &[String],
-    test_pattern: &[String],
-    workspace_root: bool,
-    fail_if_no_match: bool,
-    yes: bool,
-    catalog: bool,
-    omit: bool,
-) -> Result<(), lpm_common::LpmError> {
-    // `--allow-new`, `--min-release-age`, and
-    // `--ignore-provenance-drift[-all]` are now forwarded into the
-    // global install pipeline (their gates fire end-to-end against the
-    // synthetic project's package.json), so they are no longer rejected
-    // here. The flags below remain genuinely project-scoped and have no
-    // meaningful semantics on `-g`.
-    if save_dev
-        || !filter.is_empty()
-        || !filter_prod.is_empty()
-        || !changed_files_ignore_pattern.is_empty()
-        || !test_pattern.is_empty()
-        || workspace_root
-        || fail_if_no_match
-        || yes
-        || catalog
-        || omit
-    {
-        return Err(lpm_common::LpmError::Script(
-            "`-g` is mutually exclusive with `-D` / `--filter` / `--filter-prod` / \
-             `--changed-files-ignore-pattern` / `--test-pattern` / `-w` / \
-             `--fail-if-no-match` / `-y` / `--catalog` / `--omit` / `--prod` \
-             (those are project-scoped)."
-                .into(),
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn validate_global_install_unsupported_flags(
-    offline: bool,
-    force: bool,
-    skills: bool,
-    timing: bool,
-    audit_after_install: bool,
-    no_audit_after_install: bool,
-    workspace_concurrency: Option<std::num::NonZeroUsize>,
-) -> Result<(), lpm_common::LpmError> {
-    let unsupported = [
-        (offline, "--offline"),
-        (force, "--force"),
-        (skills, "--skills"),
-        (timing, "--timing"),
-        (audit_after_install, "--audit-after-install"),
-        (no_audit_after_install, "--no-audit-after-install"),
-        (workspace_concurrency.is_some(), "--workspace-concurrency"),
-    ]
-    .into_iter()
-    .filter_map(|(enabled, flag)| enabled.then_some(flag))
-    .collect::<Vec<_>>();
-    if unsupported.is_empty() {
-        return Ok(());
-    }
-    Err(lpm_common::LpmError::Script(format!(
-        "{} {} not supported by `lpm install -g`; remove {} or run a project install instead",
-        unsupported.join(", "),
-        if unsupported.len() == 1 { "is" } else { "are" },
-        if unsupported.len() == 1 {
-            "that flag"
-        } else {
-            "those flags"
-        },
-    )))
-}
-
-pub(super) fn validate_global_uninstall_project_scoped_flags(
-    filter: &[String],
-    filter_prod: &[String],
-    changed_files_ignore_pattern: &[String],
-    test_pattern: &[String],
-    workspace_root: bool,
-    fail_if_no_match: bool,
-    yes: bool,
-) -> Result<(), lpm_common::LpmError> {
-    if !filter.is_empty()
-        || !filter_prod.is_empty()
-        || !changed_files_ignore_pattern.is_empty()
-        || !test_pattern.is_empty()
-        || workspace_root
-        || fail_if_no_match
-        || yes
-    {
-        return Err(lpm_common::LpmError::Script(
-            "`-g` is mutually exclusive with `--filter` / `--filter-prod` / \
-             `--changed-files-ignore-pattern` / `--test-pattern` / `-w` / \
-             `--fail-if-no-match` / `-y` (those are project-scoped)."
-                .into(),
-        ));
-    }
-
-    Ok(())
 }
 
 /// The project a project-scoped command run in `cwd` acts on: the nearest
@@ -1033,7 +937,6 @@ mod tests {
         for args in [
             vec!["lpm", "install", "--offline"],
             vec!["lpm", "i", "--offline"],
-            vec!["lpm", "install", "--offline", "package-name"],
             vec!["lpm", "install", "--offline", "--json"],
             vec!["lpm", "ci", "--offline"],
         ] {
@@ -1437,104 +1340,6 @@ mod tests {
     }
 
     #[test]
-    fn install_global_rejects_project_scoped_yes_flag() {
-        let cli = Cli::try_parse_from(["lpm", "install", "-g", "eslint", "-y"]).unwrap();
-        match cli.command.expect("test parse missing subcommand") {
-            Commands::Install(args) => {
-                assert!(args.global);
-                assert!(args.yes);
-
-                let err = validate_global_install_project_scoped_flags(
-                    args.save_dev,
-                    &args.filter,
-                    &[],
-                    &[],
-                    &[],
-                    args.workspace_root,
-                    args.fail_if_no_match,
-                    args.yes,
-                    false,
-                    false,
-                )
-                .unwrap_err();
-
-                match err {
-                    lpm_common::LpmError::Script(message) => {
-                        assert!(message.contains("`-y`"));
-                        assert!(message.contains("project-scoped"));
-                    }
-                    other => panic!("expected Script error, got {other:?}"),
-                }
-            }
-            _ => panic!("expected Install command"),
-        }
-    }
-
-    /// Confirm the contract on the validator's surface area:
-    /// the four flags previously rejected on `-g` are now accepted by
-    /// the validator, and `-y` remains the project-only flag it
-    /// rejects.
-    #[test]
-    fn install_global_validator_only_rejects_project_scoped_grouping_flags() {
-        // Genuine project-only flag: still rejected.
-        let err = validate_global_install_project_scoped_flags(
-            true,
-            &[],
-            &[],
-            &[],
-            &[],
-            false,
-            false,
-            false,
-            false,
-            false,
-        )
-        .unwrap_err();
-        match err {
-            lpm_common::LpmError::Script(message) => {
-                assert!(message.contains("project-scoped"));
-            }
-            other => panic!("expected Script error, got {other:?}"),
-        }
-
-        let err = validate_global_install_project_scoped_flags(
-            false,
-            &[],
-            &[],
-            &[],
-            &[],
-            false,
-            false,
-            false,
-            true,
-            false,
-        )
-        .unwrap_err();
-        match err {
-            lpm_common::LpmError::Script(message) => {
-                assert!(message.contains("`--catalog`"));
-                assert!(message.contains("project-scoped"));
-            }
-            other => panic!("expected Script error, got {other:?}"),
-        }
-
-        // No project-only flags set → accept.
-        validate_global_install_project_scoped_flags(
-            false,
-            &[],
-            &[],
-            &[],
-            &[],
-            false,
-            false,
-            false,
-            false,
-            false,
-        )
-        .unwrap();
-    }
-
-    #[test]
     fn build_install_global_overrides_threads_allow_new_and_auto_build_bools() {
         let o = build_install_global_overrides(
             true,
@@ -1868,37 +1673,6 @@ mod tests {
             err.to_string().contains("yolo"),
             "unknown policy value must surface a parser error: {err}"
         );
-    }
-
-    #[test]
-    fn uninstall_global_rejects_project_scoped_yes_flag() {
-        let cli = Cli::try_parse_from(["lpm", "uninstall", "-g", "eslint", "-y"]).unwrap();
-        match cli.command.expect("test parse missing subcommand") {
-            Commands::Uninstall(args) => {
-                assert!(args.global);
-                assert!(args.yes);
-
-                let err = validate_global_uninstall_project_scoped_flags(
-                    &args.filter,
-                    &[],
-                    &[],
-                    &[],
-                    args.workspace_root,
-                    args.fail_if_no_match,
-                    args.yes,
-                )
-                .unwrap_err();
-
-                match err {
-                    lpm_common::LpmError::Script(message) => {
-                        assert!(message.contains("`-y`"));
-                        assert!(message.contains("project-scoped"));
-                    }
-                    other => panic!("expected Script error, got {other:?}"),
-                }
-            }
-            _ => panic!("expected Uninstall command"),
-        }
     }
 
     #[test]

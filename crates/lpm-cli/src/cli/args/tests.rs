@@ -143,8 +143,15 @@ fn recursive_install_flag_parses_short_or_long_forms() {
 
 #[test]
 fn setup_ci_keeps_its_registry_short_flag() {
-    let cli = Cli::try_parse_from(["lpm", "setup", "ci", "-r", "https://registry.example"])
-        .expect("setup ci registry short flag should remain available");
+    let cli = Cli::try_parse_from([
+        "lpm",
+        "setup",
+        "ci",
+        "npmrc",
+        "-r",
+        "https://registry.example",
+    ])
+    .expect("setup ci registry short flag should remain available");
     assert!(matches!(cli.command, Some(Commands::Setup(_))));
 }
 
@@ -3206,40 +3213,6 @@ fn install_global_collision_flags_coexist_with_g_short_flag() {
     }
 }
 
-/// Clap must still accept the flags on the non-global path because
-/// the dispatcher, not the parser, owns that contextual rejection.
-/// This pins the parse-layer surface so a future change to clap's
-/// constraints doesn't accidentally reject at parse time (which
-/// would change the error message shape).
-#[test]
-fn install_non_global_with_collision_flags_parses_at_clap_layer() {
-    let cli = Cli::try_parse_from([
-        "lpm",
-        "install",
-        "foo",
-        "--replace-bin",
-        "serve",
-        "--alias",
-        "lint=foo-lint",
-    ])
-    .unwrap();
-    match cli.command.expect("test parse missing subcommand") {
-        Commands::Install(boxed) => {
-            let lifecycle::InstallArgs {
-                global,
-                replace_bin,
-                alias,
-                ..
-            } = *boxed;
-
-            assert!(!global, "no -g → global should be false");
-            assert_eq!(replace_bin, vec!["serve".to_string()]);
-            assert_eq!(alias, vec!["lint=foo-lint".to_string()]);
-        }
-        _ => panic!("expected Install command"),
-    }
-}
-
 #[test]
 fn commands_enum_stays_compact_via_boxed_large_variants() {
     let size = std::mem::size_of::<Commands>();
@@ -3271,4 +3244,247 @@ fn deferred_subcommands_materialize_for_help_and_build() {
         "Command::build() must materialize deferred subcommand arguments for completions"
     );
     Cli::command().debug_assert();
+}
+
+fn parse_error_kind(argv: &[&str]) -> clap::error::ErrorKind {
+    Cli::try_parse_from(argv)
+        .err()
+        .unwrap_or_else(|| panic!("`{}` must not parse", argv.join(" ")))
+        .kind()
+}
+
+#[test]
+fn install_global_rejects_every_project_scoped_or_unsupported_flag_while_parsing() {
+    for flag in [
+        &["-r"][..],
+        &["-D"],
+        &["--omit", "dev"],
+        &["--prod"],
+        &["--production"],
+        &["--offline"],
+        &["--frozen-lockfile"],
+        &["--no-frozen-lockfile"],
+        &["--force"],
+        &["--skills"],
+        &["--timing"],
+        &["--audit-after-install"],
+        &["--no-audit-after-install"],
+        &["--workspace-concurrency", "2"],
+        &["--filter", "web"],
+        &["--filter-prod", "web"],
+        &["--changed-files-ignore-pattern", "*.md"],
+        &["--test-pattern", "*.test.ts"],
+        &["-w"],
+        &["--fail-if-no-match"],
+        &["-y"],
+        &["--catalog"],
+    ] {
+        let mut argv = vec!["lpm", "install", "-g", "eslint"];
+        argv.extend_from_slice(flag);
+        assert_eq!(
+            parse_error_kind(&argv),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{}",
+            argv.join(" ")
+        );
+    }
+}
+
+#[test]
+fn install_global_keeps_accepting_the_flags_it_forwards() {
+    for flag in [
+        &["--allow-new"][..],
+        &["--min-release-age", "3d"],
+        &["--ignore-provenance-drift", "eslint"],
+        &["--unverified-provenance-all"],
+        &["--policy", "triage"],
+        &["--strict-integrity"],
+        &["--exact"],
+        &["--replace-bin", "eslint"],
+        &["--alias", "eslint=lint"],
+    ] {
+        let mut argv = vec!["lpm", "install", "-g", "eslint"];
+        argv.extend_from_slice(flag);
+        Cli::try_parse_from(&argv)
+            .unwrap_or_else(|error| panic!("`{}` must parse: {error}", argv.join(" ")));
+    }
+}
+
+#[test]
+fn install_and_uninstall_global_require_a_package_spec_while_parsing() {
+    for argv in [&["lpm", "install", "-g"][..], &["lpm", "uninstall", "-g"]] {
+        assert_eq!(
+            parse_error_kind(argv),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{}",
+            argv.join(" ")
+        );
+    }
+}
+
+#[test]
+fn uninstall_global_rejects_every_project_scoped_flag_while_parsing() {
+    for flag in [
+        &["--filter", "web"][..],
+        &["--filter-prod", "web"],
+        &["--changed-files-ignore-pattern", "*.md"],
+        &["--test-pattern", "*.test.ts"],
+        &["-w"],
+        &["--fail-if-no-match"],
+        &["-y"],
+    ] {
+        let mut argv = vec!["lpm", "uninstall", "-g", "eslint"];
+        argv.extend_from_slice(flag);
+        assert_eq!(
+            parse_error_kind(&argv),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{}",
+            argv.join(" ")
+        );
+    }
+}
+
+#[test]
+fn project_install_rejects_flags_that_need_global_or_no_package_specs_while_parsing() {
+    for (argv, kind) in [
+        (
+            &["lpm", "install", "--replace-bin", "serve"][..],
+            clap::error::ErrorKind::MissingRequiredArgument,
+        ),
+        (
+            &["lpm", "install", "--alias", "serve=foo-serve"],
+            clap::error::ErrorKind::MissingRequiredArgument,
+        ),
+        (
+            &["lpm", "install", "--offline", "react"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            &["lpm", "install", "--frozen-lockfile", "react"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            &["lpm", "install", "-r", "react"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            &["lpm", "install", "--catalog"],
+            clap::error::ErrorKind::MissingRequiredArgument,
+        ),
+        (
+            &["lpm", "install", "-D", "--prod", "react"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            &["lpm", "install", "-D", "--production", "react"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+    ] {
+        assert_eq!(parse_error_kind(argv), kind, "{}", argv.join(" "));
+    }
+}
+
+#[test]
+fn install_global_alias_values_are_checked_one_by_one_while_parsing() {
+    for alias in ["serve", "serve=", "=foo", "serve=serve", "serve=a,serve=b"] {
+        let argv = ["lpm", "install", "-g", "foo", "--alias", alias];
+        assert_eq!(
+            parse_error_kind(&argv),
+            clap::error::ErrorKind::ValueValidation,
+            "{}",
+            argv.join(" ")
+        );
+    }
+}
+
+#[test]
+fn an_unknown_script_policy_is_rejected_while_parsing() {
+    for argv in [
+        &["lpm", "install", "--policy", "sometimes"][..],
+        &["lpm", "install", "-g", "eslint", "--policy", "sometimes"],
+        &["lpm", "rebuild", "--policy", "sometimes"],
+        &["lpm", "ci", "--policy", "sometimes"],
+    ] {
+        assert_eq!(
+            parse_error_kind(argv),
+            clap::error::ErrorKind::ValueValidation,
+            "{}",
+            argv.join(" ")
+        );
+    }
+}
+
+#[test]
+fn run_workspace_concurrency_requires_a_workspace_selector_while_parsing() {
+    assert_eq!(
+        parse_error_kind(&["lpm", "run", "build", "--workspace-concurrency", "2"]),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+    for selector in [
+        &["--all"][..],
+        &["--filter", "web"],
+        &["--filter-prod", "web"],
+        &["--affected"],
+    ] {
+        let mut argv = vec!["lpm", "run", "build", "--workspace-concurrency", "2"];
+        argv.extend_from_slice(selector);
+        Cli::try_parse_from(&argv)
+            .unwrap_or_else(|error| panic!("`{}` must parse: {error}", argv.join(" ")));
+    }
+}
+
+#[test]
+fn run_watch_rejects_workspace_selectors_while_parsing() {
+    for selector in [
+        &["--all"][..],
+        &["--filter", "web"],
+        &["--filter-prod", "web"],
+        &["--affected"],
+    ] {
+        let mut argv = vec!["lpm", "run", "dev", "--watch"];
+        argv.extend_from_slice(selector);
+        assert_eq!(
+            parse_error_kind(&argv),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{}",
+            argv.join(" ")
+        );
+    }
+}
+
+#[test]
+fn exec_rejects_an_empty_or_path_like_binary_while_parsing() {
+    for binary in ["", "  ", "scripts/seed.ts", "./tool", "..\\tool"] {
+        let argv = ["lpm", "exec", binary];
+        assert_eq!(
+            parse_error_kind(&argv),
+            clap::error::ErrorKind::ValueValidation,
+            "{binary:?}"
+        );
+    }
+}
+
+#[test]
+fn create_resolves_the_initializer_package_while_parsing() {
+    let cli = Cli::try_parse_from(["lpm", "create", "@scope/app@next"]).unwrap();
+    let Some(Commands::Create(network::CreateArgs { package, .. })) = cli.command else {
+        panic!("expected create command");
+    };
+    assert_eq!(package, "@scope/create-app@next");
+
+    for invalid in ["@", "@/app", "vite@", "a b"] {
+        assert_eq!(
+            parse_error_kind(&["lpm", "create", invalid]),
+            clap::error::ErrorKind::ValueValidation,
+            "{invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn setup_ci_requires_a_target_while_parsing() {
+    assert_eq!(
+        parse_error_kind(&["lpm", "setup", "ci"]),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
 }

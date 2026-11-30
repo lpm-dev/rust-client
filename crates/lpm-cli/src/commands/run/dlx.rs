@@ -108,7 +108,7 @@ fn resolve_dlx_target(project_dir: &Path, package_spec: &str) -> Result<DlxTarge
         Ok(project) => project.lockfile,
         Err(lpm_lockfile::LockfileError::NotFound(_)) => return Ok(target),
         Err(error) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Lockfile(format!(
                 "failed to read lpm.lock for dlx resolution: {error}"
             )));
         }
@@ -129,7 +129,7 @@ fn resolve_dlx_target(project_dir: &Path, package_spec: &str) -> Result<DlxTarge
 fn dlx_manifest_text(install_spec: &str) -> Result<String, LpmError> {
     let (name, version) = lpm_runner::dlx::parse_package_spec(install_spec);
     serde_json::to_string(&serde_json::json!({"private": true, "dependencies": {name: version}}))
-        .map_err(|e| LpmError::Script(format!("failed to render dlx package.json: {e}")))
+        .map_err(|e| LpmError::Internal(format!("failed to render dlx package.json: {e}")))
 }
 
 fn read_dlx_identity(
@@ -171,12 +171,10 @@ fn installed_dlx_identity(
         &target.requested_spec,
         DlxIdentitySource::Install,
     )
-    .ok_or_else(|| {
-        LpmError::Script("dlx installation has no matching exact root identity".into())
-    })?;
+    .ok_or_else(|| LpmError::Exec("dlx installation has no matching exact root identity".into()))?;
     if let Some(expected) = &target.expected_identity {
         if !identity_matches_expected(&actual, expected) {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Exec(format!(
                 "dlx installation of '{}' differs from the project lockfile version, source, or integrity",
                 target.package_name
             )));
@@ -227,7 +225,7 @@ async fn install_dlx_target(
         install.root().join("package.json"),
         dlx_manifest_text(&target.install_spec)?,
     )
-    .map_err(|e| LpmError::Script(format!("failed to write dlx package.json: {e}")))?;
+    .map_err(|e| LpmError::Exec(format!("failed to write dlx package.json: {e}")))?;
 
     install_ui::phase_line(crate::install_ui::terminal_line!(
         "Installing {}",
@@ -370,7 +368,7 @@ fn check_dlx_execution_engines(
 ) -> Result<(), LpmError> {
     let lockfile =
         lpm_lockfile::Lockfile::read_fast(&install_dir.join(lpm_lockfile::LOCKFILE_NAME))
-            .map_err(|error| LpmError::Script(format!("invalid dlx lockfile: {error}")))?;
+            .map_err(|error| LpmError::Exec(format!("invalid dlx lockfile: {error}")))?;
     if !lockfile
         .packages
         .iter()
@@ -388,19 +386,19 @@ fn check_dlx_execution_engines(
             if package.optional {
                 continue;
             }
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Exec(format!(
                 "dlx dependency '{}@{}' is missing; retry with --refresh",
                 package.name, package.version
             )));
         };
         let manifest =
             lpm_workspace::read_package_json(&path.join("package.json")).map_err(|error| {
-                LpmError::Script(format!("invalid installed dlx dependency: {error}"))
+                LpmError::Exec(format!("invalid installed dlx dependency: {error}"))
             })?;
         if manifest.name.as_deref() != Some(package.name.as_str())
             || manifest.version.as_deref() != Some(package.version.as_str())
         {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Exec(format!(
                 "dlx dependency '{}' differs from its lockfile; retry with --refresh",
                 package.name
             )));
@@ -415,12 +413,13 @@ fn check_dlx_execution_engines(
 /// The package `lpm create <initializer>` runs, following npm's
 /// initializer naming: `foo` → `create-foo`, `@scope` → `@scope/create`,
 /// `@scope/foo` → `@scope/create-foo`, keeping any `@version` suffix.
-pub fn initializer_package(initializer: &str) -> Result<String, LpmError> {
+/// The error is the message to show for a name that isn't an initializer.
+pub fn initializer_package(initializer: &str) -> Result<String, String> {
     let invalid = || {
-        LpmError::Script(format!(
+        format!(
             "`{}` is not an initializer name; try `lpm create vite`",
             lpm_common::sanitize_terminal_inline(initializer)
-        ))
+        )
     };
     if initializer.is_empty() || initializer.starts_with('-') || initializer.contains(['\\', ' ']) {
         return Err(invalid());
@@ -493,7 +492,7 @@ async fn dlx_under_store_lock(
         let install = lpm_runner::isolate::IsolatedInstall::ephemeral(
             &target.install_spec, cache_dir, std::time::Duration::from_secs(lpm_runner::dlx::CACHE_TTL_SECS),
         );
-        let cache_parent = install.root().parent().ok_or_else(|| LpmError::Script("dlx cache has no parent".into()))?;
+        let cache_parent = install.root().parent().ok_or_else(|| LpmError::Internal("dlx cache has no parent".into()))?;
         lpm_runner::dlx::create_cache_dir(cache_parent)?;
         let lock_path = cache_parent.join(".entry-locks").join(format!("{}.lock", lpm_runner::dlx::deterministic_hash(&entry_key)));
         let mut force_refresh = options.refresh;

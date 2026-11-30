@@ -1,4 +1,4 @@
-use super::parsers::parse_advisor_slug;
+use super::parsers::{parse_advisor_slug, parse_global_alias, parse_script_policy};
 use super::{InstallOmitCli, LinkerCli, OutdatedRegistryScope};
 use crate::commands;
 use clap::Args;
@@ -27,13 +27,14 @@ pub(crate) struct ResolveArgs {
 pub(crate) struct InstallArgs {
     /// Packages to install (e.g., express@^4.0.0, @lpm.dev/neo.highlight).
     /// If omitted, installs all dependencies from package.json.
+    #[arg(required_if_eq("global", "true"))]
     pub(crate) packages: Vec<String>,
 
     /// Install every package in the owning workspace.
     ///
     /// Discovers the workspace once, installs members in dependency order,
     /// and installs the workspace root last.
-    #[arg(short = 'r', long)]
+    #[arg(short = 'r', long, conflicts_with = "packages")]
     pub(crate) recursive: bool,
 
     /// Install only the current project, even at a workspace root.
@@ -47,7 +48,7 @@ pub(crate) struct InstallArgs {
     pub(crate) workspace_concurrency: Option<std::num::NonZeroUsize>,
 
     /// Save as devDependencies instead of dependencies.
-    #[arg(long, short = 'D')]
+    #[arg(long, short = 'D', conflicts_with = "prod")]
     pub(crate) save_dev: bool,
 
     /// Omit dependency types from node_modules.
@@ -60,11 +61,11 @@ pub(crate) struct InstallArgs {
 
     /// Install without network (use lockfile + global store only).
     /// Cannot be combined with package specs.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "packages")]
     pub(crate) offline: bool,
 
     /// Refuse to update lpm.lock; fail if package.json and lpm.lock differ.
-    #[arg(long, conflicts_with = "no_frozen_lockfile")]
+    #[arg(long, conflicts_with_all = ["no_frozen_lockfile", "packages"])]
     pub(crate) frozen_lockfile: bool,
 
     /// Disable the CI default frozen-lockfile behavior for this install.
@@ -315,6 +316,7 @@ pub(crate) struct InstallArgs {
     #[arg(
         long,
         value_name = "deny|allow|triage",
+        value_parser = parse_script_policy,
         conflicts_with_all = ["yolo", "triage_alias"],
     )]
     pub(crate) policy: Option<String>,
@@ -449,6 +451,7 @@ pub(crate) struct InstallArgs {
         require_equals = true,
         default_missing_value = "default",
         conflicts_with_all = ["exact", "tilde", "save_prefix"],
+        requires = "packages",
     )]
     pub(crate) catalog: Option<String>,
 
@@ -457,7 +460,33 @@ pub(crate) struct InstallArgs {
     /// entries on PATH via `~/.lpm/bin/`.
     ///
     /// Example: `lpm install --global eslint`, `lpm install -g typescript`
-    #[arg(long, short = 'g')]
+    #[arg(
+        long,
+        short = 'g',
+        conflicts_with_all = [
+            "recursive",
+            "save_dev",
+            "omit",
+            "prod",
+            "offline",
+            "frozen_lockfile",
+            "no_frozen_lockfile",
+            "force",
+            "skills",
+            "timing",
+            "audit_after_install",
+            "no_audit_after_install",
+            "workspace_concurrency",
+            "filter",
+            "filter_prod",
+            "changed_files_ignore_pattern",
+            "test_pattern",
+            "workspace_root",
+            "fail_if_no_match",
+            "yes",
+            "catalog",
+        ],
+    )]
     pub(crate) global: bool,
 
     /// Resolve a command-name collision by transferring ownership of
@@ -468,7 +497,7 @@ pub(crate) struct InstallArgs {
     /// Repeatable. Only meaningful with `-g`.
     ///
     /// Example: `lpm install -g foo --replace-bin serve --replace-bin lint`
-    #[arg(long = "replace-bin", value_name = "CMD")]
+    #[arg(long = "replace-bin", value_name = "CMD", requires = "global")]
     pub(crate) replace_bin: Vec<String>,
 
     /// Install a declared bin under a different PATH name.
@@ -480,7 +509,12 @@ pub(crate) struct InstallArgs {
     /// shim; only `<alias>` is. Only meaningful with `-g`.
     ///
     /// Example: `lpm install -g foo --alias serve=foo-serve,lint=foo-lint`
-    #[arg(long = "alias", value_name = "ORIG=ALIAS")]
+    #[arg(
+        long = "alias",
+        value_name = "ORIG=ALIAS",
+        value_parser = parse_global_alias,
+        requires = "global"
+    )]
     pub(crate) alias: Vec<String>,
 
     /// Engage strict sandbox for this install's lifecycle scripts —
@@ -527,6 +561,7 @@ pub(crate) struct InstallArgs {
 #[derive(Args)]
 pub(crate) struct UninstallArgs {
     /// Packages to remove (e.g., express, @lpm.dev/neo.highlight).
+    #[arg(required_if_eq("global", "true"))]
     pub(crate) packages: Vec<String>,
 
     /// filter workspace members. Same grammar as
@@ -581,7 +616,19 @@ pub(crate) struct UninstallArgs {
     ///
     /// Equivalent to `lpm global remove <pkg>` — both invocations
     /// route through the same `uninstall_global` implementation.
-    #[arg(long, short = 'g')]
+    #[arg(
+        long,
+        short = 'g',
+        conflicts_with_all = [
+            "filter",
+            "filter_prod",
+            "changed_files_ignore_pattern",
+            "test_pattern",
+            "workspace_root",
+            "fail_if_no_match",
+            "yes",
+        ],
+    )]
     pub(crate) global: bool,
 }
 
@@ -780,6 +827,7 @@ pub(crate) struct RebuildArgs {
     #[arg(
         long,
         value_name = "deny|allow|triage",
+        value_parser = parse_script_policy,
         conflicts_with_all = ["rebuild_yolo", "rebuild_triage_alias"],
     )]
     pub(crate) policy: Option<String>,

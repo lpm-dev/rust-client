@@ -43,6 +43,36 @@ pub(super) fn parse_canonical_release_version(raw: &str) -> Result<String, Strin
     Ok(canonical)
 }
 
+/// clap `value_parser` for `--policy`: a known lifecycle-script policy.
+pub(super) fn parse_script_policy(raw: &str) -> Result<String, String> {
+    crate::script_policy_config::ScriptPolicy::parse(raw)
+        .map(|_| raw.to_owned())
+        .map_err(|error| error.to_string())
+}
+
+/// clap `value_parser` for one `--alias` value on `lpm install -g`. Checks
+/// its own mappings; whether they agree with the other `--alias` and
+/// `--replace-bin` values is checked once all are parsed.
+pub(super) fn parse_global_alias(raw: &str) -> Result<String, String> {
+    let value = [raw.to_owned()];
+    crate::commands::install_global::CollisionResolution::parse_from_flags(&[], &value)?;
+    let [value] = value;
+    Ok(value)
+}
+
+/// clap `value_parser` for `lpm create <initializer>`: the package the
+/// initializer names, such as `create-vite` for `vite`.
+pub(super) fn parse_initializer(raw: &str) -> Result<String, String> {
+    crate::commands::run::initializer_package(raw)
+}
+
+/// clap `value_parser` for the `lpm exec` binary: a project-local binary
+/// name, never a file path.
+pub(super) fn parse_local_bin_name(raw: &str) -> Result<String, String> {
+    lpm_runner::script::validate_local_bin_name(raw)?;
+    Ok(raw.to_owned())
+}
+
 pub(super) fn parse_rfc3339_utc(raw: &str) -> Result<lpm_common::Timestamp, String> {
     lpm_common::Timestamp::parse_rfc3339(raw)
         .map_err(|error| format!("expected an RFC 3339 timestamp: {error}"))

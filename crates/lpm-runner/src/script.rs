@@ -939,7 +939,7 @@ pub fn run_script_with_envs(
     extra_envs: &[(String, String)],
     bin_hint: &ManagedRuntimeHint,
 ) -> Result<(), LpmError> {
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     run_script_with_envs_and_config(
         project_dir,
         script_name,
@@ -1137,7 +1137,7 @@ pub fn run_dev_script_with_envs(
     bin_hint: &ManagedRuntimeHint,
     endpoint_options: DevScriptEndpointOptions,
 ) -> Result<(), LpmError> {
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     run_dev_script_with_envs_and_config(
         project_dir,
         extra_args,
@@ -1470,7 +1470,7 @@ fn run_script_with_output_at_path(
     path: &str,
     spawn: impl FnMut(&ShellCommand<'_>) -> Result<shell::CapturedOutput, LpmError>,
 ) -> Result<ScriptOutput, LpmError> {
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     run_script_with_output_at_path_and_config(
         project_dir,
         script_name,
@@ -1673,7 +1673,7 @@ fn run_command_buffered_named(
     extra_envs: &[(String, String)],
     bin_hint: &ManagedRuntimeHint,
 ) -> Result<ScriptOutput, LpmError> {
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     run_command_buffered_named_with_config(
         project_dir,
         task_name,
@@ -1846,7 +1846,7 @@ fn run_command_prefixed_named(
     color: &str,
     bin_hint: &ManagedRuntimeHint,
 ) -> Result<ScriptOutput, LpmError> {
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     run_command_prefixed_named_with_config(
         project_dir,
         task_name,
@@ -2012,7 +2012,7 @@ fn run_command_named_with_envs(
     extra_envs: &[(String, String)],
     bin_hint: &ManagedRuntimeHint,
 ) -> Result<(), LpmError> {
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     run_command_named_with_envs_and_config(
         project_dir,
         task_name,
@@ -2210,7 +2210,7 @@ fn build_configured_local_bin_command(
     stage: lpm_env::EnvStage,
     script_name: Option<&str>,
 ) -> Result<Command, LpmError> {
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     let explicit_mode = env_mode.or_else(|| {
         config
             .as_ref()?
@@ -2320,17 +2320,29 @@ pub fn local_bin_exists(project_dir: &Path, command_name: &str) -> bool {
     resolve_local_bin_path(project_dir, command_name).is_ok()
 }
 
-fn resolve_local_bin_path(project_dir: &Path, command_name: &str) -> Result<PathBuf, LpmError> {
+/// Check that `command_name` names a project-local binary rather than a
+/// file path, as `lpm exec` requires; the error is the message to show.
+pub fn validate_local_bin_name(command_name: &str) -> Result<(), String> {
     if command_name.trim().is_empty() {
-        return Err(LpmError::Script(
-            "`lpm exec` requires a project-local binary name".into(),
-        ));
+        return Err("`lpm exec` requires a project-local binary name".to_owned());
     }
     if is_path_like_command(command_name) {
-        return Err(LpmError::Script(format!(
+        return Err(format!(
             "`lpm exec` runs project-local binaries, not file paths. Use `lpm {command_name}` to run a JS/TS source file directly."
-        )));
+        ));
     }
+    Ok(())
+}
+
+fn require_local_bin_name(command_name: &str) -> Result<(), LpmError> {
+    validate_local_bin_name(command_name).map_err(|message| LpmError::Usage {
+        kind: lpm_common::UsageKind::InvalidValue,
+        message,
+    })
+}
+
+fn resolve_local_bin_path(project_dir: &Path, command_name: &str) -> Result<PathBuf, LpmError> {
+    require_local_bin_name(command_name)?;
 
     let bin_dirs = bin_path::find_bin_dirs(project_dir);
     resolve_local_bin_path_from_dirs(command_name, &bin_dirs)
@@ -2350,16 +2362,7 @@ fn resolve_local_bin_path_from_dirs(
     command_name: &str,
     bin_dirs: &[PathBuf],
 ) -> Result<PathBuf, LpmError> {
-    if command_name.trim().is_empty() {
-        return Err(LpmError::Script(
-            "`lpm exec` requires a project-local binary name".into(),
-        ));
-    }
-    if is_path_like_command(command_name) {
-        return Err(LpmError::Script(format!(
-            "`lpm exec` runs project-local binaries, not file paths. Use `lpm {command_name}` to run a JS/TS source file directly."
-        )));
-    }
+    require_local_bin_name(command_name)?;
 
     let candidate_names = local_bin_candidate_names(command_name);
     for bin_dir in bin_dirs {
@@ -2383,7 +2386,7 @@ fn resolve_local_bin_path_from_dirs(
                 .join(", ")
         )
     };
-    Err(LpmError::Script(format!(
+    Err(LpmError::NotFound(format!(
         "project-local binary '{command_name}' was not found ({searched}). Run `lpm install` to link dependencies, or use `lpm dlx <pkg>` to run a package without adding it to the project."
     )))
 }
@@ -2494,7 +2497,7 @@ fn run_command_captured_named(
     bin_hint: &ManagedRuntimeHint,
     reserve_stdout: bool,
 ) -> Result<ScriptOutput, LpmError> {
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     run_command_captured_named_with_config(
         project_dir,
         task_name,
@@ -2583,7 +2586,7 @@ fn run_command_captured_named_with_config(
 
 /// Resolve a development command, preferring an explicit lpm.json task command.
 pub fn script_command(project_dir: &Path, script_name: &str) -> Result<String, LpmError> {
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)?;
+    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     script_command_with_config(project_dir, script_name, config.as_ref())
 }
 
@@ -2651,7 +2654,7 @@ fn resolve_script_command_with_config_and_package(
                 Ok(package) => Some(package),
                 Err(lpm_workspace::WorkspaceError::NotFound(_)) => None,
                 Err(error) => {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::PackageJson(format!(
                         "failed to read package.json: {error}"
                     )));
                 }
@@ -2704,7 +2707,7 @@ fn resolve_script_command_with_config_and_package(
             .unwrap_or_default();
 
         if lpm_tasks.is_empty() {
-            Err(LpmError::Script(format!(
+            Err(LpmError::NotFound(format!(
                 "no '{script_name}' command configured; add scripts.{script_name} to package.json or tasks.{script_name}.command to lpm.json"
             )))
         } else {
@@ -2746,13 +2749,13 @@ pub fn list_scripts(project_dir: &Path) -> Result<Vec<(String, String)>, LpmErro
         }
         Err(lpm_workspace::WorkspaceError::NotFound(_)) => {}
         Err(error) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::PackageJson(format!(
                 "failed to read package.json: {error}"
             )));
         }
     }
 
-    if let Some(config) = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Script)? {
+    if let Some(config) = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)? {
         for (name, task) in &config.tasks {
             if let Some(cmd) = &task.command {
                 all_scripts
@@ -2763,7 +2766,7 @@ pub fn list_scripts(project_dir: &Path) -> Result<Vec<(String, String)>, LpmErro
     }
 
     if all_scripts.is_empty() {
-        return Err(LpmError::Script(
+        return Err(LpmError::NotFound(
             "no scripts found in package.json or lpm.json".into(),
         ));
     }
@@ -2776,7 +2779,7 @@ pub fn list_scripts(project_dir: &Path) -> Result<Vec<(String, String)>, LpmErro
 /// Build a descriptive "script not found" error with available scripts listed.
 fn script_not_found_error(script_name: &str, scripts: &HashMap<String, String>) -> LpmError {
     if scripts.is_empty() {
-        return LpmError::Script(format!(
+        return LpmError::NotFound(format!(
             "script '{script_name}' not found — no scripts defined in package.json or lpm.json"
         ));
     }
@@ -2788,13 +2791,13 @@ fn script_not_found_error(script_name: &str, scripts: &HashMap<String, String>) 
         .collect();
     available.sort();
     if available.is_empty() {
-        return LpmError::Script(format!(
+        return LpmError::NotFound(format!(
             "script '{script_name}' not found — no visible scripts defined in package.json or lpm.json"
         ));
     }
 
-    LpmError::Script(format!(
-        "script '{script_name}' not found. Available: {}",
+    LpmError::NotFound(format!(
+        "script '{script_name}' not found. Available: {}. Run `lpm run` to list scripts.",
         available.join(", ")
     ))
 }
