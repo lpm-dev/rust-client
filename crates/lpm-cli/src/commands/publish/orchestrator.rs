@@ -1,4 +1,4 @@
-use super::npm_artifact::prepare_npm_target_artifact;
+use super::npm_artifact::{prepare_npm_target_artifact, sigstore_signing_failed};
 use super::output::{
     DryRunSummary, format_lpm_publication_notice, format_multi_publish_partial_summary,
     format_multi_publish_success_summary, format_publish_retry_detail,
@@ -39,6 +39,33 @@ use lpm_registry::{PublishPreflightVerdict, RegistryClient};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// Names the package a failed Trusted Publisher exchange was for, keeping
+/// the failure's own code.
+fn trusted_publisher_exchange_failed(error: LpmError, package: &str) -> LpmError {
+    relayed_with_context(
+        error,
+        &format!("Trusted Publisher exchange for {package}"),
+        format_args!("Trusted Publisher exchange failed for {package}"),
+    )
+}
+
+/// An error a publish step relays with what the step was doing, keeping the
+/// error's own code: a registry's answer names `subject`, and any other
+/// error carries `context` in its message, or in a warning when its message
+/// can't carry it.
+fn relayed_with_context(
+    error: LpmError,
+    subject: &str,
+    context: std::fmt::Arguments<'_>,
+) -> LpmError {
+    match error {
+        LpmError::RegistryHttp(ref answer) if answer.subject.is_none() => {
+            error.with_registry_subject(subject)
+        }
+        error => crate::commands::npmrc::report_note(error.with_note(context)),
+    }
+}
 
 struct NpmFilePreflightInput<'a> {
     provenance_request: &'a ProvenanceRequest,
@@ -113,28 +140,31 @@ impl ReleasePublishClients {
         })
     }
 
-    async fn exchange_registry_publish_token(
-        &self,
-        registry_url: &str,
-        package_name: &str,
+    /// The release's Trusted Publisher exchange of its CI identity for a
+    /// publish token for `package_name`, or `None` when the release has no
+    /// CI identity to exchange.
+    fn registry_publish_token_exchange<'a>(
+        &'a self,
+        registry_url: &'a str,
+        package_name: &'a str,
         publication_wait_timeout: Option<std::time::Duration>,
-    ) -> Result<oidc::OidcToken, LpmError> {
-        let client = self.registry_oidc.as_ref().ok_or_else(|| {
-            LpmError::Registry("release registry OIDC client is unavailable".into())
-        })?;
-        oidc::validate_registry_exchange_url(registry_url)?;
-        let provider_jwt = self
-            .registry_provider_jwt
-            .get_or_try_init(oidc::resolve_registry_exchange_jwt)
-            .await?;
-        oidc::exchange_publish_oidc_token_with_client_and_jwt(
-            client,
-            registry_url,
-            package_name,
-            provider_jwt,
-            publication_wait_timeout,
-        )
-        .await
+    ) -> Option<impl std::future::Future<Output = Result<oidc::OidcToken, LpmError>> + 'a> {
+        let client = self.registry_oidc.as_ref()?;
+        Some(async move {
+            oidc::validate_registry_exchange_url(registry_url)?;
+            let provider_jwt = self
+                .registry_provider_jwt
+                .get_or_try_init(oidc::resolve_registry_exchange_jwt)
+                .await?;
+            oidc::exchange_publish_oidc_token_with_client_and_jwt(
+                client,
+                registry_url,
+                package_name,
+                provider_jwt,
+                publication_wait_timeout,
+            )
+            .await
+        })
     }
 }
 
@@ -310,16 +340,12 @@ impl PublishIntent {
             PublishTarget::Lpm => {
                 let light_permit = permits.acquire_light().await?;
                 let oidc_client;
-                let client = if clients.registry_oidc.is_some() {
-                    let oidc_token = clients
-                        .exchange_registry_publish_token(client.base_url(), &resolved.name, None)
-                        .await
-                        .map_err(|error| {
-                            LpmError::Registry(format!(
-                                "Trusted Publisher exchange failed for {}: {error}",
-                                resolved.name
-                            ))
-                        })?;
+                let client = if let Some(exchange) =
+                    clients.registry_publish_token_exchange(client.base_url(), &resolved.name, None)
+                {
+                    let oidc_token = exchange.await.map_err(|error| {
+                        trusted_publisher_exchange_failed(error, &resolved.name)
+                    })?;
                     oidc_client = client
                         .clone_with_config()
                         .with_token_override(oidc_token.token);
@@ -1521,30 +1547,26 @@ async fn execute_prepared_inner(
         let resolved_lpm_name = target_names.get("lpm").ok_or_else(|| {
             LpmError::Registry("no resolved LPM.dev package name for OIDC exchange".into())
         })?;
-        let oidc_token = if let Some(release_clients) =
-            release_clients.filter(|clients| clients.registry_oidc.is_some())
-        {
-            release_clients
-                .exchange_registry_publish_token(
+        let release_exchange = release_clients.and_then(|clients| {
+            clients.registry_publish_token_exchange(
+                client.base_url(),
+                resolved_lpm_name,
+                publication_wait_timeout,
+            )
+        });
+        let oidc_token = match release_exchange {
+            Some(exchange) => exchange.await,
+            None => {
+                oidc::exchange_publish_oidc_token(
+                    client,
                     client.base_url(),
                     resolved_lpm_name,
                     publication_wait_timeout,
                 )
                 .await
-        } else {
-            oidc::exchange_publish_oidc_token(
-                client,
-                client.base_url(),
-                resolved_lpm_name,
-                publication_wait_timeout,
-            )
-            .await
+            }
         }
-        .map_err(|error| {
-            LpmError::Registry(format!(
-                "Trusted Publisher exchange failed for {resolved_lpm_name}: {error}"
-            ))
-        })?;
+        .map_err(|error| trusted_publisher_exchange_failed(error, resolved_lpm_name))?;
         if let Some(timeout) = publication_wait_timeout {
             oidc_token.publication_status_token_for_wait(timeout)?;
             oidc_token_for_wait = Some(oidc_token.clone());
@@ -1584,9 +1606,13 @@ async fn execute_prepared_inner(
             Ok(prev) => Some(prev),
             Err(error) if error.is_not_found() => None,
             Err(error) => {
-                return Err(LpmError::Registry(format!(
-                    "could not check previously published skills for {resolved_lpm_name}: {error}"
-                )));
+                return Err(relayed_with_context(
+                    error,
+                    &format!("previously published skills of {resolved_lpm_name}"),
+                    format_args!(
+                        "could not check previously published skills for {resolved_lpm_name}"
+                    ),
+                ));
             }
         };
         if let Some(prev) = prev
@@ -1629,21 +1655,40 @@ async fn execute_prepared_inner(
     if dry_run {
         if targets_lpm {
             let request = lpm_target_request(lpm_source)?;
-            let refusal = match client
+            match client
                 .publish_preflight(request.name, &version, Some(request.tarball.len() as u64))
                 .await
             {
-                Ok(PublishPreflightVerdict::Accepted(_)) => None,
-                Ok(PublishPreflightVerdict::Refused { error, .. }) => {
-                    Some(lpm_common::sanitize_terminal_inline(&error).into_owned())
+                Ok(PublishPreflightVerdict::Accepted(_)) => {}
+                Ok(PublishPreflightVerdict::Refused {
+                    status,
+                    code,
+                    error,
+                    ..
+                }) => {
+                    let refusal = lpm_common::sanitize_terminal_inline(&error);
+                    let message = format!(
+                        "LPM.dev publish preflight failed for {}@{version}: {refusal}",
+                        request.name
+                    );
+                    return Err(
+                        if lpm_dev_has_the_version(status, code.as_deref(), &refusal, &version) {
+                            LpmError::VersionExists(message)
+                        } else {
+                            LpmError::Registry(message)
+                        },
+                    );
                 }
-                Err(error) => Some(error.to_string()),
-            };
-            if let Some(refusal) = refusal {
-                return Err(LpmError::Registry(format!(
-                    "LPM.dev publish preflight failed for {}@{version}: {refusal}",
-                    request.name
-                )));
+                Err(error) => {
+                    return Err(relayed_with_context(
+                        error,
+                        &format!("{}@{version}", request.name),
+                        format_args!(
+                            "LPM.dev publish preflight failed for {}@{version}",
+                            request.name
+                        ),
+                    ));
+                }
             }
         }
         if !npm_version_preflighted && targets.iter().any(is_npm_compatible_target) {
@@ -1847,10 +1892,7 @@ async fn execute_prepared_inner(
 
                         // --provenance is strict: fail if Sigstore fails
                         let bundle = sigstore::sign_and_record(&context.jwt, &slsa_json).await
-                            .map_err(|e| LpmError::Registry(format!(
-                                "Sigstore provenance failed: {e}. \
-                                 Publish aborted because --provenance requires successful provenance generation."
-                            )))?;
+                            .map_err(|error| sigstore_signing_failed(error, "--provenance"))?;
 
                         if !json_output {
                             install_ui::done("Sigstore provenance generated and recorded in Rekor");
@@ -3599,5 +3641,70 @@ mod rewritten_tarball_tests {
         let tarball = &rewritten["target-name"];
 
         assert_eq!(tarball.read_data().unwrap(), tarball.read_data().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod relayed_error_tests {
+    use super::{relayed_with_context, trusted_publisher_exchange_failed};
+    use lpm_common::LpmError;
+
+    fn lpm_dev_answer(status: u16) -> lpm_common::RegistryHttpError {
+        lpm_common::RegistryHttpError {
+            status,
+            registry: "https://lpm.dev".into(),
+            registry_kind: lpm_common::RegistryKind::Lpm,
+            code: None,
+            message: "publisher policy denied".into(),
+            message_from_registry: true,
+            body_kind: lpm_common::RegistryBodyKind::Json,
+            request_id: None,
+            retry_after_secs: None,
+            notice: None,
+            subject: None,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_trusted_publisher_exchange_keeps_a_network_failure_s_code_and_names_the_package() {
+        let error = trusted_publisher_exchange_failed(
+            LpmError::Network("connection refused".into()),
+            "@lpm.dev/acme.widget",
+        );
+
+        assert_eq!(error.error_code(), "network");
+        assert_eq!(
+            error.to_string(),
+            "network error: connection refused; Trusted Publisher exchange failed for @lpm.dev/acme.widget"
+        );
+    }
+
+    #[test]
+    fn a_relayed_registry_refusal_keeps_its_status_code_and_names_its_subject() {
+        let error = relayed_with_context(
+            LpmError::RegistryHttp(Box::new(lpm_dev_answer(403))),
+            "previously published skills of @lpm.dev/acme.widget",
+            format_args!("could not check previously published skills for @lpm.dev/acme.widget"),
+        );
+
+        assert_eq!(error.error_code(), "forbidden");
+        assert!(
+            error
+                .to_string()
+                .starts_with("previously published skills of @lpm.dev/acme.widget: "),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_relayed_rate_limit_keeps_its_code() {
+        let error = relayed_with_context(
+            LpmError::RegistryHttp(Box::new(lpm_dev_answer(429))),
+            "@lpm.dev/acme.widget@1.0.0",
+            format_args!("LPM.dev publish preflight failed for @lpm.dev/acme.widget@1.0.0"),
+        );
+
+        assert_eq!(error.error_code(), "rate_limited");
     }
 }

@@ -41,12 +41,7 @@ pub(crate) async fn prepare_npm_target_artifact(
 
                 let bundle = sigstore::sign_and_record(&context.jwt, &slsa_json)
                     .await
-                    .map_err(|e| {
-                        LpmError::Registry(format!(
-                            "Sigstore provenance failed: {e}. \
-                             Publish aborted because provenance requires successful provenance generation."
-                        ))
-                    })?;
+                    .map_err(|error| sigstore_signing_failed(error, "provenance"))?;
 
                 if !input.json_output {
                     install_ui::done_untrusted(&format!(
@@ -79,6 +74,15 @@ pub(crate) async fn prepare_npm_target_artifact(
         version_data,
         provenance_attachment,
     })
+}
+
+/// Says the publish stopped because Sigstore signing failed, keeping the
+/// signing failure's own code. `requirement` names what asked for the
+/// provenance.
+pub(super) fn sigstore_signing_failed(error: LpmError, requirement: &str) -> LpmError {
+    crate::commands::npmrc::report_note(error.with_note(format!(
+        "Sigstore provenance failed. Publish aborted because {requirement} requires successful provenance generation."
+    )))
 }
 
 pub(crate) async fn load_provenance_file(path: &Path) -> Result<LoadedProvenanceFile, LpmError> {
@@ -433,6 +437,27 @@ fn validate_provenance_statement_subject(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_sigstore_signing_keeps_its_own_code_and_says_the_publish_stopped() {
+        let error = sigstore_signing_failed(
+            LpmError::Network("Fulcio request failed: connection refused".into()),
+            "--provenance",
+        );
+
+        assert_eq!(error.error_code(), "network");
+        let message = error.to_string();
+        assert!(
+            message.contains("Fulcio request failed: connection refused"),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "Sigstore provenance failed. Publish aborted because --provenance requires successful provenance generation."
+            ),
+            "{message}"
+        );
+    }
 
     fn statement_with_subject(subject: &str, sha512: &str) -> serde_json::Value {
         serde_json::json!({

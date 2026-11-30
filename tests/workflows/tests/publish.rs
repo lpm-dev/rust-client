@@ -810,10 +810,7 @@ async fn publish_publishes_no_target_when_lpm_dev_refuses_the_token() {
     assert!(!output.status.success(), "{stdout}");
     let envelope = parse_json_output(&output.stdout);
     assert!(
-        envelope["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("authentication failed"))
-            && envelope.get("results").is_none(),
+        envelope["error_code"] == "auth_required" && envelope.get("results").is_none(),
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );

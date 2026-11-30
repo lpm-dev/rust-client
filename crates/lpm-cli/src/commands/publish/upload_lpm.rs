@@ -109,9 +109,7 @@ pub(super) async fn lpm_second_factor(
     let (mfa_enabled, passkey_enabled) = match whoami {
         Ok(second_factors) => second_factors,
         Err(error) => {
-            let refused = refuses_the_token(&error);
-            let error = LpmError::Registry(format!("authentication failed: {error}"));
-            return Err(if refused {
+            return Err(if refuses_the_token(&error) {
                 OtpFailure::Final(error)
             } else {
                 OtpFailure::AccountUnread(error)

@@ -1006,7 +1006,9 @@ fn dump_swift_manifest_from_publish_artifact_with_command(
         writer.flush().map_err(LpmError::Io)?;
         Ok(std::ops::ControlFlow::<()>::Continue(()))
     })
-    .map_err(swift_inspection_error)?;
+    .map_err(|error| {
+        crate::commands::npmrc::report_note(error.with_note("Swift manifest inspection failed"))
+    })?;
     #[cfg(target_os = "macos")]
     let apple_developer_dir = if program == std::ffi::OsStr::new("swift") {
         Some(apple_swift_developer_directory()?)
