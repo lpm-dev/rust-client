@@ -410,6 +410,10 @@ static ENGINES: &[EngineDef] = &[
     },
 ];
 
+fn current_engine_platform() -> Result<Platform, LpmError> {
+    Platform::detect().map_err(|unsupported| LpmError::Engine(unsupported.to_string()))
+}
+
 pub async fn ensure_engine(
     engine_name: &str,
     pinned_version: Option<&str>,
@@ -417,7 +421,7 @@ pub async fn ensure_engine(
 ) -> Result<PathBuf, LpmError> {
     let def = get_engine(engine_name)
         .ok_or_else(|| LpmError::Engine(format!("unknown engine: '{engine_name}'")))?;
-    let platform = Platform::current()?;
+    let platform = current_engine_platform()?;
     let platform_str = platform.to_string();
     let version = resolve_engine_version(def, pinned_version, &platform_str)?;
     let asset = resolve_engine_asset(def, &version, &platform_str)?;
@@ -472,14 +476,14 @@ pub fn resolve_engine_version_for_current_platform(
 ) -> Result<String, LpmError> {
     let def = get_engine(engine_name)
         .ok_or_else(|| LpmError::Engine(format!("unknown engine: '{engine_name}'")))?;
-    let platform = Platform::current()?.to_string();
+    let platform = current_engine_platform()?.to_string();
     resolve_engine_version(def, pinned_version, &platform)
 }
 
 pub fn get_latest_engine_version(engine_name: &str) -> Result<String, LpmError> {
     let def = get_engine(engine_name)
         .ok_or_else(|| LpmError::Engine(format!("unknown engine: '{engine_name}'")))?;
-    let platform = Platform::current()?.to_string();
+    let platform = current_engine_platform()?.to_string();
     Ok(read_cached_engine_selected(def.name, &platform)
         .filter(|cached| crate::versions::is_newer_semver(cached, def.latest_version))
         .unwrap_or_else(|| def.latest_version.to_string()))
@@ -924,7 +928,7 @@ async fn run_engine_update_under_lock(
         },
     );
 
-    let platform = Platform::current()?;
+    let platform = current_engine_platform()?;
     let platform_str = platform.to_string();
     let (latest_version, fetched_asset) = match def.name {
         "rolldown" => fetch_latest_rolldown_asset_for_platform(&platform_str).await?,

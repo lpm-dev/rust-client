@@ -221,7 +221,7 @@ async fn fetch_releases_at(
             .map_err(|e| LpmError::Network(format!("failed to read Bun release index: {e}")))?;
         remaining_bytes = remaining_bytes.saturating_sub(body.len());
         let mut batch: Vec<BunRelease> = serde_json::from_slice(&body)
-            .map_err(|e| LpmError::Script(format!("failed to parse Bun releases: {e}")))?;
+            .map_err(|e| LpmError::Runtime(format!("failed to parse Bun releases: {e}")))?;
         if batch.len() > 100 {
             return Err(LpmError::Network(
                 "Bun release page exceeds 100 entries".into(),
@@ -235,7 +235,7 @@ async fn fetch_releases_at(
                 releases,
             };
             let bytes = serde_json::to_vec(&index).map_err(|e| {
-                LpmError::Script(format!("failed to encode Bun release cache: {e}"))
+                LpmError::Runtime(format!("failed to encode Bun release cache: {e}"))
             })?;
             if bytes.len() <= lpm_common::STATE_FILE_SIZE_CAP_BYTES as usize {
                 if let Some(parent) = cache_path.parent() {
@@ -255,7 +255,7 @@ async fn fetch_releases_at(
 pub fn validate_version_spec(spec: &str) -> Result<(), LpmError> {
     let normalized = normalize_spec(spec);
     if node::is_channel_spec(normalized) && !normalized.eq_ignore_ascii_case("latest") {
-        return Err(LpmError::Script(
+        return Err(LpmError::InvalidVersionRange(
             "Bun does not publish an LTS channel; use bun@latest or bun@<version>".into(),
         ));
     }

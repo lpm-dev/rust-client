@@ -130,7 +130,7 @@ pub fn node_version_dir(version: &str) -> Result<PathBuf, LpmError> {
 
 pub(crate) fn validate_exact_version(version: &str) -> Result<(), LpmError> {
     lpm_semver::Version::parse(version).map_err(|_| {
-        LpmError::Script(format!(
+        LpmError::InvalidVersion(format!(
             "invalid managed runtime version '{version}': expected an exact semantic version"
         ))
     })?;
@@ -257,7 +257,7 @@ pub async fn fetch_index(client: &reqwest::Client) -> Result<Vec<NodeRelease>, L
         .map_err(|e| LpmError::Network(format!("failed to read node index body: {e}")))?;
 
     let releases: Vec<NodeRelease> = serde_json::from_slice(&body)
-        .map_err(|e| LpmError::Script(format!("failed to parse node index: {e}")))?;
+        .map_err(|e| LpmError::Runtime(format!("failed to parse node index: {e}")))?;
 
     // Cache it without exposing a truncate-then-write window.
     if let Some(parent) = cache_path.parent() {
@@ -305,7 +305,7 @@ pub fn validate_version_spec(spec: &str) -> Result<(), LpmError> {
         && (is_channel_spec(spec)
             || lpm_semver::StrictVersionReq::parse(spec).is_ok_and(|range| !range.is_empty()));
     if !valid {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::InvalidVersionRange(format!(
             "invalid runtime version selector '{spec}'"
         )));
     }
