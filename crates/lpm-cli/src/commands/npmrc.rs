@@ -1083,14 +1083,9 @@ impl ReplacementSecrets<'_> {
     /// `message`, from the Registry, on one bounded line and without the
     /// secrets or any URL's credentials.
     fn sanitize(&self, message: &str) -> String {
-        lpm_registry::registry_text_without_secrets(message, |text| {
-            if let std::borrow::Cow::Owned(redacted) =
-                lpm_common::redact_exact_secret(text, self.pending_token)
-            {
-                *text = redacted;
-            }
-            self.sent.redact(text);
-        })
+        let mut secrets = self.sent.secrets();
+        secrets.push(self.pending_token);
+        lpm_registry::registry_text_without_secrets(message, &secrets)
     }
 
     /// `error`, a failure reading the Registry's answer, without the
@@ -1107,11 +1102,7 @@ impl ReplacementSecrets<'_> {
 /// `message`, from the Registry, on one bounded line and without `secret`
 /// or any URL's credentials.
 fn sanitize_registry_message(message: &str, secret: &str) -> String {
-    lpm_registry::registry_text_without_secrets(message, |text| {
-        if let std::borrow::Cow::Owned(redacted) = lpm_common::redact_exact_secret(text, secret) {
-            *text = redacted;
-        }
-    })
+    lpm_registry::registry_text_without_secrets(message, &[secret])
 }
 
 pub(super) struct SelfRevokeError {

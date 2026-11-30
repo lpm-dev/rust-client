@@ -497,6 +497,7 @@ impl RegistryClient {
                 status,
                 body,
                 facts,
+                credentials,
                 ..
             }) => {
                 let json = serde_json::from_str::<serde_json::Value>(&body).ok();
@@ -504,22 +505,28 @@ impl RegistryClient {
                     json.as_ref()
                         .and_then(|json| json.get(field))
                         .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
                 };
-                let error = text("error").unwrap_or_else(|| {
-                    let status = reqwest::StatusCode::from_u16(status)
-                        .map_or_else(|_| status.to_string(), |status| status.to_string());
-                    format!("HTTP {status}")
-                });
+                let secrets = credentials.secrets();
+                let error = text("error")
+                    .map(|error| super::error_body::registry_text_without_secrets(error, &secrets))
+                    .filter(|error| !error.is_empty())
+                    .unwrap_or_else(|| {
+                        let status = reqwest::StatusCode::from_u16(status)
+                            .map_or_else(|_| status.to_string(), |status| status.to_string());
+                        format!("HTTP {status}")
+                    });
+                let code =
+                    text("code").and_then(|code| super::error_body::shown_code(code, &secrets));
                 return Ok(PublishPreflightVerdict::Refused {
                     status,
-                    code: text("code"),
+                    code,
                     error,
                     body,
                     retry_after_secs: facts.retry_after_secs,
                     request_id: facts.request_id,
                     notice: facts.notice,
                     registry: self.base_url.clone(),
+                    credentials,
                 });
             }
         };
@@ -1183,7 +1190,8 @@ fn validate_search_registry_base(base_url: &str) -> Result<(), LpmError> {
 impl PublishPreflightVerdict {
     /// The accepted answer, or the refusal as the error any other request's
     /// failure is (see [`super::transport::lpm_refusal`]), with the
-    /// Registry's message where its body gives one, and the body otherwise.
+    /// Registry's message where its body gives one, and the body otherwise,
+    /// without the credentials the request carried.
     pub fn into_result(self) -> Result<PublishPreflightResponse, LpmError> {
         match self {
             Self::Accepted(response) => Ok(response),
@@ -1194,6 +1202,7 @@ impl PublishPreflightVerdict {
                 request_id,
                 notice,
                 registry,
+                credentials,
                 ..
             } => Err(super::transport::lpm_refusal(
                 status,
@@ -1204,6 +1213,7 @@ impl PublishPreflightVerdict {
                     notice: notice.as_deref(),
                 },
                 &registry,
+                &credentials,
             )),
         }
     }

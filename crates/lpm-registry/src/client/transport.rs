@@ -4,10 +4,7 @@ use lpm_common::RegistryKind;
 
 mod error_redaction;
 pub use error_redaction::SentCredentials;
-use error_redaction::{
-    answer_facts, read_error_text_redacting, read_request_error_text, redact_credentials,
-    redact_secret,
-};
+use error_redaction::read_error_text_redacting;
 
 pub(super) enum PublishSafeResponse {
     Response(reqwest::Response),
@@ -106,19 +103,19 @@ impl RegistryClient {
                 request = request.header(header, value);
             }
             let request = build_request(request)?;
-            let sent = request.headers().clone();
+            let credentials = SentCredentials::of(request.headers());
             let response = self.send_built_once_preserving_status(request).await?;
             let status = response.status();
             // A refusal keeps its status and code, and a proxy's HTML page
             // reads as what it is rather than as unparseable JSON.
             if !status.is_success() {
                 let origin = self.registry_origin(response.url());
-                let facts = answer_facts(response.headers(), &sent);
-                let body = read_error_text_redacting(response, &sent).await;
-                let redact = |text: &mut String| redact_credentials(text, &sent);
+                let secrets = credentials.secrets();
+                let facts = AnswerFacts::from_headers(response.headers(), &secrets);
+                let body = read_error_text_redacting(response, &credentials).await;
                 if status == reqwest::StatusCode::UNAUTHORIZED {
                     return Err(second_factor_or_unauthorized(
-                        &facts, &body, &origin, command, operation, &redact,
+                        &facts, &body, &origin, command, operation, &secrets,
                     ));
                 }
                 return Err(registry_refusal(
@@ -126,7 +123,7 @@ impl RegistryClient {
                     &facts,
                     &body,
                     &origin,
-                    &redact,
+                    &secrets,
                 ));
             }
             let parsed = parse_capped_api_json::<serde_json::Value>(
@@ -162,23 +159,23 @@ impl RegistryClient {
                     .json(body)
                     .bearer_auth(&bearer),
             )?;
-            let sent = request.headers().clone();
+            let credentials = SentCredentials::of(request.headers());
             let response = self.send_built_once_preserving_status(request).await?;
             let status = response.status();
             if !status.is_success() {
                 let origin = self.registry_origin(response.url());
-                let facts = answer_facts(response.headers(), &sent);
-                let body = read_error_text_redacting(response, &sent).await;
-                let redact = |text: &mut String| redact_credentials(text, &sent);
+                let secrets = credentials.secrets();
+                let facts = AnswerFacts::from_headers(response.headers(), &secrets);
+                let body = read_error_text_redacting(response, &credentials).await;
                 if status == reqwest::StatusCode::UNAUTHORIZED {
-                    return Err(unauthorized(&facts, &body, &origin, &redact));
+                    return Err(unauthorized(&facts, &body, &origin, &secrets));
                 }
                 return Err(registry_refusal(
                     status.as_u16(),
                     &facts,
                     &body,
                     &origin,
-                    &redact,
+                    &secrets,
                 ));
             }
             parse_capped_api_json::<serde_json::Value>(response, &format!("{operation} response"))
@@ -308,8 +305,9 @@ impl RegistryClient {
     /// Every non-401 HTTP status remains available to the caller, with the
     /// credentials the request carried, for the caller to keep out of
     /// anything it shows from the answer. `body_secrets` are what `body`
-    /// carries that no answer may repeat, such as a token it hands over; a
-    /// 401's refusal leaves them out, with the request's credentials.
+    /// carries that no answer may repeat, such as a token it hands over,
+    /// which those credentials hold too; a 401's refusal leaves them all
+    /// out.
     pub async fn post_json_raw_status_with_recovery(
         &self,
         url: &str,
@@ -318,22 +316,17 @@ impl RegistryClient {
     ) -> Result<(reqwest::Response, SentCredentials), LpmError> {
         self.execute_with_recovery(AuthPosture::AuthRequired, || async {
             let request = self.post_json_request(url, body).await?;
-            let sent = request.headers().clone();
+            let credentials =
+                SentCredentials::of(request.headers()).with(body_secrets.iter().copied());
             let response = self.send_built_once_preserving_status(request).await?;
             if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                 let origin = self.registry_origin(response.url());
-                let redact = |text: &mut String| {
-                    redact_credentials(text, &sent);
-                    for secret in body_secrets {
-                        redact_secret(text, secret);
-                    }
-                };
-                let facts = AnswerFacts::from_headers(response.headers(), redact);
-                let mut text = read_capped_error_text(response).await;
-                redact(&mut text);
-                return Err(unauthorized(&facts, &text, &origin, &redact));
+                let secrets = credentials.secrets();
+                let facts = AnswerFacts::from_headers(response.headers(), &secrets);
+                let text = read_error_text_redacting(response, &credentials).await;
+                return Err(unauthorized(&facts, &text, &origin, &secrets));
             }
-            Ok((response, SentCredentials::of(&sent)))
+            Ok((response, credentials))
         })
         .await
     }
@@ -630,7 +623,7 @@ impl RegistryClient {
             let req = request_factory()?
                 .build()
                 .map_err(|e| LpmError::Network(format!("failed to build request: {e}")))?;
-            let headers = req.headers().clone();
+            let credentials = SentCredentials::of(req.headers()).with(bearer);
 
             let transfer = super::http::TransferClientProvider(self.http.as_ref());
             let first_party_scope = |url: &reqwest::Url| self.is_base_url_scope_parsed(url);
@@ -647,45 +640,39 @@ impl RegistryClient {
                     if matches!(status, 200..=299 | 304) {
                         return Ok(PublishSafeResponse::Response(response));
                     }
-                    let redact = |text: &mut String| {
-                        redact_credentials(text, &headers);
-                        if let Some(secret) = bearer {
-                            redact_secret(text, secret);
-                        }
-                    };
-                    let facts = AnswerFacts::from_headers(response.headers(), redact);
+                    let secrets = credentials.secrets();
+                    let facts = AnswerFacts::from_headers(response.headers(), &secrets);
                     let origin = self.registry_origin(response.url());
 
                     match status {
                         // Non-retryable client errors — fail immediately
                         401 => {
-                            let body = read_publish_error_text(response, &headers, bearer).await;
+                            let body = read_error_text_redacting(response, &credentials).await;
                             return Err(second_factor_or_unauthorized(
                                 &facts,
                                 &body,
                                 &origin,
                                 "lpm publish",
                                 "publish",
-                                &redact,
+                                &secrets,
                             ));
                         }
                         403 => {
-                            let body = read_publish_error_text(response, &headers, bearer).await;
+                            let body = read_error_text_redacting(response, &credentials).await;
                             if publish_refusal_is_version_exists(&body, published_version) {
                                 return Err(version_exists_error(published_version));
                             }
-                            return Err(registry_refusal(status, &facts, &body, &origin, &redact));
+                            return Err(registry_refusal(status, &facts, &body, &origin, &secrets));
                         }
                         404 => {
-                            let body = read_publish_error_text(response, &headers, bearer).await;
-                            return Err(registry_refusal(status, &facts, &body, &origin, &redact));
+                            let body = read_error_text_redacting(response, &credentials).await;
+                            return Err(registry_refusal(status, &facts, &body, &origin, &secrets));
                         }
 
                         // S4: 500 — do NOT retry. Server may have stored the version.
                         // Check if the version now exists on the registry.
                         500 => {
-                            let body_text =
-                                read_publish_error_text(response, &headers, bearer).await;
+                            let body_text = read_error_text_redacting(response, &credentials).await;
                             tracing::warn!("publish got HTTP 500 — checking if version was stored");
 
                             match self
@@ -708,7 +695,7 @@ impl RegistryClient {
                             }
 
                             return Err(registry_refusal(
-                                status, &facts, &body_text, &origin, &redact,
+                                status, &facts, &body_text, &origin, &secrets,
                             ));
                         }
 
@@ -719,9 +706,9 @@ impl RegistryClient {
                             } else {
                                 None
                             };
-                            let body = read_publish_error_text(response, &headers, bearer).await;
+                            let body = read_error_text_redacting(response, &credentials).await;
                             last_error =
-                                Some(registry_refusal(status, &facts, &body, &origin, &redact));
+                                Some(registry_refusal(status, &facts, &body, &origin, &secrets));
                             let Some(wait) = wait else {
                                 break;
                             };
@@ -734,9 +721,9 @@ impl RegistryClient {
 
                         // Retryable gateway errors only (NOT 500)
                         502..=504 => {
-                            let body = read_publish_error_text(response, &headers, bearer).await;
+                            let body = read_error_text_redacting(response, &credentials).await;
                             last_error =
-                                Some(registry_refusal(status, &facts, &body, &origin, &redact));
+                                Some(registry_refusal(status, &facts, &body, &origin, &secrets));
                             match self
                                 .reconcile_publish_artifact(
                                     encoded_name,
@@ -765,8 +752,8 @@ impl RegistryClient {
 
                         // Other errors — fail immediately
                         _ => {
-                            let body = read_publish_error_text(response, &headers, bearer).await;
-                            return Err(registry_refusal(status, &facts, &body, &origin, &redact));
+                            let body = read_error_text_redacting(response, &credentials).await;
+                            return Err(registry_refusal(status, &facts, &body, &origin, &secrets));
                         }
                     }
                 }
@@ -1038,25 +1025,27 @@ impl RegistryClient {
                     }
                     let retried = matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
                         && attempt < MAX_RETRIES;
-                    let facts = answer_facts(response.headers(), request.headers());
+                    let credentials = SentCredentials::of(request.headers());
+                    let secrets = credentials.secrets();
+                    let facts = AnswerFacts::from_headers(response.headers(), &secrets);
                     let origin =
                         self.answer_origin(&request, response.url(), routed_to_npm_transport);
-                    let redact = |text: &mut String| redact_credentials(text, request.headers());
                     if failed == FailedAnswer::Response && !retried {
+                        let body = read_error_text_redacting(response, &credentials).await;
                         return Ok(Answered::Failed(FailedResponse {
                             status,
-                            body: read_request_error_text(response, &request).await,
+                            body,
                             facts,
                             origin,
-                            credentials: SentCredentials::of(request.headers()),
+                            credentials,
                         }));
                     }
 
                     match status {
                         // Non-retryable errors — fail immediately
                         401 => {
-                            let body = read_request_error_text(response, &request).await;
-                            return Err(unauthorized(&facts, &body, &origin, &redact));
+                            let body = read_error_text_redacting(response, &credentials).await;
+                            return Err(unauthorized(&facts, &body, &origin, &secrets));
                         }
                         // Retryable: rate limit
                         429 => {
@@ -1074,12 +1063,12 @@ impl RegistryClient {
                             // Read only once the limit stands, for what it says.
                             let body = tokio::time::timeout(
                                 RETRY_ERROR_BODY_TIMEOUT,
-                                read_request_error_text(response, &request),
+                                read_error_text_redacting(response, &credentials),
                             )
                             .await
                             .unwrap_or_default();
                             last_error =
-                                Some(registry_refusal(status, &facts, &body, &origin, &redact));
+                                Some(registry_refusal(status, &facts, &body, &origin, &secrets));
                             break;
                         }
 
@@ -1087,12 +1076,12 @@ impl RegistryClient {
                         408 | 500 | 502 | 503 | 504 => {
                             let body = tokio::time::timeout(
                                 RETRY_ERROR_BODY_TIMEOUT,
-                                read_request_error_text(response, &request),
+                                read_error_text_redacting(response, &credentials),
                             )
                             .await
                             .unwrap_or_default();
                             last_error =
-                                Some(registry_refusal(status, &facts, &body, &origin, &redact));
+                                Some(registry_refusal(status, &facts, &body, &origin, &secrets));
                             if attempt < MAX_RETRIES {
                                 let delay = backoff_delay(attempt);
                                 tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::TRACE, attempt = attempt as u64);
@@ -1104,8 +1093,8 @@ impl RegistryClient {
 
                         // Other errors — fail immediately
                         _ => {
-                            let body = read_request_error_text(response, &request).await;
-                            return Err(registry_refusal(status, &facts, &body, &origin, &redact));
+                            let body = read_error_text_redacting(response, &credentials).await;
+                            return Err(registry_refusal(status, &facts, &body, &origin, &secrets));
                         }
                     }
                 }
@@ -1216,13 +1205,14 @@ pub(super) async fn answer_refusal(
     sent: &reqwest::header::HeaderMap,
 ) -> LpmError {
     let status = response.status().as_u16();
-    let facts = answer_facts(response.headers(), sent);
-    let body = read_error_text_redacting(response, sent).await;
-    let redact = |text: &mut String| redact_credentials(text, sent);
+    let credentials = SentCredentials::of(sent);
+    let secrets = credentials.secrets();
+    let facts = AnswerFacts::from_headers(response.headers(), &secrets);
+    let body = read_error_text_redacting(response, &credentials).await;
     if status == 401 {
-        return unauthorized(&facts, &body, origin, &redact);
+        return unauthorized(&facts, &body, origin, &secrets);
     }
-    registry_refusal(status, &facts, &body, origin, &redact)
+    registry_refusal(status, &facts, &body, origin, &secrets)
 }
 
 pub(super) fn build_request(
@@ -1261,13 +1251,13 @@ fn second_factor_or_unauthorized(
     origin: &RegistryOrigin,
     command: &'static str,
     operation: &str,
-    redact: &dyn Fn(&mut String),
+    secrets: &[&str],
 ) -> LpmError {
     let challenge = serde_json::from_str::<serde_json::Value>(body).map(|json| {
-        super::second_factor::second_factor_unauthorized_error(&json, command, operation)
+        super::second_factor::second_factor_unauthorized_error(&json, command, operation, secrets)
     });
     match challenge {
-        Ok(LpmError::AuthRequired) | Err(_) => unauthorized(facts, body, origin, redact),
+        Ok(LpmError::AuthRequired) | Err(_) => unauthorized(facts, body, origin, secrets),
         Ok(error) => error,
     }
 }
@@ -1277,23 +1267,6 @@ pub(super) fn version_exists_error(version: &str) -> LpmError {
     LpmError::VersionExists(format!(
         "Version {version} already exists. Verify the existing release in the registry if an earlier publish was interrupted. To publish different contents, choose a new version."
     ))
-}
-
-/// What a publish's 401 is: the registry asking for the second factor as a
-/// browser approval or a code, a code or approval it refused, or the
-/// credential itself. A refused approval isn't the credential's fault, so
-/// it must not end as `AuthRequired`, which refreshes the session and
-/// publishes again with the same spent token.
-async fn read_publish_error_text(
-    response: reqwest::Response,
-    headers: &reqwest::header::HeaderMap,
-    bearer: Option<&str>,
-) -> String {
-    let body = read_error_text_redacting(response, headers).await;
-    match bearer {
-        Some(secret) => lpm_common::redact_exact_secret(&body, secret).into_owned(),
-        None => body,
-    }
 }
 
 impl RegistryClient {
@@ -1312,12 +1285,14 @@ pub(super) struct LpmRefusalHeaders<'a> {
 }
 
 /// The error the LPM registry's refusal is, from its status, body and
-/// headers, for an answer read outside the retry loop.
+/// headers, for an answer read outside the retry loop to a request that
+/// carried `credentials`.
 pub(super) fn lpm_refusal(
     status: u16,
     body: &str,
     headers: LpmRefusalHeaders<'_>,
     registry: &str,
+    credentials: &SentCredentials,
 ) -> LpmError {
     let origin = RegistryOrigin {
         origin: reqwest::Url::parse(registry).map_or_else(
@@ -1332,13 +1307,11 @@ pub(super) fn lpm_refusal(
         request_id: headers.request_id.map(str::to_owned),
         notice: headers.notice.map(str::to_owned),
     };
-    // The caller redacted the request's credentials from `body` when it
-    // read it, and holds no more of them.
-    let redact = |_: &mut String| {};
+    let secrets = credentials.secrets();
     if status == 401 {
-        return unauthorized(&facts, body, &origin, &redact);
+        return unauthorized(&facts, body, &origin, &secrets);
     }
-    registry_refusal(status, &facts, body, &origin, &redact)
+    registry_refusal(status, &facts, body, &origin, &secrets)
 }
 
 /// What the retry loop hands back for an answer that isn't a success.
@@ -1388,11 +1361,11 @@ impl FailedResponse {
     /// The error this answer is: a 401 as [`unauthorized`] reads it, any
     /// other as [`registry_refusal`] does.
     pub(super) fn into_error(self) -> LpmError {
-        let redact = |text: &mut String| self.credentials.redact(text);
+        let secrets = self.credentials.secrets();
         if self.status == 401 {
-            return unauthorized(&self.facts, &self.body, &self.origin, &redact);
+            return unauthorized(&self.facts, &self.body, &self.origin, &secrets);
         }
-        registry_refusal(self.status, &self.facts, &self.body, &self.origin, &redact)
+        registry_refusal(self.status, &self.facts, &self.body, &self.origin, &secrets)
     }
 }
 

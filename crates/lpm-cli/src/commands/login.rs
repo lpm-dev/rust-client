@@ -294,12 +294,8 @@ async fn exchange_authorization_code(
 /// own words, without `secrets` the request carried, which it may echo.
 fn refusal_reason(body: &[u8], secrets: &[&str]) -> Option<String> {
     let text = lpm_common::registry_error_body_text(&String::from_utf8_lossy(body))?;
-    Some(lpm_registry::registry_text_without_secrets(&text, |text| {
-        if let std::borrow::Cow::Owned(redacted) = lpm_common::redact_exact_secrets(text, secrets) {
-            *text = redacted;
-        }
-    }))
-    .filter(|text| !text.is_empty())
+    Some(lpm_registry::registry_text_without_secrets(&text, secrets))
+        .filter(|text| !text.is_empty())
 }
 
 /// The wait a response's `Retry-After` asks, in whole seconds, or a second

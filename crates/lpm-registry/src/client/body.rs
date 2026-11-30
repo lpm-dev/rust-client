@@ -630,14 +630,20 @@ pub(super) async fn read_capped_error_text(mut response: reqwest::Response) -> S
 }
 
 /// The firewall or entitlement refusal an lpm.dev Worker's 403 names, with
-/// every field it sends cleaned for one terminal row, as any registry text is.
-pub(super) fn parse_lpm_worker_error_body(body: &str) -> Option<LpmError> {
+/// every field it sends without the request's `secrets` or any URL's
+/// userinfo and query, and cleaned for one terminal row, as any registry
+/// text is.
+pub(super) fn parse_lpm_worker_error_body(body: &str, secrets: &[&str]) -> Option<LpmError> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let error = json_string_field(&value, "error")?;
+    let shown = |text: &str, max_chars: usize| {
+        Some(super::error_body::text_without_secrets(
+            text, secrets, max_chars,
+        ))
+        .filter(|text| !text.is_empty())
+    };
     let text = |key: &str, max_chars: usize| {
-        json_string_field(&value, key)
-            .map(|text| lpm_common::sanitize_server_text(text, max_chars))
-            .filter(|text| !text.is_empty())
+        json_string_field(&value, key).and_then(|text| shown(text, max_chars))
     };
     let message = || {
         text("message", 600)
@@ -650,8 +656,7 @@ pub(super) fn parse_lpm_worker_error_body(body: &str) -> Option<LpmError> {
                 value
                     .get("display")
                     .and_then(|display| json_string_field(display, key))
-                    .map(|text| lpm_common::sanitize_server_text(text, max_chars))
-                    .filter(|text| !text.is_empty())
+                    .and_then(|text| shown(text, max_chars))
             };
             let (name, version) = split_package_coordinate(
                 text("package", 214).unwrap_or_else(|| "requested package".to_owned()),
@@ -756,7 +761,8 @@ mod tests {
     fn firewall_refusal_keeps_a_scoped_name_and_reads_the_report_link() {
         let body = r#"{"error":"blocked_by_lpm_firewall","package":"@scope/pkg@1.2.3","verdict":"malicious","reason":"r","display":{"summary":"s","reportUrl":"https://firewall.lpm.dev/npm/@scope/pkg/v/1.2.3"}}"#;
 
-        let Some(LpmError::NpmFirewallBlocked(blocked)) = parse_lpm_worker_error_body(body) else {
+        let Some(LpmError::NpmFirewallBlocked(blocked)) = parse_lpm_worker_error_body(body, &[])
+        else {
             panic!("expected a firewall block");
         };
 

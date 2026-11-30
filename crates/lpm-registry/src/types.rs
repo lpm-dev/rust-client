@@ -1208,9 +1208,12 @@ pub enum PublishPreflightVerdict {
     /// The Registry would take the publish.
     Accepted(PublishPreflightResponse),
     /// The Registry refuses it: its HTTP status, its `code` where it gives
-    /// one, its message, or `HTTP <status>` where its body has none, the
-    /// body as sent, which a request's failure reports, the wait a 429 or
-    /// 503's `Retry-After` asks in seconds, its request id and `npm-notice`.
+    /// one that repeats none of the request's credentials, its message, or
+    /// `HTTP <status>` where its body has none, the body as sent, which a
+    /// request's failure reports, the wait a 429 or 503's `Retry-After` asks
+    /// in seconds, its request id and `npm-notice`. The message, request id
+    /// and notice are fit to show: one bounded line without the request's
+    /// credentials or any URL's userinfo and query.
     Refused {
         status: u16,
         code: Option<String>,
@@ -1221,6 +1224,9 @@ pub enum PublishPreflightVerdict {
         notice: Option<String>,
         /// The registry that refused it.
         registry: String,
+        /// What the request carried, which the error the refusal is
+        /// leaves out of what the body says.
+        credentials: crate::SentCredentials,
     },
 }
 
