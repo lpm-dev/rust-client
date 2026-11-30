@@ -270,8 +270,16 @@ fn prepare_single_package_task_plan_with_loaded(
     // This is the core contract: `lpm run test` auto-runs `check` if
     // test.dependsOn includes "check".
     let lpm_runner::task_graph::TaskSchedule { levels, sequential } =
-        lpm_runner::task_graph::task_schedule(&all_scripts, tasks, scripts)
-            .map_err(LpmError::Task)?;
+        lpm_runner::task_graph::task_schedule(&all_scripts, tasks, scripts).map_err(|error| {
+            match error {
+                lpm_runner::task_graph::TaskScheduleError::UnknownTask(message) => {
+                    LpmError::NotFound(format!("{message}. Run `lpm run` to list scripts."))
+                }
+                lpm_runner::task_graph::TaskScheduleError::Invalid(message) => {
+                    LpmError::Task(message)
+                }
+            }
+        })?;
     for name in levels.iter().flatten() {
         if let Some(task) = tasks.get(name)
             && let Some(dependency) = task.depends_on.iter().find(|dep| dep.starts_with('^'))
