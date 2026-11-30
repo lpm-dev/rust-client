@@ -604,7 +604,7 @@ async fn plan_upgrade(
     }
 
     let version_meta = metadata.versions.get(&new_version_str).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "version '{new_version_str}' missing from metadata for '{}'",
             target.name
         ))
@@ -647,7 +647,7 @@ fn compact_metadata_for_version(
     version: &str,
 ) -> Result<PackageMetadata, LpmError> {
     let selected = metadata.version(version).cloned().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "registry selected missing version '{}@{version}'",
             metadata.name
         ))

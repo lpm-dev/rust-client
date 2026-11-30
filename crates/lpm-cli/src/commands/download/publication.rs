@@ -73,11 +73,15 @@ fn publish_files_with(
             } else {
                 String::new()
             };
-            return Err(LpmError::Registry(format!(
-                "download publication stopped at {}: {error}. {completed} completed new file(s) and {created_directories} new directory/directories remain in {}{incomplete}. Existing entries were not replaced; use a fresh output directory before retrying",
+            let (error, unreported) = error.with_note(format_args!(
+                "download publication stopped at {}. {completed} completed new file(s) and {created_directories} new directory/directories remain in {}{incomplete}. Existing entries were not replaced; use a fresh output directory before retrying",
                 relative.display(),
                 target.display(),
-            )));
+            ));
+            if let Some(note) = unreported {
+                crate::output::warn(&note);
+            }
+            return Err(error);
         }
         completed += 1;
     }
@@ -127,11 +131,11 @@ fn validate_relative_path(path: &Path) -> Result<(), LpmError> {
 }
 
 fn invalid_path() -> LpmError {
-    LpmError::Registry("invalid relative path in extracted package".into())
+    LpmError::Internal("invalid relative path in extracted package".into())
 }
 
 fn collision(path: &Path) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::ProjectFile(format!(
         "download output already contains {}; choose a different output directory or move the conflicting entry",
         path.display()
     ))
@@ -167,13 +171,13 @@ mod tests {
             std::fs::read(target.path().join("b")).unwrap(),
             b"racing writer"
         );
-        assert!(
-            error.to_string().contains("1 completed new file(s)"),
-            "{error}"
-        );
-        assert!(
-            !error.to_string().contains("incomplete new file"),
-            "{error}"
+        assert_eq!(error.error_code(), "project_file", "{error}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "project file error: download output already contains b; choose a different output directory or move the conflicting entry; download publication stopped at b. 1 completed new file(s) and 0 new directory/directories remain in {}. Existing entries were not replaced; use a fresh output directory before retrying",
+                target.path().display()
+            )
         );
     }
 
@@ -196,6 +200,16 @@ mod tests {
             },
         )
         .unwrap_err();
+        let LpmError::Io(io_error) = &error else {
+            panic!("the interrupted copy's own IO error must be reported, got {error:?}");
+        };
+        assert_eq!(io_error.kind(), io::ErrorKind::Other);
+        assert!(
+            error.to_string().starts_with(
+                "IO error: injected write failure; download publication stopped at a."
+            ),
+            "{error}"
+        );
         assert!(
             error.to_string().contains("incomplete new file: a"),
             "{error}"

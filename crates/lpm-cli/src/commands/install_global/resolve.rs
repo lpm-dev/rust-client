@@ -70,7 +70,7 @@ pub(super) async fn pre_resolve(
         ))
     })?;
     let version_meta = metadata.versions.get(&version_str).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "version '{version_str}' missing from metadata for '{name}'"
         ))
     })?;
@@ -101,7 +101,7 @@ pub(super) async fn pre_resolve(
         principal.as_deref(),
         Arc::new(metadata),
     ) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Internal(format!(
             "failed to retain validated global-install metadata for '{name}'"
         )));
     }

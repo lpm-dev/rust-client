@@ -424,8 +424,8 @@ pub async fn run(
                         return Err(error);
                     }
                     let Some(&first_dependency_index) = job.dependency_indices.first() else {
-                        return Err(LpmError::Registry(format!(
-                            "internal upgrade planner error: metadata job for {} has no dependencies",
+                        return Err(LpmError::Internal(format!(
+                            "upgrade planner error: metadata job for {} has no dependencies",
                             job.lookup_name
                         )));
                     };
@@ -858,7 +858,7 @@ fn seed_selected_metadata_for_install(
         let metadata = candidate.selected_metadata.take();
         if seeded.insert((candidate.route, candidate.lookup_name.clone())) {
             let Some(metadata) = metadata else {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Internal(format!(
                     "failed to retain validated upgrade metadata for '{}'",
                     candidate.lookup_name
                 )));
@@ -868,7 +868,7 @@ fn seed_selected_metadata_for_install(
                 &candidate.route.upstream_route(),
                 metadata,
             ) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Internal(format!(
                     "failed to retain validated upgrade metadata for '{}'",
                     candidate.lookup_name
                 )));

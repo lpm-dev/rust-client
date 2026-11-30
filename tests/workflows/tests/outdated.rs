@@ -715,7 +715,11 @@ async fn outdated_metadata_lookup_failure_exits_nonzero_in_json_mode() {
     let envelope: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("valid JSON failure envelope");
     assert_eq!(envelope["success"], serde_json::json!(false));
-    assert_eq!(envelope["error_code"], serde_json::json!("registry"));
+    assert_eq!(envelope["error_code"], serde_json::json!("not_found"));
+    assert_eq!(
+        envelope["unresolved"][0]["error_code"],
+        serde_json::json!("not_found")
+    );
     assert!(
         envelope["error"]
             .as_str()

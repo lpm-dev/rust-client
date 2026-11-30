@@ -245,8 +245,7 @@ pub async fn run(
     if json_output {
         println!(
             "{}",
-            serde_json::to_string_pretty(&report)
-                .map_err(|error| LpmError::Registry(error.to_string()))?
+            serde_json::to_string_pretty(&report).map_err(LpmError::Json)?
         );
     } else {
         if let Some(reconciled) = &dependency_skills {
@@ -717,7 +716,7 @@ fn config_dependency_usage(
 
     let (patterns, indices): (Vec<&str>, Vec<Vec<usize>>) = pattern_indices.into_iter().unzip();
     let matcher = AhoCorasick::new(patterns.iter().copied()).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Tidy(format!(
             "failed to prepare tidy config dependency matching: {error}"
         ))
     })?;
@@ -882,7 +881,7 @@ fn collect_installed_bin_names<'a>(
             Err(error) => return Err(error.into()),
         };
         let Some(package_bins) = parse_installed_bin_names(&content, name).map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Tidy(format!(
                 "failed to parse installed package manifest {} while analyzing scripts: {error}",
                 manifest.display()
             ))
@@ -1188,12 +1187,12 @@ fn read_known_config_text(
             .checked_add(content.len())
             .and_then(|len| len.checked_add(1))
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Tidy(format!(
                     "known tidy config files exceed the {MAX_TOTAL_CONFIG_BYTES}-byte aggregate limit"
                 ))
             })?;
         if next_len > MAX_TOTAL_CONFIG_BYTES {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Tidy(format!(
                 "known tidy config files exceed the {MAX_TOTAL_CONFIG_BYTES}-byte aggregate limit at {}",
                 path.display()
             )));
@@ -1291,11 +1290,11 @@ fn collect_workspace_member_names(
         let absolute = project_dir.join(pattern).join("package.json");
         let glob_pattern = absolute.to_string_lossy().to_string();
         let paths = glob::glob(&glob_pattern).map_err(|error| {
-            LpmError::Registry(format!("invalid workspace glob `{glob_pattern}`: {error}"))
+            LpmError::Workspace(format!("invalid workspace glob `{glob_pattern}`: {error}"))
         })?;
         for path in paths {
             let path = path.map_err(|error| {
-                LpmError::Registry(format!(
+                LpmError::Workspace(format!(
                     "failed to enumerate workspace glob `{glob_pattern}`: {error}"
                 ))
             })?;
@@ -1393,7 +1392,7 @@ async fn apply_fix(
                     &[install_hash_path.as_path()],
                 )
                 .map_err(|error| {
-                    LpmError::Registry(format!(
+                    LpmError::ProjectFile(format!(
                         "package.json changed while tidy was analyzing the project; no changes were applied: {error}"
                     ))
                 })?;

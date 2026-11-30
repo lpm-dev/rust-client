@@ -386,6 +386,19 @@ struct NeededRegistryEntry {
     integrity: Option<String>,
 }
 
+/// The registry's error for a locked package's metadata, under its own
+/// code and naming the package, with what the SBOM was fetching joined to
+/// it or warned when the error can't carry text.
+fn metadata_fetch_failure(error: LpmError, name: &str) -> LpmError {
+    let (error, unreported) = error
+        .with_registry_subject(name)
+        .with_note(format_args!("failed to fetch registry metadata for {name}"));
+    if let Some(note) = unreported {
+        crate::output::warn(&note);
+    }
+    error
+}
+
 async fn fetch_registry_and_provenance(
     client: &RegistryClient,
     project_dir: &Path,
@@ -479,19 +492,20 @@ async fn fetch_registry_and_provenance(
                         let versions = if name.starts_with("@lpm.dev/") {
                             let required_versions: Vec<&str> =
                                 needed.iter().map(|entry| entry.version.as_str()).collect();
-                            let parsed = lpm_common::PackageName::parse(&name).map_err(|error| {
-                                LpmError::Registry(format!(
-                                    "failed to fetch registry metadata for {name}: {error}"
-                                ))
-                            })?;
+                            let parsed = lpm_common::PackageName::parse(&name).map_err(
+                                |error| match error {
+                                    LpmError::InvalidPackageName(reason) => {
+                                        LpmError::InvalidPackageName(format!(
+                                            "locked package {name}: {reason}"
+                                        ))
+                                    }
+                                    other => other,
+                                },
+                            )?;
                             client
                                 .get_package_manifest_metadata(&parsed, &required_versions)
                                 .await
-                                .map_err(|error| {
-                                    LpmError::Registry(format!(
-                                        "failed to fetch registry metadata for {name}: {error}"
-                                    ))
-                                })?
+                                .map_err(|error| metadata_fetch_failure(error, &name))?
                         } else {
                             let destination = format!("{}/{name}", url.trim_end_matches('/'));
                             client
@@ -501,11 +515,7 @@ async fn fetch_registry_and_provenance(
                                     route_table.auth_for_url(&destination),
                                 )
                                 .await
-                                .map_err(|error| {
-                                    LpmError::Registry(format!(
-                                        "failed to fetch registry metadata for {name}: {error}"
-                                    ))
-                                })?
+                                .map_err(|error| metadata_fetch_failure(error, &name))?
                         };
 
                         let shared_url: Arc<str> = Arc::from(url.as_str());
@@ -1593,7 +1603,7 @@ fn write_sbom_json(
         }
         SbomFormat::Spdx => serde_json::to_writer_pretty(&mut writer, &SpdxDocument(document)),
     };
-    result.map_err(|error| LpmError::Registry(format!("failed to serialize SBOM: {error}")))?;
+    result.map_err(|error| crate::output::json_output_error(error, "failed to serialize SBOM"))?;
     std::io::Write::write_all(&mut writer, b"\n").map_err(LpmError::Io)?;
     std::io::Write::flush(&mut writer).map_err(LpmError::Io)
 }

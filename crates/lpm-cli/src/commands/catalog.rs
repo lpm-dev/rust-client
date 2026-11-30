@@ -281,7 +281,7 @@ fn validate_catalog_requirements(
 
 fn load_catalog_context(cwd: &Path) -> Result<CatalogContext, LpmError> {
     match lpm_workspace::discover_workspace(cwd)
-        .map_err(|e| LpmError::Registry(format!("failed to discover workspace catalogs: {e}")))?
+        .map_err(|e| LpmError::Workspace(format!("failed to discover workspace catalogs: {e}")))?
     {
         Some(workspace) => {
             let mut references = lpm_workspace::CatalogReferences::new();
@@ -290,10 +290,13 @@ fn load_catalog_context(cwd: &Path) -> Result<CatalogContext, LpmError> {
             lpm_workspace::collect_catalog_references(&workspace.root_package, &mut references);
             for member in &workspace.members {
                 lpm_workspace::collect_catalog_references(&member.package, &mut references);
-                let importer = member
-                    .path
-                    .strip_prefix(&workspace.root)
-                    .map_err(|error| LpmError::Registry(error.to_string()))?;
+                let importer = member.path.strip_prefix(&workspace.root).map_err(|_| {
+                    LpmError::Workspace(format!(
+                        "workspace member '{}' is outside the workspace root '{}'",
+                        member.path.display(),
+                        workspace.root.display()
+                    ))
+                })?;
                 importers.insert(
                     importer.to_string_lossy().replace('\\', "/"),
                     catalog_requirements(&member.package),
