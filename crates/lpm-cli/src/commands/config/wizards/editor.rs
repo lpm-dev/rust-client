@@ -97,6 +97,11 @@ pub(super) fn run<T>(
     term.hide_cursor()?;
     let result = interact(term);
     let show_cursor_result = term.show_cursor();
+    if matches!(&result, Err(error) if error.kind() == io::ErrorKind::Interrupted) {
+        // cliclack prints this footer under its own prompts; these editors
+        // draw their own frames, so they print it themselves.
+        let _ = term.write_line("\n  Operation cancelled.");
+    }
     match (result, show_cursor_result) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), _) => Err(error),

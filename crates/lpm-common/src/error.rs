@@ -605,6 +605,21 @@ pub enum LpmError {
         help: &'static str,
     },
 
+    /// The user answered "no" at an interactive confirmation, and the command
+    /// stopped without making its change. No prompt runs under `--json` or
+    /// without a terminal, so this only ever shows as a "cancelled" line.
+    #[error("{0}")]
+    #[diagnostic(code(lpm::confirmation_declined))]
+    ConfirmationDeclined(String),
+
+    /// An argument mistake found after parsing, wrong in any directory and on
+    /// any machine. `kind` names it in the parser's own vocabulary
+    /// (`argument_conflict`, `invalid_value`, `missing_required_argument`, …),
+    /// so a usage error reads the same whichever stage caught it.
+    #[error("{message}")]
+    #[diagnostic(code(lpm::usage))]
+    Usage { kind: &'static str, message: String },
+
     #[error("forbidden: {0}")]
     #[diagnostic(
         code(lpm::forbidden),
@@ -643,11 +658,11 @@ pub enum LpmError {
         entitlement_source: Option<String>,
     },
 
+    /// Something asked for doesn't exist: a package, version or file in the
+    /// registry, or a script, package or file on this machine. The message
+    /// names the next step, since no single hint fits all of them.
     #[error("not found: {0}")]
-    #[diagnostic(
-        code(lpm::not_found),
-        help("Check the package name and try `lpm search` to find packages.")
-    )]
+    #[diagnostic(code(lpm::not_found))]
     NotFound(String),
 
     #[error("{0}")]
@@ -666,12 +681,12 @@ pub enum LpmError {
     )]
     RateLimited { retry_after_secs: u64 },
 
+    /// A script, lifecycle phase, task or service command couldn't start or
+    /// failed.
     #[error("script error: {0}")]
     #[diagnostic(
         code(lpm::script),
-        help(
-            "Check package.json scripts or lpm.json tasks. Run `lpm run` to list available commands."
-        )
+        help("Check the command in package.json scripts or lpm.json tasks.")
     )]
     Script(String),
 
@@ -815,6 +830,108 @@ pub enum LpmError {
         help("Check your workspace configuration in package.json or pnpm-workspace.yaml")
     )]
     Workspace(String),
+
+    /// A global package couldn't be installed, linked, updated or removed.
+    #[error("global package error: {0}")]
+    #[diagnostic(code(lpm::global))]
+    Global(String),
+
+    /// A dependency patch couldn't be made, applied or removed.
+    #[error("patch error: {0}")]
+    #[diagnostic(code(lpm::patch))]
+    Patch(String),
+
+    /// `lpm dev` couldn't set up, run or tear down its own frontend,
+    /// endpoints, services or state; a failing child process is `script`.
+    #[error("lpm dev error: {0}")]
+    #[diagnostic(code(lpm::dev))]
+    Dev(String),
+
+    /// `lpm release` or `lpm version` refused or couldn't finish the
+    /// version change.
+    #[error("release error: {0}")]
+    #[diagnostic(code(lpm::release))]
+    Release(String),
+
+    /// `lpm migrate` couldn't translate the project from another package
+    /// manager, or restore it.
+    #[error("migration error: {0}")]
+    #[diagnostic(code(lpm::migrate))]
+    Migrate(String),
+
+    /// `lpm deploy` refused the output directory or the selection.
+    #[error("deploy error: {0}")]
+    #[diagnostic(code(lpm::deploy))]
+    Deploy(String),
+
+    /// A managed Node.js or Bun runtime couldn't be resolved, downloaded,
+    /// verified or installed. Plugin engines are [`LpmError::Engine`].
+    #[error("runtime error: {0}")]
+    #[diagnostic(code(lpm::runtime))]
+    Runtime(String),
+
+    /// `lpm audit` couldn't complete or verify its result. Findings are
+    /// not errors.
+    #[error("audit error: {0}")]
+    #[diagnostic(code(lpm::audit))]
+    Audit(String),
+
+    /// `lpm exec`, `lpm dlx`, `lpm create` or `lpm <file>` couldn't prepare
+    /// what to run.
+    #[error("exec error: {0}")]
+    #[diagnostic(code(lpm::exec))]
+    Exec(String),
+
+    /// `lpm.lock` is missing, unreadable, unwritable, or too old or
+    /// incomplete to answer.
+    #[error("lockfile error: {0}")]
+    #[diagnostic(code(lpm::lockfile))]
+    Lockfile(String),
+
+    /// The project's own `package.json` can't be read, parsed or written,
+    /// or one of its fields is invalid.
+    #[error("package.json error: {0}")]
+    #[diagnostic(code(lpm::package_json))]
+    PackageJson(String),
+
+    /// An LPM setting in `~/.lpm/config.toml` or an `LPM_*` variable has an
+    /// invalid value, or can't be read or written.
+    #[error("config error: {0}")]
+    #[diagnostic(code(lpm::config))]
+    Config(String),
+
+    /// The system hosts file couldn't be planned, updated or cleaned.
+    #[error("hosts file error: {0}")]
+    #[diagnostic(code(lpm::hosts))]
+    Hosts(String),
+
+    /// `lpm ports` couldn't stop a process, or refused to.
+    #[error("ports error: {0}")]
+    #[diagnostic(code(lpm::ports))]
+    Ports(String),
+
+    /// `lpm query` couldn't analyze every package, so its answer would be
+    /// unreliable.
+    #[error("query error: {0}")]
+    #[diagnostic(code(lpm::query))]
+    Query(String),
+
+    /// A bulk action refused items that each need a person's review first,
+    /// as `approve-scripts --yes` does for packages outside the green tier.
+    #[error("review required: {0}")]
+    #[diagnostic(code(lpm::review_required))]
+    ReviewRequired(String),
+
+    /// A state LPM should never reach, such as a poisoned lock or a
+    /// panicked task.
+    #[error("internal error: {0}")]
+    #[diagnostic(
+        code(lpm::internal),
+        help(
+            "This is a bug in LPM. Please report it at https://github.com/lpm-dev/rust-client/issues with the command you ran."
+        )
+    )]
+    Internal(String),
 
     #[error(
         "invalid recursive catalog entry for dependency '{dependency}' in catalog '{catalog}': catalog entry value '{specifier}' cannot use the catalog protocol recursively"
@@ -1147,6 +1264,8 @@ impl LpmError {
             LpmError::BrowserApprovalRequired { .. } => "browser_approval_required",
             LpmError::OtpInvalid { .. } => "otp_invalid",
             LpmError::ConfirmationRequired { .. } => "confirmation_required",
+            LpmError::ConfirmationDeclined(_) => "confirmation_declined",
+            LpmError::Usage { .. } => "usage",
             LpmError::Forbidden(_) => "forbidden",
             LpmError::NpmFirewallBlocked(_) => "npm_firewall_blocked",
             LpmError::NpmFirewallEntitlementRequired { .. } => "npm_firewall_entitlement_required",
@@ -1179,6 +1298,23 @@ impl LpmError {
             LpmError::Plugin(_) => "plugin",
             LpmError::Engine(_) => "engine",
             LpmError::Workspace(_) => "workspace",
+            LpmError::Global(_) => "global",
+            LpmError::Patch(_) => "patch",
+            LpmError::Dev(_) => "dev",
+            LpmError::Release(_) => "release",
+            LpmError::Migrate(_) => "migrate",
+            LpmError::Deploy(_) => "deploy",
+            LpmError::Runtime(_) => "runtime",
+            LpmError::Audit(_) => "audit",
+            LpmError::Exec(_) => "exec",
+            LpmError::Lockfile(_) => "lockfile",
+            LpmError::PackageJson(_) => "package_json",
+            LpmError::Config(_) => "config",
+            LpmError::Hosts(_) => "hosts",
+            LpmError::Ports(_) => "ports",
+            LpmError::Query(_) => "query",
+            LpmError::ReviewRequired(_) => "review_required",
+            LpmError::Internal(_) => "internal",
             LpmError::CatalogEntryInvalidRecursiveDefinition { .. } => {
                 "catalog_entry_invalid_recursive_definition"
             }
@@ -1926,5 +2062,74 @@ mod tests {
             newest_version: Some("1.0.0".into()),
             derivation: None,
         }
+    }
+
+    #[test]
+    fn a_local_miss_is_not_found_without_a_registry_search_hint() {
+        let missing = LpmError::NotFound("no script named 'tset' in package.json".into());
+
+        assert_eq!(missing.error_code(), "not_found");
+        assert!(missing.help().is_none());
+    }
+
+    #[test]
+    fn each_area_failure_has_its_own_code_and_leaves_the_fix_to_its_message() {
+        for (error, code) in [
+            (LpmError::Global("x".into()), "global"),
+            (LpmError::Patch("x".into()), "patch"),
+            (LpmError::Dev("x".into()), "dev"),
+            (LpmError::Release("x".into()), "release"),
+            (LpmError::Migrate("x".into()), "migrate"),
+            (LpmError::Deploy("x".into()), "deploy"),
+            (LpmError::Runtime("x".into()), "runtime"),
+            (LpmError::Audit("x".into()), "audit"),
+            (LpmError::Exec("x".into()), "exec"),
+            (LpmError::Lockfile("x".into()), "lockfile"),
+            (LpmError::PackageJson("x".into()), "package_json"),
+            (LpmError::Config("x".into()), "config"),
+            (LpmError::Hosts("x".into()), "hosts"),
+            (LpmError::Ports("x".into()), "ports"),
+            (LpmError::Query("x".into()), "query"),
+            (LpmError::ReviewRequired("x".into()), "review_required"),
+            (
+                LpmError::ConfirmationDeclined("x".into()),
+                "confirmation_declined",
+            ),
+            (
+                LpmError::Usage {
+                    kind: "argument_conflict",
+                    message: "x".into(),
+                },
+                "usage",
+            ),
+        ] {
+            assert_eq!(error.error_code(), code);
+            assert!(error.help().is_none(), "{code} must not carry a fixed hint");
+        }
+    }
+
+    #[test]
+    fn an_internal_error_asks_for_a_bug_report() {
+        let error = LpmError::Internal("dev state lock is poisoned".into());
+
+        assert_eq!(error.error_code(), "internal");
+        assert!(
+            error
+                .help()
+                .unwrap()
+                .to_string()
+                .contains("https://github.com/lpm-dev/rust-client/issues")
+        );
+    }
+
+    #[test]
+    fn a_script_error_hint_no_longer_points_at_listing_scripts() {
+        let help = LpmError::Script("failed to execute 'vite'".into())
+            .help()
+            .unwrap()
+            .to_string();
+
+        assert!(help.contains("package.json scripts"));
+        assert!(!help.contains("lpm run"));
     }
 }

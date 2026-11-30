@@ -155,6 +155,8 @@ pub(super) fn post_parse_error(cli: &Cli) -> Option<clap::Error> {
 enum SlimErrorLine {
     Failed(install_ui::TerminalLine),
     Detail(install_ui::TerminalLine),
+    /// A command the user stopped on purpose, shown without failure styling.
+    Cancelled(install_ui::TerminalLine),
 }
 
 fn exit_with_clap_error(error: clap::Error, json_output: bool, help_hint: Option<String>) -> ! {
@@ -192,13 +194,24 @@ pub(super) fn exit_with_lpm_error(error: &lpm_common::LpmError, json_output: boo
         render_slim_error(error);
     }
 
+    std::process::exit(exit_status(error))
+}
+
+/// The process status `error` ends the command with: a child's own status
+/// when it ran one, the parser's status for an argument mistake, else 1.
+fn exit_status(error: &lpm_common::LpmError) -> i32 {
     match error {
         lpm_common::LpmError::ExitCode(code)
         | lpm_common::LpmError::ScriptPhase { code, .. }
-        | lpm_common::LpmError::ScriptWithOutput { code, .. } => std::process::exit(*code),
-        _ => std::process::exit(1),
+        | lpm_common::LpmError::ScriptWithOutput { code, .. } => *code,
+        lpm_common::LpmError::Usage { .. } => USAGE_EXIT_STATUS,
+        _ => 1,
     }
 }
+
+/// The status clap exits with for an argument error, which runtime usage
+/// errors share so a script can't tell which stage caught the mistake.
+const USAGE_EXIT_STATUS: i32 = 2;
 
 pub(crate) fn print_json_clap_error(error: &clap::Error, help_hint: Option<&str>) {
     let mut object = serde_json::Map::with_capacity(9);
@@ -556,6 +569,13 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
             "http_status": 429,
             "retry_after_secs": retry_after_secs,
         }),
+        lpm_common::LpmError::Usage { kind, message } => serde_json::json!({
+            "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+            "success": false,
+            "error_code": error.error_code(),
+            "kind": kind,
+            "error": message,
+        }),
         _ => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
@@ -656,6 +676,7 @@ fn render_slim_clap_error(error: &clap::Error, help_hint: Option<&str>) {
         match line {
             SlimErrorLine::Failed(message) => install_ui::failed_line(message),
             SlimErrorLine::Detail(message) => install_ui::detail_line(message),
+            SlimErrorLine::Cancelled(message) => install_ui::skipped_line(message),
         }
     }
 }
@@ -665,6 +686,7 @@ fn render_slim_error(error: &lpm_common::LpmError) {
         match line {
             SlimErrorLine::Failed(message) => install_ui::failed_line(message),
             SlimErrorLine::Detail(message) => install_ui::detail_line(message),
+            SlimErrorLine::Cancelled(message) => install_ui::skipped_line(message),
         }
     }
 }
@@ -1089,6 +1111,51 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::Workspace(reason) => {
             diagnostic_lines("Workspace error", Some(reason), error)
         }
+        lpm_common::LpmError::Global(reason) => {
+            diagnostic_lines("Global package error", Some(reason), error)
+        }
+        lpm_common::LpmError::Patch(reason) => diagnostic_lines("Patch error", Some(reason), error),
+        lpm_common::LpmError::Dev(reason) => diagnostic_lines("lpm dev error", Some(reason), error),
+        lpm_common::LpmError::Release(reason) => {
+            diagnostic_lines("Release error", Some(reason), error)
+        }
+        lpm_common::LpmError::Migrate(reason) => {
+            diagnostic_lines("Migration error", Some(reason), error)
+        }
+        lpm_common::LpmError::Deploy(reason) => {
+            diagnostic_lines("Deploy error", Some(reason), error)
+        }
+        lpm_common::LpmError::Runtime(reason) => {
+            diagnostic_lines("Runtime error", Some(reason), error)
+        }
+        lpm_common::LpmError::Audit(reason) => diagnostic_lines("Audit error", Some(reason), error),
+        lpm_common::LpmError::Exec(reason) => diagnostic_lines("Exec error", Some(reason), error),
+        lpm_common::LpmError::Lockfile(reason) => {
+            diagnostic_lines("Lockfile error", Some(reason), error)
+        }
+        lpm_common::LpmError::PackageJson(reason) => {
+            diagnostic_lines("package.json error", Some(reason), error)
+        }
+        lpm_common::LpmError::Config(reason) => {
+            diagnostic_lines("Config error", Some(reason), error)
+        }
+        lpm_common::LpmError::Hosts(reason) => {
+            diagnostic_lines("Hosts file error", Some(reason), error)
+        }
+        lpm_common::LpmError::Ports(reason) => diagnostic_lines("Ports error", Some(reason), error),
+        lpm_common::LpmError::Query(reason) => diagnostic_lines("Query error", Some(reason), error),
+        lpm_common::LpmError::ReviewRequired(reason) => {
+            diagnostic_lines("Review required", Some(reason), error)
+        }
+        lpm_common::LpmError::Internal(reason) => {
+            diagnostic_lines("Internal error", Some(reason), error)
+        }
+        lpm_common::LpmError::Usage { message, .. } => {
+            diagnostic_lines("Invalid command line", Some(message), error)
+        }
+        lpm_common::LpmError::ConfirmationDeclined(message) => vec![SlimErrorLine::Cancelled(
+            install_ui::TerminalLine::new("").field(message),
+        )],
         lpm_common::LpmError::CatalogEntryInvalidRecursiveDefinition {
             dependency,
             catalog,
@@ -1446,7 +1513,9 @@ fn terminal_lines(lines: Vec<SlimErrorLine>) -> Vec<install_ui::TerminalLine> {
     lines
         .into_iter()
         .map(|line| match line {
-            SlimErrorLine::Failed(line) | SlimErrorLine::Detail(line) => line,
+            SlimErrorLine::Failed(line)
+            | SlimErrorLine::Detail(line)
+            | SlimErrorLine::Cancelled(line) => line,
         })
         .collect()
 }
@@ -1836,7 +1905,9 @@ mod tests {
 
     fn plain_slim_line(line: &SlimErrorLine) -> String {
         let raw = match line {
-            SlimErrorLine::Failed(message) | SlimErrorLine::Detail(message) => message,
+            SlimErrorLine::Failed(message)
+            | SlimErrorLine::Detail(message)
+            | SlimErrorLine::Cancelled(message) => message,
         };
         console::strip_ansi_codes(raw).into_owned()
     }
@@ -2127,6 +2198,208 @@ mod tests {
             envelope["error"],
             serde_json::json!("project layout error: project node_modules is a symlink")
         );
+    }
+
+    #[test]
+    fn each_area_failure_renders_its_own_title_and_code_without_a_fixed_hint() {
+        use lpm_common::LpmError;
+        for (error, title, code, envelope) in [
+            (
+                LpmError::Global("x".into()),
+                "Global package error",
+                "global",
+                "global package error: x",
+            ),
+            (
+                LpmError::Patch("x".into()),
+                "Patch error",
+                "patch",
+                "patch error: x",
+            ),
+            (
+                LpmError::Dev("x".into()),
+                "lpm dev error",
+                "dev",
+                "lpm dev error: x",
+            ),
+            (
+                LpmError::Release("x".into()),
+                "Release error",
+                "release",
+                "release error: x",
+            ),
+            (
+                LpmError::Migrate("x".into()),
+                "Migration error",
+                "migrate",
+                "migration error: x",
+            ),
+            (
+                LpmError::Deploy("x".into()),
+                "Deploy error",
+                "deploy",
+                "deploy error: x",
+            ),
+            (
+                LpmError::Runtime("x".into()),
+                "Runtime error",
+                "runtime",
+                "runtime error: x",
+            ),
+            (
+                LpmError::Audit("x".into()),
+                "Audit error",
+                "audit",
+                "audit error: x",
+            ),
+            (
+                LpmError::Exec("x".into()),
+                "Exec error",
+                "exec",
+                "exec error: x",
+            ),
+            (
+                LpmError::Lockfile("x".into()),
+                "Lockfile error",
+                "lockfile",
+                "lockfile error: x",
+            ),
+            (
+                LpmError::PackageJson("x".into()),
+                "package.json error",
+                "package_json",
+                "package.json error: x",
+            ),
+            (
+                LpmError::Config("x".into()),
+                "Config error",
+                "config",
+                "config error: x",
+            ),
+            (
+                LpmError::Hosts("x".into()),
+                "Hosts file error",
+                "hosts",
+                "hosts file error: x",
+            ),
+            (
+                LpmError::Ports("x".into()),
+                "Ports error",
+                "ports",
+                "ports error: x",
+            ),
+            (
+                LpmError::Query("x".into()),
+                "Query error",
+                "query",
+                "query error: x",
+            ),
+            (
+                LpmError::ReviewRequired("x".into()),
+                "Review required",
+                "review_required",
+                "review required: x",
+            ),
+        ] {
+            let plain: Vec<_> = slim_error_lines(&error)
+                .iter()
+                .map(plain_slim_line)
+                .collect();
+            assert_eq!(plain, [title, "  reason x"], "{code}");
+            let json = json_error_value(&error);
+            assert_eq!(json["error_code"], code);
+            assert_eq!(json["error"], envelope);
+            assert_eq!(exit_status(&error), 1, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_usage_error_found_after_parsing_reads_and_exits_like_a_parser_usage_error() {
+        let error = lpm_common::LpmError::Usage {
+            kind: "argument_conflict",
+            message: "`--watch` cannot be combined with `--json`".into(),
+        };
+
+        let json = json_error_value(&error);
+        assert_eq!(json["error_code"], "usage");
+        assert_eq!(json["kind"], "argument_conflict");
+        assert_eq!(json["error"], "`--watch` cannot be combined with `--json`");
+        assert_eq!(exit_status(&error), 2);
+        let plain: Vec<_> = slim_error_lines(&error)
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert_eq!(
+            plain,
+            [
+                "Invalid command line",
+                "  reason `--watch` cannot be combined with `--json`"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_declined_confirmation_is_a_cancelled_line_and_still_exits_one() {
+        let error = lpm_common::LpmError::ConfirmationDeclined("Unpublish cancelled".into());
+
+        let lines = slim_error_lines(&error);
+        assert!(matches!(lines.as_slice(), [SlimErrorLine::Cancelled(_)]));
+        assert_eq!(plain_slim_line(&lines[0]), "Unpublish cancelled");
+        assert_eq!(exit_status(&error), 1);
+        assert_eq!(
+            json_error_value(&error)["error_code"],
+            "confirmation_declined"
+        );
+    }
+
+    #[test]
+    fn an_internal_error_asks_for_a_bug_report_in_the_terminal() {
+        let error = lpm_common::LpmError::Internal("dev state lock is poisoned".into());
+
+        let plain: Vec<_> = slim_error_lines(&error)
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert_eq!(plain[0], "Internal error");
+        assert_eq!(plain[1], "  reason dev state lock is poisoned");
+        assert!(plain[2].contains("https://github.com/lpm-dev/rust-client/issues"));
+        assert_eq!(json_error_value(&error)["error_code"], "internal");
+    }
+
+    #[test]
+    fn a_missing_script_reads_as_not_found_without_a_registry_search_hint() {
+        let error = lpm_common::LpmError::NotFound(
+            "no script named 'tset' in package.json. Run `lpm run` to list scripts.".into(),
+        );
+
+        let plain: Vec<_> = slim_error_lines(&error)
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert_eq!(
+            plain,
+            [
+                "Not found",
+                "  reason no script named 'tset' in package.json. Run `lpm run` to list scripts."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_child_status_and_the_usage_status_pass_through_while_other_errors_exit_one() {
+        use lpm_common::LpmError;
+        assert_eq!(exit_status(&LpmError::ExitCode(130)), 130);
+        assert_eq!(
+            exit_status(&LpmError::ScriptPhase {
+                phase: "postinstall".into(),
+                code: 3,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+            3
+        );
+        assert_eq!(exit_status(&LpmError::Script("x".into())), 1);
+        assert_eq!(exit_status(&LpmError::NotFound("x".into())), 1);
     }
 
     #[test]
