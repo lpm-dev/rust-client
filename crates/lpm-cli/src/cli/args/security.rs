@@ -373,7 +373,7 @@ pub(crate) enum DoctorAction {
     /// a single entry, or `--category <substring>` to scope by group.
     List {
         /// Filter by exact code match (e.g., `typescript_unavailable`).
-        #[arg(long)]
+        #[arg(long, value_parser = crate::commands::doctor::parse_catalog_code)]
         code: Option<String>,
         /// Filter by category — case-insensitive substring match
         /// against the catalog's category labels (e.g., `tunnel`,

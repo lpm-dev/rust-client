@@ -52,29 +52,29 @@ pub(super) fn check_lockfile_state(lockfile: &DiagnosticLockfile) -> Vec<Check> 
 }
 
 /// Fix: remove the obsolete `lpm.lockb` beside the project's `lpm.lock`.
-pub(super) fn fix_obsolete_binary_lockfile(project_dir: &Path) -> Result<(), String> {
+pub(super) fn fix_obsolete_binary_lockfile(project_dir: &Path) -> Result<(), lpm_common::LpmError> {
+    use lpm_common::LpmError;
     let expected_lock_path = lpm_lockfile::Lockfile::locate_for_project(project_dir)
-        .map_err(|_| "lpm.lock not found — cannot locate lpm.lockb".to_string())?;
+        .map_err(|_| LpmError::NotFound("lpm.lock not found — cannot locate lpm.lockb".into()))?;
     let lock_root = expected_lock_path.parent().ok_or_else(|| {
-        format!(
+        LpmError::Internal(format!(
             "cannot determine the project root for {}",
             expected_lock_path.display()
-        )
+        ))
     })?;
     lpm_common::with_exclusive_lock(lpm_common::project_install_lock(lock_root), || {
         let lock_path = lpm_lockfile::Lockfile::locate_for_project(project_dir)
-            .map_err(|error| lpm_common::LpmError::Script(format!("read lpm.lock failed: {error}")))?;
+            .map_err(|error| LpmError::NotFound(format!("read lpm.lock failed: {error}")))?;
         if lock_path != expected_lock_path {
-            return Err(lpm_common::LpmError::Script(format!(
+            return Err(LpmError::ProjectFile(format!(
                 "the owning lockfile changed from {} to {} while waiting for the install transaction; retry lpm doctor --fix",
                 expected_lock_path.display(),
                 lock_path.display(),
             )));
         }
         lpm_lockfile::remove_obsolete_binary_lockfile(&lock_path)
-            .map_err(|error| lpm_common::LpmError::Script(error.to_string()))
+            .map_err(|error| LpmError::Io(std::io::Error::other(error.to_string())))
     })
-    .map_err(|error| error.to_string())
 }
 
 pub(super) fn check_deps_in_sync(
@@ -552,8 +552,9 @@ mod tests {
     fn fix_obsolete_binary_lockfile_fails_without_a_lockfile() {
         let dir = tempfile::tempdir().unwrap();
 
-        let result = fix_obsolete_binary_lockfile(dir.path());
+        let error = fix_obsolete_binary_lockfile(dir.path()).unwrap_err();
 
-        assert!(result.unwrap_err().contains("not found"));
+        assert_eq!(error.error_code(), "not_found");
+        assert!(error.to_string().contains("not found"));
     }
 }

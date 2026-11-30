@@ -40,7 +40,7 @@ fn sandbox_setup_changes_are_refused_on_unsupported_platforms() {
         assert!(!output.status.success());
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["success"], false);
-        assert_eq!(value["error_code"], "script");
+        assert_eq!(value["error_code"], "sandbox");
         assert!(value["error"].as_str().unwrap().contains("only on Windows"));
     }
 }
@@ -120,7 +120,7 @@ fn sandbox_setup_json_requires_explicit_confirmation_and_rejects_invalid_users()
             assert_eq!(value["error"]["command"], "lpm doctor sandbox-setup");
             continue;
         }
-        assert_eq!(value["error_code"], "script", "{value:#}");
+        assert_eq!(value["error_code"], "sandbox", "{value:#}");
         let error = value["error"].as_str().unwrap();
         assert!(
             error.contains("administrator terminal") || error.contains("invalid target user SID"),

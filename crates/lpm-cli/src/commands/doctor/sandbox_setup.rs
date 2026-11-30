@@ -16,7 +16,7 @@ pub fn run(
     {
         let _ = (project, metadata_dirs, tools, user_sid, yes);
         if apply || remove {
-            return Err(LpmError::Script(
+            return Err(LpmError::Sandbox(
                 "Sandbox permission setup is available only on Windows.".into(),
             ));
         }
@@ -42,14 +42,14 @@ pub fn run(
         let cwd = std::env::current_dir().map_err(LpmError::Io)?;
         let project = project.unwrap_or(&cwd);
         let current_user =
-            setup::current_user_sid().map_err(|error| LpmError::Script(error.to_string()))?;
+            setup::current_user_sid().map_err(|error| LpmError::Sandbox(error.to_string()))?;
         let canonical_project = setup::canonical_directory(project)
-            .map_err(|error| LpmError::Script(error.to_string()))?;
+            .map_err(|error| LpmError::Sandbox(error.to_string()))?;
         let mut roots = metadata_dirs
             .iter()
             .map(|path| {
                 setup::canonical_directory(path)
-                    .map_err(|error| LpmError::Script(error.to_string()))
+                    .map_err(|error| LpmError::Sandbox(error.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
         if user_sid.is_none_or(|sid| sid == current_user) {
@@ -60,7 +60,7 @@ pub fn run(
         roots.retain(|root| root != &canonical_project);
         roots.insert(0, canonical_project);
         let mut plan = setup::preview_paths(&roots, tools, user_sid)
-            .map_err(|error| LpmError::Script(error.to_string()))?;
+            .map_err(|error| LpmError::Sandbox(error.to_string()))?;
         let operation = if remove {
             "remove"
         } else if apply {
@@ -89,8 +89,8 @@ pub fn run(
             }
         }
         if apply || remove {
-            if !setup::is_elevated().map_err(|error| LpmError::Script(error.to_string()))? {
-                return Err(LpmError::Script("Open an administrator terminal to apply or remove permissions. Keep running everything else in your normal terminal.".into()));
+            if !setup::is_elevated().map_err(|error| LpmError::Sandbox(error.to_string()))? {
+                return Err(LpmError::Sandbox("Open an administrator terminal to apply or remove permissions. Keep running everything else in your normal terminal.".into()));
             }
             if !yes {
                 if json || !std::io::stdin().is_terminal() {
@@ -108,14 +108,21 @@ pub fn run(
                 .interact()
                 .map_prompt_err(LpmError::Io)?
                 {
-                    return Ok(());
+                    return Err(LpmError::ConfirmationDeclined(
+                        if remove {
+                            "Removing sandbox permissions cancelled; nothing changed."
+                        } else {
+                            "Applying sandbox permissions cancelled; nothing changed."
+                        }
+                        .into(),
+                    ));
                 }
             }
-            setup::apply(&plan, remove).map_err(|error| LpmError::Script(error.to_string()))?;
+            setup::apply(&plan, remove).map_err(|error| LpmError::Sandbox(error.to_string()))?;
             plan = setup::preview_paths(&roots, tools, Some(&plan.user_sid))
-                .map_err(|error| LpmError::Script(error.to_string()))?;
+                .map_err(|error| LpmError::Sandbox(error.to_string()))?;
             if apply && plan.grants.iter().any(|grant| !grant.configured) {
-                return Err(LpmError::Script("The selected grants are not all usable after setup. Existing deny rules or directory changes may prevent access. Preview again and review the affected paths; existing restrictions were preserved.".into()));
+                return Err(LpmError::Sandbox("The selected grants are not all usable after setup. Existing deny rules or directory changes may prevent access. Preview again and review the affected paths; existing restrictions were preserved.".into()));
             }
         }
         let mut apply_args = vec![

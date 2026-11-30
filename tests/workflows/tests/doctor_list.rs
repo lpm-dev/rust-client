@@ -243,9 +243,10 @@ fn doctor_list_filter_by_code_typo_exits_nonzero_and_emits_single_json_envelope(
         .output()
         .expect("failed to run lpm doctor list --json --code typo");
 
-    assert!(
-        !output.status.success(),
-        "lpm doctor list --code <typo> must exit non-zero. exit: {}\nstdout:\n{}\nstderr:\n{}",
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "lpm doctor list --code <typo> must exit 2 like any argument error. exit: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
@@ -258,10 +259,11 @@ fn doctor_list_filter_by_code_typo_exits_nonzero_and_emits_single_json_envelope(
     assert_eq!(json["success"], serde_json::json!(false));
     assert_eq!(
         json["error_code"].as_str(),
-        Some("script"),
-        "expected canonical error_code = `script`; got: {}",
+        Some("usage"),
+        "expected canonical error_code = `usage`; got: {}",
         json["error_code"]
     );
+    assert_eq!(json["kind"], serde_json::json!("value_validation"));
     assert!(
         json["error"]
             .as_str()
