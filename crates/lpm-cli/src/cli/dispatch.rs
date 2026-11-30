@@ -2731,15 +2731,6 @@ async fn async_main(cli: Cli) -> Result<()> {
                 )
                 .await
             } else {
-                // `--group` is only meaningful with `--global` today.
-                // Reject early so users don't think it affects the
-                // project-scoped flow.
-                if group {
-                    return Err(lpm_common::LpmError::Script(
-                        "`--group` is a global-scope option; use it with `--global` or drop it."
-                            .into(),
-                    ));
-                }
                 let cwd = package_root_for(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                 cli.json,

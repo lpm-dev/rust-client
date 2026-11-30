@@ -1,5 +1,4 @@
 use super::prelude::*;
-use crate::prompt::PromptResultExt as _;
 
 #[cfg(test)]
 thread_local! {
@@ -166,27 +165,6 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
     // read-only); the JSON envelope for `--list --dry-run` still
     // carries the `dry_run` flag so agents can distinguish
     // preview-of-listing from plain-listing at parse time.
-    // ── Argument validation ─────────────────────────────────────────
-    //
-    // Mutual exclusion: `--yes` and `--list` are contradictory (one mutates,
-    // one is read-only). `--list` cannot take a `<pkg>` argument because the
-    // listing is over the entire blocked set, not a single package. Both are
-    // hard errors with actionable guidance.
-    if yes && list {
-        return Err(LpmError::Script(
-            "`--list` is read-only and conflicts with `--yes`. \
-             Pick one: `--list` to inspect, or `--yes` to approve."
-                .into(),
-        ));
-    }
-    if list && package.is_some() {
-        return Err(LpmError::Script(
-            "`--list` cannot take a package name argument. \
-             It prints the entire blocked set in read-only mode."
-                .into(),
-        ));
-    }
-
     // ── Read build-state.json ───────────────────────────────────────
 
     let pkg_json_path = project_dir.join("package.json");
@@ -221,10 +199,10 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
     )?;
     let mut manifest: serde_json::Value =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&manifest_text))
-            .map_err(|e| LpmError::Registry(format!("failed to parse package.json: {e}")))?;
+            .map_err(|e| LpmError::PackageJson(format!("failed to parse package.json: {e}")))?;
 
     if !manifest.is_object() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::PackageJson(
             "package.json must contain a JSON object".into(),
         ));
     }
@@ -255,7 +233,7 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
     // and install correctly invalidates the approval via the
     // 6c hash-equality rule.
     let capability_set = crate::capability::CapabilitySet::from_project(&pkg_json_path)
-        .map_err(|e| LpmError::Registry(format!("{e}")))?;
+        .map_err(|e| LpmError::PackageJson(format!("{e}")))?;
     let user_bound = crate::security_approval::authorized_capability_user_bound();
     // Only persist the hash when the request actually widens —
     // baseline or tighter-than-bound requests never hit the
@@ -360,7 +338,7 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
                     lookup_blocked_by_arg(&state.blocked_packages, arg),
                     BlockedLookup::NotFound
                 ) {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::NotFound(format!(
                         "package '{arg}' is already approved (current binding matches). \
                          Run `lpm install` to refresh the blocked set, or pass `--list` to see what's still blocked."
                     )));
@@ -376,7 +354,7 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
                     .collect();
                 keys.sort();
                 keys.dedup();
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Ambiguous(format!(
                     "package '{arg}' is ambiguous in the blocked set — {} rows match. \
                      Re-run with an artifact-qualified candidate to disambiguate. Candidates: {}",
                     candidates.len(),
@@ -451,7 +429,7 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
             };
             cliclack::confirm(prompt)
                 .interact()
-                .map_prompt_err(|e| LpmError::Script(format!("prompt failed: {e}")))?
+                .map_err(crate::prompt::prompt_err)?
         } else {
             true
         };
@@ -483,20 +461,10 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
             }
             provenance_by_pkg
         } else {
-            // skip path: nothing to record besides the count (typed-out
-            // here to avoid an unused mut warning if we never push)
-            print_summary(
-                &effective_state,
-                &approved,
-                &[target],
-                &trusted,
-                initial_was_legacy,
-                false,
-                dry_run,
-                json_output,
-                None,
-            );
-            return Ok(());
+            return Err(LpmError::ConfirmationDeclined(format!(
+                "{}@{} was not approved. package.json is unchanged.",
+                target.name, target.version,
+            )));
         };
 
         print_summary(
@@ -654,26 +622,12 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
 
     // ── Default: interactive walk ───────────────────────────────────
 
-    // check `--json` BEFORE the TTY gate. Every `--json`
-    // caller is by definition non-interactive (CI, scripted agent,
-    // MCP server), so with the old order they always hit the
-    // "requires a TTY" error — accurate but unhelpful: it doesn't
-    // name the flag pairs that actually pair with `--json`. The
-    // `--json`-specific error names them explicitly. Pure non-TTY
-    // (no `--json`) still falls through to the TTY error below.
-    if json_output {
-        return Err(LpmError::Script(
-            "interactive review cannot be combined with `--json`. \
-             Use `--list --json`, `--yes --json`, or `<pkg> --json` for structured output."
-                .into(),
-        ));
-    }
-    if !is_tty() {
-        return Err(LpmError::Script(
-            "interactive review requires a TTY. \
-             Use `--yes` to approve everything, `--list` to inspect, or pass a `<pkg>` argument."
-                .into(),
-        ));
+    if json_output || !is_tty() {
+        return Err(LpmError::ConfirmationRequired {
+            command: "lpm approve-scripts",
+            change: "approve blocked scripts".into(),
+            help: super::APPROVE_WITHOUT_ASKING_HELP,
+        });
     }
 
     // The provenance is read before the walk so each card can show it,
@@ -793,7 +747,7 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
                     .item(InteractiveChoice::Quit, "Quit", "abort without writing")
                     .initial_value(InteractiveChoice::KeepOld)
                     .interact()
-                    .map_prompt_err(|e| LpmError::Script(format!("prompt failed: {e}")))?
+                    .map_err(crate::prompt::prompt_err)?
             } else {
                 // First-time review: original labels.
                 cliclack::select(prompt)
@@ -803,7 +757,7 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
                     .item(InteractiveChoice::Quit, "Quit", "abort without writing")
                     .initial_value(InteractiveChoice::Approve)
                     .interact()
-                    .map_prompt_err(|e| LpmError::Script(format!("prompt failed: {e}")))?
+                    .map_err(crate::prompt::prompt_err)?
             };
             match choice.decision() {
                 Some(d) => {
@@ -839,15 +793,14 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
 
     if quit_early {
         // Aborted: do NOT write any in-progress entries.
-        if approved.is_empty() {
-            output::warn("Quit before approving anything. package.json is unchanged.");
+        return Err(LpmError::ConfirmationDeclined(if approved.is_empty() {
+            "Quit before approving anything. package.json is unchanged.".to_owned()
         } else {
-            output::warn(&format!(
+            format!(
                 "Quit after {} approval(s). DISCARDED — package.json is unchanged.",
                 approved.len()
-            ));
-        }
-        return Ok(());
+            )
+        }));
     }
 
     // Apply approvals (atomic single write)

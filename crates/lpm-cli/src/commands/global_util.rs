@@ -68,7 +68,7 @@ async fn install_into_global_root(
     firewall_bypass_report: &std::sync::Arc<crate::commands::install::FirewallBypassReport>,
 ) -> Result<(), LpmError> {
     let install_leaf = options.install_root.file_name().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Global(format!(
             "global install root has no final path component: {}",
             options.install_root.display()
         ))
@@ -85,13 +85,13 @@ async fn install_into_global_root(
         SyntheticProjectJsonFormat::Compact => serde_json::to_string(&pkg_json_value),
         SyntheticProjectJsonFormat::Pretty => serde_json::to_string_pretty(&pkg_json_value),
     }
-    .map_err(|e| LpmError::Script(format!("serializing synthetic package.json: {e}")))?;
+    .map_err(|e| LpmError::Internal(format!("serializing synthetic package.json: {e}")))?;
     install_directory
         .as_dir()
         .write("package.json", pkg_json_body.as_bytes())?;
 
     let _stdout_gag =
-        crate::output::suppress_stdout(options.suppress_nested_output).map_err(LpmError::Script)?;
+        crate::output::suppress_stdout(options.suppress_nested_output).map_err(LpmError::Global)?;
 
     crate::commands::install::run_with_options_with_lpm_root(
         registry,
@@ -159,7 +159,7 @@ pub(super) fn pick_version_with_policy(
     if let UserSaveIntent::Exact(version) = intent
         && !metadata.versions.contains_key(version)
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Registry(format!(
             "registry no longer serves version '{version}' for '{}' - the version may have been yanked or deleted upstream",
             metadata.name
         )));
@@ -178,7 +178,7 @@ pub(super) fn pick_version_with_policy(
         UserSaveIntent::Wildcard => "*".to_string(),
         UserSaveIntent::Bare => unreachable!(),
         UserSaveIntent::Workspace(_) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Global(format!(
                 "{command_label} does not support workspace: protocol"
             )));
         }
@@ -200,13 +200,13 @@ pub(super) fn discover_bin_commands(
     let bytes =
         lpm_common::read_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
             .map_err(|e| {
-                LpmError::Script(format!(
+                LpmError::Global(format!(
                     "could not read installed package.json at {}: {e}",
                     pkg_json_path.display()
                 ))
             })?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
-        LpmError::Script(format!(
+        LpmError::Global(format!(
             "installed package.json is not valid JSON at {}: {e}",
             pkg_json_path.display()
         ))

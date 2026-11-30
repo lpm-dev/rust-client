@@ -168,7 +168,7 @@ pub fn require_settled(root: &LpmRoot) -> Result<(), LpmError> {
         _ => false,
     });
     if !scan.is_clean() || pending || !read_for(root)?.pending.is_empty() {
-        return Err(LpmError::Script(
+        return Err(LpmError::Global(
             "global state needs recovery before a preview; run `lpm global list`, then retry"
                 .into(),
         ));

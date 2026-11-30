@@ -1144,6 +1144,9 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         }
         lpm_common::LpmError::Ports(reason) => diagnostic_lines("Ports error", Some(reason), error),
         lpm_common::LpmError::Query(reason) => diagnostic_lines("Query error", Some(reason), error),
+        lpm_common::LpmError::Ambiguous(reason) => {
+            diagnostic_lines("Ambiguous name", Some(reason), error)
+        }
         lpm_common::LpmError::ReviewRequired(reason) => {
             diagnostic_lines("Review required", Some(reason), error)
         }
@@ -2293,6 +2296,12 @@ mod tests {
                 "Query error",
                 "query",
                 "query error: x",
+            ),
+            (
+                LpmError::Ambiguous("x".into()),
+                "Ambiguous name",
+                "ambiguous",
+                "ambiguous name: x",
             ),
             (
                 LpmError::ReviewRequired("x".into()),

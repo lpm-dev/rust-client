@@ -100,7 +100,7 @@ pub async fn run(
     if dry_run {
         lpm_global::recover::require_settled(&root)?;
         if super::global::local_link_pending(&root)? {
-            return Err(LpmError::Script("local global links need recovery before a preview; run `lpm global list`, then retry".into()));
+            return Err(LpmError::Global("local global links need recovery before a preview; run `lpm global list`, then retry".into()));
         }
     }
     let manifest = read_for(&root)?;
@@ -471,13 +471,13 @@ async fn plan_upgrade(
     routes: &lpm_registry::RouteTable,
 ) -> Result<UpgradePlan, LpmError> {
     let active = manifest.packages.get(&target.name).ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::NotFound(format!(
             "'{}' is not globally installed. Run `lpm install -g {}` first.",
             target.name, target.name
         ))
     })?;
     if active.source == PackageSource::LocalLink {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "'{}' is a local global link. Edit the linked checkout directly, or run \
              `lpm global unlink {}` and `lpm global link <path>` if the package metadata changed.",
             target.name, target.name
@@ -498,7 +498,7 @@ async fn plan_upgrade(
     let mut metadata = match &route {
         UpstreamRoute::LpmWorker => {
             let package = lpm_common::PackageName::parse(&target.name).map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::InvalidPackageName(format!(
                     "invalid LPM package name '{}': {error}",
                     target.name
                 ))
@@ -543,14 +543,14 @@ async fn plan_upgrade(
     let new_version_str =
         pick_version_with_policy(&metadata, &intent, "global update", release_age_policy)?;
     let new_version = Version::parse(&new_version_str).map_err(|e| {
-        LpmError::Script(format!(
+        LpmError::InvalidVersion(format!(
             "registry returned unparseable version '{new_version_str}' for '{}': {e}",
             target.name
         ))
     })?;
     ensure_registry_serves_version(&metadata, &new_version_str)?;
     let current_version = Version::parse(&active.resolved).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::InvalidVersion(format!(
             "global manifest contains invalid resolved version '{}' for '{}': {error}",
             active.resolved, target.name
         ))
@@ -606,7 +606,7 @@ async fn plan_upgrade(
     }
 
     let version_meta = metadata.versions.get(&new_version_str).ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Registry(format!(
             "version '{new_version_str}' missing from metadata for '{}'",
             target.name
         ))
@@ -616,7 +616,7 @@ async fn plan_upgrade(
         .as_ref()
         .and_then(|d| d.integrity.clone())
         .ok_or_else(|| {
-            LpmError::Script(format!(
+            LpmError::Registry(format!(
                 "version '{new_version_str}' of '{}' has no integrity hash in registry metadata",
                 target.name
             ))
@@ -704,7 +704,7 @@ fn ensure_registry_serves_version(
     if metadata.versions.contains_key(version) {
         return Ok(());
     }
-    Err(LpmError::Script(format!(
+    Err(LpmError::Registry(format!(
         "registry no longer serves version '{version}' for '{}' - the version may have been yanked or deleted upstream",
         metadata.name
     )))
@@ -1136,7 +1136,7 @@ async fn execute_upgrade(
 fn mark_upgrade_ready(staged: &StagedUpgrade, package: &str) -> Result<(), LpmError> {
     let commands = discover_bin_commands(&staged.install_root, package)?;
     if commands.is_empty() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "package '{package}' exposes no bin entries — refusing to upgrade"
         )));
     }
@@ -1421,7 +1421,7 @@ fn execute_saved_spec_rewrite(
         let mut manifest = read_for(root)?;
         let active = manifest.packages.get(package).ok_or_else(|| {
             let package_safe = sanitize_for_terminal(package);
-            LpmError::Script(format!(
+            LpmError::NotFound(format!(
                 "'{package_safe}' is no longer installed. Aborting saved_spec rewrite."
             ))
         })?;
@@ -1430,7 +1430,7 @@ fn execute_saved_spec_rewrite(
             let diff_safe = sanitize_for_terminal(&diff);
             let old_safe = sanitize_for_terminal(old_saved_spec);
             let new_safe = sanitize_for_terminal(new_saved_spec);
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Global(format!(
                 "'{package_safe}' was modified by another process between planning and rewrite \
                  ({diff_safe}). The retune from {old_safe:?} to {new_safe:?} no longer \
                  applies. Re-run `lpm global update {package_safe}@<spec>` to plan against the \
@@ -1858,15 +1858,15 @@ mod tests {
     }
 
     /// In --json mode the failure path
-    /// must return `LpmError::ExitCode(_)` rather than `LpmError::Script(_)`.
-    /// `emit_results` has already written a structured failure JSON
-    /// document to stdout; `LpmError::Script` causes main.rs to emit a
+    /// must return `LpmError::ExitCode(_)` rather than an error with its own
+    /// report. `emit_results` has already written a structured failure JSON
+    /// document to stdout; any other error makes main.rs emit a
     /// second top-level `{"success": false, "error": ...}` document,
     /// breaking the single-JSON-document contract. ExitCode is the
     /// explicit "I've already emitted my own output, just propagate
     /// status" signal the top-level handler honours.
     #[tokio::test]
-    async fn run_json_failure_returns_exit_code_not_script_error() {
+    async fn run_json_failure_returns_exit_code_not_a_second_error_report() {
         let tmp = tempfile::tempdir().unwrap();
         let _env = scoped_update_env(tmp.path(), Some("http://127.0.0.1:1"));
         // Seed a manifest with a package whose saved_spec is unparseable

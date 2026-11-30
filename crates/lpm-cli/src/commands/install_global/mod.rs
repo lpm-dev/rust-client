@@ -137,7 +137,7 @@ pub async fn run(
                  Install it as a project dep with `lpm install {name_safe}` and `require()`/`import` it."
             );
             rollback_after_install_failure(&root, &prep, &reason)?;
-            return Err(LpmError::Script(reason));
+            return Err(LpmError::Global(reason));
         }
         let marker = InstallReadyMarker::new(commands);
         if let Err(e) = write_marker(&prep.install_root, &marker) {

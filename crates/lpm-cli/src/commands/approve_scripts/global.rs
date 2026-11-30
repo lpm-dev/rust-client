@@ -193,29 +193,6 @@ async fn run_global_under_store_lock(
     dry_run: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    // Mirror `run()`'s argument validation.
-    if yes && list {
-        return Err(LpmError::Script(
-            "`--list` is read-only and conflicts with `--yes`. \
-             Pick one: `--list` to inspect, or `--yes` to approve."
-                .into(),
-        ));
-    }
-    if list && package.is_some() {
-        return Err(LpmError::Script(
-            "`--list` cannot take a package name argument. \
-             It prints the entire blocked set in read-only mode."
-                .into(),
-        ));
-    }
-    if group && (yes || package.is_some()) {
-        return Err(LpmError::Script(
-            "`--group` only affects `lpm approve-scripts --global --list` and the \
-             interactive global review. It does not apply to `--yes` or direct package approval."
-                .into(),
-        ));
-    }
-
     let root = lpm_common::LpmRoot::from_env()?;
     let aggregate = crate::global_blocked_set::aggregate_blocked_across_globals(&root)?;
     let effective_group = group || aggregate.rows.len() > GROUP_AUTO_THRESHOLD;
@@ -313,12 +290,14 @@ async fn run_global_under_store_lock(
         // `--dry-run` without --list / --yes / <pkg> hits this too:
         // an interactive preview still needs a TTY to render the
         // prompts, so the error stays the same.
-        return Err(LpmError::Script(format!(
-            "`lpm approve-scripts --global` needs a TTY for the interactive walk \
-             ({} global package(s) with blocked scripts). Pass `--list` to inspect, \
-             `--yes` to bulk-approve, or `<pkg>` to approve one.",
-            aggregate.rows.len(),
-        )));
+        return Err(LpmError::ConfirmationRequired {
+            command: "lpm approve-scripts --global",
+            change: format!(
+                "approve blocked scripts for {} global package(s)",
+                aggregate.rows.len()
+            ),
+            help: super::APPROVE_WITHOUT_ASKING_HELP,
+        });
     }
     run_global_interactive(
         &root,
@@ -793,7 +772,7 @@ pub(super) async fn run_global_named(
                 .collect();
             keys.sort();
             keys.dedup();
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Ambiguous(format!(
                 "package '{arg}' is ambiguous in the global blocked set — {} rows match. \
                  Re-run with an artifact-qualified candidate to disambiguate. Candidates: {}",
                 candidates.len(),

@@ -133,7 +133,7 @@ pub(super) fn enforce_tiered_yes_gate<R: TieredRow>(
         }
     };
 
-    Err(LpmError::Script(format!(
+    Err(LpmError::ReviewRequired(format!(
         "--yes refuses to bulk-approve {} package(s) classified outside the \
          green tier or reaching beyond their own package. Each requires \
          explicit per-package review.\n\n{}\n\n{}",

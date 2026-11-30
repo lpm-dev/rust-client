@@ -77,13 +77,13 @@ fn prepare_upgrade_in_manifest(
 ) -> Result<(StagedUpgrade, WalRecord), LpmError> {
     // Re-check active state under the lock (prior fetch was outside).
     let active = manifest.packages.get(&prep.name).ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::NotFound(format!(
             "'{}' is no longer installed (someone else uninstalled it). Aborting upgrade.",
             prep.name
         ))
     })?;
     if manifest.pending.contains_key(&prep.name) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "'{}' has another in-flight transaction. Wait for it to finish.",
             prep.name
         )));
@@ -96,7 +96,7 @@ fn prepare_upgrade_in_manifest(
     // older planned version. Refuse to proceed; tell the user to
     // re-plan against the current state.
     if let Err(diff) = active_matches_planned_snapshot(active, &prep.prior_active_row_json) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Global(format!(
             "'{}' was modified by another process between planning and commit ({diff}). \
              Re-run `lpm global update {}` (or whatever spec you used) to plan against the \
              current state.",
@@ -117,7 +117,7 @@ fn prepare_upgrade_in_manifest(
     // 247-char budget.
     lpm_common::check_install_path_budget(&install_root)?;
     let install_leaf = install_root.file_name().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Global(format!(
             "global install root has no final path component: {}",
             install_root.display()
         ))

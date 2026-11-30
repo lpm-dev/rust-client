@@ -48,7 +48,7 @@ pub(super) fn commit_locked(
     let marker_commands = match status {
         InstallRootStatus::Ready { commands } => commands,
         other => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Global(format!(
                 "install root for '{}' failed validation: {other:?}. The transaction will be \
                  reconciled by recovery on the next `lpm` invocation.",
                 prep.name
@@ -236,7 +236,7 @@ pub(super) fn commit_locked(
             names_safe.join(", ")
         );
         rollback_aborted_commit(root, &mut manifest, prep, &detail, &emitted_shims)?;
-        return Err(LpmError::Script(detail));
+        return Err(LpmError::Global(detail));
     }
 
     // ─── Flip [pending] into [packages] + persist manifest ─────────
@@ -336,13 +336,13 @@ impl PlanError {
         match self {
             PlanError::UnknownCommand { flag, command } => {
                 let command_safe = sanitize_for_terminal(command);
-                LpmError::Script(format!(
+                LpmError::Global(format!(
                     "`{flag} {command_safe}` references a command '{command_safe}' that \
                      '{installing_pkg_safe}' does not declare. Re-check the package's bin \
                      entries with `lpm info {installing_pkg_safe}` and retry."
                 ))
             }
-            PlanError::ResidualCollision { collisions } => LpmError::Script(format!(
+            PlanError::ResidualCollision { collisions } => LpmError::Global(format!(
                 "after applying collision-resolution flags, '{installing_pkg_safe}' still conflicts \
                  on:\n{}\n\nAdd `--replace-bin <cmd>` or `--alias <cmd>=<new-name>` for each of \
                  the above, or pick a different package.",
@@ -352,7 +352,7 @@ impl PlanError {
                 let reason_safe = sanitize_for_terminal(reason);
                 let targets_safe: Vec<String> =
                     targets.iter().map(|t| sanitize_for_terminal(t)).collect();
-                LpmError::Script(format!(
+                LpmError::Global(format!(
                     "alias target conflict ({reason_safe}): {}. Pick different alias name(s) and retry.",
                     targets_safe.join(", ")
                 ))

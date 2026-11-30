@@ -916,6 +916,13 @@ pub enum LpmError {
     #[diagnostic(code(lpm::query))]
     Query(String),
 
+    /// A name on the command line matches several things, such as two
+    /// versions or two artifacts of one package. The message lists the
+    /// candidates to qualify it with.
+    #[error("ambiguous name: {0}")]
+    #[diagnostic(code(lpm::ambiguous))]
+    Ambiguous(String),
+
     /// A bulk action refused items that each need a person's review first,
     /// as `approve-scripts --yes` does for packages outside the green tier.
     #[error("review required: {0}")]
@@ -1313,6 +1320,7 @@ impl LpmError {
             LpmError::Hosts(_) => "hosts",
             LpmError::Ports(_) => "ports",
             LpmError::Query(_) => "query",
+            LpmError::Ambiguous(_) => "ambiguous",
             LpmError::ReviewRequired(_) => "review_required",
             LpmError::Internal(_) => "internal",
             LpmError::CatalogEntryInvalidRecursiveDefinition { .. } => {
@@ -2090,6 +2098,7 @@ mod tests {
             (LpmError::Hosts("x".into()), "hosts"),
             (LpmError::Ports("x".into()), "ports"),
             (LpmError::Query("x".into()), "query"),
+            (LpmError::Ambiguous("x".into()), "ambiguous"),
             (LpmError::ReviewRequired("x".into()), "review_required"),
             (
                 LpmError::ConfirmationDeclined("x".into()),

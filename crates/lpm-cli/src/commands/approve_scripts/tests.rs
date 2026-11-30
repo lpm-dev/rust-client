@@ -614,33 +614,6 @@ fn malformed_trusted_dependencies_is_not_treated_as_an_empty_trust_list() {
     assert!(error.to_string().contains("trustedDependencies"));
 }
 
-// ── Argument validation ─────────────────────────────────────────
-
-#[tokio::test]
-async fn approve_scripts_yes_and_list_together_hard_errors() {
-    let _security_backend = security_test_backend_without_auto_approval();
-    let dir = tempdir().unwrap();
-    write_default_manifest(dir.path());
-    write_state(dir.path(), vec![make_blocked("esbuild", "0.25.1")]);
-    let err = run(dir.path(), None, true, true, false, true)
-        .await
-        .unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("--list") && msg.contains("--yes"));
-}
-
-#[tokio::test]
-async fn approve_scripts_list_with_pkg_arg_hard_errors() {
-    let _security_backend = security_test_backend_without_auto_approval();
-    let dir = tempdir().unwrap();
-    write_default_manifest(dir.path());
-    write_state(dir.path(), vec![make_blocked("esbuild", "0.25.1")]);
-    let err = run(dir.path(), Some("esbuild"), false, true, false, true)
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("--list"));
-}
-
 #[tokio::test]
 async fn approve_scripts_with_no_state_file_errors_with_install_first_message() {
     let _security_backend = security_test_backend_without_auto_approval();
@@ -2662,8 +2635,8 @@ fn group_remaining_rows_by_origin_omits_rows_already_decided_everywhere() {
     assert_eq!(ts_rows[0].name, "sharp");
 }
 
-/// End-to-end: `run_global_named` surfaces the ambiguity as a
-/// Script error whose message names all candidates so the user
+/// End-to-end: `run_global_named` surfaces the ambiguity as an
+/// `ambiguous` error whose message names all candidates so the user
 /// can re-run with a disambiguating `name@version`.
 #[tokio::test]
 async fn run_global_named_surfaces_bare_name_ambiguity_with_candidates() {
@@ -2695,6 +2668,7 @@ async fn run_global_named_surfaces_bare_name_ambiguity_with_candidates() {
     .await
     .unwrap_err();
     let msg = err.to_string();
+    assert_eq!(err.error_code(), "ambiguous");
     assert!(msg.contains("ambiguous"), "error must say ambiguous: {msg}");
     assert!(
         msg.contains("esbuild@0.25.1") && msg.contains("esbuild@0.25.2"),
@@ -3599,26 +3573,6 @@ async fn run_global_named_errors_for_unknown_package() {
     assert!(msg.contains("--global --list"));
 }
 
-/// `--list --yes` together are rejected with the same error shape
-/// as the project-scoped flow.
-#[tokio::test]
-async fn run_global_rejects_list_plus_yes() {
-    let tmp = std::env::temp_dir();
-    let _env = scoped_lpm_home(&tmp);
-    let err = run_global(
-        &unreachable_registry(),
-        None,
-        true,
-        true,
-        false,
-        false,
-        true,
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("conflicts with `--yes`"));
-}
-
 #[tokio::test]
 async fn run_global_grouped_interactive_path_is_reachable() {
     let tmp = tempdir().unwrap();
@@ -3641,8 +3595,11 @@ async fn run_global_grouped_interactive_path_is_reachable() {
     )
     .await
     .unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("needs a TTY for the interactive walk"));
+    assert_eq!(err.error_code(), "confirmation_required");
+    assert!(
+        err.to_string()
+            .starts_with("`lpm approve-scripts --global` needs `--yes`")
+    );
 }
 
 /// --group auto-enable threshold constant is at the expected value.

@@ -199,7 +199,7 @@ pub(super) fn collision_error(installing_pkg: &str, collisions: &[CommandCollisi
         format!("--alias {mappings}")
     };
 
-    LpmError::Script(format!(
+    LpmError::Global(format!(
         "'{installing_pkg_safe}' would expose command{plural_s} that {plural_verb} already \
          taken on this host:\n{}\n\nTo resolve, re-run with one of the following per \
          colliding command:\n\n    lpm install -g {installing_pkg_safe} {replace_flags}\n    \
@@ -340,7 +340,7 @@ fn fold_choices_into_resolution(
                 alias.insert(collision.command.clone(), alias_name.clone());
             }
             CollisionChoice::Cancel => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::ConfirmationDeclined(format!(
                     "install cancelled: user declined to resolve collision on '{}'",
                     sanitize_for_terminal(&collision.command)
                 )));

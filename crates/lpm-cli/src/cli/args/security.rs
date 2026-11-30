@@ -244,7 +244,7 @@ pub(crate) struct ApproveScriptsArgs {
 
     /// Read-only listing of the blocked set. No prompts, no mutations.
     /// Mutually exclusive with `--yes` and with the `package` argument.
-    #[arg(long, conflicts_with = "yes")]
+    #[arg(long, conflicts_with_all = ["yes", "package"])]
     pub(crate) list: bool,
 
     /// close-out: preview decisions without mutating state.
@@ -275,7 +275,8 @@ pub(crate) struct ApproveScriptsArgs {
     /// top-level globally-installed package during list and interactive
     /// review. Auto-enabled when the blocked set exceeds 10 entries.
     /// Persisted approvals still remain per dependency binding row.
-    #[arg(long)]
+    /// It doesn't apply to `--yes` or to approving one package.
+    #[arg(long, requires = "global", conflicts_with_all = ["yes", "package"])]
     pub(crate) group: bool,
 }
 

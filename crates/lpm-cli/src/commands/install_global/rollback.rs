@@ -56,7 +56,7 @@ pub(super) fn rollback_aborted_commit(
             shim_failures.join("; ")
         );
         tracing::warn!("install -g rollback: deferring '{}': {reason}", prep.name);
-        return Err(LpmError::Script(reason));
+        return Err(LpmError::Global(reason));
     }
 
     let install_root_ext = lpm_common::as_extended_path(&prep.install_root);

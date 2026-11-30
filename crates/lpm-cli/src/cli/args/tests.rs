@@ -1958,13 +1958,32 @@ fn approve_scripts_list_flag_parses() {
 
 #[test]
 fn approve_scripts_yes_and_list_together_is_a_parse_error() {
-    // The clap `conflicts_with` declaration on the field should make
-    // this a parse-time error rather than a runtime error. Belt-and-
-    // suspenders with the runtime check in approve_scripts::run.
     let result = Cli::try_parse_from(["lpm", "approve-scripts", "--yes", "--list"]);
     assert!(
         result.is_err(),
         "--yes and --list together must be a parse error"
+    );
+}
+
+#[test]
+fn approve_scripts_list_with_a_package_is_an_argument_conflict() {
+    let error = Cli::try_parse_from(["lpm", "approve-scripts", "--list", "esbuild"])
+        .err()
+        .expect("--list takes no package");
+    assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+#[test]
+fn approve_scripts_group_is_global_only_and_never_with_yes_or_a_package() {
+    for argv in [
+        &["lpm", "approve-scripts", "--group"][..],
+        &["lpm", "approve-scripts", "--global", "--group", "--yes"],
+        &["lpm", "approve-scripts", "--global", "--group", "esbuild"],
+    ] {
+        assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+    }
+    assert!(
+        Cli::try_parse_from(["lpm", "approve-scripts", "--global", "--group", "--list"]).is_ok()
     );
 }
 

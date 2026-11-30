@@ -40,6 +40,10 @@ pub use metadata::SCHEMA_VERSION;
 #[allow(unused_imports)]
 pub use project::{compute_effective_blocked_set, run};
 
+/// What to run instead of the interactive review, where there's no terminal
+/// to review in or the output is `--json`.
+const APPROVE_WITHOUT_ASKING_HELP: &str = "Run `lpm approve-scripts --list` to inspect the blocked packages, or `lpm approve-scripts <pkg>` to approve one. `--yes` approves only packages that need no individual review.";
+
 mod prelude {
     #[allow(unused_imports)]
     pub(super) use super::display::{

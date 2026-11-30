@@ -116,8 +116,8 @@ fn lpm_isolated() -> (Command, TempDir, TempDir) {
 
 /// Without `--yes` / `--list` / `<pkg>`, `lpm approve-scripts` enters
 /// the interactive walk — which requires a TTY. assert_cmd inherits a
-/// non-TTY stdin from the test runner, so the walk-time TTY guard must
-/// fire with a helpful error pointing at the three non-interactive
+/// non-TTY stdin from the test runner, so the walk must stop with a
+/// confirmation-required error pointing at the non-interactive
 /// alternatives.
 #[test]
 fn approve_scripts_interactive_walk_without_tty_fails_with_helpful_alternatives() {
@@ -136,8 +136,8 @@ fn approve_scripts_interactive_walk_without_tty_fails_with_helpful_alternatives(
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("TTY") || stderr.contains("tty") || stderr.contains("requires"),
-        "stderr must surface the TTY requirement, got:\n{stderr}",
+        stderr.contains("Confirmation required"),
+        "stderr must say the review needs a confirmation it can't ask for, got:\n{stderr}",
     );
     assert!(
         stderr.contains("--yes") && stderr.contains("--list"),
@@ -145,20 +145,15 @@ fn approve_scripts_interactive_walk_without_tty_fails_with_helpful_alternatives(
     );
 }
 
-/// `lpm --json approve-scripts` in a non-TTY shell emits an error
-/// envelope on stdout. The `--json`-specific guard fires BEFORE the
-/// TTY gate (since every `--json` caller is
-/// non-interactive by definition, the TTY message was always
-/// unhelpful for the CI/agent case). The contract pinned here:
+/// `lpm --json approve-scripts` emits an error envelope on stdout,
+/// since a `--json` caller can never answer the interactive review.
+/// The contract pinned here:
 ///
-/// 1. stdout contains a valid JSON envelope, with `success: false`
-///    and a populated `error` field.
+/// 1. stdout contains a valid JSON envelope, with `success: false`.
 /// 2. Exit code is `1` — the envelope's `success` field and the
 ///    process exit code must agree.
-/// 3. The error message explicitly names the `--json`-compatible
-///    flag pairs (`--list --json`, `--yes --json`, `<pkg> --json`)
-///    so the user knows EXACTLY which fix to apply, instead of the
-///    pre-fix generic "requires a TTY" hint.
+/// 3. The code is `confirmation_required`, and its help names the
+///    non-interactive ways out (`--list`, `<pkg>`).
 #[test]
 fn approve_scripts_interactive_with_json_emits_failure_envelope_on_stdout() {
     let (mut cmd, _project, _home) = lpm_isolated();
@@ -189,19 +184,16 @@ fn approve_scripts_interactive_with_json_emits_failure_envelope_on_stdout() {
         output.status.code(),
     );
 
-    let error_msg = envelope["error"]
-        .as_str()
-        .expect("envelope must carry an error string");
-    assert!(
-        error_msg.contains("cannot be combined with `--json`"),
-        "error must surface the --json-specific guard message, not the \
-         generic TTY one: got {error_msg:?}",
+    assert_eq!(
+        envelope["error_code"],
+        serde_json::json!("confirmation_required"),
+        "a review that can't ask must say it needs `--yes`: {envelope}",
     );
+    let help = envelope["error"]["help"]
+        .as_str()
+        .expect("the envelope must say what to run instead");
     assert!(
-        error_msg.contains("--list --json")
-            && error_msg.contains("--yes --json")
-            && error_msg.contains("<pkg> --json"),
-        "error must name every `--json`-compatible flag pair so the \
-         user knows the exact fix, got: {error_msg:?}",
+        help.contains("lpm approve-scripts --list") && help.contains("lpm approve-scripts <pkg>"),
+        "the help must name the non-interactive ways out, got: {help:?}",
     );
 }
