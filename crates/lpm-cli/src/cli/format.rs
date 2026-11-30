@@ -11,8 +11,8 @@ use super::helpers::{
 pub(super) fn parse_cli_or_exit() -> Cli {
     let args = args_for_cli_parse(std::env::args_os());
     let json_output = argv_requests_json(&args) || argv_runs_json_only_helper(&args);
-    let help_hint = clap_help_hint_from_argv(&args);
-    match Cli::try_parse_from(args) {
+    let help_hint = || clap_help_hint_from_argv(&args);
+    match Cli::try_parse_from(&args) {
         Ok(mut cli) => {
             if let Some(Commands::Env(args)) = &mut cli.command {
                 let mut options = true;
@@ -29,11 +29,11 @@ pub(super) fn parse_cli_or_exit() -> Cli {
                 });
             }
             if let Some(error) = post_parse_error(&cli) {
-                exit_with_clap_error(error, json_output, help_hint);
+                exit_with_clap_error(error, json_output, help_hint());
             }
             cli
         }
-        Err(error) => exit_with_clap_error(error, json_output, help_hint),
+        Err(error) => exit_with_clap_error(error, json_output, help_hint()),
     }
 }
 

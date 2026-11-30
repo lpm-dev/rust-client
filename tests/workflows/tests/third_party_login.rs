@@ -88,6 +88,41 @@ fn login_registry_url_with_credentials_is_a_usage_error_that_does_not_repeat_the
 }
 
 #[test]
+fn a_login_registry_value_that_starts_with_a_dash_is_refused_without_repeating_it() {
+    let project = TempProject::empty(r#"{"name":"login-custom","version":"1.0.0"}"#);
+
+    for value in ["--npm_lpmdashsecret0123", "-deploy-s3cret-token"] {
+        let secret = value.trim_start_matches('-');
+        for json in [false, true] {
+            let mut command = lpm(&project);
+            if json {
+                command.arg("--json");
+            }
+            let output = command
+                .args([
+                    "login",
+                    "--login-registry",
+                    value,
+                    "--token",
+                    "custom-token",
+                ])
+                .output()
+                .expect("failed to run lpm login --login-registry");
+
+            assert_eq!(output.status.code(), Some(2), "{value}, json: {json}");
+            for stream in [&output.stdout, &output.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(!text.contains(secret), "{value}, json: {json}: {text}");
+            }
+            if json {
+                let envelope = parse_json_output(&output.stdout);
+                assert_eq!(envelope["argument"], "--login-registry <URL>", "{envelope}");
+            }
+        }
+    }
+}
+
+#[test]
 fn login_with_an_empty_token_is_a_usage_error() {
     let project = TempProject::empty(r#"{"name":"login-empty","version":"1.0.0"}"#);
 
