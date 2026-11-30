@@ -224,9 +224,10 @@ fn split_scoped_key(key: &str) -> Option<(&str, &str)> {
 /// How a diagnostic may name `key`, the key of a line as written. A line
 /// without `=` isn't named at all, since `.npmrc` reads anything pasted on a
 /// line of its own, a token among them, as a key. A `//host/:attr` key is
-/// named without its URL's userinfo, query and fragment, and only when its
-/// attribute reads as one and what's left of its URL parses. Any other key
-/// is named when it reads as a config key name.
+/// named by its host, without the URL's userinfo or path, which some
+/// registries put a token in (`//npm-proxy.fury.io/<token>/<account>/`),
+/// and only when its attribute reads as one and its URL could scope a
+/// credential. Any other key is named when it reads as a config key name.
 fn shown_key(key: &str, assigned: bool) -> Option<Cow<'_, str>> {
     if !assigned {
         return None;
@@ -238,14 +239,21 @@ fn shown_key(key: &str, assigned: bool) -> Option<Cow<'_, str>> {
     if !reads_as_scoped_attribute(attr) {
         return None;
     }
-    let url = &key[..2 + scope.len()];
-    match lpm_http::redact_url_secrets(url) {
-        Cow::Borrowed(_) => AuthScope::from_npmrc_scope(scope).map(|_| Cow::Borrowed(key)),
-        Cow::Owned(redacted) => {
-            AuthScope::from_npmrc_scope(&redacted[2..])?;
-            Some(Cow::Owned(format!("{redacted}:{attr}")))
-        }
+    let (authority, path) = scope.split_at(scope.find(['/', '?', '#']).unwrap_or(scope.len()));
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let path_shown = if matches!(path, "" | "/") {
+        path
+    } else {
+        "/…/"
+    };
+    if host.len() == authority.len() && path_shown == path {
+        return AuthScope::from_npmrc_scope(scope).map(|_| Cow::Borrowed(key));
     }
+    let shown = format!("{host}{path_shown}");
+    AuthScope::from_npmrc_scope(&format!("{host}{path}"))?;
+    Some(Cow::Owned(format!("//{shown}:{attr}")))
 }
 
 /// Whether a `//host/:attr` key's attribute reads as one: an auth or TLS
@@ -648,6 +656,10 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
                             "{source_label}:{lineno}: auth key {} has a user name or password in its URL; skipped",
                             quoted_or(key.as_deref(), "on this line")
                         )
+                    } else if origin_part.contains(['?', '#']) {
+                        format!(
+                            "{source_label}:{lineno}: auth key on this line has a query or fragment in its URL, which no request path matches; skipped"
+                        )
                     } else {
                         format!(
                             "{source_label}:{lineno}: cannot parse origin from auth key {}; skipped",
@@ -911,16 +923,31 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
 /// Whether an unknown key reads as a config key name, as a misspelled one
 /// does, so a diagnostic can quote it: lowercase words joined by `-`, `_` or
 /// `.`, none of them long or mixing letters with digits, after an `@scope:`
-/// whose scope reads the same way, as in `@myorg:regsitry`. A token doesn't,
-/// and isn't repeated.
+/// whose scope is an npm scope name, as in `@web3:regsitry`. A token
+/// doesn't, and isn't repeated.
 fn reads_as_config_key_name(key: &str) -> bool {
     match key
         .strip_prefix('@')
         .and_then(|scoped| scoped.split_once(':'))
     {
-        Some((scope, name)) => reads_as_config_words(scope) && reads_as_config_words(name),
+        Some((scope, name)) => is_npm_scope_name(scope) && reads_as_config_words(name),
         None => reads_as_config_words(key),
     }
+}
+
+/// Whether `scope`, without its `@`, is a name npm accepts for a scope,
+/// such as `n8n` or `auth0`.
+fn is_npm_scope_name(scope: &str) -> bool {
+    let mut bytes = scope.bytes();
+    scope.len() < 214
+        && bytes.next().is_some_and(|first| {
+            first.is_ascii_lowercase() || first.is_ascii_digit() || matches!(first, b'-' | b'~')
+        })
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'-' | b'_' | b'.' | b'~')
+        })
 }
 
 fn reads_as_config_words(key: &str) -> bool {
@@ -1421,14 +1448,38 @@ mod tests {
             Case {
                 line: "//registry.example.test/?s3cretq/:always-auth=true",
                 secret: "s3cretq",
-                shown: Some("'//registry.example.test/:always-auth'"),
+                shown: None,
                 project_layer: false,
             },
             Case {
                 line: "//registry.example.test/?s3cretq/:cafile=/etc/ca.pem",
                 secret: "s3cretq",
-                shown: Some("'//registry.example.test/:cafile'"),
+                shown: None,
                 project_layer: true,
+            },
+            Case {
+                line: "//registry.example.test/npm/?sig&q-s3cret:username=deploy",
+                secret: "q-s3cret",
+                shown: None,
+                project_layer: false,
+            },
+            Case {
+                line: "//registry.example.test/npm/?frag-s3cret:_password=cGFzcw==",
+                secret: "frag-s3cret",
+                shown: None,
+                project_layer: false,
+            },
+            Case {
+                line: "//npm-proxy.fury.io/fury-s3cret-token/acct/:always-auth=true",
+                secret: "fury-s3cret-token",
+                shown: Some("'//npm-proxy.fury.io/…/:always-auth'"),
+                project_layer: false,
+            },
+            Case {
+                line: "//npm-proxy.fury.io/fury-s3cret-token/acct/:username=deploy",
+                secret: "fury-s3cret-token",
+                shown: None,
+                project_layer: false,
             },
             Case {
                 line: "//deploy:s3cret@registry.example.test/:_authToken=${NPM_TOKEN}",
@@ -1481,6 +1532,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_auth_key_whose_url_has_a_query_is_skipped_by_line_number() {
+        for line in [
+            "//registry.example.test/npm/?sig&q-s3cret:username=deploy",
+            "//registry.example.test/?q-s3cret:_authToken=abc",
+        ] {
+            for strict in [false, true] {
+                let cfg = NpmrcConfig::parse(
+                    &format!("strict-npmrc={strict}\n{line}\n"),
+                    "test",
+                    &no_env,
+                );
+
+                assert!(cfg.origin_auth.is_empty(), "{line} must not configure auth");
+                let diagnostics: Vec<&String> = cfg.warnings.iter().chain(&cfg.errors).collect();
+                assert!(
+                    diagnostics.iter().any(|diagnostic| diagnostic
+                        .starts_with("test:2: auth key on this line has a query or fragment")),
+                    "{line} (strict: {strict}): {diagnostics:?}"
+                );
+                assert!(
+                    diagnostics
+                        .iter()
+                        .all(|diagnostic| !diagnostic.contains("q-s3cret")),
+                    "{line} (strict: {strict}): {diagnostics:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn common_scope_names_with_digits_stay_quoted() {
+        for (line, shown) in [
+            ("@n8n:registry=", "'@n8n:registry'"),
+            ("@auth0:registry=", "'@auth0:registry'"),
+            (
+                "@web3:regsitry=https://npm.example.test/",
+                "'@web3:regsitry'",
+            ),
+        ] {
+            for strict in [false, true] {
+                let cfg = NpmrcConfig::parse(
+                    &format!("strict-npmrc={strict}\n{line}\n"),
+                    "test",
+                    &no_env,
+                );
+                let diagnostics: Vec<&String> = cfg.warnings.iter().chain(&cfg.errors).collect();
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.contains(shown)),
+                    "{line} (strict: {strict}): {diagnostics:?}"
+                );
+            }
+        }
+
+        let cfg = NpmrcConfig::parse_layer_with_options(
+            "@n8n:registry=${N8N_REGISTRY}\n",
+            "test",
+            None,
+            true,
+            &|_| Some("https://npm.example.test/".to_string()),
+        );
+        assert!(
+            cfg.security_warnings
+                .iter()
+                .any(|warning| warning.contains("'@n8n:registry'")),
+            "{:?}",
+            cfg.security_warnings
+        );
     }
 
     #[test]
