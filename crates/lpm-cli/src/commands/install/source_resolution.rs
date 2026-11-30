@@ -953,14 +953,16 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             Err(
                 err @ (lpm_resolver::SpecifierParseError::UnknownProtocol { .. }
                 | lpm_resolver::SpecifierParseError::WindowsDriveLetterPath(_)
+                | lpm_resolver::SpecifierParseError::HostShorthandEmptyBody(_)
+                | lpm_resolver::SpecifierParseError::HostShorthandInvalidShape(_)
                 | lpm_resolver::SpecifierParseError::JsrMissingScope
                 | lpm_resolver::SpecifierParseError::InvalidJsrPackageName { .. }
                 | lpm_resolver::SpecifierParseError::JsrMissingPackageName { .. }),
             ) => {
                 return Err(LpmError::PackageJson(format!(
                     "dep '{local_name}' in package.json has invalid spec '{}': {}",
-                    crate::save_spec::spec_without_url_secrets(raw),
-                    lpm_http::redact_urls_in_text(&err.to_string()),
+                    lpm_resolver::spec_without_url_secrets(raw),
+                    err.reason(),
                 )));
             }
             Err(_)
@@ -2518,9 +2520,9 @@ fn source_dep_specs_from_value_with_bundled(
                 .map_err(|e| {
                     LpmError::DependencySource(format!(
                         "invalid transitive dep spec for `{local_name}` (\"{}\") declared in {}: {}",
-                        lpm_http::redact_urls_in_text(raw_str),
+                        lpm_resolver::spec_without_url_secrets(raw_str),
                         source_dir.display(),
-                        lpm_http::redact_urls_in_text(&e.to_string()),
+                        e.reason(),
                     ))
                 })?;
             let effective_raw = normalized_spec.as_deref().unwrap_or(raw_str);
@@ -2659,9 +2661,9 @@ fn collect_archive_source_dependencies_from_value(
             DepKind::Workspace | DepKind::FileDir | DepKind::Link | DepKind::Git => {
                 return Err(LpmError::DependencySource(format!(
                     "Archive dependency {:?} declares unsupported nested non-registry dependency {:?} ({:?}); publish or vendor that nested source",
-                    lpm_http::redact_url_secrets(parent_source),
+                    lpm_resolver::source_without_url_secrets(parent_source),
                     spec.local_name,
-                    crate::save_spec::spec_without_url_secrets(&spec.raw_spec)
+                    lpm_resolver::spec_without_url_secrets(&spec.raw_spec)
                 )));
             }
         }
@@ -2714,7 +2716,7 @@ pub(super) fn classify_source_dep(
     }
 
     let unsupported_transitive = |kind: &str| -> LpmError {
-        let raw = crate::save_spec::spec_without_url_secrets(raw);
+        let raw = lpm_resolver::spec_without_url_secrets(raw);
         LpmError::DependencySource(format!(
             "transitive non-registry dep `{dep_name}` (\"{raw}\", a {kind}) declared in \
              {} is not supported in a local-source dependency graph. Remote and file: \
@@ -2748,8 +2750,9 @@ pub(super) fn classify_source_dep(
                 Err(e) => Err(LpmError::Io(std::io::Error::new(
                     e.kind(),
                     format!(
-                        "transitive `file:` dep `{dep_name}` (\"{raw}\") declared in {} \
+                        "transitive `file:` dep `{dep_name}` (\"{}\") declared in {} \
                          cannot be stat'd: {e}",
+                        lpm_resolver::spec_without_url_secrets(raw),
                         base_dir.display(),
                     ),
                 ))),
@@ -2759,9 +2762,9 @@ pub(super) fn classify_source_dep(
         Ok(lpm_resolver::Specifier::Git { .. }) => Ok(DepKind::Git),
         Err(e) => Err(LpmError::DependencySource(format!(
             "invalid transitive dep spec for `{dep_name}` (\"{}\") declared in {}: {}",
-            lpm_http::redact_urls_in_text(raw),
+            lpm_resolver::spec_without_url_secrets(raw),
             base_dir.display(),
-            lpm_http::redact_urls_in_text(&e.to_string()),
+            e.reason(),
         ))),
     }
 }

@@ -8620,6 +8620,89 @@ fn json_install_refuses_a_nested_tarball_url_in_a_local_dependency_without_its_c
 }
 
 #[test]
+fn json_install_refuses_an_unparsed_nested_spec_in_a_local_dependency_as_one_value() {
+    for (nested, shown) in [
+        (
+            "htps://example.invalid/x.tgz?token=abc lpm-test-token",
+            "(\"htps://example.invalid/x.tgz\")",
+        ),
+        (
+            "github:https://example.invalid/x?sig=a'lpm-test-token",
+            "(\"github:https://example.invalid/x\")",
+        ),
+        (
+            "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
+            "(\"example.invalid/x.tgz\")",
+        ),
+    ] {
+        let project = TempProject::empty(
+            r#"{"name":"file-dep-test","version":"1.0.0","dependencies":{"local-pkg":"file:./packages/local-pkg"}}"#,
+        );
+        project.write_file(
+            "packages/local-pkg/package.json",
+            &serde_json::json!({
+                "name": "local-pkg",
+                "version": "0.1.0",
+                "dependencies": {"nested": nested}
+            })
+            .to_string(),
+        );
+
+        let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+            .args(["--json", "install", "--no-security-summary", "--no-skills"])
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+        let json = assertions::parse_json_output(&output.stdout);
+        assert_eq!(json["error_code"], "dependency_source", "{json}");
+        assert!(
+            json["error"].as_str().unwrap().contains(shown),
+            "{nested}: {json}"
+        );
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+            assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+        }
+    }
+}
+
+#[test]
+fn json_install_names_a_direct_dependency_range_that_does_not_parse_without_its_url_secrets() {
+    let project = TempProject::empty(
+        &serde_json::json!({
+            "name": "invalid-range-secret",
+            "version": "1.0.0",
+            "dependencies": {"widget": "https:lpm-test-user:lpm-test-secret@example.invalid/x.tgz"}
+        })
+        .to_string(),
+    );
+
+    let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    let json = assertions::parse_json_output(&output.stdout);
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid range 'example.invalid/x.tgz'"),
+        "{json}"
+    );
+    for secret in ["lpm-test-user", "lpm-test-secret"] {
+        assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+        assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+    }
+}
+
+#[test]
 fn json_install_refuses_an_invalid_direct_dependency_spec_without_its_credentials() {
     for (spec, shown) in [
         (
@@ -8629,6 +8712,27 @@ fn json_install_refuses_an_invalid_direct_dependency_spec_without_its_credential
         (
             "htps://lpm-test-user:lpm-test-secret@example.invalid/x",
             "htps://example.invalid/x",
+        ),
+        (
+            "htps://example.invalid/x.tgz?token=abc'lpm-test-token",
+            "htps://example.invalid/x.tgz",
+        ),
+        (
+            "htps://example.invalid/x.tgz?token=abc lpm-test-token",
+            "htps://example.invalid/x.tgz",
+        ),
+        (
+            "github:https://example.invalid/x?sig=a'lpm-test-token",
+            "github:https://example.invalid/x",
+        ),
+        (
+            "github:https://lpm-test-user:lpm-test-secret@example.invalid/x",
+            "github:https://example.invalid/x",
+        ),
+        ("github:", "github:"),
+        (
+            "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
+            "example.invalid/x.tgz",
         ),
     ] {
         let project = TempProject::empty(

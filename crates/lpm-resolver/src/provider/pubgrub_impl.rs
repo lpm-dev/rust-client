@@ -365,11 +365,12 @@ impl DependencyProvider for LpmDependencyProvider {
                 // root-seed guard at `greedy::seed_root_edges`.
                 if crate::ranges::is_workspace_specifier(&range_str) {
                     return Err(ProviderError::InvalidRange(format!(
-                        "root dep {dep_name}: range '{range_str}' uses the \
+                        "root dep {dep_name}: range '{}' uses the \
                          `workspace:` protocol, which must be resolved by \
                          `lpm-workspace` before reaching the resolver. This is \
                          an internal bug — please file an issue at \
-                         https://github.com/lpm-dev/rust-client/issues"
+                         https://github.com/lpm-dev/rust-client/issues",
+                        crate::spec_without_url_secrets(&range_str)
                     )));
                 }
 
@@ -594,7 +595,10 @@ impl DependencyProvider for LpmDependencyProvider {
             let npm_range = match NpmRange::parse_registry_spec(dep_range_str) {
                 Ok(r) => r,
                 Err(e) => {
-                    let detail = format!("invalid range for {pkg}@{dep_range_str}: {e}");
+                    let detail = format!(
+                        "invalid range for {pkg}@{}: {e}",
+                        crate::spec_without_url_secrets(dep_range_str)
+                    );
                     tracing::debug!("provisionally skipping dep {dep_name}@{dep_range_str}: {e}");
                     self.record_skipped_dependency(SkippedDependency::new(
                         package,

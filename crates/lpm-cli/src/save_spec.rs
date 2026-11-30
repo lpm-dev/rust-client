@@ -341,30 +341,22 @@ fn classify_version_token(token: &str) -> Result<UserSaveIntent, String> {
         Ok(_) => {
             return Err(format!(
                 "unsupported package source in package version token '{}'",
-                lpm_common::sanitize_terminal_inline(&spec_without_url_secrets(token)),
+                lpm_common::sanitize_terminal_inline(&lpm_resolver::spec_without_url_secrets(
+                    token
+                )),
             ));
         }
         Err(error) => {
             return Err(format!(
                 "invalid version token '{}': {}",
-                lpm_common::sanitize_terminal_inline(&spec_without_url_secrets(token)),
-                lpm_common::sanitize_terminal_inline(&lpm_http::redact_urls_in_text(
-                    &error.to_string()
+                lpm_common::sanitize_terminal_inline(&lpm_resolver::spec_without_url_secrets(
+                    token
                 )),
+                error.reason(),
             ));
         }
     }
     Ok(UserSaveIntent::DistTag(token.to_string()))
-}
-
-/// A dependency spec as an error or warning may show it: a tarball or Git
-/// source loses its URL's userinfo, query and fragment, and any other spec
-/// loses those of every URL written in it.
-pub(crate) fn spec_without_url_secrets(spec: &str) -> std::borrow::Cow<'_, str> {
-    match Specifier::parse(spec) {
-        Ok(Specifier::Tarball { .. } | Specifier::Git { .. }) => lpm_http::redact_url_secrets(spec),
-        _ => lpm_http::redact_urls_in_text(spec),
-    }
 }
 
 /// Compute the spec to write into `package.json` for a single dependency.
@@ -620,6 +612,36 @@ mod tests {
             msg.contains("unknown package specifier protocol"),
             "error must use the canonical phrasing, got: {msg}"
         );
+    }
+
+    #[test]
+    fn a_version_token_is_refused_as_one_value_without_its_url_secrets() {
+        for (spec, shown) in [
+            (
+                "widget@htps://example.invalid/x.tgz?token=abc'lpm-test-token",
+                "'htps://example.invalid/x.tgz'",
+            ),
+            (
+                "widget@htps://example.invalid/x.tgz?token=abc lpm-test-token",
+                "'htps://example.invalid/x.tgz'",
+            ),
+            (
+                "widget@github:https://example.invalid/x?sig=a'lpm-test-token",
+                "'github:https://example.invalid/x'",
+            ),
+            (
+                "widget@lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
+                "'example.invalid/x.tgz'",
+            ),
+        ] {
+            let error = super::parse_user_save_intent(spec).unwrap_err();
+            assert_eq!(error.error_code(), "usage", "{spec}: {error}");
+            let message = error.to_string();
+            assert!(message.contains(shown), "{spec}: {message}");
+            for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+                assert!(!message.contains(secret), "{spec}: {message}");
+            }
+        }
     }
 
     #[test]

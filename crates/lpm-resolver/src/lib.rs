@@ -15,6 +15,7 @@ pub mod profile;
 mod provider;
 pub mod ranges;
 mod resolve;
+mod spec_redaction;
 pub mod specifier;
 mod speculation;
 mod walker;
@@ -69,6 +70,7 @@ pub use resolve::{
     resolve_with_shared_cache_options_and_policy_roots, validate_allowed_versions_range,
     validate_allowed_versions_selector,
 };
+pub use spec_redaction::{source_without_url_secrets, spec_without_url_secrets};
 pub use specifier::{Specifier, SpecifierParseError, normalize_jsr_dependency};
 pub use speculation::SpeculativePackageMetadata;
 pub use walker::{

@@ -146,7 +146,23 @@ async fn json_a_credentialed_url_version_token_is_refused_without_its_credential
         ),
         (
             "github:https://lpm-test-user:lpm-test-secret@example.invalid/x?token=lpm-test-token",
-            "example.invalid/x",
+            "'github:https://example.invalid/x'",
+        ),
+        (
+            "htps://example.invalid/x.tgz?token=abc'lpm-test-token",
+            "'htps://example.invalid/x.tgz'",
+        ),
+        (
+            "htps://example.invalid/x.tgz?token=abc lpm-test-token",
+            "'htps://example.invalid/x.tgz'",
+        ),
+        (
+            "github:https://example.invalid/x?sig=a'lpm-test-token",
+            "'github:https://example.invalid/x'",
+        ),
+        (
+            "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
+            "'example.invalid/x.tgz'",
         ),
     ] {
         let registry = versions().await;

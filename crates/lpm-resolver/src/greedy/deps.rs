@@ -78,10 +78,11 @@ pub(super) fn enqueue_child_deps(
             let range = match NpmRange::parse_registry_spec(range_str) {
                 Ok(r) => r,
                 Err(e) => {
-                    let detail = format!("invalid range for {local_name}@{range_str}: {e}");
+                    let shown = crate::spec_without_url_secrets(range_str);
+                    let detail = format!("invalid range for {local_name}@{shown}: {e}");
                     if optional {
                         tracing::warn!(
-                            "optional dependency {local_name}@{range_str} from \
+                            "optional dependency {local_name}@{shown} from \
                              {parent_canonical}@{ver_str} is invalid: {e}"
                         );
                         continue;

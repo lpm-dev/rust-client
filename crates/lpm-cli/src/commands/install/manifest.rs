@@ -46,6 +46,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_existing_spec_that_does_not_parse_is_named_without_its_url_secrets() {
+        for (spec, shown) in [
+            (
+                "github:https://example.invalid/x?sig=a'lpm-test-token",
+                "'github:https://example.invalid/x'",
+            ),
+            (
+                "jsr:https://example.invalid/x?token=abc lpm-test-token",
+                "'jsr:https://example.invalid/x'",
+            ),
+            (
+                "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
+                "'example.invalid/x.tgz'",
+            ),
+        ] {
+            let error = parse_manifest_spec("widget", spec).unwrap_err();
+            let message = error.to_string();
+            assert_eq!(error.error_code(), "package_json", "{message}");
+            assert!(
+                message.contains(&format!(
+                    "dep 'widget' in package.json has invalid spec {shown}"
+                )),
+                "{message}"
+            );
+            for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+                assert!(!message.contains(secret), "{message}");
+            }
+        }
+
+        let mut deps = HashMap::from([(
+            "path".to_owned(),
+            "jsr:https://example.invalid/x?token=abc lpm-test-token".to_owned(),
+        )]);
+        let message = normalize_jsr_manifest_deps(&mut deps)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("invalid spec 'jsr:https://example.invalid/x'"),
+            "{message}"
+        );
+        assert!(!message.contains("lpm-test-token"), "{message}");
+    }
+
+    #[test]
     fn optional_dependency_overrides_duplicate_regular_and_dev_dependencies() {
         let package: lpm_workspace::PackageJson = serde_json::from_value(serde_json::json!({
             "name": "manifest-merge",
@@ -72,7 +116,9 @@ pub(super) fn normalize_jsr_manifest_deps(
         if let Some(normalized) =
             lpm_resolver::normalize_jsr_dependency(name, spec).map_err(|err| {
                 LpmError::PackageJson(format!(
-                    "dep '{name}' in package.json has invalid spec '{spec}': {err}"
+                    "dep '{name}' in package.json has invalid spec '{}': {}",
+                    lpm_resolver::spec_without_url_secrets(spec),
+                    err.reason(),
                 ))
             })?
         {
@@ -824,13 +870,16 @@ pub(super) fn resolve_catalog_policy_manifest_spec(
 }
 
 fn parse_manifest_spec(package: &str, spec: &str) -> Result<lpm_resolver::Specifier, LpmError> {
-    let invalid = |error: &dyn std::fmt::Display| {
-        LpmError::PackageJson(lpm_http::redact_urls_in_text(&error.to_string()).into_owned())
+    let invalid = |error: lpm_resolver::SpecifierParseError| {
+        LpmError::PackageJson(format!(
+            "dep '{}' in package.json has invalid spec '{}': {}",
+            lpm_common::sanitize_terminal_inline(package),
+            lpm_common::sanitize_terminal_inline(&lpm_resolver::spec_without_url_secrets(spec)),
+            error.reason(),
+        ))
     };
-    let normalized =
-        lpm_resolver::normalize_jsr_dependency(package, spec).map_err(|error| invalid(&error))?;
-    lpm_resolver::Specifier::parse(normalized.as_deref().unwrap_or(spec))
-        .map_err(|error| invalid(&error))
+    let normalized = lpm_resolver::normalize_jsr_dependency(package, spec).map_err(invalid)?;
+    lpm_resolver::Specifier::parse(normalized.as_deref().unwrap_or(spec)).map_err(invalid)
 }
 
 fn manifest_spec_has_source(package: &str, spec: &str) -> Result<bool, LpmError> {
@@ -853,7 +902,7 @@ fn catalog_save_targets_registry(
             "{} cannot replace a source dependency: {}@{}",
             forced_catalog_flag(catalog),
             lpm_common::sanitize_terminal_inline(package),
-            lpm_common::sanitize_terminal_inline(&crate::save_spec::spec_without_url_secrets(spec)),
+            lpm_common::sanitize_terminal_inline(&lpm_resolver::spec_without_url_secrets(spec)),
         )));
     }
     // A range policy cannot replace a local, aliased, or remote source identity.
