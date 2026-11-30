@@ -41,6 +41,14 @@ async fn publish_current_project_locked(
     options: StagePublishOptions<'_>,
 ) -> Result<(), LpmError> {
     let started_at = std::time::Instant::now();
+    if options.access == Some("restricted")
+        && (options.provenance || options.provenance_file.is_some())
+    {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "npm provenance requires public access; `--access restricted` can't be combined with `--provenance` or `--provenance-file`".into(),
+        });
+    }
     let publish_lifecycle = publish::PublishLifecycle::load_for_stage(
         project_dir,
         options.yes,

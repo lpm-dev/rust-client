@@ -21,7 +21,7 @@ use super::provenance::{
 use super::quality_gate::{quality_json, run_publish_quality_gate};
 use super::secret_scan::run_publish_secret_scan;
 use super::skills::compute_published_skills_digest;
-use super::target::resolve_targets;
+use super::target::{MIN_SCORE_NEEDS_LPM, WAIT_NEEDS_LPM, check_target_flags, resolve_targets};
 use super::types::{
     LpmPublicationStatus, NpmTargetArtifact, NpmTargetArtifactInput, PublicationFailure,
     PublicationWaitResult, PublishProject, PublishQualityGateInput, PublishResult, PublishTarget,
@@ -713,6 +713,15 @@ pub async fn run(
     no_provenance: bool,
     provenance_file: Option<&Path>,
 ) -> Result<(), LpmError> {
+    check_target_flags(
+        cli_npm,
+        cli_lpm,
+        cli_github,
+        cli_gitlab,
+        cli_registry,
+        min_score,
+        wait_for_publication,
+    )?;
     let publish_source = PublishSource::open(project_dir)?;
     let project_dir = publish_source.project_dir().to_path_buf();
     let transaction_root = select_publish_transaction_root(&project_dir, &publish_source)?;
@@ -1099,15 +1108,10 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
 
     let targets_lpm = targets.contains(&PublishTarget::Lpm);
     if min_score.is_some() && !targets_lpm {
-        return Err(LpmError::Registry(
-            "--min-score requires publishing to the LPM registry, which runs the quality gate"
-                .into(),
-        ));
+        return Err(LpmError::Publish(MIN_SCORE_NEEDS_LPM.into()));
     }
     if wait_for_publication && !targets_lpm {
-        return Err(LpmError::Registry(
-            "--wait requires publishing to the LPM registry".into(),
-        ));
+        return Err(LpmError::Publish(WAIT_NEEDS_LPM.into()));
     }
     let publication_wait_timeout = wait_for_publication.then(|| {
         wait_timeout_seconds.map_or(

@@ -340,6 +340,47 @@ async fn stage_publish_uses_npm_trusted_publishing_token_exchange() {
     );
 }
 
+#[test]
+fn stage_publish_restricted_access_flag_with_provenance_flags_is_a_usage_error() {
+    let project = stage_project();
+    project.write_file(
+        "package.json",
+        r#"{
+        "name": "@lpm.dev/testuser.staged-pkg",
+        "version": "1.0.0",
+        "main": "index.js",
+        "license": "MIT",
+        "scripts": {"prepublishOnly": "node -e \"require('fs').writeFileSync('prepublish-ran', '')\""}
+    }"#,
+    );
+    for provenance in [
+        &["--provenance"][..],
+        &["--provenance-file", "bundle.sigstore"][..],
+    ] {
+        let output = lpm(&project)
+            .args([
+                "--json",
+                "stage",
+                "publish",
+                "--yes",
+                "--access",
+                "restricted",
+            ])
+            .args(provenance)
+            .output()
+            .expect("failed to run lpm stage publish");
+
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{provenance:?}: {json}");
+        assert_eq!(json["error_code"], "usage", "{json}");
+        assert_eq!(json["kind"], "argument_conflict", "{json}");
+    }
+    assert!(
+        !project.path().join("prepublish-ran").exists(),
+        "the conflict must stop before lifecycle scripts"
+    );
+}
+
 #[tokio::test]
 async fn stage_publish_provenance_restricted_access_fails_before_oidc_exchange() {
     let mock = MockRegistry::start().await;

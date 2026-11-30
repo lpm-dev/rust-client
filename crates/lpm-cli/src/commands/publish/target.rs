@@ -70,7 +70,7 @@ pub fn resolve_targets(
         }
 
         if targets.is_empty() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Publish(
                 "publish.registries in lpm.json resolved to no targets".into(),
             ));
         }
@@ -103,31 +103,78 @@ pub(super) fn validate_custom_publish_registry_url(
     url: &str,
     source: &str,
 ) -> Result<(), LpmError> {
+    let parsed = check_custom_publish_registry_url(url)
+        .map_err(|reason| LpmError::Publish(format!("{source}: {reason}")))?;
+    warn_on_unfamiliar_publish_host(&parsed);
+    Ok(())
+}
+
+/// Refuses publish flags that are wrong whatever the project holds: a
+/// `--publish-registry` that can't be a publish registry, or `--min-score`
+/// or `--wait`, which only the LPM registry runs, with target flags that
+/// leave it out. Checked before anything runs, lifecycle scripts included.
+pub(crate) fn check_target_flags(
+    cli_npm: bool,
+    cli_lpm: bool,
+    cli_github: bool,
+    cli_gitlab: bool,
+    cli_registry: Option<&str>,
+    min_score: Option<u32>,
+    wait_for_publication: bool,
+) -> Result<(), LpmError> {
+    if let Some(url) = cli_registry {
+        check_custom_publish_registry_url(url).map_err(|reason| LpmError::Usage {
+            kind: lpm_common::UsageKind::ValueValidation,
+            message: format!("--publish-registry: {reason}"),
+        })?;
+    }
+    let target_flags = cli_npm || cli_lpm || cli_github || cli_gitlab || cli_registry.is_some();
+    if !target_flags || cli_lpm {
+        return Ok(());
+    }
+    let conflict = if min_score.is_some() {
+        MIN_SCORE_NEEDS_LPM
+    } else if wait_for_publication {
+        WAIT_NEEDS_LPM
+    } else {
+        return Ok(());
+    };
+    Err(LpmError::Usage {
+        kind: lpm_common::UsageKind::ArgumentConflict,
+        message: conflict.to_owned(),
+    })
+}
+
+pub(super) const MIN_SCORE_NEEDS_LPM: &str =
+    "--min-score requires publishing to the LPM registry, which runs the quality gate";
+pub(super) const WAIT_NEEDS_LPM: &str = "--wait requires publishing to the LPM registry";
+
+/// `url` as a custom publish registry, or why it can't be one. The reason
+/// names the URL by its origin only, since a URL that carries credentials or
+/// a query is one of the reasons.
+fn check_custom_publish_registry_url(url: &str) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| {
-        LpmError::Registry(format!(
-            "{source}: custom publish registry must be an https:// URL, got \"remote-url\""
-        ))
+        "custom publish registry must be an https:// URL, got \"remote-url\"".to_owned()
     })?;
     let safe_url = parsed.origin().ascii_serialization();
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(LpmError::Registry(format!(
-            "{source}: custom publish registry URL must not contain credentials: \"{safe_url}\""
-        )));
+        return Err(format!(
+            "custom publish registry URL must not contain credentials: \"{safe_url}\""
+        ));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(LpmError::Registry(format!(
-            "{source}: custom publish registry URL must not contain a query or fragment: \"{safe_url}\""
-        )));
+        return Err(format!(
+            "custom publish registry URL must not contain a query or fragment: \"{safe_url}\""
+        ));
     }
     let is_loopback_http =
         parsed.scheme() == "http" && parsed.host_str().is_some_and(lpm_common::is_loopback_host);
     if parsed.scheme() != "https" && !is_loopback_http {
-        return Err(LpmError::Registry(format!(
-            "{source}: refusing non-HTTPS URL \"{safe_url}\" — publish requires HTTPS"
-        )));
+        return Err(format!(
+            "refusing non-HTTPS URL \"{safe_url}\" — publish requires HTTPS"
+        ));
     }
-    warn_on_unfamiliar_publish_host(&parsed);
-    Ok(())
+    Ok(parsed)
 }
 
 fn warn_on_unfamiliar_publish_host(url: &reqwest::Url) {

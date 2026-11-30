@@ -298,6 +298,15 @@ pub(crate) async fn publish(
     options: &ReleasePublishOptions,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    publish::check_target_flags(
+        options.npm,
+        options.lpm,
+        options.github,
+        options.gitlab,
+        options.publish_registry.as_deref(),
+        options.min_score,
+        false,
+    )?;
     let project_source = publish::PublishSource::open(project_dir)?;
     let project_dir = project_source.project_dir().to_path_buf();
     let initial_root = SelectedReleaseWorkspaceRoot::from_open_project(

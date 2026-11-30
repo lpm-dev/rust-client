@@ -5579,7 +5579,7 @@ async fn publish_npm_provenance_restricted_access_fails_before_registry_contact(
 }
 
 #[test]
-fn publish_provenance_file_rejects_lpm_target_before_validation() {
+fn publish_provenance_file_with_the_lpm_flag_is_a_usage_error_before_validation() {
     let project = TempProject::empty(
         r#"{
         "name": "@lpm.dev/testuser.file-provenance",
@@ -5607,15 +5607,17 @@ fn publish_provenance_file_rejects_lpm_target_before_validation() {
         .output()
         .expect("failed to run lpm publish with mixed targets and provenance file");
 
-    assert!(
-        !output.status.success(),
+    assert_eq!(
+        output.status.code(),
+        Some(2),
         "provenance-file must reject mixed LPM targets"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("--provenance-file is only supported for npm-compatible publish targets"),
+        stderr.contains("'--lpm' cannot be used with '--provenance-file <PATH>'"),
         "expected provenance-file target error, got:\n{stderr}"
     );
+
     assert!(
         !stderr.contains("Secret scan"),
         "target compatibility must fail before publish validation, got:\n{stderr}"
@@ -5935,6 +5937,8 @@ fn publish_custom_registry_dry_run_rejects_http_cli_url() {
         panic!("publish HTTP registry rejection must be valid JSON: {e}\n---\n{stdout}")
     });
     assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(output.status.code(), Some(2), "{envelope:#}");
+    assert_eq!(envelope["error_code"], "usage", "{envelope:#}");
     assert!(
         envelope["error"].as_str().is_some_and(|error| {
             error.contains("http://packages.example.test")
@@ -5942,6 +5946,93 @@ fn publish_custom_registry_dry_run_rejects_http_cli_url() {
                 && error.contains("HTTPS")
         }),
         "HTTP registry rejection must name the safe origin and HTTPS requirement: {envelope:#}",
+    );
+}
+
+#[test]
+fn publish_registry_flag_with_credentials_is_a_usage_error_that_leaves_them_out() {
+    let project = TempProject::empty(
+        r#"{"name":"custom-secret-publish-pkg","version":"1.0.0","main":"index.js","license":"MIT"}"#,
+    );
+    project.write_file("index.js", "module.exports = {}");
+    for json in [true, false] {
+        let mut command = lpm(&project);
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args([
+                "publish",
+                "--check",
+                "--publish-registry",
+                "https://publish-flag-user:publish-flag-secret@registry.example.test/npm?token=publish-flag-query",
+            ])
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stdout}\n{stderr}");
+        for secret in [
+            "publish-flag-user",
+            "publish-flag-secret",
+            "publish-flag-query",
+        ] {
+            assert!(
+                !stdout.contains(secret) && !stderr.contains(secret),
+                "json: {json} repeated {secret}:\n{stdout}\n{stderr}"
+            );
+        }
+        if json {
+            assert_eq!(parse_json_output(&output.stdout)["error_code"], "usage");
+        }
+    }
+}
+
+#[test]
+fn publish_target_flags_that_leave_out_lpm_make_its_options_a_usage_error() {
+    let project = TempProject::empty(
+        r#"{"name":"lpm-only-options-pkg","version":"1.0.0","main":"index.js","license":"MIT"}"#,
+    );
+    project.write_file("index.js", "module.exports = {}");
+    for arguments in [
+        &["publish", "--check", "--npm", "--min-score", "50"][..],
+        &["publish", "--github", "--wait", "--yes"][..],
+    ] {
+        let output = lpm(&project)
+            .arg("--json")
+            .args(arguments)
+            .output()
+            .unwrap();
+
+        let envelope = parse_json_output(&output.stdout);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {envelope:#}");
+        assert_eq!(envelope["error_code"], "usage", "{envelope:#}");
+        assert_eq!(envelope["kind"], "argument_conflict", "{envelope:#}");
+    }
+}
+
+#[test]
+fn publish_lpm_json_targets_without_lpm_refuse_min_score_as_a_publish_error() {
+    let project = TempProject::empty(
+        r#"{"name":"lpm-json-npm-only-pkg","version":"1.0.0","main":"index.js","license":"MIT"}"#,
+    );
+    project.write_file("index.js", "module.exports = {}");
+    project.write_file("lpm.json", r#"{"publish":{"registries":["npm"]}}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--check", "--min-score", "50"])
+        .output()
+        .unwrap();
+
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+    assert_eq!(envelope["error_code"], "publish", "{envelope:#}");
+    assert!(
+        envelope["error"].as_str().is_some_and(
+            |error| error.contains("--min-score requires publishing to the LPM registry")
+        ),
+        "{envelope:#}"
     );
 }
 

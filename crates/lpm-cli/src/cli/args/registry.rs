@@ -101,7 +101,7 @@ pub(crate) struct PublishArgs {
     #[arg(
         long = "provenance-file",
         value_name = "PATH",
-        conflicts_with = "no_provenance"
+        conflicts_with_all = ["no_provenance", "lpm"]
     )]
     pub(crate) provenance_file: Option<std::path::PathBuf>,
 

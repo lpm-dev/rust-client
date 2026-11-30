@@ -467,6 +467,31 @@ fn bare_release_apply_and_publish_recover_a_pending_journal_before_refusing_the_
 }
 
 #[test]
+fn release_publish_target_flags_that_leave_out_lpm_make_min_score_a_usage_error() {
+    let project = workspace_project();
+
+    let output = lpm(&project)
+        .args([
+            "release",
+            "publish",
+            "--filter",
+            "core",
+            "--npm",
+            "--min-score",
+            "50",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run lpm release publish");
+
+    assert_eq!(output.status.code(), Some(2));
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "usage", "{json}");
+    assert_eq!(json["kind"], "argument_conflict", "{json}");
+}
+
+#[test]
 fn release_plan_without_a_bump_or_change_files_reports_the_release_code() {
     let project = workspace_project();
 
