@@ -19,7 +19,7 @@ use support::mock_registry::{
     TestSyncScope, signed_personal_missing_response, signed_sync_response,
 };
 use support::{TempProject, lpm, write_private_file};
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{body_string_contains, header, method, path, query_param};
 use wiremock::{Mock, Request, Respond, ResponseTemplate};
 
 async fn mount_personal_ci_project(
@@ -8222,7 +8222,7 @@ async fn env_railway_platform_connect_and_status_use_direct_graphql_api() {
         command
     };
     let push = command()
-        .args(["--json", "env", "push", "--to", "railway", "--yes"])
+        .args(["--json", "env", "push", "--to", "railway"])
         .output()
         .expect("failed to run lpm env push --to railway --json");
     assert!(
@@ -8243,7 +8243,7 @@ async fn env_railway_platform_connect_and_status_use_direct_graphql_api() {
     insta::assert_json_snapshot!("env_railway_push_json_envelope", push_json);
 
     let pull = command()
-        .args(["--json", "env", "pull", "--from", "railway", "--yes"])
+        .args(["--json", "env", "pull", "--from", "railway"])
         .output()
         .expect("failed to run lpm env pull --from railway --json");
     assert!(
@@ -8257,6 +8257,164 @@ async fn env_railway_platform_connect_and_status_use_direct_graphql_api() {
     assert_eq!(pull_json["platform"], "railway");
     assert_eq!(pull_json["keys"], serde_json::json!(["APPLICATION_SECRET"]));
     insta::assert_json_snapshot!("env_railway_pull_json_envelope", pull_json);
+}
+
+#[tokio::test]
+async fn env_platform_push_and_pull_without_a_terminal_or_yes_stop_with_confirmation_required() {
+    let project = TempProject::empty(r#"{"name":"railway-confirm","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    let bearer_token = "railway-confirm-session-token";
+    let platform_token = "railway-confirm-platform-token";
+    let vault_id = "vault-railway-confirm-123";
+    let project_id = "project-123";
+    let environment_id = "environment-123";
+    let service_id = "service-123";
+
+    project.write_file("lpm.json", &format!(r#"{{"vault":"{vault_id}"}}"#));
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: Some(bearer_token),
+            refresh_token: Some("railway-confirm-refresh-token"),
+            session_access_expires_at: Some("2030-01-01T00:00:00Z"),
+        }],
+    );
+    let seeded = lpm(&project)
+        .args([
+            "--json",
+            "env",
+            "set",
+            "--env",
+            "production",
+            "APPLICATION_SECRET=local-value",
+        ])
+        .output()
+        .expect("failed to seed Railway env values");
+    assert!(
+        seeded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seeded.stderr)
+    );
+    mock.with_platform_credentials_success_calls(
+        bearer_token,
+        vault_id,
+        serde_json::json!({
+            "connections": [
+                {
+                    "id": "connection-railway",
+                    "platform": "railway",
+                    "token": platform_token,
+                    "connectionConfig": {
+                        "projectId": project_id,
+                        "environmentId": environment_id,
+                        "serviceId": service_id,
+                        "projectToken": false,
+                        "linkedEnv": "production"
+                    },
+                    "label": "production",
+                    "lastPushAt": null
+                }
+            ]
+        }),
+        2,
+    )
+    .await;
+    mock.with_platform_connect_success(
+        bearer_token,
+        vault_id,
+        "railway",
+        project_id,
+        serde_json::json!({
+            "status": "created",
+            "connectionId": "30000000-0000-4000-8000-000000000003",
+            "label": "production",
+        }),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql/v2"))
+        .and(header("authorization", format!("Bearer {platform_token}")))
+        .and(body_string_contains("\"unrendered\":true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {"variables": {"APPLICATION_SECRET": "remote-value"}},
+        })))
+        .mount(mock.server())
+        .await;
+    let command = || {
+        let mut command = lpm(&project);
+        command
+            .env("LPM_REGISTRY_URL", mock.url())
+            .env("ACCEPTANCE_RUN_ID", "workflow-platform-railway-confirm")
+            .env(
+                "LPM_ACCEPTANCE_RAILWAY_API_URL",
+                format!("{}/graphql/v2", mock.url()),
+            );
+        command
+    };
+    let connect = command()
+        .args([
+            "--json",
+            "env",
+            "connect",
+            "railway",
+            "--project",
+            project_id,
+            "--environment",
+            environment_id,
+            "--service",
+            service_id,
+            "--token",
+            platform_token,
+            "--linked-env",
+            "production",
+            "--label",
+            "production",
+        ])
+        .output()
+        .expect("connect Railway");
+    assert!(
+        connect.status.success(),
+        "{}",
+        String::from_utf8_lossy(&connect.stderr)
+    );
+
+    for (action, platform_flag) in [("push", "--to"), ("pull", "--from")] {
+        let output = command()
+            .args(["env", action, platform_flag, "railway"])
+            .output()
+            .expect("run a platform sync without a terminal");
+
+        assert_eq!(output.status.code(), Some(1), "{action}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Confirmation required") && stderr.contains("`--yes`"),
+            "{action} must say it needs --yes:\n{stderr}"
+        );
+    }
+    let requests = mock.server().received_requests().await.unwrap();
+    assert!(
+        !requests.iter().any(|request| {
+            request.url.path().ends_with("/audit")
+                || String::from_utf8_lossy(&request.body).contains("variableCollectionUpsert")
+        }),
+        "a refused sync changed something"
+    );
+    assert_eq!(
+        lpm(&project)
+            .args([
+                "env",
+                "get",
+                "--env",
+                "production",
+                "APPLICATION_SECRET",
+                "--reveal"
+            ])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap(),
+        "local-value"
+    );
 }
 
 #[tokio::test]

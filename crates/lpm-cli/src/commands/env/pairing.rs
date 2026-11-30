@@ -219,7 +219,7 @@ fn read_pair_confirmation(
             .map_err(|e| LpmError::Env(format!("read from stdin failed: {e}")))?;
         if bytes == 0 {
             return Err(pair_confirmation_required(
-                "No input was received on stdin, so nothing was sent. Run it from an interactive terminal to verify the browser's identity first; `--yes` skips that check and is not recommended.",
+                "No input was received on stdin, so no wrapping key was sent. Run it from an interactive terminal to verify the browser's identity first; `--yes` skips that check and is not recommended.",
             ));
         }
         match parse_pair_decision(&line) {
@@ -546,8 +546,9 @@ mod tests {
                 error,
                 LpmError::ConfirmationRequired {
                     command: "lpm env pair",
+                    help,
                     ..
-                }
+                } if help.contains("so no wrapping key was sent") && !help.contains("nothing was sent")
             ),
             "{error:?}"
         );

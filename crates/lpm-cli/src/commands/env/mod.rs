@@ -76,8 +76,10 @@ fn env_error(error: LpmError) -> LpmError {
 }
 
 /// What `lpm env push` and `pull` do before overwriting one side with the
-/// other: `--yes` and JSON mode go ahead without asking, a terminal asks,
-/// and anywhere else they stop with `confirmation_required`.
+/// other: `--yes` and JSON mode go ahead without asking, they ask wherever
+/// the prompt can show, and anywhere else they stop with
+/// `confirmation_required`. The prompt draws on standard error and reads
+/// keys from the terminal, so a redirected standard output doesn't stop it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SyncConfirmation {
     Proceed,
@@ -87,9 +89,10 @@ enum SyncConfirmation {
 
 impl SyncConfirmation {
     fn current(yes: bool, json_output: bool) -> Self {
+        use std::io::IsTerminal as _;
         if yes || json_output {
             Self::Proceed
-        } else if crate::commands::web_auth::terminal_is_interactive() {
+        } else if std::io::stderr().is_terminal() {
             Self::Ask
         } else {
             Self::Required
