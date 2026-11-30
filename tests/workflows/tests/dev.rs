@@ -874,6 +874,81 @@ server.listen(port, '127.0.0.1', () => {
     );
 }
 
+/// Runs a `lpm --json dev` command that must fail and returns its exit
+/// status with the one JSON error envelope its stdout must hold.
+fn dev_json_failure(command: &mut assert_cmd::Command) -> (Option<i32>, serde_json::Value) {
+    let output = command.output().expect("run lpm --json dev");
+    let envelope = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "stdout must hold one JSON envelope ({error}); stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.code(), envelope)
+}
+
+#[test]
+fn dev_json_reports_the_task_error_code_for_two_primary_services() {
+    let project = TempProject::empty(r#"{"name":"dev-two-primaries","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{"services":{
+            "web":{"command":"node web.js","primary":true},
+            "api":{"command":"node api.js","primary":true}
+        }}"#,
+    );
+
+    let (status, envelope) = dev_json_failure(lpm(&project).args([
+        "--json",
+        "dev",
+        "--no-install",
+        "--no-open",
+        "--no-dashboard",
+    ]));
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "task", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("multiple services are marked `primary`"),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn dev_json_reports_not_found_for_an_unknown_service_filter() {
+    let project = TempProject::empty(r#"{"name":"dev-unknown-service","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{"services":{
+            "web":{"command":"node web.js"},
+            "api":{"command":"node api.js"}
+        }}"#,
+    );
+
+    let (status, envelope) = dev_json_failure(lpm(&project).args([
+        "--json",
+        "dev",
+        "--no-install",
+        "--no-open",
+        "--no-dashboard",
+        "worker",
+    ]));
+
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("service 'worker' not found. Available: api, web"),
+        "{envelope}"
+    );
+}
+
 #[test]
 fn dev_json_auto_install_against_an_unreachable_registry_keeps_the_install_error_code() {
     let project = TempProject::empty(
