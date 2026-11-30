@@ -1914,6 +1914,7 @@ impl Store {
                 LpmError::Store("streamed integrity verifier was not initialized".into())
             })?;
             Err(LpmError::IntegrityMismatch {
+                subject: None,
                 expected: parsed.to_string(),
                 actual,
             })
@@ -2257,6 +2258,7 @@ impl Store {
                 && expected.as_bytes().ct_eq(candidate.as_bytes()).into();
             if !matches_expected {
                 return Err(LpmError::IntegrityMismatch {
+                    subject: None,
                     expected: expected.to_string(),
                     actual: candidate.to_string(),
                 });
@@ -3075,6 +3077,7 @@ impl Store {
         })?;
         if recorded_integrity != requested_integrity {
             return Err(LpmError::IntegrityMismatch {
+                subject: None,
                 expected: sri.to_string(),
                 actual: recorded_sri.to_string(),
             });

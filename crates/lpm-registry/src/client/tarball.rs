@@ -830,6 +830,7 @@ impl RegistryClient {
         };
         if expected_int.hash != actual_int.hash {
             return Err(LpmError::IntegrityMismatch {
+                subject: None,
                 expected: expected.to_string(),
                 actual: actual_int.to_string(),
             });

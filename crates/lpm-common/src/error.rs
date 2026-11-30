@@ -372,14 +372,25 @@ pub enum LpmError {
     #[diagnostic(code(lpm::invalid_integrity))]
     InvalidIntegrity(String),
 
-    #[error("integrity mismatch: expected {expected}, got {actual}")]
+    /// Downloaded or stored bytes don't match the integrity they were
+    /// pinned to. `subject` names what was checked, such as `lodash@4.17.21`,
+    /// once a caller that knows it adds it with
+    /// [`LpmError::with_integrity_subject`].
+    #[error(
+        "integrity mismatch{}: expected {expected}, got {actual}",
+        integrity_subject_suffix(subject.as_deref())
+    )]
     #[diagnostic(
         code(lpm::integrity_mismatch),
         help(
             "The downloaded package may be corrupted. Try again, or report this to the package owner."
         )
     )]
-    IntegrityMismatch { expected: String, actual: String },
+    IntegrityMismatch {
+        subject: Option<String>,
+        expected: String,
+        actual: String,
+    },
 
     #[error("invalid version: {0}")]
     #[diagnostic(
@@ -1258,6 +1269,12 @@ impl UsageKind {
     }
 }
 
+fn integrity_subject_suffix(subject: Option<&str>) -> String {
+    subject
+        .map(|subject| format!(" for {subject}"))
+        .unwrap_or_default()
+}
+
 /// How to give a one-time password to a command that takes `--otp`.
 pub const OTP_REQUIRED_HELP: &str = "Pass a fresh 6-digit authenticator code with `--otp <CODE>`, or run the command in an interactive terminal.";
 
@@ -1438,6 +1455,24 @@ impl LpmError {
 
     /// The same error naming what it was for, when it's a registry's
     /// refusal that doesn't already.
+    /// Names what an [`LpmError::IntegrityMismatch`] checked, unless it
+    /// already names it. Any other error comes back unchanged.
+    #[must_use]
+    pub fn with_integrity_subject(self, subject: impl Into<String>) -> Self {
+        match self {
+            LpmError::IntegrityMismatch {
+                subject: None,
+                expected,
+                actual,
+            } => LpmError::IntegrityMismatch {
+                subject: Some(subject.into()),
+                expected,
+                actual,
+            },
+            other => other,
+        }
+    }
+
     pub fn with_registry_subject(self, subject: impl Into<String>) -> Self {
         match self {
             LpmError::RegistryHttp(answer) if answer.subject.is_none() => {
@@ -1851,6 +1886,7 @@ mod tests {
             LpmError::InvalidPackageName("x".into()),
             LpmError::InvalidIntegrity("x".into()),
             LpmError::IntegrityMismatch {
+                subject: None,
                 expected: "a".into(),
                 actual: "b".into(),
             },
@@ -2470,6 +2506,34 @@ mod tests {
                 .ends_with("disk full; the journal was preserved")
         );
         assert!(unreported.is_none());
+    }
+
+    #[test]
+    fn an_integrity_mismatch_names_the_package_a_caller_adds_once() {
+        let unnamed = LpmError::IntegrityMismatch {
+            subject: None,
+            expected: "sha512-a".into(),
+            actual: "sha512-b".into(),
+        };
+        assert_eq!(
+            unnamed.to_string(),
+            "integrity mismatch: expected sha512-a, got sha512-b"
+        );
+
+        let named = unnamed
+            .with_integrity_subject("lodash@4.17.21")
+            .with_integrity_subject("outer@1.0.0");
+        assert_eq!(named.error_code(), "integrity_mismatch");
+        assert_eq!(
+            named.to_string(),
+            "integrity mismatch for lodash@4.17.21: expected sha512-a, got sha512-b"
+        );
+        assert_eq!(
+            LpmError::Store("x".into())
+                .with_integrity_subject("lodash@4.17.21")
+                .to_string(),
+            "store error: x"
+        );
     }
 
     #[test]

@@ -433,7 +433,9 @@ async fn download_tarball_with_integrity_sha256_mismatch_returns_sha256_actual()
         .await;
 
     match result {
-        Err(LpmError::IntegrityMismatch { expected, actual }) => {
+        Err(LpmError::IntegrityMismatch {
+            expected, actual, ..
+        }) => {
             assert_eq!(expected, wrong_sha256);
             // Diagnostic surfaces the actual in the SAME algorithm
             // the user declared — they can compare bytes-vs-bytes
@@ -478,7 +480,9 @@ async fn download_tarball_with_integrity_mismatch_returns_error() {
         .await;
 
     match result {
-        Err(LpmError::IntegrityMismatch { expected, actual }) => {
+        Err(LpmError::IntegrityMismatch {
+            expected, actual, ..
+        }) => {
             assert_eq!(expected, wrong_sri);
             assert!(
                 actual.starts_with("sha512-"),

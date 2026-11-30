@@ -137,6 +137,7 @@ impl Integrity {
             Ok(())
         } else {
             Err(LpmError::IntegrityMismatch {
+                subject: None,
                 expected: self.to_string(),
                 actual: computed.to_string(),
             })

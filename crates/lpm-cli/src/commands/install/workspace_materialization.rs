@@ -71,6 +71,7 @@ enum SharedMaterializationError {
     Registry(Arc<str>),
     InvalidIntegrity(Arc<str>),
     IntegrityMismatch {
+        subject: Option<Arc<str>>,
         expected: Arc<str>,
         actual: Arc<str>,
     },
@@ -82,7 +83,12 @@ impl From<LpmError> for SharedMaterializationError {
             LpmError::Store(message) => Self::Store(Arc::from(message)),
             LpmError::Registry(message) => Self::Registry(Arc::from(message)),
             LpmError::InvalidIntegrity(message) => Self::InvalidIntegrity(Arc::from(message)),
-            LpmError::IntegrityMismatch { expected, actual } => Self::IntegrityMismatch {
+            LpmError::IntegrityMismatch {
+                subject,
+                expected,
+                actual,
+            } => Self::IntegrityMismatch {
+                subject: subject.map(Arc::from),
                 expected: Arc::from(expected),
                 actual: Arc::from(actual),
             },
@@ -101,12 +107,15 @@ impl From<SharedMaterializationError> for LpmError {
             SharedMaterializationError::InvalidIntegrity(message) => {
                 LpmError::InvalidIntegrity(message.to_string())
             }
-            SharedMaterializationError::IntegrityMismatch { expected, actual } => {
-                LpmError::IntegrityMismatch {
-                    expected: expected.to_string(),
-                    actual: actual.to_string(),
-                }
-            }
+            SharedMaterializationError::IntegrityMismatch {
+                subject,
+                expected,
+                actual,
+            } => LpmError::IntegrityMismatch {
+                subject: subject.as_deref().map(str::to_owned),
+                expected: expected.to_string(),
+                actual: actual.to_string(),
+            },
         }
     }
 }

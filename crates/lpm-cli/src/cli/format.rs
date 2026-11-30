@@ -825,10 +825,17 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::InvalidIntegrity(reason) => {
             diagnostic_lines("Invalid integrity hash", Some(reason), error)
         }
-        lpm_common::LpmError::IntegrityMismatch { expected, actual } => {
+        lpm_common::LpmError::IntegrityMismatch {
+            subject,
+            expected,
+            actual,
+        } => {
             let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
                 "Integrity mismatch",
             ))];
+            if let Some(subject) = subject {
+                push_untrusted_detail(&mut lines, "package", subject);
+            }
             push_detail(&mut lines, "expected", install_ui::cyan(expected));
             push_detail(&mut lines, "actual", install_ui::cyan(actual));
             push_diagnostic_help(&mut lines, error);
@@ -2578,6 +2585,34 @@ mod tests {
             assert_eq!(json["error"], envelope);
             assert_eq!(exit_status(&error), 1, "{code}");
         }
+    }
+
+    #[test]
+    fn an_integrity_mismatch_shows_the_package_its_caller_named() {
+        let error = lpm_common::LpmError::IntegrityMismatch {
+            subject: None,
+            expected: "sha512-a".into(),
+            actual: "sha512-b".into(),
+        }
+        .with_integrity_subject("lodash@4.17.21");
+
+        let plain: Vec<_> = slim_error_lines(&error)
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert_eq!(plain[0], "Integrity mismatch");
+        assert!(
+            plain
+                .iter()
+                .any(|line| line.contains("package") && line.contains("lodash@4.17.21")),
+            "{plain:?}"
+        );
+        let json = json_error_value(&error);
+        assert_eq!(json["error_code"], "integrity_mismatch");
+        assert_eq!(
+            json["error"],
+            "integrity mismatch for lodash@4.17.21: expected sha512-a, got sha512-b"
+        );
     }
 
     #[test]
