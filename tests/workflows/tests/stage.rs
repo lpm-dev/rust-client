@@ -1559,61 +1559,134 @@ async fn stage_list_rate_limit_with_retry_after_warns_the_context_its_code_canno
     );
 }
 
+const REFLECTED_OTP: &str = "246813";
+const SIGNED_URL_SIGNATURE: &str = "signed-url-signature";
+const DOCUMENTED_STAGE_FIELDS: [&str; 10] = [
+    "id",
+    "stageId",
+    "stage_id",
+    "packageName",
+    "name",
+    "version",
+    "tag",
+    "status",
+    "createdAt",
+    "updatedAt",
+];
+
+/// A staged entry that echoes what its request carried, in fields `lpm
+/// stage` documents and in fields it doesn't: the bearer in the package
+/// name, a signed URL in the status, and with `otp`, the OTP as a JSON
+/// number in the tag and as text in a timestamp.
+fn reflecting_stage_entry(otp: Option<&str>) -> serde_json::Value {
+    let signed_url = format!("https://cdn.example/t.tgz?X-Amz-Signature={SIGNED_URL_SIGNATURE}");
+    let mut entry = serde_json::json!({
+        "id": STAGE_ID,
+        "packageName": format!("@scope/staged-pkg Bearer {NPM_TOKEN}"),
+        "version": "1.0.0",
+        "tag": "latest",
+        "status": format!("pending, tarball at {signed_url}"),
+        "createdAt": "2026-06-04T00:00:00.000Z",
+        "actor": "undocumented-actor",
+        "echo": { "authorization": format!("Bearer {NPM_TOKEN}") },
+        "tarballUrl": signed_url,
+    });
+    if let Some(otp) = otp {
+        entry["tag"] = serde_json::json!(otp.parse::<u64>().unwrap());
+        entry["updatedAt"] = serde_json::json!(otp);
+        entry["echo"]["npm-otp"] = serde_json::json!(otp);
+    }
+    entry
+}
+
 #[tokio::test]
-async fn stage_approve_leaves_a_reflected_bearer_and_otp_out_of_its_output() {
-    let otp = "246813";
-    for json in [true, false] {
-        let mock = MockRegistry::start().await;
-        Mock::given(method("POST"))
-            .and(path(format!("/-/stage/{STAGE_ID}/approve")))
-            .and(header("npm-otp", otp))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "ok": true,
-                "echo": {
-                    "authorization": format!("Bearer {NPM_TOKEN}"),
-                    "npm-otp": otp,
-                },
-            })))
-            .mount(mock.server())
-            .await;
-        let project = TempProject::empty(r#"{"name":"stage-approve-echo","version":"1.0.0"}"#);
+async fn stage_replies_show_only_their_documented_fields_without_reflected_credentials() {
+    for command in ["approve", "reject", "view", "list"] {
+        for json in [true, false] {
+            let mock = MockRegistry::start().await;
+            let otp = matches!(command, "approve" | "reject").then_some(REFLECTED_OTP);
+            let entry = reflecting_stage_entry(otp);
+            let (http_method, route, reply) = match command {
+                "approve" => ("POST", format!("/-/stage/{STAGE_ID}/approve"), entry),
+                "reject" => ("DELETE", format!("/-/stage/{STAGE_ID}"), entry),
+                "view" => ("GET", format!("/-/stage/{STAGE_ID}"), entry),
+                _ => (
+                    "GET",
+                    "/-/stage".to_owned(),
+                    serde_json::json!({ "items": [entry], "total": 1 }),
+                ),
+            };
+            Mock::given(method(http_method))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+                .expect(1)
+                .mount(mock.server())
+                .await;
+            let project = TempProject::empty(r#"{"name":"stage-echo","version":"1.0.0"}"#);
 
-        let mut command = lpm(&project);
-        command.env("NPM_TOKEN", NPM_TOKEN);
-        if json {
-            command.arg("--json");
-        }
-        let output = command
-            .args([
-                "stage",
-                "approve",
-                STAGE_ID,
-                "--otp",
-                otp,
-                "--npm-registry",
-                &mock.url(),
-            ])
-            .output()
-            .expect("failed to run lpm stage approve");
+            let mut lpm_command = lpm(&project);
+            lpm_command.env("NPM_TOKEN", NPM_TOKEN);
+            if json {
+                lpm_command.arg("--json");
+            }
+            lpm_command.args(["stage", command]);
+            if command != "list" {
+                lpm_command.arg(STAGE_ID);
+            }
+            if let Some(otp) = otp {
+                lpm_command.args(["--otp", otp]);
+            }
+            let output = lpm_command
+                .args(["--npm-registry", &mock.url()])
+                .output()
+                .expect("failed to run lpm stage");
 
-        assert!(output.status.success(), "json={json}: {output:?}");
-        let shown = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            !shown.contains(NPM_TOKEN),
-            "json={json}: bearer leaked:\n{shown}"
-        );
-        assert!(!shown.contains(otp), "json={json}: OTP leaked:\n{shown}");
-        if json {
-            let envelope = parse_json(&output.stdout);
-            assert_eq!(envelope["data"]["ok"], true, "{envelope:#}");
-            assert_eq!(
-                envelope["data"]["echo"]["npm-otp"], "<redacted>",
-                "{envelope:#}"
+            let case = format!("{command} json={json}");
+            assert!(output.status.success(), "{case}: {output:?}");
+            let shown = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             );
+            for left_out in [
+                NPM_TOKEN,
+                REFLECTED_OTP,
+                SIGNED_URL_SIGNATURE,
+                "undocumented-actor",
+                "echo",
+                "tarballUrl",
+            ] {
+                assert!(
+                    !shown.contains(left_out),
+                    "{case}: {left_out} shown:\n{shown}"
+                );
+            }
+            if json {
+                let envelope = parse_json(&output.stdout);
+                let data = if command == "list" {
+                    &envelope["data"][0]
+                } else {
+                    &envelope["data"]
+                };
+                let fields = data.as_object().expect("data is an object");
+                assert!(
+                    fields
+                        .keys()
+                        .all(|field| DOCUMENTED_STAGE_FIELDS.contains(&field.as_str())),
+                    "{case}: {envelope:#}"
+                );
+                assert_eq!(data["id"], STAGE_ID, "{case}: {envelope:#}");
+                assert_eq!(data["version"], "1.0.0", "{case}: {envelope:#}");
+                if otp.is_some() {
+                    assert_eq!(data["tag"], "<redacted>", "{case}: {envelope:#}");
+                }
+            } else if matches!(command, "view" | "list") {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    stdout.contains("@scope/staged-pkg Bearer <redacted>@1.0.0"),
+                    "{case}: the reply's package name must be shown without the bearer:\n{stdout}"
+                );
+            }
         }
     }
 }

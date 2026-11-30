@@ -3,6 +3,7 @@ use crate::commands::publish_common::{
 };
 use crate::commands::publish_npm::NPM_REGISTRY_URL;
 use crate::commands::web_auth;
+use crate::outbound_http::KnownSecrets;
 use crate::output;
 use crate::prompt::PromptResultExt as _;
 use flate2::read::GzDecoder;
@@ -21,6 +22,23 @@ const MAX_STAGE_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STAGE_PACKUMENT_RESPONSE_BYTES: usize = 100 * 1024 * 1024;
 const MAX_STAGE_UNCOMPRESSED_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_STAGE_UNCOMPRESSED_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+/// The fields of a staged entry `lpm stage` documents and shows: its id,
+/// the package's name and version, its dist-tag, its status and its times.
+/// npm spells them `id`, `packageName` and `createdAt`; `stageId`,
+/// `stage_id` and `name` are the other spellings LPM reads an id and a
+/// name from.
+const STAGE_ENTRY_FIELDS: [&str; 10] = [
+    "id",
+    "stageId",
+    "stage_id",
+    "packageName",
+    "name",
+    "version",
+    "tag",
+    "status",
+    "createdAt",
+    "updatedAt",
+];
 
 #[derive(Debug)]
 pub(crate) struct StagePublishResult {
@@ -420,20 +438,18 @@ async fn stage_publish_impl(
 
     let status = response.status();
     let headers = response.headers().clone();
-    let mut body = response_json_or_empty(response, "npm stage publish").await?;
+    let body = response_json_or_empty(response, "npm stage publish").await?;
     if status.is_success() {
-        crate::outbound_http::redact_secrets_in_json(&mut body, &[token]);
-        let stage_id = body
-            .get("stageId")
-            .or_else(|| body.get("stage_id"))
-            .or_else(|| body.get("id"))
-            .and_then(|value| value.as_str())
+        let data = stage_entry(&body, &KnownSecrets::new(&[token]));
+        let stage_id = ["stageId", "stage_id", "id"]
+            .into_iter()
+            .find_map(|field| data.get(field).and_then(serde_json::Value::as_str))
             .ok_or_else(|| LpmError::Registry("npm stage publish response missing stageId".into()))?
             .to_string();
 
         return Ok(StagePublishResult {
             stage_id,
-            data: body,
+            data,
             duration: started_at.elapsed(),
         });
     }
@@ -457,6 +473,7 @@ pub(crate) async fn list_staged_packages(
     let timeout = Duration::from_secs(60);
     let clients = stage_hop_clients(tls, timeout);
     let client = clients.for_registry(registry_url).await?;
+    let secrets = KnownSecrets::new(&[token]);
     let mut page = 0_usize;
     let mut items = Vec::new();
 
@@ -484,7 +501,7 @@ pub(crate) async fn list_staged_packages(
 
         let status = response.status();
         let headers = response.headers().clone();
-        let mut body = response_json_or_empty(response, "npm stage list").await?;
+        let body = response_json_or_empty(response, "npm stage list").await?;
         if !status.is_success() {
             return Err(stage_error(
                 "npm stage list",
@@ -494,8 +511,6 @@ pub(crate) async fn list_staged_packages(
                 &[token],
             ));
         }
-        crate::outbound_http::redact_secrets_in_json(&mut body, &[token]);
-
         let page_items = body
             .get("items")
             .and_then(|value| value.as_array())
@@ -518,7 +533,7 @@ pub(crate) async fn list_staged_packages(
             )));
         }
         items.reserve(page_items.len());
-        items.extend(page_items.iter().cloned());
+        items.extend(page_items.iter().map(|item| stage_entry(item, &secrets)));
 
         if items.len() >= page_total || page_items.len() < STAGE_LIST_PER_PAGE as usize {
             return Ok(StageListResult {
@@ -751,10 +766,9 @@ async fn stage_json_get(
 
     let status = response.status();
     let headers = response.headers().clone();
-    let mut body = response_json_or_empty(response, action).await?;
+    let body = response_json_or_empty(response, action).await?;
     if status.is_success() {
-        crate::outbound_http::redact_secrets_in_json(&mut body, &[token]);
-        return Ok(body);
+        return Ok(stage_entry(&body, &KnownSecrets::new(&[token])));
     }
 
     Err(stage_error(action, status, &headers, &body, &[token]))
@@ -819,9 +833,11 @@ async fn stage_otp_mutation(
     let headers = response.headers().clone();
 
     if status.is_success() {
-        let mut body = response_json_or_empty(response, action).await?;
-        crate::outbound_http::redact_secrets_in_json(&mut body, &[token, otp.unwrap_or("")]);
-        return Ok(body);
+        let body = response_json_or_empty(response, action).await?;
+        return Ok(stage_entry(
+            &body,
+            &KnownSecrets::new(&[token, otp.unwrap_or("")]),
+        ));
     }
 
     if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -948,10 +964,9 @@ async fn stage_mutation_response(
     }
     let status = response.status();
     let headers = response.headers().clone();
-    let mut body = response_json_or_empty(response, action).await?;
+    let body = response_json_or_empty(response, action).await?;
     if status.is_success() {
-        crate::outbound_http::redact_secrets_in_json(&mut body, secrets);
-        return Ok(body);
+        return Ok(stage_entry(&body, &KnownSecrets::new(secrets)));
     }
 
     Err(stage_error(action, status, &headers, &body, secrets))
@@ -1079,6 +1094,13 @@ fn parse_json_response_or_empty(bytes: &[u8]) -> serde_json::Value {
         .unwrap_or_else(|_| serde_json::json!({ "error": String::from_utf8_lossy(bytes) }))
 }
 
+/// `reply` as the staged entry `lpm stage` shows: only
+/// [`STAGE_ENTRY_FIELDS`], each without `secrets`, the request's
+/// credentials, or any URL's userinfo and query.
+fn stage_entry(reply: &serde_json::Value, secrets: &KnownSecrets) -> serde_json::Value {
+    crate::outbound_http::documented_fields(reply, &STAGE_ENTRY_FIELDS, secrets)
+}
+
 /// npm's refusal of a stage request, under the code its status means, with
 /// what npm said shown without the credentials the request carried.
 fn stage_error(
@@ -1088,12 +1110,8 @@ fn stage_error(
     body: &serde_json::Value,
     secrets: &[&str],
 ) -> LpmError {
-    let error = body
-        .get("error")
-        .or_else(|| body.get("message"))
-        .and_then(|value| value.as_str())
-        .unwrap_or("");
-    let error = crate::outbound_http::server_text(error, secrets);
+    let error = crate::outbound_http::refusal_reason(Some(body), &[]);
+    let error = crate::outbound_http::server_text(&error, secrets);
     let message = match status.as_u16() {
         401 => format!(
             "{action} failed: authentication failed. For public npm, run `lpm login --npm` or set NPM_TOKEN. For a custom registry, run `lpm login --login-registry <configured-registry-url> --token <token>`."
@@ -1834,7 +1852,8 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/npm/v2/-/stage/stage-id/approve"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"success": true})),
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "stage-id", "status": "approved"})),
             )
             .expect(1)
             .mount(&server)
@@ -1855,7 +1874,7 @@ mod tests {
         )
         .await
         .expect("in-scope redirect under registry path should succeed");
-        assert_eq!(result["success"], true);
+        assert_eq!(result["status"], "approved");
         let requests = server.received_requests().await.unwrap();
         let redirected = requests
             .iter()
@@ -1909,18 +1928,28 @@ mod tests {
         }
     }
 
-    /// A reply that echoes what the request carried, as a debugging proxy
-    /// may.
+    /// A staged entry that echoes what the request carried, as a debugging
+    /// proxy may: in fields `lpm stage` documents, the first OTP as a JSON
+    /// number and the last as text, and in fields it doesn't.
     fn reflecting_reply(token: &str, otps: &[&str]) -> serde_json::Value {
-        serde_json::json!({
-            "ok": true,
+        let mut reply = serde_json::json!({
+            "id": "stage-id",
+            "packageName": format!("plain-pkg {token}"),
+            "version": "1.0.0",
+            "status": format!("see https://proxy.example/debug?otp={}", otps.join(",")),
             "echo": {
                 "authorization": format!("Bearer {token}"),
                 "npm-otp": otps,
-                "url": format!("https://proxy.example/debug?otp={}", otps.join(",")),
             },
             format!("seen {token}"): [format!("token={}", urlencoding::encode(token))],
-        })
+        });
+        if let Some(first) = otps.first() {
+            reply["tag"] = serde_json::json!(first.parse::<u64>().unwrap());
+        }
+        if let Some(last) = otps.last() {
+            reply["updatedAt"] = serde_json::json!(last);
+        }
+        reply
     }
 
     fn assert_reply_leaves_out(reply: &serde_json::Value, secrets: &[&str]) {
@@ -1929,7 +1958,42 @@ mod tests {
             assert!(!rendered.contains(secret), "{secret} leaked: {rendered}");
         }
         assert!(rendered.contains("<redacted>"), "{rendered}");
-        assert_eq!(reply["ok"], true, "{rendered}");
+        assert_eq!(reply["id"], "stage-id", "{rendered}");
+        assert_eq!(reply["version"], "1.0.0", "{rendered}");
+        assert!(
+            reply
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|field| STAGE_ENTRY_FIELDS.contains(&field.as_str())),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_stage_entry_keeps_only_its_documented_fields_and_redacts_a_number_that_is_an_otp() {
+        let reply = serde_json::json!({
+            "id": "stage-id",
+            "packageName": "plain-pkg",
+            "version": "1.0.0",
+            "tag": 246810,
+            "createdAt": 1_780_000_000,
+            "status": ["not", "text"],
+            "shasum": "abc123",
+        });
+
+        let entry = stage_entry(&reply, &KnownSecrets::new(&["npm-token", "246810"]));
+
+        assert_eq!(
+            entry,
+            serde_json::json!({
+                "id": "stage-id",
+                "packageName": "plain-pkg",
+                "version": "1.0.0",
+                "tag": "<redacted>",
+                "createdAt": 1_780_000_000,
+            })
+        );
     }
 
     #[tokio::test]

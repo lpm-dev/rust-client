@@ -1,6 +1,7 @@
-//! The errors of requests LPM sends itself rather than through
-//! `lpm_registry::RegistryClient`: npm publishing and staging, OIDC
-//! exchanges and Sigstore signing.
+//! What LPM shows of the answers to requests it sends itself rather than
+//! through `lpm_registry::RegistryClient`, for npm publishing and staging,
+//! OIDC exchanges and Sigstore signing: their errors, and the fields of a
+//! successful answer a command documents.
 
 use lpm_common::LpmError;
 use std::borrow::Cow;
@@ -142,15 +143,38 @@ pub(crate) fn refusal_reason<'a>(
     }
 }
 
-/// `value`, a successful answer LPM shows as data, with the request's
-/// credentials (`secrets`) taken out of every string and key in it, in any
-/// spelling [`KnownSecrets`] reads.
-pub(crate) fn redact_secrets_in_json(value: &mut serde_json::Value, secrets: &[&str]) {
-    let secrets = KnownSecrets::new(secrets);
-    if !secrets.secrets.is_empty() {
-        secrets.redact_json(value);
+/// The fields of a successful answer that a command documents, `fields`,
+/// with each one fit to show: a string as [`KnownSecrets::server_text`]
+/// leaves it, a number as it is unless its digits are one of the secrets.
+/// Anything else the answer holds, and a documented field of another
+/// type, is left out, so nothing the command doesn't describe reaches its
+/// output.
+pub(crate) fn documented_fields(
+    answer: &serde_json::Value,
+    fields: &[&str],
+    secrets: &KnownSecrets,
+) -> serde_json::Value {
+    let mut kept = serde_json::Map::new();
+    let Some(answer) = answer.as_object() else {
+        return serde_json::Value::Object(kept);
+    };
+    for &field in fields {
+        let value = match answer.get(field) {
+            Some(serde_json::Value::String(text)) => {
+                serde_json::Value::String(secrets.server_text(text))
+            }
+            Some(serde_json::Value::Number(number)) if secrets.is_one(&number.to_string()) => {
+                serde_json::Value::String(REDACTED.to_owned())
+            }
+            Some(serde_json::Value::Number(number)) => serde_json::Value::Number(number.clone()),
+            _ => continue,
+        };
+        kept.insert(field.to_owned(), value);
     }
+    serde_json::Value::Object(kept)
 }
+
+const REDACTED: &str = "<redacted>";
 
 /// The credentials a request carried, found in what a server sent back
 /// however it spelled them: each character as itself, as `%XX` for each of
@@ -201,41 +225,11 @@ impl KnownSecrets {
         lpm_common::sanitize_server_text(&cut, SERVER_TEXT_SHOWN_CHARS)
     }
 
-    fn redact_json(&self, value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::String(text) => {
-                if let Cow::Owned(redacted) = self.redact(text) {
-                    *text = redacted;
-                }
-            }
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    self.redact_json(item);
-                }
-            }
-            serde_json::Value::Object(map) => {
-                if map
-                    .keys()
-                    .any(|key| matches!(self.redact(key), Cow::Owned(_)))
-                {
-                    *map = std::mem::take(map)
-                        .into_iter()
-                        .map(|(key, value)| (self.redact(&key).into_owned(), value))
-                        .collect();
-                }
-                for item in map.values_mut() {
-                    self.redact_json(item);
-                }
-            }
-            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
-            }
-        }
-    }
-
-    /// `text` with every span that spells a secret replaced by
-    /// `<redacted>`.
-    fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        lpm_common::cut_secret_spans(text, Vec::new(), self.spans(text))
+    /// Whether `text` is one of the secrets, spelled as it was sent.
+    fn is_one(&self, text: &str) -> bool {
+        self.secrets
+            .iter()
+            .any(|secret| secret.iter().copied().eq(text.chars()))
     }
 
     /// The spans of `text` that spell a secret, in order. The spans of every
