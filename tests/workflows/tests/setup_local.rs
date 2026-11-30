@@ -1317,50 +1317,123 @@ async fn setup_local_redacts_the_generated_token_and_bearer_echoed_by_a_structur
     }
 }
 
-/// A refusal that echoes a proxy URL with a password and a signed query,
-/// and the request's token and bearer, each cut in two by a terminal escape.
-fn refusal_echoing_urls_and_split_credentials(token: &str, bearer: &str) -> serde_json::Value {
+/// A refusal's words that echo a proxy URL with a password and a signed
+/// query, and the request's token and bearer, each cut in two by a terminal
+/// escape.
+fn refusal_text_echoing_urls_and_split_credentials(token: &str, bearer: &str) -> String {
     let (token_head, token_tail) = token.split_at(token.len() / 2);
     let (bearer_head, bearer_tail) = bearer.split_at(bearer.len() / 2);
+    format!(
+        "upstream https://proxy-user:proxy-s3cret@proxy.example.test/npm/?X-Amz-Signature=sig-s3cret refused {token_head}\u{1b}[0m{token_tail} for {bearer_head}\u{1b}[1m{bearer_tail}"
+    )
+}
+
+/// npm's refusal shape: the words in `error`.
+fn refusal_echoing_urls_and_split_credentials(token: &str, bearer: &str) -> serde_json::Value {
     serde_json::json!({
-        "error": format!(
-            "upstream https://proxy-user:proxy-s3cret@proxy.example.test/npm/?X-Amz-Signature=sig-s3cret refused {token_head}\u{1b}[0m{token_tail} for {bearer_head}\u{1b}[1m{bearer_tail}"
-        ),
+        "error": refusal_text_echoing_urls_and_split_credentials(token, bearer),
+    })
+}
+
+/// An RFC 7807 problem: the words in `detail` alone.
+fn problem_echoing_urls_and_split_credentials(token: &str, bearer: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "about:blank",
+        "title": "Bad Request",
+        "detail": refusal_text_echoing_urls_and_split_credentials(token, bearer),
     })
 }
 
 #[tokio::test]
 async fn setup_local_refusal_text_leaves_out_url_credentials_and_escape_split_secrets() {
     for status in [400, 503] {
-        for json in [false, true] {
-            let mock = MockRegistry::start().await;
-            let project = seeded_setup_project(&mock);
-            mock.with_npmrc_token_replace_echoing_error(
-                1,
-                status,
-                refusal_echoing_urls_and_split_credentials,
-            )
-            .await;
+        for render in [
+            refusal_echoing_urls_and_split_credentials as fn(&str, &str) -> serde_json::Value,
+            problem_echoing_urls_and_split_credentials,
+        ] {
+            for json in [false, true] {
+                let mock = MockRegistry::start().await;
+                let project = seeded_setup_project(&mock);
+                mock.with_npmrc_token_replace_echoing_error(1, status, render)
+                    .await;
 
-            let (token, bearer, rendered) = failed_setup_output(&project, &mock, json).await;
+                let (token, bearer, rendered) = failed_setup_output(&project, &mock, json).await;
 
-            for secret in [
-                token.as_str(),
-                bearer.as_str(),
-                "proxy-s3cret",
-                "sig-s3cret",
-                "proxy-user",
-            ] {
+                for secret in [
+                    token.as_str(),
+                    bearer.as_str(),
+                    "proxy-s3cret",
+                    "sig-s3cret",
+                    "proxy-user",
+                ] {
+                    assert!(
+                        !rendered.contains(secret),
+                        "{secret} (status {status}, json: {json}):\n{rendered}"
+                    );
+                }
                 assert!(
-                    !rendered.contains(secret),
-                    "{secret} (status {status}, json: {json}):\n{rendered}"
+                    rendered.contains("upstream https://proxy.example.test/npm/ refused"),
+                    "status {status}, json: {json}:\n{rendered}"
                 );
             }
+        }
+    }
+}
+
+/// A restricted-token 401 whose words echo the pending token cut by an
+/// escape sequence, by BEL and by a zero-width space, and a proxy URL with
+/// a password and a signed query.
+fn restricted_refusal_echoing_a_split_token_and_url(
+    token: &str,
+    _bearer: &str,
+) -> serde_json::Value {
+    let (head, tail) = token.split_at(token.len() / 2);
+    serde_json::json!({
+        "error": format!(
+            "token {head}\u{1b}[0m{tail}, {head}\u{7}{tail} and {head}\u{200b}{tail} may not replace project tokens; ask https://proxy-user:proxy-s3cret@proxy.example.test/npm/?sig=sig-s3cret"
+        ),
+        "code": "TOKEN_SCOPE_RESTRICTED",
+    })
+}
+
+#[tokio::test]
+async fn setup_local_restricted_401_leaves_out_a_split_pending_token_and_url_credentials() {
+    for json in [false, true] {
+        let mock = MockRegistry::start().await;
+        let project = seeded_setup_project(&mock);
+        mock.with_npmrc_token_replace_echoing_error(
+            1,
+            401,
+            restricted_refusal_echoing_a_split_token_and_url,
+        )
+        .await;
+
+        let (token, bearer, rendered) = failed_setup_output(&project, &mock, json).await;
+
+        let (head, tail) = token.split_at(token.len() / 2);
+        for secret in [
+            token.as_str(),
+            head,
+            tail,
+            bearer.as_str(),
+            "proxy-user",
+            "proxy-s3cret",
+            "sig-s3cret",
+        ] {
             assert!(
-                rendered.contains("proxy.example.test"),
-                "status {status}, json: {json}:\n{rendered}"
+                !rendered.contains(secret),
+                "{secret} (json: {json}):\n{rendered}"
             );
         }
+        assert!(
+            rendered
+                .contains("may not replace project tokens; ask https://proxy.example.test/npm/"),
+            "json: {json}:\n{rendered}"
+        );
+        assert!(
+            !project.file_exists(".npmrc") || !project.read_file(".npmrc").contains(&token),
+            "a refused replacement leaves no pending token in .npmrc (json: {json})"
+        );
     }
 }
 

@@ -460,9 +460,7 @@ pub async fn run(
             let detail = parsed
                 .ok()
                 .and_then(|value: serde_json::Value| {
-                    value
-                        .get("error")
-                        .and_then(serde_json::Value::as_str)
+                    lpm_registry::registry_error_message(&value)
                         .map(|message| secrets.sanitize(message))
                 })
                 .unwrap_or_else(|| "Registry returned an ambiguous failure".to_string());
@@ -1044,10 +1042,8 @@ fn replacement_client_error(
             rollback,
         );
     };
-    let message = error
-        .get("error")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("project token replacement failed");
+    let message =
+        lpm_registry::registry_error_message(&error).unwrap_or("project token replacement failed");
     let message = secrets.sanitize(message);
     rollback_files(
         LpmError::Http {
@@ -1159,9 +1155,7 @@ pub(super) async fn self_revoke_project_token(
                 may_have_committed: status.is_success() || status.is_server_error(),
             })?;
     if !status.is_success() {
-        let message = body
-            .get("error")
-            .and_then(serde_json::Value::as_str)
+        let message = lpm_registry::registry_error_message(&body)
             .unwrap_or("project token self-revocation failed");
         return Err(SelfRevokeError {
             error: LpmError::Http {
