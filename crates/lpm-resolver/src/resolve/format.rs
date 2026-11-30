@@ -277,17 +277,15 @@ fn validate_selected_dependency_skips(
                 ..
             } => ResolveError::dependency_metadata_failure(
                 CanonicalKey::from(&skipped.child).to_string(),
-                || {
-                    super::dependency_edge_name(
-                        &CanonicalKey::from(&skipped.child).to_string(),
-                        &skipped.requested,
-                        Some(&format!(
-                            "{}@{}",
-                            CanonicalKey::from(&parent.package),
-                            parent.version
-                        )),
-                    )
-                },
+                super::dependency_edge_name(
+                    &CanonicalKey::from(&skipped.child).to_string(),
+                    &skipped.requested,
+                    Some(&format!(
+                        "{}@{}",
+                        CanonicalKey::from(&parent.package),
+                        parent.version
+                    )),
+                ),
                 failure.clone(),
             ),
             reason => ResolveError::DependencyFetch {
@@ -415,7 +413,10 @@ mod skipped_dependency_tests {
                 crate::RegistryFetchFailure::Network("connection reset".into()),
                 "react-dom@^18 (required by ui-kit@2.1.0)",
             ),
-            (crate::RegistryFetchFailure::AuthRequired, "react-dom"),
+            (
+                crate::RegistryFetchFailure::AuthRequired,
+                "react-dom@^18 (required by ui-kit@2.1.0)",
+            ),
         ] {
             let skipped = SkippedDependency {
                 parent: parent.clone(),
@@ -438,9 +439,11 @@ mod skipped_dependency_tests {
             match *rejected.error {
                 ResolveError::Registry {
                     package,
+                    edge,
                     failure: kept,
                 } => {
-                    assert_eq!(package, named);
+                    assert_eq!(package, "react-dom");
+                    assert_eq!(edge.as_deref(), Some(named));
                     assert_eq!(kept, failure);
                 }
                 other => panic!("the fetch failure must keep its code: {other:?}"),

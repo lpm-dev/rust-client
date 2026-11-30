@@ -5799,15 +5799,13 @@ async fn json_install_reports_a_failed_transitive_fetch_under_its_own_code_with_
             );
             let json = assertions::parse_json_output(&output.stdout);
             assert_eq!(json["error_code"], code, "{resolver}: {json}");
-            if cut {
-                assert!(
-                    json["error"]
-                        .as_str()
-                        .unwrap()
-                        .contains("react-dom@^18 (required by ui-kit@2.1.0)"),
-                    "{resolver}: {json}"
-                );
-            }
+            assert!(
+                json["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("react-dom@^18 (required by ui-kit@2.1.0)"),
+                "{resolver} {code}: {json}"
+            );
             assert!(!project.path().join("node_modules/ui-kit").exists());
         }
     }

@@ -4,7 +4,11 @@ use lpm_resolver::ResolveError;
 pub(crate) fn resolver_error_to_lpm(error: ResolveError) -> LpmError {
     match error {
         ResolveError::Resolution(context) => LpmError::Resolution(context),
-        ResolveError::Registry { package, failure } => failure.into_lpm_error(&package),
+        ResolveError::Registry {
+            package,
+            edge,
+            failure,
+        } => failure.into_lpm_error(&package, edge.as_deref()),
         ResolveError::PeerConflict {
             canonical,
             requirements,
@@ -163,6 +167,7 @@ mod tests {
             (
                 ResolveError::Registry {
                     package: "widget".into(),
+                    edge: None,
                     failure: lpm_resolver::RegistryFetchFailure::Network("connection reset".into()),
                 },
                 "network",
@@ -170,6 +175,7 @@ mod tests {
             (
                 ResolveError::Registry {
                     package: "widget".into(),
+                    edge: None,
                     failure: lpm_resolver::RegistryFetchFailure::AuthRequired,
                 },
                 "auth_required",
