@@ -267,25 +267,44 @@ pub(crate) fn validate_response(response: &SkillsResponse) -> Result<(), LpmErro
 /// Refuses `response` unless it describes `package` (`owner.package`) and,
 /// when one was asked for, `version`, and names the version it describes:
 /// a review record is kept for exactly the release the answer was about.
+/// An answer naming a malformed version is refused without repeating it,
+/// since later messages and the skill manifest quote the version, and a
+/// refusal repeats the registry's package name only when it is well formed.
 pub(crate) fn answers_for(
     response: &SkillsResponse,
     package: &str,
     version: Option<&str>,
 ) -> Result<(), LpmError> {
+    let answered = response.version.as_deref();
+    if answered.is_some_and(|answered| lpm_semver::Version::parse(answered).is_err()) {
+        return Err(LpmError::Registry(format!(
+            "the registry's skills answer about {package} names a malformed version"
+        )));
+    }
     let named = response
         .name
         .strip_prefix("@lpm.dev/")
         .unwrap_or(&response.name);
-    let answered = response.version.as_deref();
     if named != package || answered.is_none() || (version.is_some() && answered != version) {
+        let answered_for = if is_canonical_package_name(&response.name) {
+            response.name.as_str()
+        } else {
+            "a malformed package name"
+        };
         return Err(LpmError::Registry(format!(
-            "the registry answered for {}@{} when asked about {package}@{}",
-            response.name,
+            "the registry answered for {answered_for}@{} when asked about {package}@{}",
             answered.unwrap_or("an unnamed version"),
             version.unwrap_or("its latest version")
         )));
     }
     Ok(())
+}
+
+/// Whether `name` is an LPM package name exactly as LPM writes one, in its
+/// scoped or short form.
+fn is_canonical_package_name(name: &str) -> bool {
+    lpm_common::PackageName::parse(name)
+        .is_ok_and(|parsed| parsed.scoped() == name || parsed.short() == name)
 }
 
 pub(crate) fn validate(skills: &[Skill]) -> Result<(), LpmError> {
@@ -770,6 +789,40 @@ mod tests {
             ..response(None, Some(true), 1)
         };
         assert!(answers_for(&unversioned, "owner.package", Some("1.0.0")).is_err());
+    }
+
+    #[test]
+    fn an_answer_naming_a_malformed_version_is_refused_without_repeating_it() {
+        let malformed = "https://x-access-token:SKILLS-VERSION-SECRET@example.com/\u{1b}[2J";
+        for asked in [None, Some("1.0.0")] {
+            let answer = SkillsResponse {
+                version: Some(malformed.into()),
+                ..response(Some("rejected"), Some(false), 1)
+            };
+
+            let error = answers_for(&answer, "owner.package", asked).unwrap_err();
+
+            let message = error.to_string();
+            assert!(message.contains("owner.package"), "{message}");
+            assert!(
+                !message.contains("SKILLS-VERSION-SECRET") && !message.contains('\u{1b}'),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_for_a_malformed_package_name_is_refused_without_repeating_it() {
+        let answer = SkillsResponse {
+            name: "https://x-access-token:SKILLS-NAME-SECRET@example.com/".into(),
+            ..response(None, Some(true), 1)
+        };
+
+        let error = answers_for(&answer, "owner.package", None).unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("owner.package"), "{message}");
+        assert!(!message.contains("SKILLS-NAME-SECRET"), "{message}");
     }
 
     #[test]
