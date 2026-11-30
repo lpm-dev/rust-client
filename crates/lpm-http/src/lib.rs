@@ -1062,13 +1062,23 @@ pub fn redact_url_secrets(url: &str) -> std::borrow::Cow<'_, str> {
 /// slash in it instead of `//`.
 ///
 /// Its authority ends at the first ASCII space, `/` (or `\/`), `?` or `#`,
-/// and at a line break before which no password started. Its userinfo runs
-/// to the last `@` in the authority and goes with its `@`: a password can
-/// hold a backslash, a quote, a control or any other character. When the
-/// authority holds a `:` that a numeric port doesn't follow but no `@`, the
-/// password may hold an unencoded `/`, `?` or `#`, so the userinfo runs to
-/// the last `@` before the next ASCII space; an `@` in the authority wins,
-/// so a path such as `/@scope/pkg` after ordinary userinfo stays a path.
+/// and where the next URL's scheme starts, as in
+/// `https://a.test,https://b.test`, unless a password no `@` has ended runs
+/// into it. A password starts at a `:` in the authority that a numeric port
+/// doesn't follow; a `:` right before that scheme or a line break counts.
+/// The authority ends at a line break too, unless a password started before
+/// it or the next line reaches an `@` before any `:`, ASCII space, `/`, `?`
+/// or `#`.
+///
+/// Its userinfo runs to the last `@` in the authority and goes with its
+/// `@`: a password can hold a backslash, a quote, a control or any other
+/// character. A password may hold an unencoded `/`, `?` or `#` too, so the
+/// userinfo runs on to the last `@` before the next ASCII space or URL when
+/// the authority holds a password but no `@`, and when what follows its
+/// last `@` isn't a host and port, as after a username that is an email
+/// address. A host and port after the authority's `@` end the userinfo
+/// there, so a path such as `/@scope/pkg` after ordinary userinfo stays a
+/// path.
 ///
 /// Its query or fragment starts at the first `?` or `#` after its host,
 /// wherever in the run of text up to the next ASCII space that falls, and
@@ -1084,38 +1094,12 @@ pub fn redact_urls_in_text(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// [`redact_urls_in_text`] for text whose lines each stand alone, such as a
-/// command line's error or a list of commands: what a URL's query or
-/// userinfo takes ends with its line, and the line breaks stay.
+/// command line's error or a list of commands: a URL's query or fragment
+/// ends with its line, brackets a line before it opened don't count, and
+/// the line breaks stay. Userinfo still crosses a line break as
+/// [`redact_urls_in_text`] reads it, since a password can hold one.
 pub fn redact_urls_in_lines(text: &str) -> std::borrow::Cow<'_, str> {
-    let mut redacted: Option<String> = None;
-    let mut line_start = 0;
-    for line in text.split_inclusive('\n') {
-        let content_len = line
-            .strip_suffix('\n')
-            .map_or(line, |content| {
-                content.strip_suffix('\r').unwrap_or(content)
-            })
-            .len();
-        let (content, ending) = line.split_at(content_len);
-        match redact_urls_in_text(content) {
-            std::borrow::Cow::Owned(content) => {
-                let kept = redacted.get_or_insert_with(|| {
-                    let mut kept = String::with_capacity(text.len());
-                    kept.push_str(&text[..line_start]);
-                    kept
-                });
-                kept.push_str(&content);
-                kept.push_str(ending);
-            }
-            std::borrow::Cow::Borrowed(_) => {
-                if let Some(kept) = &mut redacted {
-                    kept.push_str(line);
-                }
-            }
-        }
-        line_start += line.len();
-    }
-    redacted.map_or(std::borrow::Cow::Borrowed(text), std::borrow::Cow::Owned)
+    without_spans(text, url_secret_spans(text, UrlText::Lines))
 }
 
 /// The byte ranges [`redact_urls_in_text`] cuts out of `text`, in no
@@ -1130,8 +1114,19 @@ pub fn url_secret_spans_in_text(text: &str) -> Vec<std::ops::Range<usize>> {
 enum UrlText {
     /// Prose: an ASCII space ends a URL, and the delimiters around it stay.
     Prose,
+    /// Prose whose lines each stand alone: a line break ends a query too,
+    /// and the brackets a line opened close with it.
+    Lines,
     /// A single URL value, whose query runs to its end.
     Value,
+}
+
+impl UrlText {
+    /// Whether a space ends a URL and the delimiters around it stay.
+    #[inline]
+    fn is_prose(self) -> bool {
+        self != Self::Value
+    }
 }
 
 /// The byte ranges of `text` that are a URL's userinfo, query or fragment,
@@ -1141,24 +1136,50 @@ enum UrlText {
 /// the first that has a query share that query's span.
 fn url_secret_spans(text: &str, kind: UrlText) -> Vec<std::ops::Range<usize>> {
     let bytes = text.as_bytes();
+    let mut heads = UrlHeads {
+        text,
+        search: 0,
+        schemeless: kind == UrlText::Value,
+    }
+    .peekable();
     let mut scanner = UrlScanner::new(bytes, kind);
     if kind == UrlText::Value {
-        scanner.read(value_head(bytes));
+        let head = value_head(bytes);
+        while heads.next_if(|next| next.colon <= head.colon).is_some() {}
+        scanner.read(head, heads.peek().map(|next| next.start));
     }
-    let mut search = 0;
-    while let Some(offset) = text[search..].find(':') {
-        let colon = search + offset;
-        search = colon + 1;
-        if colon < scanner.heads_from {
-            continue;
-        }
-        if let Some(head) = url_head(bytes, colon, kind == UrlText::Value)
-            && head.slashed
-        {
-            scanner.read(head);
+    while let Some(head) = heads.next() {
+        if head.colon >= scanner.heads_from {
+            scanner.read(head, heads.peek().map(|next| next.start));
         }
     }
     scanner.finish()
+}
+
+/// The URLs that start in a text, in the order of the `:` after their
+/// scheme, each found with no more than a look at the bytes between that
+/// `:` and the `:`s around it.
+struct UrlHeads<'a> {
+    text: &'a str,
+    search: usize,
+    schemeless: bool,
+}
+
+impl Iterator for UrlHeads<'_> {
+    type Item = UrlHead;
+
+    fn next(&mut self) -> Option<UrlHead> {
+        while let Some(offset) = self.text[self.search..].find(':') {
+            let colon = self.search + offset;
+            self.search = colon + 1;
+            if let Some(head) = url_head(self.text.as_bytes(), colon, self.schemeless)
+                && head.slashed
+            {
+                return Some(head);
+            }
+        }
+        None
+    }
 }
 
 /// Where a URL starts in text.
@@ -1170,7 +1191,8 @@ struct UrlHead {
     colon: usize,
     /// The first character after its `//`.
     authority_start: usize,
-    /// Where its authority ends at the latest.
+    /// Where its authority ends at the latest, before the next URL's
+    /// scheme narrows it further.
     authority_limit: usize,
     /// Whether a slash follows its `:`, which a special scheme can go
     /// without at the start of a value.
@@ -1195,15 +1217,15 @@ fn is_scheme_byte(byte: u8) -> bool {
 /// anywhere. `schemeless` lets `//` after no scheme at all start one, as a
 /// value's nested URLs may.
 fn url_head(bytes: &[u8], colon: usize, schemeless: bool) -> Option<UrlHead> {
-    let scheme_end = bytes[..colon]
+    let run = bytes[..colon]
         .iter()
-        .rposition(|&byte| !is_tab_or_line_break(byte))
-        .map_or(0, |last| last + 1);
-    let scheme = bytes[..scheme_end]
-        .iter()
-        .rposition(|&byte| !is_scheme_byte(byte))
+        .rposition(|&byte| !(is_scheme_byte(byte) || is_tab_or_line_break(byte)))
         .map_or(0, |before| before + 1);
-    let named = bytes[scheme..scheme_end]
+    let scheme = bytes[run..colon]
+        .iter()
+        .position(|&byte| !is_tab_or_line_break(byte))
+        .map_or(colon, |offset| run + offset);
+    let named = bytes[scheme..colon]
         .iter()
         .any(u8::is_ascii_alphabetic)
         .then_some(scheme);
@@ -1323,8 +1345,10 @@ struct UrlScanner<'a> {
     heads_from: usize,
     pending: Option<PendingQuery>,
     space: FirstFrom,
+    space_or_line_break: FirstFrom,
     authority_end: FirstFrom,
     line_break: FirstFrom,
+    line_stop: FirstFrom,
     bracket_close: FirstFrom,
     colon: FirstFrom,
     non_digit: FirstFrom,
@@ -1344,8 +1368,10 @@ impl<'a> UrlScanner<'a> {
             heads_from: 0,
             pending: None,
             space: FirstFrom::default(),
+            space_or_line_break: FirstFrom::default(),
             authority_end: FirstFrom::default(),
             line_break: FirstFrom::default(),
+            line_stop: FirstFrom::default(),
             bracket_close: FirstFrom::default(),
             colon: FirstFrom::default(),
             non_digit: FirstFrom::default(),
@@ -1355,9 +1381,10 @@ impl<'a> UrlScanner<'a> {
         }
     }
 
-    /// Cuts the userinfo of the URL at `head`, and its query unless it
+    /// Cuts the userinfo of the URL at `head`, whose authority ends where
+    /// the URL starting `next` does at the latest, and its query unless it
     /// shares one.
-    fn read(&mut self, head: UrlHead) {
+    fn read(&mut self, head: UrlHead, next: Option<usize>) {
         if let Some(pending) = &self.pending {
             if head.colon >= pending.run_end {
                 self.finish_query();
@@ -1367,7 +1394,7 @@ impl<'a> UrlScanner<'a> {
             }
         }
         let (authority_end, userinfo_end) =
-            self.authority(head.authority_start, head.authority_limit);
+            self.authority(head.authority_start, head.authority_limit, next);
         if let Some(userinfo_end) = userinfo_end {
             self.spans.push(head.authority_start..userinfo_end);
         }
@@ -1379,7 +1406,7 @@ impl<'a> UrlScanner<'a> {
             pending.quotes.extend(quote);
             return;
         }
-        let run_end = self.run_end(host_start);
+        let run_end = self.query_run_end(host_start);
         let query_start = self
             .query
             .find(self.bytes, host_start, |byte| matches!(byte, b'?' | b'#'));
@@ -1387,7 +1414,8 @@ impl<'a> UrlScanner<'a> {
             return;
         }
         let open_before = match self.kind {
-            UrlText::Prose => self.open_brackets.before(self.bytes, head.start),
+            UrlText::Prose => self.open_brackets.before(self.bytes, head.start, false),
+            UrlText::Lines => self.open_brackets.before(self.bytes, head.start, true),
             UrlText::Value => [0; 4],
         };
         self.pending = Some(PendingQuery {
@@ -1400,11 +1428,19 @@ impl<'a> UrlScanner<'a> {
     }
 
     /// Where the authority at `start` ends, at `limit` at the latest, and
-    /// where its userinfo ends, after its `@`, when it has one.
-    fn authority(&mut self, start: usize, limit: usize) -> (usize, Option<usize>) {
+    /// where its userinfo ends, after its `@`, when it has one. The URL
+    /// whose scheme starts at `next` ends the authority, and what its
+    /// userinfo may take, unless it's in a password: one that started before
+    /// it, a `:` right before it included, and that no `@` ended.
+    fn authority(
+        &mut self,
+        start: usize,
+        mut limit: usize,
+        next: Option<usize>,
+    ) -> (usize, Option<usize>) {
         let bytes = self.bytes;
-        let prose = self.kind == UrlText::Prose;
-        let delimiter = self
+        let prose = self.kind.is_prose();
+        let mut delimiter = self
             .authority_end
             .find(bytes, start, |byte| {
                 matches!(byte, b'/' | b'?' | b'#') || (prose && byte == b' ')
@@ -1425,15 +1461,19 @@ impl<'a> UrlScanner<'a> {
         } else {
             bytes.len()
         };
-        let password_before = |end: usize| colon < end && after_port < end;
+        if let Some(next) = next.map(|next| next.max(start)) {
+            let in_password = colon < delimiter
+                && colon < next
+                && (after_port < next || colon + 1 == next)
+                && !bytes[start..next].contains(&b'@');
+            if !in_password {
+                limit = limit.min(next);
+                delimiter = delimiter.min(next);
+            }
+        }
         let mut end = delimiter;
         if prose {
-            let line_break = self
-                .line_break
-                .find(bytes, start, |byte| matches!(byte, b'\n' | b'\r'));
-            if line_break < delimiter && !password_before(line_break) {
-                end = line_break;
-            }
+            end = self.line_end(start, delimiter, colon, after_port);
         }
         if end > start && bytes.get(end) == Some(&b'/') && bytes[end - 1] == b'\\' {
             end -= 1;
@@ -1443,24 +1483,78 @@ impl<'a> UrlScanner<'a> {
             .rposition(|&byte| byte == b'@')
             .map(|at| start + at);
         let userinfo_end = match in_authority {
-            None if password_before(end) => self.last_at_in_run(start, limit),
+            None if colon < end && after_port < end => self.last_at_in_run(start, limit),
+            Some(at) if !is_host_and_port(&bytes[at + 1..end]) => {
+                self.last_at_in_run(start, limit).max(Some(at))
+            }
             at => at,
         };
         (end, userinfo_end.map(|at| at + 1))
     }
 
-    /// Where the run of text from `from` ends: at the next ASCII space in
-    /// prose, and at the end of a value.
-    fn run_end(&mut self, from: usize) -> usize {
+    /// Where an authority from `start` that runs to `delimiter` at the
+    /// latest ends at a line break: at the first one that neither a password
+    /// started before it nor an `@` its next line reaches carries it across.
+    /// `colon` is the authority's first `:`, and `after_port` the first byte
+    /// after the digits that follow it.
+    fn line_end(
+        &mut self,
+        start: usize,
+        delimiter: usize,
+        colon: usize,
+        after_port: usize,
+    ) -> usize {
+        let bytes = self.bytes;
+        let mut from = start;
+        loop {
+            let line_break = self
+                .line_break
+                .find(bytes, from, |byte| matches!(byte, b'\n' | b'\r'));
+            if line_break >= delimiter {
+                return delimiter;
+            }
+            let password_started =
+                colon < line_break && (after_port < line_break || colon + 1 == line_break);
+            let next_line = bytes[line_break..]
+                .iter()
+                .position(|&byte| !matches!(byte, b'\n' | b'\r'))
+                .map_or(bytes.len(), |offset| line_break + offset);
+            if !password_started {
+                let stop = self.line_stop.find(bytes, next_line, |byte| {
+                    matches!(
+                        byte,
+                        b'@' | b':' | b' ' | b'/' | b'?' | b'#' | b'\n' | b'\r'
+                    )
+                });
+                if bytes.get(stop) != Some(&b'@') {
+                    return line_break;
+                }
+            }
+            from = next_line;
+        }
+    }
+
+    /// Where the run of text from `from` that a query or fragment takes
+    /// ends: at the next ASCII space in prose, or line break when lines
+    /// stand alone, and at the end of a value.
+    fn query_run_end(&mut self, from: usize) -> usize {
         match self.kind {
             UrlText::Prose => self.space.find(self.bytes, from, |byte| byte == b' '),
+            UrlText::Lines => self.space_or_line_break.find(self.bytes, from, |byte| {
+                matches!(byte, b' ' | b'\n' | b'\r')
+            }),
             UrlText::Value => self.bytes.len(),
         }
     }
 
-    /// The last `@` at or after `from` in its run of text, before `limit`.
+    /// The last `@` at or after `from` before `limit` and the next ASCII
+    /// space in prose, which a password can hold a line break before.
     fn last_at_in_run(&mut self, from: usize, limit: usize) -> Option<usize> {
-        let run_end = self.run_end(from).min(limit);
+        let run_end = match self.kind {
+            UrlText::Value => self.bytes.len(),
+            _ => self.space.find(self.bytes, from, |byte| byte == b' '),
+        }
+        .min(limit);
         if let Some((end, searched_from, at)) = self.last_at
             && end == run_end
             && searched_from <= from
@@ -1480,7 +1574,9 @@ impl<'a> UrlScanner<'a> {
             return;
         };
         match self.kind {
-            UrlText::Prose => push_query_spans(&mut self.spans, self.bytes, &pending),
+            UrlText::Prose | UrlText::Lines => {
+                push_query_spans(&mut self.spans, self.bytes, &pending);
+            }
             UrlText::Value => self.spans.push(pending.query_start..pending.run_end),
         }
     }
@@ -1489,6 +1585,27 @@ impl<'a> UrlScanner<'a> {
         self.finish_query();
         self.spans
     }
+}
+
+/// Whether `host`, what follows the last `@` of an authority, reads as a
+/// host and port: no `:` after its IPv6 brackets, if any, has anything but
+/// digits after it.
+fn is_host_and_port(host: &[u8]) -> bool {
+    let after_brackets = if host.first() == Some(&b'[') {
+        host.iter()
+            .position(|&byte| byte == b']')
+            .map_or(host.len(), |close| close + 1)
+    } else {
+        0
+    };
+    host[after_brackets..]
+        .iter()
+        .position(|&byte| byte == b':')
+        .is_none_or(|colon| {
+            host[after_brackets + colon + 1..]
+                .iter()
+                .all(u8::is_ascii_digit)
+        })
 }
 
 /// The quote just before `start`, if one is.
@@ -1524,9 +1641,12 @@ struct OpenBrackets {
 }
 
 impl OpenBrackets {
-    fn before(&mut self, bytes: &[u8], end: usize) -> [usize; 4] {
+    /// The brackets open before `end`, on its line alone when `by_line`.
+    fn before(&mut self, bytes: &[u8], end: usize, by_line: bool) -> [usize; 4] {
         for &byte in &bytes[self.counted_to.min(end)..end] {
-            if let Some((kind, opens)) = bracket(byte) {
+            if by_line && matches!(byte, b'\n' | b'\r') {
+                self.open = [0; 4];
+            } else if let Some((kind, opens)) = bracket(byte) {
                 if opens {
                     self.open[kind] += 1;
                 } else {
@@ -3695,6 +3815,13 @@ mod permanent_tls_failure_tests {
             "https://a:{index}\n",
             "x:/\\",
             "https:/",
+            "https://h{index},",
+            "https://u@h:x{index}/",
+            "https://t{index}\n@",
+            "https://u:{index}\n\n",
+            "x\n{index}://",
+            "https://u:a/,",
+            "https://u:a/{index}@c,https://u:a/,",
         ];
         for shape in shapes {
             let text = (0..20_000)
@@ -3708,6 +3835,262 @@ mod permanent_tls_failure_tests {
                 "{shape:?}: {:?}",
                 started.elapsed()
             );
+        }
+    }
+
+    #[test]
+    fn redact_urls_in_text_reads_a_url_glued_to_the_one_before_it() {
+        assert_redacted(
+            &[
+                (
+                    "mirrors https://h1.test,https://u2:p2-s3cret@h2.test/x failed",
+                    "mirrors https://h1.test,https://h2.test/x failed",
+                ),
+                (
+                    "see [https://docs.test](https://u2:p2-s3cret@h2.test/x) now",
+                    "see [https://docs.test](https://h2.test/x) now",
+                ),
+                (
+                    "registry=https://a.test;proxy=http://u2:p2-s3cret@proxy.corp:8080 refused",
+                    "registry=https://a.test;proxy=http://proxy.corp:8080 refused",
+                ),
+                (
+                    r#"["https://a.test","https://u2:p2-s3cret@h2.test"]"#,
+                    r#"["https://a.test","https://h2.test"]"#,
+                ),
+                (
+                    r#"<a href="https://a.test">https://u2:p2-s3cret@h2.test/x</a>"#,
+                    r#"<a href="https://a.test">https://h2.test/x</a>"#,
+                ),
+                (
+                    "http://[::1]\thttps://u:pw-s3cret@h.test/",
+                    "http://[::1]\thttps://h.test/",
+                ),
+                (
+                    "https://u1:p1@h1.test\nhttps://u2:p2-s3cret@h2.test/x",
+                    "https://h1.test\nhttps://h2.test/x",
+                ),
+                (
+                    "https://h.testhttps://u:pw-s3cret@h2.test/",
+                    "https://h.testhttps://h2.test/",
+                ),
+                (
+                    "mirrors https://h1.test,https://user:pw-s3cret@registry.corp/@scope/pkg failed",
+                    "mirrors https://h1.test,https://registry.corp/@scope/pkg failed",
+                ),
+                (
+                    "mirrors https://h1.test,https://u2:p2-s3cret@h2.test/x?sig=sig-s3cret failed",
+                    "mirrors https://h1.test,https://h2.test/x failed",
+                ),
+            ],
+            &["u1", "p1", "u2", "p2-s3cret", "pw-s3cret", "sig-s3cret"],
+        );
+        assert_redacted(
+            &[
+                (
+                    "see https://user:pass://word-s3cret@h.test/ now",
+                    "see https://h.test/ now",
+                ),
+                (
+                    "see https://user:pass\nword-s3cret://x@h.test/ now",
+                    "see https://h.test/ now",
+                ),
+                (
+                    "see https://user:ab/pa://ss-s3cret@h.test/ now",
+                    "see https://h.test/ now",
+                ),
+            ],
+            &["user", "pass", "word-s3cret", "ab", "ss-s3cret"],
+        );
+        assert_eq!(
+            redact_url_secrets("https://a.test,https://u2:p2-s3cret@h2.test/x"),
+            "https://a.test,https://h2.test/x"
+        );
+        assert_eq!(
+            redact_url_secrets("https://user:pass://word-s3cret@h.test/"),
+            "https://h.test/"
+        );
+        assert_eq!(
+            redact_url_secrets("https://a.test,https://user:pw@registry.corp/@scope/pkg"),
+            "https://a.test,https://registry.corp/@scope/pkg"
+        );
+    }
+
+    #[test]
+    fn redact_urls_in_text_takes_userinfo_past_an_email_username_to_the_hosts_at_sign() {
+        assert_redacted(
+            &[
+                (
+                    "see https://alice@corp.test:ab/pw-s3cret@npm.corp.example.test/ now",
+                    "see https://npm.corp.example.test/ now",
+                ),
+                (
+                    "proxy http://alice@corp.test:ab/pw-S1@proxy.corp:8080 refused",
+                    "proxy http://proxy.corp:8080 refused",
+                ),
+                (
+                    "login https://deploy:pa@ss:wo/rd-demo@proxy.test/npm failed",
+                    "login https://proxy.test/npm failed",
+                ),
+            ],
+            &[
+                "alice",
+                "corp.test",
+                "pw-s3cret",
+                "pw-S1",
+                "pa@ss",
+                "rd-demo",
+            ],
+        );
+        for (value, expected) in [
+            (
+                "https://alice@corp.test:ab/pw-s3cret@npm.corp.example.test/",
+                "https://npm.corp.example.test/",
+            ),
+            (
+                "http://alice@corp.test:ab/pw-S1@proxy.corp:8080",
+                "http://proxy.corp:8080",
+            ),
+            (
+                "https://deploy:pa@ss:wo/rd-demo@proxy.test/npm",
+                "https://proxy.test/npm",
+            ),
+        ] {
+            assert_eq!(redact_url_secrets(value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn redact_urls_in_text_keeps_the_host_after_userinfo_that_a_host_and_port_follow() {
+        for (text, expected) in [
+            (
+                "get https://user:pw@registry.corp/@scope/pkg now",
+                "get https://registry.corp/@scope/pkg now",
+            ),
+            (
+                "get http://user:pw@[::1]:8080/@scope/pkg now",
+                "get http://[::1]:8080/@scope/pkg now",
+            ),
+            (
+                "get https://user:pw@h.test:8080/@scope now",
+                "get https://h.test:8080/@scope now",
+            ),
+            (
+                "clone git+ssh://git@github.com:org/repo.git now",
+                "clone git+ssh://github.com:org/repo.git now",
+            ),
+        ] {
+            assert_eq!(redact_urls_in_text(text), expected, "{text}");
+        }
+        for (value, expected) in [
+            (
+                "https://user:pw@registry.corp/@scope/pkg",
+                "https://registry.corp/@scope/pkg",
+            ),
+            (
+                "http://user:pw@[::1]:8080/@scope/pkg",
+                "http://[::1]:8080/@scope/pkg",
+            ),
+            (
+                "git+ssh://git@github.com:org/repo.git",
+                "git+ssh://github.com:org/repo.git",
+            ),
+        ] {
+            assert_eq!(redact_url_secrets(value), expected, "{value}");
+        }
+        let value = "https://h.test:8080/@scope";
+        assert!(matches!(
+            redact_url_secrets(value),
+            std::borrow::Cow::Borrowed(kept) if kept == value
+        ));
+    }
+
+    #[test]
+    fn redact_urls_in_text_carries_userinfo_across_a_line_break_the_next_line_ends_with_an_at_sign()
+    {
+        assert_redacted(
+            &[
+                (
+                    "see https://deploy:\npw-s3cret@mirror.test/npm now",
+                    "see https://mirror.test/npm now",
+                ),
+                (
+                    "see https://deploy:\r\npw:s3cret@mirror.test/npm now",
+                    "see https://mirror.test/npm now",
+                ),
+                (
+                    "see https://user:12\n34-s3cret@h.test/x now",
+                    "see https://h.test/x now",
+                ),
+                (
+                    "see https://tok-s3cret\n@h.test/x now",
+                    "see https://h.test/x now",
+                ),
+                (
+                    "see https://tok-s3cret\r\n@h.test/x now",
+                    "see https://h.test/x now",
+                ),
+            ],
+            &["deploy", "pw-s3cret", "s3cret", "user", "12", "tok-s3cret"],
+        );
+        for text in [
+            "See https://status.example.com:8443\nContact:admin@corp.com",
+            "See https://status.example.com\nContact: admin@corp.com",
+            "See https://status.example.com\nDocs at https://docs.example.com/",
+        ] {
+            assert!(
+                matches!(redact_urls_in_text(text), std::borrow::Cow::Borrowed(kept) if kept == text),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_urls_in_text_reads_a_scheme_a_tab_or_line_break_splits() {
+        assert_redacted(
+            &[
+                (
+                    "see git+ssh\n2://alice:pw-s3cret@proxy.test/x?sig=sig-s3cret now",
+                    "see git+ssh\n2://proxy.test/x now",
+                ),
+                (
+                    "see git+ssh\r\n2://alice:pw-s3cret@proxy.test/x now",
+                    "see git+ssh\r\n2://proxy.test/x now",
+                ),
+                (
+                    "see svn\t1://alice:pw-s3cret@proxy.test/x now",
+                    "see svn\t1://proxy.test/x now",
+                ),
+            ],
+            &["alice", "pw-s3cret", "sig-s3cret"],
+        );
+        assert_eq!(
+            redact_url_secrets("git+ssh\n2://alice:pw-s3cret@proxy.test/x?sig=sig-s3cret"),
+            "git+ssh\n2://proxy.test/x"
+        );
+    }
+
+    #[test]
+    fn redact_urls_in_lines_cuts_userinfo_a_line_break_splits() {
+        for (text, expected) in [
+            (
+                "'https://deploy:pw-s3cret\n@registry.example.test/npm/'",
+                "'https://registry.example.test/npm/'",
+            ),
+            (
+                "fetch https://deploy:\npw-s3cret@registry.example.test/npm/\nUsage: lpm",
+                "fetch https://registry.example.test/npm/\nUsage: lpm",
+            ),
+            (
+                "error: 'https://h.test/x?t=tok-s3cret'\n(https://u:pw-s3cret@h.test/y)\n",
+                "error: 'https://h.test/x'\n(https://h.test/y)\n",
+            ),
+        ] {
+            let redacted = redact_urls_in_lines(text);
+            assert_eq!(redacted, expected, "{text:?}");
+            for secret in ["deploy", "pw-s3cret", "tok-s3cret"] {
+                assert!(!redacted.contains(secret), "leaked {secret}: {redacted:?}");
+            }
         }
     }
 
