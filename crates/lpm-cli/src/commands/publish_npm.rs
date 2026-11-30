@@ -1350,8 +1350,10 @@ fn handle_npm_response_body(
         };
     }
 
-    let error_msg = body.get("error").and_then(|e| e.as_str()).unwrap_or("");
-    let error_msg = crate::outbound_http::server_text(error_msg, secrets);
+    let raw_error = body.get("error").and_then(|e| e.as_str()).unwrap_or("");
+    let names_this_version = matches!(status.as_u16(), 403 | 409)
+        && refusal_says_version_is_published(&body, raw_error, version);
+    let error_msg = crate::outbound_http::server_text(raw_error, secrets);
     let version_exists = || format!("version {version} already exists on npm for {npm_name}");
     let (kind, message) = match status.as_u16() {
         401 => (
@@ -1367,16 +1369,17 @@ fn handle_npm_response_body(
             NpmRefusalKind::Refused,
             "npm requires a paid plan for private packages. Publish with `access: \"public\"` or upgrade your npm plan.".to_string(),
         ),
-        403 if error_msg.contains("version") || error_msg.contains("exists") => {
-            (NpmRefusalKind::VersionExists, version_exists())
-        }
+        403 | 409 if names_this_version => (NpmRefusalKind::VersionExists, version_exists()),
         403 => (
             NpmRefusalKind::Forbidden,
             format!(
                 "token may lack publish permission. Create a granular token at npmjs.com/settings/tokens.\n  npm says: {error_msg}"
             ),
         ),
-        409 => (NpmRefusalKind::VersionExists, version_exists()),
+        409 => (
+            NpmRefusalKind::Refused,
+            format!("publish failed (HTTP {status}): {error_msg}"),
+        ),
         429 => (
             NpmRefusalKind::RateLimited {
                 retry_after_secs: crate::outbound_http::retry_after_secs(headers),
@@ -1398,6 +1401,51 @@ fn handle_npm_response_body(
         refusal: Some(NpmPublishRefusal { kind, message }),
         duration,
     }
+}
+
+/// Whether npm's refusal says that `version` itself is already published:
+/// npm's `EPUBLISHCONFLICT` code, or its words for a duplicate together
+/// with the version. A refusal that says less, such as a provenance policy
+/// ("new versions of this package must be published with provenance") or a
+/// write conflict, isn't one, since an idempotent release skips a version
+/// that is.
+fn refusal_says_version_is_published(body: &serde_json::Value, error: &str, version: &str) -> bool {
+    const DUPLICATE_PHRASES: [&str; 4] = [
+        "previously published",
+        "cannot publish over",
+        "already exists",
+        "already published",
+    ];
+    if body
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|code| code.eq_ignore_ascii_case("EPUBLISHCONFLICT"))
+    {
+        return true;
+    }
+    let error = error.to_ascii_lowercase();
+    DUPLICATE_PHRASES
+        .iter()
+        .any(|phrase| error.contains(phrase))
+        && names_version(&error, &version.to_ascii_lowercase())
+}
+
+/// Whether `text` names `version` whole, not as part of another version
+/// such as `11.0.0` or `1.0.0-beta.1`. A sentence's closing `.` may follow.
+fn names_version(text: &str, version: &str) -> bool {
+    let continues_version =
+        |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+' | '_');
+    text.match_indices(version).any(|(start, _)| {
+        let before = text[..start].chars().next_back();
+        let mut after = text[start + version.len()..].chars();
+        let starts_whole = before.is_none_or(|ch| !continues_version(ch));
+        let ends_whole = match after.next() {
+            None => true,
+            Some('.') => after.next().is_none_or(|ch| !continues_version(ch)),
+            Some(ch) => !continues_version(ch),
+        };
+        starts_whole && ends_whole
+    })
 }
 
 async fn response_json_or_empty(
@@ -2355,11 +2403,11 @@ mod tests {
             (403, "You do not have permission", "forbidden"),
             (
                 403,
-                "You cannot publish over the previously published versions",
+                "You cannot publish over the previously published versions: 1.0.0.",
                 "version_exists",
             ),
             (404, "", "not_found"),
-            (409, "", "version_exists"),
+            (409, "", "publish"),
             (429, "", "rate_limited"),
             (400, "invalid package", "publish"),
             (402, "", "publish"),
@@ -2376,8 +2424,93 @@ mod tests {
             }
         ));
         assert_eq!(
-            refusal(409, "").to_string(),
+            refusal(
+                403,
+                "You cannot publish over the previously published versions: 1.0.0."
+            )
+            .to_string(),
             "version 1.0.0 already exists on npm for plain-pkg"
+        );
+    }
+
+    #[test]
+    fn npm_publish_refusal_is_version_exists_only_when_npm_says_this_version_is_a_duplicate() {
+        let refusal = |status: u16, body: serde_json::Value| {
+            handle_npm_response_body(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                &reqwest::header::HeaderMap::new(),
+                body,
+                &[],
+                "plain-pkg",
+                "1.0.0",
+                std::time::Instant::now(),
+            )
+            .refusal
+            .expect("a non-success status is a refusal")
+            .to_error()
+        };
+        let said = |error: &str| serde_json::json!({ "error": error });
+
+        let cases = [
+            (
+                403,
+                said("new versions of this package must be published with provenance"),
+                "forbidden",
+            ),
+            (
+                403,
+                said("Package already exists under another owner"),
+                "forbidden",
+            ),
+            (
+                403,
+                said("You cannot publish over the previously published versions: 11.0.0."),
+                "forbidden",
+            ),
+            (
+                403,
+                said("You cannot publish over the previously published versions: 1.0.0-beta.1."),
+                "forbidden",
+            ),
+            (
+                403,
+                said("Cannot publish over previously published version \"1.0.0\"."),
+                "version_exists",
+            ),
+            (
+                403,
+                said("VERSION 1.0.0 IS ALREADY PUBLISHED"),
+                "version_exists",
+            ),
+            (409, said("Document update conflict."), "publish"),
+            (409, said("this package is already present"), "publish"),
+            (409, said("version 1.0.0 already exists"), "version_exists"),
+            (
+                409,
+                serde_json::json!({ "code": "EPUBLISHCONFLICT", "error": "conflict" }),
+                "version_exists",
+            ),
+            (
+                400,
+                said("You cannot publish over the previously published versions: 1.0.0."),
+                "publish",
+            ),
+        ];
+        for (status, body, code) in cases {
+            let refused = refusal(status, body.clone());
+            assert_eq!(refused.error_code(), code, "{status} {body}: {refused}");
+        }
+
+        let conflict = refusal(409, said("Document update conflict.")).to_string();
+        assert!(conflict.contains("Document update conflict."), "{conflict}");
+        let policy = refusal(
+            403,
+            said("new versions of this package must be published with provenance"),
+        )
+        .to_string();
+        assert!(
+            policy.contains("must be published with provenance"),
+            "{policy}"
         );
     }
 

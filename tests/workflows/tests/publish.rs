@@ -5843,11 +5843,16 @@ async fn publish_npm_reports_each_refusal_under_the_code_its_status_means() {
         (403, "You do not have permission to publish", "forbidden"),
         (
             403,
-            "You cannot publish over the previously published versions: 1.0.0",
+            "new versions of this package must be published with provenance",
+            "forbidden",
+        ),
+        (
+            403,
+            "You cannot publish over the previously published versions: 1.0.0.",
             "version_exists",
         ),
         (404, "", "not_found"),
-        (409, "", "version_exists"),
+        (409, "Document update conflict.", "publish"),
         (429, "", "rate_limited"),
         (400, "invalid package", "publish"),
         (503, "unavailable", "registry"),
@@ -5882,6 +5887,14 @@ async fn publish_npm_reports_each_refusal_under_the_code_its_status_means() {
                     .as_str()
                     .is_some_and(|text| text.contains("retry after 30s")),
                 "{envelope:#}"
+            );
+        }
+        if matches!(status, 403 | 409) && code != "version_exists" {
+            assert!(
+                result["error"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(error)),
+                "npm's own text must stay in the message: {envelope:#}"
             );
         }
     }
