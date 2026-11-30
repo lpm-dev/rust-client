@@ -330,7 +330,8 @@ async fn pool_reports_do_not_downgrade_unrelated_rejections() {
 }
 
 #[tokio::test]
-async fn a_graph_past_the_pool_accounting_limit_is_unconfirmed_attribution_before_any_request() {
+async fn a_graph_past_the_pool_accounting_limit_is_refused_before_any_request_and_not_as_retryable()
+{
     use wiremock::MockServer;
 
     let server = MockServer::start().await;
@@ -345,7 +346,11 @@ async fn a_graph_past_the_pool_accounting_limit_is_unconfirmed_attribution_befor
         .await
         .unwrap_err();
 
-    assert_eq!(error.error_code(), "pool_attribution_unconfirmed");
+    assert_eq!(error.error_code(), "registry");
+    assert_eq!(
+        error.to_string(),
+        "registry error: The installed dependency graph exceeds the Pool accounting limit"
+    );
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
@@ -372,4 +377,10 @@ async fn an_anonymous_install_check_the_registry_fails_is_its_refusal_with_statu
 
     assert_eq!(error.http_status(), Some(500));
     assert!(error.to_string().contains("check failed"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("anonymous install access could not be verified"),
+        "the refusal names the check it failed: {error}"
+    );
 }

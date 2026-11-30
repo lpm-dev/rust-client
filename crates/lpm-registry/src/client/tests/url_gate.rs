@@ -13,6 +13,17 @@ fn validate_base_url_rejects_http_non_localhost() {
 }
 
 #[test]
+fn validate_base_url_reports_a_url_that_does_not_parse_as_invalid_not_insecure() {
+    let client = RegistryClient::new().with_base_url("https://exa mple.test");
+    let error = client.validate_base_url().unwrap_err();
+
+    assert_eq!(error.error_code(), "config");
+    let message = error.to_string();
+    assert!(message.contains("is not a valid URL"), "{message}");
+    assert!(!message.contains("insecure"), "{message}");
+}
+
+#[test]
 fn validate_base_url_allows_http_localhost() {
     let client = RegistryClient::new().with_base_url("http://localhost:3000");
     assert!(

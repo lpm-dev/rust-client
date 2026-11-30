@@ -26,7 +26,7 @@ impl WebAuthChallenge {
         let auth_url = validate_web_auth_url(auth_url, "authUrl")?;
         let done_url = validate_web_auth_url(done_url, "doneUrl")?;
         let registry_url = reqwest::Url::parse(registry_url)
-            .map_err(|_| LpmError::Config("registry returned invalid doneUrl".into()))?;
+            .map_err(|_| LpmError::Config("the registry URL is not a valid URL".into()))?;
         if !same_origin(&done_url, &registry_url) {
             return Err(LpmError::Registry(
                 "registry returned doneUrl outside the registry origin".into(),
@@ -770,6 +770,20 @@ mod tests {
         }
         assert!(message.contains("web login is unavailable"), "{message}");
         assert_eq!(error.http_status(), Some(400));
+    }
+
+    #[test]
+    fn a_registry_url_that_does_not_parse_is_reported_as_the_registry_url() {
+        let error = WebAuthChallenge::new(
+            "https://registry.example.test/auth",
+            "https://registry.example.test/done",
+            "https://exa mple.test",
+        )
+        .unwrap_err();
+
+        assert_eq!(error.error_code(), "config");
+        assert!(!error.to_string().contains("doneUrl"), "{error}");
+        assert!(error.to_string().contains("registry URL"), "{error}");
     }
 
     #[tokio::test]

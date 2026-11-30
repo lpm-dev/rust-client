@@ -209,13 +209,7 @@ pub async fn run(
     // Verify the token via whoami
     let client = verification_client(client, registry_url, &token);
 
-    let info = client.whoami().await.map_err(|error| {
-        let (error, unreported) = error.with_note("token verification failed");
-        if let Some(note) = unreported {
-            crate::output::warn(&note);
-        }
-        error
-    })?;
+    let info = client.whoami().await.map_err(token_verification_error)?;
 
     let username = info
         .profile_username
@@ -326,6 +320,20 @@ fn exchange_client(
         .timeout(timeout)
         .build()
         .map_err(|error| LpmError::Network(format!("exchange client build failed: {error}")))
+}
+
+/// The error a failed check of the token login was just issued becomes. A
+/// refusal of that token is the registry's failure, not a missing login, so
+/// it doesn't advise `lpm login` again; any other failure keeps its code.
+fn token_verification_error(error: LpmError) -> LpmError {
+    if error.is_lpm_credential_failure() {
+        return LpmError::Registry(format!("token verification failed: {error}"));
+    }
+    let (error, unreported) = error.with_note("token verification failed");
+    if let Some(note) = unreported {
+        crate::output::warn(&note);
+    }
+    error
 }
 
 fn verification_client(client: &RegistryClient, registry_url: &str, token: &str) -> RegistryClient {
@@ -1018,6 +1026,26 @@ mod tests {
         }
         assert!(message.contains("does not match verifier"), "{message}");
         assert_eq!(error.http_status(), Some(400));
+    }
+
+    #[test]
+    fn a_refusal_of_the_token_login_just_issued_does_not_advise_logging_in_again() {
+        for refusal in [LpmError::AuthRequired, LpmError::SessionExpired] {
+            let error = token_verification_error(refusal);
+
+            assert_eq!(error.error_code(), "registry", "{error}");
+            assert!(
+                error.to_string().contains("token verification failed"),
+                "{error}"
+            );
+        }
+
+        let network = token_verification_error(LpmError::Network("connection reset".into()));
+        assert_eq!(network.error_code(), "network");
+        assert_eq!(
+            network.to_string(),
+            "network error: connection reset; token verification failed"
+        );
     }
 
     #[test]

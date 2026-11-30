@@ -923,10 +923,10 @@ impl RegistryClient {
     /// (rather than `!is_https_url`) is what enforces that.
     pub fn validate_base_url(&self) -> Result<(), LpmError> {
         let Some(parsed) = self.base_url_parsed.as_ref() else {
-            return Err(LpmError::Config(format!(
-                "registry URL '{}' uses insecure transport. Use HTTPS, or pass --insecure to allow HTTP non-localhost.",
-                safe_url_for_diagnostic(&self.base_url)
-            )));
+            return Err(LpmError::Config(
+                "the registry URL is not a valid URL. Use an HTTPS URL such as https://lpm.dev."
+                    .into(),
+            ));
         };
         let is_https = parsed.scheme() == "https";
         let is_loopback_http = super::url_gate::is_loopback_http_url(parsed);

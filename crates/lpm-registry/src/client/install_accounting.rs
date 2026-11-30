@@ -78,9 +78,9 @@ impl RegistryClient {
                 .count()
                 > MAX_MANAGED_POOL_INSTALL_LPM_NODES
         {
-            return Err(LpmError::PoolAttributionUnconfirmed {
-                reason: "The installed dependency graph exceeds the Pool accounting limit".into(),
-            });
+            return Err(LpmError::Registry(
+                "The installed dependency graph exceeds the Pool accounting limit".into(),
+            ));
         }
         let url = format!("{}/api/registry/pool/install-report", self.base_url);
         let body = serde_json::json!({ "graph": graph });
@@ -170,12 +170,17 @@ impl RegistryClient {
             }
             if !response.status().is_success() {
                 let origin = self.registry_origin(response.url());
-                return Err(super::transport::answer_refusal(
+                let refusal = super::transport::answer_refusal(
                     &origin,
                     response,
                     &reqwest::header::HeaderMap::new(),
                 )
-                .await);
+                .await;
+                // A bare rate limit has no message to carry the note; its
+                // code already says to wait and retry.
+                let (refusal, _) =
+                    refusal.with_note("anonymous install access could not be verified");
+                return Err(refusal);
             }
             let response: InstallAccessResponse =
                 parse_capped_api_json(response, "anonymous install access check").await?;
