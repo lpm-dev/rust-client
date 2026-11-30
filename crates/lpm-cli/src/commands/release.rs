@@ -152,9 +152,9 @@ impl SelectedReleaseWorkspaceRoot {
         self.validate_named_path()?;
         let relative = path
             .strip_prefix(&self.path)
-            .map_err(|_| LpmError::Registry("release member is outside the workspace".into()))?;
+            .map_err(|_| LpmError::Release("release member is outside the workspace".into()))?;
         publish_common::open_cap_directory_path(&self.directory, relative)?.ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Release(format!(
                 "release member directory changed: {}",
                 path.display()
             ))
@@ -406,7 +406,7 @@ async fn plan_release_publish_under_workspace_lock(
                     .map_err(LpmError::Io)?,
             )
         {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Release(
                 "release member directory changed before lifecycle execution".into(),
             ));
         }
@@ -436,7 +436,7 @@ async fn plan_release_publish_under_workspace_lock(
             .map(|index| workspace.members[*index].path.clone())
             .collect();
         if current_paths != planned_paths {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Release(
                 "release workspace selection changed while running publish lifecycle scripts; retry the command"
                     .into(),
             ));
@@ -446,14 +446,14 @@ async fn plan_release_publish_under_workspace_lock(
     for idx in publish_order {
         let member = &workspace.members[idx];
         let relative = member.path.strip_prefix(&initial_root.path).map_err(|_| {
-            LpmError::Registry(format!(
+            LpmError::Release(format!(
                 "release workspace member is outside the selected root: {}",
                 member.path.display()
             ))
         })?;
         let directory = publish_common::open_cap_directory_path(&initial_root.directory, relative)?
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Release(format!(
                     "release workspace member changed during publish preflight: {}",
                     member.path.display()
                 ))
@@ -461,7 +461,7 @@ async fn plan_release_publish_under_workspace_lock(
         let source_identity =
             publish_common::DirectoryIdentity::from_directory(&directory).map_err(LpmError::Io)?;
         if source_identities.get(&member.path) != Some(&source_identity) {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Release(
                 "release member directory changed after lifecycle execution".into(),
             ));
         }
@@ -891,7 +891,7 @@ fn refresh_release_publish_workspace(
         .collect();
     for member in members {
         if !current_member_paths.contains(member.path.as_path()) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Release(format!(
                 "{} changed after release publish preflight; retry the command",
                 member.path.display()
             )));
@@ -908,14 +908,14 @@ fn current_release_publish_projection(
 ) -> Result<(lpm_workspace::Workspace, publish::PublishManifest), LpmError> {
     initial_root.validate_named_path()?;
     let relative = member.path.strip_prefix(&initial_root.path).map_err(|_| {
-        LpmError::Registry(format!(
+        LpmError::Release(format!(
             "release workspace member is outside the selected root: {}",
             member.path.display()
         ))
     })?;
     let directory = publish_common::open_cap_directory_path(&initial_root.directory, relative)?
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Release(format!(
                 "release workspace member changed during publish: {}",
                 member.path.display()
             ))
@@ -923,7 +923,7 @@ fn current_release_publish_projection(
     if publish_common::DirectoryIdentity::from_directory(&directory).map_err(LpmError::Io)?
         != member.source_identity
     {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Release(
             "release member directory changed after preflight".into(),
         ));
     }
@@ -1096,7 +1096,7 @@ async fn preflight_publish_members(
                 let all_exist = existing.len() == checked_targets[member_index];
                 if !all_exist && !existing.is_empty() {
                     let member = &members[member_index];
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Release(format!(
                         "{}@{} already exists on {}; release publish cannot partially skip targets. Re-run with a narrower publish target.",
                         member.intent.package_name(),
                         member.intent.package_version(),
@@ -1171,7 +1171,7 @@ fn validate_unique_publication_destinations(
                         "the same remote package {name} at different versions ({previous_version} and {version})"
                     )
                 };
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Release(format!(
                     "{} and {} resolve to {detail}",
                     previous_path.display(),
                     member.path.display()
@@ -1184,7 +1184,7 @@ fn validate_unique_publication_destinations(
 
 fn normalize_publication_endpoint(endpoint: &str) -> Result<String, LpmError> {
     let mut parsed = reqwest::Url::parse(endpoint).map_err(|error| {
-        LpmError::Registry(format!("invalid publish registry endpoint: {error}"))
+        LpmError::Release(format!("invalid publish registry endpoint: {error}"))
     })?;
     let normalized_path = canonicalize_url_path(parsed.path());
     let normalized_path = normalized_path.trim_end_matches('/');

@@ -101,5 +101,10 @@ fn confirmed(target: &ReleaseTarget, yes: bool, json_output: bool) -> Result<boo
     )))
     .initial_value(false)
     .interact()
-    .map_prompt_err(|error| LpmError::Registry(format!("confirmation prompt failed: {error}")))
+    .map_prompt_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("confirmation prompt failed: {error}"),
+        ))
+    })
 }

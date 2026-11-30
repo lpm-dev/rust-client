@@ -382,6 +382,31 @@ fn stage_publish_restricted_access_flag_with_provenance_flags_is_a_usage_error()
 }
 
 #[tokio::test]
+async fn stage_publish_lpm_json_restricted_access_with_provenance_is_a_publish_error() {
+    let project = stage_project();
+    project.write_file(
+        "lpm.json",
+        r#"{"publish":{"npm":{"name":"@scope/staged-pkg","access":"restricted"}}}"#,
+    );
+
+    let output = lpm(&project)
+        .args([
+            "--json",
+            "stage",
+            "publish",
+            "--dry-run",
+            "--provenance",
+            "--yes",
+        ])
+        .output()
+        .expect("failed to run lpm stage publish --provenance");
+
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{json}");
+    assert_eq!(json["error_code"], "publish", "{json}");
+}
+
+#[tokio::test]
 async fn stage_publish_provenance_restricted_access_fails_before_oidc_exchange() {
     let mock = MockRegistry::start().await;
     let project = stage_project();

@@ -189,7 +189,7 @@ pub(in crate::commands::deploy) fn scan_bound(
     Ok(reader.scanned(size))
 }
 
-/// Publish's file selection reports its refusals as `registry`, which under
+/// Publish's file selection reports its refusals as `publish`, which under
 /// `lpm deploy` are deploy refusals. A refusal of `provider`'s files names
 /// that workspace package, here and on a `package_json` refusal.
 fn refused_by_publish_rules(error: LpmError, provider: Option<&str>, src_dir: &Path) -> LpmError {
@@ -201,7 +201,7 @@ fn refused_by_publish_rules(error: LpmError, provider: Option<&str>, src_dir: &P
         None => message,
     };
     match error {
-        LpmError::Registry(message) => LpmError::Deploy(naming_provider(message)),
+        LpmError::Publish(message) => LpmError::Deploy(naming_provider(message)),
         LpmError::PackageJson(message) if provider.is_some() => {
             LpmError::PackageJson(naming_provider(message))
         }

@@ -118,7 +118,7 @@ fn published_lpm_json(
         .is_some_and(|source| source.requires_resolution());
     let mut root: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(content))
-            .map_err(|_| LpmError::Registry("env.invalid_definition".into()))?;
+            .map_err(|_| LpmError::Internal("env.invalid_definition".into()))?;
     let carries_local_keys = AUTHOR_LOCAL_LPM_JSON_KEYS
         .iter()
         .any(|key| root.contains_key(*key));
@@ -130,16 +130,16 @@ fn published_lpm_json(
     }
     if resolves_schema && let Some(schema) = config.env_schema.as_ref() {
         let effective = lpm_env_source::schema_json(schema)
-            .map_err(|error| LpmError::Registry(error.to_string()))?;
+            .map_err(|error| LpmError::Publish(error.to_string()))?;
         root.insert(
             "envSchema".into(),
             serde_json::from_slice(&effective)
-                .map_err(|_| LpmError::Registry("env.invalid_definition".into()))?,
+                .map_err(|_| LpmError::Internal("env.invalid_definition".into()))?,
         );
     }
     lpm_env_source::bounded_json(&root, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES as usize)
         .map(Some)
-        .map_err(|error| LpmError::Registry(error.to_string()))
+        .map_err(|error| LpmError::Publish(error.to_string()))
 }
 
 /// A bundled dependency's root `lpm.json` as a publish ships it: without
@@ -166,7 +166,7 @@ pub(crate) fn bundled_lpm_json(content: &[u8]) -> Result<Option<Vec<u8>>, LpmErr
     }
     lpm_env_source::bounded_json(&root, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES as usize)
         .map(Some)
-        .map_err(|error| LpmError::Registry(error.to_string()))
+        .map_err(|error| LpmError::Publish(error.to_string()))
 }
 
 /// The `lpm.json` a publish of the package in `package_dir` ships, or `None`
@@ -185,7 +185,7 @@ pub(crate) fn shipped_lpm_json(
         return Ok(None);
     };
     let config = lpm_json::parse_lpm_json_with_root(Arc::clone(package_dir), &content)
-        .map_err(LpmError::Registry)?;
+        .map_err(LpmError::Publish)?;
     Ok(Some(
         published_lpm_json(&config, &content)?.unwrap_or_else(|| content.into_bytes()),
     ))
@@ -206,12 +206,12 @@ pub(crate) fn prepare_publish_project(
         artifact_root,
     )?;
     if !validation.security_issues.is_empty() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Skills(
             "skills contain blocked security patterns".into(),
         ));
     }
     if !validation.errors.is_empty() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "skills validation failed: {}",
             validation.errors.join("; ")
         )));
@@ -286,7 +286,7 @@ pub(crate) fn read_publish_manifest_from_source(
             ));
         }
         Err(_) => {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Publish(
                 "package.json changed or became unsafe while preparing the publish tarball".into(),
             ));
         }
@@ -295,7 +295,7 @@ pub(crate) fn read_publish_manifest_from_source(
     if !package_json_metadata.is_file()
         || publish_common::metadata_is_link_or_reparse(&package_json_metadata)
     {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Publish(
             "package.json changed or became unsafe while preparing the publish tarball".into(),
         ));
     }
@@ -333,7 +333,7 @@ pub(crate) fn read_publish_manifest_from_source(
             ));
         };
         if private {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Publish(
                 "package.json is marked as private; remove \"private\": true before publishing"
                     .into(),
             ));
@@ -350,7 +350,7 @@ pub(crate) fn read_publish_manifest_from_source(
         .as_deref()
         .map(|content| {
             lpm_json::parse_lpm_json_with_root(Arc::clone(&package_json_parent), content)
-                .map_err(LpmError::Registry)
+                .map_err(LpmError::Publish)
         })
         .transpose()?;
     let env_schema_snapshot = lpm_config
@@ -388,7 +388,7 @@ pub(crate) fn select_publish_projection(
     let source_root = source_manifest
         .package_json_path
         .parent()
-        .ok_or_else(|| LpmError::Registry("publish package root changed".into()))?;
+        .ok_or_else(|| LpmError::Internal("publish package root changed".into()))?;
     let projection_path = source_root.join(relative);
     let projection_directory = publish_common::open_cap_directory_path(
         &source_manifest.package_json_parent,
@@ -628,7 +628,7 @@ fn prepare_publish_project_from_manifest_with_hook(
     if let Some(snapshot) = &env_schema_snapshot {
         snapshot
             .verify_dependencies()
-            .map_err(|error| LpmError::Registry(error.to_string()))?;
+            .map_err(|error| LpmError::Publish(error.to_string()))?;
     }
     let lpm_config = lpm_config_content
         .as_deref()
@@ -656,7 +656,7 @@ fn prepare_publish_project_from_manifest_with_hook(
     if let Some(snapshot) = &env_schema_snapshot {
         snapshot
             .verify_dependencies()
-            .map_err(|error| LpmError::Registry(error.to_string()))?;
+            .map_err(|error| LpmError::Publish(error.to_string()))?;
     }
     let tarball_data = std::sync::Arc::new(prepared_tarball.data);
     let tarball_hashes = std::sync::Arc::new(prepared_tarball.hashes);
@@ -710,7 +710,7 @@ fn validate_named_project_root(
 }
 
 fn publish_project_changed_error(package_json_path: &Path) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Publish(format!(
         "{} changed while preparing the publish tarball; retry the command",
         package_json_path.display()
     ))
@@ -734,7 +734,7 @@ pub(crate) fn validate_lpm_registry_tarball_size(tarball_size: usize) -> Result<
 pub(crate) fn validate_lpm_registry_file_count(files: usize) -> Result<(), LpmError> {
     let max = publish_common::MAX_LPM_REGISTRY_ARCHIVE_FILES;
     if files > max {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Publish(format!(
             "tarball has too many files for the LPM registry: {files} (max {max}); publish fewer files with the package.json `files` field or .npmignore"
         )));
     }
@@ -758,7 +758,7 @@ pub(crate) fn validate_lpm_registry_body_size(
         } else {
             String::new()
         };
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Publish(format!(
             "publish request too large for the LPM registry: {} (max {}{kept}), the package's metadata with its file list and README; publish fewer files or a shorter README",
             lpm_common::format_bytes_past(body_size),
             lpm_common::format_bytes(max)
@@ -770,7 +770,7 @@ pub(crate) fn validate_lpm_registry_body_size(
 fn tarball_within(tarball_size: usize, max: u64, target: &str) -> Result<(), LpmError> {
     let size = tarball_size as u64;
     if size > max {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Publish(format!(
             "tarball too large{target}: {} (max {})",
             lpm_common::format_bytes_past(size),
             lpm_common::format_bytes(max)
@@ -791,7 +791,7 @@ pub(crate) fn read_optional_publish_text(
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Publish(format!(
                 "{} changed or became unsafe while preparing the publish tarball",
                 display_path.display()
             )));
@@ -799,7 +799,7 @@ pub(crate) fn read_optional_publish_text(
     };
     let metadata = file.metadata().map_err(LpmError::Io)?;
     if !metadata.is_file() || publish_common::metadata_is_link_or_reparse(&metadata) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Publish(format!(
             "{} changed or became unsafe while preparing the publish tarball",
             display_path.display()
         )));
@@ -821,7 +821,7 @@ fn ensure_optional_publish_document_unchanged(
     scratch: &mut Vec<u8>,
 ) -> Result<(), LpmError> {
     let changed = || {
-        LpmError::Registry(format!(
+        LpmError::Publish(format!(
             "{} changed while preparing the publish tarball; retry the command",
             display_path.display()
         ))
@@ -881,7 +881,7 @@ fn read_optional_lpm_config_from_source_root(
 
 fn parse_validated_lpm_config_metadata(content: &str) -> Result<serde_json::Value, LpmError> {
     serde_json::from_str(content).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "failed to reparse validated lpm.config.json while preparing publish metadata: {error}"
         ))
     })
@@ -962,33 +962,33 @@ fn dump_swift_manifest_from_publish_artifact_with_command(
     };
     lpm_extractor::visit_tar_archive(decoder, archive_limits, |mut entry| {
         if !entry.header().entry_type().is_file() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Internal(
                 "Swift publish artifact contains a non-file entry".into(),
             ));
         }
         let path = entry.path();
         let mut components = path.components();
         let Some(std::path::Component::Normal(prefix)) = components.next() else {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Internal(
                 "Swift publish artifact contains an invalid path".into(),
             ));
         };
         if prefix != std::ffi::OsStr::new("package") {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Internal(
                 "Swift publish artifact contains an invalid root".into(),
             ));
         }
         let mut relative = std::path::PathBuf::new();
         for component in components {
             let std::path::Component::Normal(name) = component else {
-                return Err(LpmError::Registry(
+                return Err(LpmError::Internal(
                     "Swift publish artifact contains an unsafe path".into(),
                 ));
             };
             relative.push(name);
         }
         if relative.as_os_str().is_empty() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Internal(
                 "Swift publish artifact contains an empty path".into(),
             ));
         }
@@ -1216,7 +1216,7 @@ fn dump_swift_manifest_from_publish_artifact_with_command(
 }
 
 fn swift_inspection_error(error: impl std::fmt::Display) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Swift(format!(
         "Swift manifest inspection failed: {error}. Fix Package.swift or install a compatible Swift toolchain before publishing."
     ))
 }

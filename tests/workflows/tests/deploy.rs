@@ -342,6 +342,44 @@ fn deploy_refusing_a_non_empty_output_reports_the_deploy_code() {
     );
 }
 
+#[tokio::test]
+async fn deploy_reports_a_member_file_selection_refusal_as_a_deploy_error() {
+    use support::lpm_with_registry;
+    use support::mock_registry::MockRegistry;
+    let project =
+        TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","main":"index.js"}"#,
+    );
+    project.write_file("packages/app/index.js", "module.exports = 1;\n");
+    project.write_file("packages/app/.npmignore", "dist/{a\n");
+    let registry = MockRegistry::start().await;
+    let out = external_output_dir();
+
+    let output = lpm_with_registry(&project, &registry.url())
+        .args([
+            "--json",
+            "deploy",
+            out.path().to_str().unwrap(),
+            "--filter",
+            "app",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "deploy", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid publish ignore rule"),
+        "{envelope}"
+    );
+}
+
 #[test]
 fn deploy_filter_matching_zero_members_reports_not_found() {
     let project = TempProject::from_fixture("workspace-monorepo");

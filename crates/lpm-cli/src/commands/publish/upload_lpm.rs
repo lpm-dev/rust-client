@@ -7,6 +7,9 @@ use lpm_registry::RegistryClient;
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use std::io::Write as _;
 
+/// The command an lpm.dev publish's second-factor errors name.
+const PUBLISH_COMMAND: &str = "lpm publish";
+
 /// Why lpm.dev's second factor couldn't be settled.
 pub(super) enum OtpFailure {
     /// The account couldn't be read, as while the Registry is unavailable,
@@ -71,7 +74,7 @@ impl LpmSecondFactor {
                         }
                     })
                     .interact()
-                    .map_prompt_err(|e| LpmError::Registry(e.to_string()))
+                    .map_prompt_err(LpmError::Io)
                     .map(Some)
             }
         }
@@ -90,9 +93,9 @@ pub(super) async fn lpm_second_factor(
     whoami_cache: Option<&tokio::sync::OnceCell<lpm_registry::WhoamiResponse>>,
 ) -> Result<LpmSecondFactor, OtpFailure> {
     if provided_otp.is_some_and(|code| !is_valid_otp(code)) {
-        return Err(OtpFailure::Final(LpmError::Registry(
-            "--otp must be exactly six ASCII digits".into(),
-        )));
+        return Err(OtpFailure::Final(LpmError::OtpInvalid {
+            command: PUBLISH_COMMAND,
+        }));
     }
     let second_factors =
         |account: &lpm_registry::WhoamiResponse| (account.mfa_enabled, account.passkey_enabled);
@@ -132,11 +135,14 @@ pub(super) async fn lpm_second_factor(
     }
     if passkey {
         if json_output {
-            return Err(OtpFailure::Final(LpmError::Registry(if authenticator {
-                "2FA required in JSON mode — pass --otp <code>, approve in the browser without --json, or use trusted publishing".into()
-            } else {
-                "2FA required in JSON mode — this account approves publishes in the browser with its passkey; run without --json or use trusted publishing".into()
-            })));
+            return Err(OtpFailure::Final(LpmError::BrowserApprovalUnavailable {
+                action: PUBLISH_COMMAND.into(),
+                help: if authenticator {
+                    "Pass `--otp <CODE>`, approve in the browser by running without `--json`, or use trusted publishing."
+                } else {
+                    "This account approves publishes in the browser with its passkey; run without `--json`, or use trusted publishing."
+                },
+            }));
         }
         return Ok(LpmSecondFactor::Browser);
     }
@@ -144,9 +150,10 @@ pub(super) async fn lpm_second_factor(
         return Ok(LpmSecondFactor::None);
     }
     if json_output {
-        return Err(OtpFailure::Final(LpmError::Registry(
-            "2FA required in JSON mode — pass --otp <code> or use trusted publishing".into(),
-        )));
+        return Err(OtpFailure::Final(LpmError::OtpRequired {
+            command: PUBLISH_COMMAND,
+            help: "Pass a fresh 6-digit authenticator code with `--otp <CODE>`, or use trusted publishing.",
+        }));
     }
     Ok(LpmSecondFactor::Ask)
 }
@@ -187,7 +194,7 @@ pub(super) async fn publish_to_lpm(
         .and_then(|dist| dist.get("integrity"))
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| {
-            LpmError::Registry("prepared publish metadata is missing dist.integrity".into())
+            LpmError::Internal("prepared publish metadata is missing dist.integrity".into())
         })?;
 
     // The tarball goes to storage first and the publish names its upload,
@@ -217,7 +224,7 @@ pub(super) async fn publish_to_lpm(
             inline = body.inline_body(tarball_data)?;
             let max = publish_common::MAX_LPM_REGISTRY_BODY_BYTES;
             if inline.len() > max {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Publish(format!(
                     "{} doesn't take tarball uploads, and a publish request carrying the tarball would be {} (max {})",
                     install_ui::safe_url_origin(registry_url),
                     lpm_common::format_bytes_past(inline.len()),
@@ -318,7 +325,7 @@ impl LpmPublishBody<'_> {
         );
         let swift_metadata = self.swift_manifest.map(extract_swift_metadata);
         let version_object = self.version_data.as_object().ok_or_else(|| {
-            LpmError::Registry("prepared publish version metadata must be a JSON object".into())
+            LpmError::Internal("prepared publish version metadata must be a JSON object".into())
         })?;
         let pack_metadata =
             LpmPackMetadata::new(self.tarball_files, self.package_json_size_override);
@@ -581,7 +588,7 @@ fn write_lpm_json_member<T: serde::Serialize + ?Sized>(
 }
 
 fn publish_serialization_error(error: serde_json::Error) -> LpmError {
-    LpmError::Registry(format!("failed to serialize publish payload: {error}"))
+    LpmError::Internal(format!("failed to serialize publish payload: {error}"))
 }
 
 fn lpm_publish_transport_is_allowed(registry_url: &str) -> bool {
@@ -617,7 +624,7 @@ fn is_valid_otp(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        LpmPackMetadata, LpmPublishBody, LpmSecondFactor, LpmVersionPayload, OtpFailure,
+        LpmError, LpmPackMetadata, LpmPublishBody, LpmSecondFactor, LpmVersionPayload, OtpFailure,
         RegistryClient, is_valid_otp, lpm_publish_transport_is_allowed, lpm_second_factor,
         publish_to_lpm,
     };
@@ -824,9 +831,39 @@ mod tests {
 
         let factor = lpm_second_factor(&RegistryClient::new(), None, true, Some(&whoami)).await;
 
+        let Err(OtpFailure::Final(error)) = factor else {
+            panic!("a passkey account's publish needs a browser approval --json can't wait for");
+        };
+        assert_eq!(error.error_code(), "browser_approval_required");
+        assert!(matches!(
+            error,
+            LpmError::BrowserApprovalUnavailable { help, .. }
+                if help.contains("approves publishes in the browser") && !help.contains("--otp")
+        ));
+    }
+
+    #[tokio::test]
+    async fn lpm_second_factor_offers_a_code_to_json_output_for_an_account_with_both_factors() {
+        let whoami = whoami_with(true, true);
+
+        let factor = lpm_second_factor(&RegistryClient::new(), None, true, Some(&whoami)).await;
+
         assert!(matches!(
             factor,
-            Err(OtpFailure::Final(error)) if error.to_string().contains("approves publishes in the browser")
+            Err(OtpFailure::Final(LpmError::BrowserApprovalUnavailable { help, .. }))
+                if help.contains("--otp <CODE>")
+        ));
+    }
+
+    #[tokio::test]
+    async fn lpm_second_factor_reports_a_malformed_code_as_an_invalid_one_time_password() {
+        let factor = lpm_second_factor(&RegistryClient::new(), Some("12345"), true, None).await;
+
+        assert!(matches!(
+            factor,
+            Err(OtpFailure::Final(LpmError::OtpInvalid {
+                command: "lpm publish"
+            }))
         ));
     }
 
@@ -925,7 +962,8 @@ mod tests {
 
         assert!(matches!(
             factor,
-            Err(OtpFailure::Final(error)) if error.to_string().contains("2FA required in JSON mode")
+            Err(OtpFailure::Final(LpmError::OtpRequired { command: "lpm publish", help }))
+                if help.contains("--otp <CODE>") && !help.contains("interactive terminal")
         ));
     }
 
