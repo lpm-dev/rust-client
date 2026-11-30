@@ -240,9 +240,9 @@ pub async fn run(
                 if !install_registry.seed_metadata_for_command(&prep.name, &route, metadata) {
                     ordered_results[index] = Some(UpgradeResult::Failed {
                         package: prep.name.clone(),
-                        failure: UpdateFailure::message(
-                            "failed to retain validated global-update metadata",
-                        ),
+                        failure: UpdateFailure::from_error(&LpmError::Internal(
+                            "failed to retain validated global-update metadata".into(),
+                        )),
                     });
                     continue;
                 }
@@ -739,6 +739,8 @@ enum UpgradeResult {
 #[derive(Debug, Clone)]
 struct UpdateFailure {
     reason: String,
+    /// The JSON `error_code` of the error behind the failure.
+    error_code: &'static str,
     firewall_block: Option<Box<lpm_common::NpmFirewallBlockedErrorContext>>,
     /// The nested install already listed the blocked versions.
     details_shown: bool,
@@ -755,16 +757,6 @@ impl UpdateFailure {
 
     fn planning(error: &LpmError) -> Self {
         Self::with_reason(update_failure_reason(error), error)
-    }
-
-    fn message(reason: &str) -> Self {
-        Self {
-            reason: reason.to_string(),
-            firewall_block: None,
-            details_shown: false,
-            firewall_bypassed: crate::commands::install::FirewallBypassRecord::default(),
-            firewall_bypassed_shown: false,
-        }
     }
 
     /// Keeps what bypass rules let through before the update failed, and
@@ -832,6 +824,7 @@ impl UpdateFailure {
         };
         Self {
             reason,
+            error_code: error.error_code(),
             firewall_block,
             details_shown: false,
             firewall_bypassed: crate::commands::install::FirewallBypassRecord::default(),
@@ -844,6 +837,7 @@ impl UpdateFailure {
             "package": package,
             "action": action,
             "reason": self.reason,
+            "error_code": self.error_code,
         });
         if let Some(blocked) = &self.firewall_block {
             let envelope =
@@ -1527,6 +1521,22 @@ mod tests {
 
         assert!(!blocked.prints_while_planning());
         assert!(missing.prints_while_planning());
+    }
+
+    #[test]
+    fn each_failed_update_row_carries_the_code_of_its_error() {
+        let missing = UpdateFailure::planning(&LpmError::NotFound(
+            "'ghost' is not globally installed".into(),
+        ));
+        let refused = UpdateFailure::from_error(&LpmError::Global(
+            "'tool' was modified by another process".into(),
+        ));
+
+        assert_eq!(
+            missing.to_json("ghost", "plan_error")["error_code"],
+            "not_found"
+        );
+        assert_eq!(refused.to_json("tool", "failed")["error_code"], "global");
     }
 
     #[test]

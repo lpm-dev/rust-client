@@ -626,7 +626,7 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
         return Err(LpmError::ConfirmationRequired {
             command: "lpm approve-scripts",
             change: "approve blocked scripts".into(),
-            help: super::APPROVE_WITHOUT_ASKING_HELP,
+            help: super::approve_without_asking_help(false, dry_run),
         });
     }
 

@@ -3602,6 +3602,17 @@ async fn run_global_grouped_interactive_path_is_reachable() {
     );
 }
 
+#[test]
+fn the_no_terminal_help_keeps_the_scope_and_the_preview() {
+    let global_preview = super::approve_without_asking_help(true, true);
+    assert!(global_preview.contains("lpm approve-scripts --global --list"));
+    assert!(global_preview.contains("--global <pkg> --dry-run"));
+
+    let project = super::approve_without_asking_help(false, false);
+    assert!(!project.contains("--global") && !project.contains("--dry-run"));
+    assert!(project.contains("only when none needs individual review"));
+}
+
 /// --group auto-enable threshold constant is at the expected value.
 /// Pin it so a future refactor doesn't accidentally change the
 /// threshold without the plan doc being updated.

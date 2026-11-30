@@ -188,10 +188,12 @@ pub(super) fn exit_with_lpm_error(error: &lpm_common::LpmError, json_output: boo
     // matching `ExportGuard::drop`'s `"incomplete"` outcome.
     super::install_timeline::finish("incomplete");
     super::dispatch::keep_state_ignored_at_exit();
+    let usage_hint = matches!(error, lpm_common::LpmError::Usage { .. })
+        .then(|| usage_hint(&args_for_cli_parse(std::env::args_os())));
     if json_output && !matches!(error, lpm_common::LpmError::ExitCode(_)) {
-        print_json_error(error, &firewall_bypassed);
+        print_json_error(error, &firewall_bypassed, usage_hint.as_deref());
     } else if !json_output && !matches!(error, lpm_common::LpmError::ExitCode(_)) {
-        render_slim_error(error);
+        render_slim_error(error, usage_hint.as_deref());
     }
 
     std::process::exit(exit_status(error))
@@ -212,6 +214,12 @@ fn exit_status(error: &lpm_common::LpmError) -> i32 {
 /// The status clap exits with for an argument error, which runtime usage
 /// errors share so a script can't tell which stage caught the mistake.
 const USAGE_EXIT_STATUS: i32 = 2;
+
+/// The `hint` a usage error carries, as the parser's own usage errors do:
+/// the subcommand's help when the arguments name one.
+fn usage_hint(args: &[std::ffi::OsString]) -> String {
+    clap_help_hint_from_argv(args).unwrap_or_else(|| "Run `lpm --help` for usage.".to_owned())
+}
 
 pub(crate) fn print_json_clap_error(error: &clap::Error, help_hint: Option<&str>) {
     let mut object = serde_json::Map::with_capacity(9);
@@ -276,14 +284,29 @@ fn classified(error: &lpm_common::LpmError) -> Option<lpm_common::LpmError> {
 fn print_json_error(
     error: &lpm_common::LpmError,
     firewall_bypassed: &crate::commands::install::FirewallBypassRecord,
+    usage_hint: Option<&str>,
 ) {
+    let json = json_error_envelope(error, firewall_bypassed, usage_hint);
+    println!("{}", serde_json::to_string_pretty(&json).unwrap());
+}
+
+/// The JSON a failed command prints: the shared envelope, plus what the
+/// exit path knows that the error alone doesn't.
+fn json_error_envelope(
+    error: &lpm_common::LpmError,
+    firewall_bypassed: &crate::commands::install::FirewallBypassRecord,
+    usage_hint: Option<&str>,
+) -> serde_json::Value {
     let mut json = json_error_value(error);
     // A command can fail after an install let a blocked version through, as
     // when `lpm migrate` verification fails, and the version stays installed.
     if let Some(security) = firewall_bypassed.security_json() {
         json["security"] = security;
     }
-    println!("{}", serde_json::to_string_pretty(&json).unwrap());
+    if let Some(hint) = usage_hint {
+        json["hint"] = serde_json::json!(hint);
+    }
+    json
 }
 
 /// The shared JSON error envelope for `error`, as the CLI prints it.
@@ -681,14 +704,27 @@ fn render_slim_clap_error(error: &clap::Error, help_hint: Option<&str>) {
     }
 }
 
-fn render_slim_error(error: &lpm_common::LpmError) {
-    for line in slim_error_lines(error) {
+fn render_slim_error(error: &lpm_common::LpmError, usage_hint: Option<&str>) {
+    for line in terminal_error_lines(error, usage_hint) {
         match line {
             SlimErrorLine::Failed(message) => install_ui::failed_line(message),
             SlimErrorLine::Detail(message) => install_ui::detail_line(message),
             SlimErrorLine::Cancelled(message) => install_ui::skipped_line(message),
         }
     }
+}
+
+/// The rows a failed command prints in a terminal, ending with the usage
+/// hint when it has one.
+fn terminal_error_lines(
+    error: &lpm_common::LpmError,
+    usage_hint: Option<&str>,
+) -> Vec<SlimErrorLine> {
+    let mut lines = slim_error_lines(error);
+    if let Some(hint) = usage_hint {
+        push_detail(&mut lines, "hint", install_ui::dim(hint));
+    }
+    lines
 }
 
 fn slim_clap_error_lines(error: &clap::Error, help_hint: Option<&str>) -> Vec<SlimErrorLine> {
@@ -2344,6 +2380,27 @@ mod tests {
                 "Invalid command line",
                 "  reason `--watch` cannot be combined with `--json`"
             ]
+        );
+
+        let args: Vec<std::ffi::OsString> = ["lpm", "--json", "fmt", "--watch"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let hint = usage_hint(&args);
+        assert_eq!(hint, "Run `lpm fmt --help` for command usage.");
+        let envelope = json_error_envelope(
+            &error,
+            &crate::commands::install::FirewallBypassRecord::default(),
+            Some(&hint),
+        );
+        assert_eq!(envelope["hint"], "Run `lpm fmt --help` for command usage.");
+        let rows: Vec<_> = terminal_error_lines(&error, Some(&hint))
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert_eq!(
+            rows.last().unwrap(),
+            "  hint Run `lpm fmt --help` for command usage."
         );
     }
 

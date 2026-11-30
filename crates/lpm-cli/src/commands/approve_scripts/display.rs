@@ -94,9 +94,14 @@ pub(super) fn print_version_diff_card_for_blocked(
     }
 }
 
+/// Whether a review can run here: it reads answers from stdin, prints cards
+/// on stdout, and draws its prompts on stderr, so all three must be a
+/// terminal.
 pub(super) fn is_tty() -> bool {
     use std::io::IsTerminal;
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal()
 }
 
 pub(super) fn emit_yes_warning_banner(count: usize, json_output: bool) {

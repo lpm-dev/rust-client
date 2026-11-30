@@ -51,7 +51,7 @@ use lpm_global::{InstallReadyMarker, write_marker};
 use lpm_registry::RegistryClient;
 use prepare::prepare_locked;
 use resolve::pre_resolve;
-use rollback::rollback_after_install_failure;
+use rollback::{abandon_after_collision_prompt, rollback_after_install_failure};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -159,7 +159,14 @@ pub async fn run(
         // 30 seconds to pick alias names while another process landed
         // a conflicting install sees a ResidualCollision error with the
         // new state, prompting them to re-run.
-        let resolution = maybe_prompt_for_collisions(&root, &prep, resolution, json_output)?;
+        let resolution = match maybe_prompt_for_collisions(&root, &prep, resolution, json_output)
+        {
+            Ok(resolution) => resolution,
+            Err(outcome) => {
+                abandon_after_collision_prompt(&root, &prep, &outcome)?;
+                return Err(outcome);
+            }
+        };
 
         // ─── Step 3b: validate + commit under .tx.lock ──────────────────
         //

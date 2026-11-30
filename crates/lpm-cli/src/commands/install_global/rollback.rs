@@ -1,7 +1,32 @@
 use super::prepare::PrepResult;
 use lpm_common::Timestamp;
-use lpm_common::{LpmError, LpmRoot, sanitize_for_terminal, with_exclusive_lock};
+use lpm_common::{
+    INSTALL_READY_MARKER, LpmError, LpmRoot, sanitize_for_terminal, with_exclusive_lock,
+};
 use lpm_global::{WalRecord, WalWriter, read_for, remove_shim, write_for};
+
+/// Abandons an install whose collision prompt ended without a choice: a
+/// "no" or a cancel. The ready marker goes first, because recovery
+/// finishes a pending install whose marker survives, and a rollback that
+/// stops partway must not leave an install the user declined for it to
+/// finish.
+pub(super) fn abandon_after_collision_prompt(
+    root: &LpmRoot,
+    prep: &PrepResult,
+    outcome: &LpmError,
+) -> Result<(), LpmError> {
+    let marker = lpm_common::as_extended_path(&prep.install_root.join(INSTALL_READY_MARKER));
+    match std::fs::remove_file(&marker) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(LpmError::Io(error)),
+    }
+    rollback_after_install_failure(
+        root,
+        prep,
+        &format!("the collision prompt ended without a choice: {outcome}"),
+    )
+}
 
 pub(super) fn rollback_after_install_failure(
     root: &LpmRoot,
@@ -140,6 +165,65 @@ mod tests {
             .iter()
             .any(|r| matches!(r, lpm_global::WalRecord::Abort { tx_id, .. } if tx_id == "tx1"));
         assert!(has_abort, "Abort record must be appended");
+    }
+
+    #[test]
+    fn a_declined_collision_prompt_leaves_nothing_for_recovery_to_finish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = lpm_common::LpmRoot::from_dir(tmp.path());
+        let install_root = root.install_root_for("pkg", "1.0.0");
+        std::fs::create_dir_all(&install_root).unwrap();
+        lpm_global::write_marker(
+            &install_root,
+            &lpm_global::InstallReadyMarker::new(vec!["pkg".into()]),
+        )
+        .unwrap();
+
+        let mut manifest = lpm_global::GlobalManifest::default();
+        manifest.pending.insert(
+            "pkg".into(),
+            lpm_global::PendingEntry {
+                saved_spec: "^1".into(),
+                resolved: "1.0.0".into(),
+                integrity: "sha512-x".into(),
+                source: lpm_global::PackageSource::LpmDev,
+                started_at: lpm_common::Timestamp::now(),
+                root: "installs/pkg@1.0.0".into(),
+                commands: vec![],
+                replaces_version: None,
+            },
+        );
+        lpm_global::write_for(&root, &manifest).unwrap();
+        let prep = PrepResult {
+            tx_id: "tx-declined".into(),
+            name: "pkg".into(),
+            version: lpm_semver::Version::parse("1.0.0").unwrap(),
+            saved_spec: "^1".into(),
+            integrity: "sha512-x".into(),
+            source: lpm_global::PackageSource::LpmDev,
+            install_root: install_root.clone(),
+            install_root_relative: "installs/pkg@1.0.0".into(),
+        };
+
+        abandon_after_collision_prompt(
+            &root,
+            &prep,
+            &LpmError::ConfirmationDeclined("install cancelled".into()),
+        )
+        .unwrap();
+
+        assert!(!install_root.exists(), "the ready install must be gone");
+        assert!(
+            !lpm_global::read_for(&root)
+                .unwrap()
+                .pending
+                .contains_key("pkg")
+        );
+        let scan = lpm_global::WalReader::at(root.global_wal()).scan().unwrap();
+        assert!(scan.records.iter().any(|record| matches!(
+            record,
+            lpm_global::WalRecord::Abort { tx_id, .. } if tx_id == "tx-declined"
+        )));
     }
 
     #[test]

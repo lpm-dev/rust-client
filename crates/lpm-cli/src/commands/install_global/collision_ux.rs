@@ -306,16 +306,29 @@ fn prompt_collisions(
     ));
     eprintln!();
 
-    // Collect one choice per collision, then fold. Separating the
-    // I/O loop from the fold lets `fold_choices_into_resolution` be
-    // unit-tested without a PTY.
-    let mut choices: Vec<(CommandCollision, CollisionChoice)> =
-        Vec::with_capacity(collisions.len());
-    for c in collisions {
-        let choice = prompt_one_collision(installing_pkg, c).map_err(prompt_err)?;
-        choices.push((c.clone(), choice));
-    }
+    let choices = collect_choices(collisions, |collision| {
+        prompt_one_collision(installing_pkg, collision).map_err(prompt_err)
+    })?;
     fold_choices_into_resolution(&choices)
+}
+
+/// Asks about each collision in order and stops at the first Cancel, which
+/// aborts the whole install, so nothing is asked after it. The prompt is a
+/// parameter so the order can be tested without a terminal.
+fn collect_choices(
+    collisions: &[CommandCollision],
+    mut ask: impl FnMut(&CommandCollision) -> Result<CollisionChoice, LpmError>,
+) -> Result<Vec<(CommandCollision, CollisionChoice)>, LpmError> {
+    let mut choices = Vec::with_capacity(collisions.len());
+    for collision in collisions {
+        let choice = ask(collision)?;
+        let cancelled = matches!(choice, CollisionChoice::Cancel);
+        choices.push((collision.clone(), choice));
+        if cancelled {
+            break;
+        }
+    }
+    Ok(choices)
 }
 
 /// Pure fold: one `(CommandCollision, CollisionChoice)` pair per
@@ -419,6 +432,37 @@ fn prompt_one_collision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_one_collision_asks_about_no_later_collision() {
+        let collisions: Vec<CommandCollision> = ["serve", "build", "test"]
+            .into_iter()
+            .map(|command| CommandCollision {
+                command: command.into(),
+                current_owner: "other".into(),
+                via_alias: false,
+            })
+            .collect();
+        let mut asked = Vec::new();
+
+        let choices = collect_choices(&collisions, |collision| {
+            asked.push(collision.command.clone());
+            Ok(if collision.command == "build" {
+                CollisionChoice::Cancel
+            } else {
+                CollisionChoice::Replace
+            })
+        })
+        .unwrap();
+
+        assert_eq!(asked, ["serve", "build"]);
+        assert_eq!(
+            fold_choices_into_resolution(&choices)
+                .unwrap_err()
+                .error_code(),
+            "confirmation_declined"
+        );
+    }
 
     #[test]
     fn format_collisions_renders_alias_path_distinctly() {

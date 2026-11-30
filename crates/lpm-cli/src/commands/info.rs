@@ -26,11 +26,9 @@ pub async fn run(
     };
     let selected_version = match version_key.as_deref() {
         Some(key) => {
-            let selected = metadata.version(key).ok_or_else(|| {
-                LpmError::NotFound(format!(
-                    "version {key} not found for {package}. Run `lpm info {package}` to see its published versions."
-                ))
-            })?;
+            let selected = metadata
+                .version(key)
+                .ok_or_else(|| unlisted_version(package, key, version.is_none()))?;
             if selected.version != key {
                 return Err(LpmError::Registry(format!(
                     "inconsistent version metadata for {package}@{key}: entry declares {}",
@@ -221,9 +219,36 @@ fn short_integrity(integrity: &str) -> String {
     short
 }
 
+/// The error for a version the metadata doesn't list. Asked for by name,
+/// it's missing, and listing the published versions helps; reached through
+/// the `latest` tag, the registry contradicts itself, and running bare
+/// `lpm info` again would only fail the same way.
+fn unlisted_version(package: &str, version: &str, from_latest_tag: bool) -> LpmError {
+    if from_latest_tag {
+        LpmError::Registry(format!(
+            "the registry's `latest` tag for {package} names {version}, which its metadata doesn't list"
+        ))
+    } else {
+        LpmError::NotFound(format!(
+            "version {version} not found for {package}. Run `lpm info {package}` to see its published versions."
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dangling_latest_tag_does_not_send_you_back_to_the_same_command() {
+        let dangling = unlisted_version("tool", "9.9.9", true);
+        assert_eq!(dangling.error_code(), "registry");
+        assert!(!dangling.to_string().contains("Run `lpm info tool`"));
+
+        let missing = unlisted_version("tool", "9.9.9", false);
+        assert_eq!(missing.error_code(), "not_found");
+        assert!(missing.to_string().contains("Run `lpm info tool`"));
+    }
 
     #[test]
     fn cache_diagnostics_expose_conditional_revalidation() {

@@ -1127,11 +1127,12 @@ mod tests {
 
     /// Asserts that analyzing each of `shapes` takes less than five times
     /// the work of analyzing the baseline beside it, a source of about the
-    /// same size whose work grows linearly. Each side counts its cheapest of
-    /// up to three alternating runs, so one run slowed by the machine can't
-    /// fail it, while a walk that repeats per call costs every run twenty
-    /// times or more. Shapes are weighed one by one: a cheap one summed
-    /// with a quadratic one would hide it.
+    /// same size whose work grows linearly. Each side runs once unmeasured,
+    /// so a cold first run can't inflate the baseline, then counts its
+    /// cheapest of up to three alternating runs, so one run slowed by the
+    /// machine can't fail it, while a walk that repeats per call costs
+    /// every run twenty times or more. Shapes are weighed one by one: a
+    /// cheap one summed with a quadratic one would hide it.
     fn assert_linear(shapes: &[String], baselines: &[String]) {
         assert_eq!(shapes.len(), baselines.len());
         // Parsing recurses once per level, and a debug build parses the
@@ -1142,6 +1143,8 @@ mod tests {
                 .stack_size(256 * 1024 * 1024)
                 .spawn_scoped(scope, || {
                     for (shape, baseline) in shapes.iter().zip(baselines) {
+                        work_to_analyze(baseline);
+                        work_to_analyze(shape);
                         let mut shape_work = u64::MAX;
                         let mut baseline_work = u64::MAX;
                         for _ in 0..3 {
