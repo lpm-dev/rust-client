@@ -291,14 +291,18 @@ fn release_apply_transaction_operation(
     ))
 }
 
-pub(crate) async fn publish(
-    client: &RegistryClient,
-    project_dir: &Path,
-    selection: &ReleaseSelection,
-    options: &ReleasePublishOptions,
-    json_output: bool,
-) -> Result<(), LpmError> {
-    publish::check_target_flags(
+/// Refuses target flags that contradict each other, as plain `lpm publish`
+/// refuses them while it parses its arguments. A release checks them once
+/// a package needs publishing, after an interrupted `release apply` is
+/// recovered, so a retry whose versions are all published still skips them.
+fn check_release_publish_flags(options: &ReleasePublishOptions) -> Result<(), LpmError> {
+    if options.lpm && options.provenance_file.is_some() {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "--provenance-file can't be used with --lpm: a provenance file is only supported for npm-compatible publish targets".into(),
+        });
+    }
+    publish::check_target_flag_conflicts(
         options.npm,
         options.lpm,
         options.github,
@@ -306,7 +310,16 @@ pub(crate) async fn publish(
         options.publish_registry.as_deref(),
         options.min_score,
         false,
-    )?;
+    )
+}
+
+pub(crate) async fn publish(
+    client: &RegistryClient,
+    project_dir: &Path,
+    selection: &ReleaseSelection,
+    options: &ReleasePublishOptions,
+    json_output: bool,
+) -> Result<(), LpmError> {
     let project_source = publish::PublishSource::open(project_dir)?;
     let project_dir = project_source.project_dir().to_path_buf();
     let initial_root = SelectedReleaseWorkspaceRoot::from_open_project(
@@ -376,6 +389,7 @@ async fn plan_release_publish_under_workspace_lock(
             &allowed_manifests,
         )?;
     }
+    publish::check_publish_registry_flag(options.publish_registry.as_deref())?;
     let mut workspace = initial_root.discover(project_dir)?;
     let (graph, selected) = resolve_workspace_selection_for(&workspace, selection)?;
     release_plan::validate_workspace_internal_ranges(&workspace)?;
@@ -508,6 +522,9 @@ async fn publish_intent_members(
     )
     .await?;
     let already_published = preflight_publish_members(client, &members, &publish_clients).await?;
+    if already_published.iter().any(|published| !published) {
+        check_release_publish_flags(options)?;
+    }
     let mut workspace = refresh_release_publish_workspace(&initial_root, &members)?;
     let mut declined = Vec::new();
 

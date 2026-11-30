@@ -133,7 +133,7 @@ pub(crate) enum ReleaseCommands {
         #[arg(
             long = "provenance-file",
             value_name = "PATH",
-            conflicts_with_all = ["no_provenance", "lpm"]
+            conflicts_with = "no_provenance"
         )]
         provenance_file: Option<PathBuf>,
     },

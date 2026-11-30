@@ -122,12 +122,42 @@ pub(crate) fn check_target_flags(
     min_score: Option<u32>,
     wait_for_publication: bool,
 ) -> Result<(), LpmError> {
-    if let Some(url) = cli_registry {
-        check_custom_publish_registry_url(url).map_err(|reason| LpmError::Usage {
+    check_publish_registry_flag(cli_registry)?;
+    check_target_flag_conflicts(
+        cli_npm,
+        cli_lpm,
+        cli_github,
+        cli_gitlab,
+        cli_registry,
+        min_score,
+        wait_for_publication,
+    )
+}
+
+/// Refuses a `--publish-registry` that can't be a publish registry.
+pub(crate) fn check_publish_registry_flag(cli_registry: Option<&str>) -> Result<(), LpmError> {
+    let Some(url) = cli_registry else {
+        return Ok(());
+    };
+    check_custom_publish_registry_url(url)
+        .map(drop)
+        .map_err(|reason| LpmError::Usage {
             kind: lpm_common::UsageKind::ValueValidation,
             message: format!("--publish-registry: {reason}"),
-        })?;
-    }
+        })
+}
+
+/// Refuses `--min-score` or `--wait`, which only the LPM registry runs, with
+/// target flags that leave it out.
+pub(crate) fn check_target_flag_conflicts(
+    cli_npm: bool,
+    cli_lpm: bool,
+    cli_github: bool,
+    cli_gitlab: bool,
+    cli_registry: Option<&str>,
+    min_score: Option<u32>,
+    wait_for_publication: bool,
+) -> Result<(), LpmError> {
     let target_flags = cli_npm || cli_lpm || cli_github || cli_gitlab || cli_registry.is_some();
     if !target_flags || cli_lpm {
         return Ok(());
