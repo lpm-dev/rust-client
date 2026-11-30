@@ -113,15 +113,11 @@ impl SavePrefix {
         }
     }
 
-    /// Parse a configured save-prefix. Accepts `^`, `~`, and `""` only.
-    /// Rejects `*` — wildcards are an explicit-per-package opt-in, not a
-    /// default save policy.
-    pub fn parse(s: &str) -> Result<Self, LpmError> {
-        Self::parse_value(s).map_err(LpmError::Config)
-    }
-
-    /// Parse a save-prefix as [`SavePrefix::parse`] does; the error is the
-    /// message to show. The `--save-prefix` flag's parser.
+    /// Parse a save-prefix. Accepts `^`, `~`, and `""` only. Rejects `*` —
+    /// wildcards are an explicit-per-package opt-in, not a default save
+    /// policy. The error is the bare message, for the caller to place: the
+    /// `--save-prefix` flag's parser, or a config file's error naming the
+    /// file.
     pub fn parse_value(s: &str) -> Result<Self, String> {
         match s {
             "^" => Ok(SavePrefix::Caret),
@@ -1021,36 +1017,35 @@ mod tests {
         );
     }
 
-    // ─── SavePrefix::parse ──────────────────────────────────────
+    // ─── SavePrefix::parse_value ────────────────────────────────
 
     #[test]
     fn save_prefix_parse_caret() {
-        assert_eq!(SavePrefix::parse("^").unwrap(), SavePrefix::Caret);
+        assert_eq!(SavePrefix::parse_value("^").unwrap(), SavePrefix::Caret);
     }
 
     #[test]
     fn save_prefix_parse_tilde() {
-        assert_eq!(SavePrefix::parse("~").unwrap(), SavePrefix::Tilde);
+        assert_eq!(SavePrefix::parse_value("~").unwrap(), SavePrefix::Tilde);
     }
 
     #[test]
     fn save_prefix_parse_empty() {
-        assert_eq!(SavePrefix::parse("").unwrap(), SavePrefix::Empty);
+        assert_eq!(SavePrefix::parse_value("").unwrap(), SavePrefix::Empty);
     }
 
     #[test]
-    fn save_prefix_parse_rejects_wildcard() {
-        let err = SavePrefix::parse("*").unwrap_err();
-        let msg = err.to_string();
+    fn save_prefix_parse_rejects_wildcard_with_a_bare_message() {
+        let msg = SavePrefix::parse_value("*").unwrap_err();
         assert!(
-            msg.contains("not allowed") || msg.contains("'*'"),
-            "expected wildcard rejection message, got: {msg}"
+            msg.starts_with("save-prefix '*' is not allowed"),
+            "expected a bare wildcard rejection message, got: {msg}"
         );
     }
 
     #[test]
     fn save_prefix_parse_rejects_other_garbage() {
-        assert!(SavePrefix::parse(">=").is_err());
-        assert!(SavePrefix::parse("foo").is_err());
+        assert!(SavePrefix::parse_value(">=").is_err());
+        assert!(SavePrefix::parse_value("foo").is_err());
     }
 }

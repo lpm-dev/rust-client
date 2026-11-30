@@ -8,7 +8,7 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
                 "`{key}` requires a TOML array; edit ~/.lpm/config.toml instead"
             )));
         }
-        "save-prefix" => crate::save_spec::SavePrefix::parse(value).is_ok(),
+        "save-prefix" => crate::save_spec::SavePrefix::parse_value(value).is_ok(),
         "save-exact" => {
             crate::save_config::coerce_bool(&toml::Value::String(value.to_string())).is_some()
         }
