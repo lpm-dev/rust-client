@@ -722,98 +722,97 @@ async fn fulcio_get_certificate(
 
     let response_text = read_response_body_capped(response, "Fulcio").await?;
 
-    tracing::debug!("Fulcio response content-type: {content_type}");
-    tracing::debug!(
-        response_len = response_text.len(),
-        "Fulcio response received"
-    );
-
     // Parse response — v2 returns JSON with PEM certs inside, v1 returns raw PEM.
     // Check content-type ONLY (not body text) to choose the parser, because v2 JSON
     // contains PEM strings that would falsely match "BEGIN CERTIFICATE".
-    let (cert_pem, cert_chain_der) =
-        if content_type.contains("pem") && !content_type.contains("json") {
-            let certs_pem = split_pem_chain(&response_text)
-                .map_err(|error| fulcio_chain_refused(&error, oidc_token))?;
-            if certs_pem.is_empty() {
-                return Err(LpmError::ProvenanceSigning(
-                    "Fulcio returned empty certificate chain".into(),
-                ));
-            }
-            let first_pem = certs_pem[0].clone();
-            let ders = certs_pem
-                .iter()
-                .map(|pem| pem_to_der(pem))
-                .collect::<Result<Vec<Vec<u8>>, _>>()
-                .map_err(|error| fulcio_chain_refused(&error, oidc_token))?;
-            (first_pem, ders)
-        } else {
-            // JSON response — parse certificate chain.
-            //
-            // Sigstore-bundle hygiene: ONLY accept the
-            // `signedCertificateEmbeddedSct` response variant. The legacy
-            // `signedCertificateDetachedSct` variant (Fulcio v1) returns
-            // the cert chain plus a separate `signedCertificateTimestamp`
-            // field — but the Sigstore Bundle v0.3 spec has no
-            // first-class detached-SCT field, so any bundle built from
-            // such a response would be signed-but-unverifiable at
-            // install time (the install-side verifier requires embedded
-            // SCTs per spec). Reject loudly instead of building an
-            // unverifiable bundle.
-            let result: serde_json::Value = serde_json::from_str(&response_text).map_err(|e| {
-                LpmError::ProvenanceSigning(format!("Fulcio response parse error: {e}"))
-            })?;
+    let pem_chain = content_type.contains("pem") && !content_type.contains("json");
+    tracing::debug!(
+        format = if pem_chain { "PEM chain" } else { "JSON" },
+        response_len = response_text.len(),
+        "Fulcio certificate response received"
+    );
+    let (cert_pem, cert_chain_der) = if pem_chain {
+        let certs_pem = split_pem_chain(&response_text)
+            .map_err(|error| fulcio_chain_refused(&error, oidc_token))?;
+        if certs_pem.is_empty() {
+            return Err(LpmError::ProvenanceSigning(
+                "Fulcio returned empty certificate chain".into(),
+            ));
+        }
+        let first_pem = certs_pem[0].clone();
+        let ders = certs_pem
+            .iter()
+            .map(|pem| pem_to_der(pem))
+            .collect::<Result<Vec<Vec<u8>>, _>>()
+            .map_err(|error| fulcio_chain_refused(&error, oidc_token))?;
+        (first_pem, ders)
+    } else {
+        // JSON response — parse certificate chain.
+        //
+        // Sigstore-bundle hygiene: ONLY accept the
+        // `signedCertificateEmbeddedSct` response variant. The legacy
+        // `signedCertificateDetachedSct` variant (Fulcio v1) returns
+        // the cert chain plus a separate `signedCertificateTimestamp`
+        // field — but the Sigstore Bundle v0.3 spec has no
+        // first-class detached-SCT field, so any bundle built from
+        // such a response would be signed-but-unverifiable at
+        // install time (the install-side verifier requires embedded
+        // SCTs per spec). Reject loudly instead of building an
+        // unverifiable bundle.
+        let result: serde_json::Value = serde_json::from_str(&response_text).map_err(|e| {
+            LpmError::ProvenanceSigning(format!("Fulcio response parse error: {e}"))
+        })?;
 
-            if result.get("signedCertificateDetachedSct").is_some() {
-                tracing::error!(
-                    target: "lpm_cli::sigstore",
-                    "Fulcio returned `signedCertificateDetachedSct` — Sigstore Bundle v0.3 \
-                     has no first-class detached-SCT field, so a bundle built from this \
-                     response would be unverifiable at install time"
-                );
-                return Err(LpmError::ProvenanceSigning(
-                    "Fulcio returned the legacy `signedCertificateDetachedSct` response variant; \
+        if result.get("signedCertificateDetachedSct").is_some() {
+            tracing::error!(
+                target: "lpm_cli::sigstore",
+                "Fulcio returned `signedCertificateDetachedSct` — Sigstore Bundle v0.3 \
+                 has no first-class detached-SCT field, so a bundle built from this \
+                 response would be unverifiable at install time"
+            );
+            return Err(LpmError::ProvenanceSigning(
+                "Fulcio returned the legacy `signedCertificateDetachedSct` response variant; \
                      a Sigstore Bundle built from it would be unverifiable at install time \
                      (no embedded SCT). Update Fulcio to the v2 API that returns \
                      `signedCertificateEmbeddedSct`."
-                        .into(),
-                ));
-            }
+                    .into(),
+            ));
+        }
 
-            let chain = result
-                .get("signedCertificateEmbeddedSct")
-                .and_then(|v| v.get("chain"))
-                .and_then(|v| v.get("certificates"))
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| {
-                    LpmError::ProvenanceSigning(format!(
-                        "Fulcio response missing certificate chain: {}",
-                        crate::outbound_http::server_text(&response_text, &[oidc_token])
-                    ))
-                })?;
+        let chain = result
+            .get("signedCertificateEmbeddedSct")
+            .and_then(|v| v.get("chain"))
+            .and_then(|v| v.get("certificates"))
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                LpmError::ProvenanceSigning(format!(
+                    "Fulcio response missing certificate chain: {}",
+                    crate::outbound_http::server_text(&response_text, &[oidc_token])
+                ))
+            })?;
 
-            let mut cert_pem = String::new();
-            let mut cert_chain_der = Vec::new();
+        let mut cert_pem = String::new();
+        let mut cert_chain_der = Vec::new();
 
-            for cert_val in chain {
-                if let Some(cert_str) = cert_val.as_str() {
-                    if cert_pem.is_empty() {
-                        cert_pem = cert_str.to_string();
-                    }
-                    let der = pem_to_der(cert_str)
-                        .map_err(|error| fulcio_chain_refused(&error, oidc_token))?;
-                    cert_chain_der.push(der);
+        for cert_val in chain {
+            if let Some(cert_str) = cert_val.as_str() {
+                if cert_pem.is_empty() {
+                    cert_pem = cert_str.to_string();
                 }
+                let der = pem_to_der(cert_str)
+                    .map_err(|error| fulcio_chain_refused(&error, oidc_token))?;
+                cert_chain_der.push(der);
             }
+        }
 
-            if cert_pem.is_empty() {
-                return Err(LpmError::ProvenanceSigning(
-                    "Fulcio returned empty certificate chain".into(),
-                ));
-            }
+        if cert_pem.is_empty() {
+            return Err(LpmError::ProvenanceSigning(
+                "Fulcio returned empty certificate chain".into(),
+            ));
+        }
 
-            (cert_pem, cert_chain_der)
-        };
+        (cert_pem, cert_chain_der)
+    };
 
     Ok((cert_pem, cert_chain_der))
 }
@@ -1149,9 +1148,9 @@ fn extract_jwt_subject_with_issuers(
         .and_then(|v| v.as_str())
         .ok_or_else(|| LpmError::Oidc("JWT missing 'iss' claim".into()))?;
     if !allowed_issuers.contains(&iss) {
-        return Err(LpmError::Oidc(format!(
-            "JWT issuer '{iss}' is not in the allowlist",
-        )));
+        return Err(LpmError::Oidc(
+            "the JWT's issuer is not in the allowlist of CI identity providers".into(),
+        ));
     }
 
     payload
@@ -2546,6 +2545,52 @@ mod tests {
             format!("{err}").contains("not in the allowlist"),
             "expected allowlist-rejection error, got: {err}",
         );
+    }
+
+    #[test]
+    fn jwt_subject_refuses_an_unknown_issuer_without_repeating_the_claim() {
+        let jwt = make_jwt(
+            r#"{"sub":"ci@example.com","iss":"https://issuer.example.test/?token=npm_IssuerClaimSecret"}"#,
+        );
+
+        let err = extract_jwt_subject(&jwt).expect_err("expected error");
+
+        let message = err.to_string();
+        assert!(!message.contains("npm_IssuerClaimSecret"), "{message}");
+        assert!(!message.contains("issuer.example.test"), "{message}");
+        assert!(message.contains("issuer"), "{message}");
+        assert_eq!(err.error_code(), "oidc", "{err}");
+    }
+
+    #[test]
+    fn fulcio_logs_the_certificate_format_it_reads_without_the_raw_content_type() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = runtime.block_on(MockServer::start());
+        runtime.block_on(
+            Mock::given(method("POST"))
+                .and(match_path("/api/v2/signingCert"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    PEM_CERT_LEAF.as_bytes().to_vec(),
+                    "application/pem-certificate-chain; note=npm_ContentTypeSecret",
+                ))
+                .mount(&server),
+        );
+
+        let (chain, logs) = crate::test_tracing::captured_logs(|| {
+            runtime.block_on(fulcio_get_certificate(
+                &server.uri(),
+                "tok",
+                "key-pem",
+                "proof",
+            ))
+        });
+
+        chain.expect("a PEM chain is read");
+        assert!(!logs.contains("npm_ContentTypeSecret"), "{logs}");
+        assert!(logs.contains("format=\"PEM chain\""), "{logs}");
     }
 
     /// M1: the canonical GitHub Actions issuer passes the allowlist
