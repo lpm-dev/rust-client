@@ -77,7 +77,7 @@ impl SigstoreEndpoints {
         #[cfg(not(feature = "internal-test-sigstore-mock"))]
         {
             if fulcio.is_some() || rekor.is_some() {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Config(format!(
                     "{INTERNAL_TEST_SIGSTORE_FULCIO_URL_ENV} and \
                      {INTERNAL_TEST_SIGSTORE_REKOR_URL_ENV} are reserved for hermetic workflow \
                      tests; this lpm-rs binary was built without the \
@@ -101,7 +101,7 @@ impl SigstoreEndpoints {
                         rekor,
                     )?,
                 })),
-                _ => Err(LpmError::Registry(format!(
+                _ => Err(LpmError::Config(format!(
                     "{INTERNAL_TEST_SIGSTORE_FULCIO_URL_ENV} and \
                      {INTERNAL_TEST_SIGSTORE_REKOR_URL_ENV} must be set together"
                 ))),
@@ -117,30 +117,30 @@ fn validate_internal_test_sigstore_endpoint(
 ) -> Result<String, LpmError> {
     let raw = raw_value
         .into_string()
-        .map_err(|_| LpmError::Registry(format!("{env_name} must be valid UTF-8 when set")))?;
+        .map_err(|_| LpmError::Config(format!("{env_name} must be valid UTF-8 when set")))?;
     let url = reqwest::Url::parse(&raw)
-        .map_err(|e| LpmError::Registry(format!("{env_name} is not a valid URL: {e}")))?;
+        .map_err(|e| LpmError::Config(format!("{env_name} is not a valid URL: {e}")))?;
     if url.scheme() != "http" {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{env_name} must use http:// loopback for internal Sigstore tests"
         )));
     }
     if url.username() != "" || url.password().is_some() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{env_name} must not include credentials"
         )));
     }
     if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{env_name} must be an origin URL without path, query, or fragment"
         )));
     }
     let host = url
         .host_str()
-        .ok_or_else(|| LpmError::Registry(format!("{env_name} must include a loopback host")))?;
+        .ok_or_else(|| LpmError::Config(format!("{env_name} must include a loopback host")))?;
     let loopback = parse_numeric_ip_host(host).is_some_and(|addr| addr.is_loopback());
     if !loopback {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{env_name} must point at a numeric loopback IP address such as 127.0.0.1 or ::1"
         )));
     }
@@ -187,7 +187,7 @@ fn sigstore_http_client(endpoint_url: &str) -> Result<reqwest::Client, LpmError>
     };
     builder
         .build()
-        .map_err(|e| LpmError::Registry(format!("failed to build Sigstore HTTP client: {e}")))
+        .map_err(|e| LpmError::Network(format!("failed to build Sigstore HTTP client: {e}")))
 }
 
 /// M2: embedded SPKI pin for the canonical Fulcio TLS leaf. When
@@ -226,7 +226,7 @@ async fn read_response_body_capped(
     if let Some(declared) = response.content_length()
         && declared as usize > SIGSTORE_RESPONSE_CAP_BYTES
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "{label} response declared body length {declared} exceeds cap {SIGSTORE_RESPONSE_CAP_BYTES}"
         )));
     }
@@ -234,18 +234,23 @@ async fn read_response_body_capped(
     let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk
-            .map_err(|e| LpmError::Registry(format!("{label} response body read error: {e}")))?;
+        let chunk = chunk.map_err(|e| {
+            LpmError::Network(format!(
+                "{label} response body read error: {}",
+                lpm_http::display_error(&e)
+            ))
+        })?;
         if buf.len().saturating_add(chunk.len()) > SIGSTORE_RESPONSE_CAP_BYTES {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::ProvenanceSigning(format!(
                 "{label} response streamed body exceeded cap {SIGSTORE_RESPONSE_CAP_BYTES}"
             )));
         }
         buf.extend_from_slice(&chunk);
     }
 
-    String::from_utf8(buf)
-        .map_err(|e| LpmError::Registry(format!("{label} response was not valid UTF-8: {e}")))
+    String::from_utf8(buf).map_err(|e| {
+        LpmError::ProvenanceSigning(format!("{label} response was not valid UTF-8: {e}"))
+    })
 }
 
 /// A complete Sigstore bundle ready to attach to a publish payload.
@@ -583,7 +588,7 @@ pub async fn sign_and_record_with_endpoints(
     // Encode public key as PEM (SPKI format) for Fulcio v2
     let public_key_pem = verifying_key
         .to_public_key_pem(p256::pkcs8::LineEnding::LF)
-        .map_err(|e| LpmError::Registry(format!("failed to encode public key: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("failed to encode public key: {e}")))?;
 
     // Step 2: Extract subject from OIDC JWT and sign it as proof-of-possession
     // Fulcio verifies that we control the private key by checking this signature
@@ -623,7 +628,7 @@ pub async fn sign_and_record_with_endpoints(
     // accepts, on a version that can't be published again.
     let leaf_der = cert_chain_der
         .first()
-        .ok_or_else(|| LpmError::Registry("Fulcio returned no certificate".into()))?;
+        .ok_or_else(|| LpmError::Internal("Fulcio returned no certificate".into()))?;
     crate::sigstore_verify::verify_rekor_body(
         &tlog_entry,
         &dsse_envelope,
@@ -631,7 +636,7 @@ pub async fn sign_and_record_with_endpoints(
         signature.to_der().as_bytes(),
     )
     .map_err(|e| {
-        LpmError::Registry(format!("Rekor logged another entry than LPM uploaded: {e}"))
+        LpmError::ProvenanceSigning(format!("Rekor logged another entry than LPM uploaded: {e}"))
     })?;
 
     // Step 5: Build the bundle
@@ -687,14 +692,19 @@ async fn fulcio_get_certificate(
         .json(&body)
         .send()
         .await
-        .map_err(|e| LpmError::Registry(format!("Fulcio request failed: {e}")))?;
+        .map_err(|e| {
+            LpmError::Network(format!(
+                "Fulcio request failed: {}",
+                lpm_http::display_error(&e)
+            ))
+        })?;
 
     if !response.status().is_success() {
         let status = response.status();
         let text = read_response_body_capped(response, "Fulcio")
             .await
             .unwrap_or_default();
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "Fulcio certificate exchange failed ({status}): {}",
             crate::outbound_http::server_text(&text, &[oidc_token])
         )));
@@ -723,15 +733,20 @@ async fn fulcio_get_certificate(
     // contains PEM strings that would falsely match "BEGIN CERTIFICATE".
     let (cert_pem, cert_chain_der) =
         if content_type.contains("pem") && !content_type.contains("json") {
-            let certs_pem = split_pem_chain(&response_text)?;
+            let certs_pem = split_pem_chain(&response_text)
+                .map_err(|error| fulcio_chain_refused(&error, oidc_token))?;
             if certs_pem.is_empty() {
-                return Err(LpmError::Registry(
+                return Err(LpmError::ProvenanceSigning(
                     "Fulcio returned empty certificate chain".into(),
                 ));
             }
             let first_pem = certs_pem[0].clone();
-            let ders: Result<Vec<Vec<u8>>, _> = certs_pem.iter().map(|p| pem_to_der(p)).collect();
-            (first_pem, ders?)
+            let ders = certs_pem
+                .iter()
+                .map(|pem| pem_to_der(pem))
+                .collect::<Result<Vec<Vec<u8>>, _>>()
+                .map_err(|error| fulcio_chain_refused(&error, oidc_token))?;
+            (first_pem, ders)
         } else {
             // JSON response — parse certificate chain.
             //
@@ -745,8 +760,9 @@ async fn fulcio_get_certificate(
             // install time (the install-side verifier requires embedded
             // SCTs per spec). Reject loudly instead of building an
             // unverifiable bundle.
-            let result: serde_json::Value = serde_json::from_str(&response_text)
-                .map_err(|e| LpmError::Registry(format!("Fulcio response parse error: {e}")))?;
+            let result: serde_json::Value = serde_json::from_str(&response_text).map_err(|e| {
+                LpmError::ProvenanceSigning(format!("Fulcio response parse error: {e}"))
+            })?;
 
             if result.get("signedCertificateDetachedSct").is_some() {
                 tracing::error!(
@@ -755,7 +771,7 @@ async fn fulcio_get_certificate(
                      has no first-class detached-SCT field, so a bundle built from this \
                      response would be unverifiable at install time"
                 );
-                return Err(LpmError::Registry(
+                return Err(LpmError::ProvenanceSigning(
                     "Fulcio returned the legacy `signedCertificateDetachedSct` response variant; \
                      a Sigstore Bundle built from it would be unverifiable at install time \
                      (no embedded SCT). Update Fulcio to the v2 API that returns \
@@ -770,7 +786,7 @@ async fn fulcio_get_certificate(
                 .and_then(|v| v.get("certificates"))
                 .and_then(|v| v.as_array())
                 .ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::ProvenanceSigning(format!(
                         "Fulcio response missing certificate chain: {}",
                         crate::outbound_http::server_text(&response_text, &[oidc_token])
                     ))
@@ -784,13 +800,14 @@ async fn fulcio_get_certificate(
                     if cert_pem.is_empty() {
                         cert_pem = cert_str.to_string();
                     }
-                    let der = pem_to_der(cert_str)?;
+                    let der = pem_to_der(cert_str)
+                        .map_err(|error| fulcio_chain_refused(&error, oidc_token))?;
                     cert_chain_der.push(der);
                 }
             }
 
             if cert_pem.is_empty() {
-                return Err(LpmError::Registry(
+                return Err(LpmError::ProvenanceSigning(
                     "Fulcio returned empty certificate chain".into(),
                 ));
             }
@@ -799,6 +816,13 @@ async fn fulcio_get_certificate(
         };
 
     Ok((cert_pem, cert_chain_der))
+}
+
+/// A certificate chain Fulcio sent that LPM can't use, as the PEM parser
+/// described it. The parser quotes the lines it refused, which came from
+/// Fulcio, so they're shown as any server text is.
+fn fulcio_chain_refused(error: &str, oidc_token: &str) -> LpmError {
+    LpmError::ProvenanceSigning(crate::outbound_http::server_text(error, &[oidc_token]))
 }
 
 /// Upload a signed DSSE envelope to Rekor transparency log.
@@ -871,21 +895,26 @@ async fn rekor_upload(
         .json(&body)
         .send()
         .await
-        .map_err(|e| LpmError::Registry(format!("Rekor upload failed: {e}")))?;
+        .map_err(|e| {
+            LpmError::Network(format!(
+                "Rekor upload failed: {}",
+                lpm_http::display_error(&e)
+            ))
+        })?;
 
     if !response.status().is_success() {
         let status = response.status();
         let text = read_response_body_capped(response, "Rekor")
             .await
             .unwrap_or_default();
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::ProvenanceSigning(format!(
             "Rekor transparency log upload failed ({status}): {}",
             crate::outbound_http::server_text(&text, &[])
         )));
     }
 
     let response_text = read_response_body_capped(response, "Rekor").await?;
-    tlog_entry_from_rekor_response(&response_text).map_err(LpmError::Registry)
+    tlog_entry_from_rekor_response(&response_text).map_err(LpmError::ProvenanceSigning)
 }
 
 /// One entry as Rekor v1's API returns it from `POST /api/v1/log/entries`.
@@ -1076,7 +1105,7 @@ fn extract_jwt_subject_with_issuers(
 ) -> Result<String, LpmError> {
     let parts: Vec<&str> = jwt.split('.').collect();
     if parts.len() != 3 {
-        return Err(LpmError::Registry("invalid JWT format".into()));
+        return Err(LpmError::Oidc("invalid JWT format".into()));
     }
 
     // Decode the payload (second part) — JWT uses base64url encoding
@@ -1092,10 +1121,10 @@ fn extract_jwt_subject_with_issuers(
 
     let payload_bytes = BASE64
         .decode(standard_b64.as_bytes())
-        .map_err(|e| LpmError::Registry(format!("failed to decode JWT payload: {e}")))?;
+        .map_err(|e| LpmError::Oidc(format!("failed to decode JWT payload: {e}")))?;
 
     let payload: serde_json::Value = serde_json::from_slice(&payload_bytes)
-        .map_err(|e| LpmError::Registry(format!("failed to parse JWT payload: {e}")))?;
+        .map_err(|e| LpmError::Oidc(format!("failed to parse JWT payload: {e}")))?;
 
     // M1: the issuer allowlist gate. Reject a JWT whose `iss` claim is
     // absent OR not in the allowlist BEFORE returning the unverified
@@ -1104,10 +1133,10 @@ fn extract_jwt_subject_with_issuers(
     let iss = payload
         .get("iss")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| LpmError::Registry("JWT missing 'iss' claim".into()))?;
+        .ok_or_else(|| LpmError::Oidc("JWT missing 'iss' claim".into()))?;
     if !allowed_issuers.contains(&iss) {
-        return Err(LpmError::Registry(format!(
-            "JWT issuer '{iss}' is not in the allowlist (M1)",
+        return Err(LpmError::Oidc(format!(
+            "JWT issuer '{iss}' is not in the allowlist",
         )));
     }
 
@@ -1115,7 +1144,7 @@ fn extract_jwt_subject_with_issuers(
         .get("sub")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .ok_or_else(|| LpmError::Registry("JWT missing 'sub' claim".into()))
+        .ok_or_else(|| LpmError::Oidc("JWT missing 'sub' claim".into()))
 }
 
 /// Decode a single PEM-encoded `CERTIFICATE` block to DER bytes.
@@ -1128,7 +1157,7 @@ fn extract_jwt_subject_with_issuers(
 /// starting with `-----` and base64-decoded the rest, which let a
 /// hostile Fulcio response smuggle bytes into the DER by interleaving
 /// extra labels or trailing content.
-pub(crate) fn pem_to_der(pem: &str) -> Result<Vec<u8>, LpmError> {
+pub(crate) fn pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
 
@@ -1138,11 +1167,9 @@ pub(crate) fn pem_to_der(pem: &str) -> Result<Vec<u8>, LpmError> {
         .by_ref()
         .map(str::trim_end)
         .find(|l| !l.is_empty())
-        .ok_or_else(|| LpmError::Registry("PEM input is empty".into()))?;
+        .ok_or_else(|| "PEM input is empty".to_owned())?;
     if begin != BEGIN {
-        return Err(LpmError::Registry(format!(
-            "expected `{BEGIN}`, got `{begin}`"
-        )));
+        return Err(format!("expected `{BEGIN}`, got `{begin}`"));
     }
 
     let mut body = String::new();
@@ -1157,28 +1184,28 @@ pub(crate) fn pem_to_der(pem: &str) -> Result<Vec<u8>, LpmError> {
             continue;
         }
         if trimmed.starts_with("-----") {
-            return Err(LpmError::Registry(format!(
+            return Err(format!(
                 "unexpected PEM marker inside CERTIFICATE body: `{trimmed}`"
-            )));
+            ));
         }
         body.push_str(trimmed);
     }
     if !saw_end {
-        return Err(LpmError::Registry(format!("missing `{END}` marker")));
+        return Err(format!("missing `{END}` marker"));
     }
 
     for line in lines {
         if !line.trim().is_empty() {
-            return Err(LpmError::Registry(format!(
+            return Err(format!(
                 "unexpected content after `{END}`: `{}`",
                 line.trim_end()
-            )));
+            ));
         }
     }
 
     BASE64
         .decode(body.as_bytes())
-        .map_err(|e| LpmError::Registry(format!("invalid PEM certificate base64: {e}")))
+        .map_err(|e| format!("invalid PEM certificate base64: {e}"))
 }
 
 /// Split a PEM chain (multiple `CERTIFICATE` blocks concatenated) into
@@ -1191,7 +1218,7 @@ pub(crate) fn pem_to_der(pem: &str) -> Result<Vec<u8>, LpmError> {
 /// implementation accepted lines that merely *contained* the marker
 /// substring, allowing a hostile Fulcio response to interleave content
 /// into the chain.
-fn split_pem_chain(text: &str) -> Result<Vec<String>, LpmError> {
+fn split_pem_chain(text: &str) -> Result<Vec<String>, String> {
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
 
@@ -1203,9 +1230,7 @@ fn split_pem_chain(text: &str) -> Result<Vec<String>, LpmError> {
         let trimmed = line.trim_end();
         if trimmed == BEGIN {
             if in_cert {
-                return Err(LpmError::Registry(
-                    "nested `-----BEGIN CERTIFICATE-----` in PEM chain".into(),
-                ));
+                return Err("nested `-----BEGIN CERTIFICATE-----` in PEM chain".into());
             }
             in_cert = true;
             current.clear();
@@ -1213,9 +1238,7 @@ fn split_pem_chain(text: &str) -> Result<Vec<String>, LpmError> {
             current.push('\n');
         } else if trimmed == END {
             if !in_cert {
-                return Err(LpmError::Registry(
-                    "stray `-----END CERTIFICATE-----` in PEM chain".into(),
-                ));
+                return Err("stray `-----END CERTIFICATE-----` in PEM chain".into());
             }
             current.push_str(line);
             current.push('\n');
@@ -1225,16 +1248,14 @@ fn split_pem_chain(text: &str) -> Result<Vec<String>, LpmError> {
             current.push_str(line);
             current.push('\n');
         } else if !trimmed.is_empty() {
-            return Err(LpmError::Registry(format!(
+            return Err(format!(
                 "unexpected content outside PEM block in chain: `{trimmed}`"
-            )));
+            ));
         }
     }
 
     if in_cert {
-        return Err(LpmError::Registry(
-            "unterminated `-----BEGIN CERTIFICATE-----` in PEM chain".into(),
-        ));
+        return Err("unterminated `-----BEGIN CERTIFICATE-----` in PEM chain".into());
     }
 
     Ok(certs)
@@ -1256,7 +1277,7 @@ mod tests {
         let pem = "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----";
         let err = pem_to_der(pem).expect_err("non-CERTIFICATE label must be rejected");
         assert!(
-            format!("{err}").contains("expected `-----BEGIN CERTIFICATE-----`"),
+            err.contains("expected `-----BEGIN CERTIFICATE-----`"),
             "got: {err}"
         );
     }
@@ -1266,7 +1287,7 @@ mod tests {
         let pem = "-----BEGIN CERTIFICATE-----\nYWJj\n-----BEGIN SIGNATURE-----\nZGVm\n-----END CERTIFICATE-----";
         let err = pem_to_der(pem).expect_err("nested marker must be rejected");
         assert!(
-            format!("{err}").contains("unexpected PEM marker inside CERTIFICATE body"),
+            err.contains("unexpected PEM marker inside CERTIFICATE body"),
             "got: {err}"
         );
     }
@@ -1275,26 +1296,20 @@ mod tests {
     fn pem_to_der_rejects_trailing_content_after_end_marker() {
         let pem = "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\nZGVm";
         let err = pem_to_der(pem).expect_err("trailing content must be rejected");
-        assert!(
-            format!("{err}").contains("unexpected content after"),
-            "got: {err}"
-        );
+        assert!(err.contains("unexpected content after"), "got: {err}");
     }
 
     #[test]
     fn pem_to_der_rejects_missing_end_marker() {
         let pem = "-----BEGIN CERTIFICATE-----\nYWJj\n";
         let err = pem_to_der(pem).expect_err("missing END must be rejected");
-        assert!(format!("{err}").contains("missing"), "got: {err}");
+        assert!(err.contains("missing"), "got: {err}");
     }
 
     #[test]
     fn pem_to_der_rejects_empty_input() {
         let err = pem_to_der("").expect_err("empty input must be rejected");
-        assert!(
-            format!("{err}").contains("PEM input is empty"),
-            "got: {err}"
-        );
+        assert!(err.contains("PEM input is empty"), "got: {err}");
     }
 
     #[test]
@@ -1321,7 +1336,7 @@ mod tests {
         let chain = format!("{PEM_CERT_LEAF}smuggled-line\n{PEM_CERT_INTERMEDIATE}");
         let err = split_pem_chain(&chain).expect_err("inter-block content must be rejected");
         assert!(
-            format!("{err}").contains("unexpected content outside PEM block"),
+            err.contains("unexpected content outside PEM block"),
             "got: {err}"
         );
     }
@@ -1330,21 +1345,21 @@ mod tests {
     fn split_pem_chain_rejects_stray_end_marker() {
         let chain = "-----END CERTIFICATE-----\n";
         let err = split_pem_chain(chain).expect_err("stray END must be rejected");
-        assert!(format!("{err}").contains("stray"), "got: {err}");
+        assert!(err.contains("stray"), "got: {err}");
     }
 
     #[test]
     fn split_pem_chain_rejects_nested_begin_marker() {
         let chain = "-----BEGIN CERTIFICATE-----\nYWJj\n-----BEGIN CERTIFICATE-----\nZGVm\n-----END CERTIFICATE-----\n";
         let err = split_pem_chain(chain).expect_err("nested BEGIN must be rejected");
-        assert!(format!("{err}").contains("nested"), "got: {err}");
+        assert!(err.contains("nested"), "got: {err}");
     }
 
     #[test]
     fn split_pem_chain_rejects_unterminated_block() {
         let chain = "-----BEGIN CERTIFICATE-----\nYWJj\n";
         let err = split_pem_chain(chain).expect_err("missing END must be rejected");
-        assert!(format!("{err}").contains("unterminated"), "got: {err}");
+        assert!(err.contains("unterminated"), "got: {err}");
     }
 
     #[test]
@@ -1356,7 +1371,7 @@ mod tests {
         let err =
             split_pem_chain(chain).expect_err("substring match must be rejected as out-of-block");
         assert!(
-            format!("{err}").contains("unexpected content outside PEM block"),
+            err.contains("unexpected content outside PEM block"),
             "got: {err}"
         );
     }
@@ -1762,6 +1777,7 @@ mod tests {
         assert!(!msg.contains('\n'), "{msg}");
         assert!(msg.len() < 1024, "Fulcio's whole body was echoed: {msg}");
         assert!(msg.contains("invalid token <redacted>"), "{msg}");
+        assert_eq!(err.error_code(), "provenance_signing", "{err}");
     }
 
     #[tokio::test]
@@ -1788,6 +1804,7 @@ mod tests {
             "identity token leaked: {msg}"
         );
         assert!(msg.contains("missing certificate chain"), "{msg}");
+        assert_eq!(err.error_code(), "provenance_signing", "{err}");
     }
 
     #[tokio::test]

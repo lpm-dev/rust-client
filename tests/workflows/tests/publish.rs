@@ -5929,6 +5929,101 @@ async fn publish_npm_json_reports_npm_s_second_factor_request_with_help_for_npm(
 }
 
 #[tokio::test]
+async fn publish_npm_provenance_without_a_ci_identity_reports_oidc() {
+    let mock = MockRegistry::start().await;
+    let package = "provenance-without-ci";
+    let project = custom_npm_registry_project(&mock, package);
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--npm", "--provenance", "--yes"])
+        .output()
+        .expect("run lpm publish --npm --provenance");
+
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+    assert_eq!(envelope["error_code"], "oidc", "{envelope:#}");
+    let requests = mock.server().received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method.as_str() != "PUT"),
+        "nothing may publish without the provenance it was asked for"
+    );
+}
+
+#[tokio::test]
+async fn publish_npm_provenance_fulcio_refuses_reports_provenance_signing_without_the_identity_token()
+ {
+    let mock = MockRegistry::start().await;
+    let sigstore = MockServer::start().await;
+    let package = "provenance-fulcio-refusal";
+    let sigstore_jwt = unsigned_sigstore_jwt(serde_json::json!({
+        "iss": "https://gitlab.com",
+        "sub": "project_path:owner/repo:ref_type:branch:ref:main",
+        "aud": "sigstore"
+    }));
+    Mock::given(method("POST"))
+        .and(path("/api/v2/signingCert"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_string(format!("identity token {sigstore_jwt} was refused")),
+        )
+        .expect(1)
+        .mount(&sigstore)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{package}")))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(mock.server())
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .expect(0)
+        .mount(mock.server())
+        .await;
+    let project = custom_npm_registry_project(&mock, package);
+
+    let output = lpm(&project)
+        .env("LPM_INTERNAL_TEST_SIGSTORE_FULCIO_URL", sigstore.uri())
+        .env("LPM_INTERNAL_TEST_SIGSTORE_REKOR_URL", sigstore.uri())
+        .env("SIGSTORE_ID_TOKEN", &sigstore_jwt)
+        .env("CI", "true")
+        .env("GITLAB_CI", "true")
+        .env("CI_PROJECT_URL", "https://gitlab.com/owner/repo")
+        .env("CI_PROJECT_PATH", "owner/repo")
+        .env("CI_COMMIT_SHA", "fedcba9876543210")
+        .env("CI_CONFIG_PATH", ".gitlab-ci.yml")
+        .env("CI_JOB_ID", "456")
+        .env("CI_JOB_NAME", "publish")
+        .env("CI_JOB_URL", "https://gitlab.com/owner/repo/-/jobs/456")
+        .env("CI_PIPELINE_ID", "123")
+        .env("CI_RUNNER_ID", "789")
+        .env("CI_RUNNER_DESCRIPTION", "shared-runner")
+        .env("CI_RUNNER_EXECUTABLE_ARCH", "linux/amd64")
+        .env("CI_SERVER_URL", "https://gitlab.com")
+        .args(["--json", "publish", "--npm", "--provenance", "--yes"])
+        .output()
+        .expect("run lpm publish --npm --provenance");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains(&sigstore_jwt) && !stderr.contains(&sigstore_jwt),
+        "the identity token leaked:\n{stdout}\n{stderr}"
+    );
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+    let result = &envelope["results"][0];
+    assert_eq!(result["error_code"], "provenance_signing", "{envelope:#}");
+    assert!(
+        result["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Fulcio certificate exchange failed")),
+        "{envelope:#}"
+    );
+}
+
+#[tokio::test]
 async fn publish_npm_repo_configured_custom_registry_refuses_ambient_npm_token() {
     let mock = MockRegistry::start().await;
     let package = "repo-custom-publish-no-scoped-token";
