@@ -386,17 +386,37 @@ struct NeededRegistryEntry {
     integrity: Option<String>,
 }
 
-/// The registry's error for a locked package's metadata, under its own
-/// code and naming the package, with what the SBOM was fetching joined to
-/// it or warned when the error can't carry text.
-fn metadata_fetch_failure(error: LpmError, name: &str) -> LpmError {
-    let (error, unreported) = error
-        .with_registry_subject(name)
-        .with_note(format_args!("failed to fetch registry metadata for {name}"));
-    if let Some(note) = unreported {
-        crate::output::warn(&note);
+/// Why enriching one locked package from its registry metadata failed. The
+/// fetches report nothing themselves, so only the failure the SBOM returns
+/// says what it was fetching.
+enum PackumentFailure {
+    Fetch { name: String, error: LpmError },
+    Other(LpmError),
+}
+
+impl From<LpmError> for PackumentFailure {
+    fn from(error: LpmError) -> Self {
+        Self::Other(error)
     }
-    error
+}
+
+impl PackumentFailure {
+    /// The registry's error for a locked package's metadata, under its own
+    /// code and naming the package, with what the SBOM was fetching joined
+    /// to it or warned when the error can't carry text.
+    fn into_error(self) -> LpmError {
+        let (name, error) = match self {
+            Self::Fetch { name, error } => (name, error),
+            Self::Other(error) => return error,
+        };
+        let (error, unreported) = error
+            .with_registry_subject(name.as_str())
+            .with_note(format_args!("failed to fetch registry metadata for {name}"));
+        if let Some(note) = unreported {
+            crate::output::warn(&note);
+        }
+        error
+    }
 }
 
 async fn fetch_registry_and_provenance(
@@ -488,7 +508,7 @@ async fn fetch_registry_and_provenance(
                 let route_table = &context.route_table;
                 let prov_tx = prov_tx.clone();
                 async move {
-                    let result: Result<Vec<(String, ManifestMetadata)>, LpmError> = async {
+                    let result: Result<Vec<(String, ManifestMetadata)>, PackumentFailure> = async {
                         let versions = if name.starts_with("@lpm.dev/") {
                             let required_versions: Vec<&str> =
                                 needed.iter().map(|entry| entry.version.as_str()).collect();
@@ -505,7 +525,10 @@ async fn fetch_registry_and_provenance(
                             client
                                 .get_package_manifest_metadata(&parsed, &required_versions)
                                 .await
-                                .map_err(|error| metadata_fetch_failure(error, &name))?
+                                .map_err(|error| PackumentFailure::Fetch {
+                                    name: name.clone(),
+                                    error,
+                                })?
                         } else {
                             let destination = format!("{}/{name}", url.trim_end_matches('/'));
                             client
@@ -515,7 +538,10 @@ async fn fetch_registry_and_provenance(
                                     route_table.auth_for_url(&destination),
                                 )
                                 .await
-                                .map_err(|error| metadata_fetch_failure(error, &name))?
+                                .map_err(|error| PackumentFailure::Fetch {
+                                    name: name.clone(),
+                                    error,
+                                })?
                         };
 
                         let shared_url: Arc<str> = Arc::from(url.as_str());
@@ -566,7 +592,7 @@ async fn fetch_registry_and_provenance(
         .await;
         drop(prov_tx);
 
-        type PackumentBatchResult = Result<Vec<(String, ManifestMetadata)>, LpmError>;
+        type PackumentBatchResult = Result<Vec<(String, ManifestMetadata)>, PackumentFailure>;
         let mut ordered: Vec<Option<PackumentBatchResult>> =
             (0..task_count).map(|_| None).collect();
         for (order, outcome) in results {
@@ -574,7 +600,7 @@ async fn fetch_registry_and_provenance(
         }
         let mut manifest_by_key = BTreeMap::new();
         for slot in ordered.into_iter().flatten() {
-            for (key, manifest) in slot? {
+            for (key, manifest) in slot.map_err(PackumentFailure::into_error)? {
                 manifest_by_key.insert(key, manifest);
             }
         }

@@ -567,6 +567,70 @@ async fn sbom_registry_metadata_propagates_fetch_failures() {
 }
 
 #[tokio::test]
+async fn sbom_registry_metadata_says_once_what_it_was_fetching_when_several_lookups_fail() {
+    const SOURCE: &str = "registry+https://lpm.dev";
+    const PACKAGES: [&str; 2] = ["@lpm.dev/sbom.missing-one", "@lpm.dev/sbom.missing-two"];
+
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"registry-sbom","version":"1.0.0","dependencies":{{"{}":"1.0.0","{}":"1.0.0"}}}}"#,
+        PACKAGES[0], PACKAGES[1]
+    ));
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    for package in PACKAGES {
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            name: package.to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(SOURCE.to_string()),
+            ..Default::default()
+        });
+        project.write_file(
+            &format!("node_modules/{package}/package.json"),
+            &format!(r#"{{"name":"{package}","version":"1.0.0"}}"#),
+        );
+    }
+    support::finalize_exact_lockfile_fixture(
+        &mut lockfile,
+        &[
+            (PACKAGES[0], PACKAGES[0], "1.0.0"),
+            (PACKAGES[1], PACKAGES[1], "1.0.0"),
+        ],
+    );
+    lockfile
+        .write_to_file(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+        .expect("write registry SBOM lockfile");
+    let registry = support::mock_registry::MockRegistry::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/api/registry/@lpm\.dev/sbom\.missing-(one|two)$",
+        ))
+        .respond_with(
+            ResponseTemplate::new(404).set_body_json(serde_json::json!({"error": "Not found"})),
+        )
+        .expect(2)
+        .mount(registry.server())
+        .await;
+
+    let output = lpm(&project)
+        .args([
+            "--registry",
+            &registry.url(),
+            "--insecure",
+            "sbom",
+            "--registry-metadata",
+        ])
+        .output()
+        .expect("run registry-enriched SBOM");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.matches("failed to fetch registry metadata").count(),
+        1,
+        "the SBOM must say what it was fetching once, for the failure it reports:\n{stderr}"
+    );
+}
+
+#[tokio::test]
 async fn sbom_fetches_independent_registry_metadata_concurrently() {
     const SOURCE: &str = "registry+https://lpm.dev";
     const PACKAGE_COUNT: usize = 8;
