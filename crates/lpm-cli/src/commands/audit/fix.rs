@@ -664,10 +664,9 @@ async fn fetch_audit_fix_metadata(
     npm_source: Option<NpmMetadataSource>,
 ) -> Result<PackageMetadata, LpmError> {
     if name.starts_with("@lpm.dev/") {
-        let package_name = PackageName::parse(name).map_err(|err| {
-            LpmError::InvalidPackageName(format!("invalid LPM package name '{name}': {err}"))
-        })?;
-        client.get_package_metadata(&package_name).await
+        client
+            .get_package_metadata(&PackageName::parse(name)?)
+            .await
     } else {
         match npm_source {
             Some(NpmMetadataSource::PublicNpm) => client
@@ -1670,6 +1669,30 @@ mod tests {
                 .unwrap();
 
         assert!(metadata.versions.contains_key("4.17.21"));
+        assert!(lpm.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_lpm_package_name_is_reported_once_without_a_request() {
+        use wiremock::MockServer;
+
+        let lpm = MockServer::start().await;
+        let client = RegistryClient::new()
+            .with_base_url(lpm.uri())
+            .with_cache_dir(None);
+
+        let name = "@lpm.dev/no-owner-separator";
+
+        let error = fetch_audit_fix_metadata(&client, name, None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.error_code(), "invalid_package_name");
+        assert_eq!(
+            error.to_string(),
+            PackageName::parse(name).unwrap_err().to_string(),
+            "the parser's error must pass through without a second label"
+        );
         assert!(lpm.received_requests().await.unwrap().is_empty());
     }
 }
