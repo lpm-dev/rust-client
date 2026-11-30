@@ -139,30 +139,58 @@ pub fn strip_terminal_escapes(input: &str) -> Cow<'_, str> {
 
 /// Removes terminal escape sequences from text that arrives in pieces, such
 /// as a child process's output read line by line: a sequence that starts in
-/// one piece and ends in a later one is still removed whole. A string
-/// sequence (OSC, DCS, SOS, PM, APC) ends at a line break, which is kept,
-/// so one stray introducer can't swallow every later line of the stream.
-#[derive(Debug)]
+/// one piece and ends in a later one is still removed whole, line breaks
+/// inside it included, since text on either side of it can be one value,
+/// such as a URL whose password and host a sequence splits. An unterminated
+/// sequence would swallow everything after it, so a caller bounds it with
+/// [`Self::open_sequence_bytes`] and [`Self::reset`].
+#[derive(Debug, Default)]
 pub struct TerminalEscapeStripper {
     escapes: EscapeMachine,
-}
-
-impl Default for TerminalEscapeStripper {
-    fn default() -> Self {
-        Self {
-            escapes: EscapeMachine {
-                state: State::Ground,
-                strings_end_at_line_breaks: true,
-            },
-        }
-    }
+    open_sequence_bytes: usize,
 }
 
 impl TerminalEscapeStripper {
     /// `chunk` without the escape sequences in it, or in progress when it
     /// starts. Text that is neither is returned borrowed.
     pub fn strip<'a>(&mut self, chunk: &'a str) -> Cow<'a, str> {
-        strip_with(&mut self.escapes, chunk)
+        let mut output: Option<String> = None;
+        for (index, ch) in chunk.char_indices() {
+            match self.escapes.step(ch) {
+                Step::Text(ch) | Step::Recovered(ch) => push_if_owned(&mut output, ch),
+                Step::Sequence => {
+                    mark_changed(&mut output, chunk, index);
+                }
+            }
+            self.open_sequence_bytes = if self.in_sequence() {
+                self.open_sequence_bytes.saturating_add(ch.len_utf8())
+            } else {
+                0
+            };
+        }
+        match output {
+            Some(output) => Cow::Owned(output),
+            None => Cow::Borrowed(chunk),
+        }
+    }
+
+    /// Whether a sequence is still open after the last piece, so text after
+    /// it isn't known to be text yet.
+    #[inline]
+    pub fn in_sequence(&self) -> bool {
+        !matches!(self.escapes.state, State::Ground)
+    }
+
+    /// How many bytes the sequence still open has swallowed so far, or 0
+    /// when none is open.
+    #[inline]
+    pub fn open_sequence_bytes(&self) -> usize {
+        self.open_sequence_bytes
+    }
+
+    /// Gives up on an open sequence: what follows is read as text again.
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -240,22 +268,11 @@ enum Step {
 #[derive(Debug, Default)]
 struct EscapeMachine {
     state: State,
-    /// Whether a line break ends a string sequence and is kept, as a
-    /// stream's stripper wants; the sanitizer lets an unterminated string
-    /// consume the rest of its input instead.
-    strings_end_at_line_breaks: bool,
 }
 
 impl EscapeMachine {
     #[inline]
     fn step(&mut self, ch: char) -> Step {
-        if self.strings_end_at_line_breaks
-            && matches!(ch, '\n' | '\r')
-            && matches!(self.state, State::String(_) | State::StringEscape(_))
-        {
-            self.state = State::Ground;
-            return Step::Text(ch);
-        }
         let (next, step) = match self.state {
             State::Ground => match ch {
                 '\u{001b}' => (State::Escape, Step::Sequence),
@@ -410,26 +427,28 @@ mod server_text_tests {
     }
 
     #[test]
-    fn the_stream_stripper_ends_an_unterminated_string_at_a_line_break() {
-        for introducer in [
-            "\x1b]", "\x1bP", "\x1bX", "\x1b^", "\x1b_", "\u{9d}", "\u{90}",
-        ] {
-            let mut stripper = TerminalEscapeStripper::default();
-            let line = format!("building {introducer}8;;stray payload\n");
-            let first = stripper.strip(&line);
-            let second = stripper.strip("compiled 3 files\n");
-            let third = stripper.strip("done\r\n");
-            assert_eq!(
-                format!("{first}{second}{third}"),
-                "building \ncompiled 3 files\ndone\r\n",
-                "{introducer:?}"
-            );
-        }
+    fn a_stream_sequence_stays_open_across_lines_and_says_how_much_it_swallowed() {
+        let mut stripper = TerminalEscapeStripper::default();
+        let first = stripper.strip("https://user:pass\x1b]8;;\n");
+        assert!(stripper.in_sequence());
+        assert_eq!(stripper.open_sequence_bytes(), "\x1b]8;;\n".len());
+        let second = stripper.strip("evil\x07word@host/x\n");
+        assert!(!stripper.in_sequence());
+        assert_eq!(stripper.open_sequence_bytes(), 0);
+        assert_eq!(format!("{first}{second}"), "https://user:password@host/x\n");
+    }
+
+    #[test]
+    fn a_reset_stream_reads_what_follows_an_unterminated_sequence_as_text() {
         let mut stripper = TerminalEscapeStripper::default();
         assert_eq!(
-            stripper.strip("a\x1b]0;title\x1b\rb\x1b]8;;x\x07c"),
-            "a\rbc"
+            stripper.strip("building \x1b]8;;stray payload\n"),
+            "building "
         );
+        assert!(stripper.in_sequence());
+        stripper.reset();
+        assert!(!stripper.in_sequence());
+        assert_eq!(stripper.strip("compiled 3 files\n"), "compiled 3 files\n");
     }
 
     #[test]
