@@ -1057,12 +1057,16 @@ fn check_reports_a_response_file_that_is_a_directory_as_a_file_problem() {
     assert_eq!(output.status.code(), Some(1));
     let value = parse_json_output(&output.stdout);
     assert_eq!(value["error_code"], "io", "{value}");
-    assert!(
-        value["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("response file is not a regular file")),
-        "{value}"
-    );
+    // Windows refuses to open a directory as a file, so there lpm reports
+    // the response file as unreadable instead.
+    if cfg!(unix) {
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("response file is not a regular file")),
+            "{value}"
+        );
+    }
 }
 
 #[test]

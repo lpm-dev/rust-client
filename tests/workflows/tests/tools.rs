@@ -3965,7 +3965,7 @@ fn detected_test_runner_loads_the_test_environment_mapping() {
 #[test]
 fn test_in_a_terminal_reports_a_runtime_preparation_failure_with_its_own_code() {
     let project = TempProject::empty(
-        r#"{"name":"engine-strict-test","version":"1.0.0","engines":{"node":">=18"},"scripts":{"test":"echo ran"}}"#,
+        r#"{"name":"engine-strict-test","version":"1.0.0","engines":{"node":">=18"},"scripts":{"test":"echo ran > test-ran"}}"#,
     );
     let mut command = lpm(&project);
     support::configure_fake_node(&mut command, &project, "16.0.0");
@@ -3980,5 +3980,8 @@ fn test_in_a_terminal_reports_a_runtime_preparation_failure_with_its_own_code() 
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("Engine version mismatch"), "{stderr}");
     assert!(!stderr.contains("plugin error"), "{stderr}");
-    assert!(!stderr.contains("ran"), "the test script ran:\n{stderr}");
+    assert!(
+        !project.file_exists("test-ran"),
+        "the test script ran:\n{stderr}"
+    );
 }
