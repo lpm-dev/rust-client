@@ -2118,6 +2118,33 @@ mod tests {
     }
 
     #[test]
+    fn a_tracked_route_spelled_any_way_a_url_parser_reads_is_named_without_its_credentials() {
+        for route in [
+            "https:///deploy:pw-s3cret@npm.corp.example.test/",
+            "https:/deploy:pw-s3cret@npm.corp.example.test/",
+            "https:\\deploy:pw-s3cret@npm.corp.example.test/",
+            "https:deploy:pw-s3cret@npm.corp.example.test/",
+            "https://deploy:ab/pw-s3cret@npm.corp.example.test/",
+        ] {
+            let tracked = tracked_npmrc(&format!("@lpm.dev:registry={route}\n"));
+
+            let message = refusal(tracked.path());
+
+            for secret in ["deploy", "pw-s3cret"] {
+                assert!(
+                    !message.contains(secret),
+                    "{secret} from {route}: {message}"
+                );
+            }
+            assert!(
+                message.contains("routes @lpm.dev packages to https:")
+                    && message.contains("npm.corp.example.test"),
+                "{route}: {message}"
+            );
+        }
+    }
+
+    #[test]
     fn a_generated_block_for_a_registry_with_secrets_is_named_without_them_or_a_rerun_with_it() {
         let project = tracked_npmrc(ROUTED);
         let home = tempfile::tempdir().unwrap();
