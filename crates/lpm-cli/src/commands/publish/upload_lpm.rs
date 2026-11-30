@@ -7,8 +7,9 @@ use lpm_registry::RegistryClient;
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use std::io::Write as _;
 
-/// The command an lpm.dev publish's second-factor errors name.
-const PUBLISH_COMMAND: &str = "lpm publish";
+/// The commands an lpm.dev publish's second-factor errors name.
+pub(super) const PUBLISH_COMMAND: &str = "lpm publish";
+pub(super) const RELEASE_PUBLISH_COMMAND: &str = "lpm release publish";
 
 /// Why lpm.dev's second factor couldn't be settled.
 pub(super) enum OtpFailure {
@@ -86,16 +87,16 @@ impl LpmSecondFactor {
 /// account with a passkey, a browser approval; or, for an account with an
 /// authenticator app, a code to ask for. `--json` can do neither of the last
 /// two. Reads the account through whoami, which also checks the token.
+/// `command` is the command its errors name.
 pub(super) async fn lpm_second_factor(
     client: &RegistryClient,
     provided_otp: Option<&str>,
     json_output: bool,
     whoami_cache: Option<&tokio::sync::OnceCell<lpm_registry::WhoamiResponse>>,
+    command: &'static str,
 ) -> Result<LpmSecondFactor, OtpFailure> {
     if provided_otp.is_some_and(|code| !is_valid_otp(code)) {
-        return Err(OtpFailure::Final(LpmError::OtpInvalid {
-            command: PUBLISH_COMMAND,
-        }));
+        return Err(OtpFailure::Final(LpmError::OtpInvalid { command }));
     }
     let second_factors =
         |account: &lpm_registry::WhoamiResponse| (account.mfa_enabled, account.passkey_enabled);
@@ -136,7 +137,7 @@ pub(super) async fn lpm_second_factor(
     if passkey {
         if json_output {
             return Err(OtpFailure::Final(LpmError::BrowserApprovalUnavailable {
-                action: PUBLISH_COMMAND.into(),
+                action: command.into(),
                 help: if authenticator {
                     "Pass `--otp <CODE>`, approve in the browser by running without `--json`, or use trusted publishing."
                 } else {
@@ -151,14 +152,15 @@ pub(super) async fn lpm_second_factor(
     }
     if json_output {
         return Err(OtpFailure::Final(LpmError::OtpRequired {
-            command: PUBLISH_COMMAND,
+            command,
             help: "Pass a fresh 6-digit authenticator code with `--otp <CODE>`, or use trusted publishing.",
         }));
     }
     Ok(LpmSecondFactor::Ask)
 }
 
-/// Publish to the LPM registry (existing behavior).
+/// Publish to the LPM registry (existing behavior). `command` is the
+/// command its second-factor errors name.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn publish_to_lpm(
     client: &RegistryClient,
@@ -167,6 +169,7 @@ pub(super) async fn publish_to_lpm(
     provided_otp: Option<&str>,
     json_output: bool,
     whoami_cache: Option<&tokio::sync::OnceCell<lpm_registry::WhoamiResponse>>,
+    command: &'static str,
 ) -> Result<serde_json::Value, LpmError> {
     // Credentials must not travel over plain HTTP for LPM publish.
     let registry_url = client.base_url();
@@ -186,7 +189,8 @@ pub(super) async fn publish_to_lpm(
         ));
     }
 
-    let second_factor = lpm_second_factor(client, provided_otp, json_output, whoami_cache).await?;
+    let second_factor =
+        lpm_second_factor(client, provided_otp, json_output, whoami_cache, command).await?;
 
     let published_integrity = body
         .version_data
@@ -625,8 +629,8 @@ fn is_valid_otp(value: &str) -> bool {
 mod tests {
     use super::{
         LpmError, LpmPackMetadata, LpmPublishBody, LpmSecondFactor, LpmVersionPayload, OtpFailure,
-        RegistryClient, is_valid_otp, lpm_publish_transport_is_allowed, lpm_second_factor,
-        publish_to_lpm,
+        PUBLISH_COMMAND, RegistryClient, is_valid_otp, lpm_publish_transport_is_allowed,
+        lpm_second_factor, publish_to_lpm,
     };
 
     #[test]
@@ -752,7 +756,14 @@ mod tests {
     async fn lpm_second_factor_leaves_a_2fa_code_to_ask_for_at_the_publish_request() {
         let whoami = whoami_with_mfa(true);
 
-        let factor = lpm_second_factor(&RegistryClient::new(), None, false, Some(&whoami)).await;
+        let factor = lpm_second_factor(
+            &RegistryClient::new(),
+            None,
+            false,
+            Some(&whoami),
+            PUBLISH_COMMAND,
+        )
+        .await;
 
         assert!(matches!(factor, Ok(LpmSecondFactor::Ask)));
     }
@@ -763,8 +774,16 @@ mod tests {
         let without_2fa = whoami_with_mfa(false);
         let client = RegistryClient::new();
 
-        let given = lpm_second_factor(&client, Some("123456"), true, Some(&with_2fa)).await;
-        let none = lpm_second_factor(&client, None, true, Some(&without_2fa)).await;
+        let given = lpm_second_factor(
+            &client,
+            Some("123456"),
+            true,
+            Some(&with_2fa),
+            PUBLISH_COMMAND,
+        )
+        .await;
+        let none =
+            lpm_second_factor(&client, None, true, Some(&without_2fa), PUBLISH_COMMAND).await;
 
         assert!(matches!(given, Ok(LpmSecondFactor::Code(code)) if code == "123456"));
         assert!(matches!(none, Ok(LpmSecondFactor::None)));
@@ -788,8 +807,14 @@ mod tests {
         for mfa_enabled in [false, true] {
             let whoami = whoami_with(mfa_enabled, true);
 
-            let factor =
-                lpm_second_factor(&RegistryClient::new(), None, false, Some(&whoami)).await;
+            let factor = lpm_second_factor(
+                &RegistryClient::new(),
+                None,
+                false,
+                Some(&whoami),
+                PUBLISH_COMMAND,
+            )
+            .await;
 
             assert!(matches!(factor, Ok(LpmSecondFactor::Browser)));
         }
@@ -799,8 +824,14 @@ mod tests {
     async fn lpm_second_factor_sends_a_given_code_from_a_passkey_account() {
         let whoami = whoami_with(true, true);
 
-        let factor =
-            lpm_second_factor(&RegistryClient::new(), Some("123456"), true, Some(&whoami)).await;
+        let factor = lpm_second_factor(
+            &RegistryClient::new(),
+            Some("123456"),
+            true,
+            Some(&whoami),
+            PUBLISH_COMMAND,
+        )
+        .await;
 
         assert!(matches!(factor, Ok(LpmSecondFactor::Code(code)) if code == "123456"));
     }
@@ -815,6 +846,7 @@ mod tests {
                 Some("123456"),
                 json_output,
                 Some(&whoami),
+                PUBLISH_COMMAND,
             )
             .await;
 
@@ -829,7 +861,14 @@ mod tests {
     async fn lpm_second_factor_refuses_json_output_for_a_passkey_account() {
         let whoami = whoami_with(false, true);
 
-        let factor = lpm_second_factor(&RegistryClient::new(), None, true, Some(&whoami)).await;
+        let factor = lpm_second_factor(
+            &RegistryClient::new(),
+            None,
+            true,
+            Some(&whoami),
+            PUBLISH_COMMAND,
+        )
+        .await;
 
         let Err(OtpFailure::Final(error)) = factor else {
             panic!("a passkey account's publish needs a browser approval --json can't wait for");
@@ -846,7 +885,14 @@ mod tests {
     async fn lpm_second_factor_offers_a_code_to_json_output_for_an_account_with_both_factors() {
         let whoami = whoami_with(true, true);
 
-        let factor = lpm_second_factor(&RegistryClient::new(), None, true, Some(&whoami)).await;
+        let factor = lpm_second_factor(
+            &RegistryClient::new(),
+            None,
+            true,
+            Some(&whoami),
+            PUBLISH_COMMAND,
+        )
+        .await;
 
         assert!(matches!(
             factor,
@@ -857,7 +903,14 @@ mod tests {
 
     #[tokio::test]
     async fn lpm_second_factor_reports_a_malformed_code_as_an_invalid_one_time_password() {
-        let factor = lpm_second_factor(&RegistryClient::new(), Some("12345"), true, None).await;
+        let factor = lpm_second_factor(
+            &RegistryClient::new(),
+            Some("12345"),
+            true,
+            None,
+            PUBLISH_COMMAND,
+        )
+        .await;
 
         assert!(matches!(
             factor,
@@ -939,6 +992,7 @@ mod tests {
             None,
             false,
             Some(&whoami),
+            PUBLISH_COMMAND,
         )
         .await
         .expect("the approved publish succeeds");
@@ -958,7 +1012,14 @@ mod tests {
     async fn lpm_second_factor_refuses_json_output_that_would_need_a_code() {
         let whoami = whoami_with_mfa(true);
 
-        let factor = lpm_second_factor(&RegistryClient::new(), None, true, Some(&whoami)).await;
+        let factor = lpm_second_factor(
+            &RegistryClient::new(),
+            None,
+            true,
+            Some(&whoami),
+            PUBLISH_COMMAND,
+        )
+        .await;
 
         assert!(matches!(
             factor,

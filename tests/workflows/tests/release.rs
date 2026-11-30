@@ -3033,6 +3033,10 @@ async fn release_publish_refuses_manifest_drift_after_remote_preflight() {
             .is_some_and(|error| error.contains("changed after release publish preflight")),
         "release publish used stale prepared state: {envelope:#}"
     );
+    assert_eq!(
+        envelope["results"][0]["error_code"], "release",
+        "{envelope:#}"
+    );
 }
 
 #[tokio::test]
@@ -3724,11 +3728,13 @@ async fn release_publish_reports_completed_and_unattempted_packages_after_failur
           "path": "[@lpm.dev/acme.app]",
           "status": "failed",
           "error": "one or more publish targets failed",
+          "error_code": "publish",
           "targets": [
             {
               "registry": "lpm",
               "success": false,
               "error": "[registry] answered 500 Internal Server Error: simulated registry failure",
+              "error_code": "http",
               "duration_ms": "[duration]"
             }
           ]
@@ -3744,6 +3750,63 @@ async fn release_publish_reports_completed_and_unattempted_packages_after_failur
       "warning": "Publishing is not transactional. Successful uploads were not rolled back; retry only failed and not-attempted packages."
     }
     "###);
+}
+
+#[tokio::test]
+async fn release_publish_json_reports_a_member_s_second_factor_refusal_for_the_release_command() {
+    let project = TempProject::empty(
+        r#"{"name":"root","private":true,"version":"0.0.0","workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/guarded/package.json",
+        r#"{"name":"@lpm.dev/acme.guarded","version":"1.0.0"}"#,
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(PUBLISH_PREFLIGHT_PATH))
+        .respond_with(AvailableLpmPublishPreflight)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "username": "test@example.com",
+            "profile_username": "acme",
+            "mfa_enabled": true,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let output = lpm_with_registry(&project, &server.uri())
+        .args(["release", "publish", "--all", "--lpm", "--yes", "--json"])
+        .output()
+        .expect("run release publish for an account that needs a code");
+
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+    let member = &envelope["results"][0];
+    assert_eq!(member["status"], "failed", "{envelope:#}");
+    assert_eq!(member["error_code"], "publish", "{envelope:#}");
+    let target = &member["targets"][0];
+    assert_eq!(target["error_code"], "otp_required", "{envelope:#}");
+    assert!(
+        target["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("`lpm release publish`")),
+        "{envelope:#}"
+    );
+    assert!(
+        target["help"]
+            .as_str()
+            .is_some_and(|help| help.contains("`--otp <CODE>`")),
+        "{envelope:#}"
+    );
+    server.verify().await;
 }
 
 #[tokio::test]

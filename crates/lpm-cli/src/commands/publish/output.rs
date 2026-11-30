@@ -10,7 +10,7 @@ use lpm_security::quality::QualityReport;
 use std::collections::HashMap;
 
 pub(super) fn publish_result_json(result: &PublishResult) -> serde_json::Value {
-    let mut object = serde_json::Map::with_capacity(8);
+    let mut object = serde_json::Map::with_capacity(10);
     object.insert(
         "registry".to_string(),
         serde_json::Value::String(result.target.clone()),
@@ -19,15 +19,24 @@ pub(super) fn publish_result_json(result: &PublishResult) -> serde_json::Value {
         "success".to_string(),
         serde_json::Value::Bool(result.success),
     );
-    object.insert(
-        "error".to_string(),
-        result
-            .error
-            .as_ref()
-            .map_or(serde_json::Value::Null, |error| {
-                serde_json::Value::String(error.clone())
-            }),
-    );
+    match &result.error {
+        Some(failure) => {
+            object.insert(
+                "error".to_string(),
+                serde_json::Value::String(failure.message.clone()),
+            );
+            object.insert(
+                "error_code".to_string(),
+                serde_json::Value::String(failure.code.to_string()),
+            );
+            if let Some(help) = &failure.help {
+                object.insert("help".to_string(), serde_json::Value::String(help.clone()));
+            }
+        }
+        None => {
+            object.insert("error".to_string(), serde_json::Value::Null);
+        }
+    }
     if !result.warnings.is_empty() {
         object.insert("warnings".to_string(), serde_json::json!(result.warnings));
     }
@@ -273,6 +282,11 @@ pub(super) fn format_lpm_publication_notice(
             "Upload succeeded. LPM.dev Registry returned an unrecognized publication status; public availability was not confirmed."
         )),
     }
+}
+
+/// The help a failure gives, as a row under the line that reports it.
+pub(crate) fn format_failure_help(help: &str) -> install_ui::TerminalLine {
+    crate::install_ui::terminal_line!("  {} {}", install_ui::dim("hint"), install_ui::field(help))
 }
 
 /// Where a publish that doesn't wait points the publisher of a Swift

@@ -1,11 +1,12 @@
 use super::npm_artifact::{prepare_npm_target_artifact, sigstore_signing_failed};
 use super::output::{
-    DryRunSummary, format_lpm_publication_notice, format_multi_publish_partial_summary,
-    format_multi_publish_success_summary, format_publish_retry_detail,
-    format_single_publish_success_summary, format_swift_preparation_hint, format_upload_message,
-    lpm_visibility, print_dry_run_summary, print_swift_release_rejection, print_tarball_contents,
-    print_upload_details, publish_check_json, publish_detail, publish_result_json,
-    tarball_files_json, visibility_from_access,
+    DryRunSummary, format_failure_help, format_lpm_publication_notice,
+    format_multi_publish_partial_summary, format_multi_publish_success_summary,
+    format_publish_retry_detail, format_single_publish_success_summary,
+    format_swift_preparation_hint, format_upload_message, lpm_visibility, print_dry_run_summary,
+    print_swift_release_rejection, print_tarball_contents, print_upload_details,
+    publish_check_json, publish_detail, publish_result_json, tarball_files_json,
+    visibility_from_access,
 };
 #[cfg(test)]
 use super::prepare::read_publish_manifest;
@@ -25,9 +26,12 @@ use super::target::{MIN_SCORE_NEEDS_LPM, WAIT_NEEDS_LPM, check_target_flags, res
 use super::types::{
     LpmPublicationStatus, NpmTargetArtifact, NpmTargetArtifactInput, PublicationFailure,
     PublicationWaitResult, PublishProject, PublishQualityGateInput, PublishResult, PublishTarget,
-    ResolvedProvenance, hold_explanation,
+    ReportedFailure, ResolvedProvenance, hold_explanation,
 };
-use super::upload_lpm::{LpmPublishBody, OtpFailure, lpm_second_factor, publish_to_lpm};
+use super::upload_lpm::{
+    LpmPublishBody, OtpFailure, PUBLISH_COMMAND, RELEASE_PUBLISH_COMMAND, lpm_second_factor,
+    publish_to_lpm,
+};
 use super::version_data::{build_publish_version_data, integrity_to_sha512_hex};
 use super::wait::{DEFAULT_PUBLICATION_WAIT_TIMEOUT, wait_for_lpm_publication_with_oidc};
 use crate::commands::skills::author;
@@ -220,13 +224,16 @@ pub(crate) struct PreparedPublish {
     publish_lifecycle_dir: PathBuf,
 }
 
+/// What a publish reports when a target it published to failed.
+pub(crate) const TARGETS_FAILED: &str = "one or more publish targets failed";
+
 pub(crate) struct PublishExecutionReport {
     pub(crate) success: bool,
     pub(crate) results: Vec<serde_json::Value>,
     json_output: bool,
     any_upload_failed: bool,
     publication_failure: Option<PublicationFailure>,
-    lifecycle_error: Option<String>,
+    lifecycle_error: Option<ReportedFailure>,
 }
 
 impl PublishExecutionReport {
@@ -248,9 +255,7 @@ impl PublishExecutionReport {
         if self.json_output || self.lifecycle_error.is_some() {
             Err(LpmError::ExitCode(1))
         } else if self.any_upload_failed {
-            Err(LpmError::Publish(
-                "one or more publish targets failed".into(),
-            ))
+            Err(LpmError::Publish(TARGETS_FAILED.into()))
         } else if let Some(failure) = self.publication_failure {
             Err(LpmError::Registry(failure.summary().into()))
         } else {
@@ -258,17 +263,22 @@ impl PublishExecutionReport {
         }
     }
 
-    pub(crate) fn failure_summary(&self) -> String {
+    /// Why the publish failed, as a release's result for the package
+    /// reports it.
+    pub(crate) fn failure(&self) -> ReportedFailure {
         if let Some(error) = &self.lifecycle_error {
-            return lpm_common::sanitize_terminal_inline(error).into_owned();
+            return ReportedFailure {
+                message: lpm_common::sanitize_terminal_inline(&error.message).into_owned(),
+                ..error.clone()
+            };
         }
         if self.any_upload_failed {
-            return "one or more publish targets failed".into();
+            return ReportedFailure::new(TARGETS_FAILED, "publish");
         }
         if let Some(failure) = self.publication_failure {
-            return failure.summary().into();
+            return ReportedFailure::new(failure.summary(), "registry");
         }
-        "publish failed".into()
+        ReportedFailure::new("publish failed", "publish")
     }
 }
 
@@ -1513,6 +1523,11 @@ async fn execute_prepared_inner(
         publish_lifecycle,
         publish_lifecycle_dir,
     } = prepared;
+    let publish_command = if release_clients.is_some() {
+        RELEASE_PUBLISH_COMMAND
+    } else {
+        PUBLISH_COMMAND
+    };
     let publish_config = publish_config.as_ref();
     let npm_config = publish_config.and_then(|config| config.npm.as_ref());
     let github_config = publish_config.and_then(|config| config.github.as_ref());
@@ -1828,8 +1843,14 @@ async fn execute_prepared_inner(
         lpm_dev_has_the_version =
             refuse_before_any_publish_what_lpm_dev_refuses(client, lpm_source, &version).await?;
         if lpm_dev_has_the_version.is_none()
-            && let Err(OtpFailure::Final(error)) =
-                lpm_second_factor(client, otp.as_deref(), json_output, lpm_whoami_cache).await
+            && let Err(OtpFailure::Final(error)) = lpm_second_factor(
+                client,
+                otp.as_deref(),
+                json_output,
+                lpm_whoami_cache,
+                publish_command,
+            )
+            .await
         {
             return Err(error);
         }
@@ -1922,6 +1943,7 @@ async fn execute_prepared_inner(
                         otp.as_deref(),
                         json_output,
                         lpm_whoami_cache,
+                        publish_command,
                     )
                     .await?;
                     drop(upload_spinner);
@@ -1995,19 +2017,15 @@ async fn execute_prepared_inner(
                             duration,
                         });
                     }
-                    Err(e) => {
-                        if !json_output {
-                            let error = e.to_string();
-                            install_ui::warn_untrusted(&format!(
-                                "LPM publish failed: {}",
-                                lpm_common::sanitize_terminal_inline(&error)
-                            ));
-                        }
+                    Err(error @ LpmError::ExitCode(crate::prompt::PROMPT_CANCELLED_EXIT_CODE)) => {
+                        return Err(error);
+                    }
+                    Err(error) => {
                         results.push(PublishResult {
                             warnings: Vec::new(),
                             target: "lpm".into(),
                             success: false,
-                            error: Some(e.to_string()),
+                            error: Some(failed_target(&error, "LPM", json_output)),
                             auth: None,
                             publication_status: None,
                             current_latest_version: None,
@@ -2231,7 +2249,7 @@ async fn execute_prepared_inner(
                         warnings: Vec::new(),
                         target: target.output_key(),
                         success: npm_result.success,
-                        error: npm_result.error,
+                        error: npm_result.error.map(ReportedFailure::npm_refusal),
                         auth: auth_source,
                         publication_status: None,
                         current_latest_version: None,
@@ -2245,21 +2263,16 @@ async fn execute_prepared_inner(
                 // This ensures the loop always continues to the next target.
                 match npm_target_result {
                     Ok(result) => results.push(result),
-                    Err(e) => {
+                    Err(error @ LpmError::ExitCode(crate::prompt::PROMPT_CANCELLED_EXIT_CODE)) => {
+                        return Err(error);
+                    }
+                    Err(error) => {
                         let duration = start.elapsed();
-                        if !json_output {
-                            let error = e.to_string();
-                            install_ui::warn_untrusted(&format!(
-                                "{} publish failed: {}",
-                                lpm_common::sanitize_terminal_inline(target.display_name()),
-                                lpm_common::sanitize_terminal_inline(&error)
-                            ));
-                        }
                         results.push(PublishResult {
                             warnings: Vec::new(),
                             target: target.output_key(),
                             success: false,
-                            error: Some(e.to_string()),
+                            error: Some(failed_target(&error, target.display_name(), json_output)),
                             auth: None,
                             publication_status: None,
                             current_latest_version: None,
@@ -2340,7 +2353,7 @@ async fn execute_prepared_inner(
         lifecycle
             .run_after_publish(&publish_lifecycle_dir, json_output)
             .err()
-            .map(|error| error.to_string())
+            .map(|error| ReportedFailure::from_error(&error))
     } else {
         None
     };
@@ -2357,7 +2370,7 @@ async fn execute_prepared_inner(
             "results": results.iter().map(publish_result_json).collect::<Vec<_>>(),
         });
         if let Some(error) = &lifecycle_error {
-            json["lifecycle_error"] = serde_json::Value::String(error.clone());
+            json["lifecycle_error"] = serde_json::Value::String(error.message.clone());
             json["retry_warning"] = serde_json::Value::String(
                 "The upload succeeded and this package version may already exist; inspect the registry before retrying."
                     .into(),
@@ -2367,7 +2380,7 @@ async fn execute_prepared_inner(
     } else if emit_summary && let Some(error) = &lifecycle_error {
         install_ui::warn_untrusted(&format!(
             "Upload succeeded, but a publish lifecycle script failed: {}",
-            lpm_common::sanitize_terminal_inline(error)
+            lpm_common::sanitize_terminal_inline(&error.message)
         ));
         install_ui::warn(
             "This package version may already exist; inspect the registry before retrying.",
@@ -2411,6 +2424,23 @@ async fn execute_prepared_inner(
         publication_failure,
         lifecycle_error,
     })
+}
+
+/// What the result of a target that failed with `error` reports, after
+/// telling human output that `display`'s publish failed and what to do.
+fn failed_target(error: &LpmError, display: &str, json_output: bool) -> ReportedFailure {
+    let failure = ReportedFailure::from_error(error);
+    if !json_output {
+        install_ui::warn_untrusted(&format!(
+            "{} publish failed: {}",
+            lpm_common::sanitize_terminal_inline(display),
+            lpm_common::sanitize_terminal_inline(&failure.message)
+        ));
+        if let Some(help) = &failure.help {
+            install_ui::detail_line(format_failure_help(help));
+        }
+    }
+    failure
 }
 
 fn prepare_rewritten_target_tarballs(

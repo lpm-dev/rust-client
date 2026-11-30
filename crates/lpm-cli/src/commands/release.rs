@@ -523,12 +523,11 @@ async fn publish_intent_members(
                 options,
                 validate_workspace_generation,
             ) {
-                let error_summary = release_publish_error_summary(&error);
                 append_failed_and_unattempted_results(
                     &mut results,
                     member,
                     &members[index + 1..],
-                    &error_summary,
+                    &release_publish_failure(&error),
                     &[],
                 );
                 emit_release_publish_results(
@@ -565,12 +564,11 @@ async fn publish_intent_members(
         {
             Ok(prepared) => prepared,
             Err(error) => {
-                let error_summary = release_publish_error_summary(&error);
                 append_failed_and_unattempted_results(
                     &mut results,
                     member,
                     &members[index + 1..],
-                    &error_summary,
+                    &release_publish_failure(&error),
                     &[],
                 );
                 emit_release_publish_results(
@@ -593,12 +591,11 @@ async fn publish_intent_members(
                 });
             drop(prepared);
             if let Err(error) = lifecycle_result {
-                let error_summary = release_publish_error_summary(&error);
                 append_failed_and_unattempted_results(
                     &mut results,
                     member,
                     &members[index + 1..],
-                    &error_summary,
+                    &release_publish_failure(&error),
                     &[],
                 );
                 emit_release_publish_results(
@@ -624,12 +621,11 @@ async fn publish_intent_members(
         match publish_result {
             Ok(report) if report.success => {}
             Ok(report) => {
-                let failure_summary = report.failure_summary();
                 append_failed_and_unattempted_results(
                     &mut results,
                     member,
                     &members[index + 1..],
-                    &failure_summary,
+                    &report.failure(),
                     &report.results,
                 );
                 emit_release_publish_results(
@@ -654,7 +650,7 @@ async fn publish_intent_members(
                 declined.push(format!("{name}@{version}"));
                 continue;
             }
-            Err(error @ LpmError::ExitCode(130)) => {
+            Err(error @ LpmError::ExitCode(crate::prompt::PROMPT_CANCELLED_EXIT_CODE)) => {
                 append_interrupted_and_unattempted_results(
                     &mut results,
                     member,
@@ -670,12 +666,11 @@ async fn publish_intent_members(
                 return Err(error);
             }
             Err(error) => {
-                let error_summary = release_publish_error_summary(&error);
                 append_failed_and_unattempted_results(
                     &mut results,
                     member,
                     &members[index + 1..],
-                    &error_summary,
+                    &release_publish_failure(&error),
                     &[],
                 );
                 emit_release_publish_results(
@@ -725,7 +720,7 @@ fn append_failed_and_unattempted_results(
     results: &mut Vec<serde_json::Value>,
     failed: &ReleasePublishMember,
     remaining: &[ReleasePublishMember],
-    error: &str,
+    failure: &publish::ReportedFailure,
     target_results: &[serde_json::Value],
 ) {
     let mut failed_result = serde_json::json!({
@@ -733,8 +728,12 @@ fn append_failed_and_unattempted_results(
         "version": failed.intent.package_version(),
         "path": failed.path,
         "status": "failed",
-        "error": error,
+        "error": failure.message,
+        "error_code": failure.code,
     });
+    if let Some(help) = &failure.help {
+        failed_result["help"] = serde_json::Value::String(help.clone());
+    }
     if !target_results.is_empty() {
         failed_result["targets"] = serde_json::Value::Array(target_results.to_vec());
     }
@@ -810,13 +809,19 @@ fn retry_scope(results: &[serde_json::Value]) -> String {
     }
 }
 
-fn release_publish_error_summary(error: &LpmError) -> String {
+/// Why a package failed to publish, as the release's result for it
+/// reports it.
+fn release_publish_failure(error: &LpmError) -> publish::ReportedFailure {
     match error {
-        LpmError::ExitCode(_) => "one or more publish targets failed".to_string(),
-        error => lpm_common::sanitize_terminal_inline(&error.to_string())
-            .chars()
-            .take(500)
-            .collect(),
+        LpmError::ExitCode(_) => publish::ReportedFailure::new(publish::TARGETS_FAILED, "publish"),
+        error => {
+            let mut failure = publish::ReportedFailure::from_error(error);
+            failure.message = lpm_common::sanitize_terminal_inline(&failure.message)
+                .chars()
+                .take(500)
+                .collect();
+            failure
+        }
     }
 }
 
@@ -864,6 +869,9 @@ fn emit_release_publish_results(
                 let version = result["version"].as_str().unwrap_or("unknown");
                 let error = result["error"].as_str().unwrap_or("publish failed");
                 install_ui::failed_untrusted(&format!("{name}@{version}: {error}"));
+                if let Some(help) = result["help"].as_str() {
+                    install_ui::detail_line(publish::format_failure_help(help));
+                }
             }
         }
         if let Some(warning) = &warning {

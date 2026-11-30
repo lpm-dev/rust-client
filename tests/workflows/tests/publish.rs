@@ -808,6 +808,146 @@ async fn publish_reports_a_malformed_otp_before_any_target_publishes() {
     assert_eq!(uploads(&mock).await, (0, 0), "{stdout}");
 }
 
+/// A project `lpm publish` publishes to lpm.dev alone, as it does when
+/// neither `lpm.json` nor a flag names a target.
+fn lpm_dev_only_project(name: &str) -> TempProject {
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"@lpm.dev/testuser.{name}","version":"1.0.0","main":"index.js","license":"MIT"}}"#
+    ));
+    project.write_file("index.js", "module.exports = {}");
+    project
+}
+
+async fn mount_second_factors(mock: &MockRegistry, authenticator: bool, passkey: bool) {
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "username": "test@example.com",
+            "profile_username": "testuser",
+            "mfa_enabled": authenticator,
+            "passkey_enabled": passkey,
+        })))
+        .mount(mock.server())
+        .await;
+}
+
+#[tokio::test]
+async fn publish_json_to_lpm_dev_alone_reports_its_second_factor_refusal_with_code_and_help() {
+    for (authenticator, passkey, otp, error_code, help) in [
+        (true, false, None, "otp_required", "`--otp <CODE>`"),
+        (
+            false,
+            true,
+            None,
+            "browser_approval_required",
+            "approves publishes in the browser with its passkey",
+        ),
+        (
+            true,
+            false,
+            Some("12345"),
+            "otp_invalid",
+            "fresh 6-digit code",
+        ),
+    ] {
+        let mock = MockRegistry::start().await;
+        mount_second_factors(&mock, authenticator, passkey).await;
+        let project = lpm_dev_only_project("second-factor");
+        let mut command = lpm_with_registry(&project, &mock.url());
+        command.args(["--json", "publish", "--yes", "--token", "test-token-123"]);
+        if let Some(otp) = otp {
+            command.args(["--otp", otp]);
+        }
+
+        let output = command.output().unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{error_code}: {stdout}");
+        let envelope = parse_json_output(&output.stdout);
+        let result = &envelope["results"][0];
+        assert_eq!(result["registry"], "lpm", "{stdout}");
+        assert_eq!(result["error_code"], error_code, "{stdout}");
+        assert!(
+            result["help"]
+                .as_str()
+                .is_some_and(|text| text.contains(help)),
+            "{stdout}"
+        );
+        if error_code != "browser_approval_required" {
+            assert!(
+                result["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("`lpm publish`")),
+                "{stdout}"
+            );
+        }
+        assert_eq!(uploads(&mock).await, (0, 0), "{stdout}");
+    }
+}
+
+#[test]
+fn publish_prints_the_help_of_a_target_s_failure_under_it() {
+    let project = lpm_dev_only_project("second-factor-help");
+
+    let output = lpm(&project)
+        .args([
+            "publish",
+            "--yes",
+            "--token",
+            "test-token-123",
+            "--otp",
+            "12345",
+        ])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    let failure = stderr
+        .find("LPM publish failed: invalid or expired one-time password for `lpm publish`")
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(
+        stderr[failure..].contains("Get a fresh 6-digit code from your authenticator."),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn publish_json_reports_a_version_lpm_dev_already_has_as_version_exists_in_its_result() {
+    let mock = MockRegistry::start().await;
+    mount_preflight(
+        &mock,
+        403,
+        serde_json::json!({
+            "error": "Version 1.0.0 already exists. You cannot overwrite versions.",
+            "code": "VERSION_EXISTS",
+        }),
+    )
+    .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .mount(mock.server())
+        .await;
+    let project = lpm_and_npm_project("existing-version-result", &mock.url());
+
+    let output = publish_to_lpm_and_npm(&project, &mock.url());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let envelope = parse_json_output(&output.stdout);
+    let results = envelope["results"].as_array().expect("target results");
+    let lpm_result = results
+        .iter()
+        .find(|result| result["registry"] == "lpm")
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert_eq!(lpm_result["error_code"], "version_exists", "{stdout}");
+    let npm_result = results
+        .iter()
+        .find(|result| result["registry"] == "npm")
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert_eq!(npm_result["success"], true, "{stdout}");
+    assert!(npm_result.get("error_code").is_none(), "{stdout}");
+}
+
 #[tokio::test]
 async fn publish_dry_run_reports_a_version_lpm_dev_already_has_as_version_exists() {
     let mock = MockRegistry::start().await;
