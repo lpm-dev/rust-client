@@ -6,6 +6,7 @@ use super::{
     wait_child_until_exited_unreaped,
 };
 use lpm_common::LpmError;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,33 +16,61 @@ use std::time::{Duration, Instant};
 /// The longest stretch of a failed Swift command's diagnostics a message shows.
 const SWIFT_DIAGNOSTIC_CHARS: usize = 4096;
 
-/// The longest line of a Swift command's own output LPM passes on. A longer
-/// line is left out whole: cutting it could split a URL ahead of the `@`
-/// that ends its credentials.
+/// The longest line of a Swift command's own output LPM passes on, counting
+/// an escape sequence still open in it. A longer line is left out whole:
+/// cutting it could split a URL ahead of the `@` that ends its credentials.
 const SWIFT_OUTPUT_LINE_BYTES: usize = 64 * 1024;
 
 /// How many bytes of a Swift command's output lines may wait for LPM's
-/// stderr. A line that finds the queue full is left out and counted, so a
+/// stderr, each line charged [`SWIFT_OUTPUT_QUEUE_ENTRY_BYTES`] beyond its
+/// text. A line that finds the queue full is left out and counted, so a
 /// stderr nobody reads can't stop the reader that keeps the command's pipe
 /// from filling up, and the command from exiting.
 const SWIFT_OUTPUT_QUEUE_BYTES: usize = 1024 * 1024;
 
-/// How long the pipe of a Swift command that exited may go without output
-/// before LPM stops reading it, since a process the command started can
-/// keep it open, and how long LPM's stderr may go without taking a line
-/// before LPM stops writing the command's output to it.
-const SWIFT_OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(500);
+/// What a queued line costs beyond its text: its slot in the queue and the
+/// allocation its text lives in, so blank lines fill the queue as surely as
+/// long ones.
+const SWIFT_OUTPUT_QUEUE_ENTRY_BYTES: usize = 64;
+
+/// How long a Swift command's output may take once the command exits.
+const SWIFT_OUTPUT_DRAIN: DrainLimits = DrainLimits {
+    grace: Duration::from_millis(500),
+    after_exit: Duration::from_secs(10),
+};
+
+/// How often a wait on a Swift command's output checks whether it should
+/// stop, since stopping doesn't wake it.
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+
+const UNFINISHED_SEQUENCE_NOTE: &str =
+    "[Swift output ended inside an unfinished escape sequence, which was left out]\n";
+
+const CUT_SHORT_NOTE: &str = "[Swift output after it exited was cut short]\n";
+
+/// How long LPM waits on a Swift command's output once the command exits,
+/// since a process the command started can keep its pipe open, and on the
+/// stderr LPM passes it to.
+#[derive(Clone, Copy)]
+struct DrainLimits {
+    /// How long the pipe may go without output before LPM stops reading
+    /// it, and LPM's stderr without taking any before LPM stops writing.
+    grace: Duration,
+    /// How long LPM reads the pipe after the command exited, however much
+    /// keeps coming.
+    after_exit: Duration,
+}
 
 /// What `swift` or `xcodebuild` printed, with each URL's userinfo and query
 /// removed, since SwiftPM quotes dependency URLs as `Package.swift` and
-/// `Package.resolved` spell them, token and all. Only escape sequences go
-/// before the redactor runs: one inside a URL's credentials would end the
-/// URL for it. Every other control or invisible character stays until the
-/// caller sanitizes the redacted text for display, since the `?` that
-/// sanitizing puts in its place reads to the redactor as a query.
+/// `Package.resolved` spell them, token and all. Escape sequences, controls
+/// and invisible characters go before the redactor runs, tabs and line
+/// breaks aside: one inside a URL could hide it from the redactor, and the
+/// `?` the display sanitizer would put in its place reads to the redactor
+/// as a query. The caller sanitizes the redacted text for display.
 fn redacted_tool_text(output: &str) -> String {
-    let unescaped = lpm_common::strip_terminal_escapes(output);
-    lpm_http::redact_urls_in_text(&unescaped).into_owned()
+    let visible = lpm_common::untrusted_text_for_redaction(output);
+    lpm_http::redact_urls_in_text(&visible).into_owned()
 }
 
 /// Why a Swift command failed: how it ended (an exit status, or the signal
@@ -67,11 +96,24 @@ pub(crate) fn tool_diagnostic(output: &[u8]) -> String {
     lpm_common::sanitize_terminal_inline(&redacted_tool_text(&output)).into_owned()
 }
 
+/// One line of a Swift command's output, its escape sequences already
+/// removed, without every control and invisible character but its tabs, as
+/// [`redacted_tool_text`] prepares text for the redactor.
+fn visible_line(line: &str) -> Cow<'_, str> {
+    let visible = lpm_common::untrusted_text_for_redaction(line);
+    if !visible.contains('\r') {
+        return visible;
+    }
+    Cow::Owned(visible.replace('\r', ""))
+}
+
 /// A Swift command's output, as read from its pipe, cut into lines fit for
 /// LPM's stderr. Escape sequences are removed first, across reads and line
-/// breaks, so one spanning lines can't split a URL from the `@` that ends
-/// its credentials; then each line's URL credentials are removed, and the
-/// line is sanitized for display last. A line longer than
+/// breaks: a line a sequence holds open waits for it to close and is joined
+/// to the text after it, so one spanning lines can't split a URL from the
+/// `@` that ends its credentials. Then each line is made visible as
+/// [`visible_line`] makes it, its URL credentials are removed, and it is
+/// sanitized for display last. A line longer than
 /// [`SWIFT_OUTPUT_LINE_BYTES`] is left out with a note saying so.
 #[derive(Default)]
 struct ToolOutputLines {
@@ -100,15 +142,40 @@ impl ToolOutputLines {
         self.joined = joined;
     }
 
-    /// Passes the last line on, even without its newline.
+    /// Passes the last line on once the pipe closed, even without its
+    /// newline, unless an escape sequence still holds it open: what would
+    /// have followed the sequence is unknown, so the line is left out with
+    /// a note.
     fn finish(&mut self, emit: &mut impl FnMut(String)) {
         if !self.utf8_tail.is_empty() {
             self.utf8_tail.clear();
             self.text("\u{FFFD}", emit);
         }
-        if !self.line.is_empty() || self.too_long {
+        if self.escapes.in_sequence() {
+            self.clear();
+            emit(UNFINISHED_SEQUENCE_NOTE.to_owned());
+        } else if !self.line.is_empty() || self.too_long {
             self.end_line(emit);
         }
+    }
+
+    /// Leaves out the line in progress, for output LPM reads no further,
+    /// since what it shows so far could be a URL whose `@` was still to
+    /// come, and returns whether there was one.
+    fn abandon(&mut self) -> bool {
+        let unfinished = !self.utf8_tail.is_empty()
+            || !self.line.is_empty()
+            || self.too_long
+            || self.escapes.in_sequence();
+        self.clear();
+        unfinished
+    }
+
+    fn clear(&mut self) {
+        self.utf8_tail.clear();
+        self.escapes.reset();
+        self.line.clear();
+        self.too_long = false;
     }
 
     fn decode(&mut self, bytes: &[u8], emit: &mut impl FnMut(String)) {
@@ -130,14 +197,49 @@ impl ToolOutputLines {
     }
 
     fn text(&mut self, text: &str, emit: &mut impl FnMut(String)) {
-        let text = self.escapes.strip(text);
-        let mut rest: &str = &text;
-        while let Some(end) = rest.find('\n') {
-            self.extend(&rest[..end]);
-            self.end_line(emit);
-            rest = &rest[end + 1..];
+        let mut rest = text;
+        while !rest.is_empty() {
+            let (piece, after) = rest.split_at(self.next_piece_len(rest));
+            rest = after;
+            let stripped = self.escapes.strip(piece);
+            let mut stripped: &str = &stripped;
+            while let Some(end) = stripped.find('\n') {
+                self.extend(&stripped[..end]);
+                self.end_line(emit);
+                stripped = &stripped[end + 1..];
+            }
+            self.extend(stripped);
+            if self.held_bytes() > SWIFT_OUTPUT_LINE_BYTES {
+                // A sequence this long is a stray one rather than one around
+                // a URL's parts: what follows reads as text again, and the
+                // rest of its line is left out with the line.
+                self.escapes.reset();
+                self.line.clear();
+                self.too_long = true;
+            }
         }
-        self.extend(rest);
+    }
+
+    /// The bytes of the line in progress and of an escape sequence open in
+    /// it.
+    #[inline]
+    fn held_bytes(&self) -> usize {
+        self.line.len() + self.escapes.open_sequence_bytes()
+    }
+
+    /// How much of `text` to strip next: at least one character, and no
+    /// more than takes the line in progress one byte past
+    /// [`SWIFT_OUTPUT_LINE_BYTES`], so a sequence that runs past the limit is
+    /// given up on where it passes it.
+    fn next_piece_len(&self, text: &str) -> usize {
+        let budget = (SWIFT_OUTPUT_LINE_BYTES + 1).saturating_sub(self.held_bytes());
+        if budget >= text.len() {
+            return text.len();
+        }
+        match text.floor_char_boundary(budget) {
+            0 => text.ceil_char_boundary(1),
+            end => end,
+        }
     }
 
     fn extend(&mut self, text: &str) {
@@ -160,7 +262,8 @@ impl ToolOutputLines {
             )
         } else {
             let line = self.line.strip_suffix('\r').unwrap_or(&self.line);
-            let redacted = lpm_http::redact_urls_in_text(line);
+            let visible = visible_line(line);
+            let redacted = lpm_http::redact_urls_in_text(&visible);
             lpm_common::sanitize_terminal_multiline(&redacted).into_owned()
         };
         rendered.push('\n');
@@ -174,33 +277,67 @@ impl ToolOutputLines {
 enum Forwarded {
     /// A line of the command's output, newline included.
     Line(String),
-    /// How many lines the full queue left out at this point.
+    /// How many lines were left out at this point.
     Dropped(usize),
+    /// The reader stopped reading output that kept coming after the
+    /// command exited.
+    CutShort,
 }
 
 impl Forwarded {
-    fn dropped_note(count: usize) -> String {
-        if count == 1 {
-            "[1 line of Swift output was not shown]\n".to_owned()
-        } else {
-            format!("[{count} lines of Swift output were not shown]\n")
+    fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Line(line) => Cow::Borrowed(line),
+            Self::Dropped(count) => Cow::Owned(dropped_note(*count)),
+            Self::CutShort => Cow::Borrowed(CUT_SHORT_NOTE),
         }
+    }
+
+    /// How many of the command's lines this entry stands for.
+    fn lines(&self) -> usize {
+        match self {
+            Self::Line(_) => 1,
+            Self::Dropped(count) => *count,
+            Self::CutShort => 0,
+        }
+    }
+}
+
+fn dropped_note(count: usize) -> String {
+    if count == 1 {
+        "[1 line of Swift output was not shown]\n".to_owned()
+    } else {
+        format!("[{count} lines of Swift output were not shown]\n")
     }
 }
 
 #[derive(Default)]
 struct ForwardingState {
     queue: VecDeque<Forwarded>,
+    /// What the queued lines cost against [`SWIFT_OUTPUT_QUEUE_BYTES`].
     queued_bytes: usize,
-    /// Lines left out since the last one queued.
+    /// Lines left out since the last entry queued.
     dropped: usize,
     reader_done: bool,
     writer_done: bool,
-    /// Set once nothing more is written: the command was cancelled, or
-    /// LPM's stderr failed or stopped taking lines.
+    /// Set once nothing more is written but a note of what was left out:
+    /// the command was cancelled, or LPM's stderr failed or stopped taking
+    /// output.
     abandoned: bool,
-    /// How many entries the writer wrote, which shows it is moving.
-    written: u64,
+    /// How many lines the abandoned output left out, for the note the
+    /// writer prints if the write it was blocked in returns.
+    unshown: usize,
+    /// How many writes took some output, which shows the writer is moving.
+    progress: u64,
+}
+
+/// What the writer does next.
+enum Next {
+    Write(Forwarded),
+    /// The reader is done and everything it queued was written.
+    Done,
+    /// The output was abandoned, leaving out this many lines.
+    Abandoned(usize),
 }
 
 /// A Swift command's output on its way from the pipe its stdout and stderr
@@ -218,25 +355,30 @@ struct ToolOutputForwarding {
     /// Tells the reader to stop reading and close the pipe.
     stopped: AtomicBool,
     /// When the command exited. From then on, the reader stops once the
-    /// pipe has gone the grace period without output.
+    /// pipe has gone the grace period without output, or the time allowed
+    /// after exit has passed.
     exited_at: OnceLock<Instant>,
 }
 
 impl ToolOutputForwarding {
-    /// Starts passing what the command writes to `pipe` on to `sink`.
-    fn start(
-        pipe: std::io::PipeReader,
-        sink: impl Write + Send + 'static,
-        grace: Duration,
-    ) -> std::io::Result<Arc<Self>> {
-        lpm_common::process_output::prepare_reader(&pipe)?;
-        let forwarding = Arc::new(Self {
+    fn new() -> Self {
+        Self {
             state: Mutex::new(ForwardingState::default()),
             queued: Condvar::new(),
             finished: Condvar::new(),
             stopped: AtomicBool::new(false),
             exited_at: OnceLock::new(),
-        });
+        }
+    }
+
+    /// Starts passing what the command writes to `pipe` on to `sink`.
+    fn start(
+        pipe: std::io::PipeReader,
+        sink: impl Write + Send + 'static,
+        limits: DrainLimits,
+    ) -> std::io::Result<Arc<Self>> {
+        lpm_common::process_output::prepare_reader(&pipe)?;
+        let forwarding = Arc::new(Self::new());
         let writer = Arc::clone(&forwarding);
         std::thread::Builder::new()
             .name("swift-output-writer".into())
@@ -249,7 +391,7 @@ impl ToolOutputForwarding {
             .name("swift-output-reader".into())
             .spawn(move || {
                 let _finished = OnThreadEnd(&reader, Self::reader_finished);
-                read_tool_output(pipe, &reader, grace);
+                read_tool_output(pipe, &reader, limits);
             });
         if let Err(error) = spawned {
             forwarding.stop();
@@ -278,25 +420,51 @@ impl ToolOutputForwarding {
         if state.abandoned {
             return;
         }
-        if !state.queue.is_empty() && state.queued_bytes + line.len() > SWIFT_OUTPUT_QUEUE_BYTES {
+        let cost = line.len() + SWIFT_OUTPUT_QUEUE_ENTRY_BYTES;
+        if !state.queue.is_empty() && state.queued_bytes + cost > SWIFT_OUTPUT_QUEUE_BYTES {
             state.dropped += 1;
             return;
         }
+        Self::queue_dropped(&mut state);
+        state.queued_bytes += cost;
+        state.queue.push_back(Forwarded::Line(line));
+        drop(state);
+        self.queued.notify_one();
+    }
+
+    /// Queues the count of lines left out since the last entry, if any.
+    fn queue_dropped(state: &mut ForwardingState) {
         if state.dropped > 0 {
             let dropped = std::mem::take(&mut state.dropped);
             state.queue.push_back(Forwarded::Dropped(dropped));
         }
-        state.queued_bytes += line.len();
-        state.queue.push_back(Forwarded::Line(line));
+    }
+
+    /// Counts a line the reader left out.
+    fn leave_out_line(&self) {
+        let mut state = self.lock();
+        if !state.abandoned {
+            state.dropped += 1;
+        }
+    }
+
+    /// Notes that the reader stopped reading output that kept coming after
+    /// the command exited.
+    fn cut_short(&self) {
+        let mut state = self.lock();
+        if state.abandoned {
+            return;
+        }
+        Self::queue_dropped(&mut state);
+        state.queue.push_back(Forwarded::CutShort);
         drop(state);
         self.queued.notify_one();
     }
 
     fn reader_finished(&self) {
         let mut state = self.lock();
-        if state.dropped > 0 && !state.abandoned {
-            let dropped = std::mem::take(&mut state.dropped);
-            state.queue.push_back(Forwarded::Dropped(dropped));
+        if !state.abandoned {
+            Self::queue_dropped(&mut state);
         }
         state.reader_done = true;
         drop(state);
@@ -304,23 +472,21 @@ impl ToolOutputForwarding {
         self.finished.notify_all();
     }
 
-    /// The next entry to write, once there is one, or `None` when the
-    /// reader is done and everything it queued was written, or the output
-    /// was abandoned.
-    fn next_to_write(&self) -> Option<Forwarded> {
+    /// What the writer does next, once there is something.
+    fn next_to_write(&self) -> Next {
         let mut state = self.lock();
         loop {
             if state.abandoned {
-                return None;
+                return Next::Abandoned(std::mem::take(&mut state.unshown));
             }
             if let Some(entry) = state.queue.pop_front() {
                 if let Forwarded::Line(line) = &entry {
-                    state.queued_bytes -= line.len();
+                    state.queued_bytes -= line.len() + SWIFT_OUTPUT_QUEUE_ENTRY_BYTES;
                 }
-                return Some(entry);
+                return Next::Write(entry);
             }
             if state.reader_done {
-                return None;
+                return Next::Done;
             }
             state = self
                 .queued
@@ -329,8 +495,8 @@ impl ToolOutputForwarding {
         }
     }
 
-    fn wrote(&self) {
-        self.lock().written += 1;
+    fn progressed(&self) {
+        self.lock().progress += 1;
     }
 
     fn writer_finished(&self) {
@@ -342,12 +508,21 @@ impl ToolOutputForwarding {
         self.lock().abandoned
     }
 
-    /// Leaves out what is queued and anything the reader queues later.
+    /// The lines the abandoned output left out that no note has counted.
+    fn take_unshown(&self) -> usize {
+        std::mem::take(&mut self.lock().unshown)
+    }
+
+    /// Leaves out what is queued and anything the reader queues later,
+    /// counting the lines left out for the writer's note.
     fn abandon_output(&self) {
         let mut state = self.lock();
-        state.abandoned = true;
-        state.queue.clear();
-        state.queued_bytes = 0;
+        if !state.abandoned {
+            state.abandoned = true;
+            let queued: usize = state.queue.drain(..).map(|entry| entry.lines()).sum();
+            state.unshown = queued + std::mem::take(&mut state.dropped);
+            state.queued_bytes = 0;
+        }
         drop(state);
         self.queued.notify_one();
         self.finished.notify_all();
@@ -365,10 +540,15 @@ impl ToolOutputForwarding {
 
     /// Waits for the reader to finish and the writer to write what was
     /// queued. The writer is given up on, and the rest of the output with
-    /// it, once it goes `grace` without writing an entry; everything is
+    /// it, once its writes go `grace` without taking any; everything is
     /// given up on when `cancel` is cancelled.
     fn wait_until_written(&self, grace: Duration, cancel: Option<&ProcessCancellation>) {
         let cancelled = || cancel.is_some_and(ProcessCancellation::is_cancelled);
+        let slice = if cancel.is_some() {
+            STOP_CHECK_INTERVAL.min(grace)
+        } else {
+            grace
+        };
         let mut state = self.lock();
         while !state.reader_done {
             if cancelled() {
@@ -376,19 +556,20 @@ impl ToolOutputForwarding {
                 self.stop();
                 return;
             }
-            state = self.wait_for_finish(state, grace);
+            state = self.wait_for_finish(state, slice);
         }
-        let mut written = state.written;
+        let mut progress = state.progress;
         let mut progressed = Instant::now();
         while !state.writer_done && !state.abandoned {
-            if cancelled() || progressed.elapsed() >= grace {
+            let left = grace.saturating_sub(progressed.elapsed());
+            if cancelled() || left.is_zero() {
                 drop(state);
-                self.abandon_output();
+                self.stop();
                 return;
             }
-            state = self.wait_for_finish(state, grace);
-            if state.written != written {
-                written = state.written;
+            state = self.wait_for_finish(state, slice.min(left));
+            if state.progress != progress {
+                progress = state.progress;
                 progressed = Instant::now();
             }
         }
@@ -405,95 +586,178 @@ impl Drop for OnThreadEnd<'_> {
     }
 }
 
+/// Why the reader stopped reading a command's pipe.
+enum ReadEnd {
+    /// Everything that holds the pipe closed it.
+    Closed,
+    /// LPM stopped the reader.
+    Stopped,
+    /// The pipe went the grace period without output after the command
+    /// exited.
+    Idle,
+    /// Output kept coming for the whole time allowed after the command
+    /// exited.
+    CutShort,
+    /// Reading or waiting on the pipe failed.
+    Failed,
+}
+
 /// Reads `pipe` until it closes, LPM stops the reader, or the command has
-/// exited and the pipe then goes `grace` without output, queuing each line.
+/// exited and the pipe then goes `limits.grace` without output or
+/// `limits.after_exit` passes, queuing each line. Only a closed pipe ends
+/// the last line: otherwise a line still unfinished is counted as left out.
 fn read_tool_output(
     mut pipe: std::io::PipeReader,
     forwarding: &ToolOutputForwarding,
-    grace: Duration,
+    limits: DrainLimits,
 ) {
     let mut lines = ToolOutputLines::default();
     let mut queue = |line: String| forwarding.queue_line(line);
     let mut chunk = [0u8; 16 * 1024];
     let mut last_read = Instant::now();
-    loop {
+    let end = loop {
         if forwarding.stopped.load(Ordering::Acquire) {
-            return;
+            break ReadEnd::Stopped;
+        }
+        let exited_at = forwarding.exited_at.get().copied();
+        if exited_at.is_some_and(|exited_at| exited_at.elapsed() >= limits.after_exit) {
+            break ReadEnd::CutShort;
         }
         match lpm_common::process_output::read_available(&mut pipe, &mut chunk) {
-            Ok(Some(0)) => break,
+            Ok(Some(0)) => break ReadEnd::Closed,
             Ok(Some(read)) => {
                 last_read = Instant::now();
                 lines.push(&chunk[..read], &mut queue);
             }
             Ok(None) => {
-                let wait = match forwarding.exited_at.get() {
-                    None => grace,
-                    Some(&exited_at) => {
-                        match grace.checked_sub(last_read.max(exited_at).elapsed()) {
-                            Some(left) if !left.is_zero() => left,
-                            _ => break,
-                        }
+                let mut wait = STOP_CHECK_INTERVAL;
+                if let Some(exited_at) = exited_at {
+                    let idle_left = limits
+                        .grace
+                        .saturating_sub(last_read.max(exited_at).elapsed());
+                    if idle_left.is_zero() {
+                        break ReadEnd::Idle;
                     }
-                };
+                    let exit_left = limits.after_exit.saturating_sub(exited_at.elapsed());
+                    wait = wait.min(idle_left).min(exit_left);
+                }
                 if lpm_common::process_output::wait_readable(&pipe, wait).is_err() {
-                    break;
+                    break ReadEnd::Failed;
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(_) => break ReadEnd::Failed,
         }
-    }
-    lines.finish(&mut queue);
-}
-
-/// Writes what the reader queues to `sink`, one entry per write, until the
-/// reader is done or the output is abandoned. A sink that fails abandons
-/// the output; the reader keeps draining the pipe.
-fn write_tool_output(mut sink: impl Write, forwarding: &ToolOutputForwarding) {
-    while let Some(entry) = forwarding.next_to_write() {
-        let note;
-        let bytes = match &entry {
-            Forwarded::Line(line) => line.as_bytes(),
-            Forwarded::Dropped(count) => {
-                note = Forwarded::dropped_note(*count);
-                note.as_bytes()
+    };
+    match end {
+        ReadEnd::Closed => lines.finish(&mut queue),
+        ReadEnd::Stopped => {}
+        ReadEnd::Idle | ReadEnd::Failed => {
+            if lines.abandon() {
+                forwarding.leave_out_line();
             }
-        };
-        if !write_whole(&mut sink, bytes, forwarding) {
-            forwarding.abandon_output();
-            return;
         }
-        forwarding.wrote();
+        ReadEnd::CutShort => {
+            if lines.abandon() {
+                forwarding.leave_out_line();
+            }
+            forwarding.cut_short();
+        }
     }
 }
 
-/// Writes all of `bytes`, waiting out a sink that would block, and returns
-/// `false` when the sink fails or the output is abandoned meanwhile.
-fn write_whole(sink: &mut impl Write, mut bytes: &[u8], forwarding: &ToolOutputForwarding) -> bool {
+/// How a write of one entry ended.
+enum WriteEnd {
+    Whole,
+    /// The output was abandoned before all of it was written.
+    Abandoned {
+        wrote_some: bool,
+    },
+    Failed,
+}
+
+/// Writes what the reader queues to `sink` until the reader is done or the
+/// output is abandoned. A sink that fails abandons the output; the reader
+/// keeps draining the pipe. Once the output is abandoned, a writer that
+/// can still write notes how many lines were left out.
+fn write_tool_output(mut sink: impl Write, forwarding: &ToolOutputForwarding) {
+    let mut cut_mid_line = false;
+    let unshown = loop {
+        let entry = match forwarding.next_to_write() {
+            Next::Write(entry) => entry,
+            Next::Done => return,
+            Next::Abandoned(unshown) => break unshown,
+        };
+        match write_whole(&mut sink, entry.text().as_bytes(), forwarding) {
+            WriteEnd::Whole => {}
+            WriteEnd::Abandoned { wrote_some } => {
+                cut_mid_line = wrote_some;
+                break forwarding.take_unshown() + entry.lines();
+            }
+            WriteEnd::Failed => {
+                forwarding.abandon_output();
+                return;
+            }
+        }
+    };
+    if unshown == 0 {
+        return;
+    }
+    let mut note = String::with_capacity(48);
+    if cut_mid_line {
+        note.push('\n');
+    }
+    note.push_str(&dropped_note(unshown));
+    write_once(&mut sink, note.as_bytes());
+}
+
+/// Writes all of `bytes`, waiting out a sink that would block, and stops
+/// when the sink fails or, checked before every write, the output is
+/// abandoned. Each write that takes some of `bytes` counts as progress.
+fn write_whole(
+    sink: &mut impl Write,
+    mut bytes: &[u8],
+    forwarding: &ToolOutputForwarding,
+) -> WriteEnd {
     const FIRST_PAUSE: Duration = Duration::from_millis(1);
     const LONGEST_PAUSE: Duration = Duration::from_millis(50);
 
     let mut pause = FIRST_PAUSE;
+    let mut wrote_some = false;
     while !bytes.is_empty() {
+        if forwarding.is_abandoned() {
+            return WriteEnd::Abandoned { wrote_some };
+        }
         match sink.write(bytes) {
-            Ok(0) => return false,
+            Ok(0) => return WriteEnd::Failed,
             Ok(written) => {
                 bytes = &bytes[written..];
+                wrote_some = true;
+                forwarding.progressed();
                 pause = FIRST_PAUSE;
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if forwarding.is_abandoned() {
-                    return false;
-                }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(LONGEST_PAUSE);
             }
-            Err(_) => return false,
+            Err(_) => return WriteEnd::Failed,
         }
     }
-    true
+    WriteEnd::Whole
+}
+
+/// Writes `bytes` while the sink keeps taking them, without waiting out
+/// one that would block: nothing waits for what this writes.
+fn write_once(sink: &mut impl Write, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        match sink.write(bytes) {
+            Ok(0) => return,
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }
 
 /// The command `run_forwarding_output_to` runs. While armed, dropping it
@@ -535,20 +799,22 @@ pub(super) fn run_forwarding_output(
         cancel,
         display_name,
         std::io::stderr(),
-        SWIFT_OUTPUT_DRAIN_GRACE,
+        SWIFT_OUTPUT_DRAIN,
     )
 }
 
 /// [`run_forwarding_output`], writing to `sink`. Once the command exits,
-/// its output is read until the pipe goes `grace` without any, and LPM
-/// waits for `sink` to take the lines queued by then while it takes one
-/// at least every `grace`. A cancelled command's queued output is left out.
+/// its output is read while it keeps coming, until the pipe goes
+/// `limits.grace` without any or `limits.after_exit` has passed, and LPM
+/// waits for `sink` to take the lines queued by then while its writes take
+/// some at least every `limits.grace`. A cancelled command's queued output
+/// is left out.
 fn run_forwarding_output_to(
     mut command: std::process::Command,
     cancel: Option<&ProcessCancellation>,
     display_name: &str,
     sink: impl Write + Send + 'static,
-    grace: Duration,
+    limits: DrainLimits,
 ) -> Result<std::process::ExitStatus, LpmError> {
     let forwarding_failed = |error: std::io::Error| {
         LpmError::Io(std::io::Error::new(
@@ -559,7 +825,7 @@ fn run_forwarding_output_to(
     let (pipe, stdout) = std::io::pipe().map_err(forwarding_failed)?;
     let stderr = stdout.try_clone().map_err(forwarding_failed)?;
     command.stdout(stdout).stderr(stderr);
-    let forwarding = ToolOutputForwarding::start(pipe, sink, grace).map_err(forwarding_failed)?;
+    let forwarding = ToolOutputForwarding::start(pipe, sink, limits).map_err(forwarding_failed)?;
     // Spawning drops `command` and with it LPM's copies of the pipe's write
     // ends, so the pipe closes once the command and what it started are done.
     let spawned = spawn_cancelable_command(command, cancel, display_name)
@@ -575,7 +841,7 @@ fn run_forwarding_output_to(
         forwarding.stop();
     } else {
         forwarding.command_exited();
-        forwarding.wait_until_written(grace, cancel);
+        forwarding.wait_until_written(limits.grace, cancel);
     }
     child.armed = false;
     reap_spawned_child(&mut child.spawned, cancel, already_reaped, display_name)
@@ -584,6 +850,15 @@ fn run_forwarding_output_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The usual limits, with `grace` for the time without output.
+    #[cfg(unix)]
+    fn drain(grace: Duration) -> DrainLimits {
+        DrainLimits {
+            grace,
+            ..SWIFT_OUTPUT_DRAIN
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -641,14 +916,24 @@ mod tests {
 
     /// Characters the display sanitizer turns into a `?`, which the URL
     /// redactor reads as the start of a query: a zero-width space, a byte
-    /// order mark, a direction mark and a tag character.
-    const INVISIBLE_IN_A_PASSWORD: [char; 4] = ['\u{200b}', '\u{feff}', '\u{200e}', '\u{e0041}'];
+    /// order mark, a direction mark, a tag character, the C1 next-line
+    /// control and the line and paragraph separators.
+    const INVISIBLE_IN_A_PASSWORD: [char; 7] = [
+        '\u{200b}',
+        '\u{feff}',
+        '\u{200e}',
+        '\u{e0041}',
+        '\u{85}',
+        '\u{2028}',
+        '\u{2029}',
+    ];
 
     #[test]
     fn swift_diagnostics_leave_out_credentials_split_by_invisible_characters_escapes_or_quotes() {
         for invisible in INVISIBLE_IN_A_PASSWORD {
             let output = format!(
                 "error: https://x-access-token:FIRST-HALF{invisible}SECOND-HALF@github.com/org/invisible.git\n\
+                 error: https:{invisible}//user:SPLIT-SCHEME-SECRET@github.com/org/scheme.git\n\
                  error: https://user:OSC-PASSWORD\u{1b}]0;a title\nthat spans lines\u{7}@github.com/org/osc.git\n\
                  error: https://github.com/org/quote.git?label=O'Reilly&token=QUOTE-TOKEN failed\n"
             );
@@ -666,6 +951,7 @@ mod tests {
             for diagnostic in diagnostics {
                 for shown in [
                     "https://github.com/org/invisible.git",
+                    "https://github.com/org/scheme.git",
                     "https://github.com/org/osc.git",
                     "https://github.com/org/quote.git failed",
                 ] {
@@ -675,6 +961,7 @@ mod tests {
                     "x-access-token",
                     "FIRST-HALF",
                     "SECOND-HALF",
+                    "SPLIT-SCHEME-SECRET",
                     "OSC-PASSWORD",
                     "QUOTE-TOKEN",
                 ] {
@@ -696,9 +983,14 @@ mod tests {
                 .as_bytes()
                 .split_at(inside_the_invisible_character);
 
+            let split_scheme = format!(
+                "Fetching https:{invisible}//user:SPLIT-SCHEME-SECRET@github.com/org/scheme.git\n"
+            );
+
             let output = forwarded(&[
                 first_read,
                 second_read,
+                split_scheme.as_bytes(),
                 b"error: https://user:OSC-PASS",
                 b"WORD\x1b]0;a title\nthat spans",
                 b" lines\x07@github.com/org/osc.git\n",
@@ -708,6 +1000,7 @@ mod tests {
             assert_eq!(
                 output,
                 "Fetching https://github.com/org/invisible.git\n\
+                 Fetching https://github.com/org/scheme.git\n\
                  error: https://github.com/org/osc.git\n\
                  Fetching https://github.com/org/quote.git done\n",
                 "{invisible:?}"
@@ -726,6 +1019,63 @@ mod tests {
         let output = forwarded(&chunks);
 
         assert_eq!(output, "[a line longer than 64 KiB was left out]\nnext\n");
+    }
+
+    #[test]
+    fn forwarded_swift_output_holds_a_line_while_an_escape_sequence_spans_lines_and_redacts_it_whole()
+     {
+        let output = forwarded(&[
+            b"error: https://user:HELD-PASS\x1b]0;first\n",
+            b"second\n",
+            b"third\x07WORD@github.com/org/held.git\nnext\n",
+        ]);
+
+        assert_eq!(output, "error: https://github.com/org/held.git\nnext\n");
+    }
+
+    #[test]
+    fn forwarded_swift_output_that_ends_inside_an_escape_sequence_says_so() {
+        let output = forwarded(&[b"a\n\x1b]0;x\nb\nc\n"]);
+
+        assert_eq!(
+            output,
+            "a\n[Swift output ended inside an unfinished escape sequence, which was left out]\n"
+        );
+    }
+
+    #[test]
+    fn forwarded_swift_output_never_shows_a_line_an_unfinished_escape_sequence_holds() {
+        let output = forwarded(&[b"https://user:HELD-SECRET\x1b]0;title\nmore"]);
+
+        assert!(!output.contains("HELD-SECRET"), "{output:?}");
+        assert_eq!(
+            output,
+            "[Swift output ended inside an unfinished escape sequence, which was left out]\n"
+        );
+    }
+
+    #[test]
+    fn forwarded_swift_output_leaves_out_a_runaway_escape_sequence_as_a_long_line_and_shows_later_lines()
+     {
+        let payload = "y".repeat(SWIFT_OUTPUT_LINE_BYTES + 4096);
+        let in_one_read = format!("before\nhttps://user:RUNAWAY-SECRET\x1b]0;{payload}\nlater\n");
+        let reads: [&[&[u8]]; 2] = [
+            &[in_one_read.as_bytes()],
+            &[
+                b"before\nhttps://user:RUNAWAY-SECRET\x1b]0;",
+                payload.as_bytes(),
+                b"\nlater\n",
+            ],
+        ];
+
+        for reads in reads {
+            let output = forwarded(reads);
+
+            assert_eq!(
+                output,
+                "before\n[a line longer than 64 KiB was left out]\nlater\n"
+            );
+        }
     }
 
     /// What a forwarding test's sink was given.
@@ -797,7 +1147,7 @@ mod tests {
             None,
             "pipe holder",
             sink.clone(),
-            Duration::from_millis(300),
+            drain(Duration::from_millis(300)),
         )
         .unwrap();
 
@@ -820,7 +1170,7 @@ mod tests {
             None,
             "large output",
             sink.clone(),
-            SWIFT_OUTPUT_DRAIN_GRACE,
+            SWIFT_OUTPUT_DRAIN,
         )
         .unwrap();
 
@@ -842,7 +1192,7 @@ mod tests {
             None,
             "interleaved output",
             sink.clone(),
-            SWIFT_OUTPUT_DRAIN_GRACE,
+            SWIFT_OUTPUT_DRAIN,
         )
         .unwrap();
 
@@ -868,7 +1218,7 @@ mod tests {
                 Some(&worker_cancel),
                 "endless output",
                 worker_sink,
-                SWIFT_OUTPUT_DRAIN_GRACE,
+                SWIFT_OUTPUT_DRAIN,
             );
             worker_cancel.mark_finished();
             let _ = done.send(result);
@@ -948,7 +1298,7 @@ mod tests {
                 sink: sink.clone(),
                 appeared: Arc::clone(&appeared),
             },
-            Duration::from_secs(5),
+            drain(Duration::from_secs(5)),
         )
         .unwrap();
 
@@ -976,5 +1326,519 @@ mod tests {
         }
         assert_eq!(next, LINES + 1, "every line must be shown or counted");
         assert!(notes > 0, "the lines left out must be noted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_line_still_unfinished_at_the_idle_cutoff_is_counted_instead_of_shown() {
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("holder");
+        let _holder = KillRecordedProcess(pid_file.clone());
+        let mut command = shell(
+            "echo before; printf 'Fetching https://DUMMY-ACCESS-TOKEN'; \
+             sleep 30 & echo $! > \"$PID_FILE\"; exit 0",
+        );
+        command.env("PID_FILE", &pid_file);
+        let sink = SharedSink::default();
+
+        let status = run_forwarding_output_to(
+            command,
+            None,
+            "unfinished line",
+            sink.clone(),
+            drain(Duration::from_millis(300)),
+        )
+        .unwrap();
+
+        assert!(status.success(), "{status}");
+        assert_eq!(
+            sink.text(),
+            "before\n[1 line of Swift output was not shown]\n"
+        );
+    }
+
+    #[test]
+    fn blank_lines_fill_the_output_queue_by_their_count_as_well_as_their_size() {
+        const LINES: usize = 1_000_000;
+        let forwarding = ToolOutputForwarding::new();
+
+        for _ in 0..LINES {
+            forwarding.queue_line("\n".to_owned());
+        }
+
+        let state = forwarding.lock();
+        assert!(
+            state.queue.len() <= SWIFT_OUTPUT_QUEUE_BYTES / 32,
+            "{} blank lines were queued",
+            state.queue.len()
+        );
+        assert_eq!(state.queue.len() + state.dropped, LINES);
+    }
+
+    /// Lets a [`GatedSink`]'s first write return once opened.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    #[cfg(unix)]
+    impl Gate {
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+
+        fn wait(&self) {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+        }
+    }
+
+    /// Opens the gate when a test ends, however it ends, so a writer
+    /// thread blocked on it finishes.
+    #[cfg(unix)]
+    struct OpenOnDrop(Arc<Gate>);
+
+    #[cfg(unix)]
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    /// A sink whose first write blocks until its gate opens, as a stderr
+    /// nobody reads, and then takes at most `first_write_takes` bytes of it.
+    /// It says when that first write starts and when the writer thread that
+    /// owns it ends.
+    #[cfg(unix)]
+    struct GatedSink {
+        taken: SharedSink,
+        gate: Arc<Gate>,
+        first_write_takes: usize,
+        first_write_done: bool,
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        ended: Option<std::sync::mpsc::Sender<()>>,
+    }
+
+    #[cfg(unix)]
+    impl GatedSink {
+        fn new(gate: &Arc<Gate>, first_write_takes: usize) -> Self {
+            Self {
+                taken: SharedSink::default(),
+                gate: Arc::clone(gate),
+                first_write_takes,
+                first_write_done: false,
+                entered: None,
+                ended: None,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Write for GatedSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.first_write_done {
+                return self.taken.write(bytes);
+            }
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            self.gate.wait();
+            self.first_write_done = true;
+            let taken = bytes.len().min(self.first_write_takes);
+            self.taken.write(&bytes[..taken])
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for GatedSink {
+        fn drop(&mut self) {
+            if let Some(ended) = self.ended.take() {
+                let _ = ended.send(());
+            }
+        }
+    }
+
+    /// Runs `command` on a worker thread, cancelable through the returned
+    /// handle, and returns the channel its result arrives on.
+    #[cfg(unix)]
+    fn run_cancelable(
+        command: std::process::Command,
+        sink: impl Write + Send + 'static,
+        grace: Duration,
+    ) -> (
+        Arc<ProcessCancellation>,
+        std::sync::mpsc::Receiver<Result<std::process::ExitStatus, LpmError>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let cancel = ProcessCancellation::new();
+        let worker_cancel = Arc::clone(&cancel);
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            assert!(worker_cancel.try_start());
+            let result = run_forwarding_output_to(
+                command,
+                Some(&worker_cancel),
+                "cancelable output",
+                sink,
+                drain(grace),
+            );
+            worker_cancel.mark_finished();
+            let _ = done.send(result);
+        });
+        (cancel, finished, worker)
+    }
+
+    /// Waits until `path` exists and then a little longer, for the command
+    /// that creates it to exit.
+    #[cfg(unix)]
+    fn wait_for_exit_marker(path: &std::path::Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(path.exists(), "the command never got to {}", path.display());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_that_returns_after_cancellation_is_not_followed_by_the_rest_of_its_line() {
+        let gate = Arc::new(Gate::default());
+        let _open_at_end = OpenOnDrop(Arc::clone(&gate));
+        let mut sink = GatedSink::new(&gate, 1);
+        let taken = sink.taken.clone();
+        let (entered, first_write) = std::sync::mpsc::channel();
+        let (ended, writer_ended) = std::sync::mpsc::channel();
+        sink.entered = Some(entered);
+        sink.ended = Some(ended);
+        let (cancel, finished, worker) = run_cancelable(
+            shell("echo first-line-of-output; while :; do sleep 1; done"),
+            sink,
+            Duration::from_secs(5),
+        );
+        first_write
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the writer must start writing the line");
+
+        assert!(cancel.cancel_and_wait());
+        let result = finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a cancelled command must return within 2 s");
+        worker.join().unwrap();
+        gate.open();
+        writer_ended
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the writer must stop once its blocked write returns");
+
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("was cancelled"), "{error}");
+        assert_eq!(taken.text(), "f\n[1 line of Swift output was not shown]\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_given_up_writer_whose_blocked_write_returns_counts_the_lines_it_left_out() {
+        let gate = Arc::new(Gate::default());
+        let _open_at_end = OpenOnDrop(Arc::clone(&gate));
+        let mut sink = GatedSink::new(&gate, usize::MAX);
+        let taken = sink.taken.clone();
+        let (ended, writer_ended) = std::sync::mpsc::channel();
+        sink.ended = Some(ended);
+
+        let status = run_forwarding_output_to(
+            shell("seq 1 5"),
+            None,
+            "stalled stderr",
+            sink,
+            drain(Duration::from_millis(300)),
+        )
+        .unwrap();
+        gate.open();
+        writer_ended
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the writer must stop once its blocked write returns");
+
+        assert!(status.success(), "{status}");
+        assert_eq!(
+            taken.text(),
+            "1\n[4 lines of Swift output were not shown]\n"
+        );
+    }
+
+    /// A sink that takes one byte per write, slowly.
+    #[cfg(unix)]
+    struct TricklingSink(SharedSink);
+
+    #[cfg(unix)]
+    impl Write for TricklingSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(20));
+            self.0.write(&bytes[..bytes.len().min(1)])
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stderr_that_takes_a_line_a_byte_at_a_time_is_not_given_up_on() {
+        const LINE: &str = "a line that takes longer than the grace\n";
+        let sink = SharedSink::default();
+
+        let status = run_forwarding_output_to(
+            shell(&format!("printf '{}'", LINE.replace('\n', "\\n"))),
+            None,
+            "slow stderr",
+            TricklingSink(sink.clone()),
+            drain(Duration::from_millis(300)),
+        )
+        .unwrap();
+
+        assert!(status.success(), "{status}");
+        assert_eq!(sink.text(), LINE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_permanently_blocked_stderr_returns_within_twice_the_grace_with_the_commands_status() {
+        let grace = Duration::from_millis(300);
+        let gate = Arc::new(Gate::default());
+        let _open_at_end = OpenOnDrop(Arc::clone(&gate));
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("holder");
+        let _holder = KillRecordedProcess(pid_file.clone());
+        let mut command = shell("echo one; echo two; sleep 30 & echo $! > \"$PID_FILE\"; exit 3");
+        command.env("PID_FILE", &pid_file);
+
+        let started = Instant::now();
+        let status = run_forwarding_output_to(
+            command,
+            None,
+            "blocked stderr",
+            GatedSink::new(&gate, usize::MAX),
+            drain(grace),
+        )
+        .unwrap();
+
+        assert_eq!(status.code(), Some(3), "{status}");
+        assert!(
+            started.elapsed() < grace * 2 + Duration::from_secs(1),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_while_stderr_is_permanently_blocked_returns_within_two_seconds() {
+        let gate = Arc::new(Gate::default());
+        let _open_at_end = OpenOnDrop(Arc::clone(&gate));
+        let directory = tempfile::tempdir().unwrap();
+        let exited = directory.path().join("exited");
+        let mut command = shell("echo one; : > \"$EXITED\"; exit 0");
+        command.env("EXITED", &exited);
+        let (cancel, finished, worker) = run_cancelable(
+            command,
+            GatedSink::new(&gate, usize::MAX),
+            Duration::from_secs(30),
+        );
+        wait_for_exit_marker(&exited);
+
+        let started = Instant::now();
+        cancel.cancel_and_wait_within(Duration::from_secs(2));
+        let result = finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a cancelled command must return within 2 s");
+        worker.join().unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("was cancelled"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_after_exit_while_a_process_holds_the_pipe_returns_within_two_seconds() {
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("holder");
+        let _holder = KillRecordedProcess(pid_file.clone());
+        let exited = directory.path().join("exited");
+        // The holder leaves the command's process group, so cancelling
+        // doesn't close the pipe by killing it.
+        let mut command = shell(
+            "python3 -c 'import os,time\nos.setsid()\nt=os.environ[\"PID_FILE\"]+\".tmp\"\n\
+             with open(t,\"w\") as f: f.write(str(os.getpid()))\n\
+             os.replace(t,os.environ[\"PID_FILE\"])\ntime.sleep(30)\n' & \
+             while [ ! -s \"$PID_FILE\" ]; do sleep 0.01; done; \
+             echo before; : > \"$EXITED\"; exit 0",
+        );
+        command.env("PID_FILE", &pid_file).env("EXITED", &exited);
+        let (cancel, finished, worker) =
+            run_cancelable(command, SharedSink::default(), Duration::from_secs(30));
+        wait_for_exit_marker(&exited);
+
+        let started = Instant::now();
+        cancel.cancel_and_wait_within(Duration::from_secs(2));
+        let result = finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a cancelled command must return within 2 s");
+        worker.join().unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("was cancelled"), "{error}");
+    }
+
+    /// A sink whose every write fails as a closed stderr's does.
+    #[cfg(unix)]
+    struct BrokenSink;
+
+    #[cfg(unix)]
+    impl Write for BrokenSink {
+        fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_stderr_lets_the_command_finish_with_its_status() {
+        let status = run_forwarding_output_to(
+            shell("seq 1 300000"),
+            None,
+            "broken stderr",
+            BrokenSink,
+            SWIFT_OUTPUT_DRAIN,
+        )
+        .unwrap();
+
+        assert!(status.success(), "{status}");
+    }
+
+    /// A sink that would block on its first writes and now and then later.
+    #[cfg(unix)]
+    struct HesitantSink {
+        sink: SharedSink,
+        calls: usize,
+    }
+
+    #[cfg(unix)]
+    impl Write for HesitantSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.calls <= 3 || self.calls.is_multiple_of(100) {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            self.sink.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stderr_that_would_block_now_and_then_gets_every_line_in_order() {
+        let sink = SharedSink::default();
+
+        let status = run_forwarding_output_to(
+            shell("seq 1 1000"),
+            None,
+            "hesitant stderr",
+            HesitantSink {
+                sink: sink.clone(),
+                calls: 0,
+            },
+            SWIFT_OUTPUT_DRAIN,
+        )
+        .unwrap();
+
+        assert!(status.success(), "{status}");
+        let expected: String = (1..=1000).map(|line| format!("{line}\n")).collect();
+        assert_eq!(sink.text(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_keeps_printing_after_the_command_exits_has_every_line_shown() {
+        let sink = SharedSink::default();
+
+        let status = run_forwarding_output_to(
+            shell(
+                "(i=1; while [ $i -le 8 ]; do echo \"late $i\"; sleep 0.1; i=$((i+1)); done) & \
+                 exit 0",
+            ),
+            None,
+            "late output",
+            sink.clone(),
+            drain(Duration::from_millis(300)),
+        )
+        .unwrap();
+
+        assert!(status.success(), "{status}");
+        let expected: String = (1..=8).map(|line| format!("late {line}\n")).collect();
+        assert_eq!(sink.text(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_never_stops_printing_after_the_command_exits_is_cut_short() {
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("printer");
+        let _printer = KillRecordedProcess(pid_file.clone());
+        let mut command =
+            shell("(while :; do echo tick; sleep 0.1; done) & echo $! > \"$PID_FILE\"; exit 0");
+        command.env("PID_FILE", &pid_file);
+        let sink = SharedSink::default();
+
+        let started = Instant::now();
+        let status = run_forwarding_output_to(
+            command,
+            None,
+            "endless late output",
+            sink.clone(),
+            DrainLimits {
+                grace: Duration::from_millis(300),
+                after_exit: Duration::from_secs(1),
+            },
+        )
+        .unwrap();
+
+        assert!(status.success(), "{status}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+        let text = sink.text();
+        assert!(
+            text.starts_with("tick\n")
+                && text.ends_with("tick\n[Swift output after it exited was cut short]\n"),
+            "{text:?}"
+        );
     }
 }
