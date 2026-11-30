@@ -348,7 +348,7 @@ fn version_refuses_replaced_roots_in_mutating_and_preview_modes() {
             let out = child.wait_with_output().unwrap();
             assert!(!out.status.success());
             let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(json["error_code"], "script");
+            assert_eq!(json["error_code"], "release");
             assert!(
                 json["error"]
                     .as_str()

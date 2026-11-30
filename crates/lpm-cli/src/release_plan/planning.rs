@@ -58,7 +58,7 @@ pub(crate) fn plan_workspace_from_open_root(
         parse_workspace_manifest(path, manifest_path, read_manifest_target(&target)?)
     };
     if selected.len() > MAX_RELEASE_JOURNAL_ENTRIES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release plan changes {} manifests, exceeding the transaction limit of {MAX_RELEASE_JOURNAL_ENTRIES}",
             selected.len()
         )));
@@ -69,7 +69,7 @@ pub(crate) fn plan_workspace_from_open_root(
     for index in selected {
         let manifest = read(&workspace.members[*index].path)?;
         let Some(bump) = bump_by_name.get(&manifest.name).or(default_bump) else {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Release(format!(
                 "no bump level provided for workspace package `{}`. Pass --bump or add lpm-changes entries.",
                 manifest.name
             )));
@@ -109,7 +109,7 @@ pub(crate) fn plan_workspace_from_open_root(
         )?;
         if was_selected || !updates.is_empty() {
             if source_manifests.len() >= MAX_RELEASE_JOURNAL_ENTRIES {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Release(format!(
                     "release plan exceeds the transaction limit of {MAX_RELEASE_JOURNAL_ENTRIES} manifests"
                 )));
             }
@@ -139,7 +139,7 @@ pub(crate) fn plan_workspace_from_open_root(
 
 fn check_original_budget(bytes: usize) -> Result<(), LpmError> {
     if bytes > MAX_RELEASE_ORIGINAL_BYTES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release manifest originals exceed the {} MiB durable transaction limit",
             MAX_RELEASE_ORIGINAL_BYTES / (1024 * 1024)
         )));
@@ -179,7 +179,7 @@ pub(crate) fn validate_workspace_internal_ranges(
                 let Some(version) = versions.get(dependency.as_str()) else {
                     continue;
                 };
-                let version = version.ok_or_else(|| LpmError::Script(format!(
+                let version = version.ok_or_else(|| LpmError::Workspace(format!(
                     "workspace dependency `{dependency}` of `{name}` is missing a string `version` field"
                 )))?;
                 Version::parse(version)?;
@@ -190,7 +190,7 @@ pub(crate) fn validate_workspace_internal_ranges(
                 }
                 let range = resolved.strip_prefix("workspace:").unwrap_or(&resolved);
                 if !range_satisfies_version(range, version) {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Release(format!(
                         "`{name}` depends on `{dependency}` as `{spec}` in {}, which does not accept current workspace version {version}",
                         path.join("package.json").display(),
                     )));
@@ -239,7 +239,7 @@ pub(super) fn parse_workspace_manifest(
         serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(&original_bytes))
             .map_err(LpmError::Json)?;
     let obj = json.as_object().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Workspace(format!(
             "{} must contain a JSON object",
             manifest_path.display()
         ))
@@ -270,7 +270,7 @@ pub(super) fn bumped_package(
             .and_then(serde_json::Value::as_str)
             .is_none()
         {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Workspace(format!(
                 "{} is missing a string `{field}` field",
                 manifest.manifest_path.display()
             )));
@@ -282,7 +282,7 @@ pub(super) fn bumped_package(
     let version = Version::parse(old_version)?;
     let new_version = version.bump(bump)?;
     if new_version <= version {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "`{}` would move from {} to {}; release versions must increase",
             manifest.name, version, new_version
         )));
@@ -347,7 +347,7 @@ pub(super) fn plan_dependency_updates(
                 }
                 let validation_range = resolved.strip_prefix("workspace:").unwrap_or(&resolved);
                 if !range_satisfies_version(validation_range, new_version) {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Release(format!(
                         "`{}` depends on `{}` as `{}` in {}, which will not accept {}. Update the dependency range or its catalog entry.",
                         manifest.name,
                         dependency,
@@ -437,10 +437,10 @@ pub(super) fn replace_top_level_string(
 ) -> Result<(), LpmError> {
     let obj = json
         .as_object_mut()
-        .ok_or_else(|| LpmError::Script("package.json must contain a JSON object".into()))?;
+        .ok_or_else(|| LpmError::Workspace("package.json must contain a JSON object".into()))?;
     let actual = obj.get(key).and_then(serde_json::Value::as_str);
     if actual != Some(expected) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release plan expected `{key}` to be `{expected}`"
         )));
     }
@@ -463,13 +463,13 @@ pub(super) fn replace_dependency_string(
         .and_then(|obj| obj.get_mut(section))
         .and_then(serde_json::Value::as_object_mut)
     else {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "missing `{section}` while applying release plan"
         )));
     };
     let actual = deps.get(dependency).and_then(serde_json::Value::as_str);
     if actual != Some(expected) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release plan expected `{dependency}` in `{section}` to be `{expected}`"
         )));
     }
@@ -591,7 +591,7 @@ pub(super) fn read_change_file(
     if !metadata.is_file()
         || crate::commands::publish_common::metadata_is_link_or_reparse(&metadata)
     {
-        return Err(LpmError::Script(
+        return Err(LpmError::ProjectFile(
             "release changes require regular files".into(),
         ));
     }
@@ -601,7 +601,12 @@ pub(super) fn read_change_file(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
         metadata.len(),
     )
-    .map_err(|error| LpmError::Script(format!("cannot read {display}: {error}")))
+    .map_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("cannot read {display}: {error}"),
+        ))
+    })
 }
 
 pub(crate) fn load_release_changes(
@@ -618,8 +623,9 @@ pub(crate) fn load_release_changes(
             return Ok(ReleaseChanges::default());
         }
         Err(error) => {
-            return Err(LpmError::Script(format!(
-                "cannot open release changes directory: {error}"
+            return Err(LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("cannot open release changes directory: {error}"),
             )));
         }
     };
@@ -634,7 +640,7 @@ pub(crate) fn load_release_changes(
         let name = entry.map_err(LpmError::Io)?.file_name();
         let metadata = changes.symlink_metadata(&name).map_err(LpmError::Io)?;
         if crate::commands::publish_common::metadata_is_link_or_reparse(&metadata) {
-            return Err(LpmError::Script(
+            return Err(LpmError::ProjectFile(
                 "release change files must not be symbolic links".into(),
             ));
         }
@@ -642,7 +648,7 @@ pub(crate) fn load_release_changes(
             continue;
         }
         if !metadata.is_file() {
-            return Err(LpmError::Script(
+            return Err(LpmError::ProjectFile(
                 "release changes require regular files".into(),
             ));
         }
@@ -669,7 +675,7 @@ pub(crate) fn load_release_changes(
         if !metadata.is_file()
             || crate::commands::publish_common::metadata_is_link_or_reparse(&metadata)
         {
-            return Err(LpmError::Script(
+            return Err(LpmError::ProjectFile(
                 "release changes require regular files".into(),
             ));
         }
@@ -682,7 +688,7 @@ pub(crate) fn load_release_changes(
             metadata.len(),
         )
         .map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Release(format!(
                 "release changes exceed a file or aggregate byte limit: {error}"
             ))
         })?;
@@ -710,7 +716,7 @@ fn reject_changes_left_in_lpm_state(root: &cap_std::fs::Dir) -> Result<(), LpmEr
         return Ok(());
     };
     if legacy.entries().map_err(LpmError::Io)?.next().is_some() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release change files live in {CHANGES_DIR}/ at the workspace root; move the files in .lpm/changes/ there (.lpm/ is never committed)"
         )));
     }
@@ -718,7 +724,7 @@ fn reject_changes_left_in_lpm_state(root: &cap_std::fs::Dir) -> Result<(), LpmEr
 }
 
 fn change_limit_error(kind: &str, limit: usize) -> LpmError {
-    LpmError::Script(format!(
+    LpmError::Release(format!(
         "release changes exceed the {kind} limit of {limit}"
     ))
 }
@@ -744,14 +750,14 @@ pub(super) fn parse_change_file(
             continue;
         };
         let Some(bump_raw) = parts.next() else {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Release(format!(
                 "{}:{} must be `<package> <bump>`",
                 path.display(),
                 line_idx + 1
             )));
         };
         if parts.next().is_some() {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Release(format!(
                 "{}:{} must contain exactly two fields",
                 path.display(),
                 line_idx + 1
@@ -761,7 +767,7 @@ pub(super) fn parse_change_file(
         entries.push((line_idx, package.to_string()));
         if let Some(existing) = bumps.get(package) {
             if existing != &bump {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Release(format!(
                     "{}:{} conflicts with another change entry for `{package}`: {} versus {}",
                     path.display(),
                     line_idx + 1,
@@ -812,7 +818,7 @@ pub(crate) fn sorted_selected_indices(
             .filter(|(_, count)| **count > 0)
             .map(|(index, _)| graph.members[index].name.as_str())
             .collect();
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Workspace(format!(
             "dependency cycle detected in selected workspace packages: {}",
             names.join(", ")
         )));

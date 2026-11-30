@@ -400,6 +400,50 @@ fn release_plan_json_reports_bumps_and_internal_dependent_updates() {
 }
 
 #[test]
+fn release_commands_without_a_selection_are_usage_errors() {
+    let project = workspace_project();
+
+    for args in [
+        &["release", "plan", "--bump", "patch", "--json"][..],
+        &["release", "apply", "--bump", "patch", "--json"],
+        &["release", "publish", "--json"],
+    ] {
+        let command = args[1];
+        let output = lpm(&project)
+            .args(args)
+            .output()
+            .expect("failed to run lpm release without a selection");
+
+        assert_eq!(output.status.code(), Some(2), "release {command}");
+        let json = parse_json_output(&output.stdout);
+        assert_eq!(json["error_code"], "usage", "release {command}: {json}");
+        assert_eq!(
+            json["kind"], "missing_required_argument",
+            "release {command}: {json}"
+        );
+    }
+    assert_eq!(
+        read_package_json(&project, "packages/core/package.json")["version"],
+        "1.2.3"
+    );
+}
+
+#[test]
+fn release_plan_without_a_bump_or_change_files_reports_the_release_code() {
+    let project = workspace_project();
+
+    let output = lpm(&project)
+        .args(["release", "plan", "--filter", "core", "--json"])
+        .output()
+        .expect("failed to run lpm release plan");
+
+    assert_eq!(output.status.code(), Some(1));
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "release", "{json}");
+    assert!(json["error"].as_str().unwrap().contains("--bump"), "{json}");
+}
+
+#[test]
 fn release_plan_reads_one_locked_workspace_generation() {
     let project = workspace_project();
     let lock_path = lpm_common::project_install_lock(project.path());
@@ -2853,7 +2897,7 @@ fn release_publish_refuses_stale_internal_ranges_before_publish_starts() {
     assert!(!output.status.success(), "stale internal range must fail");
     let json = parse_json_output(&output.stdout);
     assert_eq!(json["success"], false);
-    assert_eq!(json["error_code"], "script");
+    assert_eq!(json["error_code"], "release");
     assert!(
         json["error"]
             .as_str()

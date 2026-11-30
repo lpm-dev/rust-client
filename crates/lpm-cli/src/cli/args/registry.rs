@@ -1,4 +1,4 @@
-use super::parsers::parse_version_bump;
+use super::parsers::{parse_tag_prefix, parse_version_bump};
 use clap::{Args, Subcommand};
 
 #[derive(Args)]
@@ -149,7 +149,7 @@ pub(crate) struct VersionArgs {
     pub(crate) no_git_tag_version: bool,
 
     /// Prefix for the created git tag.
-    #[arg(long = "tag-prefix", default_value = "v")]
+    #[arg(long = "tag-prefix", default_value = "v", value_parser = parse_tag_prefix)]
     pub(crate) tag_prefix: String,
 
     /// Commit message. `%s` is replaced with the new version.

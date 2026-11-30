@@ -730,7 +730,7 @@ impl ReleasePlan {
             std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::btree_map::Entry::Vacant(entry) => {
                 let source = self.source_manifests.get(path).ok_or_else(|| {
-                    LpmError::Script(format!(
+                    LpmError::Internal(format!(
                         "release plan is missing the original bytes for {}",
                         path.display()
                     ))
@@ -769,7 +769,7 @@ fn serialize_updated_manifest(
 fn checked_total_updated_bytes(current: usize, next: usize) -> Result<usize, LpmError> {
     let total = current
         .checked_add(next)
-        .ok_or_else(|| LpmError::Script("release updated manifest size overflow".into()))?;
+        .ok_or_else(|| LpmError::Internal("release updated manifest size overflow".into()))?;
     if total > MAX_RELEASE_UPDATED_BYTES {
         return Err(updated_manifest_size_error());
     }
@@ -777,14 +777,14 @@ fn checked_total_updated_bytes(current: usize, next: usize) -> Result<usize, Lpm
 }
 
 fn updated_manifest_size_error() -> LpmError {
-    LpmError::Script(format!(
+    LpmError::Release(format!(
         "release updated manifests exceed the {} MiB in-memory transaction limit",
         MAX_RELEASE_UPDATED_BYTES / (1024 * 1024)
     ))
 }
 
 fn manifest_size_error(path: &Path, description: &str) -> LpmError {
-    LpmError::Script(format!(
+    LpmError::Release(format!(
         "{description} for {} exceeds the {}-byte package manifest limit",
         path.display(),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES

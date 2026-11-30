@@ -102,7 +102,7 @@ impl SelectedReleaseWorkspaceRoot {
             lpm_workspace::find_workspace_root_from_open_project(project_path, project_directory)
                 .map_err(|error| LpmError::Workspace(error.to_string()))?
                 .ok_or_else(|| {
-                    LpmError::Script(
+                    LpmError::Workspace(
                         "no workspace found. `lpm release` requires a monorepo.".into(),
                     )
                 })?;
@@ -140,7 +140,7 @@ impl SelectedReleaseWorkspaceRoot {
         let current_identity =
             same_file::Handle::from_file(current.into_std_file()).map_err(LpmError::Io)?;
         if current_identity != self.identity {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Release(format!(
                 "release workspace root changed while waiting for the transaction lock: {}; retry the command",
                 self.path.display()
             )));
@@ -180,7 +180,7 @@ impl SelectedReleaseWorkspaceRoot {
         )
         .map_err(|error| LpmError::Workspace(error.to_string()))?
         .ok_or_else(|| {
-            LpmError::Script("no workspace found. `lpm release` requires a monorepo.".into())
+            LpmError::Workspace("no workspace found. `lpm release` requires a monorepo.".into())
         })
     }
 }
@@ -1173,10 +1173,13 @@ fn resolve_workspace_selection_for(
     let graph = lpm_task::graph::WorkspaceGraph::from_workspace(workspace);
     let selected_set: HashSet<usize> = if selection.all {
         (0..graph.len()).collect()
-    } else if selection.affected
-        || !selection.filter.is_empty()
-        || !selection.filter_prod.is_empty()
-    {
+    } else {
+        // The parser requires one of these; an empty selection would select
+        // every member.
+        debug_assert!(
+            selection.affected || !selection.filter.is_empty() || !selection.filter_prod.is_empty(),
+            "a release selection names no packages"
+        );
         workspace_select::select_workspace_target_set(
             &graph,
             &workspace.root,
@@ -1187,15 +1190,10 @@ fn resolve_workspace_selection_for(
             selection.affected,
             &selection.base,
         )?
-    } else {
-        return Err(LpmError::Script(
-            "`lpm release` needs an explicit selection: pass --all, --affected, or --filter."
-                .into(),
-        ));
     };
 
     if selected_set.is_empty() && selection.fail_if_no_match {
-        return Err(LpmError::Script(
+        return Err(LpmError::NotFound(
             "no workspace packages matched the release selection (--fail-if-no-match)".into(),
         ));
     }

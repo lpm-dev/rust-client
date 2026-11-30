@@ -66,7 +66,7 @@ pub(crate) fn run(
         let package = plan
             .packages
             .first()
-            .ok_or_else(|| LpmError::Script("version plan contained no package".into()))?;
+            .ok_or_else(|| LpmError::Internal("version plan contained no package".into()))?;
         let tag = format!("{tag_prefix}{}", package.new_version);
         let mut commit_message = format_message(message, &package.new_version);
 
@@ -78,7 +78,7 @@ pub(crate) fn run(
             if git_tag_version {
                 let old_head = git_stdout(project_dir, ["rev-parse", "--verify", "HEAD^{commit}"])?;
                 let manifest = planned.first().ok_or_else(|| {
-                    LpmError::Script("version transaction contained no package manifest".into())
+                    LpmError::Internal("version transaction contained no package manifest".into())
                 })?;
                 commit_message = scope.write(
                     &planned,
@@ -151,7 +151,7 @@ pub(crate) fn run(
     let package = plan
         .packages
         .first()
-        .ok_or_else(|| LpmError::Script("version plan contained no package".into()))?;
+        .ok_or_else(|| LpmError::Internal("version plan contained no package".into()))?;
 
     if json_output {
         let json = serde_json::json!({
@@ -231,7 +231,7 @@ fn append_version_path_identity(identity: &mut Vec<u8>, path: &Path) -> Result<(
 fn append_version_path_identity(identity: &mut Vec<u8>, path: &Path) -> Result<(), LpmError> {
     let path = path
         .to_str()
-        .ok_or_else(|| LpmError::Script("version project path is not valid UTF-8".into()))?;
+        .ok_or_else(|| LpmError::Release("version project path is not valid UTF-8".into()))?;
     identity.extend_from_slice(path.as_bytes());
     Ok(())
 }
@@ -268,7 +268,7 @@ fn ensure_version_transaction_scope_unchanged(
 ) -> Result<(), LpmError> {
     let (current_root, current_manifests) = version_transaction_scope(project)?;
     if current_root.project_dir() != expected_root || current_manifests != expected_manifests {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "version project scope changed while waiting for the transaction lock at {}; retry the command",
             expected_root.display()
         )));
@@ -277,12 +277,6 @@ fn ensure_version_transaction_scope_unchanged(
 }
 
 fn ensure_tag_available(project_dir: &Path, tag: &str) -> Result<(), LpmError> {
-    if tag.starts_with('-') {
-        return Err(LpmError::Script(format!(
-            "git tag name `{tag}` is invalid; tags cannot start with `-`"
-        )));
-    }
-
     let tag_ref = format!("refs/tags/{tag}");
     let output = Command::new("git")
         .arg("check-ref-format")
@@ -291,7 +285,10 @@ fn ensure_tag_available(project_dir: &Path, tag: &str) -> Result<(), LpmError> {
         .output()
         .map_err(LpmError::Io)?;
     if !output.status.success() {
-        return Err(LpmError::Script(format!("git tag name `{tag}` is invalid")));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ValueValidation,
+            message: format!("git tag name `{tag}` is invalid"),
+        });
     }
 
     let output = Command::new("git")
@@ -303,7 +300,7 @@ fn ensure_tag_available(project_dir: &Path, tag: &str) -> Result<(), LpmError> {
         .output()
         .map_err(LpmError::Io)?;
     match output.status.code() {
-        Some(0) => Err(LpmError::Script(format!(
+        Some(0) => Err(LpmError::Release(format!(
             "git tag `{tag}` already exists; refusing to create a partial version commit"
         ))),
         Some(1) => Ok(()),
@@ -343,7 +340,7 @@ fn ensure_clean_git(project_dir: &Path) -> Result<(), LpmError> {
         return Err(git_error("status --porcelain", output));
     }
     if !output.stdout.is_empty() {
-        return Err(LpmError::Script(
+        return Err(LpmError::Release(
             "git working tree must be clean before `lpm version` creates a commit and tag. Use --no-git-tag-version to only edit package.json.".into(),
         ));
     }
@@ -379,12 +376,12 @@ fn git_stdout<'a>(
     }
     String::from_utf8(output.stdout)
         .map(|value| value.trim().to_string())
-        .map_err(|_| LpmError::Script(format!("git {} returned non-UTF-8 output", args.join(" "))))
+        .map_err(|_| LpmError::Release(format!("git {} returned non-UTF-8 output", args.join(" "))))
 }
 
 fn git_error(command: &str, output: std::process::Output) -> LpmError {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let detail = if stderr.is_empty() { stdout } else { stderr };
-    LpmError::Script(format!("git {command} failed: {detail}"))
+    LpmError::Release(format!("git {command} failed: {detail}"))
 }
