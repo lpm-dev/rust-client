@@ -2233,6 +2233,36 @@ fn test_with_vitest_short_watch_under_json_is_refused_as_a_plugin_error() {
     assert_eq!(envelope["error_code"], "plugin");
 }
 
+/// `--watchAll` is a watch flag only because package.json picks jest, so the
+/// refusal is the runner's, not an argument mistake.
+#[test]
+fn test_with_jest_watch_all_under_json_is_refused_as_a_plugin_error() {
+    let project = TempProject::empty(
+        r#"{"name":"test-watch-all-json","version":"1.0.0","devDependencies":{"jest":"30.0.0"}}"#,
+    );
+
+    for watch_all in ["--watchAll", "--watchAll=true"] {
+        let output = lpm(&project)
+            .args(["--json", "test", "--", watch_all])
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .unwrap_or_else(|error| {
+                panic!("failed to run lpm --json test -- {watch_all}: {error}")
+            });
+
+        assert_eq!(output.status.code(), Some(1), "{watch_all}");
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("refusal must be one JSON document");
+        assert_eq!(envelope["error_code"], "plugin", "{watch_all}: {envelope}");
+        assert!(
+            envelope["error"].as_str().is_some_and(
+                |error| error.contains("--watch cannot be combined with --json for lpm test")
+            ),
+            "{envelope}"
+        );
+    }
+}
+
 #[test]
 fn fmt_watch_with_write_is_a_usage_conflict_before_any_tool_download() {
     let project = TempProject::empty(r#"{"name":"fmt-watch-write","version":"1.0.0"}"#);

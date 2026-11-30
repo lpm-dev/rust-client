@@ -285,14 +285,15 @@ async fn run_single_runner(
             "--watch cannot be combined with --json for lpm {}",
             tool.label()
         );
-        return Err(if enabled_watch_option(args, &["--watch", "--watchAll"]) {
+        return Err(if enabled_watch_option(args, &["--watch"]) {
             LpmError::Usage {
                 kind: UsageKind::ArgumentConflict,
                 message,
             }
         } else {
-            // A short `-w` means watch only to the runner package.json picks;
-            // jest reads it as `--maxWorkers`.
+            // `-w` and `--watchAll` mean watch only to the runner package.json
+            // picks: jest reads `-w` as `--maxWorkers`, and only jest has
+            // `--watchAll`.
             LpmError::Plugin(message)
         });
     }
