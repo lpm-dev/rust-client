@@ -555,7 +555,10 @@ impl GithubLocation {
         if let GithubPath::Blob(parts) = &github_path
             && parts.last().is_none_or(|name| name != "SKILL.md")
         {
-            return Err(blob_must_name_skill_file());
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::ValueValidation,
+                message: "GitHub blob skill URLs must point to a SKILL.md file".into(),
+            });
         }
         if !is_github_component(owner)
             || !is_github_component(repo)
@@ -574,13 +577,6 @@ impl GithubLocation {
 
     fn repository(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
-    }
-}
-
-fn blob_must_name_skill_file() -> LpmError {
-    LpmError::Usage {
-        kind: lpm_common::UsageKind::ValueValidation,
-        message: "GitHub blob skill URLs must point to a SKILL.md file".into(),
     }
 }
 
@@ -618,28 +614,9 @@ async fn load_github(location: GithubLocation) -> Result<SourceTree, LpmError> {
         ));
     }
     let archive_url = format!("https://api.github.com/repos/{repository}/tarball/{commit}");
-    let archive_response = github_api_get(&api_client, &archive_url, authentication.as_ref())
-        .send()
-        .await
-        .map_err(|error| {
-            LpmError::Network(format!(
-                "failed to request GitHub archive: {}",
-                lpm_http::display_error(&error)
-            ))
-        })?;
-    let location_header = archive_response
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| {
-            LpmError::Skills("GitHub archive response did not redirect to codeload".into())
-        })?;
-    if !location_header.starts_with("https://codeload.github.com/") {
-        return Err(LpmError::Skills(
-            "refusing GitHub archive redirect outside https://codeload.github.com/".into(),
-        ));
-    }
-    let archive = download_github_archive(&archive_client, location_header).await?;
+    let location =
+        github_archive_location(&api_client, &archive_url, authentication.as_ref()).await?;
+    let archive = download_github_archive(&archive_client, &location).await?;
     let extracted = extract_github_archive(&archive)?;
     let extracted = if subpath.as_os_str().is_empty() {
         extracted
@@ -658,6 +635,44 @@ async fn load_github(location: GithubLocation) -> Result<SourceTree, LpmError> {
     })
 }
 
+/// Where GitHub's archive of a commit can be downloaded: the codeload URL
+/// the API's tarball request redirects to.
+async fn github_archive_location(
+    client: &reqwest::Client,
+    archive_url: &str,
+    authentication: Option<&reqwest::header::HeaderValue>,
+) -> Result<String, LpmError> {
+    let response = github_api_get(client, archive_url, authentication)
+        .send()
+        .await
+        .map_err(|error| {
+            LpmError::Network(format!(
+                "failed to request GitHub archive: {}",
+                lpm_http::display_error(&error)
+            ))
+        })?;
+    let status = response.status();
+    if !status.is_success() && !status.is_redirection() {
+        return Err(github_refusal(
+            &response,
+            "GitHub archive request failed".into(),
+        ));
+    }
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            LpmError::Skills("GitHub archive response did not redirect to codeload".into())
+        })?;
+    if !location.starts_with("https://codeload.github.com/") {
+        return Err(LpmError::Skills(
+            "refusing GitHub archive redirect outside https://codeload.github.com/".into(),
+        ));
+    }
+    Ok(location.to_owned())
+}
+
 /// Downloads the archive GitHub redirected to. For a private repository,
 /// `location` carries a temporary token in its query.
 async fn download_github_archive(
@@ -671,12 +686,34 @@ async fn download_github_archive(
         ))
     })?;
     if !response.status().is_success() {
-        return Err(LpmError::Http {
-            status: response.status().as_u16(),
-            message: "GitHub archive download failed".into(),
-        });
+        return Err(github_refusal(
+            &response,
+            "GitHub archive download failed".into(),
+        ));
     }
     read_limited_response(response).await
+}
+
+/// How long GitHub asks a client it rate limited to wait when its answer
+/// doesn't say: GitHub's guidance is at least a minute.
+const GITHUB_RATE_LIMIT_WAIT_SECS: u64 = 60;
+
+/// GitHub's refusal of a request: `rate_limited` for a 429, waiting as long
+/// as its `Retry-After` asks, and an HTTP error with `message` otherwise.
+fn github_refusal(response: &reqwest::Response, message: String) -> LpmError {
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after_secs = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(GITHUB_RATE_LIMIT_WAIT_SECS);
+        return LpmError::RateLimited { retry_after_secs };
+    }
+    LpmError::Http {
+        status: response.status().as_u16(),
+        message,
+    }
 }
 
 fn github_authentication_header() -> Result<Option<reqwest::header::HeaderValue>, LpmError> {
@@ -722,7 +759,12 @@ fn github_reference_candidates(path: &GithubPath) -> Vec<(String, PathBuf)> {
     if parts.is_empty() {
         vec![("HEAD".to_string(), PathBuf::new())]
     } else {
-        (1..=parts.len())
+        // A blob URL ends in the file it names, which no reference can take.
+        let longest = match path {
+            GithubPath::Blob(_) => parts.len() - 1,
+            _ => parts.len(),
+        };
+        (1..=longest)
             .rev()
             .map(|split| {
                 (
@@ -763,10 +805,10 @@ async fn resolve_github_location(
                 last_status = Some(response.status());
                 continue;
             }
-            return Err(LpmError::Http {
-                status: response.status().as_u16(),
-                message: format!("GitHub could not resolve `{repository}` at `{reference}`"),
-            });
+            return Err(github_refusal(
+                &response,
+                format!("GitHub could not resolve `{repository}` at `{reference}`"),
+            ));
         }
         let value: serde_json::Value = response.json().await.map_err(|error| {
             LpmError::Skills(format!(
@@ -782,7 +824,9 @@ async fn resolve_github_location(
             .to_string();
         if matches!(path, GithubPath::Blob(_)) {
             if subpath.file_name().is_none_or(|name| name != "SKILL.md") {
-                return Err(blob_must_name_skill_file());
+                return Err(LpmError::Skills(format!(
+                    "GitHub resolved `{reference}` in `{repository}` to a path that is not a SKILL.md file"
+                )));
             }
             subpath.pop();
         }
@@ -1115,13 +1159,18 @@ mod tests {
     async fn a_failed_archive_download_leaves_out_its_temporary_token() {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        drop(listener);
+        let hang_up = std::thread::spawn(move || {
+            let (connection, _) = listener.accept().unwrap();
+            drop(connection);
+        });
         let location =
             format!("http://{address}/owner/repo/legacy.tar.gz/abc?token=ARCHIVE-TOKEN-SECRET");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let error = download_github_archive(&reqwest::Client::new(), &location)
+        let error = download_github_archive(&client, &location)
             .await
             .unwrap_err();
+        hang_up.join().unwrap();
 
         assert_eq!(error.error_code(), "network");
         assert!(
@@ -1133,6 +1182,109 @@ mod tests {
         assert!(
             !error.to_string().contains("ARCHIVE-TOKEN-SECRET"),
             "{error}"
+        );
+    }
+
+    async fn archive_location_answered_with(
+        response: wiremock::ResponseTemplate,
+    ) -> Result<String, LpmError> {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let client = build_github_client().unwrap();
+        github_archive_location(&client, &server.uri(), None).await
+    }
+
+    #[tokio::test]
+    async fn a_refused_archive_request_keeps_its_http_status() {
+        let unavailable = archive_location_answered_with(wiremock::ResponseTemplate::new(503))
+            .await
+            .unwrap_err();
+        let limited = archive_location_answered_with(
+            wiremock::ResponseTemplate::new(429).insert_header("retry-after", "30"),
+        )
+        .await
+        .unwrap_err();
+        let limited_without_a_wait =
+            archive_location_answered_with(wiremock::ResponseTemplate::new(429))
+                .await
+                .unwrap_err();
+
+        assert_eq!(unavailable.error_code(), "http", "{unavailable}");
+        assert_eq!(unavailable.http_status(), Some(503), "{unavailable}");
+        assert!(
+            matches!(
+                limited,
+                LpmError::RateLimited {
+                    retry_after_secs: 30
+                }
+            ),
+            "{limited}"
+        );
+        assert!(
+            matches!(
+                limited_without_a_wait,
+                LpmError::RateLimited {
+                    retry_after_secs: GITHUB_RATE_LIMIT_WAIT_SECS
+                }
+            ),
+            "{limited_without_a_wait}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_archive_answer_without_a_codeload_redirect_is_a_skills_error() {
+        for (response, message) in [
+            (
+                wiremock::ResponseTemplate::new(302),
+                "did not redirect to codeload",
+            ),
+            (
+                wiremock::ResponseTemplate::new(200),
+                "did not redirect to codeload",
+            ),
+            (
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("location", "https://example.com/owner/repo.tar.gz"),
+                "outside https://codeload.github.com/",
+            ),
+        ] {
+            let error = archive_location_answered_with(response).await.unwrap_err();
+
+            assert_eq!(error.error_code(), "skills", "{error}");
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        let codeload = "https://codeload.github.com/owner/repo/legacy.tar.gz/abc?token=t";
+        assert_eq!(
+            archive_location_answered_with(
+                wiremock::ResponseTemplate::new(302).insert_header("location", codeload)
+            )
+            .await
+            .unwrap(),
+            codeload
+        );
+    }
+
+    #[test]
+    fn a_blob_url_resolves_only_references_that_leave_its_skill_file() {
+        let path = GithubPath::Blob(vec![
+            "main".into(),
+            "skills".into(),
+            "notes".into(),
+            "SKILL.md".into(),
+        ]);
+
+        let candidates = github_reference_candidates(&path);
+
+        assert_eq!(
+            candidates,
+            [
+                ("main/skills/notes".to_string(), PathBuf::from("SKILL.md")),
+                ("main/skills".to_string(), PathBuf::from("notes/SKILL.md")),
+                ("main".to_string(), PathBuf::from("skills/notes/SKILL.md")),
+            ]
         );
     }
 
