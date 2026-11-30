@@ -4,7 +4,6 @@ use lpm_common::{
     TLS_MATERIAL_FILE_SIZE_CAP_BYTES, interpolate_npmrc_env, parse_npmrc_ini_settings,
     read_regular_file_capped_with_metadata,
 };
-#[cfg(test)]
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -126,11 +125,13 @@ impl NpmrcConfig {
                     && (contains_active_env_interpolation(&setting.key)
                         || contains_active_env_interpolation(raw_value.value.as_ref()))
                 {
+                    let key = shown_key(&diagnostic_key, raw_value.assigned);
                     cfg.push_security_warning(source_label, || {
                         format!(
-                            "{source_label}:{}: env expansion in project-local .npmrc for '{diagnostic_key}' refused: \
+                            "{source_label}:{}: env expansion in project-local .npmrc for {} refused: \
                              move this registry/auth/TLS setting to user config or use registry-scoped auth",
                             raw_value.line,
+                            quoted_or(key.as_deref(), "this key"),
                         )
                     });
                     continue;
@@ -160,6 +161,7 @@ impl NpmrcConfig {
                         source_dir,
                         is_project_layer,
                         lineno: raw_value.line,
+                        assigned: raw_value.assigned,
                     },
                     &mut cfg,
                 );
@@ -217,6 +219,65 @@ fn split_scoped_key(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix("//")?;
     let (scope, attr) = rest.rsplit_once(':')?;
     (!scope.is_empty() && !attr.is_empty()).then_some((scope, attr))
+}
+
+/// How a diagnostic may name `key`, the key of a line as written. A line
+/// without `=` isn't named at all, since `.npmrc` reads anything pasted on a
+/// line of its own, a token among them, as a key. A `//host/:attr` key is
+/// named without its URL's userinfo, query and fragment, and only when its
+/// attribute reads as one and what's left of its URL parses. Any other key
+/// is named when it reads as a config key name.
+fn shown_key(key: &str, assigned: bool) -> Option<Cow<'_, str>> {
+    if !assigned {
+        return None;
+    }
+    if !key.starts_with("//") {
+        return reads_as_config_key_name(key).then_some(Cow::Borrowed(key));
+    }
+    let (scope, attr) = split_scoped_key(key)?;
+    if !reads_as_scoped_attribute(attr) {
+        return None;
+    }
+    let url = &key[..2 + scope.len()];
+    match lpm_http::redact_url_secrets(url) {
+        Cow::Borrowed(_) => AuthScope::from_npmrc_scope(scope).map(|_| Cow::Borrowed(key)),
+        Cow::Owned(redacted) => {
+            AuthScope::from_npmrc_scope(&redacted[2..])?;
+            Some(Cow::Owned(format!("{redacted}:{attr}")))
+        }
+    }
+}
+
+/// Whether a `//host/:attr` key's attribute reads as one: an auth or TLS
+/// attribute `.npmrc` knows, or a config key name.
+fn reads_as_scoped_attribute(attr: &str) -> bool {
+    matches!(
+        attr,
+        "_authToken"
+            | "_auth"
+            | "_password"
+            | "username"
+            | "email"
+            | "cafile"
+            | "certfile"
+            | "keyfile"
+    ) || reads_as_config_key_name(attr)
+}
+
+/// Whether the origin of the scoped key `scope` names a user or password,
+/// which an auth key can't hold.
+fn scope_has_userinfo(scope: &str) -> bool {
+    scope
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|authority| authority.contains('@'))
+}
+
+/// `name` quoted, or `fallback` when a diagnostic can't name the key.
+fn quoted_or(name: Option<&str>, fallback: &'static str) -> Cow<'static, str> {
+    name.map_or(Cow::Borrowed(fallback), |name| {
+        Cow::Owned(format!("'{name}'"))
+    })
 }
 
 fn contains_active_env_interpolation(value: &str) -> bool {
@@ -500,6 +561,8 @@ struct ApplyContext<'a> {
     source_dir: Option<&'a Path>,
     is_project_layer: bool,
     lineno: usize,
+    /// Whether the line had an `=`; see [`shown_key`].
+    assigned: bool,
 }
 
 fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &mut NpmrcConfig) {
@@ -509,7 +572,9 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
         source_dir,
         is_project_layer,
         lineno,
+        assigned,
     } = context;
+    let shown = || shown_key(diagnostic_key, assigned);
     // Scope registry: `@foo:registry`.
     if key.starts_with('@')
         && let Some(scope) = key.strip_suffix(":registry")
@@ -517,7 +582,8 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
         if value.is_empty() {
             cfg.push_warning(source_label, || {
                 format!(
-                    "{source_label}:{lineno}: empty registry URL for '{diagnostic_key}'; skipped"
+                    "{source_label}:{lineno}: empty registry URL for {}; skipped",
+                    quoted_or(shown().as_deref(), "a scope")
                 )
             });
             return;
@@ -576,9 +642,18 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
         if let Some((origin_part, attr)) = split_scoped_key(key) {
             let Some(scope) = AuthScope::from_npmrc_scope(origin_part) else {
                 cfg.push_warning(source_label, || {
-                    format!(
-                        "{source_label}:{lineno}: cannot parse origin from auth key '{diagnostic_key}'; skipped"
-                    )
+                    let key = shown();
+                    if scope_has_userinfo(origin_part) {
+                        format!(
+                            "{source_label}:{lineno}: auth key {} has a user name or password in its URL; skipped",
+                            quoted_or(key.as_deref(), "on this line")
+                        )
+                    } else {
+                        format!(
+                            "{source_label}:{lineno}: cannot parse origin from auth key {}; skipped",
+                            quoted_or(key.as_deref(), "on this line")
+                        )
+                    }
                 });
                 return;
             };
@@ -586,7 +661,8 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
             if is_project_layer && is_tls_attr {
                 cfg.push_security_warning(source_label, || {
                     format!(
-                        "{source_label}:{lineno}: project-local TLS key '{diagnostic_key}' refused; TLS trust and client identities must come from user or system config"
+                        "{source_label}:{lineno}: project-local TLS key {} refused; TLS trust and client identities must come from user or system config",
+                        quoted_or(shown().as_deref(), "on this line")
                     )
                 });
                 return;
@@ -594,7 +670,8 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
             if scope.path_prefix.as_ref() != "/" && is_tls_attr {
                 cfg.push_security_warning(source_label, || {
                     format!(
-                        "{source_label}:{lineno}: path-scoped TLS key '{diagnostic_key}' refused because the HTTP client cache cannot safely confine TLS state by path"
+                        "{source_label}:{lineno}: path-scoped TLS key {} refused because the HTTP client cache cannot safely confine TLS state by path",
+                        quoted_or(shown().as_deref(), "on this line")
                     )
                 });
                 return;
@@ -687,18 +764,17 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
                         });
                 }
                 _ if !is_known_npm_config_key(attr) => {
-                    let shown = split_scoped_key(diagnostic_key)
-                        .is_some_and(|(_, attr)| reads_as_config_key_name(attr));
-                    cfg.push_unknown_config(shown.then_some(diagnostic_key), source_label, lineno);
+                    cfg.push_unknown_config(shown().as_deref(), source_label, lineno);
                 }
                 _ => {}
             }
             return;
         }
-        // Malformed: starts with `//` but has no scoped attribute suffix.
+        // Malformed: starts with `//` but has no scoped attribute suffix, so
+        // nothing tells it apart from a pasted token.
         cfg.push_warning(source_label, || {
             format!(
-                "{source_label}:{lineno}: auth key '{diagnostic_key}' has no ':<attr>' suffix; skipped"
+                "{source_label}:{lineno}: auth key on this line has no ':<attr>' suffix; skipped"
             )
         });
         return;
@@ -828,20 +904,26 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
     }
 
     if !is_known_npm_config_key(key) {
-        cfg.push_unknown_config(
-            reads_as_config_key_name(diagnostic_key).then_some(diagnostic_key),
-            source_label,
-            lineno,
-        );
+        cfg.push_unknown_config(shown().as_deref(), source_label, lineno);
     }
 }
 
 /// Whether an unknown key reads as a config key name, as a misspelled one
 /// does, so a diagnostic can quote it: lowercase words joined by `-`, `_` or
-/// `.`, none of them long or mixing letters with digits. A token written on
-/// a line of its own, which `.npmrc` reads as a key, doesn't, and isn't
-/// repeated.
+/// `.`, none of them long or mixing letters with digits, after an `@scope:`
+/// whose scope reads the same way, as in `@myorg:regsitry`. A token doesn't,
+/// and isn't repeated.
 fn reads_as_config_key_name(key: &str) -> bool {
+    match key
+        .strip_prefix('@')
+        .and_then(|scoped| scoped.split_once(':'))
+    {
+        Some((scope, name)) => reads_as_config_words(scope) && reads_as_config_words(name),
+        None => reads_as_config_words(key),
+    }
+}
+
+fn reads_as_config_words(key: &str) -> bool {
     const LONGEST_WORD: usize = 24;
     key.len() <= 64
         && key.bytes().any(|byte| byte.is_ascii_lowercase())
@@ -1300,6 +1382,135 @@ mod tests {
                     "a token-shaped key leaked through npmrc diagnostics: {diagnostics:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn npmrc_diagnostics_never_quote_a_pasted_token_or_url_credentials() {
+        struct Case {
+            line: &'static str,
+            secret: &'static str,
+            shown: Option<&'static str>,
+            project_layer: bool,
+        }
+        let cases = [
+            Case {
+                line: "deploy-project-token",
+                secret: "deploy-project-token",
+                shown: None,
+                project_layer: false,
+            },
+            Case {
+                line: "//deploy:s3cret@registry.example.test/:_authToken=abc",
+                secret: "s3cret",
+                shown: Some("'//registry.example.test/:_authToken'"),
+                project_layer: false,
+            },
+            Case {
+                line: "//npmtok3nsecret@registry.example.test/:_authToken=abc",
+                secret: "npmtok3nsecret",
+                shown: Some("'//registry.example.test/:_authToken'"),
+                project_layer: false,
+            },
+            Case {
+                line: "//registry.example.test/npm_lpmtestsecret0123=abc",
+                secret: "npm_lpmtestsecret0123",
+                shown: None,
+                project_layer: false,
+            },
+            Case {
+                line: "//registry.example.test/?s3cretq/:always-auth=true",
+                secret: "s3cretq",
+                shown: Some("'//registry.example.test/:always-auth'"),
+                project_layer: false,
+            },
+            Case {
+                line: "//registry.example.test/?s3cretq/:cafile=/etc/ca.pem",
+                secret: "s3cretq",
+                shown: Some("'//registry.example.test/:cafile'"),
+                project_layer: true,
+            },
+            Case {
+                line: "//deploy:s3cret@registry.example.test/:_authToken=${NPM_TOKEN}",
+                secret: "s3cret",
+                shown: Some("'//registry.example.test/:_authToken'"),
+                project_layer: true,
+            },
+        ];
+
+        for case in &cases {
+            for strict in [false, true] {
+                let content = format!("strict-npmrc={strict}\n{}\n", case.line);
+                let mut cfg = NpmrcConfig::parse_layer_with_options(
+                    &content,
+                    "test",
+                    None,
+                    case.project_layer,
+                    &|_| Some("env-token".to_string()),
+                );
+                cfg.finalize();
+                let diagnostics: Vec<&String> = cfg
+                    .warnings
+                    .iter()
+                    .chain(&cfg.errors)
+                    .chain(&cfg.security_warnings)
+                    .collect();
+
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.contains("test:2")),
+                    "{} (strict: {strict}) must still be reported: {diagnostics:?}",
+                    case.line
+                );
+                assert!(
+                    diagnostics
+                        .iter()
+                        .all(|diagnostic| !diagnostic.contains(case.secret)),
+                    "{} (strict: {strict}) leaked into npmrc diagnostics: {diagnostics:?}",
+                    case.line
+                );
+                if let Some(shown) = case.shown {
+                    assert!(
+                        diagnostics
+                            .iter()
+                            .any(|diagnostic| diagnostic.contains(shown)),
+                        "{} (strict: {strict}) must name {shown}: {diagnostics:?}",
+                        case.line
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_misspelled_scope_registry_key_is_quoted_but_a_bare_one_is_not() {
+        for strict in [false, true] {
+            let cfg = NpmrcConfig::parse(
+                &format!("strict-npmrc={strict}\n@myorg:regsitry=https://npm.example.test/\n"),
+                "test",
+                &no_env,
+            );
+            let diagnostics: Vec<&String> = cfg.warnings.iter().chain(&cfg.errors).collect();
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.contains("unknown npm config '@myorg:regsitry'")),
+                "strict: {strict}: {diagnostics:?}"
+            );
+
+            let cfg = NpmrcConfig::parse(
+                &format!("strict-npmrc={strict}\n@myorg:regsitry\n"),
+                "test",
+                &no_env,
+            );
+            let diagnostics: Vec<&String> = cfg.warnings.iter().chain(&cfg.errors).collect();
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|diagnostic| !diagnostic.contains("regsitry")),
+                "strict: {strict}: a bare line is reported by its number alone: {diagnostics:?}"
+            );
         }
     }
 

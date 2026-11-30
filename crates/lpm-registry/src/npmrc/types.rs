@@ -444,6 +444,11 @@ impl OriginKey {
     /// in mind (request URL parsing). For npmrc parsing the caller
     /// passes `None` so omitted port stays `None`.
     fn from_host_port_str(host_port: &str, default_port: Option<u16>) -> Option<Self> {
+        // `user@host` names a user, not a host: no request goes to such a
+        // host, and an auth key holding one may hold a pasted token.
+        if host_port.contains('@') {
+            return None;
+        }
         // IPv6 literals: `[::1]:8080` or `[::1]`. We see them in real
         // testing fixtures occasionally; handle gracefully.
         if let Some(rest) = host_port.strip_prefix('[') {
