@@ -664,7 +664,7 @@ pub(super) async fn run_install_freshness_phase(
                 &request_client,
                 fast_path_packages,
                 input.install_accounting,
-                input.json_output,
+                input.json_output && input.emit_install_report,
             )
             .await?,
         );

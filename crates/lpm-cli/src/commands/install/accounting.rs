@@ -121,13 +121,14 @@ impl InstallRequestClient for RegistryClient {
 /// Reports a finished install's Pool use, so the packages it reused or
 /// downloaded are credited to their authors. A graph over the Pool
 /// accounting limit can never be reported, so it doesn't fail the install:
-/// it comes back as a warning, already printed in human output, for
-/// `--json` to list. Any other failure leaves the attribution unconfirmed.
+/// it comes back as a warning for a JSON report to list when `listed`, and
+/// is printed otherwise, as [`pool_limit_warning`] does. Any other failure
+/// leaves the attribution unconfirmed.
 pub(super) async fn report_pool_install_attribution(
     client: &(dyn InstallRequestClient + Sync),
     packages: &[InstallPackage],
     accounting: ManagedInstallAccounting,
-    json_output: bool,
+    listed: bool,
 ) -> Result<Option<String>, LpmError> {
     let graph = build_managed_install_graph(packages);
     if graph.nodes.is_empty() {
@@ -138,7 +139,7 @@ pub(super) async fn report_pool_install_attribution(
         .report_managed_pool_install(&graph, accounting)
         .await
         .map_err(pool_attribution_unconfirmed)?;
-    Ok(pool_limit_warning(report, json_output))
+    Ok(pool_limit_warning(report, listed))
 }
 
 /// `error`, a failed Pool attribution report of a finished install, as the
@@ -150,10 +151,11 @@ pub(super) fn pool_attribution_unconfirmed(error: LpmError) -> LpmError {
 }
 
 /// The warning for a Pool report the accounting limit kept from being
-/// sent, printed unless `--json` lists it instead.
+/// sent. It's printed, to stderr, unless `listed` says a JSON report lists
+/// it, so `--json` without a report of the install's own still shows it.
 pub(super) fn pool_limit_warning(
     report: lpm_registry::PoolInstallReport,
-    json_output: bool,
+    listed: bool,
 ) -> Option<String> {
     let lpm_registry::PoolInstallReport::OverLimit { reason } = report else {
         return None;
@@ -161,7 +163,7 @@ pub(super) fn pool_limit_warning(
     let warning = format!(
         "Pool use of this install can't be reported to LPM.dev: {reason}. The packages are installed; their authors aren't credited for this install."
     );
-    if !json_output {
+    if !listed {
         output::warn(&warning);
     }
     Some(warning)

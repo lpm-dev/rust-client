@@ -769,7 +769,7 @@ pub(in crate::commands::install) async fn run(
         client.as_ref(),
         &install_packages,
         install_accounting,
-        json_output,
+        json_output && emit_install_report,
     )
     .await?;
 

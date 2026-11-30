@@ -3064,7 +3064,7 @@ async fn run_with_options_under_store_lock(
             arc_client.as_ref(),
             &packages,
             install_accounting,
-            json_output,
+            json_output && emit_install_report,
         )
         .await?,
     );

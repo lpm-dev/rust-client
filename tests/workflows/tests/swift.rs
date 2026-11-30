@@ -1560,6 +1560,83 @@ async fn swift_subprocesses_do_not_inherit_tokens_or_loader_injection() {
     );
 }
 
+/// A resolved Swift graph of the requested package with `count` LPM
+/// packages beneath it.
+fn swift_graph_with_lpm_dependencies(count: usize) -> String {
+    let dependencies: Vec<_> = (0..count)
+        .map(|index| {
+            let identity = format!("lpmdev.a_p{index}");
+            serde_json::json!({"identity": identity, "url": identity, "version": "1.0.0", "dependencies": []})
+        })
+        .collect();
+    serde_json::json!({"identity": "consumer", "dependencies": [
+        {"identity": "lpmdev.acme_swift-logger", "url": "lpmdev.acme_swift-logger", "version": SWIFT_VERSION, "dependencies": dependencies}
+    ]})
+    .to_string()
+}
+
+#[tokio::test]
+async fn swift_install_over_the_pool_accounting_limit_succeeds_and_says_its_pool_use_isnt_reported()
+{
+    for json in [true, false] {
+        let mock = MockRegistry::start().await;
+        mount_swift_package(&mock).await;
+        let project = swift_project();
+        configure_existing_registry(&project, &mock.url());
+
+        let mut command = lpm_with_registry(&project, &mock.url());
+        configure_fake_swift(&mut command, &project, &["FirstTarget"], 0);
+        command.env(
+            "LPM_TEST_SWIFT_GRAPH",
+            swift_graph_with_lpm_dependencies(1000),
+        );
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args(["install", "--yes", SWIFT_PACKAGE])
+            .output()
+            .expect("run a Swift install over the Pool accounting limit");
+
+        assert!(output.status.success(), "{}", combined_output(&output));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if json {
+            let report: serde_json::Value =
+                serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                    panic!("one JSON document: {error}\n{}", combined_output(&output))
+                });
+            let warnings = report["warnings"].as_array().expect("a warnings list");
+            assert_eq!(warnings.len(), 1, "{report}");
+            let warning = warnings[0].as_str().unwrap();
+            assert!(
+                warning.contains("Pool use of this install can't be reported")
+                    && warning.contains("1001 LPM packages"),
+                "{report}"
+            );
+            assert!(!stderr.contains("Pool use of this install"), "{stderr}");
+        } else {
+            assert!(
+                stderr.contains("Pool use of this install can't be reported")
+                    && stderr.contains("1001 LPM packages"),
+                "{}",
+                combined_output(&output)
+            );
+        }
+        let reports = mock
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/api/registry/pool/install-report")
+            .count();
+        assert_eq!(
+            reports, 0,
+            "a graph over the limit is never sent (json: {json})"
+        );
+    }
+}
+
 #[tokio::test]
 async fn swift_batch_dumps_and_resolves_each_manifest_once_and_emits_one_json_document() {
     const SECOND_PACKAGE: &str = "@lpm.dev/acme.swift-metrics";
@@ -1624,7 +1701,8 @@ async fn swift_batch_dumps_and_resolves_each_manifest_once_and_emits_one_json_do
         "scope": "retained",
         "signing_certificate": "retained",
         "signing_trust": "retained"
-      }
+      },
+      "warnings": []
     }
     "###);
     let commands = std::fs::read_to_string(command_log).expect("read Swift command log");
