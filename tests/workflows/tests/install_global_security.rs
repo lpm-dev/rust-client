@@ -509,10 +509,146 @@ async fn install_global_cooldown_block_reports_a_policy_blocked_resolution_failu
     assert_eq!(envelope["error_code"], "resolution_failed", "{envelope}");
     assert_eq!(envelope["error"]["kind"], "policy_blocked", "{envelope}");
     assert_eq!(envelope["error"]["package"], GLOBAL_E2E_PKG, "{envelope}");
+    assert_eq!(envelope["error"]["requested"], "latest", "{envelope}");
     assert!(
         envelope["error"]["reason"]
             .as_str()
             .is_some_and(|reason| reason.contains("published too recently")),
+        "{envelope}"
+    );
+}
+
+/// Packument for the executable fixture at several versions, each with its
+/// own publication time, and the tarballs it names.
+fn global_tool_packument<'a>(
+    mock: &MockRegistry,
+    latest: &str,
+    versions: &[(&'a str, &str)],
+) -> (serde_json::Value, Vec<(&'a str, Vec<u8>)>) {
+    let mut documents = serde_json::Map::new();
+    let mut times = serde_json::Map::new();
+    let mut tarballs = Vec::with_capacity(versions.len());
+    for (version, published_at) in versions {
+        let tarball = make_global_tool_tarball(version);
+        documents.insert(
+            (*version).to_string(),
+            serde_json::json!({
+                "name": GLOBAL_E2E_PKG,
+                "version": version,
+                "dist": {
+                    "tarball": format!(
+                        "{}/tarballs/{GLOBAL_E2E_PKG}/-/{GLOBAL_E2E_PKG}-{version}.tgz",
+                        mock.url()
+                    ),
+                    "integrity": compute_integrity(&tarball),
+                },
+                "dependencies": {}
+            }),
+        );
+        times.insert((*version).to_string(), serde_json::json!(published_at));
+        tarballs.push((*version, tarball));
+    }
+    let packument = serde_json::json!({
+        "name": GLOBAL_E2E_PKG,
+        "dist-tags": { "latest": latest },
+        "versions": documents,
+        "time": times,
+    });
+    (packument, tarballs)
+}
+
+/// `1.0.0` is a month old and `2.0.0` an hour old, so a 72h cooldown blocks
+/// only `2.0.0`.
+async fn mount_old_and_fresh_global_tool(mock: &MockRegistry) {
+    let old = iso8601_n_secs_ago(30 * 24 * 3_600);
+    let fresh = iso8601_n_secs_ago(3_600);
+    let (packument, tarballs) = global_tool_packument(
+        mock,
+        "2.0.0",
+        &[("1.0.0", old.as_str()), ("2.0.0", fresh.as_str())],
+    );
+    mock.with_package_metadata_and_tarballs(GLOBAL_E2E_PKG, packument, &tarballs)
+        .await;
+}
+
+fn global_install_error_envelope(
+    project: &TempProject,
+    mock: &MockRegistry,
+    spec: &str,
+) -> serde_json::Value {
+    let out = lpm_with_registry(project, &mock.url())
+        .args(["--json", "install", "-g", spec, "--min-release-age=72h"])
+        .output()
+        .expect("spawn lpm install -g --json with min-release-age override");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("valid JSON error envelope")
+}
+
+#[tokio::test]
+async fn install_global_range_only_cooldown_blocked_versions_satisfy_reports_policy_blocked() {
+    let project = TempProject::empty(r#"{ "name": "global-security-test", "version": "0.0.0" }"#);
+    let mock = MockRegistry::start().await;
+    mount_old_and_fresh_global_tool(&mock).await;
+
+    let envelope = global_install_error_envelope(&project, &mock, &format!("{GLOBAL_E2E_PKG}@^2"));
+
+    assert_eq!(envelope["error_code"], "resolution_failed", "{envelope}");
+    assert_eq!(envelope["error"]["kind"], "policy_blocked", "{envelope}");
+    assert_eq!(envelope["error"]["requested"], "^2", "{envelope}");
+    assert!(
+        envelope["error"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("@2.0.0 is blocked")
+                && reason.contains("published too recently")),
+        "{envelope}"
+    );
+}
+
+#[tokio::test]
+async fn install_global_range_no_published_version_satisfies_stays_no_matching_version_beside_blocked_ones()
+ {
+    let project = TempProject::empty(r#"{ "name": "global-security-test", "version": "0.0.0" }"#);
+    let mock = MockRegistry::start().await;
+    mount_old_and_fresh_global_tool(&mock).await;
+
+    let envelope = global_install_error_envelope(&project, &mock, &format!("{GLOBAL_E2E_PKG}@^9"));
+
+    assert_eq!(envelope["error_code"], "resolution_failed", "{envelope}");
+    assert_eq!(
+        envelope["error"]["kind"], "no_matching_version",
+        "{envelope}"
+    );
+    assert_eq!(envelope["error"]["requested"], "^9", "{envelope}");
+}
+
+#[tokio::test]
+async fn install_global_dist_tag_pointing_to_an_unpublished_version_is_a_registry_error() {
+    let project = TempProject::empty(r#"{ "name": "global-security-test", "version": "0.0.0" }"#);
+    let mock = MockRegistry::start().await;
+    let old = iso8601_n_secs_ago(30 * 24 * 3_600);
+    let (mut packument, tarballs) =
+        global_tool_packument(&mock, "1.0.0", &[("1.0.0", old.as_str())]);
+    // npm keeps the publication time of a version it no longer serves.
+    packument["dist-tags"]["next"] = serde_json::json!("9.9.9");
+    packument["time"]["9.9.9"] = serde_json::json!(iso8601_n_secs_ago(3_600));
+    mock.with_package_metadata_and_tarballs(GLOBAL_E2E_PKG, packument, &tarballs)
+        .await;
+
+    let envelope =
+        global_install_error_envelope(&project, &mock, &format!("{GLOBAL_E2E_PKG}@next"));
+
+    assert_eq!(envelope["error_code"], "registry", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("registry tag 'next'")
+                && error.contains("points to missing version '9.9.9'")),
         "{envelope}"
     );
 }
