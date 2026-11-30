@@ -38,21 +38,29 @@ pub(super) struct AppliedReleaseTransaction {
 impl AppliedReleaseTransaction {
     pub(super) fn commit(self) -> Result<(), LpmError> {
         if let Err(error) = persist_release_commit_in(&self.state, &self.commit)
-            && !release_commit_is_durable_in(&self.state, &self.journal_bytes)?
+            && let Some(failure) =
+                undurable_commit_failure(&self.state, &self.journal_bytes, &error)
         {
-            return Err(LpmError::Script(format!(
-                "release manifests were written but the durable commit marker failed: {error}; the transaction journal was preserved for recovery"
+            return Err(LpmError::Release(format!(
+                "release manifests were written but the durable commit marker failed: {failure}; the transaction journal was preserved for recovery"
             )));
         }
         super::fault_injection::abort_after_release_commit();
         if let Err(error) =
             remove_committed_release_journal_in(&self.state, &self.journal_bytes, &self.commit)
         {
-            return Err(LpmError::Script(format!(
-                "release transaction committed, but its recovery journal could not be cleaned up: {error}; retry the same operation to confirm completion"
+            return Err(LpmError::Release(format!(
+                "release transaction committed, but its recovery journal could not be cleaned up: {}; retry the same operation to confirm completion",
+                release_detail(&error)
             )));
         }
         Ok(())
+    }
+
+    /// Where this transaction's journal stands, for an error that leaves
+    /// it in place.
+    pub(super) fn journal_state(&self) -> String {
+        release_journal_state(&self.state)
     }
 
     pub(super) fn rollback<T>(self, primary: LpmError) -> Result<T, LpmError> {
@@ -101,7 +109,7 @@ pub(super) fn apply_planned_release_with(
     let root = open_root_directory_nofollow(&canonical_root)?;
     let state = open_release_state_directory_from_open_root(&canonical_root, &root, true)?
         .ok_or_else(|| {
-            LpmError::Script("could not create the release transaction directory".into())
+            LpmError::Release("could not create the release transaction directory".into())
         })?;
     ensure_no_pending_release_transaction_in(&state)?;
     let resolved = resolve_planned_manifests_from_open_root(&canonical_root, &root, manifests)?;
@@ -177,7 +185,7 @@ pub(super) fn apply_resolved_manifests_with(
             )?;
             let current = read_manifest_target(&resolved_manifest.target)?;
             if current.as_slice() != manifest.original_bytes.as_ref() {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Release(format!(
                     "{} changed after the release journal was created",
                     resolved_manifest.target.display.display()
                 )));
@@ -269,7 +277,7 @@ fn ensure_change_file_unchanged(
 ) -> Result<(), LpmError> {
     let display = format!("{CHANGES_DIR}/{}", file.name.to_string_lossy());
     if read_change_file(changes, &file.name, &display)? != file.original {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "{display} changed during the release; run the release again"
         )));
     }
@@ -329,7 +337,7 @@ pub(super) fn write_change_files(
         .open_dir_nofollow(CHANGES_DIR)
         .and_then(|named| DirectoryIdentity::from_directory(&named));
     if named.map_err(LpmError::Io).map_err(failure(written))? != identity {
-        return Err(failure(written)(LpmError::Script(format!(
+        return Err(failure(written)(LpmError::Release(format!(
             "{CHANGES_DIR}/ was replaced during the release; run the release again"
         ))));
     }
@@ -389,27 +397,27 @@ fn validate_recovery_change_files(
                 .kept_sha256
                 .is_some_and(|kept| !valid_sha256_hex(kept))
         {
-            return Err(LpmError::Script(
+            return Err(LpmError::Release(
                 "release journal contains an invalid SHA-256 digest".into(),
             ));
         }
         let original = STANDARD.decode(entry.original_base64).map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Release(format!(
                 "release journal contains invalid change file backup encoding: {error}"
             ))
         })?;
         if original.len() as u64 > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
             || sha256_hex(&original) != entry.original_sha256
         {
-            return Err(LpmError::Script(
+            return Err(LpmError::Release(
                 "release journal change file backup failed integrity validation".into(),
             ));
         }
         total_original_bytes = total_original_bytes
             .checked_add(original.len())
-            .ok_or_else(|| LpmError::Script("release journal size overflow".into()))?;
+            .ok_or_else(|| LpmError::Internal("release journal size overflow".into()))?;
         if total_original_bytes > MAX_RELEASE_ORIGINAL_BYTES {
-            return Err(LpmError::Script(
+            return Err(LpmError::Release(
                 "release journal change file backups exceed the aggregate limit".into(),
             ));
         }
@@ -418,14 +426,14 @@ fn validate_recovery_change_files(
         let (Some(std::path::Component::Normal(name)), None) =
             (components.next(), components.next())
         else {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Release(format!(
                 "release journal change file is not a file in {CHANGES_DIR}/: {}",
                 path.display()
             )));
         };
         let name = name.to_os_string();
         if previous.as_ref().is_some_and(|previous| previous >= &name) {
-            return Err(LpmError::Script(
+            return Err(LpmError::Release(
                 "release journal change files must be unique and sorted".into(),
             ));
         }
@@ -452,7 +460,7 @@ fn validate_recovery_change_files(
             (Some(current), Some(kept)) if sha256_hex(current) == kept => true,
             (None, None) => true,
             _ => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Release(format!(
                     "{display} changed outside the interrupted release transaction; no files were restored and the journal was preserved"
                 )));
             }
@@ -485,14 +493,14 @@ fn restore_change_files(
     };
     for file in files.iter().filter(|file| file.restore) {
         write_change_file(&changes, &file.name, &file.original).map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Release(format!(
                 "interrupted release rollback could not restore {CHANGES_DIR}/{}: {error}; the journal was preserved for retry",
                 file.name.to_string_lossy()
             ))
         })?;
     }
     sync_cap_directory(&changes).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Release(format!(
             "interrupted release rollback could not sync {CHANGES_DIR}/: {error}; the journal was preserved for retry"
         ))
     })
@@ -549,7 +557,7 @@ pub(super) fn ensure_no_pending_release_transaction_in(
     {
         return Ok(());
     }
-    Err(LpmError::Script(format!(
+    Err(LpmError::Release(format!(
         "an interrupted release manifest transaction is pending at {}. Re-run a mutating release apply, release publish, or version command to recover it before planning or dry-run publishing.",
         state.display.join(RELEASE_JOURNAL_FILE).display()
     )))
@@ -719,10 +727,10 @@ fn recover_pending_release_transaction_with_parent(
             == VersionGitRecoveryState::Completed
     {
         if let Err(error) = persist_release_commit_in(state, &commit)
-            && !release_commit_is_durable_in(state, &journal_bytes)?
+            && let Some(failure) = undurable_commit_failure(state, &journal_bytes, &error)
         {
-            return Err(LpmError::Script(format!(
-                "the Git version transaction completed but its durable release marker failed: {error}; the journal was preserved for recovery"
+            return Err(LpmError::Release(format!(
+                "the Git version transaction completed but its durable release marker failed: {failure}; the journal was preserved for recovery"
             )));
         }
         remove_committed_release_journal_in(state, &journal_bytes, &commit)?;
@@ -734,7 +742,7 @@ fn recover_pending_release_transaction_with_parent(
 
     for entry in entries.iter().filter(|entry| entry.restore) {
         write_manifest_target_durable(&entry.target, &entry.original).map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Release(format!(
                 "interrupted release rollback could not restore {}: {error}; the journal was preserved for retry",
                 entry.target.display.display()
             ))
@@ -756,7 +764,7 @@ pub(super) fn recover_commit_marker_without_journal_in(
         return Ok(RecoveryOutcome::None);
     };
     let operation = commit.operation.take().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Release(format!(
             "release completion marker at {} predates self-contained recovery and its journal is missing; preserve the marker and use the LPM version that created it",
             state.display.join(RELEASE_COMMIT_FILE).display()
         ))
@@ -796,29 +804,63 @@ pub(super) fn rollback_after_apply_error<T>(
     ) {
         Ok(RecoveryOutcome::RolledBack | RecoveryOutcome::Completed { .. }) => Err(primary),
         Ok(RecoveryOutcome::None) | Err(_) => {
-            if let Err(error) = persist_release_journal_in(state, trusted_journal_bytes) {
-                return Err(LpmError::Script(format!(
-                    "{primary}; rollback journal could not be restored: {error}"
-                )));
-            }
-            match recover_pending_release_transaction_with_parent(
-                canonical_root,
-                root,
-                state,
-                allowed_manifests,
-                expected_version_parent,
-                Some(expected_member_parents),
-                unwritten_change_files,
-            ) {
-                Ok(RecoveryOutcome::RolledBack | RecoveryOutcome::Completed { .. }) => Err(primary),
-                Ok(RecoveryOutcome::None) => Err(LpmError::Script(format!(
-                    "{primary}; rollback journal disappeared before recovery"
-                ))),
-                Err(rollback) => Err(LpmError::Script(format!(
-                    "{primary}; rollback incomplete: {rollback}"
-                ))),
-            }
+            let rollback_failure =
+                if let Err(error) = persist_release_journal_in(state, trusted_journal_bytes) {
+                    format!(
+                        "rollback journal could not be restored: {}",
+                        release_detail(&error)
+                    )
+                } else {
+                    match recover_pending_release_transaction_with_parent(
+                        canonical_root,
+                        root,
+                        state,
+                        allowed_manifests,
+                        expected_version_parent,
+                        Some(expected_member_parents),
+                        unwritten_change_files,
+                    ) {
+                        Ok(RecoveryOutcome::RolledBack | RecoveryOutcome::Completed { .. }) => {
+                            return Err(primary);
+                        }
+                        Ok(RecoveryOutcome::None) => {
+                            "rollback journal disappeared before recovery".to_string()
+                        }
+                        Err(rollback) => {
+                            format!("rollback incomplete: {}", release_detail(&rollback))
+                        }
+                    }
+                };
+            Err(LpmError::Release(format!(
+                "{}; {rollback_failure}; {}",
+                release_detail(&primary),
+                release_journal_state(state)
+            )))
         }
+    }
+}
+
+/// The text of `error` for embedding in a `Release` message, without a
+/// second "release error:" prefix.
+pub(super) fn release_detail(error: &LpmError) -> String {
+    match error {
+        LpmError::Release(detail) => detail.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Where a failure that could not finish its rollback or restore left
+/// the release journal, for the error that reports it.
+pub(super) fn release_journal_state(state: &ReleaseStateDirectory) -> String {
+    match release_journal_exists_in(state) {
+        Ok(true) => format!(
+            "the release journal was preserved at {}; re-run a mutating release apply, release publish, or version command to recover it",
+            state.display.join(RELEASE_JOURNAL_FILE).display()
+        ),
+        Ok(false) | Err(_) => format!(
+            "the release journal at {} could not be restored, so the workspace may be half-written",
+            state.display.join(RELEASE_JOURNAL_FILE).display()
+        ),
     }
 }
 
@@ -828,7 +870,7 @@ pub(super) fn read_release_journal(
 ) -> Result<(Vec<u8>, ReleaseApplyJournal), LpmError> {
     let bytes = lpm_common::read_file_capped(path, MAX_RELEASE_JOURNAL_BYTES)?;
     let journal = serde_json::from_slice(&bytes).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Release(format!(
             "cannot recover interrupted release transaction from {}: {error}",
             path.display()
         ))
@@ -852,7 +894,7 @@ fn parse_recovery_release_journal<'a>(
     bytes: &'a [u8],
 ) -> Result<RecoveryApplyJournal<'a>, LpmError> {
     serde_json::from_slice(bytes).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Release(format!(
             "cannot recover interrupted release transaction from {}: {error}",
             state.display.join(RELEASE_JOURNAL_FILE).display()
         ))
@@ -875,7 +917,7 @@ fn validate_release_journal_header_fields(
     path_encoding: &str,
 ) -> Result<(), LpmError> {
     if schema_version != RELEASE_JOURNAL_SCHEMA_VERSION {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release journal schema {} is unsupported; preserve the journal and use a compatible LPM version",
             schema_version
         )));
@@ -885,12 +927,12 @@ fn validate_release_journal_header_fields(
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
-        return Err(LpmError::Script(
+        return Err(LpmError::Release(
             "release journal contains an invalid transaction ID".into(),
         ));
     }
     if path_encoding != release_path_encoding() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release journal path encoding `{}` is not valid on this platform",
             path_encoding
         )));
@@ -913,7 +955,7 @@ pub(super) fn resolve_planned_manifests_from_open_root<'a>(
     manifests: &'a [PlannedManifest],
 ) -> Result<Vec<ResolvedPlannedManifest<'a>>, LpmError> {
     if manifests.len() > MAX_RELEASE_JOURNAL_ENTRIES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release plan changes {} manifests, exceeding the transaction limit of {MAX_RELEASE_JOURNAL_ENTRIES}",
             manifests.len()
         )));
@@ -940,15 +982,15 @@ pub(super) fn resolve_planned_manifests_from_open_root<'a>(
         let encoded_path = encode_relative_path(&relative)?;
         total_original_bytes = total_original_bytes
             .checked_add(manifest.original_bytes.len())
-            .ok_or_else(|| LpmError::Script("release journal size overflow".into()))?;
+            .ok_or_else(|| LpmError::Internal("release journal size overflow".into()))?;
         if total_original_bytes > MAX_RELEASE_ORIGINAL_BYTES {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Release(format!(
                 "release manifest originals exceed the {} MiB durable transaction limit",
                 MAX_RELEASE_ORIGINAL_BYTES / (1024 * 1024)
             )));
         }
         let encoded_original_len = base64::encoded_len(manifest.original_bytes.len(), true)
-            .ok_or_else(|| LpmError::Script("release journal size overflow".into()))?;
+            .ok_or_else(|| LpmError::Internal("release journal size overflow".into()))?;
         serialized_bytes = release_journal_size_after_entry(
             serialized_bytes,
             resolved.len(),
@@ -956,7 +998,7 @@ pub(super) fn resolve_planned_manifests_from_open_root<'a>(
             encoded_original_len,
         )?;
         if serialized_bytes > MAX_RELEASE_JOURNAL_BYTES as usize {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Release(format!(
                 "release journal exceeds the {} MiB transaction limit",
                 MAX_RELEASE_JOURNAL_BYTES / (1024 * 1024)
             )));
@@ -964,7 +1006,7 @@ pub(super) fn resolve_planned_manifests_from_open_root<'a>(
         let target = open_manifest_target(root_dir, canonical_root, &relative)?;
         let current = read_manifest_target(&target)?;
         if current.as_slice() != manifest.original_bytes.as_ref() {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Release(format!(
                 "{} changed since it was read; retry the release command",
                 manifest.path.display()
             )));
@@ -981,7 +1023,7 @@ pub(super) fn resolve_planned_manifests_from_open_root<'a>(
         .windows(2)
         .find(|pair| pair[0].relative == pair[1].relative)
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Internal(format!(
             "release plan contains duplicate manifest path {}",
             duplicate[1].target.display.display()
         )));
@@ -1143,16 +1185,16 @@ pub(super) fn build_release_journal_with_version_git(
         let manifest = resolved.manifest;
         total_original_bytes = total_original_bytes
             .checked_add(manifest.original_bytes.len())
-            .ok_or_else(|| LpmError::Script("release journal size overflow".into()))?;
+            .ok_or_else(|| LpmError::Internal("release journal size overflow".into()))?;
         if total_original_bytes > MAX_RELEASE_ORIGINAL_BYTES {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Release(format!(
                 "release manifest originals exceed the {} MiB durable transaction limit",
                 MAX_RELEASE_ORIGINAL_BYTES / (1024 * 1024)
             )));
         }
         let encoded_path = std::mem::take(&mut resolved.encoded_path);
         let encoded_original_len = base64::encoded_len(manifest.original_bytes.len(), true)
-            .ok_or_else(|| LpmError::Script("release journal size overflow".into()))?;
+            .ok_or_else(|| LpmError::Internal("release journal size overflow".into()))?;
         serialized_bytes = release_journal_size_after_entry(
             serialized_bytes,
             entries.len(),
@@ -1160,7 +1202,7 @@ pub(super) fn build_release_journal_with_version_git(
             encoded_original_len,
         )?;
         if serialized_bytes > MAX_RELEASE_JOURNAL_BYTES as usize {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Release(format!(
                 "release journal exceeds the {} MiB transaction limit",
                 MAX_RELEASE_JOURNAL_BYTES / (1024 * 1024)
             )));
@@ -1222,7 +1264,7 @@ pub(super) fn release_journal_size_after_entry(
         .and_then(|size| size.checked_add(fixed_entry_bytes))
         .and_then(|size| size.checked_add(encoded_path_len))
         .and_then(|size| size.checked_add(encoded_original_len))
-        .ok_or_else(|| LpmError::Script("release journal size overflow".into()))
+        .ok_or_else(|| LpmError::Internal("release journal size overflow".into()))
 }
 
 #[cfg(test)]
@@ -1235,7 +1277,7 @@ pub(super) fn serialize_release_journal(
 fn serialize_release_journal_value(journal: &impl Serialize) -> Result<Vec<u8>, LpmError> {
     let bytes = serde_json::to_vec(journal)?;
     if bytes.len() as u64 > MAX_RELEASE_JOURNAL_BYTES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release journal exceeds the {} MiB transaction limit",
             MAX_RELEASE_JOURNAL_BYTES / (1024 * 1024)
         )));
@@ -1246,7 +1288,7 @@ fn serialize_release_journal_value(journal: &impl Serialize) -> Result<Vec<u8>, 
 #[cfg(test)]
 pub(super) fn persist_release_journal(canonical_root: &Path, bytes: &[u8]) -> Result<(), LpmError> {
     let state = open_release_state_directory(canonical_root, true)?.ok_or_else(|| {
-        LpmError::Script("could not create the release transaction directory".into())
+        LpmError::Release("could not create the release transaction directory".into())
     })?;
     #[cfg(test)]
     AFTER_RELEASE_STATE_RESOLUTION.with(|hook| {
@@ -1272,6 +1314,7 @@ std::thread_local! {
     pub(super) static FAIL_NEXT_JOURNAL_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_NEXT_COMMIT_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_NEXT_CLEANUP_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FAIL_NEXT_STATE_WRITE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -1280,7 +1323,7 @@ pub(super) fn persist_release_commit(
     journal_bytes: &[u8],
 ) -> Result<(), LpmError> {
     let state = open_release_state_directory(canonical_root, true)?.ok_or_else(|| {
-        LpmError::Script("could not open the release transaction directory".into())
+        LpmError::Release("could not open the release transaction directory".into())
     })?;
     let journal: ReleaseApplyJournal = serde_json::from_slice(journal_bytes)?;
     let commit = release_commit_for_journal(&journal, journal_bytes);
@@ -1327,6 +1370,25 @@ fn release_commit_for_parts(
     }
 }
 
+/// Describes why persisting the commit marker failed with `error`, or
+/// returns `None` when the marker reached disk anyway. A failed check
+/// joins the write failure instead of replacing it.
+fn undurable_commit_failure(
+    state: &ReleaseStateDirectory,
+    journal_bytes: &[u8],
+    error: &LpmError,
+) -> Option<String> {
+    match release_commit_is_durable_in(state, journal_bytes) {
+        Ok(true) => None,
+        Ok(false) => Some(release_detail(error)),
+        Err(check) => Some(format!(
+            "{}; checking the marker also failed: {}",
+            release_detail(error),
+            release_detail(&check)
+        )),
+    }
+}
+
 pub(super) fn release_commit_is_durable_in(
     state: &ReleaseStateDirectory,
     journal_bytes: &[u8],
@@ -1346,7 +1408,7 @@ pub(super) fn read_release_commit_in(
         return Ok(None);
     };
     let commit: ReleaseApplyCommit = serde_json::from_slice(&bytes).map_err(|error| {
-        LpmError::Script(format!(
+        LpmError::Release(format!(
             "cannot validate release commit marker at {}: {error}",
             state.display.join(RELEASE_COMMIT_FILE).display()
         ))
@@ -1358,7 +1420,7 @@ pub(super) fn read_release_commit_in(
             .as_ref()
             .is_some_and(|operation| !valid_sha256_hex(&operation.fingerprint))
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release commit marker is invalid: {}",
             state.display.join(RELEASE_COMMIT_FILE).display()
         )));
@@ -1440,13 +1502,16 @@ pub(super) fn remove_committed_release_journal_in(
             release_commit_is_durable_in(state, journal_bytes)?
                 .then_some(())
                 .ok_or_else(|| {
-                    LpmError::Script("restored release completion marker is not durable".into())
+                    LpmError::Release("restored release completion marker is not durable".into())
                 })
         });
     match restore_result {
         Ok(()) => Err(cleanup_error),
-        Err(restore_error) => Err(LpmError::Script(format!(
-            "{cleanup_error}; release completion receipt could not be restored: {restore_error}"
+        Err(restore_error) => Err(LpmError::Release(format!(
+            "{}; release completion receipt could not be restored: {}; {}",
+            release_detail(&cleanup_error),
+            release_detail(&restore_error),
+            release_journal_state(state)
         ))),
     }
 }
@@ -1460,14 +1525,24 @@ pub(super) fn remove_release_commit_receipt_in(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(LpmError::Io(error)),
     }
-    if let Err(error) = sync_cap_directory(&state.dir) {
-        write_private_state_file_atomic(state, RELEASE_COMMIT_FILE, commit_bytes).map_err(
-            |restore_error| {
-                LpmError::Script(format!(
-                    "release completion marker cleanup failed: {error}; the marker could not be restored: {restore_error}"
-                ))
-            },
-        )?;
+    let synced = sync_cap_directory(&state.dir);
+    #[cfg(test)]
+    let synced = if FAIL_NEXT_CLEANUP_SYNC.with(|fail| fail.replace(false)) {
+        Err(std::io::Error::other(
+            "injected release state-directory sync failure",
+        ))
+    } else {
+        synced
+    };
+    if let Err(error) = synced {
+        if let Err(restore_error) =
+            write_private_state_file_atomic(state, RELEASE_COMMIT_FILE, commit_bytes)
+        {
+            return Err(LpmError::Release(format!(
+                "release completion marker cleanup failed: {error}; the marker could not be restored: {}; the earlier release completed, so check the package versions before running it again",
+                release_detail(&restore_error)
+            )));
+        }
         return Err(LpmError::Io(error));
     }
     Ok(())
@@ -1482,7 +1557,7 @@ fn validate_recovery_entries_from_open_root(
     expected_member_parents: Option<&ManifestDirectoryIdentities>,
 ) -> Result<Vec<RecoveryEntry>, LpmError> {
     if journal_entries.is_empty() || journal_entries.len() > MAX_RELEASE_JOURNAL_ENTRIES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release journal entry count {} is outside the supported range 1..={MAX_RELEASE_JOURNAL_ENTRIES}",
             journal_entries.len()
         )));
@@ -1497,39 +1572,39 @@ fn validate_recovery_entries_from_open_root(
     let mut entries = Vec::with_capacity(journal_entries.len());
     for entry in journal_entries {
         if !valid_sha256_hex(entry.original_sha256) || !valid_sha256_hex(entry.updated_sha256) {
-            return Err(LpmError::Script(
+            return Err(LpmError::Release(
                 "release journal contains an invalid SHA-256 digest".into(),
             ));
         }
         if entry.original_base64.len() > max_encoded_manifest {
-            return Err(LpmError::Script(
+            return Err(LpmError::Release(
                 "release journal contains an oversized manifest backup".into(),
             ));
         }
         let original = STANDARD.decode(entry.original_base64).map_err(|error| {
-            LpmError::Script(format!(
+            LpmError::Release(format!(
                 "release journal contains invalid manifest backup encoding: {error}"
             ))
         })?;
         if original.len() as u64 > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
             || sha256_hex(&original) != entry.original_sha256
         {
-            return Err(LpmError::Script(
+            return Err(LpmError::Release(
                 "release journal manifest backup failed integrity validation".into(),
             ));
         }
         total_original_bytes = total_original_bytes
             .checked_add(original.len())
-            .ok_or_else(|| LpmError::Script("release journal size overflow".into()))?;
+            .ok_or_else(|| LpmError::Internal("release journal size overflow".into()))?;
         if total_original_bytes > MAX_RELEASE_ORIGINAL_BYTES {
-            return Err(LpmError::Script(
+            return Err(LpmError::Release(
                 "release journal manifest backups exceed the aggregate limit".into(),
             ));
         }
 
         let relative = decode_relative_path(entry.path)?;
         if !allowed_manifests.contains(&relative) {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Release(format!(
                 "release journal target is not a release manifest: {}",
                 relative.display()
             )));
@@ -1538,7 +1613,7 @@ fn validate_recovery_entries_from_open_root(
             .as_ref()
             .is_some_and(|previous| previous >= &relative)
         {
-            return Err(LpmError::Script(
+            return Err(LpmError::Release(
                 "release journal paths must be unique and sorted".into(),
             ));
         }
@@ -1554,7 +1629,7 @@ fn validate_recovery_entries_from_open_root(
         } else if sha256_hex(&current) == entry.updated_sha256 {
             true
         } else {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Release(format!(
                 "{} changed outside the interrupted release transaction; no files were restored and the journal was preserved",
                 target.display.display()
             )));
@@ -1576,7 +1651,7 @@ pub(super) fn allowed_release_manifest_paths(
     let mut allowed = BTreeSet::new();
     for manifest in allowed_manifests {
         if manifest.file_name().and_then(|name| name.to_str()) != Some("package.json") {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Internal(format!(
                 "release manifest allow-list contains a non-package manifest: {}",
                 manifest.display()
             )));
@@ -1598,7 +1673,7 @@ fn validate_member_parent(
         crate::commands::publish_common::DirectoryIdentity::from_directory(&target.parent)
             .map_err(LpmError::Io)?;
     if expected.get(relative) != Some(&identity) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release member directory changed: {}; the transaction journal was preserved",
             target.display.display()
         )));

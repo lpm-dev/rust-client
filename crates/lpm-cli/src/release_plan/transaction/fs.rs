@@ -8,7 +8,7 @@ pub(in crate::release_plan) fn canonical_workspace_root(
         .map_err(LpmError::Io)?
         .is_dir()
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "release workspace root is not a directory: {}",
             root.display()
         )));
@@ -50,14 +50,14 @@ pub(in crate::release_plan) fn open_release_state_directory_from_open_root(
                 Err(error) => return Err(LpmError::Io(error)),
             }
             root.open_dir_nofollow(".lpm").map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::ProjectFile(format!(
                     "refusing LPM state directory that is not a real directory: {}: {error}",
                     lpm_display.display()
                 ))
             })?
         }
         Err(error) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::ProjectFile(format!(
                 "refusing LPM state directory that is not a real directory: {}: {error}",
                 lpm_display.display()
             )));
@@ -91,14 +91,14 @@ pub(in crate::release_plan) fn open_release_state_directory_from_lpm(
             lpm_dir
                 .open_dir_nofollow(RELEASE_STATE_DIRECTORY)
                 .map_err(|error| {
-                    LpmError::Script(format!(
+                    LpmError::ProjectFile(format!(
                         "refusing release transaction directory that is not a real directory: {}: {error}",
                         state_display.display()
                     ))
                 })?
         }
         Err(error) => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::ProjectFile(format!(
                 "refusing release transaction directory that is not a real directory: {}: {error}",
                 state_display.display()
             )));
@@ -117,7 +117,7 @@ pub(in crate::release_plan) fn validate_private_state_directory(
 ) -> Result<(), LpmError> {
     let metadata = directory.dir_metadata().map_err(LpmError::Io)?;
     if metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "refusing release transaction directory that is not a real directory: {}",
             display.display()
         )));
@@ -132,7 +132,7 @@ pub(in crate::release_plan) fn validate_private_journal_file(
 ) -> Result<(), LpmError> {
     let metadata = file.metadata().map_err(LpmError::Io)?;
     if metadata_is_link_or_reparse(&metadata) || !metadata.is_file() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "refusing release journal path that is not a regular file: {}",
             display.display()
         )));
@@ -177,7 +177,7 @@ pub(in crate::release_plan) fn read_private_state_file_capped(
     };
     let metadata = file.metadata().map_err(LpmError::Io)?;
     if metadata.len() > max_bytes {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release transaction state exceeds the {max_bytes}-byte limit: {}",
             state.display.join(name).display()
         )));
@@ -189,7 +189,7 @@ pub(in crate::release_plan) fn read_private_state_file_capped(
         .read_to_end(&mut bytes)
         .map_err(LpmError::Io)?;
     if bytes.len() as u64 > max_bytes {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release transaction state exceeds the {max_bytes}-byte limit: {}",
             state.display.join(name).display()
         )));
@@ -202,9 +202,15 @@ pub(in crate::release_plan) fn write_private_state_file_atomic(
     name: &str,
     bytes: &[u8],
 ) -> Result<(), LpmError> {
+    #[cfg(test)]
+    if FAIL_NEXT_STATE_WRITE.with(|fail| fail.get() == Some(name) && fail.take().is_some()) {
+        return Err(LpmError::Io(std::io::Error::other(format!(
+            "injected {name} write failure"
+        ))));
+    }
     match state.dir.symlink_metadata(name) {
         Ok(metadata) if metadata_is_link_or_reparse(&metadata) || !metadata.is_file() => {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::ProjectFile(format!(
                 "refusing release transaction path that is not a regular file: {}",
                 state.display.join(name).display()
             )));
@@ -232,7 +238,7 @@ pub(in crate::release_plan) fn write_private_state_file_atomic(
         return Err(LpmError::Io(error));
     }
     let file = open_private_state_file(state, name)?.ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Release(format!(
             "release transaction state disappeared after replacement: {}",
             state.display.join(name).display()
         ))
@@ -253,7 +259,7 @@ pub(in crate::release_plan) fn validate_lpm_state_parent(
         libc::geteuid()
     };
     if metadata.uid() != effective_uid || metadata.mode() & 0o022 != 0 {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "LPM state directory must be owned by the current user and not group/world writable: {}",
             display.display()
         )));
@@ -289,7 +295,7 @@ pub(in crate::release_plan) fn validate_private_unix_metadata(
     let effective_uid = unsafe { libc::geteuid() };
     let expected_mode = if directory { 0o700 } else { 0o600 };
     if metadata.uid() != effective_uid || metadata.mode() & 0o777 != expected_mode {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "release transaction state must be owned by the current user with mode {expected_mode:o}: {}",
             path.display()
         )));
@@ -317,7 +323,7 @@ pub(in crate::release_plan) fn protect_private_windows_directory(
     let control = directory.open_with(".", &options).map_err(LpmError::Io)?;
     let metadata = control.metadata().map_err(LpmError::Io)?;
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_dir() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "release transaction state is linked or has the wrong file type: {}",
             display.display()
         )));
@@ -348,7 +354,7 @@ pub(in crate::release_plan) fn protect_private_windows_file(
 
     let metadata = file.metadata().map_err(LpmError::Io)?;
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_file() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "release transaction state is linked or has the wrong file type: {}",
             display.display()
         )));
@@ -711,20 +717,20 @@ pub(in crate::release_plan) fn planned_manifest_relative_path(
     manifest_path: &Path,
 ) -> Result<PathBuf, LpmError> {
     let file_name = manifest_path.file_name().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Internal(format!(
             "manifest path has no file name: {}",
             manifest_path.display()
         ))
     })?;
     let parent = manifest_path.parent().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Internal(format!(
             "manifest path has no parent: {}",
             manifest_path.display()
         ))
     })?;
     let canonical_parent = parent.canonicalize().map_err(LpmError::Io)?;
     if !canonical_parent.starts_with(canonical_root) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "release manifest escapes the workspace: {}",
             manifest_path.display()
         )));
@@ -733,7 +739,7 @@ pub(in crate::release_plan) fn planned_manifest_relative_path(
     let target = canonical_parent.join(file_name);
     ensure_regular_file(&target)?;
     let relative = target.strip_prefix(canonical_root).map_err(|_| {
-        LpmError::Script(format!(
+        LpmError::ProjectFile(format!(
             "release manifest escapes the workspace: {}",
             manifest_path.display()
         ))
@@ -760,7 +766,7 @@ pub(in crate::release_plan) fn open_manifest_target(
 
     validate_relative_path(relative)?;
     let file_name = relative.file_name().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Internal(format!(
             "release manifest path has no file name: {}",
             relative.display()
         ))
@@ -769,13 +775,13 @@ pub(in crate::release_plan) fn open_manifest_target(
     if let Some(relative_parent) = relative.parent() {
         for component in relative_parent.components() {
             let std::path::Component::Normal(component) = component else {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::ProjectFile(format!(
                     "release manifest parent contains an unsafe component: {}",
                     relative.display()
                 )));
             };
             parent = parent.open_dir_nofollow(component).map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::ProjectFile(format!(
                     "release manifest parent changed or is linked at {}: {error}",
                     canonical_root.join(relative_parent).display()
                 ))
@@ -794,7 +800,7 @@ pub(in crate::release_plan) fn open_manifest_target(
 pub(in crate::release_plan) fn ensure_regular_file(path: &Path) -> Result<(), LpmError> {
     let metadata = std::fs::symlink_metadata(path).map_err(LpmError::Io)?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "release manifest is not a regular file: {}",
             path.display()
         )));
@@ -815,7 +821,7 @@ pub(in crate::release_plan) fn open_regular_manifest_file(
         .map_err(LpmError::Io)?;
     let metadata = file.metadata().map_err(LpmError::Io)?;
     if metadata_is_link_or_reparse(&metadata) || !metadata.is_file() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::ProjectFile(format!(
             "release manifest is not a regular file: {}",
             target.display.display()
         )));
@@ -829,7 +835,7 @@ pub(in crate::release_plan) fn read_manifest_target(
     let mut file = open_regular_manifest_file(target)?;
     let metadata = file.metadata().map_err(LpmError::Io)?;
     if metadata.len() > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release manifest exceeds the {} byte limit: {}",
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
             target.display.display()
@@ -842,7 +848,7 @@ pub(in crate::release_plan) fn read_manifest_target(
         .read_to_end(&mut bytes)
         .map_err(LpmError::Io)?;
     if bytes.len() as u64 > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release manifest exceeds the {} byte limit: {}",
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
             target.display.display()
@@ -856,7 +862,7 @@ pub(in crate::release_plan) fn ensure_real_directory_chain(
     directory: &Path,
 ) -> Result<(), LpmError> {
     let relative = directory.strip_prefix(canonical_root).map_err(|_| {
-        LpmError::Script(format!(
+        LpmError::ProjectFile(format!(
             "release manifest parent escapes the workspace: {}",
             directory.display()
         ))
@@ -864,7 +870,7 @@ pub(in crate::release_plan) fn ensure_real_directory_chain(
     let mut current = canonical_root.to_path_buf();
     for component in relative.components() {
         let std::path::Component::Normal(component) = component else {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::ProjectFile(format!(
                 "release manifest parent contains an unsafe component: {}",
                 directory.display()
             )));
@@ -872,7 +878,7 @@ pub(in crate::release_plan) fn ensure_real_directory_chain(
         current.push(component);
         let metadata = std::fs::symlink_metadata(&current).map_err(LpmError::Io)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::ProjectFile(format!(
                 "release manifest parent is not a real directory: {}",
                 current.display()
             )));
@@ -888,7 +894,7 @@ pub(in crate::release_plan) fn validate_relative_path(path: &Path) -> Result<(),
             .components()
             .all(|component| matches!(component, std::path::Component::Normal(_)))
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "release journal contains an unsafe relative path: {}",
             path.display()
         )));
@@ -1162,7 +1168,7 @@ pub(in crate::release_plan) fn open_root_directory_nofollow(
             .map_err(LpmError::Io)?;
         let metadata = file.metadata().map_err(LpmError::Io)?;
         if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::ProjectFile(format!(
                 "release workspace root is linked or not a directory: {}",
                 path.display()
             )));
@@ -1251,12 +1257,12 @@ pub(in crate::release_plan) fn encode_relative_path(path: &Path) -> Result<Strin
     #[cfg(not(any(unix, windows)))]
     let bytes = path
         .to_str()
-        .ok_or_else(|| LpmError::Script("release manifest path is not UTF-8".into()))?
+        .ok_or_else(|| LpmError::Release("release manifest path is not UTF-8".into()))?
         .as_bytes()
         .to_vec();
 
     if bytes.len() > MAX_RELEASE_PATH_BYTES {
-        return Err(LpmError::Script(
+        return Err(LpmError::Release(
             "release manifest path exceeds the journal path limit".into(),
         ));
     }
@@ -1267,15 +1273,15 @@ pub(in crate::release_plan) fn decode_relative_path(encoded: &str) -> Result<Pat
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
     if encoded.len() > MAX_RELEASE_PATH_BYTES.div_ceil(3) * 4 {
-        return Err(LpmError::Script(
+        return Err(LpmError::Release(
             "release journal path exceeds the encoded path limit".into(),
         ));
     }
     let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|error| {
-        LpmError::Script(format!("release journal path is not valid base64: {error}"))
+        LpmError::Release(format!("release journal path is not valid base64: {error}"))
     })?;
     if bytes.len() > MAX_RELEASE_PATH_BYTES {
-        return Err(LpmError::Script(
+        return Err(LpmError::Release(
             "release journal path exceeds the decoded path limit".into(),
         ));
     }
@@ -1289,7 +1295,7 @@ pub(in crate::release_plan) fn decode_relative_path(encoded: &str) -> Result<Pat
     let path = {
         use std::os::windows::ffi::OsStringExt;
         let (pairs, []) = bytes.as_chunks::<2>() else {
-            return Err(LpmError::Script(
+            return Err(LpmError::Release(
                 "release journal contains malformed UTF-16 path bytes".into(),
             ));
         };
@@ -1301,7 +1307,7 @@ pub(in crate::release_plan) fn decode_relative_path(encoded: &str) -> Result<Pat
     };
     #[cfg(not(any(unix, windows)))]
     let path = PathBuf::from(String::from_utf8(bytes).map_err(|error| {
-        LpmError::Script(format!("release journal path is not valid UTF-8: {error}"))
+        LpmError::Release(format!("release journal path is not valid UTF-8: {error}"))
     })?);
 
     validate_relative_path(&path)?;

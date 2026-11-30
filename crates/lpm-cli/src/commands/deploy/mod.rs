@@ -58,14 +58,6 @@ pub(in crate::commands::deploy) enum DependencyMode {
 }
 
 impl DependencyMode {
-    pub(in crate::commands::deploy) fn from_flags(_prod: bool, dev: bool) -> Self {
-        if dev {
-            Self::Development
-        } else {
-            Self::Production
-        }
-    }
-
     pub(in crate::commands::deploy) fn label(self) -> &'static str {
         match self {
             Self::Production => "production",
@@ -99,8 +91,8 @@ fn refuse_a_migrated_workspace(member_dir: &std::path::Path) -> Result<(), LpmEr
         return Ok(());
     };
     if super::install::LockedIntegrities::detect(&root)?.is_some() {
-        return Err(LpmError::Script(format!(
-            "lpm deploy: {} was written by `lpm migrate`. Run `lpm install` from the workspace \
+        return Err(LpmError::Deploy(format!(
+            "{} was written by `lpm migrate`. Run `lpm install` from the workspace \
              root first, so every member is checked against the integrities it recorded.",
             root.join(lpm_lockfile::LOCKFILE_NAME).display()
         )));
@@ -124,7 +116,6 @@ pub async fn run(
     changed_files_ignore_pattern: &[String],
     test_pattern: &[String],
     force: bool,
-    prod: bool,
     dev: bool,
     no_optional: bool,
     dry_run: bool,
@@ -132,12 +123,11 @@ pub async fn run(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let start = Instant::now();
-    if prod && dev {
-        return Err(LpmError::Script(
-            "lpm deploy: --prod and --dev are mutually exclusive".into(),
-        ));
-    }
-    let dependency_mode = DependencyMode::from_flags(prod, dev);
+    let dependency_mode = if dev {
+        DependencyMode::Development
+    } else {
+        DependencyMode::Production
+    };
     let plan = resolve_deploy_target(
         cwd,
         output_dir,
@@ -220,9 +210,12 @@ pub async fn run(
     // risking source files.
     if force && plan.output_dir.exists() {
         paths::remove_output(&plan.output_dir).map_err(|e| {
-            LpmError::Script(format!(
-                "lpm deploy --force: failed to clear output directory {:?}: {e}",
-                plan.output_dir
+            LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "lpm deploy --force: failed to clear output directory {:?}: {e}",
+                    plan.output_dir
+                ),
             ))
         })?;
     }
@@ -332,9 +325,12 @@ pub async fn run(
         lpm_common::AtomicWriteOptions::new().unix_mode(0o644),
     )
     .map_err(|error| {
-        LpmError::Script(format!(
-            "deploy: failed to write {}, which lets git commit the output's dependencies: {error}",
-            state_ignore.display()
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "deploy: failed to write {}, which lets git commit the output's dependencies: {error}",
+                state_ignore.display()
+            ),
         ))
     })?;
     let tree = OutputTree::read(&plan.output_dir)?;
@@ -347,9 +343,12 @@ pub async fn run(
         lpm_common::AtomicWriteOptions::new().unix_mode(0o644),
     )
     .map_err(|error| {
-        LpmError::Script(format!(
-            "deploy: failed to write {}, which keeps git's rules outside the output from leaving out what the deploy wrote: {error}",
-            output_ignore.display()
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "deploy: failed to write {}, which keeps git's rules outside the output from leaving out what the deploy wrote: {error}",
+                output_ignore.display()
+            ),
         ))
     })?;
     output.verify()?;
@@ -477,9 +476,9 @@ impl OutputTree {
         while let Some((directory, relative)) = pending.pop() {
             let top = relative.as_os_str().is_empty();
             let entries = std::fs::read_dir(&directory).map_err(|error| {
-                LpmError::Script(format!(
-                    "deploy: failed to read {}: {error}",
-                    directory.display()
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("deploy: failed to read {}: {error}", directory.display()),
                 ))
             })?;
             for entry in entries {

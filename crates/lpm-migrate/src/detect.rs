@@ -81,7 +81,7 @@ pub fn detect_lockfile(project_dir: &Path) -> Result<Option<DetectedLockfile>, L
 }
 
 fn no_lockfile_error() -> LpmError {
-    LpmError::Script(
+    LpmError::NotFound(
         "no lockfile found. Expected one of: package-lock.json, yarn.lock, \
          pnpm-lock.yaml, bun.lockb, bun.lock"
             .to_string(),

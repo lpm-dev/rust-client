@@ -841,15 +841,151 @@ fn version_refuses_dash_prefixed_tag_before_mutating_manifest() {
     run_git(&project, &["commit", "-m", "initial"]);
 
     let output = lpm(&project)
-        .args(["version", "patch", "--tag-prefix", "-"])
+        .args(["version", "patch", "--tag-prefix", "-", "--json"])
         .output()
         .expect("failed to run lpm version");
 
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "dash-prefixed tag should fail as a usage error before mutation"
+    );
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "usage", "{json}");
+    assert_eq!(json["kind"], "value_validation", "{json}");
+    let package = read_package_json(&project, "package.json");
+    assert_eq!(package["version"], "1.2.3");
+    assert_eq!(run_git(&project, &["log", "-1", "--pretty=%s"]), "initial");
+}
+
+#[test]
+fn version_of_a_standalone_package_without_a_version_reports_the_package_json_code() {
+    let project = TempProject::empty(r#"{"name":"app"}"#);
+    run_git(&project, &["init"]);
+    run_git(&project, &["config", "user.email", "test@example.com"]);
+    run_git(&project, &["config", "user.name", "Test User"]);
+    run_git(&project, &["add", "package.json"]);
+    run_git(&project, &["commit", "-m", "initial"]);
+
+    let output = lpm(&project)
+        .args(["version", "patch", "--json"])
+        .output()
+        .expect("failed to run lpm version");
+
+    assert_eq!(output.status.code(), Some(1));
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "package_json", "{json}");
     assert!(
-        !output.status.success(),
-        "dash-prefixed tag should fail before mutation"
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("is missing a string `version` field"),
+        "{json}"
+    );
+    assert_eq!(project.read_file("package.json"), r#"{"name":"app"}"#);
+}
+
+#[test]
+fn version_accepts_a_dash_tag_prefix_when_it_creates_no_tag() {
+    for (args, expected_version) in [
+        (
+            &[
+                "version",
+                "patch",
+                "--no-git-tag-version",
+                "--tag-prefix=-x",
+            ][..],
+            "1.2.4",
+        ),
+        (
+            &[
+                "version",
+                "patch",
+                "--no-git-tag-version",
+                "--tag-prefix=-x",
+                "--dry-run",
+            ],
+            "1.2.3",
+        ),
+    ] {
+        let project = TempProject::empty(r#"{"name":"demo","version":"1.2.3"}"#);
+
+        let output = lpm(&project)
+            .args(args)
+            .output()
+            .expect("failed to run lpm version");
+
+        assert!(
+            output.status.success(),
+            "{args:?} failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            read_package_json(&project, "package.json")["version"],
+            expected_version,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn version_refuses_a_tag_prefix_git_rejects_as_a_usage_error_before_mutating_manifest() {
+    let project = TempProject::empty(r#"{"name":"demo","version":"1.2.3"}"#);
+    run_git(&project, &["init"]);
+    run_git(&project, &["config", "user.email", "test@example.com"]);
+    run_git(&project, &["config", "user.name", "Test User"]);
+    run_git(&project, &["add", "package.json"]);
+    run_git(&project, &["commit", "-m", "initial"]);
+
+    let output = lpm(&project)
+        .args(["version", "patch", "--tag-prefix", "release..", "--json"])
+        .output()
+        .expect("failed to run lpm version");
+
+    assert_eq!(output.status.code(), Some(2));
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "usage", "{json}");
+    assert_eq!(json["kind"], "value_validation", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("git tag name `release..1.2.4` is invalid"),
+        "{json}"
     );
     let package = read_package_json(&project, "package.json");
     assert_eq!(package["version"], "1.2.3");
     assert_eq!(run_git(&project, &["log", "-1", "--pretty=%s"]), "initial");
+}
+
+#[test]
+fn version_refuses_a_dirty_working_tree_with_the_release_code() {
+    let project = TempProject::empty(r#"{"name":"demo","version":"1.2.3"}"#);
+    run_git(&project, &["init"]);
+    run_git(&project, &["config", "user.email", "test@example.com"]);
+    run_git(&project, &["config", "user.name", "Test User"]);
+    run_git(&project, &["add", "package.json"]);
+    run_git(&project, &["commit", "-m", "initial"]);
+    project.write_file("untracked.txt", "dirty\n");
+
+    let output = lpm(&project)
+        .args(["version", "patch", "--json"])
+        .output()
+        .expect("failed to run lpm version");
+
+    assert_eq!(output.status.code(), Some(1));
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "release", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("git working tree must be clean"),
+        "{json}"
+    );
+    assert_eq!(
+        read_package_json(&project, "package.json")["version"],
+        "1.2.3"
+    );
 }

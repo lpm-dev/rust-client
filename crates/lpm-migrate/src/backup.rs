@@ -257,7 +257,7 @@ impl MigrationBackup {
                 .entries
                 .iter_mut()
                 .find(|entry| entry.path == rel)
-                .ok_or_else(|| LpmError::Script("migration backup lost an entry".into()))?;
+                .ok_or_else(|| LpmError::Internal("migration backup lost an entry".into()))?;
             let found = match &before {
                 Some(found) => Found::File {
                     sha256: found.sha256.clone(),
@@ -407,7 +407,7 @@ impl MigrationBackup {
 
     fn store(&self, path: &Path) -> Result<Original, LpmError> {
         let (_, blobs) = files::backup_store(&self.project_dir, true)?
-            .ok_or_else(|| LpmError::Script("could not create the migration backup".into()))?;
+            .ok_or_else(|| LpmError::Migrate("could not create the migration backup".into()))?;
         let (sha256, mode) = files::store_blob(&self.project_dir, path, &blobs)?;
         Ok(Original { sha256, mode })
     }
@@ -420,7 +420,7 @@ impl MigrationBackup {
             imported_legacy: self.imported_legacy.clone(),
         };
         let (backup, _) = files::backup_store(&self.project_dir, true)?
-            .ok_or_else(|| LpmError::Script("could not create the migration backup".into()))?;
+            .ok_or_else(|| LpmError::Migrate("could not create the migration backup".into()))?;
         lpm_common::write_file_atomic_in_dir_with_options(
             &backup,
             std::ffi::OsStr::new(MANIFEST_FILE),
@@ -641,12 +641,12 @@ fn read_manifest(project_dir: &Path) -> Result<Option<Manifest>, LpmError> {
         Path::new(MANIFEST_FILE),
         lpm_common::STATE_FILE_SIZE_CAP_BYTES,
     )
-    .map_err(|error| LpmError::Script(format!("failed to read the migration backup: {error}")))?;
+    .map_err(|error| crate::bounded_read_error("failed to read the migration backup", error))?;
     let manifest: Manifest = serde_json::from_str(&contents).map_err(|error| {
-        LpmError::Script(format!("failed to parse the migration backup: {error}"))
+        LpmError::Migrate(format!("failed to parse the migration backup: {error}"))
     })?;
     if manifest.version != MANIFEST_VERSION {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "unsupported migration backup version {}",
             manifest.version
         )));
@@ -683,7 +683,7 @@ fn read_legacy_manifest(project_dir: &Path) -> Result<Option<(Vec<u8>, LegacyMan
         return Ok(None);
     };
     let legacy = serde_json::from_slice(&contents)
-        .map_err(|error| LpmError::Script(format!("failed to parse backup manifest: {error}")))?;
+        .map_err(|error| LpmError::Migrate(format!("failed to parse backup manifest: {error}")))?;
     Ok(Some((contents, legacy)))
 }
 
@@ -713,20 +713,20 @@ fn import_legacy(project_dir: &Path) -> Result<Option<Manifest>, LpmError> {
         let original = resolve_manifest_path(project_dir, &entry.original)?;
         let copy = resolve_manifest_path(project_dir, &entry.backup)?;
         if !entry.backup.ends_with(".backup") {
-            return Err(LpmError::Script(
+            return Err(LpmError::Migrate(
                 "conflicting or invalid backup manifest paths".into(),
             ));
         }
         let rel = portable(files::relative(project_dir, &original)?);
         reject_reserved(&rel)?;
         if !backup.tracked.insert(rel.clone()) {
-            return Err(LpmError::Script("duplicate backup manifest path".into()));
+            return Err(LpmError::Migrate("duplicate backup manifest path".into()));
         }
         // The copy's own mode is all an earlier release left of the
         // original's; on Unix it kept every copy owner-only.
         let (sha256, mode) = {
             let (_, blobs) = files::backup_store(project_dir, true)?
-                .ok_or_else(|| LpmError::Script("could not create the migration backup".into()))?;
+                .ok_or_else(|| LpmError::Migrate("could not create the migration backup".into()))?;
             files::store_blob(project_dir, &copy, &blobs)?
         };
         backup.entries.push(Entry {
@@ -741,7 +741,7 @@ fn import_legacy(project_dir: &Path) -> Result<Option<Manifest>, LpmError> {
         let rel = portable(files::relative(project_dir, &path)?);
         reject_reserved(&rel)?;
         if !backup.tracked.insert(rel.clone()) {
-            return Err(LpmError::Script("duplicate backup manifest path".into()));
+            return Err(LpmError::Migrate("duplicate backup manifest path".into()));
         }
         backup.entries.push(Entry {
             path: rel,
@@ -762,7 +762,7 @@ fn validate_manifest(project_dir: &Path, manifest: &Manifest) -> Result<(), LpmE
         reject_reserved(&entry.path)?;
         resolve_manifest_path(project_dir, &entry.path)?;
         if !seen.insert(entry.path.as_str()) {
-            return Err(LpmError::Script("duplicate backup manifest path".into()));
+            return Err(LpmError::Migrate("duplicate backup manifest path".into()));
         }
     }
     for directory in &manifest.created_directories {
@@ -780,7 +780,7 @@ fn reject_reserved(rel: &str) -> Result<(), LpmError> {
         || lpm_common::is_project_state_name(std::ffi::OsStr::new(first))
         || rel == LEGACY_MANIFEST_FILENAME
     {
-        return Err(LpmError::Script(
+        return Err(LpmError::Migrate(
             "backup manifest targets reserved project state".into(),
         ));
     }
@@ -831,7 +831,7 @@ pub fn resolve_manifest_path(project_dir: &Path, rel: &str) -> Result<PathBuf, L
     // `/etc/passwd` is rooted but not absolute on Windows, which wants a
     // drive too; it names no file in the project either way.
     if rel_path.is_absolute() || rel_path.has_root() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "backup manifest entry rejected: absolute path `{rel}` is not allowed"
         )));
     }
@@ -839,12 +839,12 @@ pub fn resolve_manifest_path(project_dir: &Path, rel: &str) -> Result<PathBuf, L
     for component in rel_path.components() {
         match component {
             Component::ParentDir => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Migrate(format!(
                     "backup manifest entry rejected: path `{rel}` contains a `..` component"
                 )));
             }
             Component::Prefix(_) | Component::RootDir => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Migrate(format!(
                     "backup manifest entry rejected: path `{rel}` is not project-relative"
                 )));
             }
@@ -857,9 +857,12 @@ pub fn resolve_manifest_path(project_dir: &Path, rel: &str) -> Result<PathBuf, L
     // Canonicalize the project root. Fail-closed if we can't — without a
     // resolved root we have nothing to check `starts_with` against.
     let canonical_root = project_dir.canonicalize().map_err(|e| {
-        LpmError::Script(format!(
-            "failed to canonicalize project root {}: {e}",
-            project_dir.display()
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!(
+                "failed to canonicalize project root {}: {e}",
+                project_dir.display()
+            ),
         ))
     })?;
 
@@ -875,7 +878,7 @@ pub fn resolve_manifest_path(project_dir: &Path, rel: &str) -> Result<PathBuf, L
             match current.parent() {
                 Some(p) => current = p,
                 None => {
-                    return Err(LpmError::Script(format!(
+                    return Err(LpmError::Migrate(format!(
                         "backup manifest entry rejected: no existing ancestor for `{rel}`"
                     )));
                 }
@@ -884,14 +887,17 @@ pub fn resolve_manifest_path(project_dir: &Path, rel: &str) -> Result<PathBuf, L
     };
 
     let canonical_probe = probe.canonicalize().map_err(|e| {
-        LpmError::Script(format!(
-            "backup manifest entry rejected: failed to canonicalize `{}`: {e}",
-            probe.display()
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!(
+                "backup manifest entry rejected: failed to canonicalize `{}`: {e}",
+                probe.display()
+            ),
         ))
     })?;
 
     if !canonical_probe.starts_with(&canonical_root) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "backup manifest entry rejected: `{rel}` resolves outside the project root"
         )));
     }

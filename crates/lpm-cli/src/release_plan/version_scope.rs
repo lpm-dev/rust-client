@@ -103,7 +103,7 @@ impl VersionTransactionScope {
             return Ok(());
         }
         let state = self.state(true)?.ok_or_else(|| {
-            LpmError::Script("could not create the release transaction directory".into())
+            LpmError::Release("could not create the release transaction directory".into())
         })?;
         ensure_no_pending_release_transaction_in(&state)?;
         let resolved =
@@ -123,7 +123,10 @@ impl VersionTransactionScope {
             write_manifest_target_durable,
         )?;
         self.validate().map_err(|error| {
-            LpmError::Script(format!("{error}; the release journal was preserved"))
+            LpmError::Release(format!(
+                "{}; the release journal was preserved",
+                release_detail(&error)
+            ))
         })?;
         transaction.commit()
     }
@@ -136,13 +139,13 @@ impl VersionTransactionScope {
         after_write: impl FnOnce() -> Result<T, LpmError>,
     ) -> Result<T, LpmError> {
         let state = self.state(true)?.ok_or_else(|| {
-            LpmError::Script("could not create the version transaction directory".into())
+            LpmError::Release("could not create the version transaction directory".into())
         })?;
         ensure_no_pending_release_transaction_in(&state)?;
         let resolved =
             resolve_planned_manifests_from_open_root(&self.root_path, &self.root, manifests)?;
         let [manifest] = resolved.as_slice() else {
-            return Err(LpmError::Script(
+            return Err(LpmError::Internal(
                 "version requires exactly one package manifest".into(),
             ));
         };
@@ -168,8 +171,11 @@ impl VersionTransactionScope {
             }
             Err(error) => {
                 if let Err(changed) = self.validate() {
-                    return Err(LpmError::Script(format!(
-                        "{error}; rollback refused: {changed}; the release journal was preserved"
+                    return Err(LpmError::Release(format!(
+                        "{}; rollback refused: {}; {}",
+                        release_detail(&error),
+                        release_detail(&changed),
+                        transaction.journal_state()
                     )));
                 }
                 transaction.rollback(error)
@@ -188,7 +194,7 @@ pub(super) fn same_directory(
         same_file::Handle::from_file(file)
     };
     if identity(current).map_err(LpmError::Io)? != identity(expected).map_err(LpmError::Io)? {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "version directory changed during the transaction: {}; retry after restoring the project",
             path.display()
         )));

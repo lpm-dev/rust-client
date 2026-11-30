@@ -48,9 +48,12 @@ impl DeploySecretScan {
     ) -> Result<(), LpmError> {
         let result = scan_file_reader_with_budget(reader, size, file, &mut self.budget).map_err(
             |error| {
-                LpmError::Script(format!(
-                    "deploy: cannot scan {:?} for secrets: {error}",
-                    directory.join(file)
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "deploy: cannot scan {:?} for secrets: {error}",
+                        directory.join(file)
+                    ),
                 ))
             },
         )?;
@@ -78,8 +81,8 @@ impl DeploySecretScan {
         file: &str,
     ) -> Result<(), LpmError> {
         if let Some(limit) = result.limit_exceeded {
-            return Err(LpmError::Script(format!(
-                "deploy: the secret scan stopped at its {} {limit} limit before reading every \
+            return Err(LpmError::Deploy(format!(
+                "the secret scan stopped at its {} {limit} limit before reading every \
                  file, so nothing was written; --allow-secrets deploys without the scan",
                 publish_common::secret_scan_maximum(limit)
             )));

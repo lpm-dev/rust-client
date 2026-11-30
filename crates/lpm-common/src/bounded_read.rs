@@ -105,6 +105,18 @@ impl BoundedReadError {
             | Self::Io { path, .. } => path,
         }
     }
+
+    /// The I/O error kind of this failure, for a caller that reports it as
+    /// an I/O error with context of its own.
+    #[inline]
+    pub fn kind(&self) -> io::ErrorKind {
+        match self {
+            Self::NotFound { .. } => io::ErrorKind::NotFound,
+            Self::TooLarge { .. } => io::ErrorKind::FileTooLarge,
+            Self::InvalidUtf8 { .. } => io::ErrorKind::InvalidData,
+            Self::Io { source, .. } => source.kind(),
+        }
+    }
 }
 
 impl From<BoundedReadError> for crate::error::LpmError {
@@ -823,6 +835,35 @@ mod tests {
             "small descriptor-backed read retained {} bytes",
             bytes.capacity()
         );
+    }
+
+    #[test]
+    fn bounded_read_errors_report_the_io_kind_of_their_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let oversized = dir.path().join("oversized");
+        let not_utf8 = dir.path().join("not-utf8");
+        std::fs::write(&oversized, b"123456").unwrap();
+        std::fs::write(&not_utf8, [0xff, 0xfe]).unwrap();
+
+        let kind = |result: Result<String, BoundedReadError>| result.unwrap_err().kind();
+        assert_eq!(
+            kind(read_text_file_capped(&missing, 5)),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            kind(read_text_file_capped(&oversized, 5)),
+            io::ErrorKind::FileTooLarge
+        );
+        assert_eq!(
+            kind(read_text_file_capped(&not_utf8, 5)),
+            io::ErrorKind::InvalidData
+        );
+        let denied = BoundedReadError::Io {
+            path: dir.path().join("denied"),
+            source: io::Error::from(io::ErrorKind::PermissionDenied),
+        };
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]

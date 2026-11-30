@@ -96,7 +96,7 @@ pub(in crate::commands::deploy) fn select_member_source(
     secrets: Option<&mut DeploySecretScan>,
 ) -> Result<MemberSelection, LpmError> {
     if !src_dir.exists() {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::NotFound(format!(
             "deploy: source member directory {src_dir:?} does not exist"
         )));
     }
@@ -105,16 +105,19 @@ pub(in crate::commands::deploy) fn select_member_source(
     let manifest =
         lpm_common::read_text_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
             .map_err(|e| {
-            LpmError::Script(format!(
-                "deploy: failed to read package manifest {manifest_path:?}: {e}"
+            LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!("deploy: failed to read package manifest {manifest_path:?}: {e}"),
             ))
         })?;
     let manifest: serde_json::Value =
-        serde_json::from_str(lpm_common::strip_utf8_bom_str(&manifest))
-            .map_err(|e| LpmError::Script(format!("deploy: invalid package.json: {e}")))?;
-    let canonical = src_dir
-        .canonicalize()
-        .map_err(|e| LpmError::Script(format!("deploy: failed to resolve {src_dir:?}: {e}")))?;
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(&manifest))?;
+    let canonical = src_dir.canonicalize().map_err(|e| {
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!("deploy: failed to resolve {src_dir:?}: {e}"),
+        ))
+    })?;
     let package = manifest
         .get("name")
         .and_then(serde_json::Value::as_str)
@@ -159,16 +162,7 @@ pub(in crate::commands::deploy) fn select_member_source(
         ))
     };
     let (identity, files, ships_lpm_json, scanned, scanned_lpm_json) =
-        select().map_err(|error| match error {
-            LpmError::Registry(message) => LpmError::Script(match provider {
-                Some(name) => format!(
-                    "deploy: workspace provider {name:?} ({}): {message}",
-                    src_dir.display()
-                ),
-                None => format!("deploy: {message}"),
-            }),
-            other => other,
-        })?;
+        select().map_err(|error| refused_by_publish_rules(error, provider, src_dir))?;
     Ok(MemberSelection {
         src_dir: src_dir.to_path_buf(),
         resolved: canonical,
@@ -195,11 +189,28 @@ pub(in crate::commands::deploy) fn scan_bound(
     Ok(reader.scanned(size))
 }
 
+/// Publish's file selection reports its refusals as `registry`, which under
+/// `lpm deploy` are deploy refusals. A refusal of `provider`'s files names
+/// that workspace package, here and on a `package_json` refusal.
+fn refused_by_publish_rules(error: LpmError, provider: Option<&str>, src_dir: &Path) -> LpmError {
+    let naming_provider = |message: String| match provider {
+        Some(name) => format!(
+            "workspace provider {name:?} ({}): {message}",
+            src_dir.display()
+        ),
+        None => message,
+    };
+    match error {
+        LpmError::Registry(message) => LpmError::Deploy(naming_provider(message)),
+        LpmError::PackageJson(message) if provider.is_some() => {
+            LpmError::PackageJson(naming_provider(message))
+        }
+        other => other,
+    }
+}
+
 fn source_changed(path: &Path) -> LpmError {
-    LpmError::Script(format!(
-        "deploy: {} changed while the deploy ran",
-        path.display()
-    ))
+    LpmError::Deploy(format!("{} changed while the deploy ran", path.display()))
 }
 
 /// What the secret scan read of a file: the digest of its first `covered`
@@ -314,19 +325,16 @@ pub(in crate::commands::deploy) fn write_member_source(
     } = selection;
     let source = Arc::new(
         publish_common::open_tarball_source_root(resolved)
-            .map_err(|error| LpmError::Script(format!("deploy: {error}")))?,
+            .map_err(|error| refused_by_publish_rules(error, None, src_dir))?,
     );
     if publish_common::DirectoryIdentity::from_directory(&source).map_err(LpmError::Io)?
         != *identity
     {
-        return Err(LpmError::Script(format!(
-            "deploy: {} changed while the deploy ran",
-            src_dir.display()
-        )));
+        return Err(source_changed(src_dir));
     }
     let lpm_json = if *ships_lpm_json {
         crate::commands::publish::shipped_lpm_json(&source, src_dir)
-            .map_err(|error| LpmError::Script(format!("deploy: {error}")))?
+            .map_err(|error| refused_by_publish_rules(error, None, src_dir))?
     } else {
         None
     };
@@ -339,10 +347,19 @@ pub(in crate::commands::deploy) fn write_member_source(
             return Err(source_changed(&src_dir.join("lpm.json")));
         }
     }
-    std::fs::create_dir_all(dst_dir)
-        .map_err(|e| LpmError::Script(format!("failed to create deploy output dir: {e}")))?;
+    std::fs::create_dir_all(dst_dir).map_err(|e| {
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!("failed to create deploy output dir: {e}"),
+        ))
+    })?;
     let output = cap_std::fs::Dir::open_ambient_dir(dst_dir, cap_std::ambient_authority())
-        .map_err(|e| LpmError::Script(format!("failed to open deploy output dir: {e}")))?;
+        .map_err(|e| {
+            LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to open deploy output dir: {e}"),
+            ))
+        })?;
 
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     for (index, file) in files.iter().enumerate() {
@@ -359,9 +376,9 @@ pub(in crate::commands::deploy) fn write_member_source(
             && !created_dirs.contains(parent)
         {
             output.create_dir_all(parent).map_err(|e| {
-                LpmError::Script(format!(
-                    "failed to create dir {:?}: {e}",
-                    dst_dir.join(parent)
+                LpmError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("failed to create dir {:?}: {e}", dst_dir.join(parent)),
                 ))
             })?;
             created_dirs.insert(parent.to_path_buf());
@@ -371,15 +388,18 @@ pub(in crate::commands::deploy) fn write_member_source(
             if e.get_ref().is_some_and(|inner| inner.is::<SourceChanged>()) {
                 source_changed(&src_dir.join(&relative))
             } else if e.kind() == std::io::ErrorKind::AlreadyExists {
-                LpmError::Script(format!(
-                    "deploy: {:?} is in the output already, under a name its filesystem takes for the same file",
+                LpmError::Deploy(format!(
+                    "{:?} is in the output already, under a name its filesystem takes for the same file",
                     dst_dir.join(&relative)
                 ))
             } else {
-                LpmError::Script(format!(
-                    "failed to copy {:?} to {:?}: {e}",
-                    src_dir.join(&relative),
-                    dst_dir.join(&relative)
+                LpmError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "failed to copy {:?} to {:?}: {e}",
+                        src_dir.join(&relative),
+                        dst_dir.join(&relative)
+                    ),
                 ))
             }
         })?;
@@ -394,9 +414,9 @@ pub(in crate::commands::deploy) fn write_member_source(
             |file| std::io::Write::write_all(file, &content),
         )
         .map_err(|e| {
-            LpmError::Script(format!(
-                "failed to write {:?}: {e}",
-                dst_dir.join("lpm.json")
+            LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to write {:?}: {e}", dst_dir.join("lpm.json")),
             ))
         })?;
         stats.files_copied += 1;
@@ -595,19 +615,23 @@ fn retarget_internal_symlinks_recursive(
     output_root: &Path,
 ) -> Result<usize, LpmError> {
     let mut retargeted = 0;
-    for entry in std::fs::read_dir(dir)
-        .map_err(|e| LpmError::Script(format!("deploy: failed to read {dir:?}: {e}")))?
+    let io_error = |e: std::io::Error, context: std::fmt::Arguments<'_>| {
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!("deploy: {context}: {e}"),
+        ))
+    };
+    for entry in
+        std::fs::read_dir(dir).map_err(|e| io_error(e, format_args!("failed to read {dir:?}")))?
     {
-        let entry = entry
-            .map_err(|e| LpmError::Script(format!("deploy: failed to read dir entry: {e}")))?;
+        let entry = entry.map_err(|e| io_error(e, format_args!("failed to read dir entry")))?;
         let path = entry.path();
         let file_type = entry
             .file_type()
-            .map_err(|e| LpmError::Script(format!("deploy: failed to stat {path:?}: {e}")))?;
+            .map_err(|e| io_error(e, format_args!("failed to stat {path:?}")))?;
         if file_type.is_symlink() {
-            let target = std::fs::read_link(&path).map_err(|e| {
-                LpmError::Script(format!("deploy: failed to read symlink {path:?}: {e}"))
-            })?;
+            let target = std::fs::read_link(&path)
+                .map_err(|e| io_error(e, format_args!("failed to read symlink {path:?}")))?;
             if !target.is_absolute() {
                 continue;
             }
@@ -619,26 +643,24 @@ fn retarget_internal_symlinks_recursive(
                 target
             } else {
                 let suffix = target_canonical.strip_prefix(output_root).map_err(|e| {
-                    LpmError::Script(format!(
+                    LpmError::Internal(format!(
                         "deploy: failed to strip deploy root from {target_canonical:?}: {e}"
                     ))
                 })?;
                 output_dir.join(suffix)
             };
             let parent = path.parent().ok_or_else(|| {
-                LpmError::Script(format!("deploy: symlink path {path:?} has no parent"))
+                LpmError::Internal(format!("deploy: symlink path {path:?} has no parent"))
             })?;
             let relative = pathdiff::diff_paths(&target_for_relative, parent).ok_or_else(|| {
-                LpmError::Script(format!(
+                LpmError::Internal(format!(
                     "deploy: failed to compute relative symlink target from {parent:?} to {target_for_relative:?}"
                 ))
             })?;
-            std::fs::remove_file(&path).map_err(|e| {
-                LpmError::Script(format!("deploy: failed to replace {path:?}: {e}"))
-            })?;
-            std::os::unix::fs::symlink(&relative, &path).map_err(|e| {
-                LpmError::Script(format!("deploy: failed to write symlink {path:?}: {e}"))
-            })?;
+            std::fs::remove_file(&path)
+                .map_err(|e| io_error(e, format_args!("failed to replace {path:?}")))?;
+            std::os::unix::fs::symlink(&relative, &path)
+                .map_err(|e| io_error(e, format_args!("failed to write symlink {path:?}")))?;
             retargeted += 1;
         } else if file_type.is_dir() {
             retargeted += retarget_internal_symlinks_recursive(&path, output_dir, output_root)?;

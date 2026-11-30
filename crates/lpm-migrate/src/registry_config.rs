@@ -144,7 +144,7 @@ impl ConfiguredRegistries {
                     format!(" (line {}, column {})", location.line(), location.column())
                 })
                 .unwrap_or_default();
-            LpmError::Script(format!("{} isn't valid YAML{at}", file.display()))
+            LpmError::Migrate(format!("{} isn't valid YAML{at}", file.display()))
         })?;
         fn server(settings: &serde_yaml::Value) -> Option<&str> {
             settings
@@ -250,7 +250,7 @@ impl ConfiguredRegistries {
                     format!(" (line {line}, column {column})")
                 })
                 .unwrap_or_default();
-            LpmError::Script(format!("{} isn't valid TOML{at}", file.display()))
+            LpmError::Migrate(format!("{} isn't valid TOML{at}", file.display()))
         })?;
         let install = root.get("install").and_then(toml::Value::as_table);
         let url = |value: &toml::Value| match value {
@@ -397,10 +397,10 @@ fn read_config(path: &Path) -> Result<Option<String>, LpmError> {
     match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
         Ok(content) => Ok(Some(lpm_common::strip_utf8_bom_str(&content).to_owned())),
         Err(lpm_common::BoundedReadError::NotFound { .. }) => Ok(None),
-        Err(error) => Err(LpmError::Script(format!(
-            "can't read {}: {error}",
-            path.display()
-        ))),
+        Err(error) => Err(crate::bounded_read_error(
+            format_args!("can't read {}", path.display()),
+            error,
+        )),
     }
 }
 

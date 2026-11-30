@@ -169,7 +169,7 @@ pub fn build_plan(pkg: &PackageJson) -> Result<PnpmPeerRulesPlan, LpmError> {
     }
 
     let block = pnpm.peer_dependency_rules.as_object().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Migrate(format!(
             "package.json > pnpm.peerDependencyRules must be an object, got {}",
             json_kind(&pnpm.peer_dependency_rules)
         ))

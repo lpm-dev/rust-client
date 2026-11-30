@@ -883,6 +883,52 @@ fn migrate_refuses_overwrite_without_force() {
     );
 }
 
+#[test]
+fn migrate_refusing_an_existing_lockfile_reports_the_migrate_code() {
+    let project = TempProject::from_fixture("migrate-npm");
+    project.write_file("lpm.lock", "# existing lockfile");
+
+    let output = lpm(&project)
+        .args(["--json", "migrate", "--no-install"])
+        .output()
+        .expect("failed to run lpm migrate");
+
+    assert_eq!(output.status.code(), Some(1));
+    let json = assertions::parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "migrate", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("lpm.lock already exists"),
+        "{json}"
+    );
+    assert_eq!(project.read_file("lpm.lock"), "# existing lockfile");
+}
+
+#[test]
+fn migrate_refuses_an_unsupported_pnpm_lockfile_version_with_the_migrate_code() {
+    let project = TempProject::empty(r#"{"name":"pnpm-app","version":"1.0.0"}"#);
+    project.write_file("pnpm-lock.yaml", "lockfileVersion: '4.0'\n");
+
+    let output = lpm(&project)
+        .args(["--json", "migrate", "--no-install"])
+        .output()
+        .expect("failed to run lpm migrate");
+
+    assert_eq!(output.status.code(), Some(1));
+    let json = assertions::parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "migrate", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported pnpm lockfile version"),
+        "{json}"
+    );
+    assert!(!project.file_exists("lpm.lock"));
+}
+
 // ─── Lockfile Content Validation ─────────────────────────────────
 
 #[test]

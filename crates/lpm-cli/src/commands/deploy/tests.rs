@@ -84,7 +84,6 @@ async fn run(
         force,
         false,
         false,
-        false,
         dry_run,
         false,
         json_output,
@@ -119,21 +118,6 @@ fn write_workspace_fixture(root: &Path, members: &[(&str, &str)]) {
         )
         .unwrap();
     }
-}
-
-// ── entry-point guard tests ─────────────────────────────────────────
-
-#[tokio::test]
-async fn run_returns_error_when_filters_empty() {
-    // Defensive: even though the CLI parser enforces required=true,
-    // direct callers (e.g., a future MCP tool) can bypass that.
-    let dir = tempfile::tempdir().unwrap();
-    let result = run(dir.path(), &dir.path().join("out"), &[], false, false, true).await;
-    assert!(result.is_err());
-    assert!(
-        result.unwrap_err().to_string().contains("--filter"),
-        "empty filter must surface --filter in the error"
-    );
 }
 
 // ── target resolution tests ─────────────────────────────────────────
@@ -1810,6 +1794,64 @@ fn a_file_cut_short_while_its_scan_read_it_binds_only_what_it_held() {
         scanned
             .match_file(&file_at("b.bin", &rewritten_end))
             .unwrap()
+    );
+}
+
+fn deploy_output_without_dependencies() -> tempfile::TempDir {
+    let output = tempfile::tempdir().unwrap();
+    std::fs::write(output.path().join("package.json"), r#"{"name":"api"}"#).unwrap();
+    output
+}
+
+#[test]
+fn write_pruned_deploy_lockfile_reports_an_unparsable_source_lockfile_as_a_lockfile_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace_root = tmp.path().join("workspace");
+    write_workspace_fixture(&workspace_root, &[("api", "packages/api")]);
+    std::fs::write(
+        workspace_root.join(lpm_lockfile::LOCKFILE_NAME),
+        "this is = [not toml",
+    )
+    .unwrap();
+    let output = deploy_output_without_dependencies();
+
+    let error = write_pruned_deploy_lockfile_if_possible(&workspace_root, output.path())
+        .expect_err("an unparsable source lockfile must stop the deploy");
+
+    assert!(
+        matches!(
+            &error,
+            LpmError::Lockfile(message)
+                if message.starts_with("deploy: failed to read source lockfile")
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn write_pruned_deploy_lockfile_reports_a_failed_write_into_the_output_as_an_io_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace_root = tmp.path().join("workspace");
+    write_workspace_fixture(&workspace_root, &[("api", "packages/api")]);
+    lpm_lockfile::Lockfile::new()
+        .write_all(&workspace_root.join(lpm_lockfile::LOCKFILE_NAME))
+        .unwrap();
+    let output = deploy_output_without_dependencies();
+    let blocked = output.path().join(lpm_lockfile::LOCKFILE_NAME);
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("keep"), "").unwrap();
+
+    let error = write_pruned_deploy_lockfile_if_possible(&workspace_root, output.path())
+        .expect_err("a lockfile path the output cannot take must stop the deploy");
+
+    assert!(
+        matches!(
+            &error,
+            LpmError::Io(error)
+                if error.to_string().starts_with("deploy: failed to write pruned lockfile: ")
+                    && error.to_string().contains(&blocked.display().to_string())
+        ),
+        "{error:?}"
     );
 }
 

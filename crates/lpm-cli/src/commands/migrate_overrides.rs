@@ -144,7 +144,7 @@ pub fn build_plan(pkg: &PackageJson) -> Result<PnpmOverridesPlan, LpmError> {
     }
 
     let entries = pnpm.overrides.as_object().ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Migrate(format!(
             "package.json > pnpm.overrides must be an object, got {}",
             json_kind(&pnpm.overrides)
         ))

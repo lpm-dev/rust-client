@@ -87,12 +87,12 @@ pub(crate) fn create_version_commit_and_tag(
         return Err(error);
     }
     let tag_commit = tag_commit.ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::Release(format!(
             "Git reported success but tag `{tag}` was not created"
         ))
     })?;
     if tag_commit != created_head {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "Git tag `{tag}` does not identify the version commit; the release journal was preserved"
         )));
     }
@@ -115,7 +115,7 @@ fn version_git_commit_message(
         ],
     )?;
     let message = String::from_utf8(output.stdout)
-        .map_err(|_| LpmError::Script("version commit message is not valid UTF-8".into()))?;
+        .map_err(|_| LpmError::Release("version commit message is not valid UTF-8".into()))?;
     Ok(message.trim_end().to_string())
 }
 
@@ -136,7 +136,7 @@ fn version_git_config_bool(
         Some(0) => match output.stdout.as_slice() {
             b"true\n" | b"true\r\n" => Ok(true),
             b"false\n" | b"false\r\n" => Ok(false),
-            _ => Err(LpmError::Script(format!(
+            _ => Err(LpmError::Release(format!(
                 "git config {key} returned an invalid boolean"
             ))),
         },
@@ -217,7 +217,7 @@ impl VersionGitCommandRunner for RecoveryVersionGitCommandRunner<'_> {
             let metadata = guard.metadata().map_err(LpmError::Io)?;
             if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
             {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Release(format!(
                     "version transaction Git directory changed before recovery: {}",
                     self.display.display()
                 )));
@@ -231,7 +231,7 @@ impl VersionGitCommandRunner for RecoveryVersionGitCommandRunner<'_> {
         #[cfg(not(windows))]
         let current = same_file::Handle::from_path(self.display).map_err(LpmError::Io)?;
         if retained != current {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Release(format!(
                 "version transaction Git directory changed before recovery: {}",
                 self.display.display()
             )));
@@ -250,12 +250,12 @@ pub(super) fn recover_version_git_transaction(
     entries: &[RecoveryEntry],
 ) -> Result<VersionGitRecoveryState, LpmError> {
     let [entry] = entries else {
-        return Err(LpmError::Script(
+        return Err(LpmError::Release(
             "version Git recovery requires exactly one package manifest".into(),
         ));
     };
     let _display = entry.target.display.parent().ok_or_else(|| {
-        LpmError::Script("version transaction manifest has no parent directory".into())
+        LpmError::Internal("version transaction manifest has no parent directory".into())
     })?;
     let runner = RecoveryVersionGitCommandRunner {
         working_directory: &entry.target.parent,
@@ -273,7 +273,7 @@ pub(super) fn recover_version_git_transaction(
     let old_head =
         resolve_version_git_commit_with(&runner, &format!("{}^{{commit}}", git.old_head))?;
     if old_head != git.old_head {
-        return Err(LpmError::Script(
+        return Err(LpmError::Release(
             "version transaction baseline Git commit does not match its journal".into(),
         ));
     }
@@ -287,7 +287,7 @@ pub(super) fn recover_version_git_transaction(
     peeled_tag.push("^{commit}");
     if let Some(tag_commit) = resolve_optional_version_git_commit_with(&runner, &peeled_tag)? {
         if !entry.restore {
-            return Err(LpmError::Script(
+            return Err(LpmError::Release(
                 "the completed version tag exists but package.json no longer matches its journal; the release journal was preserved".into(),
             ));
         }
@@ -301,7 +301,7 @@ pub(super) fn recover_version_git_transaction(
         return Ok(VersionGitRecoveryState::Completed);
     }
     if version_git_ref_exists_with(&runner, &tag_ref)? {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "Git tag `{}` exists but does not identify the expected version commit; the release journal was preserved",
             git.tag
         )));
@@ -361,7 +361,7 @@ fn verify_version_git_commit_with(
         ],
     )?;
     if String::from_utf8_lossy(&parents.stdout).trim() != old_head {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "Git HEAD moved outside the version transaction; expected exactly one parent {old_head}. The release journal was preserved."
         )));
     }
@@ -383,7 +383,7 @@ fn verify_version_git_commit_with(
     match unchanged_elsewhere.status.code() {
         Some(0) => {}
         Some(1) => {
-            return Err(LpmError::Script(
+            return Err(LpmError::Release(
                 "the version commit contains changes outside package.json; no automatic Git rollback was attempted and the release journal was preserved".into(),
             ));
         }
@@ -403,7 +403,7 @@ fn verify_version_git_commit_with(
     )?;
     let size = parse_version_git_usize("cat-file -s", &size_output.stdout)?;
     if size as u64 > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
-        return Err(LpmError::Script(
+        return Err(LpmError::Release(
             "the version commit contains an oversized package.json; the release journal was preserved"
                 .into(),
         ));
@@ -418,7 +418,7 @@ fn verify_version_git_commit_with(
     )?;
     if manifest_output.stdout.len() != size || sha256_hex(&manifest_output.stdout) != updated_sha256
     {
-        return Err(LpmError::Script(
+        return Err(LpmError::Release(
             "the version commit does not contain the journaled package.json; no automatic Git rollback was attempted and the release journal was preserved".into(),
         ));
     }
@@ -525,7 +525,7 @@ where
 
 pub(super) fn version_git_stdout_text(command: &str, bytes: Vec<u8>) -> Result<String, LpmError> {
     let value = String::from_utf8(bytes)
-        .map_err(|_| LpmError::Script(format!("git {command} returned non-UTF-8 output")))?;
+        .map_err(|_| LpmError::Release(format!("git {command} returned non-UTF-8 output")))?;
     Ok(value.trim().to_string())
 }
 
@@ -533,14 +533,14 @@ pub(super) fn parse_version_git_usize(command: &str, bytes: &[u8]) -> Result<usi
     std::str::from_utf8(bytes)
         .ok()
         .and_then(|value| value.trim().parse().ok())
-        .ok_or_else(|| LpmError::Script(format!("git {command} returned an invalid size")))
+        .ok_or_else(|| LpmError::Release(format!("git {command} returned an invalid size")))
 }
 
 pub(super) fn version_git_error(command: &str, output: Output) -> LpmError {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let detail = if stderr.is_empty() { stdout } else { stderr };
-    LpmError::Script(format!("git {command} failed: {detail}"))
+    LpmError::Release(format!("git {command} failed: {detail}"))
 }
 
 fn path_from_git_output(mut bytes: Vec<u8>) -> Result<PathBuf, LpmError> {
@@ -559,7 +559,7 @@ fn validate_version_git_relative_path(path: &Path) -> Result<(), LpmError> {
             .components()
             .any(|component| !matches!(component, std::path::Component::Normal(_)))
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Release(format!(
             "version transaction Git manifest path is unsafe: {}",
             path.display()
         )));
@@ -581,5 +581,5 @@ pub(super) fn path_from_git_bytes(bytes: Vec<u8>) -> Result<PathBuf, LpmError> {
 pub(super) fn path_from_git_bytes(bytes: Vec<u8>) -> Result<PathBuf, LpmError> {
     String::from_utf8(bytes)
         .map(PathBuf::from)
-        .map_err(|_| LpmError::Script("Git worktree path is not valid UTF-8".into()))
+        .map_err(|_| LpmError::Release("Git worktree path is not valid UTF-8".into()))
 }

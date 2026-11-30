@@ -137,7 +137,7 @@ pub async fn run(
 
 fn migration_workspace(cwd: &Path) -> Result<Option<lpm_workspace::Workspace>, LpmError> {
     if !cwd.join("package.json").exists() {
-        return Err(LpmError::Script(
+        return Err(LpmError::ProjectFile(
             "no package.json found in the current directory".to_string(),
         ));
     }
@@ -146,7 +146,7 @@ fn migration_workspace(cwd: &Path) -> Result<Option<lpm_workspace::Workspace>, L
     if let Some(workspace) = &workspace
         && workspace.root != cwd
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Workspace(format!(
             "run lpm migrate from the workspace root: {}",
             workspace.root.display(),
         )));
@@ -156,7 +156,7 @@ fn migration_workspace(cwd: &Path) -> Result<Option<lpm_workspace::Workspace>, L
 
 fn refuse_existing_lockfile(cwd: &Path, force: bool, dry_run: bool) -> Result<(), LpmError> {
     if cwd.join(LOCKFILE_NAME).exists() && !force && !dry_run {
-        return Err(LpmError::Script(
+        return Err(LpmError::Migrate(
             "lpm.lock already exists. Use --force to overwrite, or --dry-run to preview."
                 .to_string(),
         ));
@@ -204,7 +204,7 @@ async fn migrate_and_install(
         None => migration_workspace(cwd)?,
     };
     if workspace.is_some() != workspace_root {
-        return Err(LpmError::Script(
+        return Err(LpmError::Workspace(
             "workspace configuration changed while migration waited; retry the command".into(),
         ));
     }
@@ -275,14 +275,14 @@ async fn migrate_and_install(
     // here; both plans + the install-time warning logic want it.
     let pkg_json_path = cwd.join("package.json");
     let pkg = lpm_workspace::read_package_json(&pkg_json_path)
-        .map_err(|e| LpmError::Script(format!("failed to read package.json: {e}")))?;
+        .map_err(|e| LpmError::Workspace(format!("failed to read package.json: {e}")))?;
     let overrides_plan = super::migrate_overrides::build_plan(&pkg)?;
     let patches_plan = super::migrate_patches::build_plan(&pkg, cwd, &result.lockfile)?;
     let peer_rules_plan = super::migrate_peer_rules::build_plan(&pkg)?;
 
     if overrides_plan.has_blocking_errors() {
         render_overrides_plan_errors(&overrides_plan, json);
-        return Err(LpmError::Script(
+        return Err(LpmError::Migrate(
             "cannot translate `pnpm.overrides` to `lpm.overrides` — see errors above. \
              No files were modified."
                 .to_string(),
@@ -291,7 +291,7 @@ async fn migrate_and_install(
 
     if patches_plan.has_blocking_errors() {
         render_patches_plan_errors(&patches_plan, json);
-        return Err(LpmError::Script(
+        return Err(LpmError::Migrate(
             "cannot translate `pnpm.patchedDependencies` to `lpm.patchedDependencies` — \
              see errors above. No files were modified."
                 .to_string(),
@@ -300,7 +300,7 @@ async fn migrate_and_install(
 
     if peer_rules_plan.has_blocking_errors() {
         render_peer_rules_plan_errors(&peer_rules_plan, json);
-        return Err(LpmError::Script(
+        return Err(LpmError::Migrate(
             "cannot translate `pnpm.peerDependencyRules` to `lpm.peerDependencyRules` — \
              see errors above. No files were modified."
                 .to_string(),
@@ -429,7 +429,7 @@ async fn migrate_and_install(
 
         if let Err(e) = result.lockfile.write_all(&lockfile_path) {
             render_migration_failure_with_rollback(&e, &mut migration_backup);
-            return Err(LpmError::Script(format!("failed to write lockfile: {e}")));
+            return Err(lockfile_failure("failed to write lockfile", e));
         }
 
         // Coalesce validated `pnpm.overrides`, `pnpm.patchedDependencies`, and
@@ -673,7 +673,10 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
         Ok(content) => Some(content),
         Err(lpm_common::BoundedReadError::NotFound { .. }) => None,
         Err(error) => {
-            return Err(LpmError::Script(format!("failed to read .npmrc: {error}")));
+            return Err(lpm_migrate::bounded_read_error(
+                "failed to read .npmrc",
+                error,
+            ));
         }
     };
     if let Some(content) = existing {
@@ -691,7 +694,7 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
             let key =
                 lpm_common::interpolate_npmrc_env(&setting.key, &|name| std::env::var(name).ok())
                     .map_err(|error| {
-                    LpmError::Script(format!(
+                    LpmError::Migrate(format!(
                         "failed to expand npm config key in {}: {error}",
                         npmrc_path.display()
                     ))
@@ -700,7 +703,7 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
                 continue;
             }
             if setting.is_array {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Migrate(format!(
                     "{} configures @lpm.dev:registry as an array; replace it with one scalar registry URL before migrating",
                     npmrc_path.display()
                 )));
@@ -712,7 +715,7 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
                 std::env::var(name).ok()
             })
             .map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::Migrate(format!(
                     "failed to expand @lpm.dev:registry in {}: {error}",
                     npmrc_path.display()
                 ))
@@ -721,13 +724,13 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
                 continue;
             }
             let parsed = reqwest::Url::parse(value.trim()).map_err(|error| {
-                LpmError::Script(format!(
+                LpmError::Migrate(format!(
                     "{} has an invalid @lpm.dev:registry URL: {error}",
                     npmrc_path.display()
                 ))
             })?;
             if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Migrate(format!(
                     "{} has an invalid @lpm.dev:registry URL; use an http:// or https:// URL with a host",
                     npmrc_path.display()
                 )));
@@ -764,7 +767,10 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
             if let Err(re) = backup.rollback() {
                 install_ui::failed_untrusted(&format!("Rollback also failed: {re}"));
             }
-            return Err(LpmError::Script(format!("failed to write .npmrc: {e}")));
+            return Err(LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to write .npmrc: {e}"),
+            )));
         }
 
         if !json {
@@ -789,7 +795,10 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
             if let Err(re) = backup.rollback() {
                 install_ui::failed_untrusted(&format!("Rollback also failed: {re}"));
             }
-            return Err(LpmError::Script(format!("failed to write .npmrc: {e}")));
+            return Err(LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to write .npmrc: {e}"),
+            )));
         }
 
         if !json {
@@ -798,6 +807,36 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
     }
 
     Ok(())
+}
+
+/// Reports an `lpm.lock` failure under `context`: a filesystem failure as
+/// `Io`, anything about the lockfile's content as `Lockfile`.
+pub(crate) fn lockfile_failure(
+    context: impl std::fmt::Display,
+    error: lpm_lockfile::LockfileError,
+) -> LpmError {
+    match error {
+        lpm_lockfile::LockfileError::Io(detail) => {
+            LpmError::Io(std::io::Error::other(format!("{context}: {detail}")))
+        }
+        not_found @ lpm_lockfile::LockfileError::NotFound(_) => LpmError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{context}: {not_found}"),
+        )),
+        content => LpmError::Lockfile(format!("{context}: {content}")),
+    }
+}
+
+fn ci_template_write_error(path: &Path, error: LpmError) -> LpmError {
+    let context = format!("failed to write CI template {}", path.display());
+    match error {
+        LpmError::Io(error) => LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("{context}: {error}"),
+        )),
+        LpmError::ProjectFile(reason) => LpmError::ProjectFile(format!("{context}: {reason}")),
+        other => other,
+    }
 }
 
 fn render_migration_failure_with_rollback(
@@ -831,7 +870,7 @@ async fn run_verification(
     }
 
     let pkg = lpm_workspace::read_package_json(&cwd.join("package.json")).map_err(|error| {
-        LpmError::Script(format!("failed to read verification manifest: {error}"))
+        LpmError::Workspace(format!("failed to read verification manifest: {error}"))
     })?;
     let has_build = pkg.scripts.contains_key("build");
     let has_test = pkg.scripts.contains_key("test");
@@ -969,12 +1008,8 @@ fn generate_ci_template(
 
     backup.backup_files(cwd, &[output_path.as_path()])?;
 
-    backup::write_output(cwd, &output_path, template.as_bytes()).map_err(|e| {
-        LpmError::Script(format!(
-            "failed to write CI template {}: {e}",
-            output_path.display()
-        ))
-    })?;
+    backup::write_output(cwd, &output_path, template.as_bytes())
+        .map_err(|e| ci_template_write_error(&output_path, e))?;
 
     if !json {
         install_ui::done_untrusted(&format!(
@@ -1127,11 +1162,10 @@ fn apply_package_json_translations(
 ) -> Result<(), LpmError> {
     let raw = lpm_common::read_text_file_capped(pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
         .map_err(|e| {
-        LpmError::Script(format!("package.json at {pkg_path:?} unreadable: {e}"))
+        lpm_migrate::bounded_read_error(format_args!("package.json at {pkg_path:?} unreadable"), e)
     })?;
     let mut value: serde_json::Value =
-        serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
-            .map_err(|e| LpmError::Script(format!("package.json malformed: {e}")))?;
+        serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))?;
 
     if overrides_plan.has_entries() {
         apply_overrides_into_value(&mut value, &overrides_plan.to_apply)?;
@@ -1144,7 +1178,7 @@ fn apply_package_json_translations(
     }
 
     let mut output = serde_json::to_string_pretty(&value)
-        .map_err(|e| LpmError::Script(format!("failed to re-serialize package.json: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("failed to re-serialize package.json: {e}")))?;
     if !output.ends_with('\n') {
         output.push('\n');
     }
@@ -1158,20 +1192,20 @@ fn apply_overrides_into_value(
 ) -> Result<(), LpmError> {
     let lpm_section = value
         .as_object_mut()
-        .ok_or_else(|| LpmError::Script("package.json root is not an object".into()))?
+        .ok_or_else(|| LpmError::Migrate("package.json root is not an object".into()))?
         .entry("lpm".to_string())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
 
     let lpm_obj = lpm_section
         .as_object_mut()
-        .ok_or_else(|| LpmError::Script("package.json `lpm` is not an object".into()))?;
+        .ok_or_else(|| LpmError::Migrate("package.json `lpm` is not an object".into()))?;
 
     let overrides = lpm_obj
         .entry("overrides".to_string())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     let overrides_obj = overrides
         .as_object_mut()
-        .ok_or_else(|| LpmError::Script("package.json `lpm.overrides` is not an object".into()))?;
+        .ok_or_else(|| LpmError::Migrate("package.json `lpm.overrides` is not an object".into()))?;
 
     for (key, target) in to_apply {
         overrides_obj.insert(key.clone(), serde_json::Value::String(target.clone()));
@@ -1420,19 +1454,19 @@ fn apply_peer_rules_into_value(
 ) -> Result<(), LpmError> {
     let lpm_section = value
         .as_object_mut()
-        .ok_or_else(|| LpmError::Script("package.json root is not an object".into()))?
+        .ok_or_else(|| LpmError::Migrate("package.json root is not an object".into()))?
         .entry("lpm".to_string())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
 
     let lpm_obj = lpm_section
         .as_object_mut()
-        .ok_or_else(|| LpmError::Script("package.json `lpm` is not an object".into()))?;
+        .ok_or_else(|| LpmError::Migrate("package.json `lpm` is not an object".into()))?;
 
     let rules = lpm_obj
         .entry("peerDependencyRules".to_string())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     let rules_obj = rules.as_object_mut().ok_or_else(|| {
-        LpmError::Script("package.json `lpm.peerDependencyRules` is not an object".into())
+        LpmError::Migrate("package.json `lpm.peerDependencyRules` is not an object".into())
     })?;
 
     if !plan.ignore_missing_to_apply.is_empty() {
@@ -1441,7 +1475,7 @@ fn apply_peer_rules_into_value(
             .or_insert_with(|| serde_json::Value::Array(Vec::new()))
             .as_array_mut()
             .ok_or_else(|| {
-                LpmError::Script(
+                LpmError::Migrate(
                     "package.json `lpm.peerDependencyRules.ignoreMissing` is not an array".into(),
                 )
             })?;
@@ -1456,7 +1490,7 @@ fn apply_peer_rules_into_value(
             .or_insert_with(|| serde_json::Value::Array(Vec::new()))
             .as_array_mut()
             .ok_or_else(|| {
-                LpmError::Script(
+                LpmError::Migrate(
                     "package.json `lpm.peerDependencyRules.allowAny` is not an array".into(),
                 )
             })?;
@@ -1471,7 +1505,7 @@ fn apply_peer_rules_into_value(
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
             .as_object_mut()
             .ok_or_else(|| {
-                LpmError::Script(
+                LpmError::Migrate(
                     "package.json `lpm.peerDependencyRules.allowedVersions` is not an object"
                         .into(),
                 )
@@ -1510,19 +1544,19 @@ fn apply_patches_into_value(
     {
         let lpm_section = value
             .as_object_mut()
-            .ok_or_else(|| LpmError::Script("package.json root is not an object".into()))?
+            .ok_or_else(|| LpmError::Migrate("package.json root is not an object".into()))?
             .entry("lpm".to_string())
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
 
         let lpm_obj = lpm_section
             .as_object_mut()
-            .ok_or_else(|| LpmError::Script("package.json `lpm` is not an object".into()))?;
+            .ok_or_else(|| LpmError::Migrate("package.json `lpm` is not an object".into()))?;
 
         let patches = lpm_obj
             .entry("patchedDependencies".to_string())
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
         let patches_obj = patches.as_object_mut().ok_or_else(|| {
-            LpmError::Script("package.json `lpm.patchedDependencies` is not an object".into())
+            LpmError::Migrate("package.json `lpm.patchedDependencies` is not an object".into())
         })?;
 
         for t in to_apply {
@@ -1719,4 +1753,57 @@ fn registry_changes_json(changes: &[RegistryChange]) -> serde_json::Value {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lockfile_failure_reports_a_filesystem_failure_as_io_and_bad_content_as_lockfile() {
+        let io = lockfile_failure(
+            "failed to write lockfile",
+            lpm_lockfile::LockfileError::Io("failed to write /app/lpm.lock: disk full".into()),
+        );
+        assert!(
+            matches!(
+                &io,
+                LpmError::Io(error)
+                    if error.to_string() == "failed to write lockfile: failed to write /app/lpm.lock: disk full"
+            ),
+            "{io:?}"
+        );
+
+        let content = lockfile_failure(
+            "failed to write lockfile",
+            lpm_lockfile::LockfileError::Serialize("bad value".into()),
+        );
+        assert!(
+            matches!(
+                &content,
+                LpmError::Lockfile(message)
+                    if message == "failed to write lockfile: failed to serialize lockfile: bad value"
+            ),
+            "{content:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_ci_template_write_keeps_the_project_file_code_and_names_the_template() {
+        let path = Path::new("/app/.github/workflows/ci.lpm.yml");
+
+        let refusal = ci_template_write_error(
+            path,
+            LpmError::ProjectFile("migration requires a bounded regular file: ci.lpm.yml".into()),
+        );
+
+        assert!(
+            matches!(
+                &refusal,
+                LpmError::ProjectFile(message)
+                    if message == "failed to write CI template /app/.github/workflows/ci.lpm.yml: migration requires a bounded regular file: ci.lpm.yml"
+            ),
+            "{refusal:?}"
+        );
+    }
 }

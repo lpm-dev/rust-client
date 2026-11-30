@@ -730,7 +730,7 @@ impl ReleasePlan {
             std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::btree_map::Entry::Vacant(entry) => {
                 let source = self.source_manifests.get(path).ok_or_else(|| {
-                    LpmError::Script(format!(
+                    LpmError::Internal(format!(
                         "release plan is missing the original bytes for {}",
                         path.display()
                     ))
@@ -769,7 +769,7 @@ fn serialize_updated_manifest(
 fn checked_total_updated_bytes(current: usize, next: usize) -> Result<usize, LpmError> {
     let total = current
         .checked_add(next)
-        .ok_or_else(|| LpmError::Script("release updated manifest size overflow".into()))?;
+        .ok_or_else(|| LpmError::Internal("release updated manifest size overflow".into()))?;
     if total > MAX_RELEASE_UPDATED_BYTES {
         return Err(updated_manifest_size_error());
     }
@@ -777,14 +777,14 @@ fn checked_total_updated_bytes(current: usize, next: usize) -> Result<usize, Lpm
 }
 
 fn updated_manifest_size_error() -> LpmError {
-    LpmError::Script(format!(
+    LpmError::Release(format!(
         "release updated manifests exceed the {} MiB in-memory transaction limit",
         MAX_RELEASE_UPDATED_BYTES / (1024 * 1024)
     ))
 }
 
 fn manifest_size_error(path: &Path, description: &str) -> LpmError {
-    LpmError::Script(format!(
+    LpmError::Release(format!(
         "{description} for {} exceeds the {}-byte package manifest limit",
         path.display(),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
@@ -1521,6 +1521,284 @@ mod tests {
         ));
     }
 
+    const RECOVERY_STEP: &str =
+        "re-run a mutating release apply, release publish, or version command to recover it";
+
+    fn single_manifest_release(tmp: &TempDir) -> Vec<PlannedManifest> {
+        let manifest_path = tmp.path().join("package.json");
+        let original = Arc::<[u8]>::from(br#"{"name":"demo","version":"1.0.0"}"#.as_slice());
+        std::fs::write(&manifest_path, original.as_ref()).unwrap();
+        vec![PlannedManifest {
+            path: manifest_path,
+            original_bytes: original,
+            updated_bytes: br#"{"name":"demo","version":"1.0.1"}"#.to_vec(),
+        }]
+    }
+
+    fn release_error_message(error: LpmError) -> String {
+        match error {
+            LpmError::Release(message) => message,
+            other => panic!("expected a release error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_release_rollback_refused_by_an_outside_edit_reports_both_failures_and_the_kept_journal() {
+        let (_tmp, workspace) = workspace_with_app_dep("^1.2.3");
+        let manifests = major_release_manifests(&workspace);
+        let journal = workspace.root.join(".lpm/release-apply/journal.json");
+
+        let error = write_planned_manifests_with(&workspace.root, &manifests, |target, bytes| {
+            write_manifest_target_durable(target, bytes)?;
+            std::fs::write(&target.display, br#"{"name":"edited"}"#)?;
+            Err(std::io::Error::other("injected manifest write failure"))
+        })
+        .unwrap_err();
+
+        let message = release_error_message(error);
+        assert!(
+            message.starts_with("IO error: injected manifest write failure; rollback incomplete: "),
+            "{message}"
+        );
+        assert!(
+            message.contains("changed outside the interrupted release transaction"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&format!(
+                "the release journal was preserved at {}; {RECOVERY_STEP}",
+                journal.display()
+            )),
+            "{message}"
+        );
+        assert!(journal.is_file());
+    }
+
+    #[test]
+    fn a_release_rollback_that_cannot_restore_its_journal_reports_a_half_written_workspace() {
+        let (_tmp, workspace) = workspace_with_app_dep("^1.2.3");
+        let manifests = major_release_manifests(&workspace);
+        let journal = workspace.root.join(".lpm/release-apply/journal.json");
+        let mut written = None;
+
+        let error = write_planned_manifests_with(&workspace.root, &manifests, |target, bytes| {
+            write_manifest_target_durable(target, bytes)?;
+            written = Some((target.display.clone(), bytes.to_vec()));
+            std::fs::remove_file(&journal)?;
+            FAIL_NEXT_STATE_WRITE.with(|fail| fail.set(Some(RELEASE_JOURNAL_FILE)));
+            Err(std::io::Error::other("injected manifest write failure"))
+        })
+        .unwrap_err();
+
+        assert_eq!(
+            release_error_message(error),
+            format!(
+                "IO error: injected manifest write failure; rollback journal could not be restored: IO error: injected journal.json write failure; the release journal at {} could not be restored, so the workspace may be half-written",
+                journal.display()
+            )
+        );
+        let (path, bytes) = written.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn a_commit_marker_failure_keeps_its_cause_when_the_durability_check_also_fails() {
+        let tmp = TempDir::new().unwrap();
+        let manifests = single_manifest_release(&tmp);
+        let root = canonical_workspace_root(tmp.path()).unwrap();
+        let state = open_release_state_directory(&root, true).unwrap().unwrap();
+        write_private_state_file_atomic(&state, RELEASE_COMMIT_FILE, b"not json").unwrap();
+        FAIL_NEXT_STATE_WRITE.with(|fail| fail.set(Some(RELEASE_COMMIT_FILE)));
+
+        let error = write_planned_manifests(tmp.path(), &manifests, test_operation()).unwrap_err();
+
+        let message = release_error_message(error);
+        assert!(
+            message.starts_with(
+                "release manifests were written but the durable commit marker failed: IO error: injected commit.json write failure; checking the marker also failed: cannot validate release commit marker at "
+            ),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("; the transaction journal was preserved for recovery"),
+            "{message}"
+        );
+        assert_eq!(
+            std::fs::read(&manifests[0].path).unwrap(),
+            manifests[0].updated_bytes
+        );
+        assert!(release_journal_exists_in(&state).unwrap());
+    }
+
+    #[test]
+    fn a_committed_release_whose_receipt_cannot_be_restored_reports_the_kept_journal() {
+        let tmp = TempDir::new().unwrap();
+        let manifests = single_manifest_release(&tmp);
+        let operation = test_operation();
+        let root = seed_release_journal(tmp.path(), &manifests);
+        let journal = existing_release_journal_path(&root).unwrap().unwrap();
+        persist_release_commit(&root, &std::fs::read(&journal).unwrap()).unwrap();
+        FAIL_NEXT_JOURNAL_REMOVE.with(|fail| fail.set(true));
+        FAIL_NEXT_STATE_WRITE.with(|fail| fail.set(Some(RELEASE_COMMIT_FILE)));
+
+        let error = recover_pending_operation_transaction(
+            &root,
+            &planned_manifest_paths(&manifests),
+            &operation,
+        )
+        .expect_err("the receipt restore failure is reported");
+
+        assert_eq!(
+            release_error_message(error),
+            format!(
+                "IO error: injected release journal cleanup failure; release completion receipt could not be restored: IO error: injected commit.json write failure; the release journal was preserved at {}; {RECOVERY_STEP}",
+                journal.display()
+            )
+        );
+        assert!(matches!(
+            recover_pending_operation_transaction(
+                &root,
+                &planned_manifest_paths(&manifests),
+                &operation,
+            )
+            .unwrap(),
+            ReleaseOperationRecoveryOutcome::Completed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_completion_marker_that_cannot_be_restored_reports_the_completed_release() {
+        let tmp = TempDir::new().unwrap();
+        let manifests = single_manifest_release(&tmp);
+        let operation = test_operation();
+        let root = seed_release_journal(tmp.path(), &manifests);
+        let journal = existing_release_journal_path(&root).unwrap().unwrap();
+        persist_release_commit(&root, &std::fs::read(&journal).unwrap()).unwrap();
+        std::fs::remove_file(&journal).unwrap();
+        FAIL_NEXT_CLEANUP_SYNC.with(|fail| fail.set(true));
+        FAIL_NEXT_STATE_WRITE.with(|fail| fail.set(Some(RELEASE_COMMIT_FILE)));
+
+        let error = recover_pending_operation_transaction(
+            &root,
+            &planned_manifest_paths(&manifests),
+            &operation,
+        )
+        .expect_err("the marker restore failure is reported");
+
+        assert_eq!(
+            release_error_message(error),
+            "release completion marker cleanup failed: injected release state-directory sync failure; the marker could not be restored: IO error: injected commit.json write failure; the earlier release completed, so check the package versions before running it again"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_version_rollback_refused_by_a_replaced_project_reports_both_failures_and_the_kept_journal()
+    {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let project = root.join("app");
+        write_manifest(&project, r#"{"name":"app","version":"1.0.0"}"#);
+        let open = |path: &Path| {
+            cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority()).unwrap()
+        };
+        let lock_directory =
+            lpm_common::ProjectLockDirectory::open_or_create(&open(&root), &root).unwrap();
+        let scope = VersionTransactionScope::new(
+            &root,
+            open(&root),
+            &lock_directory,
+            &project,
+            open(&project),
+        )
+        .unwrap();
+        let planned = scope
+            .plan(&VersionBump::Patch)
+            .unwrap()
+            .planned_manifests()
+            .unwrap();
+
+        let error = scope
+            .write(
+                &planned,
+                test_operation(),
+                None,
+                || -> Result<(), LpmError> {
+                    std::fs::rename(&project, root.join("displaced")).unwrap();
+                    write_manifest(&project, r#"{"name":"app","version":"1.0.0"}"#);
+                    Err(LpmError::Release("injected after-write failure".into()))
+                },
+            )
+            .unwrap_err();
+
+        let journal = root.join(".lpm/release-apply/journal.json");
+        let message = release_error_message(error);
+        assert!(
+            message.starts_with(
+                "injected after-write failure; rollback refused: version directory changed during the transaction: "
+            ),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&format!(
+                "the release journal was preserved at {}; {RECOVERY_STEP}",
+                journal.display()
+            )),
+            "{message}"
+        );
+        assert!(journal.is_file());
+    }
+
+    #[test]
+    fn an_oversized_change_file_is_a_release_limit_and_an_unreadable_one_is_io() {
+        let tmp = TempDir::new().unwrap();
+        let root_path = tmp.path().canonicalize().unwrap();
+        let changes_path = root_path.join(CHANGES_DIR);
+        std::fs::create_dir(&changes_path).unwrap();
+        let open = |path: &Path| {
+            cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority()).unwrap()
+        };
+        let (root, changes) = (open(&root_path), open(&changes_path));
+        let load =
+            || load_release_changes(&root_path, &root).expect_err("the change file must not load");
+
+        std::fs::File::create(changes_path.join("big"))
+            .unwrap()
+            .set_len(lpm_common::CONFIG_FILE_SIZE_CAP_BYTES + 1)
+            .unwrap();
+        let error = load();
+        assert!(
+            matches!(&error, LpmError::Release(message)
+                if message.starts_with("release changes exceed a file or aggregate byte limit: ")),
+            "{error:?}"
+        );
+        let error = read_change_file(&changes, OsStr::new("big"), "lpm-changes/big").unwrap_err();
+        assert!(
+            matches!(&error, LpmError::Release(message)
+                if message.starts_with("cannot read lpm-changes/big: ")),
+            "{error:?}"
+        );
+
+        std::fs::remove_file(changes_path.join("big")).unwrap();
+        std::fs::write(changes_path.join("binary"), [0xff, 0xfe]).unwrap();
+        let error = load();
+        assert!(
+            matches!(&error, LpmError::Io(error)
+                if error.kind() == std::io::ErrorKind::InvalidData
+                    && error.to_string().starts_with("cannot read release changes: ")),
+            "{error:?}"
+        );
+        let error =
+            read_change_file(&changes, OsStr::new("binary"), "lpm-changes/binary").unwrap_err();
+        assert!(
+            matches!(&error, LpmError::Io(error)
+                if error.kind() == std::io::ErrorKind::InvalidData
+                    && error.to_string().starts_with("cannot read lpm-changes/binary: ")),
+            "{error:?}"
+        );
+    }
+
     #[test]
     fn stale_commit_marker_does_not_commit_a_later_identical_partial_transaction() {
         let (tmp, workspace) = workspace_with_app_dep("^1.2.3");
@@ -1757,8 +2035,12 @@ mod tests {
             "{error}"
         );
         assert!(
-            !error.to_string().contains("rollback incomplete"),
-            "{error}"
+            matches!(
+                &error,
+                LpmError::Release(message)
+                    if message == "lpm-changes/b changed during the release; run the release again"
+            ),
+            "a completed rollback must report only the edit: {error:?}"
         );
         assert_eq!(
             std::fs::read(workspace.path().join("package.json")).unwrap(),

@@ -279,18 +279,33 @@ pub enum SourceKind {
 /// Read one bounded, immutable foreign-lockfile snapshot.
 pub fn read_lockfile_snapshot(path: &Path) -> Result<String, LpmError> {
     lpm_common::read_text_file_capped(path, FOREIGN_LOCKFILE_SIZE_CAP_BYTES).map_err(|error| {
-        LpmError::Script(format!(
-            "failed to read foreign lockfile {}: {error}",
-            path.display()
-        ))
+        bounded_read_error(
+            format_args!("failed to read foreign lockfile {}", path.display()),
+            error,
+        )
     })
+}
+
+/// Convert a bounded read failure into an error that keeps `context`. A file
+/// over its size limit is a migration limit, not an I/O failure; every other
+/// failure is I/O and keeps the operating system's error kind.
+pub fn bounded_read_error(
+    context: impl fmt::Display,
+    error: lpm_common::BoundedReadError,
+) -> LpmError {
+    let message = format!("{context}: {error}");
+    if matches!(error, lpm_common::BoundedReadError::TooLarge { .. }) {
+        LpmError::Migrate(message)
+    } else {
+        LpmError::Io(std::io::Error::new(error.kind(), message))
+    }
 }
 
 /// Reject a foreign lockfile before a parser or converter consumes it.
 pub fn ensure_lockfile_size(path: &Path) -> Result<(), LpmError> {
     let metadata = std::fs::metadata(path).map_err(LpmError::Io)?;
     if metadata.len() > FOREIGN_LOCKFILE_SIZE_CAP_BYTES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "foreign lockfile {} is {} bytes, exceeding the {} byte limit",
             path.display(),
             metadata.len(),
@@ -302,7 +317,7 @@ pub fn ensure_lockfile_size(path: &Path) -> Result<(), LpmError> {
 
 pub(crate) fn enforce_package_limit(package_count: usize) -> Result<(), LpmError> {
     if package_count > MAX_PACKAGES {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Migrate(format!(
             "lockfile contains {package_count} packages (max: {MAX_PACKAGES}). This may indicate a corrupt lockfile."
         )));
     }
@@ -404,7 +419,7 @@ pub fn migrate_with_workspace_members(
     project_dir: &Path,
     known_workspace_members: Option<usize>,
 ) -> Result<MigrateResult, LpmError> {
-    let selected = detect::detect_lockfile(project_dir)?.ok_or_else(|| LpmError::Script(
+    let selected = detect::detect_lockfile(project_dir)?.ok_or_else(|| LpmError::NotFound(
         "no lockfile found. Expected package-lock.json, yarn.lock, pnpm-lock.yaml, bun.lockb, or bun.lock".into(),
     ))?;
     let mut yarn_berry = false;
@@ -555,6 +570,33 @@ fn detect_workspace_members(project_dir: &Path) -> Result<usize, LpmError> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn an_oversized_snapshot_is_a_migration_limit_and_other_read_failures_are_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = dir.path().join("package-lock.json");
+        fs::write(&oversized, vec![b' '; 8]).unwrap();
+        let too_large = lpm_common::read_text_file_capped(&oversized, 4).unwrap_err();
+        assert!(matches!(
+            bounded_read_error("failed to read foreign lockfile", too_large),
+            LpmError::Migrate(message) if message.starts_with("failed to read foreign lockfile: ")
+        ));
+
+        let missing = dir.path().join("yarn.lock");
+        let not_found = lpm_common::read_text_file_capped(&missing, 4).unwrap_err();
+        match bounded_read_error("failed to read foreign lockfile", not_found) {
+            LpmError::Io(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                assert!(
+                    error
+                        .to_string()
+                        .starts_with("failed to read foreign lockfile: "),
+                    "{error}"
+                );
+            }
+            other => panic!("a missing snapshot must be an I/O error: {other:?}"),
+        }
+    }
 
     #[test]
     fn dependency_sets_are_read_from_a_package_json_with_a_byte_order_mark() {
