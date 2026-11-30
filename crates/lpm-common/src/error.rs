@@ -1156,7 +1156,91 @@ impl UsageKind {
 pub const TUNNEL_ACCESS_CODES: [&str; 3] =
     ["plan_required", "billing_inactive", "account_not_found"];
 
+/// Rebuilds a message-carrying [`LpmError`] with `note` appended to its
+/// message, or hands it back unchanged when its variant isn't listed.
+macro_rules! append_note {
+    ($error:expr, $note:expr, [$($variant:ident),* $(,)?]) => {
+        match $error {
+            $(LpmError::$variant(message) => {
+                (LpmError::$variant(format!("{message}; {}", $note)), None)
+            })*
+            LpmError::Io(error) => (
+                LpmError::Io(std::io::Error::new(error.kind(), format!("{error}; {}", $note))),
+                None,
+            ),
+            other => (other, Some($note.to_string())),
+        }
+    };
+}
+
 impl LpmError {
+    /// Appends `note`, such as a cleanup that failed after this error or the
+    /// step it interrupted, to the error's message, keeping its code: the
+    /// error a command reports, and so its JSON `error_code`, stays the one
+    /// that happened first. An error whose message can't carry the note (a
+    /// child's exit status, a cancelled prompt, a declined confirmation, a
+    /// structured or classified error) comes back unchanged with the note,
+    /// for the caller to report some other way.
+    #[must_use]
+    pub fn with_note(self, note: impl fmt::Display) -> (Self, Option<String>) {
+        append_note!(
+            self,
+            note,
+            [
+                InvalidPackageName,
+                InvalidIntegrity,
+                InvalidVersion,
+                InvalidVersionRange,
+                Registry,
+                PublicationUnavailable,
+                PeerDependency,
+                Network,
+                CredentialStorage,
+                CredentialStorageLocked,
+                Forbidden,
+                NotFound,
+                Script,
+                Cert,
+                LpmHome,
+                Sandbox,
+                Tunnel,
+                Proxy,
+                Store,
+                ProjectFile,
+                ProjectLayout,
+                Task,
+                Plugin,
+                Engine,
+                Workspace,
+                Global,
+                Patch,
+                Dev,
+                Release,
+                Migrate,
+                Deploy,
+                Runtime,
+                Audit,
+                Exec,
+                Lockfile,
+                PackageJson,
+                Config,
+                Hosts,
+                Ports,
+                Query,
+                Ambiguous,
+                ReviewRequired,
+                Internal,
+                SelfUpdatePaused,
+                SelfUpdateRateLimited,
+                ProvenanceVerification,
+                ProvenanceUnavailable,
+                SelfUpdate,
+                SecurityFloor,
+                SecurityApprovalStore,
+            ]
+        )
+    }
+
     /// Whether the thing asked for doesn't exist: a registry's 404, however
     /// it was described, or a [`LpmError::NotFound`] raised locally, such as
     /// a missing script or file. Test it only on the result of a call whose
@@ -2178,5 +2262,48 @@ mod tests {
 
         assert!(help.contains("package.json scripts"));
         assert!(!help.contains("lpm run"));
+    }
+
+    #[test]
+    fn a_note_joins_the_message_and_the_first_errors_code_stays() {
+        let (error, unreported) = LpmError::Dev("endpoint publish failed".into())
+            .with_note("restoring routes also failed");
+        assert_eq!(error.error_code(), "dev");
+        assert_eq!(
+            error.to_string(),
+            "lpm dev error: endpoint publish failed; restoring routes also failed"
+        );
+        assert!(unreported.is_none());
+
+        let (io, unreported) = LpmError::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "disk full",
+        ))
+        .with_note("the journal was preserved");
+        let LpmError::Io(inner) = &io else {
+            panic!("an I/O error stays an I/O error: {io:?}");
+        };
+        assert_eq!(inner.kind(), std::io::ErrorKind::StorageFull);
+        assert!(
+            io.to_string()
+                .ends_with("disk full; the journal was preserved")
+        );
+        assert!(unreported.is_none());
+    }
+
+    #[test]
+    fn a_status_or_a_declined_prompt_hands_its_note_back_unchanged() {
+        for error in [
+            LpmError::ExitCode(130),
+            LpmError::ConfirmationDeclined("Unpublish cancelled".into()),
+        ] {
+            let code = error.error_code();
+            let (error, unreported) = error.with_note("stopping the tunnel also failed");
+            assert_eq!(error.error_code(), code);
+            assert_eq!(
+                unreported.as_deref(),
+                Some("stopping the tunnel also failed")
+            );
+        }
     }
 }
