@@ -4790,6 +4790,27 @@ fn malformed_local_env_json_in_lpm_home_emits_single_json_error() {
 }
 
 #[test]
+fn env_override_without_a_subcommand_shows_its_subcommands() {
+    let project = TempProject::empty(r#"{"name":"env-override-help","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["env", "override"])
+        .output()
+        .expect("run lpm env override without a subcommand");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for subcommand in ["set", "unset", "remove", "list", "clear"] {
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.trim_start().starts_with(&format!("{subcommand} "))),
+            "{subcommand} missing from:\n{stderr}"
+        );
+    }
+}
+
+#[test]
 fn a_mistyped_env_subcommand_argument_never_repeats_url_credentials() {
     let project = TempProject::empty(r#"{"name":"env-redaction","version":"1.0.0"}"#);
 

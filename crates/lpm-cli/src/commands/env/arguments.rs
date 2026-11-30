@@ -528,6 +528,13 @@ pub(super) fn parse(args: &[&str], json_output: bool) -> Result<Option<LocalActi
                 let _ = error.print();
                 return LpmError::ExitCode(0);
             }
+            // The help a missing subcommand shows holds nothing typed.
+            if !json_output
+                && error.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            {
+                let _ = error.print();
+                return LpmError::ExitCode(2);
+            }
             let action = if args[0] == "cp" { "copy" } else { args[0] };
             let hint = format!("Run `lpm env {action} --help` for usage.");
             // Both renderers redact URL credentials, which clap's own
