@@ -1071,6 +1071,41 @@ async fn install_rejects_oversized_project_npmrc_before_registry_access() {
 }
 
 #[tokio::test]
+async fn an_unreadable_project_npmrc_fails_install_as_a_config_error() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+        "name": "non-utf8-npmrc",
+        "version": "1.0.0",
+        "dependencies": {"npmrc-fixture": "1.0.0"}
+    }"#,
+    );
+    std::fs::write(project.path().join(".npmrc"), b"registry=\xff\xfe\n").unwrap();
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run install with a non-UTF-8 project .npmrc");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "stdout must be one JSON envelope ({error}):\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+    assert_eq!(envelope["error_code"], "config", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(".npmrc"),
+        "{envelope}"
+    );
+}
+
+#[tokio::test]
 async fn install_rejects_oversized_package_manifest_before_registry_access() {
     let mock = MockRegistry::start().await;
     let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);

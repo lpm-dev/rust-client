@@ -75,8 +75,7 @@ pub fn prepare_routed_read_context(
     top_level_specs: &[String],
     json_output: bool,
 ) -> Result<RoutedReadContext, LpmError> {
-    let route_table = RouteTable::from_env_and_filesystem(project_dir)
-        .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
 
     configure_read_context(client, route_table, top_level_specs, json_output)
 }
@@ -90,8 +89,7 @@ pub fn prepare_direct_read_context(
     let route_table = RouteTable::new(
         lpm_registry::RouteMode::Direct,
         lpm_registry::NpmrcConfig::load_from_filesystem(project_dir),
-    )
-    .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    )?;
     configure_read_context(client, route_table, &[query.to_string()], json_output)
 }
 
@@ -114,8 +112,7 @@ pub fn prepare_locked_read_context(
     project_dir: &Path,
     origins: &[lpm_registry::npmrc::OriginKey],
 ) -> Result<RoutedReadContext, LpmError> {
-    let route_table = RouteTable::from_env_and_filesystem(project_dir)
-        .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
     configure_read_context_for_origins(client, route_table, origins, false)
 }
 
@@ -155,8 +152,7 @@ pub fn prepare_registry_read_context(
     config_dir: &Path,
     reads: RegistryReads,
 ) -> Result<RoutedReadContext, LpmError> {
-    let route_table = RouteTable::from_env_and_filesystem(config_dir)
-        .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    let route_table = RouteTable::from_env_and_filesystem(config_dir)?;
     configure_registry_read_context(client, route_table, reads)
 }
 
