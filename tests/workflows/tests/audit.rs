@@ -3193,6 +3193,61 @@ fn audit_fix_in_a_project_another_package_manager_installed_is_an_audit_error() 
     assert_eq!(project.read_file("package.json"), manifest);
 }
 
+#[test]
+fn audit_of_an_unsupported_pnpm_lockfile_is_an_audit_error_naming_the_lockfile() {
+    let project = TempProject::empty(r#"{"name":"pnpm-host","version":"1.0.0"}"#);
+    project.write_file("pnpm-lock.yaml", "lockfileVersion: '4.0'\n");
+
+    let output = lpm(&project)
+        .args(["--json", "audit"])
+        .output()
+        .expect("failed to run lpm --json audit");
+
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "audit must print one JSON document: {error}\nstdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(json["error_code"], "audit", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("pnpm lockfile version 4")),
+        "the parser's reason must survive: {json}"
+    );
+}
+
+#[test]
+fn audit_and_audit_fix_report_an_unreadable_lpm_lock_as_a_lockfile_error() {
+    for args in [["--json", "audit"].as_slice(), &["--json", "audit", "fix"]] {
+        let project = TempProject::empty(r#"{"name":"broken-lock","version":"1.0.0"}"#);
+        project.write_file("lpm.lock", "this is = not [ a lockfile\n");
+
+        let output = lpm(&project)
+            .args(args)
+            .output()
+            .unwrap_or_else(|error| panic!("failed to run lpm {args:?}: {error}"));
+
+        assert_eq!(output.status.code(), Some(1), "lpm {args:?}");
+        let json: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                panic!(
+                    "lpm {args:?} must print one JSON document: {error}\nstdout: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                )
+            });
+        assert_eq!(json["error_code"], "lockfile", "lpm {args:?}: {json}");
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("lpm.lock view")),
+            "lpm {args:?} must say which view failed: {json}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn audit_missing_package_sources_report_incomplete_coverage() {
     let project = TempProject::empty(

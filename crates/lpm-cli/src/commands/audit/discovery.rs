@@ -1482,7 +1482,7 @@ fn discover_from_npm_lockfile(
 ) -> Result<DiscoveryResult, LpmError> {
     let parsed = {
         let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
-        lpm_migrate::npm::parse_snapshot(&snapshot)?
+        lpm_migrate::npm::parse_snapshot(&snapshot).map_err(foreign_lockfile_error)?
     };
     let packages = migrated_npm_to_discovered(project_root, parsed.packages)?;
 
@@ -1506,7 +1506,7 @@ fn discover_from_pnpm_lockfile(
 ) -> Result<DiscoveryResult, LpmError> {
     let migrated = {
         let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
-        lpm_migrate::pnpm::parse_str(&snapshot)?
+        lpm_migrate::pnpm::parse_str(&snapshot).map_err(foreign_lockfile_error)?
     };
     let installed_paths = installed_pnpm_package_paths(project_root, &migrated)?;
     let packages = migrated_to_discovered_pnpm(project_root, migrated, installed_paths)?;
@@ -1535,7 +1535,7 @@ fn discover_from_yarn_lockfile(
 
     let migrated = {
         let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
-        lpm_migrate::yarn::parse_str(&snapshot)?
+        lpm_migrate::yarn::parse_str(&snapshot).map_err(foreign_lockfile_error)?
     };
 
     let packages: Vec<DiscoveredPackage> = if is_yarn_pnp {
@@ -1589,9 +1589,9 @@ fn discover_from_bun_lockfile(
         .is_some_and(|extension| extension == "lock")
     {
         let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
-        lpm_migrate::bun::parse_json_str(&snapshot)?
+        lpm_migrate::bun::parse_json_str(&snapshot).map_err(foreign_lockfile_error)?
     } else {
-        lpm_migrate::bun::parse_selected(lockfile_path)?
+        lpm_migrate::bun::parse_selected(lockfile_path).map_err(foreign_lockfile_error)?
     };
     let packages = migrated_to_discovered(project_root, migrated)?;
 
@@ -1910,7 +1910,17 @@ fn read_package_from_node_modules(
 fn read_foreign_lockfile_snapshot(path: &Path) -> Result<String, LpmError> {
     #[cfg(test)]
     FOREIGN_LOCKFILE_SNAPSHOT_READS.set(FOREIGN_LOCKFILE_SNAPSHOT_READS.get() + 1);
-    lpm_migrate::read_lockfile_snapshot(path)
+    lpm_migrate::read_lockfile_snapshot(path).map_err(foreign_lockfile_error)
+}
+
+/// A foreign lockfile failure as `lpm audit` reports it: lpm-migrate's own
+/// failure to read or parse the lockfile is an audit failure with the same
+/// message, while I/O and internal failures keep their codes.
+fn foreign_lockfile_error(error: LpmError) -> LpmError {
+    match error {
+        LpmError::Migrate(message) => LpmError::Audit(message),
+        error => error,
+    }
 }
 
 fn migrated_to_discovered(
@@ -2062,7 +2072,8 @@ fn migrated_to_discovered_pnpm(
         if let Some(path) = installed.paths_by_lockfile_key.get(key) {
             return Ok(SelectedPackagePath::Probe(path.clone()));
         }
-        let directory = lpm_migrate::pnpm::virtual_store_directory_name(key)?;
+        let directory =
+            lpm_migrate::pnpm::virtual_store_directory_name(key).map_err(foreign_lockfile_error)?;
         Ok(SelectedPackagePath::Missing(format!(
             "node_modules/.pnpm/{directory}/node_modules/{}",
             package.name
@@ -2195,7 +2206,8 @@ fn installed_pnpm_package_paths(
         let Some(key) = package.lockfile_key.as_deref() else {
             continue;
         };
-        let store_directory = lpm_migrate::pnpm::virtual_store_directory_name(key)?;
+        let store_directory =
+            lpm_migrate::pnpm::virtual_store_directory_name(key).map_err(foreign_lockfile_error)?;
         let instance = match virtual_store.open_dir_nofollow(&store_directory) {
             Ok(directory) => directory,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -2301,6 +2313,32 @@ mod tests {
             instance_id: Some(instance(id)),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn foreign_lockfile_parser_failures_are_audit_errors_and_io_keeps_its_code() {
+        let parser = foreign_lockfile_error(LpmError::Migrate(
+            "unsupported pnpm lockfile version 4.0; supported major versions are 5, 6, and 9"
+                .into(),
+        ));
+        assert!(
+            matches!(
+                &parser,
+                LpmError::Audit(message) if message.starts_with("unsupported pnpm lockfile version 4.0")
+            ),
+            "{parser:?}"
+        );
+
+        let io = foreign_lockfile_error(LpmError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "failed to read foreign lockfile pnpm-lock.yaml",
+        )));
+        assert!(
+            matches!(&io, LpmError::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied),
+            "{io:?}"
+        );
+        let internal = foreign_lockfile_error(LpmError::Internal("join failed".into()));
+        assert_eq!(internal.error_code(), "internal");
     }
 
     #[test]
