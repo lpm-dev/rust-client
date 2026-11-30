@@ -702,7 +702,7 @@ fn next_steps_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Valu
     }
 }
 
-fn render_slim_clap_error(error: &clap::Error, help_hint: Option<&str>) {
+pub(crate) fn render_slim_clap_error(error: &clap::Error, help_hint: Option<&str>) {
     for line in slim_clap_error_lines(error, help_hint) {
         match line {
             SlimErrorLine::Failed(message) => install_ui::failed_line(message),

@@ -4784,3 +4784,33 @@ fn malformed_local_env_json_in_lpm_home_emits_single_json_error() {
         String::from_utf8_lossy(&help.stderr)
     );
 }
+
+#[test]
+fn a_mistyped_env_subcommand_argument_never_repeats_url_credentials() {
+    let project = TempProject::empty(r#"{"name":"env-redaction","version":"1.0.0"}"#);
+    let typo = "--https://lpm-test-user:lpm-test-secret@example.invalid/";
+
+    for json in [false, true] {
+        let mut command = lpm(&project);
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args(["env", "list", typo])
+            .output()
+            .expect("run lpm env list with a mistyped registry URL");
+
+        assert_eq!(output.status.code(), Some(2), "json={json}");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for secret in ["lpm-test-user", "lpm-test-secret"] {
+            assert!(
+                !combined.contains(secret),
+                "json={json}: the parser error must not repeat {secret}:\n{combined}"
+            );
+        }
+    }
+}
