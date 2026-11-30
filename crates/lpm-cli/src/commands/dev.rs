@@ -1440,7 +1440,9 @@ pub async fn run(
         .map(lpm_runtime::detect::DetectedRuntimeVersion::source_label);
     let dev_entrypoint_compatibility_bins = dev_entrypoint_compatibility_bins(project_dir);
 
-    let (env_result, https_result, runtime_hint) = tokio::join!(
+    // The first failure, such as a cancelled certificate prompt, drops the
+    // other two, so a runtime download doesn't run on after the user stopped.
+    let (env_status, https_setup, runtime_hint) = tokio::try_join!(
         async {
             let dir = env_dir.clone();
             tokio::task::spawn_blocking(move || auto_copy_env_example(&dir))
@@ -1502,11 +1504,11 @@ pub async fn run(
                 Ok::<_, LpmError>(None)
             }
         },
-        async { super::run::ensure_detected_runtimes(detected_runtimes).await },
-    );
+        async { Ok::<_, LpmError>(super::run::ensure_detected_runtimes(detected_runtimes).await) },
+    )?;
 
-    startup.env_status = env_result?;
-    let https_setup: Option<DevCertSetup> = https_result?;
+    startup.env_status = env_status;
+    let https_setup: Option<DevCertSetup> = https_setup;
     let script_path =
         lpm_runner::bin_path::build_path_with_bins_pre_resolved(project_dir, &runtime_hint)?;
     let effective_node = crate::engine_check::path_node_versions()
