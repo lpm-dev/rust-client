@@ -88,14 +88,14 @@ impl LpmSkillsPreference {
 fn resolve_from_config(config: &GlobalConfig) -> Result<bool, LpmError> {
     if let Some(value) = skills_table(config)?.and_then(|table| table.get(LPM_DEV_PACKAGES_KEY)) {
         return parse_bool(value).ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "invalid `{LPM_DEV_PACKAGES_SETTING}` in ~/.lpm/config.toml; must be true or false"
             ))
         });
     }
     if let Some(value) = config.get_value(AUTO_INSTALL_LPM_SKILLS_KEY) {
         return parse_bool(value).ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "invalid `{AUTO_INSTALL_LPM_SKILLS_KEY}` in ~/.lpm/config.toml; must be true or false"
             ))
         });
@@ -114,7 +114,7 @@ pub(crate) fn other_package_skills_enabled(config: &GlobalConfig) -> Result<bool
     match table.get(OTHER_PACKAGES_KEY) {
         None => Ok(true),
         Some(value) => parse_bool(value).ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "invalid `{SKILLS_TABLE}.{OTHER_PACKAGES_KEY}` in ~/.lpm/config.toml; must be true or false"
             ))
         }),
@@ -129,7 +129,7 @@ pub(crate) fn security_provider(config: &GlobalConfig) -> Result<SecurityProvide
             .as_str()
             .and_then(SecurityProvider::parse)
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Config(format!(
                     "invalid `{SECURITY_PROVIDER_SETTING}` in ~/.lpm/config.toml; must be \"none\" or \"socket\""
                 ))
             }),
@@ -202,7 +202,7 @@ fn skills_table_mut(
         .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
         .as_table_mut()
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "`{SKILLS_TABLE}` in ~/.lpm/config.toml is not a table; fix it before changing skill settings"
             ))
         })
@@ -212,7 +212,7 @@ fn skills_table(config: &GlobalConfig) -> Result<Option<&toml::value::Table>, Lp
     match config.get_value(SKILLS_TABLE) {
         None => Ok(None),
         Some(value) => value.as_table().map(Some).ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "invalid `{SKILLS_TABLE}` in ~/.lpm/config.toml; must be a table"
             ))
         }),

@@ -9,7 +9,7 @@ pub(crate) fn read_fetch_lpm_security_insights(config: &GlobalConfig) -> Result<
         return Ok(true);
     };
     config.get_bool(FETCH_LPM_SECURITY_INSIGHTS_KEY).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "invalid `{FETCH_LPM_SECURITY_INSIGHTS_KEY}` in ~/.lpm/config.toml; must be true or false"
         ))
     })

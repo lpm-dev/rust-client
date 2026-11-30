@@ -13,7 +13,7 @@ pub(in crate::commands::config) async fn run_trust_policy_wizard(
         value.to_string()
     } else {
         if !std::io::stdin().is_terminal() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Config(
                 "lpm config trust-policy requires a TTY; use `--set off|no-downgrade` instead"
                     .to_string(),
             ));
@@ -48,7 +48,7 @@ pub(in crate::commands::config) fn validate_trust_policy_value(
     if TRUST_POLICY_VALUES.contains(&value) {
         Ok(())
     } else {
-        Err(LpmError::Registry(format!(
+        Err(LpmError::Config(format!(
             "invalid trust-policy '{value}'; must be one of: {}",
             TRUST_POLICY_VALUES.join(" | ")
         )))

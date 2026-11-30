@@ -20,7 +20,7 @@ impl GlobalConfig {
                 config.validate_security_controls()?;
                 Ok(config)
             }
-            _ => Err(LpmError::Registry(
+            _ => Err(LpmError::Config(
                 "config.toml must be a TOML table at the top level".to_string(),
             )),
         }
@@ -57,7 +57,7 @@ impl GlobalConfig {
         let table = match read_config(&config_path)? {
             toml::Value::Table(table) => table,
             _ => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Config(format!(
                     "{} must contain a TOML table",
                     config_path.display()
                 )));
@@ -195,7 +195,7 @@ impl GlobalConfig {
             return Ok(None);
         };
         let Some(raw) = value.as_str() else {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "invalid `{INTEGRITY_KEY}`; must be one of: {}",
                 INTEGRITY_VALUES.join(" | ")
             )));
@@ -273,7 +273,7 @@ fn invalid_security_control(key: &str, expected: &str) -> LpmError {
         |_| std::path::PathBuf::from("config.toml"),
         |root| root.root().join("config.toml"),
     );
-    LpmError::Registry(format!("{}: `{key}` must be {expected}", path.display()))
+    LpmError::Config(format!("{}: `{key}` must be {expected}", path.display()))
 }
 
 pub(crate) fn parse_user_bool(value: &str) -> Option<bool> {

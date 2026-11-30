@@ -94,7 +94,7 @@ impl ReleaseAgePolicy {
         match raw {
             "direct" | "default" => Ok(Self::Direct),
             "strict" => Ok(Self::Strict),
-            _ => Err(LpmError::Registry(format!(
+            _ => Err(LpmError::Config(format!(
                 "{source} must be one of: direct | strict"
             ))),
         }
@@ -166,13 +166,13 @@ enum ReleaseAgePolicySource<'a> {
 /// clap surfaces them directly to the user.
 pub fn parse_duration(input: &str) -> Result<u64, LpmError> {
     if input.is_empty() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "release-age duration must not be empty (expected `<N>m`, `<N>h`, `<N>d`, or `<N>` seconds)"
                 .into(),
         ));
     }
     if input.trim() != input {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "release-age duration `{input}` must not contain surrounding whitespace"
         )));
     }
@@ -196,7 +196,7 @@ pub fn parse_duration(input: &str) -> Result<u64, LpmError> {
         .last()
         .is_some_and(|c| c.is_ascii_alphabetic())
     {
-        Err(LpmError::Registry(format!(
+        Err(LpmError::Config(format!(
             "release-age duration `{input}` has an unsupported unit (expected `m`, `h`, `d`, or plain seconds)"
         )))
     } else {
@@ -206,31 +206,31 @@ pub fn parse_duration(input: &str) -> Result<u64, LpmError> {
 
 fn parse_scalar(scalar: &str, original: &str) -> Result<u64, LpmError> {
     if scalar.is_empty() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "release-age duration `{original}` has no numeric value (expected `<N>m`, `<N>h`, `<N>d`, or `<N>` seconds)"
         )));
     }
     if scalar.starts_with('-') {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "release-age duration `{original}` must be non-negative"
         )));
     }
     // `u64::from_str` silently accepts a leading `+` (e.g. `"+5".parse::<u64>()`
     // returns `Ok(5)`). Reject it explicitly so `+5h` doesn't quietly mean `5h`.
     if scalar.starts_with('+') {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "release-age duration `{original}` is not a valid non-negative integer (expected `<N>h`, `<N>d`, or `<N>` seconds)"
         )));
     }
     scalar.parse::<u64>().map_err(|_| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "release-age duration `{original}` is not a valid non-negative integer (expected `<N>h`, `<N>d`, or `<N>` seconds)"
         ))
     })
 }
 
 fn overflow_err(input: &str, unit: &str) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Config(format!(
         "release-age duration `{input}` overflows when converting {unit} to seconds"
     ))
 }
@@ -799,14 +799,14 @@ fn read_global_release_age_config_from_file(
         Err(lpm_common::BoundedReadError::NotFound { .. }) => {
             return Ok(GlobalReleaseAgeConfig::default());
         }
-        Err(error) => return Err(LpmError::Registry(error.to_string())),
+        Err(error) => return Err(LpmError::Config(error.to_string())),
     };
     let parsed: toml::Value = toml::from_str(&raw)
-        .map_err(|e| LpmError::Registry(format!("failed to parse {}: {e}", path.display())))?;
+        .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
     let table = match parsed {
         toml::Value::Table(t) => t,
         _ => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "{} must be a TOML table at the top level",
                 path.display()
             )));
@@ -841,19 +841,19 @@ fn parse_global_release_age_config_from_table(
 fn parse_global_min_age_value(path: &Path, value: &toml::Value) -> Result<u64, LpmError> {
     match value {
         toml::Value::Integer(i) => u64::try_from(*i).map_err(|_| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "{}: `{GLOBAL_KEY}` must be a non-negative integer (seconds), got {i}",
                 path.display()
             ))
         }),
         toml::Value::String(s) => parse_strict_u64_string(s).ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "{}: `{GLOBAL_KEY}` must be a non-negative integer (seconds) or a string \
                  parseable as one (e.g. \"86400\"), got \"{s}\"",
                 path.display()
             ))
         }),
-        other => Err(LpmError::Registry(format!(
+        other => Err(LpmError::Config(format!(
             "{}: `{GLOBAL_KEY}` must be a non-negative integer (seconds), got {other}",
             path.display()
         ))),
@@ -865,7 +865,7 @@ fn parse_global_release_age_exclude_value(
     value: &toml::Value,
 ) -> Result<Vec<String>, LpmError> {
     let Some(entries) = value.as_array() else {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{}: `{GLOBAL_EXCLUDE_KEY}` must be an array of exact package names",
             path.display()
         )));
@@ -874,7 +874,7 @@ fn parse_global_release_age_exclude_value(
         .iter()
         .map(|entry| {
             entry.as_str().map(str::to_string).ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Config(format!(
                     "{}: `{GLOBAL_EXCLUDE_KEY}` entries must be strings",
                     path.display()
                 ))
@@ -889,13 +889,13 @@ fn parse_global_release_age_policy_value(
     value: &toml::Value,
 ) -> Result<ReleaseAgePolicy, LpmError> {
     let Some(raw) = value.as_str() else {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{}: `{GLOBAL_POLICY_KEY}` must be a string (`direct` or `strict`)",
             path.display()
         )));
     };
     ReleaseAgePolicy::parse(GLOBAL_POLICY_KEY, raw)
-        .map_err(|err| LpmError::Registry(format!("{}: {}", path.display(), err)))
+        .map_err(|err| LpmError::Config(format!("{}: {}", path.display(), err)))
 }
 
 pub(crate) fn validate_release_age_excludes(
@@ -929,7 +929,7 @@ fn parse_release_age_exclude(
     raw: &str,
 ) -> Result<lpm_resolver::ReleaseAgeExclusion, LpmError> {
     raw.parse().map_err(|detail| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "{source} entry `{raw}` is invalid: {detail}; expected a package name, exact package version, or `@scope/*`"
         ))
     })

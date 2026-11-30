@@ -14,7 +14,7 @@ pub(in crate::commands::config) fn parse_integrity_policy_selection(
     input: &str,
 ) -> Result<lpm_store::v2::ObjectIntegrityPolicy, LpmError> {
     lpm_store::v2::ObjectIntegrityPolicy::parse(input).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "invalid integrity mode '{input}'; must be one of: {}",
             INTEGRITY_VALUES.join(" | ")
         ))
@@ -30,7 +30,7 @@ pub(in crate::commands::config) async fn run_integrity_wizard(
         parse_integrity_policy_selection(value)?
     } else {
         if !std::io::stdin().is_terminal() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Config(
                 "lpm config integrity requires a TTY; use `--set source|tree` instead".to_string(),
             ));
         }

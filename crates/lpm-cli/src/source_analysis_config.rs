@@ -13,7 +13,7 @@ pub(crate) fn read_install_time_source_analysis(config: &GlobalConfig) -> Result
         return Ok(DEFAULT_INSTALL_TIME_SOURCE_ANALYSIS);
     };
     config.get_bool(INSTALL_TIME_SOURCE_ANALYSIS_KEY).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Config(format!(
             "invalid `{INSTALL_TIME_SOURCE_ANALYSIS_KEY}` in ~/.lpm/config.toml; must be true or false"
         ))
     })

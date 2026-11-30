@@ -55,7 +55,7 @@ pub(in crate::commands::config) async fn run_sigstore_wizard(
     }
 
     if !std::io::stdin().is_terminal() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "lpm config sigstore requires a TTY; use `--set deny|warn|off`, \
              `--set scope=approved|all`, or \
              `--set availability=best-effort|strict` instead"
@@ -121,8 +121,9 @@ pub(in crate::commands::config) async fn run_sigstore_wizard(
         .interact()
         .map_err(prompt_err)?;
         if !confirmed {
-            println!("  Aborted. No config change.");
-            return Ok(());
+            return Err(LpmError::ConfirmationDeclined(
+                "Aborted. No config change.".into(),
+            ));
         }
     }
 
@@ -203,14 +204,14 @@ pub(in crate::commands::config) fn parse_sigstore_assignment(
         Some(("scope", value)) => (SigstoreSetting::Scope, value),
         Some(("availability", value)) => (SigstoreSetting::Availability, value),
         Some((key, _)) => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "invalid sigstore setting '{key}'; expected verify, scope, or availability"
             )));
         }
         None => (SigstoreSetting::Verify, raw),
     };
     if !setting.values().contains(&value) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "invalid sigstore {} mode '{value}'; must be one of: {}",
             setting.key(),
             setting.values().join(" | ")
@@ -233,7 +234,7 @@ pub(in crate::commands::config) async fn apply_sigstore_assignment(
             .get_value("sigstore")
             .is_some_and(|section| !section.is_table())
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "{}: `[sigstore]` is not a TOML table — refusing to clobber",
                 config_path.display(),
             )));
@@ -251,7 +252,7 @@ pub(in crate::commands::config) async fn apply_sigstore_assignment(
             .entry("sigstore".to_string())
             .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
         let sigstore_table = sigstore_section.as_table_mut().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "{}: `[sigstore]` is not a TOML table — refusing to clobber",
                 config_path.display(),
             ))
@@ -272,7 +273,7 @@ pub(in crate::commands::config) fn parse_sigstore_enforce_mode(
         "deny" => Ok(EnforceMode::Deny),
         "warn" => Ok(EnforceMode::Warn),
         "off" => Ok(EnforceMode::Off),
-        other => Err(LpmError::Registry(format!(
+        other => Err(LpmError::Config(format!(
             "invalid sigstore verify mode '{other}'"
         ))),
     }

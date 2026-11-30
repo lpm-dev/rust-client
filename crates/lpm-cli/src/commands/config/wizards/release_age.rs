@@ -124,7 +124,7 @@ pub(in crate::commands::config) async fn run_release_age_wizard(
         parse_release_age_selection(value)?
     } else {
         if !std::io::stdin().is_terminal() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Config(
                 "lpm config release-age requires a TTY; use `--set default|off|0|<N>h|<N>d` instead"
                     .to_string(),
             ));
@@ -177,7 +177,7 @@ pub(in crate::commands::config) async fn run_release_age_configuration_wizard(
     config_path: &std::path::Path,
 ) -> Result<(), LpmError> {
     if !std::io::stdin().is_terminal() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "release age configuration requires a TTY; use `lpm config release-age --set <duration>` and `lpm config release-age-policy --set direct|strict` instead"
                 .to_string(),
         ));
@@ -501,7 +501,7 @@ pub(in crate::commands::config) async fn run_release_age_policy_wizard(
         crate::release_age_config::ReleaseAgePolicy::parse(RELEASE_AGE_POLICY_KEY, value)?
     } else {
         if !std::io::stdin().is_terminal() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Config(
                 "lpm config release-age-policy requires a TTY; use `--set direct|strict` instead"
                     .to_string(),
             ));

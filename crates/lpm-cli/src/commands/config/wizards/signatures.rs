@@ -7,10 +7,10 @@ pub(in crate::commands::config) async fn run_signatures_wizard(
 ) -> Result<(), LpmError> {
     let enabled = if let Some(value) = set {
         parse_config_bool(value)
-            .map_err(|message| LpmError::Registry(format!("`{SIGNATURES_KEY}` {message}")))?
+            .map_err(|message| LpmError::Config(format!("`{SIGNATURES_KEY}` {message}")))?
     } else {
         if !std::io::stdin().is_terminal() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Config(
                 "lpm config signatures requires a TTY; use `--set true|false` instead".to_string(),
             ));
         }
@@ -34,7 +34,7 @@ pub(in crate::commands::config) async fn run_signatures_wizard(
                 .interact()
                 .map_err(prompt_err)?;
         parse_config_bool(new_value)
-            .map_err(|message| LpmError::Registry(format!("`{SIGNATURES_KEY}` {message}")))?
+            .map_err(|message| LpmError::Config(format!("`{SIGNATURES_KEY}` {message}")))?
     };
 
     persist_bool(config_path, SIGNATURES_KEY, enabled).await?;
