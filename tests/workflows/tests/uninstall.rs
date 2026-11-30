@@ -64,9 +64,8 @@ fn uninstall_without_package_args_fails_with_clear_message() {
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("specify at least one package")
-            || stderr.to_lowercase().contains("package"),
-        "stderr should explain that a package arg is required; got:\n{stderr}"
+        stderr.contains("required arguments were not provided") && stderr.contains("<PACKAGES>"),
+        "stderr should name the missing package argument; got:\n{stderr}"
     );
 }
 
