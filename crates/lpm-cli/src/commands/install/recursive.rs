@@ -773,12 +773,19 @@ fn rollback_workspace_project_state(
     coordinator: &workspace_project_state::WorkspaceProjectStateCoordinator,
     error: LpmError,
 ) -> LpmError {
-    let rollback_errors = coordinator.rollback();
-    if !rollback_errors.is_empty() {
-        crate::output::warn(&format!(
-            "workspace project-state rollback incomplete: {}",
-            rollback_errors.join("; ")
-        ));
+    with_project_state_rollback_errors(error, &coordinator.rollback())
+}
+
+fn with_project_state_rollback_errors(error: LpmError, rollback_errors: &[String]) -> LpmError {
+    if rollback_errors.is_empty() {
+        return error;
+    }
+    let (error, unreported) = error.with_note(format!(
+        "workspace project-state rollback incomplete: {}",
+        rollback_errors.join("; ")
+    ));
+    if let Some(note) = unreported {
+        crate::output::warn(&note);
     }
     error
 }
@@ -2045,6 +2052,32 @@ fn duration_ms(duration: std::time::Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_incomplete_project_state_rollback_joins_the_install_error_and_keeps_its_code() {
+        let error = with_project_state_rollback_errors(
+            LpmError::Lockfile("lpm.lock is out of date".into()),
+            &[
+                "failed to restore packages/a/package.json: denied".into(),
+                "failed to remove rollback directory packages/b/.lpm/x: busy".into(),
+            ],
+        );
+
+        assert_eq!(error.error_code(), "lockfile");
+        assert_eq!(
+            error.to_string(),
+            "lockfile error: lpm.lock is out of date; workspace project-state rollback \
+             incomplete: failed to restore packages/a/package.json: denied; failed to remove \
+             rollback directory packages/b/.lpm/x: busy"
+        );
+    }
+
+    #[test]
+    fn a_complete_project_state_rollback_leaves_the_install_error_unchanged() {
+        let error = with_project_state_rollback_errors(LpmError::ExitCode(130), &[]);
+
+        assert!(matches!(error, LpmError::ExitCode(130)));
+    }
 
     #[test]
     fn recursive_workspace_install_defaults_to_sequential_execution() {

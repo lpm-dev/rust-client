@@ -40,14 +40,26 @@ pub(crate) async fn update_config<R>(
         write_config(path, &config, snapshot.content.as_deref())?;
     }
     if let Err(error) = posture_transaction.commit() {
-        if config_changed && let Err(rollback_error) = snapshot.restore(path) {
-            return Err(LpmError::Config(format!(
-                "failed to commit approved security posture: {error}; config rollback also failed: {rollback_error}"
-            )));
-        }
-        return Err(error);
+        let rollback = if config_changed {
+            snapshot.restore(path)
+        } else {
+            Ok(())
+        };
+        return Err(posture_commit_failure(error, rollback));
     }
     Ok(result)
+}
+
+fn posture_commit_failure(error: LpmError, config_rollback: Result<(), LpmError>) -> LpmError {
+    let Err(rollback_error) = config_rollback else {
+        return error;
+    };
+    let (error, unreported) =
+        error.with_note(format!("config rollback also failed: {rollback_error}"));
+    if let Some(note) = unreported {
+        crate::output::warn(&note);
+    }
+    error
 }
 
 /// Runs `body` holding the transaction lock every config write takes, so
@@ -809,6 +821,39 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_failed_config_rollback_after_a_failed_posture_commit_keeps_the_commit_error_code() {
+        let error = posture_commit_failure(
+            LpmError::SecurityApprovalStore("approved posture write failed".into()),
+            Err(LpmError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "config.toml is read-only",
+            ))),
+        );
+
+        assert_eq!(error.error_code(), "security_approval_store");
+        assert!(
+            error.to_string().contains(
+                "approved posture write failed; config rollback also failed: \
+                 IO error: config.toml is read-only"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_restored_config_after_a_failed_posture_commit_reports_the_commit_error_alone() {
+        let error = posture_commit_failure(
+            LpmError::SecurityApprovalStore("approved posture write failed".into()),
+            Ok(()),
+        );
+
+        assert_eq!(
+            error.to_string(),
+            LpmError::SecurityApprovalStore("approved posture write failed".into()).to_string()
+        );
+    }
 
     #[test]
     fn config_writer_rejects_serialized_output_above_the_read_cap() {

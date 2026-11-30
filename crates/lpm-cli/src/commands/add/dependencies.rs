@@ -708,7 +708,7 @@ pub(super) async fn refresh_dependency_install(
                 ),
             )
             .await
-            .map_err(|error| nested_install_failure(error, json_output))?;
+            .map_err(nested_install_failure)?;
         }
         PackageManager::Npm | PackageManager::Pnpm | PackageManager::Yarn | PackageManager::Bun => {
             let pm_name = effective_pm.command();
@@ -774,10 +774,16 @@ pub(super) fn pm_lockfile_paths(pm: PackageManager, project_dir: &Path) -> Vec<P
 /// The error `lpm add` reports when its nested install fails: the install's
 /// own, so a firewall block, a resolution failure or a cancelled prompt keeps
 /// its code and exit status. The caller's transaction restores the project
-/// as the error propagates, which a failure, unlike a cancel, also says.
-fn nested_install_failure(error: LpmError, json_output: bool) -> LpmError {
-    if !json_output && !matches!(error, LpmError::ExitCode(_)) {
-        output::warn("package.json + lockfiles rolled back to pre-add state.");
+/// once the error propagates past it, which a failure, unlike a cancel, also
+/// says; the restore's outcome isn't known yet here.
+fn nested_install_failure(error: LpmError) -> LpmError {
+    if matches!(error, LpmError::ExitCode(_)) {
+        return error;
+    }
+    let (error, unreported) =
+        error.with_note("restoring package.json and lockfiles to their pre-add state");
+    if let Some(note) = unreported {
+        output::warn(&note);
     }
     error
 }
@@ -790,20 +796,20 @@ mod tests {
 
     #[test]
     fn a_prompt_cancelled_inside_the_nested_install_keeps_its_exit_status() {
-        let cancelled = nested_install_failure(LpmError::ExitCode(130), false);
+        let cancelled = nested_install_failure(LpmError::ExitCode(130));
 
         assert!(matches!(cancelled, LpmError::ExitCode(130)));
     }
 
     #[test]
     fn a_failed_nested_install_keeps_the_install_error_code() {
-        let failure =
-            nested_install_failure(LpmError::Lockfile("lpm.lock is out of date".into()), true);
+        let failure = nested_install_failure(LpmError::Lockfile("lpm.lock is out of date".into()));
 
         assert_eq!(failure.error_code(), "lockfile");
         assert_eq!(
             failure.to_string(),
-            "lockfile error: lpm.lock is out of date"
+            "lockfile error: lpm.lock is out of date; restoring package.json and lockfiles to \
+             their pre-add state"
         );
     }
 
