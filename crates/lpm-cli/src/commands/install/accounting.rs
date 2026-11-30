@@ -118,33 +118,53 @@ impl InstallRequestClient for RegistryClient {
     }
 }
 
+/// Reports a finished install's Pool use, so the packages it reused or
+/// downloaded are credited to their authors. A graph over the Pool
+/// accounting limit can never be reported, so it doesn't fail the install:
+/// it comes back as a warning, already printed in human output, for
+/// `--json` to list. Any other failure leaves the attribution unconfirmed.
 pub(super) async fn report_pool_install_attribution(
     client: &(dyn InstallRequestClient + Sync),
     packages: &[InstallPackage],
     accounting: ManagedInstallAccounting,
-) -> Result<(), LpmError> {
+    json_output: bool,
+) -> Result<Option<String>, LpmError> {
     let graph = build_managed_install_graph(packages);
     if graph.nodes.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    client
+    let report = client
         .request_client()?
         .report_managed_pool_install(&graph, accounting)
         .await
-        .map_err(pool_attribution_unconfirmed)
+        .map_err(pool_attribution_unconfirmed)?;
+    Ok(pool_limit_warning(report, json_output))
 }
 
 /// `error`, a failed Pool attribution report of a finished install, as the
-/// attribution it leaves unconfirmed. One the registry client found no rerun
-/// can confirm, as for a graph over the limit, keeps saying so.
+/// attribution it leaves unconfirmed.
 pub(super) fn pool_attribution_unconfirmed(error: LpmError) -> LpmError {
-    match error {
-        error @ LpmError::PoolAttributionUnconfirmed { .. } => error,
-        error => LpmError::PoolAttributionUnconfirmed {
-            reason: error.to_string(),
-            rerun_can_confirm: true,
-        },
+    LpmError::PoolAttributionUnconfirmed {
+        reason: error.to_string(),
     }
+}
+
+/// The warning for a Pool report the accounting limit kept from being
+/// sent, printed unless `--json` lists it instead.
+pub(super) fn pool_limit_warning(
+    report: lpm_registry::PoolInstallReport,
+    json_output: bool,
+) -> Option<String> {
+    let lpm_registry::PoolInstallReport::OverLimit { reason } = report else {
+        return None;
+    };
+    let warning = format!(
+        "Pool use of this install can't be reported to LPM.dev: {reason}. The packages are installed; their authors aren't credited for this install."
+    );
+    if !json_output {
+        output::warn(&warning);
+    }
+    Some(warning)
 }
 
 pub(super) async fn verify_lpm_install_access(

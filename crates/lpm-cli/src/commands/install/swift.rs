@@ -605,11 +605,13 @@ async fn finish_swift_batch(
     }
 
     if !coordinates.is_empty() {
-        options
+        let report = options
             .client
             .report_managed_pool_install(&resolved, lpm_registry::ManagedInstallAccounting)
             .await
             .map_err(super::accounting::pool_attribution_unconfirmed)?;
+        // Swift's install report has no warnings list, so this one is always printed.
+        let _ = super::accounting::pool_limit_warning(report, false);
     }
 
     let package_reports = packages

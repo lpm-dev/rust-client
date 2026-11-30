@@ -562,10 +562,7 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "bypass_unavailable_reason": blocked.bypass_unavailable_reason,
             }
         }),
-        lpm_common::LpmError::PoolAttributionUnconfirmed {
-            reason,
-            rerun_can_confirm,
-        } => serde_json::json!({
+        lpm_common::LpmError::PoolAttributionUnconfirmed { reason } => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
             "installed": true,
@@ -575,12 +572,8 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "code": "POOL_ATTRIBUTION_UNCONFIRMED",
                 "message": error.to_string(),
                 "reason": reason,
-                "retry_safe": rerun_can_confirm,
-                "suggested_action": if *rerun_can_confirm {
-                    "Run the same lpm install command again."
-                } else {
-                    lpm_common::pool_attribution_help(false)
-                },
+                "retry_safe": true,
+                "suggested_action": "Run the same lpm install command again.",
             }
         }),
         lpm_common::LpmError::SudoNotSupported => serde_json::json!({
@@ -890,27 +883,16 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::PublicationUnavailable(reason) => {
             diagnostic_lines("Publication unavailable", Some(reason), error)
         }
-        lpm_common::LpmError::PoolAttributionUnconfirmed {
-            reason,
-            rerun_can_confirm,
-        } => {
+        lpm_common::LpmError::PoolAttributionUnconfirmed { reason } => {
             let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
                 "Installed, but Pool attribution is unconfirmed",
             ))];
             push_untrusted_detail(&mut lines, "reason", reason);
-            if *rerun_can_confirm {
-                push_detail(
-                    &mut lines,
-                    "retry",
-                    install_ui::yellow("run the same lpm install command again"),
-                );
-            } else {
-                push_dimmed_multiline_detail(
-                    &mut lines,
-                    "hint",
-                    lpm_common::pool_attribution_help(false),
-                );
-            }
+            push_detail(
+                &mut lines,
+                "retry",
+                install_ui::yellow("run the same lpm install command again"),
+            );
             lines
         }
         lpm_common::LpmError::Resolution(context) => resolution_error_lines(context, error),
@@ -2908,7 +2890,6 @@ mod tests {
     fn pool_attribution_failure_json_is_truthful_about_installed_state() {
         let error = lpm_common::LpmError::PoolAttributionUnconfirmed {
             reason: "HTTP 503: temporary outage".into(),
-            rerun_can_confirm: true,
         };
 
         let envelope = json_error_value(&error);
@@ -2946,7 +2927,6 @@ mod tests {
     fn pool_attribution_failure_human_output_reports_partial_success() {
         let error = lpm_common::LpmError::PoolAttributionUnconfirmed {
             reason: "HTTP 503: temporary outage".into(),
-            rerun_can_confirm: true,
         };
 
         let lines = slim_error_lines(&error);
@@ -2959,37 +2939,6 @@ mod tests {
                 "  reason HTTP 503: temporary outage",
                 "  retry run the same lpm install command again",
             ]
-        );
-    }
-
-    #[test]
-    fn a_pool_graph_over_the_limit_is_not_reported_as_retryable() {
-        let error = lpm_common::LpmError::PoolAttributionUnconfirmed {
-            reason: "the installed dependency graph has 1001 LPM packages".into(),
-            rerun_can_confirm: false,
-        };
-
-        let envelope = json_error_value(&error);
-        assert_eq!(envelope["installed"], serde_json::json!(true));
-        assert_eq!(envelope["error"]["retry_safe"], serde_json::json!(false));
-        let action = envelope["error"]["suggested_action"].as_str().unwrap();
-        assert!(action.contains("Pool accounting limit"), "{action}");
-        assert!(!action.contains("again"), "{action}");
-
-        let plain: Vec<_> = slim_error_lines(&error)
-            .iter()
-            .map(plain_slim_line)
-            .collect();
-        assert_eq!(plain[0], "Installed, but Pool attribution is unconfirmed");
-        assert!(
-            plain
-                .iter()
-                .any(|line| line.contains("Pool accounting limit")),
-            "{plain:?}"
-        );
-        assert!(
-            !plain.iter().any(|line| line.contains("again")),
-            "{plain:?}"
         );
     }
 

@@ -659,12 +659,15 @@ pub(super) async fn run_install_freshness_phase(
                 input.dependency_engine_policy,
             );
         }
-        report_pool_install_attribution(
-            &request_client,
-            fast_path_packages,
-            input.install_accounting,
-        )
-        .await?;
+        warnings.extend(
+            report_pool_install_attribution(
+                &request_client,
+                fast_path_packages,
+                input.install_accounting,
+                input.json_output,
+            )
+            .await?,
+        );
         let elapsed = input.start.elapsed();
         let total_ms = elapsed.as_millis();
         if input.emit_install_report {

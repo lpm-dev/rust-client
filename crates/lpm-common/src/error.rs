@@ -427,18 +427,14 @@ pub enum LpmError {
     #[diagnostic(code(lpm::publication_unavailable))]
     PublicationUnavailable(String),
 
-    /// The packages are installed, but the Registry didn't confirm their
-    /// Pool attribution. `rerun_can_confirm` is false when nothing a rerun
-    /// sends differs, as for a graph over the Pool accounting limit.
     #[error("packages were installed, but Pool attribution could not be confirmed: {reason}")]
     #[diagnostic(
         code(lpm::pool_attribution_unconfirmed),
-        help("{}", pool_attribution_help(*rerun_can_confirm))
+        help(
+            "Run the same `lpm install` command again. The cached packages will be reused and the attribution report will be retried safely."
+        )
     )]
-    PoolAttributionUnconfirmed {
-        reason: String,
-        rerun_can_confirm: bool,
-    },
+    PoolAttributionUnconfirmed { reason: String },
 
     #[error("{0}")]
     #[diagnostic(
@@ -1284,16 +1280,6 @@ fn integrity_subject_suffix(subject: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
-/// What to do about a Pool attribution the Registry didn't confirm, by
-/// whether running the same install again can confirm it.
-pub fn pool_attribution_help(rerun_can_confirm: bool) -> &'static str {
-    if rerun_can_confirm {
-        "Run the same `lpm install` command again. The cached packages will be reused and the attribution report will be retried safely."
-    } else {
-        "The installed dependency graph is over the Pool accounting limit, and a rerun reports the same graph, so it can't confirm the attribution. The packages stay installed."
-    }
-}
-
 /// How to give a one-time password to a command that takes `--otp`.
 pub const OTP_REQUIRED_HELP: &str = "Pass a fresh 6-digit authenticator code with `--otp <CODE>`, or run the command in an interactive terminal.";
 
@@ -1930,10 +1916,7 @@ mod tests {
             LpmError::InvalidVersion("x".into()),
             LpmError::InvalidVersionRange("x".into()),
             LpmError::Registry("x".into()),
-            LpmError::PoolAttributionUnconfirmed {
-                reason: "x".into(),
-                rerun_can_confirm: true,
-            },
+            LpmError::PoolAttributionUnconfirmed { reason: "x".into() },
             LpmError::Resolution(Box::new(resolution_error_context())),
             LpmError::PeerDependency("x".into()),
             LpmError::Network("x".into()),
@@ -2332,11 +2315,7 @@ mod tests {
         );
         assert_eq!(LpmError::Network("x".into()).error_code(), "network");
         assert_eq!(
-            LpmError::PoolAttributionUnconfirmed {
-                reason: "x".into(),
-                rerun_can_confirm: true,
-            }
-            .error_code(),
+            LpmError::PoolAttributionUnconfirmed { reason: "x".into() }.error_code(),
             "pool_attribution_unconfirmed"
         );
         assert_eq!(
@@ -2738,28 +2717,6 @@ mod tests {
             error.to_string(),
             "@lpm.dev/acme.ui@1.0.0: lpm.dev answered 409 Conflict: Version 1.0.0 already exists.; @lpm.dev/acme.ui@1.0.0 was not published"
         );
-    }
-
-    #[test]
-    fn an_unconfirmed_pool_attribution_says_whether_a_rerun_can_confirm_it() {
-        let retryable = LpmError::PoolAttributionUnconfirmed {
-            reason: "HTTP 503".into(),
-            rerun_can_confirm: true,
-        };
-        let over_limit = LpmError::PoolAttributionUnconfirmed {
-            reason: "the installed dependency graph has 1001 LPM packages".into(),
-            rerun_can_confirm: false,
-        };
-
-        let retry_help = retryable.help().unwrap().to_string();
-        assert!(
-            retry_help.contains("Run the same `lpm install` command again"),
-            "{retry_help}"
-        );
-        let limit_help = over_limit.help().unwrap().to_string();
-        assert!(limit_help.contains("Pool accounting limit"), "{limit_help}");
-        assert!(!limit_help.contains("again"), "{limit_help}");
-        assert_eq!(over_limit.error_code(), "pool_attribution_unconfirmed");
     }
 
     #[test]

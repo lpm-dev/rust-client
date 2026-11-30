@@ -95,7 +95,6 @@ pub use error::{
     NpmFirewallBlockSource, NpmFirewallBlockedErrorContext, NpmFirewallBlockedPackage,
     NpmFirewallBypassedPackage, OTP_REQUIRED_HELP, ResolutionErrorContext, ResolutionFailureKind,
     SecurityApprovalRequiredErrorContext, TyposquatErrorContext, TyposquatErrorFinding, UsageKind,
-    pool_attribution_help,
 };
 pub use global_fs::{
     GlobalInstallDirectory, GlobalInstallsDirectory, GlobalStateDirectories, open_global_directory,

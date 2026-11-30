@@ -44,10 +44,13 @@ async fn report_managed_pool_install_posts_authenticated_graph_without_depth() {
         ManagedInstallRoot::new("@lpm.dev/carol.charlie", "3.0.0"),
     ];
 
-    client
-        .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
-        .await
-        .expect("authenticated accounting report should succeed");
+    assert_eq!(
+        client
+            .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
+            .await
+            .expect("authenticated accounting report should succeed"),
+        crate::PoolInstallReport::Recorded
+    );
 }
 
 #[tokio::test]
@@ -59,10 +62,13 @@ async fn report_managed_pool_install_is_a_noop_for_empty_roots() {
         .with_base_url(server.uri())
         .with_token("test-token");
 
-    client
-        .report_managed_pool_install(&ManagedInstallGraph::default(), ManagedInstallAccounting)
-        .await
-        .expect("empty accounting roots should not require a request");
+    assert_eq!(
+        client
+            .report_managed_pool_install(&ManagedInstallGraph::default(), ManagedInstallAccounting)
+            .await
+            .expect("empty accounting roots should not require a request"),
+        crate::PoolInstallReport::Recorded
+    );
 
     assert!(
         server
@@ -114,10 +120,13 @@ async fn report_managed_pool_install_retries_transient_failures_with_identical_p
         .with_token("test-token");
     let roots = vec![ManagedInstallRoot::new("@lpm.dev/alice.alpha", "1.0.0")];
 
-    client
-        .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
-        .await
-        .expect("transient accounting failure should be retried");
+    assert_eq!(
+        client
+            .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
+            .await
+            .expect("transient accounting failure should be retried"),
+        crate::PoolInstallReport::Recorded
+    );
 
     let requests = server.received_requests().await.expect("received requests");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -167,14 +176,20 @@ async fn repeated_identical_pool_install_reports_remain_retry_safe() {
         .with_token("test-token");
     let roots = vec![ManagedInstallRoot::new("@lpm.dev/alice.alpha", "1.0.0")];
 
-    client
-        .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
-        .await
-        .expect("first report should succeed");
-    client
-        .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
-        .await
-        .expect("repeated report should succeed");
+    assert_eq!(
+        client
+            .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
+            .await
+            .expect("first report should succeed"),
+        crate::PoolInstallReport::Recorded
+    );
+    assert_eq!(
+        client
+            .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
+            .await
+            .expect("repeated report should succeed"),
+        crate::PoolInstallReport::Recorded
+    );
 
     let requests = server.received_requests().await.expect("received requests");
     assert_eq!(requests[0].body, requests[1].body);
@@ -201,10 +216,13 @@ async fn report_managed_pool_install_sends_one_atomic_graph_without_chunking() {
         .map(|index| ManagedInstallRoot::new(format!("@lpm.dev/alice.package-{index:03}"), "1.0.0"))
         .collect::<Vec<_>>();
 
-    client
-        .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
-        .await
-        .expect("bounded accounting chunks should succeed");
+    assert_eq!(
+        client
+            .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
+            .await
+            .expect("bounded accounting chunks should succeed"),
+        crate::PoolInstallReport::Recorded
+    );
 
     let requests = server.received_requests().await.expect("received requests");
     let chunks = requests
@@ -264,12 +282,15 @@ async fn legacy_pool_reports_cross_npm_bridges_and_bound_root_batches() {
         version: "1.0.0".into(),
         dependencies: vec![],
     });
-    RegistryClient::new()
-        .with_base_url(server.uri())
-        .with_token("test-token")
-        .report_managed_pool_install(&graph, ManagedInstallAccounting)
-        .await
-        .unwrap();
+    assert_eq!(
+        RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("test-token")
+            .report_managed_pool_install(&graph, ManagedInstallAccounting)
+            .await
+            .unwrap(),
+        crate::PoolInstallReport::Recorded
+    );
     let requests = server.received_requests().await.unwrap();
     let roots: Vec<Vec<serde_json::Value>> = requests[1..]
         .iter()
@@ -330,8 +351,7 @@ async fn pool_reports_do_not_downgrade_unrelated_rejections() {
 }
 
 #[tokio::test]
-async fn a_graph_past_the_pool_accounting_limit_is_unconfirmed_before_any_request_and_no_rerun_confirms_it()
- {
+async fn a_graph_past_the_pool_accounting_limit_is_reported_as_over_the_limit_without_a_request() {
     use wiremock::MockServer;
 
     let server = MockServer::start().await;
@@ -339,21 +359,16 @@ async fn a_graph_past_the_pool_accounting_limit_is_unconfirmed_before_any_reques
         .map(|index| ManagedInstallRoot::new(format!("@lpm.dev/alice.root-{index}"), "1.0.0"))
         .collect();
 
-    let error = RegistryClient::new()
+    let report = RegistryClient::new()
         .with_base_url(server.uri())
         .with_token("test-token")
         .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
         .await
-        .unwrap_err();
+        .unwrap();
 
-    let LpmError::PoolAttributionUnconfirmed {
-        reason,
-        rerun_can_confirm,
-    } = &error
-    else {
-        panic!("the limit is an unconfirmed attribution: {error:?}");
+    let crate::PoolInstallReport::OverLimit { reason } = &report else {
+        panic!("the limit is an outcome, not a recorded report: {report:?}");
     };
-    assert!(!rerun_can_confirm);
     assert_eq!(
         reason,
         &format!(

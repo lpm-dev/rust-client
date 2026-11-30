@@ -18897,7 +18897,7 @@ async fn install_retries_legacy_pool_roots_after_an_old_registry_rejects_graphs(
 }
 
 #[tokio::test]
-async fn install_over_the_pool_accounting_limit_stays_installed_and_says_a_rerun_cannot_confirm_it()
+async fn install_over_the_pool_accounting_limit_succeeds_and_warns_that_its_pool_use_isnt_reported()
 {
     let mock = MockRegistry::start().await;
     let names: Vec<String> = (0..=1000)
@@ -18923,18 +18923,18 @@ async fn install_over_the_pool_accounting_limit_stays_installed_and_says_a_rerun
         .expect("install a graph over the Pool accounting limit");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
     let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("one JSON envelope: {error}\n{stdout}"));
-    assert_eq!(envelope["error_code"], "pool_attribution_unconfirmed");
-    assert_eq!(envelope["installed"], true);
-    assert_eq!(envelope["error"]["retry_safe"], false, "{envelope}");
-    let action = envelope["error"]["suggested_action"].as_str().unwrap();
-    assert!(action.contains("Pool accounting limit"), "{action}");
+    assert_eq!(envelope["success"], true, "{envelope}");
+    let warnings = envelope["warnings"].as_array().unwrap();
     assert!(
-        envelope["error"]["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("1001 LPM packages")),
+        warnings.iter().any(|warning| {
+            warning.as_str().is_some_and(|warning| {
+                warning.contains("Pool use of this install can't be reported")
+                    && warning.contains("1001 LPM packages")
+            })
+        }),
         "{envelope}"
     );
     assert!(
@@ -18955,16 +18955,12 @@ async fn install_over_the_pool_accounting_limit_stays_installed_and_says_a_rerun
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.status.code(), Some(1), "{rendered}");
+    assert_eq!(output.status.code(), Some(0), "{rendered}");
     assert!(
-        rendered.contains("Installed, but Pool attribution is unconfirmed"),
+        rendered.contains("Pool use of this install can't be reported"),
         "{rendered}"
     );
     assert!(rendered.contains("Pool accounting limit"), "{rendered}");
-    assert!(
-        !rendered.contains("run the same lpm install command again"),
-        "{rendered}"
-    );
     let reports = mock
         .server()
         .received_requests()

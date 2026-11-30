@@ -3059,7 +3059,15 @@ async fn run_with_options_under_store_lock(
             None
         };
 
-    report_pool_install_attribution(arc_client.as_ref(), &packages, install_accounting).await?;
+    install_warnings.extend(
+        report_pool_install_attribution(
+            arc_client.as_ref(),
+            &packages,
+            install_accounting,
+            json_output,
+        )
+        .await?,
+    );
 
     if emit_install_report {
         emit_online_install_report(OnlineInstallReportInput {

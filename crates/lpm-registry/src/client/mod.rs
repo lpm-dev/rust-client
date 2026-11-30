@@ -63,7 +63,7 @@ pub use self::install_accounting::{
     InstallCheckError, MANAGED_INSTALL_ACCOUNTING_HEADER, MANAGED_INSTALL_ACCOUNTING_VERSION,
     MAX_MANAGED_POOL_INSTALL_EDGES, MAX_MANAGED_POOL_INSTALL_LPM_NODES,
     MAX_MANAGED_POOL_INSTALL_NODES, ManagedInstallAccounting, ManagedInstallGraph,
-    ManagedInstallNode, ManagedInstallRoot,
+    ManagedInstallNode, ManagedInstallRoot, PoolInstallReport,
 };
 pub use self::manifest::ManifestVersionMetadata;
 pub use self::mcp::{HostedMcpAnswer, HostedMcpRequest, MAX_HOSTED_MCP_RESPONSE_BYTES};

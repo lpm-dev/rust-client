@@ -54,21 +54,30 @@ pub struct ManagedInstallNode {
     pub dependencies: Vec<usize>,
 }
 
+/// What became of a Pool install report.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub enum PoolInstallReport {
+    /// The Registry recorded it, or the install had nothing to report.
+    Recorded,
+    /// The graph is over a Pool accounting limit the Registry enforces too,
+    /// so no report of it can be recorded; `reason` names the limit. The
+    /// install itself stands.
+    OverLimit { reason: String },
+}
+
 impl RegistryClient {
     /// Report a complete successful install atomically, without caller-supplied depths.
     pub async fn report_managed_pool_install(
         &self,
         graph: &ManagedInstallGraph,
         _accounting: ManagedInstallAccounting,
-    ) -> Result<(), LpmError> {
+    ) -> Result<PoolInstallReport, LpmError> {
         if graph.nodes.is_empty() {
-            return Ok(());
+            return Ok(PoolInstallReport::Recorded);
         }
         if let Some(reason) = pool_accounting_limit_exceeded(graph) {
-            return Err(LpmError::PoolAttributionUnconfirmed {
-                reason,
-                rerun_can_confirm: false,
-            });
+            return Ok(PoolInstallReport::OverLimit { reason });
         }
         let url = format!("{}/api/registry/pool/install-report", self.base_url);
         let body = serde_json::json!({ "graph": graph });
@@ -76,7 +85,7 @@ impl RegistryClient {
             .execute_with_recovery(AuthPosture::PackageRead, || self.post_json_raw(&url, &body))
             .await;
         match result {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(PoolInstallReport::Recorded),
             Err(LpmError::RegistryHttp(ref answer))
                 if answer.status == 400
                     && answer.message == "Request body must contain only a roots array" => {}
@@ -91,7 +100,7 @@ impl RegistryClient {
             .await?;
         }
         tracing::warn!("Registry uses legacy Pool accounting; dependency credit may be incomplete");
-        Ok(())
+        Ok(PoolInstallReport::Recorded)
     }
 }
 
