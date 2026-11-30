@@ -126,12 +126,12 @@ impl PreparedDevSession {
         let owner_identity = match (owner_pid, owner_identity) {
             (Some(owner_pid), Some(expected)) => {
                 let current = ports::process_identity_for_pid(owner_pid).ok_or_else(|| {
-                    LpmError::Script(
+                    LpmError::Dev(
                         "verified dev endpoint owner exited before session publication".to_string(),
                     )
                 })?;
                 if current != expected {
-                    return Err(LpmError::Script(
+                    return Err(LpmError::Dev(
                         "verified dev endpoint owner changed before session publication"
                             .to_string(),
                     ));
@@ -140,7 +140,7 @@ impl PreparedDevSession {
             }
             (Some(_), None) | (None, None) => None,
             (None, Some(_)) => {
-                return Err(LpmError::Script(
+                return Err(LpmError::Internal(
                     "dev endpoint identity is missing its owner PID".to_string(),
                 ));
             }
@@ -155,8 +155,7 @@ impl PreparedDevSession {
             "{lpm_pid}-{}.json",
             session_key(&record.project_dir, record.service.as_deref())
         ));
-        let bytes = serde_json::to_vec(&persisted)
-            .map_err(|error| LpmError::Script(format!("serialize dev endpoint: {error}")))?;
+        let bytes = serde_json::to_vec(&persisted)?;
         let staged_path = directory.join(format!(
             ".{}-{:032x}.next",
             path.file_name()
@@ -196,8 +195,11 @@ impl PreparedDevSession {
             if let Err(rollback_error) =
                 restore_session_record(&self.path, self.previous_record_bytes.as_deref())
             {
-                return Err(LpmError::Script(format!(
-                    "publish dev session: {error}; restoring the previous session also failed: {rollback_error}"
+                return Err(LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "publish dev session: {error}; restoring the previous session also failed: {rollback_error}"
+                    ),
                 )));
             }
             return Err(LpmError::Io(error));
@@ -268,17 +270,15 @@ impl Drop for DevSessionLease {
 
 fn read_existing_record(path: &Path) -> Result<Option<Vec<u8>>, LpmError> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            lpm_common::read_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-                .map(Some)
-                .map_err(|error| LpmError::Script(format!("read previous dev session: {error}")))
-        }
-        Ok(_) => Err(LpmError::Script(format!(
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Ok(Some(
+            lpm_common::read_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)?,
+        )),
+        Ok(_) => Err(LpmError::Dev(format!(
             "dev session path {} is not a regular file",
             path.display()
         ))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(LpmError::Script(format!(
+        Err(error) => Err(LpmError::Dev(format!(
             "inspect previous dev session {}: {error}",
             path.display()
         ))),

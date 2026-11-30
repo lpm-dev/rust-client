@@ -535,6 +535,72 @@ fn dev_aborts_non_interactive_non_localhost_host_without_hosts_file_consent() {
 
 #[cfg(unix)]
 #[test]
+fn dev_json_reports_the_hosts_error_code_when_the_hosts_file_cannot_be_updated() {
+    let project = TempProject::empty(r#"{"name":"local-domain-hosts-code","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "services": {
+                "web": {
+                    "command": "node server.js",
+                    "host": "web.test"
+                }
+            }
+        }"#,
+    );
+    let unwritable_hosts = project.path().join("hosts-is-a-directory");
+    std::fs::create_dir(&unwritable_hosts).unwrap();
+    trust_test_ca(&project);
+
+    let mut proxy = lpm_spawnable(&project)
+        .args(["proxy", "start", "--tls-port", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn lpm proxy start");
+    wait_for_proxy_running(&project, &mut proxy);
+
+    let output = lpm(&project)
+        .args(["--json", "dev", "--no-install", "--no-open", "--yes"])
+        .env("LPM_CERT_TEST_TRUST_STORE_DIR", trust_store_dir(&project))
+        .env("LPM_HOSTS_FILE", &unwritable_hosts)
+        .output()
+        .expect("run lpm dev");
+    let routes_after = proxy_status(&project)["routes"].clone();
+    stop_proxy(&project, &mut proxy);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let envelope_start = stdout.rfind("\n{\n").map_or(0, |index| index + 1);
+    let envelope: serde_json::Value = serde_json::from_str(&stdout[envelope_start..])
+        .unwrap_or_else(|error| {
+            panic!("stdout must end with a JSON error envelope ({error}):\n{stdout}")
+        });
+    assert_eq!(envelope["error_code"], "hosts", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("local hosts file update failed"),
+        "{envelope}"
+    );
+    assert!(
+        routes_after
+            .as_array()
+            .expect("routes should be an array")
+            .is_empty(),
+        "a failed hosts file update must not leave a proxy route: {routes_after}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn concurrent_dev_projects_share_one_https_proxy_daemon() {
     let project_a = TempProject::empty(r#"{"name":"local-domain-a","version":"1.0.0"}"#);
     let project_b = TempProject::empty(r#"{"name":"local-domain-b","version":"1.0.0"}"#);

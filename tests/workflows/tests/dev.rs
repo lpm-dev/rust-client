@@ -874,6 +874,77 @@ server.listen(port, '127.0.0.1', () => {
     );
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn dev_json_reports_the_dev_error_code_when_the_https_frontend_port_is_taken() {
+    let (occupied, internal) = adjacent_fixture_ports();
+    let frontend_port = occupied
+        .local_addr()
+        .expect("read occupied HTTPS frontend port")
+        .port();
+    let project = TempProject::empty(
+        r#"{"name":"dev-frontend-code","version":"1.0.0","scripts":{"dev":"node server.js"}}"#,
+    );
+    project.write_file(
+        "server.js",
+        r#"
+const http = require('http');
+const port = Number(process.env.PORT);
+const server = http.createServer((_request, response) => response.end('ok'));
+server.listen(port, '127.0.0.1', () => {
+  console.log(`Local: http://localhost:${port}/`);
+  setTimeout(() => server.close(), 8000);
+});
+"#,
+    );
+
+    drop(internal);
+    let output = lpm(&project)
+        .env(
+            "LPM_CERT_TEST_TRUST_STORE_DIR",
+            project.home().join(".lpm").join("test-trust-store"),
+        )
+        .env(
+            "LPM_CERT_AUDIT_DIR",
+            project.home().join(".lpm").join("audit"),
+        )
+        .args([
+            "--json",
+            "dev",
+            "--no-install",
+            "--no-open",
+            "--no-dashboard",
+            "--https",
+            "--yes",
+            "--port",
+            &frontend_port.to_string(),
+        ])
+        .output()
+        .expect("run lpm dev with an occupied HTTPS frontend port");
+    drop(occupied);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let envelope_start = stdout.rfind("\n{\n").map_or(0, |index| index + 1);
+    let envelope: serde_json::Value = serde_json::from_str(&stdout[envelope_start..])
+        .unwrap_or_else(|error| {
+            panic!("stdout must end with a JSON error envelope ({error}):\n{stdout}")
+        });
+    assert_eq!(envelope["error_code"], "dev", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("bind LPM HTTPS frontend"),
+        "{envelope}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn dev_sigterm_stops_single_service_child_and_listener() {
