@@ -560,7 +560,16 @@ async fn run_swift_login(
         );
         let cleanup = token_file.close();
         match (result, cleanup) {
-            (Err(error), _) => Err(error),
+            (Err(error), Err(cleanup)) => {
+                let (error, unreported) = error.with_note(format!(
+                    "removing the temporary SwiftPM token file also failed: {cleanup}"
+                ));
+                if let Some(note) = unreported {
+                    crate::output::warn(&note);
+                }
+                Err(error)
+            }
+            (Err(error), Ok(())) => Err(error),
             (Ok(_), Err(error)) => Err(LpmError::CredentialStorage(format!(
                 "failed to remove the temporary SwiftPM token file: {error}"
             ))),

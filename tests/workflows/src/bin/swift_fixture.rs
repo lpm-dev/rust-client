@@ -212,11 +212,23 @@ fn main() {
                     .map_or_else(|| "argv".to_string(), |mode| format!("{mode:o}"));
                 std::fs::write(path, mode).expect("write Swift login token file mode");
             }
+            #[cfg(unix)]
+            if std::env::var_os("LPM_TEST_SWIFT_LOGIN_LOCKS_TOKEN_DIRECTORY").is_some() {
+                use std::os::unix::fs::PermissionsExt;
+
+                let directory = token_file
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .expect("Swift login must receive a token file");
+                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o555))
+                    .expect("make the token file's directory read-only");
+            }
             let exit_code = std::env::var("LPM_TEST_SWIFT_LOGIN_EXIT_CODE")
                 .ok()
                 .and_then(|value| value.parse::<i32>().ok())
                 .unwrap_or(0);
             if exit_code == 0
+                && std::env::var_os("LPM_TEST_SWIFT_LOGIN_SKIPS_AUTHENTICATION").is_none()
                 && let Some(config_path) = remaining
                     .windows(2)
                     .find(|pair| pair[0] == "--config-path")

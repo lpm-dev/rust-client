@@ -706,6 +706,93 @@ async fn swift_registry_reports_a_rejected_swiftpm_login_as_a_swift_error() {
     );
 }
 
+/// Makes a directory writable again when dropped, so the test project can
+/// be removed after something made it read-only.
+#[cfg(unix)]
+struct WritableAgain<'a>(&'a std::path::Path);
+
+#[cfg(unix)]
+impl Drop for WritableAgain<'_> {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Whether this user can remove a file from a read-only directory, as root
+/// can, which keeps a test from making the removal fail.
+#[cfg(unix)]
+fn removes_files_from_read_only_directories(directory: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let probe = directory.join("probe");
+    std::fs::write(&probe, "").unwrap();
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let removed = std::fs::remove_file(&probe).is_ok();
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_file(&probe);
+    removed
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn swift_registry_reports_a_token_file_it_could_not_remove_after_a_failed_login() {
+    let mock = MockRegistry::start().await;
+    let registry_url = mock.url().replacen("http://", "https://", 1);
+    let project = TempProject::empty(r#"{"name":"swift-auth","version":"1.0.0"}"#);
+    let temporary = project.path().join("swift-tmp");
+    std::fs::create_dir_all(&temporary).unwrap();
+    if removes_files_from_read_only_directories(&temporary) {
+        return;
+    }
+    let login_args_path = project.path().join("swift-login-args.json");
+    let mut command = lpm(&project);
+    configure_fake_swift(&mut command, &project, &[], 0);
+    configure_fake_swift_login_capture(&mut command, &login_args_path);
+    command
+        .env("TMPDIR", &temporary)
+        .env("LPM_TEST_SWIFT_LOGIN_LOCKS_TOKEN_DIRECTORY", "1")
+        .env("LPM_TEST_SWIFT_LOGIN_SKIPS_AUTHENTICATION", "1");
+
+    let output = {
+        let _writable_again = WritableAgain(&temporary);
+        command
+            .args([
+                "--json",
+                "--registry",
+                &registry_url,
+                "--token",
+                "swift-token",
+                "swift-registry",
+            ])
+            .output()
+            .expect("run swift-registry with a token file it can't remove")
+    };
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        combined_output(&output)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "swift", "{envelope}");
+    let error = envelope["error"].as_str().unwrap_or_default();
+    let login_args: Vec<String> =
+        serde_json::from_slice(&std::fs::read(&login_args_path).unwrap()).unwrap();
+    let token_file = &login_args[2];
+    assert!(
+        error.contains("did not write its authentication configuration"),
+        "the login failure must stay the reported error: {envelope}"
+    );
+    assert!(
+        error.contains("temporary SwiftPM token file") && error.contains(token_file.as_str()),
+        "the token file left behind must be named: {envelope}"
+    );
+    assert!(std::path::Path::new(token_file).exists());
+}
+
 #[test]
 fn swift_registry_url_with_a_query_is_usage_when_typed_and_config_from_the_environment() {
     let project = TempProject::empty(r#"{"name":"swift-url","version":"1.0.0"}"#);
