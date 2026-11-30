@@ -353,7 +353,7 @@ pub fn write_build_state(project_dir: &Path, state: &BuildState) -> Result<(), L
     authenticated.authentication_tag = None;
     authenticated.authentication_tag = Some(sign_build_state(&authenticated)?);
     let json = serde_json::to_string_pretty(&authenticated)
-        .map_err(|e| LpmError::Registry(format!("failed to serialize build state: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("failed to serialize build state: {e}")))?;
     lpm_common::write_file_atomic(&target, format!("{json}\n")).map_err(|e| {
         LpmError::Io(std::io::Error::new(
             e.kind(),
@@ -379,7 +379,7 @@ fn build_state_payload(state: &BuildState) -> Result<Vec<u8>, LpmError> {
 fn sign_build_state(state: &BuildState) -> Result<String, LpmError> {
     let secret = get_or_create_build_state_secret()?;
     let mut mac = BuildStateHmac::new_from_slice(&secret)
-        .map_err(|error| LpmError::Registry(format!("build-state signer init failed: {error}")))?;
+        .map_err(|error| LpmError::Internal(format!("build-state signer init failed: {error}")))?;
     mac.update(&build_state_payload(state)?);
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
@@ -398,7 +398,7 @@ fn verify_build_state_authentication(state: &BuildState) -> Result<bool, LpmErro
         ));
     };
     let mut mac = BuildStateHmac::new_from_slice(&secret)
-        .map_err(|error| LpmError::Registry(format!("build-state signer init failed: {error}")))?;
+        .map_err(|error| LpmError::Internal(format!("build-state signer init failed: {error}")))?;
     mac.update(&build_state_payload(state)?);
     Ok(mac.verify_slice(&expected).is_ok())
 }

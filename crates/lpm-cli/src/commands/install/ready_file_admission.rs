@@ -121,7 +121,7 @@ impl ReadyFileAdmission {
 }
 
 fn admission_closed() -> LpmError {
-    LpmError::Registry("ready-file extraction admission closed unexpectedly".into())
+    LpmError::Internal("ready-file extraction admission closed unexpectedly".into())
 }
 
 struct Ticket {

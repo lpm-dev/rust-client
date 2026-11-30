@@ -332,7 +332,7 @@ fn verify_local_manifest_fingerprint(
         Ok(_) | Err(_) => return Ok(()),
     };
     let expected = package.manifest_fingerprint.as_deref().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Lockfile(format!(
             "local package {}@{} has no resolution-time manifest fingerprint",
             package.name, package.version
         ))
@@ -342,7 +342,7 @@ fn verify_local_manifest_fingerprint(
         || current.version != package.version
         || current.fingerprint != expected
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::DependencySource(format!(
             "local source for {}@{} changed during install; rerun `lpm install`",
             package.name, package.version
         )));
@@ -1362,7 +1362,7 @@ pub(super) async fn run_offline_install_phase(
         }
     }
     if !missing.is_empty() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::NotFound(format!(
             "--offline: {} package(s) not in the global store under the integrity lpm.lock pins: {}",
             missing.len(),
             missing[..missing.len().min(5)].join(", ")
@@ -1487,7 +1487,10 @@ pub(super) fn catalog_protocol_error_to_lpm(
             catalog,
             specifier,
         },
-        other => LpmError::Registry(format!("catalog resolution failed: {other}")),
+        missing @ (lpm_workspace::CatalogProtocolError::CatalogNotFound { .. }
+        | lpm_workspace::CatalogProtocolError::EntryNotFound { .. }) => {
+            LpmError::Workspace(format!("catalog resolution failed: {missing}"))
+        }
     }
 }
 
@@ -1684,7 +1687,7 @@ pub(super) fn resolve_catalog_protocol_in_override_map<'a>(
         let resolved = lpm_workspace::resolve_catalog_protocol(&mut catalog_dep, catalogs)
             .map_err(catalog_protocol_error_to_lpm)?;
         let resolved_target = catalog_dep.remove(&target_name).ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "catalog resolution failed: override target `{target_name}` was not resolved"
             ))
         })?;
@@ -1751,7 +1754,7 @@ pub(super) fn catalog_snapshot_from_install_packages(
     for resolution in catalog_resolutions {
         let resolved_version = resolved_catalog_version_from_install_packages(resolution, packages)
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "catalog snapshot: resolver did not report a concrete version for `{}`",
                     resolution.package_name
                 ))
@@ -2786,6 +2789,23 @@ pub(super) fn filter_optional_packages_for_install(
     original_len - packages.len()
 }
 
+/// A required package that can't run on this OS or CPU, reported as the
+/// resolver reports one, so a `--json` consumer sees one failure whichever
+/// install path found it.
+pub(super) fn platform_incompatible_error(name: &str, version: &str) -> LpmError {
+    LpmError::Resolution(Box::new(lpm_common::ResolutionErrorContext {
+        package: name.to_owned(),
+        requested: version.to_owned(),
+        dependency: name.to_owned(),
+        required_by: None,
+        kind: lpm_common::ResolutionFailureKind::PlatformIncompatible,
+        reason: format!("{name}@{version} is incompatible with this platform"),
+        available_versions: None,
+        newest_version: None,
+        derivation: None,
+    }))
+}
+
 pub(super) fn filter_platform_packages(
     packages: &mut Vec<InstallPackage>,
 ) -> Result<usize, LpmError> {
@@ -2808,10 +2828,7 @@ pub(super) fn filter_platform_packages_for_install(
             skipped += 1;
             continue;
         }
-        return Err(LpmError::Registry(format!(
-            "{}@{} is incompatible with this platform",
-            package.name, package.version
-        )));
+        return Err(platform_incompatible_error(&package.name, &package.version));
     }
 
     if skipped > 0 {
@@ -2915,7 +2932,7 @@ impl DeferredEngineCheck {
     /// The warnings to report, or the mismatch that fails the install.
     pub(super) async fn verdict(self) -> Result<Vec<String>, LpmError> {
         self.task.await.map_err(|error| {
-            LpmError::Registry(format!("dependency engine check failed: {error}"))
+            LpmError::Internal(format!("dependency engine check failed: {error}"))
         })?
     }
 }
@@ -2992,7 +3009,7 @@ pub(super) fn filter_or_defer_dependency_engine_packages_for_install(
                     warnings.push(warning);
                 }
                 crate::engine_check::DependencyEngineDecision::Skip(_) => {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Internal(format!(
                         "dependency engine check skipped {name}@{version} after its download started"
                     )));
                 }
@@ -4118,7 +4135,7 @@ pub(super) fn resolved_to_install_packages(
         registry_source,
     );
     assign_resolved_instance_ids(resolved, root_resolutions, &mut packages).map_err(|detail| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "failed to assign exact package-instance identities: {detail}"
         ))
     })?;
@@ -4408,7 +4425,7 @@ pub(super) fn resolved_to_install_packages_with_workspace_members(
         project_dir,
     )?;
     assign_resolved_instance_ids(resolved, root_resolutions, &mut packages).map_err(|detail| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "failed to assign exact package-instance identities after workspace source resolution: {detail}"
         ))
     })?;

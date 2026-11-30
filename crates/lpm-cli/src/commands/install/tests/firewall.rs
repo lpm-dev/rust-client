@@ -3477,7 +3477,7 @@ async fn a_block_reports_what_its_check_lifted_itself() {
     assert_eq!(
         record_names(&super::super::without_versions_the_error_lists(
             recorded(),
-            &LpmError::Registry("another member failed".into())
+            &LpmError::Workspace("another member failed".into())
         )),
         ["listed-tool", "elsewhere-tool"]
     );
@@ -3525,7 +3525,7 @@ async fn an_exit_names_a_blocked_checks_downloads_unless_that_block_is_reported(
         record_names(&super::super::exit_record(
             let_through,
             blocked_downloads,
-            &LpmError::Registry("another member failed".into())
+            &LpmError::Workspace("another member failed".into())
         )),
         ["earlier-tool", "downloaded-tool"]
     );

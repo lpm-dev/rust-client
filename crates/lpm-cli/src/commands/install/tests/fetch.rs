@@ -192,6 +192,10 @@ async fn buffered_tarball_reader_rejects_chunked_body_above_compressed_size_limi
         .expect_err("chunked tarball must stop at the compressed-size limit");
 
     assert!(error.to_string().contains("maximum compressed size"));
+    assert!(
+        matches!(&error, lpm_registry::TarballBodyError::Fatal(inner) if inner.error_code() == "archive"),
+        "{error}"
+    );
 }
 
 #[test]

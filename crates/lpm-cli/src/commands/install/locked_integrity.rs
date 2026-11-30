@@ -132,7 +132,7 @@ impl LockedIntegrities {
                 return Ok(());
             }
         }
-        Err(LpmError::Registry(format!(
+        Err(LpmError::Lockfile(format!(
             "the tarball at {} doesn't have the integrity {} that the lockfile `lpm migrate` \
              wrote recorded for it, so these aren't the bytes the project had. Nothing was \
              installed. Find out which tarball is the right one before going on: `lpm migrate \
@@ -212,7 +212,7 @@ impl LockedIntegrities {
         }
         match unique_strongest(locked) {
             Some(strongest) => Ok(Some(strongest.to_string())),
-            None if resolved_strength.is_none() => Err(LpmError::Registry(format!(
+            None if resolved_strength.is_none() => Err(LpmError::Lockfile(format!(
                 "{}@{}'s registry gives no integrity, and the lockfile `lpm migrate` wrote \
                  records {locked}, several digests of one algorithm, so LPM can't tell which \
                  one the download must match. Nothing was installed.",
@@ -307,7 +307,7 @@ fn refusal(package: &InstallPackage, resolved: &str, locked: &str) -> LpmError {
         .split_once('+')
         .map_or(package.source.as_str(), |(_, url)| url);
     let source = lpm_common::safe_url_origin(url);
-    LpmError::Registry(format!(
+    LpmError::Lockfile(format!(
         "{}@{} from {source} has integrity {resolved}, but the lockfile `lpm migrate` wrote \
          recorded {locked} for that version, so these aren't the bytes the project had. \
          Nothing was installed. Find out which package is the right one before going on: \

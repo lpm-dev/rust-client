@@ -125,7 +125,7 @@ pub(super) async fn drain_ambient_peer_installs(
             );
             if merge.became_required {
                 let draft = packages.get(&identity).ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::Internal(format!(
                         "experimental resolver lost package {}@{} during peer required promotion",
                         identity.0, identity.1
                     ))
@@ -142,7 +142,7 @@ pub(super) async fn drain_ambient_peer_installs(
                     .get(&identity)
                     .map(|draft| draft.package.clone())
                     .ok_or_else(|| {
-                        LpmError::Registry(format!(
+                        LpmError::Internal(format!(
                             "experimental resolver lost package {}@{} during peer insertion",
                             identity.0, identity.1
                         ))
@@ -227,8 +227,26 @@ async fn ambient_peer_plans(
         let Some(version) = peer_version_satisfying_all(&info, &reqs)
             .or_else(|| peer_version_satisfying_most(&info, &reqs))
         else {
-            return Err(LpmError::Registry(format!(
-                "experimental resolver: no version of {target_name} satisfies required peer ranges"
+            let mut ranges = reqs
+                .iter()
+                .map(|req| req.range.to_string())
+                .collect::<Vec<_>>();
+            ranges.sort_unstable();
+            ranges.dedup();
+            return Err(LpmError::Resolution(Box::new(
+                lpm_common::ResolutionErrorContext {
+                    package: target_name.clone(),
+                    requested: ranges.join(", "),
+                    dependency: target_name.clone(),
+                    required_by: None,
+                    kind: lpm_common::ResolutionFailureKind::PeerConflict,
+                    reason: format!(
+                        "experimental resolver: no version of {target_name} satisfies required peer ranges"
+                    ),
+                    available_versions: None,
+                    newest_version: None,
+                    derivation: None,
+                },
             )));
         };
         plans.push(AmbientPeerPlan {
@@ -256,7 +274,7 @@ pub(super) fn collect_peer_requirements(
                 Ok(range) => range,
                 Err(_) if optional => continue,
                 Err(error) => {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::InvalidVersionRange(format!(
                         "experimental resolver: invalid required peer range {peer_range:?} for {peer_name:?} declared by {}@{}: {error}",
                         draft.package.name, draft.package.version
                     )));
@@ -367,7 +385,7 @@ pub(super) fn attach_peer_edges_to_drafts(
                 Ok(range) => range,
                 Err(_) if peer.optional => continue,
                 Err(error) => {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::InvalidVersionRange(format!(
                         "experimental resolver: invalid required peer range {peer_range:?} for {peer_name:?} declared by {}@{}: {error}",
                         draft.package.name, draft.package.version
                     )));

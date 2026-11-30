@@ -291,12 +291,7 @@ impl WorkspaceResolutionCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for result in results.iter_mut() {
             if result.is_none() {
-                *result = Some(WorkspaceUnionResult::Failed(
-                    lpm_resolver::ResolveError::Cancelled(
-                        "another workspace importer failed before union resolution completed"
-                            .to_string(),
-                    ),
-                ));
+                *result = Some(WorkspaceUnionResult::AnotherImporterFailed);
             }
         }
         union.ready.notify_waiters();
@@ -365,6 +360,7 @@ enum WorkspaceUnionResult {
     Projected(Box<lpm_resolver::ResolveResult>),
     Isolated(Option<lpm_resolver::WorkspaceUnionStageTiming>),
     Failed(lpm_resolver::ResolveError),
+    AnotherImporterFailed,
 }
 
 pub(super) enum WorkspaceUnionResolution {
@@ -402,7 +398,7 @@ impl RootProviderState {
                 .root_provider_failed
                 .load(std::sync::atomic::Ordering::Acquire)
             {
-                return Err(LpmError::Registry(
+                return Err(LpmError::Workspace(
                     "workspace root resolution failed before peer providers were available"
                         .to_string(),
                 ));
@@ -768,7 +764,7 @@ pub(super) async fn resolve_workspace_union(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if requests[task.index].replace(request).is_some() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Internal(
                 "workspace importer submitted resolver input more than once".to_string(),
             ));
         }
@@ -802,7 +798,7 @@ pub(super) async fn resolve_workspace_union(
         .unwrap_or_else(std::sync::PoisonError::into_inner)[task.index]
         .take()
         .ok_or_else(|| {
-            LpmError::Registry("workspace union resolver completed without a result".to_string())
+            LpmError::Internal("workspace union resolver completed without a result".to_string())
         })?;
     match result {
         WorkspaceUnionResult::Projected(result) => Ok(WorkspaceUnionResolution::Projected(result)),
@@ -810,6 +806,9 @@ pub(super) async fn resolve_workspace_union(
         WorkspaceUnionResult::Failed(error) => {
             Err(crate::resolver_error::resolver_error_to_lpm(error))
         }
+        WorkspaceUnionResult::AnotherImporterFailed => Err(LpmError::Workspace(
+            "another workspace importer failed before union resolution completed".to_string(),
+        )),
     }
 }
 
@@ -1100,7 +1099,7 @@ pub(super) fn reconcile_ambient_peer_roots(
         targets.sort_unstable();
         targets.dedup();
         let [target] = targets.as_slice() else {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Internal(format!(
                 "ambient peer {ambient:?} does not have one exact root provider"
             )));
         };
@@ -1108,7 +1107,7 @@ pub(super) fn reconcile_ambient_peer_roots(
             .iter_mut()
             .find(|package| package.instance_id == Some(*target))
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "ambient peer {ambient:?} references a missing exact root provider"
                 ))
             })?;

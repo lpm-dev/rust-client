@@ -226,7 +226,7 @@ pub(super) fn maybe_spawn_fetch(
                 });
             }
             package.store_path_or_err(&store, &project_dir, None)?;
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::DependencySource(format!(
                 "local source package {}@{} is missing package.json",
                 package.name, package.version
             )));
@@ -253,7 +253,7 @@ pub(super) fn maybe_spawn_fetch(
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| LpmError::Registry("experimental resolver queue closed".into()))?;
+            .map_err(|_| LpmError::Internal("experimental resolver queue closed".into()))?;
         let queue_wait_ms = queue_start.elapsed().as_millis();
         let (computed_sri, timings, _, _) = fetch_and_store_streaming(
             &client,

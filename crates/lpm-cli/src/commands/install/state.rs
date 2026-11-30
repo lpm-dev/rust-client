@@ -242,9 +242,12 @@ pub(super) fn refresh_post_install_hash_after_manifest_finalize(
     let content =
         lpm_common::read_text_file_capped(&state_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
             .map_err(|e| {
-                LpmError::Registry(format!(
-                    "failed to read {} after finalizing package.json: {e}",
-                    state_path.display(),
+                LpmError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "failed to read {} after finalizing package.json: {e}",
+                        state_path.display(),
+                    ),
                 ))
             })?;
     let mut lines = content.lines();
@@ -254,14 +257,14 @@ pub(super) fn refresh_post_install_hash_after_manifest_finalize(
         .next()
         .and_then(|line| line.strip_prefix("l:"))
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "{} is missing its linker mode",
                 state_path.display(),
             ))
         })
         .and_then(|value| {
             lpm_linker::LinkerMode::parse_str(value).map_err(|e| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "{} contains an invalid linker mode: {e}",
                     state_path.display(),
                 ))
@@ -272,7 +275,7 @@ pub(super) fn refresh_post_install_hash_after_manifest_finalize(
         .and_then(|line| line.strip_prefix("i:"))
         .and_then(lpm_store::v2::ObjectIntegrityPolicy::parse)
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "{} contains an invalid object integrity policy",
                 state_path.display(),
             ))
@@ -282,7 +285,7 @@ pub(super) fn refresh_post_install_hash_after_manifest_finalize(
         Some("enabled") => lpm_store::SecurityAnalysisPolicy::Enabled,
         Some("disabled") => lpm_store::SecurityAnalysisPolicy::Disabled,
         _ => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Internal(format!(
                 "{} is missing its source-analysis policy",
                 state_path.display(),
             )));
@@ -292,7 +295,7 @@ pub(super) fn refresh_post_install_hash_after_manifest_finalize(
         .next()
         .and_then(|line| line.strip_prefix("e:"))
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "{} is missing its dependency engine state",
                 state_path.display(),
             ))
@@ -315,9 +318,12 @@ pub(super) fn refresh_post_install_hash_after_manifest_finalize(
         None,
     )
     .map_err(|e| {
-        LpmError::Registry(format!(
-            "failed to refresh {} after finalizing package.json: {e}",
-            state_path.display(),
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!(
+                "failed to refresh {} after finalizing package.json: {e}",
+                state_path.display(),
+            ),
         ))
     })
 }

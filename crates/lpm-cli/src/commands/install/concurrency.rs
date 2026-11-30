@@ -93,7 +93,7 @@ impl V2LinkHandle {
     pub(super) async fn wait(self) -> Result<V2LinkTaskResult, LpmError> {
         match self {
             Self::Task(handle) => handle.await.map_err(|error| {
-                LpmError::Registry(format!("virtual-store link task panicked: {error}"))
+                LpmError::Internal(format!("virtual-store link task panicked: {error}"))
             })?,
             Self::Workspace(handle) => {
                 let coordinated = handle.wait().await?;
@@ -137,7 +137,7 @@ pub(super) fn spawn_v2_link_task(
         let _permit = semaphore
             .acquire_owned()
             .await
-            .map_err(|_| LpmError::Registry("virtual-store link semaphore closed".into()))?;
+            .map_err(|_| LpmError::Internal("virtual-store link semaphore closed".into()))?;
         tracing::event!(name: "admission_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
         let start = Instant::now();
         let worker_span = tracing::Span::current();
@@ -155,7 +155,7 @@ pub(super) fn spawn_v2_link_task(
             result
         })
         .await
-        .map_err(|e| LpmError::Registry(format!("virtual-store link task panicked: {e}")))?
+        .map_err(|e| LpmError::Internal(format!("virtual-store link task panicked: {e}")))?
     }.instrument(span))))
 }
 
@@ -205,7 +205,7 @@ pub(super) fn spawn_cached_v2_link_tasks(
         return Ok(0);
     }
     let (Some(plan), Some(store)) = (plan, store) else {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Internal(
             "cached link tasks require a virtual store plan".into(),
         ));
     };
@@ -320,7 +320,7 @@ pub(super) async fn prevalidate_v2_reusable_objects(
         })
         .await
         .map_err(|error| {
-            LpmError::Registry(format!("virtual-store cache check task panicked: {error}"))
+            LpmError::Internal(format!("virtual-store cache check task panicked: {error}"))
         })??;
         for (sri, hit, timings) in batch_results {
             validation_timings.record(timings, hit.is_some());
@@ -346,7 +346,7 @@ pub(super) async fn prevalidate_v2_reusable_objects(
                 })
                 .await
                 .map_err(|error| {
-                    LpmError::Registry(format!("virtual-store cache check task panicked: {error}"))
+                    LpmError::Internal(format!("virtual-store cache check task panicked: {error}"))
                 })?
             }
         }))

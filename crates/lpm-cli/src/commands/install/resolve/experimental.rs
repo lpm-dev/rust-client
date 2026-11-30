@@ -80,7 +80,7 @@ pub(in crate::commands::install) fn should_run(
     if reasons.is_empty() {
         return Ok(true);
     }
-    Err(LpmError::Registry(format!(
+    Err(LpmError::Config(format!(
         "experimental installer spike is limited to benchmark installs; unsupported for this invocation: {}",
         reasons.join("; ")
     )))
@@ -378,7 +378,7 @@ pub(in crate::commands::install) async fn run(
                         );
                         if merge.became_required {
                             let draft = packages.get(&identity).ok_or_else(|| {
-                                LpmError::Registry(format!(
+                                LpmError::Internal(format!(
                                     "experimental resolver lost package {}@{} during required promotion",
                                     identity.0, identity.1
                                 ))
@@ -397,7 +397,7 @@ pub(in crate::commands::install) async fn run(
                                 .get(&identity)
                                 .map(|draft| draft.package.clone())
                                 .ok_or_else(|| {
-                                    LpmError::Registry(format!(
+                                    LpmError::Internal(format!(
                                         "experimental resolver lost package {}@{} during insertion",
                                         identity.0, identity.1
                                     ))
@@ -545,7 +545,7 @@ pub(in crate::commands::install) async fn run(
             (install_packages, ambient_peer_installs)
         }
         ExperimentalResolverGraphSource::Invalid => {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Internal(
                 "invalid experimental resolver graph".to_string(),
             ));
         }
@@ -656,7 +656,7 @@ pub(in crate::commands::install) async fn run(
     let mut v2_link_handles: Vec<V2LinkHandle> = Vec::new();
     while let Some(handle_result) = fetch_join_set.next().await {
         let outcome = handle_result
-            .map_err(|e| LpmError::Registry(format!("experimental fetch task panicked: {e}")))??;
+            .map_err(|e| LpmError::Internal(format!("experimental fetch task panicked: {e}")))??;
         if outcome.cached {
             cached += 1;
         } else {
@@ -1092,7 +1092,7 @@ async fn compute_parity_if_requested(
         ));
     }
     if !parity.matches && mode.deny() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Internal(format!(
             "experimental resolver parity mismatch against {}: candidate={} baseline={} extra={} missing={} graph-mismatches={}",
             parity.baseline,
             parity.candidate_count,

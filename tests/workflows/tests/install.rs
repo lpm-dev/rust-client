@@ -5690,6 +5690,39 @@ async fn install_offline_firewall_enforce_fails_closed_before_linking() {
 }
 
 #[tokio::test]
+async fn json_install_offline_firewall_enforce_fails_closed_as_an_install_policy_error() {
+    let project = warm_public_npm_lockfile_project_for_offline_firewall("enforce").await;
+
+    let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+        .args([
+            "--json",
+            "install",
+            "--offline",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("failed to run offline install with firewall enforce");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = assertions::parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "install_policy", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("npm firewall verdict preflight requires network access"),
+        "{json}"
+    );
+    assert!(!project.path().join("node_modules").exists());
+}
+
+#[tokio::test]
 async fn install_firewall_enforce_reports_unreadable_saved_login_as_credential_storage_json() {
     let project = warm_public_npm_lockfile_project_for_offline_firewall("enforce").await;
     let mock = MockRegistry::start().await;

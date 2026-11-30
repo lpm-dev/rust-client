@@ -323,11 +323,11 @@ impl FetchOverlapJoin {
     pub(super) async fn drain(mut self) -> Result<FetchOverlapDrain, LpmError> {
         let start = Instant::now();
         let handle = self.handle.as_mut().ok_or_else(|| {
-            LpmError::Registry("fetch overlap dispatcher was already drained".into())
+            LpmError::Internal("fetch overlap dispatcher was already drained".into())
         })?;
         let mut drain = handle
             .await
-            .map_err(|e| LpmError::Registry(format!("fetch overlap dispatcher panicked: {e}")))?;
+            .map_err(|e| LpmError::Internal(format!("fetch overlap dispatcher panicked: {e}")))?;
         drain.stats.drain_ms = start.elapsed().as_millis();
         Ok(drain)
     }
@@ -1047,7 +1047,7 @@ async fn fetch_selected_package(
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| LpmError::Registry("fetch overlap semaphore closed".into()))?;
+            .map_err(|_| LpmError::Internal("fetch overlap semaphore closed".into()))?;
         let queue_wait_ms = queue_start.elapsed().as_millis();
         let (computed_sri, timings, final_url, _) = if streaming_fetch {
             fetch_and_store_streaming(

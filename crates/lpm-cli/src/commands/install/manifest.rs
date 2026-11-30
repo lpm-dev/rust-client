@@ -379,7 +379,7 @@ pub(super) fn enforce_registry_integrity_policy(
             continue;
         }
         if strict_integrity {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::InstallPolicy(format!(
                 "--strict-integrity: registry package {}@{} has no dist.integrity or dist.shasum. \
                  Refusing to install an unverified registry tarball.",
                 package.name, package.version
@@ -444,7 +444,7 @@ pub(super) async fn enforce_registry_signature_policy(
                 ));
             }
         }
-        return Err(LpmError::Registry(registry_signature_failure_message(
+        return Err(LpmError::InstallPolicy(registry_signature_failure_message(
             &report,
         )));
     }
@@ -614,7 +614,7 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
     for entry in &staged.entries {
         if catalog_policy.can_rewrite_manifest() {
             let manifest_spec = doc[dep_key][&entry.name].as_str().ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "catalogMode: missing staged specification for `{}`",
                     entry.name
                 ))
@@ -630,7 +630,7 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
         if let Some(catalog_name) = catalog_policy.forced_catalog.as_deref() {
             let catalog_range = catalog_policy.catalog_entry(catalog_name, &entry.name)?;
             let resolved = resolved.ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "{}: resolver did not report a concrete version for `{}`",
                     forced_catalog_flag(catalog_name),
                     entry.name
@@ -659,7 +659,7 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
                 catalog_policy.optional_catalog_entry("default", &entry.name)
             {
                 let resolved = resolved.ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::Internal(format!(
                         "catalogMode: resolver did not report a concrete version for `{}`",
                         entry.name
                     ))
@@ -693,7 +693,7 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
                     lpm_workspace::CatalogMode::Manual => unreachable!("guarded above"),
                 }
             } else if matches!(catalog_policy.mode, lpm_workspace::CatalogMode::Strict) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Workspace(format!(
                     "catalogMode strict rejected {}: no default catalog entry exists for this package",
                     entry.name
                 )));
@@ -710,7 +710,7 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
             };
 
             let resolved = resolved.ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "finalize: resolver did not report a concrete version for `{}` \
                      (staged with provisional spec `{staged_spec}`). Refusing to leave the \
                      provisional spec in {}.",
@@ -749,7 +749,7 @@ pub(super) fn catalog_range_matches_resolved(
     resolved: &lpm_semver::Version,
 ) -> Result<bool, LpmError> {
     let range = lpm_semver::VersionReq::parse(catalog_range).map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::InvalidVersionRange(format!(
             "catalogMode: invalid default catalog range for `{package}` (`{catalog_range}`): {e}"
         ))
     })?;
@@ -787,7 +787,7 @@ pub(super) fn catalog_mode_mismatch_error(
     requested_spec: &str,
     catalog_range: &str,
 ) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Workspace(format!(
         "catalogMode strict rejected {package}@{requested_spec}: default catalog has catalog:{catalog_range}"
     ))
 }
@@ -798,7 +798,7 @@ pub(super) fn forced_catalog_mismatch_error(
     requested_spec: &str,
     catalog_range: &str,
 ) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Workspace(format!(
         "{} rejected {package}@{requested_spec}: catalog `{catalog_name}` has catalog:{catalog_range}",
         forced_catalog_flag(catalog_name)
     ))
@@ -817,7 +817,7 @@ pub(super) fn resolve_catalog_policy_manifest_spec(
     lpm_workspace::resolve_catalog_protocol(&mut deps, &catalog_policy.catalogs)
         .map_err(catalog_protocol_error_to_lpm)?;
     deps.remove(package).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "catalogMode: failed to resolve catalog protocol for `{package}`"
         ))
     })
@@ -846,7 +846,7 @@ fn catalog_save_targets_registry(
         return Ok(true);
     }
     if let Some(catalog) = policy.forced_catalog.as_deref() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Workspace(format!(
             "{} cannot replace a source dependency: {}@{}",
             forced_catalog_flag(catalog),
             lpm_common::sanitize_terminal_inline(package),
@@ -868,8 +868,7 @@ pub(super) async fn resolve_catalog_policy_candidate_version(
         return Ok(version);
     }
     let resolved = if lpm_common::package_name::is_lpm_package(package) {
-        let pkg_name = lpm_common::PackageName::parse(package)
-            .map_err(|e| LpmError::Registry(e.to_string()))?;
+        let pkg_name = lpm_common::PackageName::parse(package)?;
         client.get_package_metadata(&pkg_name).await?
     } else {
         let route = route_table.route_for_package(package);
@@ -939,7 +938,7 @@ async fn preflight_catalog_policy_rejection_cached(
             .and_then(|deps| deps.get(&entry.name))
             .and_then(|value| value.as_str())
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "catalogMode: staged manifest is missing `{}` under {}",
                     entry.name, dep_key
                 ))
@@ -982,7 +981,7 @@ async fn preflight_catalog_policy_rejection_cached(
 
         let Some(catalog_range) = catalog_policy.optional_catalog_entry("default", &entry.name)
         else {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Workspace(format!(
                 "catalogMode strict rejected {}: no default catalog entry exists for this package",
                 entry.name
             )));
@@ -1078,8 +1077,7 @@ async fn pin_staged_dist_tags_for_resolution_cached(
             cached.clone()
         } else {
             let resolved = if lpm_common::package_name::is_lpm_package(name) {
-                let pkg_name = lpm_common::PackageName::parse(name)
-                    .map_err(|e| LpmError::Registry(e.to_string()))?;
+                let pkg_name = lpm_common::PackageName::parse(name)?;
                 client.get_package_metadata(&pkg_name).await?
             } else {
                 let route = route_table.route_for_package(name);
@@ -1327,7 +1325,7 @@ fn validate_source_targets(
     expected: &[std::collections::HashSet<String>],
 ) -> Result<(), LpmError> {
     if preserved_source_targets(packages, manifests, save_dev, save_flags)? != expected {
-        return Err(LpmError::Registry(
+        return Err(LpmError::DependencySource(
             "dependency sources changed while preparing the install; retry the command".into(),
         ));
     }
@@ -1368,7 +1366,7 @@ async fn route_explicit_packages(
                 return Ok((index, RoutedExplicitPackage::JavaScript(spec)));
             }
             if source_count > 0 {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Swift(format!(
                     "{} is a source dependency in some selected manifests and a Swift registry package in others; install those targets separately",
                     lpm_common::sanitize_terminal_inline(&name),
                 )));
@@ -1521,7 +1519,7 @@ pub async fn run_add_packages(
                     project_root.join("Packages"),
                 ]);
             } else {
-                return Err(LpmError::Registry(
+                return Err(LpmError::ProjectFile(
                     "No Package.swift or .xcodeproj found. Initialize a Swift project first."
                         .into(),
                 ));
@@ -1955,7 +1953,7 @@ pub async fn run_install_filtered_add(
         )?;
         let swift_locations = selected_swift_install_locations(&targets.member_manifests)?;
         if !swift_packages.is_empty() && swift_locations.is_empty() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::ProjectFile(
             "the selected workspace targets do not contain a Package.swift or .xcodeproj for the requested Swift package"
                 .into(),
         ));
@@ -2065,7 +2063,7 @@ pub async fn run_install_filtered_add(
             let report = match location {
                 SwiftInstallLocation::Spm { manifest_path } => {
                     let manifest_dir = manifest_path.parent().ok_or_else(|| {
-                        LpmError::Registry(format!(
+                        LpmError::Internal(format!(
                             "selected Swift manifest has no parent directory: {}",
                             manifest_path.display()
                         ))
@@ -2460,7 +2458,7 @@ pub async fn run_install_filtered_add(
                         }
                         Err(join_error) => {
                             if first_err.is_none() && !join_error.is_cancelled() {
-                                first_err = Some(LpmError::Registry(format!(
+                                first_err = Some(LpmError::Internal(format!(
                                     "workspace member install task failed: {join_error}"
                                 )));
                                 in_flight.abort_all();
@@ -2664,7 +2662,7 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
 
     let rediscovered_workspace = if catalogs_cleaned {
         crate::workspace_discovery_cache::discover_workspace(project_dir).map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::Workspace(format!(
                 "failed to rediscover workspace after finalizing package.json: {e}"
             ))
         })?
@@ -2694,13 +2692,13 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
         let root = root_resolutions
             .get(&resolution.package_name)
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "catalog snapshot: finalized dependency `{}` has no exact root resolution",
                     resolution.package_name
                 ))
             })?;
         let resolved_version = lpm_semver::Version::parse(&root.version).map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "catalog snapshot: resolved version `{}` for `{}` did not parse as semver: {e}",
                 root.version, resolution.package_name
             ))
@@ -2716,7 +2714,7 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
         if let Some(range) = version_range
             && !catalog_range_matches_resolved(&resolution.package_name, &range, &resolved_version)?
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Workspace(format!(
                 "catalog snapshot: resolved {}@{} does not satisfy finalized catalog range {}",
                 resolution.package_name, root.version, resolution.specifier
             )));
@@ -2771,7 +2769,7 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
         .unwrap_or(true);
     let workspace =
         crate::workspace_discovery_cache::discover_workspace(project_dir).map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::Workspace(format!(
                 "failed to rediscover workspace after finalizing package.json: {e}"
             ))
         })?;
@@ -2811,13 +2809,13 @@ fn reconcile_finalized_dependency_catalog_snapshots(
             .root_resolutions
             .get(&resolution.package_name)
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "catalog snapshot: finalized dependency `{}` has no exact root resolution",
                     resolution.package_name
                 ))
             })?;
         let resolved_version = lpm_semver::Version::parse(&root.version).map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "catalog snapshot: resolved version `{}` for `{}` did not parse as semver: {e}",
                 root.version, resolution.package_name
             ))
@@ -2834,7 +2832,7 @@ fn reconcile_finalized_dependency_catalog_snapshots(
         if let Some(range) = version_range
             && !catalog_range_matches_resolved(&resolution.package_name, &range, &resolved_version)?
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Workspace(format!(
                 "catalog snapshot: resolved {}@{} does not satisfy finalized catalog range {}",
                 resolution.package_name, root.version, resolution.specifier
             )));

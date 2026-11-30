@@ -185,7 +185,7 @@ fn validate_exact_edge_merge(
                 dependency_targets.insert((package_id, local_name.as_str()), target)
                 && previous != target
             {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Internal(format!(
                     "resolved package graph has conflicting exact dependency targets for {}@{} instance {package_id}, local name {local_name:?}: {previous} and {target}",
                     package.name, package.version,
                 )));
@@ -196,7 +196,7 @@ fn validate_exact_edge_merge(
             if let Some(previous) = peer_targets.insert((package_id, local_name.as_str()), target)
                 && previous != target
             {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Internal(format!(
                     "resolved package graph has conflicting exact peer targets for {}@{} instance {package_id}, local name {local_name:?}: {previous} and {target}",
                     package.name, package.version,
                 )));
@@ -583,7 +583,7 @@ impl InstallPackage {
 
     /// typed-error variant of
     /// [`Self::store_path_source_aware`]. Returns a clear
-    /// `LpmError::Registry` when a `Source::Tarball` package
+    /// `LpmError::Internal` when a `Source::Tarball` package
     /// reaches a call site without an SRI in either the override
     /// or the recorded `integrity` field. Never fall back to a
     /// registry-keyed path for a tarball source.
@@ -621,7 +621,7 @@ impl InstallPackage {
                         self.name, self.version,
                     ),
                 };
-                LpmError::Registry(format!("install-source invariant: {kind_note}"))
+                LpmError::Internal(format!("install-source invariant: {kind_note}"))
             })
     }
 

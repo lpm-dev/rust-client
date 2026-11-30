@@ -389,7 +389,7 @@ pub(super) fn reject_remote_tarball_url_deps_with_policy_extensions(
     }
 
     if let Some((name, url)) = remote_tarball_deps.into_iter().next() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::InstallPolicy(format!(
             "policy extensions do not support remote tarball URL dependency `{name}` ({url}) because package identity requires downloading the tarball before policy evaluation"
         )));
     }
@@ -412,7 +412,8 @@ pub(super) async fn run_policy_extensions(
     if policy_packages.is_empty() {
         return Ok(stats);
     }
-    validate_policy_extension_candidate_identities(&policy_packages).map_err(LpmError::Registry)?;
+    validate_policy_extension_candidate_identities(&policy_packages)
+        .map_err(LpmError::InstallPolicy)?;
     stats.candidate_count = policy_packages.len() as u64;
     let request = serde_json::to_vec(&PolicyExtensionRequest {
         schema_version: POLICY_EXTENSION_SCHEMA_VERSION,
@@ -420,7 +421,7 @@ pub(super) async fn run_policy_extensions(
         packages: &policy_packages,
     })
     .map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "failed to encode policy extension request: {error}"
         ))
     })?;
@@ -463,7 +464,7 @@ pub(super) async fn run_policy_extensions(
                             lpm_common::sanitize_for_terminal(&config.name)
                         ));
                     }
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::InstallPolicy(format!(
                         "policy extension `{}` failed closed: {safe_error}",
                         config.name
                     )));
@@ -480,7 +481,7 @@ pub(super) async fn run_policy_extensions(
 
     stats.duration_ms = started.elapsed().as_millis();
     if blocking_decisions > 0 {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::InstallPolicy(format!(
             "{blocking_decisions} package decision(s) blocked by LPM policy extensions"
         )));
     }
@@ -511,7 +512,7 @@ pub(crate) async fn run_policy_extension_test(
         packages: &packages,
     })
     .map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "failed to encode policy extension test request: {error}"
         ))
     })?;
@@ -519,7 +520,7 @@ pub(crate) async fn run_policy_extension_test(
     let run = run_policy_extension(config, project_dir, &request, &known_packages)
         .await
         .map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::InstallPolicy(format!(
                 "policy extension `{}` test failed: {error}",
                 config.name
             ))

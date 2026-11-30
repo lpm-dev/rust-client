@@ -1,5 +1,4 @@
 use super::*;
-use crate::prompt::PromptResultExt as _;
 
 #[derive(Clone, Copy)]
 pub(super) struct SwiftInstallOptions<'a> {
@@ -37,12 +36,12 @@ async fn resolve_swift_tools_version(
     tokio::task::spawn_blocking(move || {
         let tools = swift_tools_version(false)?;
         if xcode && tools != swift_tools_version(true)? {
-            return Err(LpmError::Registry("SwiftPM and Xcode use different tools versions. Select the same Swift toolchain before installing this package.".into()));
+            return Err(LpmError::Swift("SwiftPM and Xcode use different tools versions. Select the same Swift toolchain before installing this package.".into()));
         }
         Ok(tools)
     })
     .await
-    .map_err(|error| LpmError::Registry(format!("Swift tools version check failed: {error}")))?
+    .map_err(|error| LpmError::Internal(format!("Swift tools version check failed: {error}")))?
 }
 
 async fn prepare_swift_installs<'a>(
@@ -74,14 +73,14 @@ async fn prepare_swift_installs<'a>(
                 .as_ref()
                 .and_then(|manifest| manifest.library_product())
                 .ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::Swift(format!(
                         "{}@{} does not publish a Swift library product",
                         request.name.scoped(),
                         request.version
                     ))
                 })?;
             if product.targets.is_empty() {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Swift(format!(
                     "Swift library product '{}' for {}@{} does not declare an importable module",
                     product.name,
                     request.name.scoped(),
@@ -127,7 +126,7 @@ fn swift_tools_version(xcode: bool) -> Result<lpm_registry::SwiftToolsVersion, L
     {
         return Ok(version);
     }
-    Err(LpmError::Registry("Cannot determine the SwiftPM tools version. Check that the selected Swift toolchain is installed.".into()))
+    Err(LpmError::Swift("Cannot determine the SwiftPM tools version. Check that the selected Swift toolchain is installed.".into()))
 }
 
 pub(super) async fn run_swift_install_batch(
@@ -147,7 +146,7 @@ pub(super) async fn run_swift_install_batch(
         (None, Some(xcodeproj)) => {
             run_swift_install_xcode_batch(project_dir, &xcodeproj, requests, options).await
         }
-        (None, None) => Err(LpmError::Registry(
+        (None, None) => Err(LpmError::ProjectFile(
             "No Package.swift or .xcodeproj found. Initialize a Swift project first.".into(),
         )),
     }
@@ -167,7 +166,7 @@ pub(super) async fn run_swift_install_spm_batch(
             crate::commands::swift_registry::preflight_configuration(&base_url, &dir)
         })
         .await
-        .map_err(|error| LpmError::Registry(format!("Swift preflight task failed: {error}")))??;
+        .map_err(|error| LpmError::Internal(format!("Swift preflight task failed: {error}")))??;
     }
     let prepared = prepare_swift_installs(requests, false).await?;
     let targets = {
@@ -175,7 +174,7 @@ pub(super) async fn run_swift_install_spm_batch(
         tokio::task::spawn_blocking(move || crate::swift_manifest::get_spm_targets(&dir))
             .await
             .map_err(|error| {
-                LpmError::Registry(format!("Swift target discovery failed: {error}"))
+                LpmError::Internal(format!("Swift target discovery failed: {error}"))
             })?
     }?;
     let target_name = select_spm_target(&targets, options.yes)?;
@@ -198,7 +197,7 @@ pub(super) async fn run_swift_install_spm_batch(
 
 fn select_spm_target(targets: &[String], yes: bool) -> Result<String, LpmError> {
     match targets {
-        [] => Err(LpmError::Registry(
+        [] => Err(LpmError::Swift(
             "No non-test targets found in Package.swift (binary and system targets cannot consume package products).".into(),
         )),
         [target] => Ok(target.clone()),
@@ -215,9 +214,7 @@ fn select_spm_target(targets: &[String], yes: bool) -> Result<String, LpmError> 
                     selection = selection.initial_value(target.clone());
                 }
             }
-            selection
-                .interact()
-                .map_prompt_err(|error| LpmError::Registry(format!("prompt failed: {error}")))
+            selection.interact().map_err(crate::prompt::prompt_err)
         }
     }
 }
@@ -393,12 +390,12 @@ where
     let result = tokio::task::spawn_blocking(move || {
         let _finish = finish;
         if !cancel.try_start() {
-            return Err(LpmError::Registry(format!("{label} was cancelled")));
+            return Err(LpmError::Internal(format!("{label} was cancelled")));
         }
         work(&cancel)
     })
     .await
-    .map_err(|error| LpmError::Registry(format!("{task_label} task failed: {error}")))?;
+    .map_err(|error| LpmError::Internal(format!("{task_label} task failed: {error}")))?;
     cancel_guard.armed = false;
     result
 }
@@ -423,7 +420,7 @@ async fn run_xcode_preflight_and_wrapper_blocking(
     run_cancelable_blocking("Xcode preflight", move |cancel| {
         let containers = crate::xcode_project::native::containers(&project_dir, &xcodeproj_path)?;
         if cancel.is_cancelled() {
-            return Err(LpmError::Registry("Xcode preflight was cancelled".into()));
+            return Err(LpmError::Internal("Xcode preflight was cancelled".into()));
         }
         crate::commands::swift_registry::preflight_xcode_configuration(
             &base_url,
@@ -431,7 +428,7 @@ async fn run_xcode_preflight_and_wrapper_blocking(
             &containers,
         )?;
         if cancel.is_cancelled() {
-            return Err(LpmError::Registry("Xcode preflight was cancelled".into()));
+            return Err(LpmError::Internal("Xcode preflight was cancelled".into()));
         }
         let wrapper = crate::swift_manifest::ensure_wrapper_package_with_hook(
             &project_root,
@@ -592,7 +589,7 @@ async fn finish_swift_batch(
         })
         .await
         .map_err(|error| {
-            LpmError::Registry(format!("Swift dependency graph validation failed: {error}"))
+            LpmError::Internal(format!("Swift dependency graph validation failed: {error}"))
         })??
     };
     let coordinates = resolved
@@ -834,6 +831,14 @@ mod tests {
     use super::*;
     use crate::save_spec::{SaveFlags, SavePrefix, UserSaveIntent};
     use crate::swift_manifest::SwiftRequirement;
+
+    #[test]
+    fn a_package_swift_without_a_consuming_target_is_a_swift_error() {
+        let error = select_spm_target(&[], true).unwrap_err();
+
+        assert_eq!(error.error_code(), "swift", "{error}");
+        assert!(error.to_string().contains("No non-test targets"), "{error}");
+    }
 
     #[test]
     fn explicit_swift_version_uses_an_exact_requirement() {

@@ -588,7 +588,7 @@ impl WorkspaceLockfileCoordinator {
         }
         for importer in staged.keys() {
             if !self.valid_importers.contains(importer) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Workspace(format!(
                     "workspace importer {importer:?} is no longer a member; no lockfile changes were committed"
                 )));
             }
@@ -600,7 +600,7 @@ impl WorkspaceLockfileCoordinator {
                         && existing.as_lockfile().importers.contains_key(importer)
                 });
             if !has_projection && !non_persisting_importers.contains(importer) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Internal(format!(
                     "workspace importer {importer:?} completed without producing a lockfile projection"
                 )));
             }
@@ -2007,6 +2007,7 @@ mod tests {
                 .to_string()
                 .contains("without producing a lockfile projection")
         );
+        assert_eq!(error.error_code(), "internal", "{error}");
     }
 
     #[test]

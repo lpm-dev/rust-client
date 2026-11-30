@@ -253,7 +253,7 @@ async fn acquire_fetch_extract_permits(
         Some(limiter) => {
             let permits = requested.min(limiter.permits).max(1);
             let permits = u32::try_from(permits).map_err(|_| {
-                LpmError::Registry("fetch extract permit weight exceeds u32".into())
+                LpmError::Internal("fetch extract permit weight exceeds u32".into())
             })?;
             Ok(Some(
                 limiter
@@ -262,7 +262,7 @@ async fn acquire_fetch_extract_permits(
                     .acquire_many_owned(permits)
                     .await
                     .map_err(|_| {
-                        LpmError::Registry("fetch extract limiter closed unexpectedly".into())
+                        LpmError::Internal("fetch extract limiter closed unexpectedly".into())
                     })?,
             ))
         }
@@ -306,7 +306,7 @@ async fn acquire_v2_streaming_extract_admission(
         .clone()
         .acquire_owned()
         .await
-        .map_err(|_| LpmError::Registry("fetch extract limiter closed unexpectedly".into()))?;
+        .map_err(|_| LpmError::Internal("fetch extract limiter closed unexpectedly".into()))?;
     let wait_ms = wait_start.elapsed().as_millis();
     let lease_started_at = std::time::Instant::now();
     let supplemental_requested = requested_weight.min(limiter.permits).saturating_sub(1);
@@ -314,7 +314,7 @@ async fn acquire_v2_streaming_extract_admission(
         None
     } else {
         let requested = u32::try_from(supplemental_requested)
-            .map_err(|_| LpmError::Registry("fetch extract permit weight exceeds u32".into()))?;
+            .map_err(|_| LpmError::Internal("fetch extract permit weight exceeds u32".into()))?;
         let permit = limiter
             .semaphore
             .clone()
@@ -862,7 +862,7 @@ pub(super) async fn run_online_fetch_phase(
             let Some(path) = url.strip_prefix("file:") else {
                 continue;
             };
-            validate_local_tarball_raw_path(path).map_err(LpmError::Registry)?;
+            validate_local_tarball_raw_path(path).map_err(LpmError::Lockfile)?;
             let sri = package
                 .integrity
                 .as_deref()
@@ -920,7 +920,7 @@ pub(super) async fn run_online_fetch_phase(
                             )?;
                         } else {
                             let content_hash = sri_to_sha256_hex(&sri).ok_or_else(|| {
-                                LpmError::Registry(
+                                LpmError::Lockfile(
                                     "local archive requires SHA-256 integrity".to_string(),
                                 )
                             })?;
@@ -938,7 +938,7 @@ pub(super) async fn run_online_fetch_phase(
                     })
                     .await
                     .map_err(|error| {
-                        LpmError::Registry(format!("local archive verify task panicked: {error}"))
+                        LpmError::Internal(format!("local archive verify task panicked: {error}"))
                     })?
                 }
             }))
@@ -1787,7 +1787,7 @@ pub(super) async fn run_online_fetch_phase(
                     "\"lpm\": { \"minimumReleaseAge\": 0 }".dimmed(),
                 );
             }
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::InstallPolicy(format!(
                 "{} package(s) published too recently (minimumReleaseAge={}s). Use --min-release-age-exclude <pkg>, --allow-new, or --min-release-age=<dur> to override.",
                 too_new.len(),
                 cooldown_policy.minimum_release_age_secs,
@@ -2322,7 +2322,7 @@ pub(super) async fn run_online_fetch_phase(
                         }
                         FreshProvenanceOutcome::OtherError(slot) => {
                             return Err(slot.take().unwrap_or_else(|| {
-                                LpmError::Registry(format!(
+                                LpmError::Internal(format!(
                                     "provenance fetch failed for {}@{}",
                                     p.name, p.version
                                 ))
@@ -2439,7 +2439,7 @@ pub(super) async fn run_online_fetch_phase(
                         "--ignore-provenance-drift-all".bold(),
                     );
                 }
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::InstallPolicy(format!(
                     "{} package(s) blocked by provenance drift. Review the identity change and re-approve via `lpm approve-scripts`, or opt out per-package via `--ignore-provenance-drift <pkg>` / blanket via `--ignore-provenance-drift-all`.",
                     drifted.len(),
                 )));
@@ -2634,7 +2634,7 @@ pub(super) async fn run_online_fetch_phase(
                         })
                         .await
                         .map_err(|e| {
-                            LpmError::Registry(format!(
+                            LpmError::Internal(format!(
                                 "virtual-store cache check task panicked: {e}"
                             ))
                         })??;
@@ -2741,7 +2741,7 @@ pub(super) async fn run_online_fetch_phase(
                         .clone()
                         .acquire_owned()
                         .await
-                        .map_err(|_| LpmError::Registry("download semaphore closed".into()))?;
+                        .map_err(|_| LpmError::Internal("download semaphore closed".into()))?;
                     let queue_wait_ms = queue_start.elapsed().as_millis();
 
                     overall.set_message(
@@ -2872,7 +2872,7 @@ pub(super) async fn run_online_fetch_phase(
         for handle in handles {
             let (pkg_key, package_display, sri, timings, link_h, v2_link_h, final_url) = handle
                 .await
-                .map_err(|e| LpmError::Registry(format!("download task panicked: {e}")))??;
+                .map_err(|e| LpmError::Internal(format!("download task panicked: {e}")))??;
             integrity_map.insert(pkg_key.clone(), sri);
             fetch_breakdown.record(timings);
             if let Some(package_display) = package_display.as_deref() {
@@ -3039,7 +3039,7 @@ fn verify_local_packages_match_resolution(
             Ok(_) | Err(_) => continue,
         };
         let expected = package.manifest_fingerprint.as_deref().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Lockfile(format!(
                 "local package {}@{} has no resolution-time manifest fingerprint",
                 package.name, package.version
             ))
@@ -3048,9 +3048,12 @@ fn verify_local_packages_match_resolution(
             .join(source_path)
             .canonicalize()
             .map_err(|error| {
-                LpmError::Registry(format!(
-                    "local source for {}@{} could not be resolved before materialization: {error}",
-                    package.name, package.version
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "local source for {}@{} could not be resolved before materialization: {error}",
+                        package.name, package.version
+                    ),
                 ))
             })?;
         let current = read_local_manifest_semantics(&canonical)?;
@@ -3058,7 +3061,7 @@ fn verify_local_packages_match_resolution(
             || current.version != package.version
             || current.fingerprint != expected
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::DependencySource(format!(
                 "local source for {}@{} changed before materialization; rerun `lpm install`",
                 package.name, package.version
             )));
@@ -3261,6 +3264,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("tarball extract task panicked"));
+        assert_eq!(error.error_code(), "internal", "{error}");
         assert_eq!(capacity.available_permits(), 1);
     }
 
@@ -4677,7 +4681,7 @@ pub(super) async fn speculative_download_and_store(
                 ));
             }
             Err(tokio::sync::TryAcquireError::Closed) => {
-                return Err(LpmError::Registry(
+                return Err(LpmError::Internal(
                     "speculation limiter semaphore closed".into(),
                 ));
             }
@@ -4697,7 +4701,7 @@ pub(super) async fn speculative_download_and_store(
             ));
         }
         Err(tokio::sync::TryAcquireError::Closed) => {
-            return Err(LpmError::Registry("spec semaphore closed".into()));
+            return Err(LpmError::Internal("spec semaphore closed".into()));
         }
     };
 
@@ -4892,7 +4896,7 @@ where
     })
     .await;
     tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = result.is_ok());
-    result.map_err(|error| LpmError::Registry(format!("{panic_context}: {error}")))?
+    result.map_err(|error| LpmError::Internal(format!("{panic_context}: {error}")))?
 }
 
 pub(crate) struct ResolvedRegistryTarballUrl {
@@ -4987,8 +4991,7 @@ pub(crate) async fn metadata_tarball_url_for_package(
     is_lpm: bool,
 ) -> Result<(String, lpm_registry::PackageMetadata), LpmError> {
     let metadata = if is_lpm {
-        let pkg =
-            lpm_common::PackageName::parse(name).map_err(|e| LpmError::Registry(e.to_string()))?;
+        let pkg = lpm_common::PackageName::parse(name)?;
         client.get_package_metadata(&pkg).await?
     } else {
         let route = route_table.route_for_package(name);
@@ -5040,7 +5043,7 @@ pub(crate) async fn resolve_tarball_url(
         )
         .await?;
         if url != metadata_url {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Lockfile(format!(
                 "registry lockfile tarball for {name}@{version} does not match registry metadata \
                  dist.tarball; refusing lockfile hint (refresh lpm.lock with `lpm install`)"
             )));
@@ -5196,13 +5199,8 @@ async fn store_downloaded_registry_tarball(
 
             let integrity_start = std::time::Instant::now();
             if let Some(ref integrity) = integrity {
-                if computed_sri != *integrity
-                    && let Err(error) =
-                        lpm_extractor::verify_integrity_file(downloaded.file.path(), integrity)
-                {
-                    return Err(LpmError::Registry(format!(
-                        "integrity verification failed for {name}@{version}: {error}"
-                    )));
+                if computed_sri != *integrity {
+                    lpm_extractor::verify_integrity_file(downloaded.file.path(), integrity)?;
                 }
             } else {
                 tracing::warn!("no integrity hash for {name}@{version} — skipping verification");
@@ -5567,7 +5565,7 @@ pub(super) async fn fetch_and_store_tarball_url(
     // resolver's InstallPackage construction, not a runtime input
     // bug.
     let url = p.tarball_url.as_deref().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "install-source internal error: Source::Tarball install package {:?}@{} has no tarball_url",
             p.name, p.version,
         ))
@@ -5814,7 +5812,7 @@ async fn extract_v2_registry_response(
     let final_acquired_weight = acquired_weight.saturating_add(upgraded_supplemental);
     tracing::event!(name: "await_resume", target: "lpm_install_timeline", tracing::Level::TRACE, success = joined.is_ok());
     let joined = joined.map_err(|error| {
-        fatal(LpmError::Registry(format!(
+        fatal(LpmError::Internal(format!(
             "streaming object extract task panicked: {error}"
         )))
     });
@@ -6183,7 +6181,7 @@ pub(super) async fn read_buffered_tarball_body(
     if let Some(content_length) = response.content_length()
         && content_length > max_compressed_size
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Archive(format!(
             "tarball Content-Length exceeds maximum compressed size ({content_length} bytes > {max_compressed_size} bytes limit)"
         ))
         .into());
@@ -6206,10 +6204,10 @@ pub(super) async fn read_buffered_tarball_body(
             )))
         })?;
         let new_len = body.len().checked_add(chunk.len()).ok_or_else(|| {
-            LpmError::Registry("tarball compressed size overflowed platform limits".to_string())
+            LpmError::Archive("tarball compressed size overflowed platform limits".to_string())
         })?;
         if u64::try_from(new_len).unwrap_or(u64::MAX) > max_compressed_size {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Archive(format!(
                 "tarball exceeds maximum compressed size of {max_compressed_size} bytes"
             ))
             .into());

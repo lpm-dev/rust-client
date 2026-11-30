@@ -561,7 +561,7 @@ async fn pre_resolve_strict_integrity_rejects_undeclared_sri() {
     )
     .await;
     match result {
-        Err(LpmError::Registry(msg)) => {
+        Err(LpmError::InstallPolicy(msg)) => {
             assert!(
                 msg.contains("strict-integrity"),
                 "error must mention --strict-integrity: {msg}"
@@ -575,7 +575,7 @@ async fn pre_resolve_strict_integrity_rejects_undeclared_sri() {
                 "error must point at the fix (declare an SRI): {msg}"
             );
         }
-        other => panic!("expected Registry error, got {other:?}"),
+        other => panic!("expected an install policy error, got {other:?}"),
     }
     // Dep was REMOVED from `deps` before strict-integrity fired
     // (Specifier::parse classified it). The error short-circuits
