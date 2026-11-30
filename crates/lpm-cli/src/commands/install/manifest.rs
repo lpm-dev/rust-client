@@ -2442,9 +2442,9 @@ pub async fn run_install_filtered_add(
                                     ),
                                 ),
                             );
-                            scoped.await?;
+                            scoped.await.map_err(|error| (idx, error))?;
                             let report = capture.as_ref().and_then(report_capture::take);
-                            Ok::<_, LpmError>((idx, report, direct_versions))
+                            Ok::<_, (usize, LpmError)>((idx, report, direct_versions))
                         });
                     }
 
@@ -2453,11 +2453,11 @@ pub async fn run_install_filtered_add(
                     };
                     match joined {
                         Ok(Ok(outcome)) => outcomes.push(outcome),
-                        Ok(Err(error)) => {
+                        Ok(Err((idx, error))) => {
                             if first_err.is_none() {
-                                first_err = Some(error);
                                 in_flight.abort_all();
                             }
+                            resolution.keep_failure(&mut first_err, idx, error);
                         }
                         Err(join_error) => {
                             if first_err.is_none() && !join_error.is_cancelled() {

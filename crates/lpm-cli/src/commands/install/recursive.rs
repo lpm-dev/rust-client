@@ -613,8 +613,16 @@ pub(crate) async fn run_recursive_workspace_install(
                         outcome.report = result.report;
                     }
                     Ok((index, Err(error))) => {
-                        if first_error.is_none() {
-                            first_error = Some(error);
+                        match resolution_coordinator
+                            .as_deref()
+                            .zip(resolution_task_indices[index])
+                        {
+                            Some((coordinator, task_index)) => {
+                                coordinator.keep_failure(&mut first_error, task_index, error);
+                            }
+                            None => {
+                                first_error.get_or_insert(error);
+                            }
                         }
                         outcomes[index] = None;
                         if resolution_coordinator.is_some() {
