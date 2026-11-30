@@ -596,7 +596,7 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
             "error_code": error.error_code(),
-            "kind": kind,
+            "kind": kind.as_str(),
             "error": message,
         }),
         _ => serde_json::json!({
@@ -2361,7 +2361,7 @@ mod tests {
     #[test]
     fn a_usage_error_found_after_parsing_reads_and_exits_like_a_parser_usage_error() {
         let error = lpm_common::LpmError::Usage {
-            kind: "argument_conflict",
+            kind: lpm_common::UsageKind::ArgumentConflict,
             message: "`--watch` cannot be combined with `--json`".into(),
         };
 
@@ -2402,6 +2402,32 @@ mod tests {
             rows.last().unwrap(),
             "  hint Run `lpm fmt --help` for command usage."
         );
+    }
+
+    #[test]
+    fn each_runtime_usage_kind_is_named_as_the_parser_names_it() {
+        use clap::error::ErrorKind;
+        use lpm_common::UsageKind;
+        for (kind, parser_kind) in [
+            (UsageKind::ArgumentConflict, ErrorKind::ArgumentConflict),
+            (UsageKind::InvalidValue, ErrorKind::InvalidValue),
+            (UsageKind::ValueValidation, ErrorKind::ValueValidation),
+            (
+                UsageKind::MissingRequiredArgument,
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (UsageKind::TooManyValues, ErrorKind::TooManyValues),
+            (UsageKind::TooFewValues, ErrorKind::TooFewValues),
+            (
+                UsageKind::WrongNumberOfValues,
+                ErrorKind::WrongNumberOfValues,
+            ),
+            (UsageKind::UnknownArgument, ErrorKind::UnknownArgument),
+            (UsageKind::InvalidSubcommand, ErrorKind::InvalidSubcommand),
+            (UsageKind::MissingSubcommand, ErrorKind::MissingSubcommand),
+        ] {
+            assert_eq!(kind.as_str(), clap_error_kind_code(parser_kind));
+        }
     }
 
     #[test]

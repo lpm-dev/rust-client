@@ -10,6 +10,8 @@
 //! `--global`, `--dry-run`) are exhaustively covered in
 //! [`tests/workflows/tests/approve_scripts.rs`].
 
+mod common;
+
 use assert_cmd::Command;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Serialize;
@@ -78,21 +80,26 @@ fn write_signed_build_state(project: &TempDir, home: &TempDir) {
     .expect("seed build-state signing secret");
 }
 
-/// Build a `lpm-rs` Command in an isolated HOME with a seeded
-/// build-state.json containing one blocked package — so
-/// `approve-scripts` reaches the interactive walk guard instead of
-/// short-circuiting on the missing-state-file branch.
-fn lpm_isolated() -> (Command, TempDir, TempDir) {
+/// A project with a `package.json` and a signed build state holding one
+/// blocked package, and the home whose `.lpm` signed it.
+fn seeded_project() -> (TempDir, TempDir) {
     let project = TempDir::new().expect("create temp project");
     let home = TempDir::new().expect("create temp home");
-
     std::fs::write(
         project.path().join("package.json"),
         r#"{"name":"approve-tty","version":"1.0.0"}"#,
     )
     .expect("seed package.json");
-
     write_signed_build_state(&project, &home);
+    (project, home)
+}
+
+/// Build a `lpm-rs` Command in an isolated HOME with a seeded
+/// build-state.json containing one blocked package — so
+/// `approve-scripts` reaches the interactive walk guard instead of
+/// short-circuiting on the missing-state-file branch.
+fn lpm_isolated() -> (Command, TempDir, TempDir) {
+    let (project, home) = seeded_project();
 
     let mut cmd = Command::cargo_bin("lpm-rs").expect("lpm-rs binary");
     cmd.current_dir(project.path());
@@ -196,4 +203,83 @@ fn approve_scripts_interactive_with_json_emits_failure_envelope_on_stdout() {
         help.contains("lpm approve-scripts --list") && help.contains("lpm approve-scripts <pkg>"),
         "the help must name the non-interactive ways out, got: {help:?}",
     );
+}
+
+/// The review's answers in a real terminal: a "no" or a Quit ends the
+/// command without its change and exits 1, and Esc cancels silently with
+/// the interrupt status.
+#[cfg(unix)]
+mod tty {
+    use super::seeded_project;
+    use crate::common::pty::run_in_pty;
+
+    #[test]
+    fn declining_a_named_approval_exits_one_and_leaves_package_json_unchanged() {
+        let (project, home) = seeded_project();
+        let manifest = project.path().join("package.json");
+        let before = std::fs::read_to_string(&manifest).unwrap();
+
+        let session = run_in_pty(
+            project.path(),
+            &home.path().join(".lpm"),
+            &["approve-scripts", "scripted-pkg"],
+            &[(b"Approve scripted-pkg@1.0.0?", b"n\r")],
+        );
+
+        assert_eq!(session.status.code(), Some(1), "{}", session.transcript);
+        assert!(
+            session
+                .transcript
+                .contains("scripted-pkg@1.0.0 was not approved"),
+            "{}",
+            session.transcript
+        );
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+    }
+
+    #[test]
+    fn quitting_the_review_walk_exits_one_and_writes_nothing() {
+        let (project, home) = seeded_project();
+        let manifest = project.path().join("package.json");
+        let before = std::fs::read_to_string(&manifest).unwrap();
+
+        let session = run_in_pty(
+            project.path(),
+            &home.path().join(".lpm"),
+            &["approve-scripts"],
+            &[(
+                b"What would you like to do with scripted-pkg@1.0.0?",
+                b"\x1b[B\x1b[B\x1b[B\r",
+            )],
+        );
+
+        assert_eq!(session.status.code(), Some(1), "{}", session.transcript);
+        assert!(
+            session
+                .transcript
+                .contains("Quit before approving anything"),
+            "{}",
+            session.transcript
+        );
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+    }
+
+    #[test]
+    fn escape_at_a_named_approval_cancels_with_the_interrupt_status_and_no_error() {
+        let (project, home) = seeded_project();
+
+        let session = run_in_pty(
+            project.path(),
+            &home.path().join(".lpm"),
+            &["approve-scripts", "scripted-pkg"],
+            &[(b"Approve scripted-pkg@1.0.0?", b"\x1b")],
+        );
+
+        assert_eq!(session.status.code(), Some(130), "{}", session.transcript);
+        assert!(
+            !session.transcript.contains("error"),
+            "a cancel must not print an error report: {}",
+            session.transcript
+        );
+    }
 }

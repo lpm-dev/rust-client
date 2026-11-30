@@ -1415,6 +1415,23 @@ mod tests {
     use lpm_global::{AliasEntry, PackageSource, write_for};
     use tempfile::TempDir;
 
+    #[test]
+    fn a_local_checkout_without_bin_entries_is_a_global_error() {
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::write(
+            checkout.path().join("package.json"),
+            r#"{"name":"no-bins","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let error = load_local_link_package(Some(checkout.path()))
+            .err()
+            .expect("a checkout without bin entries can't be linked");
+
+        assert_eq!(error.error_code(), "global");
+        assert!(error.to_string().contains("exposes no `bin` entries"));
+    }
+
     fn scoped_lpm_home(path: &std::path::Path) -> crate::test_env::ScopedEnv {
         crate::test_env::ScopedEnv::set([("LPM_HOME", path.as_os_str().to_owned())])
     }

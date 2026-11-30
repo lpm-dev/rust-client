@@ -90,8 +90,8 @@ async fn install_into_global_root(
         .as_dir()
         .write("package.json", pkg_json_body.as_bytes())?;
 
-    let _stdout_gag =
-        crate::output::suppress_stdout(options.suppress_nested_output).map_err(LpmError::Global)?;
+    let _stdout_gag = crate::output::suppress_stdout(options.suppress_nested_output)
+        .map_err(|reason| LpmError::Io(std::io::Error::other(reason)))?;
 
     crate::commands::install::run_with_options_with_lpm_root(
         registry,
@@ -136,16 +136,35 @@ async fn install_into_global_root(
     .await
 }
 
+/// The global command picking a version, which decides what a missing
+/// exact version means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GlobalCommand {
+    /// The user typed the version, so it may never have existed.
+    Install,
+    /// The manifest saved the version, so the registry once served it.
+    Update,
+}
+
+impl GlobalCommand {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Install => "global install",
+            Self::Update => "global update",
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn pick_version(
     metadata: &lpm_registry::PackageMetadata,
     intent: &UserSaveIntent,
-    command_label: &str,
+    command: GlobalCommand,
 ) -> Result<String, LpmError> {
     pick_version_with_policy(
         metadata,
         intent,
-        command_label,
+        command,
         &lpm_resolver::ResolverPolicy::default(),
     )
 }
@@ -153,16 +172,22 @@ pub(super) fn pick_version(
 pub(super) fn pick_version_with_policy(
     metadata: &lpm_registry::PackageMetadata,
     intent: &UserSaveIntent,
-    command_label: &str,
+    command: GlobalCommand,
     policy: &lpm_resolver::ResolverPolicy,
 ) -> Result<String, LpmError> {
     if let UserSaveIntent::Exact(version) = intent
         && !metadata.versions.contains_key(version)
     {
-        return Err(LpmError::Registry(format!(
-            "registry no longer serves version '{version}' for '{}' - the version may have been yanked or deleted upstream",
-            metadata.name
-        )));
+        return Err(match command {
+            GlobalCommand::Install => LpmError::NotFound(format!(
+                "version '{version}' not found for '{name}'. Run `lpm info {name}` to see its published versions.",
+                name = metadata.name
+            )),
+            GlobalCommand::Update => LpmError::Registry(format!(
+                "registry no longer serves version '{version}' for '{}' - the version may have been yanked or deleted upstream",
+                metadata.name
+            )),
+        });
     }
 
     if let UserSaveIntent::Bare = intent {
@@ -179,7 +204,8 @@ pub(super) fn pick_version_with_policy(
         UserSaveIntent::Bare => unreachable!(),
         UserSaveIntent::Workspace(_) => {
             return Err(LpmError::Global(format!(
-                "{command_label} does not support workspace: protocol"
+                "{} does not support workspace: protocol",
+                command.label()
             )));
         }
     };
@@ -384,6 +410,25 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_version_that_never_existed_is_not_found_but_a_saved_one_is_gone() {
+        let mut versions = HashMap::new();
+        versions.insert(
+            "1.0.0".to_string(),
+            lpm_registry::VersionMetadata::default(),
+        );
+        let metadata = package_metadata("x", HashMap::new(), versions);
+        let missing = UserSaveIntent::Exact("9.9.9".into());
+
+        let typed = pick_version(&metadata, &missing, GlobalCommand::Install).unwrap_err();
+        assert_eq!(typed.error_code(), "not_found");
+        assert!(typed.to_string().contains("Run `lpm info x`"));
+
+        let saved = pick_version(&metadata, &missing, GlobalCommand::Update).unwrap_err();
+        assert_eq!(saved.error_code(), "registry");
+        assert!(saved.to_string().contains("no longer serves"));
+    }
+
+    #[test]
     fn pick_version_returns_exact_verbatim() {
         let mut versions = HashMap::new();
         versions.insert(
@@ -395,7 +440,7 @@ mod tests {
         let version = pick_version(
             &metadata,
             &UserSaveIntent::Exact("1.0.0".into()),
-            "global install",
+            GlobalCommand::Install,
         )
         .unwrap();
 
@@ -411,7 +456,7 @@ mod tests {
         let version = pick_version(
             &metadata,
             &UserSaveIntent::DistTag("latest".into()),
-            "global install",
+            GlobalCommand::Install,
         )
         .unwrap();
 
@@ -429,7 +474,7 @@ mod tests {
         let version = pick_version(
             &metadata,
             &UserSaveIntent::Range("^9".into()),
-            "global install",
+            GlobalCommand::Install,
         )
         .unwrap();
 
@@ -449,9 +494,13 @@ mod tests {
             .insert("1.0.0".to_string(), "2999-01-01T00:00:00.000Z".to_string());
         let policy = lpm_resolver::ResolverPolicy::new(259_200, lpm_resolver::TrustPolicyMode::Off);
 
-        let err =
-            pick_version_with_policy(&metadata, &UserSaveIntent::Bare, "global install", &policy)
-                .unwrap_err();
+        let err = pick_version_with_policy(
+            &metadata,
+            &UserSaveIntent::Bare,
+            GlobalCommand::Install,
+            &policy,
+        )
+        .unwrap_err();
         let message = err.to_string();
 
         assert!(
@@ -468,7 +517,7 @@ mod tests {
         let err = pick_version(
             &metadata,
             &UserSaveIntent::Workspace("workspace:*".into()),
-            "global update",
+            GlobalCommand::Update,
         )
         .unwrap_err();
 

@@ -612,6 +612,7 @@ fn malformed_trusted_dependencies_is_not_treated_as_an_empty_trust_list() {
     let error = extract_trusted_dependencies(&manifest)
         .expect_err("malformed trustedDependencies must fail instead of defaulting to empty");
     assert!(error.to_string().contains("trustedDependencies"));
+    assert_eq!(error.error_code(), "package_json");
 }
 
 #[tokio::test]
@@ -1227,6 +1228,7 @@ fn yes_gate_refuses_single_amber() {
         StaticTier::Amber,
     )];
     let err = enforce_tiered_yes_gate(&blocked, GateScope::Project).expect_err("amber must refuse");
+    assert_eq!(err.error_code(), "review_required");
     let msg = err.to_string();
     assert!(msg.contains("--yes refuses"), "got: {msg}");
     assert!(msg.contains("playwright@1.48.0"), "got: {msg}");

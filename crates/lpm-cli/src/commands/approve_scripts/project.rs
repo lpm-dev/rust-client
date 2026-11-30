@@ -106,6 +106,10 @@ pub async fn run(
     dry_run: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    debug_assert!(
+        !(list && (yes || package.is_some())),
+        "the parser rejects `--list` with `--yes` or a package"
+    );
     // Hold the shared store lock because the approval flow reads store
     // package dirs to inspect prior installs and diff scripts. A
     // concurrent `lpm cache prune --apply` could remove an entry
@@ -339,7 +343,7 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
                     BlockedLookup::NotFound
                 ) {
                     return Err(LpmError::NotFound(format!(
-                        "package '{arg}' is already approved (current binding matches). \
+                        "package '{arg}' isn't in the blocked set: its current binding is already approved. \
                          Run `lpm install` to refresh the blocked set, or pass `--list` to see what's still blocked."
                     )));
                 }
@@ -625,7 +629,7 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
     if json_output || !is_tty() {
         return Err(LpmError::ConfirmationRequired {
             command: "lpm approve-scripts",
-            change: "approve blocked scripts".into(),
+            change: "approve every blocked package at once".into(),
             help: super::approve_without_asking_help(false, dry_run),
         });
     }

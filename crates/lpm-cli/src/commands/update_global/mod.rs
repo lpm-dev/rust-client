@@ -497,12 +497,7 @@ async fn plan_upgrade(
     let route = super::global_util::metadata_route(routes, &target.name);
     let mut metadata = match &route {
         UpstreamRoute::LpmWorker => {
-            let package = lpm_common::PackageName::parse(&target.name).map_err(|error| {
-                LpmError::InvalidPackageName(format!(
-                    "invalid LPM package name '{}': {error}",
-                    target.name
-                ))
-            })?;
+            let package = lpm_common::PackageName::parse(&target.name)?;
             registry
                 .revalidate_package_metadata_with_timings(&package)
                 .await?
@@ -540,17 +535,21 @@ async fn plan_upgrade(
         release_time_source,
     )
     .await?;
-    let new_version_str =
-        pick_version_with_policy(&metadata, &intent, "global update", release_age_policy)?;
+    let new_version_str = pick_version_with_policy(
+        &metadata,
+        &intent,
+        crate::commands::global_util::GlobalCommand::Update,
+        release_age_policy,
+    )?;
     let new_version = Version::parse(&new_version_str).map_err(|e| {
-        LpmError::InvalidVersion(format!(
+        LpmError::Registry(format!(
             "registry returned unparseable version '{new_version_str}' for '{}': {e}",
             target.name
         ))
     })?;
     ensure_registry_serves_version(&metadata, &new_version_str)?;
     let current_version = Version::parse(&active.resolved).map_err(|error| {
-        LpmError::InvalidVersion(format!(
+        LpmError::Global(format!(
             "global manifest contains invalid resolved version '{}' for '{}': {error}",
             active.resolved, target.name
         ))

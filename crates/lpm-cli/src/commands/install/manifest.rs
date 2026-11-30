@@ -1153,7 +1153,7 @@ fn resolve_lpm_install_metadata_version(
     let resolved_version = resolve_version_from_spec(range, metadata, latest_version)?;
     metadata.version(resolved_version).ok_or_else(|| {
         LpmError::NotFound(format!(
-            "version {resolved_version} not found for {scoped_name}"
+            "version {resolved_version} not found for {scoped_name}. Run `lpm info {scoped_name}` to see its published versions."
         ))
     })?;
     Ok(resolved_version.to_string())
@@ -1360,8 +1360,8 @@ async fn route_explicit_packages(
                 resolve_lpm_install_preflight(client, &package_name, &range).await?;
             let version_metadata = metadata.version(&resolved_version).ok_or_else(|| {
                 LpmError::NotFound(format!(
-                    "version {resolved_version} not found for {}",
-                    package_name.scoped()
+                    "version {resolved_version} not found for {name}. Run `lpm info {name}` to see its published versions.",
+                    name = package_name.scoped()
                 ))
             })?;
             if version_metadata.effective_ecosystem() != "swift" {

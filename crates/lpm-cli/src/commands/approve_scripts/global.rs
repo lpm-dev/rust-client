@@ -193,6 +193,10 @@ async fn run_global_under_store_lock(
     dry_run: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    debug_assert!(
+        !(list && (yes || package.is_some())) && !(group && (yes || package.is_some())),
+        "the parser rejects `--list` or `--group` with `--yes` or a package"
+    );
     let root = lpm_common::LpmRoot::from_env()?;
     let aggregate = crate::global_blocked_set::aggregate_blocked_across_globals(&root)?;
     let effective_group = group || aggregate.rows.len() > GROUP_AUTO_THRESHOLD;
@@ -293,7 +297,7 @@ async fn run_global_under_store_lock(
         return Err(LpmError::ConfirmationRequired {
             command: "lpm approve-scripts --global",
             change: format!(
-                "approve blocked scripts for {} global package(s)",
+                "approve all {} blocked global package(s) at once",
                 aggregate.rows.len()
             ),
             help: super::approve_without_asking_help(true, dry_run),

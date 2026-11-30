@@ -613,12 +613,11 @@ pub enum LpmError {
     ConfirmationDeclined(String),
 
     /// An argument mistake found after parsing, wrong in any directory and on
-    /// any machine. `kind` names it in the parser's own vocabulary
-    /// (`argument_conflict`, `invalid_value`, `missing_required_argument`, …),
-    /// so a usage error reads the same whichever stage caught it.
+    /// any machine. `kind` names it as the argument parser would, so a usage
+    /// error reads the same whichever stage caught it.
     #[error("{message}")]
     #[diagnostic(code(lpm::usage))]
-    Usage { kind: &'static str, message: String },
+    Usage { kind: UsageKind, message: String },
 
     #[error("forbidden: {0}")]
     #[diagnostic(
@@ -1119,13 +1118,50 @@ pub enum LpmError {
     SecurityApprovalRequired(Box<SecurityApprovalRequiredErrorContext>),
 }
 
+/// The kind of an argument mistake, in the argument parser's own words:
+/// [`UsageKind::as_str`] matches the `kind` of the parser's usage errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageKind {
+    ArgumentConflict,
+    InvalidValue,
+    ValueValidation,
+    MissingRequiredArgument,
+    TooManyValues,
+    TooFewValues,
+    WrongNumberOfValues,
+    UnknownArgument,
+    InvalidSubcommand,
+    MissingSubcommand,
+}
+
+impl UsageKind {
+    /// The `kind` a JSON usage error carries.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ArgumentConflict => "argument_conflict",
+            Self::InvalidValue => "invalid_value",
+            Self::ValueValidation => "value_validation",
+            Self::MissingRequiredArgument => "missing_required_argument",
+            Self::TooManyValues => "too_many_values",
+            Self::TooFewValues => "too_few_values",
+            Self::WrongNumberOfValues => "wrong_number_of_values",
+            Self::UnknownArgument => "unknown_argument",
+            Self::InvalidSubcommand => "invalid_subcommand",
+            Self::MissingSubcommand => "missing_subcommand",
+        }
+    }
+}
+
 /// Relay codes that mean the account can't run a tunnel.
 pub const TUNNEL_ACCESS_CODES: [&str; 3] =
     ["plan_required", "billing_inactive", "account_not_found"];
 
 impl LpmError {
-    /// Whether the registry said the thing asked for doesn't exist, or that
-    /// it hides it: a 404, however it was described.
+    /// Whether the thing asked for doesn't exist: a registry's 404, however
+    /// it was described, or a [`LpmError::NotFound`] raised locally, such as
+    /// a missing script or file. Test it only on the result of a call whose
+    /// local misses may take the same branch as a registry's 404; a
+    /// registry fallback taken for a missing local file would be a bug.
     pub fn is_not_found(&self) -> bool {
         match self {
             LpmError::NotFound(_) => true,
@@ -1175,7 +1211,9 @@ impl LpmError {
         }
     }
 
-    /// The HTTP status of a registry's refusal, when the error is one.
+    /// The HTTP status of a registry's refusal, when the error is one. A
+    /// [`LpmError::NotFound`] counts as 404, raised locally or not, with the
+    /// same caveat as [`Self::is_not_found`].
     pub fn http_status(&self) -> Option<u16> {
         match self {
             LpmError::Http { status, .. } => Some(*status),
@@ -2106,7 +2144,7 @@ mod tests {
             ),
             (
                 LpmError::Usage {
-                    kind: "argument_conflict",
+                    kind: UsageKind::ArgumentConflict,
                     message: "x".into(),
                 },
                 "usage",
