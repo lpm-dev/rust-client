@@ -143,7 +143,18 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
             )
             .await
         };
-        removed.map_or_else(Cleanup::Failed, |()| Cleanup::Removed)
+        match cleanup_after(removed) {
+            Ok(cleanup) => cleanup,
+            Err(cancelled) => {
+                say_after_proof(
+                    &format!(
+                        "{package_name}@{version} stays on npm. Run `npm unpublish {package_name}@{version} --force` within 72 hours."
+                    ),
+                    json_output,
+                );
+                return Err(cancelled);
+            }
+        }
     } else {
         Cleanup::Kept
     };
@@ -154,14 +165,35 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
             Ok(())
         }
         Err(error) => {
-            let advice = cleanup_advice(&package_name, &version, &npm_username, &cleanup);
-            if json_output {
-                eprintln!("{}", lpm_common::sanitize_terminal_inline(&advice));
-            } else {
-                install_ui::warn_untrusted(&advice);
-            }
+            say_after_proof(
+                &cleanup_advice(&package_name, &version, &npm_username, &cleanup),
+                json_output,
+            );
             Err(error)
         }
+    }
+}
+
+/// Tells the person what to do about the proof package after the command
+/// stops, on stderr, as a warning unless the answer is JSON.
+fn say_after_proof(advice: &str, json_output: bool) {
+    if json_output {
+        eprintln!("{}", lpm_common::sanitize_terminal_inline(advice));
+    } else {
+        install_ui::warn_untrusted(advice);
+    }
+}
+
+/// What became of the proof package, from how removing it went. A prompt
+/// the person cancelled ends the command with the cancel's status instead
+/// of becoming a cleanup failure the command reports and exits 0 after.
+fn cleanup_after(removed: Result<(), LpmError>) -> Result<Cleanup, LpmError> {
+    match removed {
+        Ok(()) => Ok(Cleanup::Removed),
+        Err(cancelled @ LpmError::ExitCode(crate::prompt::PROMPT_CANCELLED_EXIT_CODE)) => {
+            Err(cancelled)
+        }
+        Err(error) => Ok(Cleanup::Failed(error)),
     }
 }
 
@@ -996,6 +1028,21 @@ mod tests {
         }
         assert!(kept.contains("Check npm"));
         assert_eq!(removed, "Removed @me/lpm-verify@1.0.7 from npm.");
+    }
+
+    #[test]
+    fn a_cancelled_cleanup_prompt_ends_the_command_with_the_cancel_status() {
+        assert!(matches!(
+            cleanup_after(Err(LpmError::ExitCode(
+                crate::prompt::PROMPT_CANCELLED_EXIT_CODE
+            ))),
+            Err(LpmError::ExitCode(130))
+        ));
+        assert!(matches!(
+            cleanup_after(Err(LpmError::Network("down".into()))),
+            Ok(Cleanup::Failed(LpmError::Network(_)))
+        ));
+        assert!(matches!(cleanup_after(Ok(())), Ok(Cleanup::Removed)));
     }
 
     #[tokio::test]
