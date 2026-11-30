@@ -24,18 +24,22 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
 
 #[cfg(target_os = "linux")]
 fn request_platform_approval(_prompt: &str) -> Result<bool, LpmError> {
-    run_native_auth_command(linux_native_auth_command()?)
+    run_native_auth_command(linux_native_auth_command(PKEXEC_PATHS)?)
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn linux_native_auth_command() -> Result<std::process::Command, LpmError> {
-    const BACKENDS: &[&str] = &[
-        "/usr/bin/pkexec",
-        "/bin/pkexec",
-        "/run/wrappers/bin/pkexec",
-        "/run/current-system/sw/bin/pkexec",
-    ];
-    let program = BACKENDS.iter().find(|path| trusted_native_auth_program(std::path::Path::new(path)))
+const PKEXEC_PATHS: &[&str] = &[
+    "/usr/bin/pkexec",
+    "/bin/pkexec",
+    "/run/wrappers/bin/pkexec",
+    "/run/current-system/sw/bin/pkexec",
+];
+
+/// polkit's `pkexec` at the first of `candidates` an administrator owns,
+/// set to run `/bin/true` once the person approves.
+#[cfg(any(target_os = "linux", test))]
+fn linux_native_auth_command(candidates: &[&str]) -> Result<std::process::Command, LpmError> {
+    let program = candidates.iter().find(|path| trusted_native_auth_program(std::path::Path::new(path)))
         .ok_or_else(|| LpmError::NativeApproval("native security approval requires an administrator-owned polkit pkexec executable in a system directory".into()))?;
     let mut command = std::process::Command::new(program);
     command.arg("/bin/true");
@@ -93,7 +97,7 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
     )))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn run_native_auth_command(mut command: std::process::Command) -> Result<bool, LpmError> {
     match command.status() {
         Ok(status) => Ok(status.success()),
@@ -388,7 +392,7 @@ mod backend_tests {
             "PATH",
             Some(directory.path().as_os_str().to_owned()),
         )]);
-        if let Ok(command) = super::linux_native_auth_command() {
+        if let Ok(command) = super::linux_native_auth_command(super::PKEXEC_PATHS) {
             assert!(
                 std::path::Path::new(command.get_program()).is_absolute(),
                 "native approval must not search the caller's PATH"
@@ -398,6 +402,41 @@ mod backend_tests {
                 Some(directory.path())
             );
         }
+    }
+
+    #[test]
+    fn polkit_approval_without_a_root_owned_pkexec_is_a_native_approval_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let user_owned = directory.path().join("pkexec");
+        std::fs::write(&user_owned, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&user_owned, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let error = super::linux_native_auth_command(&[
+            "/nonexistent/lpm-native-approval-test/pkexec",
+            user_owned.to_str().unwrap(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(error.error_code(), "native_approval");
+        assert!(error.to_string().contains("polkit pkexec"), "{error}");
+    }
+
+    #[test]
+    fn polkit_approval_whose_backend_cannot_start_is_a_native_approval_error() {
+        let error = super::run_native_auth_command(std::process::Command::new(
+            "/nonexistent/lpm-native-approval-test/pkexec",
+        ))
+        .unwrap_err();
+
+        assert_eq!(error.error_code(), "native_approval");
+        assert!(
+            error.to_string().contains("unavailable on this machine"),
+            "{error}"
+        );
     }
 
     #[cfg(target_os = "macos")]

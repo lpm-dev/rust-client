@@ -125,6 +125,39 @@ fn login_socket_without_a_token_under_json_is_a_usage_error() {
     );
 }
 
+#[tokio::test]
+async fn login_socket_with_a_token_socket_rejects_is_a_skills_error() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let project = TempProject::empty(r#"{"name":"login-socket","version":"1.0.0"}"#);
+    let socket = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v0/organizations"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&socket)
+        .await;
+
+    let output = lpm(&project)
+        .args(["--json", "login", "--socket", "--token", "socket-rejected"])
+        .env("LPM_SOCKET_API_URL", format!("{}/v0", socket.uri()))
+        .output()
+        .expect("failed to run lpm --json login --socket --token");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], "skills", "{envelope}");
+    assert_eq!(
+        envelope["error"], "skills error: Socket refused the token: Socket rejected the API token",
+        "{envelope}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("socket-rejected"),
+        "{envelope}"
+    );
+}
+
 #[test]
 fn login_npm_with_explicit_token_json_reports_file_backed_storage_backend() {
     let project = TempProject::empty(r#"{"name":"login-npm-token","version":"1.0.0"}"#);

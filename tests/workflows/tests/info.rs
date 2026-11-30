@@ -97,6 +97,38 @@ async fn info_human_output_sanitizes_registry_control_sequences() {
 }
 
 #[tokio::test]
+async fn info_refused_by_the_npmrc_registry_points_at_npmrc_credentials_not_lpm_login() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let project = TempProject::empty(r#"{"name":"info-credential","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    project.write_file(".npmrc", &format!("registry={}/\n", mock.url()));
+    Mock::given(method("GET"))
+        .and(path("/private-info-pkg"))
+        .respond_with(ResponseTemplate::new(401))
+        .with_priority(1)
+        .mount(mock.server())
+        .await;
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "info", "private-info-pkg"])
+        .output()
+        .expect("failed to run lpm --json info private-info-pkg");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope = support::assertions::parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], "auth_required", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Configure credentials in .npmrc")),
+        "{envelope}"
+    );
+    assert!(envelope.get("next_steps").is_none(), "{envelope}");
+}
+
+#[tokio::test]
 async fn info_positional_npm_version_spec_resolves_requested_version() {
     let project = TempProject::empty(r#"{"name":"info-inline-version","version":"1.0.0"}"#);
     let mock = MockRegistry::start().await;
