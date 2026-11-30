@@ -199,7 +199,7 @@ mod tty {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn release_publish_declined_at_the_first_package_stops_without_a_retry_warning() {
+    async fn release_publish_declining_one_package_still_publishes_the_others_and_exits_one() {
         let project = release_workspace();
         let lpm_home = TempDir::new().expect("create LPM home");
         let server = publishing_registry(lpm_home.path()).await;
@@ -209,21 +209,57 @@ mod tty {
             lpm_home.path(),
             Some(server.uri()),
             &["release", "publish", "--all", "--lpm"],
-            &[(b"Publish @lpm.dev/acme.core@1.0.0?", b"n")],
+            &[
+                (b"Publish @lpm.dev/acme.core@1.0.0?", b"n"),
+                (b"Publish @lpm.dev/acme.app@1.0.0?", b"y"),
+            ],
         );
 
         assert_eq!(session.status.code(), Some(1), "{}", session.transcript);
         assert!(
-            session.transcript.contains("Publish cancelled"),
+            session
+                .transcript
+                .contains("Publish cancelled for @lpm.dev/acme.core@1.0.0")
+                && session.transcript.contains("retry only declined packages"),
+            "{}",
+            session.transcript
+        );
+        let published = published_packages(&server).await;
+        assert!(
+            matches!(published.as_slice(), [path] if path.contains("acme.app")),
+            "{published:?}\n{}",
+            session.transcript
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn release_publish_declining_every_package_publishes_nothing_without_a_retry_warning() {
+        let project = release_workspace();
+        let lpm_home = TempDir::new().expect("create LPM home");
+        let server = publishing_registry(lpm_home.path()).await;
+
+        let session = run(
+            project.path(),
+            lpm_home.path(),
+            Some(server.uri()),
+            &["release", "publish", "--all", "--lpm"],
+            &[
+                (b"Publish @lpm.dev/acme.core@1.0.0?", b"n"),
+                (b"Publish @lpm.dev/acme.app@1.0.0?", b"n"),
+            ],
+        );
+
+        assert_eq!(session.status.code(), Some(1), "{}", session.transcript);
+        assert!(
+            session.transcript.contains(
+                "Publish cancelled for @lpm.dev/acme.core@1.0.0, @lpm.dev/acme.app@1.0.0"
+            ),
             "{}",
             session.transcript
         );
         assert!(
             !session.transcript.contains("Publishing stopped before")
-                && !session.transcript.contains("not transactional")
-                && !session
-                    .transcript
-                    .contains("acme.core@1.0.0: Publish cancelled"),
+                && !session.transcript.contains("not transactional"),
             "{}",
             session.transcript
         );
@@ -249,10 +285,12 @@ mod tty {
 
         assert_eq!(session.status.code(), Some(1), "{}", session.transcript);
         assert!(
-            session.transcript.contains("Publish cancelled")
-                && session
-                    .transcript
-                    .contains("Publishing is not transactional"),
+            session
+                .transcript
+                .contains("Publish cancelled for @lpm.dev/acme.app@1.0.0")
+                && session.transcript.contains(
+                    "Publishing is not transactional. Successful uploads were not rolled back; retry only declined packages."
+                ),
             "{}",
             session.transcript
         );
@@ -269,6 +307,31 @@ mod tty {
             "{}",
             session.transcript
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn release_publish_interrupted_at_a_prompt_stops_with_the_interrupt_status() {
+        let project = release_workspace();
+        let lpm_home = TempDir::new().expect("create LPM home");
+        let server = publishing_registry(lpm_home.path()).await;
+
+        let session = run(
+            project.path(),
+            lpm_home.path(),
+            Some(server.uri()),
+            &["release", "publish", "--all", "--lpm"],
+            &[(b"Publish @lpm.dev/acme.core@1.0.0?", b"\x03")],
+        );
+
+        assert_eq!(session.status.code(), Some(130), "{}", session.transcript);
+        assert!(
+            !session
+                .transcript
+                .contains("Publish @lpm.dev/acme.app@1.0.0?"),
+            "{}",
+            session.transcript
+        );
+        assert!(published_packages(&server).await.is_empty());
     }
 
     #[test]

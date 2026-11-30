@@ -500,6 +500,7 @@ async fn publish_intent_members(
     .await?;
     let already_published = preflight_publish_members(client, &members, &publish_clients).await?;
     let mut workspace = refresh_release_publish_workspace(&initial_root, &members)?;
+    let mut declined = Vec::new();
 
     for (index, (member, is_published)) in members.iter().zip(&already_published).enumerate() {
         let name = member.intent.package_name().to_string();
@@ -631,16 +632,23 @@ async fn publish_intent_members(
                 )?;
                 return Err(LpmError::ExitCode(1));
             }
-            Err(error @ (LpmError::ConfirmationDeclined(_) | LpmError::ExitCode(130))) => {
-                let status = if matches!(error, LpmError::ConfirmationDeclined(_)) {
-                    "declined"
-                } else {
-                    "interrupted"
-                };
-                append_stopped_and_unattempted_results(
+            Err(LpmError::ConfirmationDeclined(_)) => {
+                results.push(serde_json::json!({
+                    "name": name,
+                    "version": version,
+                    "path": member.path,
+                    "status": "declined",
+                }));
+                if !json_output {
+                    install_ui::detail_untrusted(&format!("skip {name}@{version}: declined"));
+                }
+                declined.push(format!("{name}@{version}"));
+                continue;
+            }
+            Err(error @ LpmError::ExitCode(130)) => {
+                append_interrupted_and_unattempted_results(
                     &mut results,
                     member,
-                    status,
                     &members[index + 1..],
                 );
                 emit_release_publish_results(
@@ -648,14 +656,9 @@ async fn publish_intent_members(
                     members.len(),
                     options,
                     json_output,
-                    ReleasePublishEnd::Stopped,
+                    ReleasePublishEnd::Interrupted,
                 )?;
-                // The prompt never runs under `--json`, but if it did, the
-                // results document above already reports the stop.
-                return Err(match error {
-                    LpmError::ConfirmationDeclined(_) if json_output => LpmError::ExitCode(1),
-                    error => error,
-                });
+                return Err(error);
             }
             Err(error) => {
                 let error_summary = release_publish_error_summary(&error);
@@ -684,13 +687,29 @@ async fn publish_intent_members(
         }));
     }
 
+    if declined.is_empty() {
+        return emit_release_publish_results(
+            &results,
+            members.len(),
+            options,
+            json_output,
+            ReleasePublishEnd::Completed,
+        );
+    }
     emit_release_publish_results(
         &results,
         members.len(),
         options,
         json_output,
-        ReleasePublishEnd::Completed,
-    )
+        ReleasePublishEnd::Declined,
+    )?;
+    // The prompt never runs under `--json`, but if it did, the results
+    // document above already reports the declined packages.
+    Err(if json_output {
+        LpmError::ExitCode(1)
+    } else {
+        LpmError::ConfirmationDeclined(format!("Publish cancelled for {}", declined.join(", ")))
+    })
 }
 
 fn append_failed_and_unattempted_results(
@@ -723,18 +742,17 @@ fn append_failed_and_unattempted_results(
     }
 }
 
-fn append_stopped_and_unattempted_results(
+fn append_interrupted_and_unattempted_results(
     results: &mut Vec<serde_json::Value>,
-    stopped: &ReleasePublishMember,
-    status: &'static str,
+    interrupted: &ReleasePublishMember,
     remaining: &[ReleasePublishMember],
 ) {
     results.reserve(remaining.len() + 1);
     results.push(serde_json::json!({
-        "name": stopped.intent.package_name(),
-        "version": stopped.intent.package_version(),
-        "path": stopped.path,
-        "status": status,
+        "name": interrupted.intent.package_name(),
+        "version": interrupted.intent.package_version(),
+        "path": interrupted.path,
+        "status": "interrupted",
     }));
     for member in remaining {
         results.push(serde_json::json!({
@@ -752,9 +770,35 @@ fn append_stopped_and_unattempted_results(
 enum ReleasePublishEnd {
     Completed,
     Failed,
-    /// The user stopped it at a package's publish prompt, with a "no" or
-    /// Ctrl+C.
-    Stopped,
+    /// The user pressed Ctrl+C at a package's publish prompt.
+    Interrupted,
+    /// Every package was processed, but the user said no at the publish
+    /// prompt of at least one.
+    Declined,
+}
+
+/// The statuses of packages a release publish left unpublished that a retry
+/// should cover, as the retry advice names them.
+const RETRY_STATUSES: [(&str, &str); 4] = [
+    ("failed", "failed"),
+    ("declined", "declined"),
+    ("interrupted", "interrupted"),
+    ("not_attempted", "not-attempted"),
+];
+
+/// The kinds of unpublished package among `results` a retry should cover,
+/// as in "failed, declined and not-attempted".
+fn retry_scope(results: &[serde_json::Value]) -> String {
+    let present: Vec<&str> = RETRY_STATUSES
+        .iter()
+        .filter(|(status, _)| results.iter().any(|result| result["status"] == *status))
+        .map(|(_, label)| *label)
+        .collect();
+    match present.split_last() {
+        None => "unpublished".to_string(),
+        Some((last, [])) => (*last).to_string(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 fn release_publish_error_summary(error: &LpmError) -> String {
@@ -783,13 +827,15 @@ fn emit_release_publish_results(
     });
     let warning = match end {
         ReleasePublishEnd::Completed => None,
-        ReleasePublishEnd::Failed | ReleasePublishEnd::Stopped if uploaded => Some(
-            "Publishing is not transactional. Successful uploads were not rolled back; retry only failed and not-attempted packages.",
-        ),
-        ReleasePublishEnd::Failed => Some(
-            "Publishing stopped before all selected packages were processed; retry failed and not-attempted packages.",
-        ),
-        ReleasePublishEnd::Stopped => None,
+        _ if uploaded => Some(format!(
+            "Publishing is not transactional. Successful uploads were not rolled back; retry only {} packages.",
+            retry_scope(results)
+        )),
+        ReleasePublishEnd::Failed => Some(format!(
+            "Publishing stopped before all selected packages were processed; retry {} packages.",
+            retry_scope(results)
+        )),
+        ReleasePublishEnd::Interrupted | ReleasePublishEnd::Declined => None,
     };
     let mut json = serde_json::json!({
         "success": success,
@@ -797,8 +843,8 @@ fn emit_release_publish_results(
         "packages": package_count,
         "results": results,
     });
-    if let Some(warning) = warning {
-        json["warning"] = serde_json::Value::String(warning.to_string());
+    if let Some(warning) = &warning {
+        json["warning"] = serde_json::Value::from(warning.as_str());
     }
     if json_output {
         println!("{}", output::format_json_answer(&json)?);
@@ -811,7 +857,7 @@ fn emit_release_publish_results(
                 install_ui::failed_untrusted(&format!("{name}@{version}: {error}"));
             }
         }
-        if let Some(warning) = warning {
+        if let Some(warning) = &warning {
             install_ui::warn_untrusted(warning);
         } else if success {
             install_ui::done_untrusted(&format!(
