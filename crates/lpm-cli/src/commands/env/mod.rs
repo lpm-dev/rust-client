@@ -75,6 +75,28 @@ fn env_error(error: LpmError) -> LpmError {
     }
 }
 
+/// What `lpm env push` and `pull` do before overwriting one side with the
+/// other: `--yes` and JSON mode go ahead without asking, a terminal asks,
+/// and anywhere else they stop with `confirmation_required`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncConfirmation {
+    Proceed,
+    Ask,
+    Required,
+}
+
+impl SyncConfirmation {
+    fn current(yes: bool, json_output: bool) -> Self {
+        if yes || json_output {
+            Self::Proceed
+        } else if crate::commands::web_auth::terminal_is_interactive() {
+            Self::Ask
+        } else {
+            Self::Required
+        }
+    }
+}
+
 /// Run purely local `lpm env` subcommands synchronously without constructing a
 /// Tokio runtime or registry client. Returns `None` when the action requires
 /// network / remote registry access.

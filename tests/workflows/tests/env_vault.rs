@@ -4098,7 +4098,7 @@ async fn env_oidc_allow_github_rejects_malformed_repository_ids_before_network()
 }
 
 #[tokio::test]
-async fn env_push_and_pull_need_yes_without_a_terminal_or_with_json_and_change_nothing() {
+async fn env_push_and_pull_without_a_terminal_or_yes_stop_with_confirmation_required() {
     let project = TempProject::empty(r#"{"name":"push-pull-confirm","version":"1.0.0"}"#);
     let mock = MockRegistry::start().await;
     let registry_url = mock.url();
@@ -4165,19 +4165,149 @@ async fn env_push_and_pull_need_yes_without_a_terminal_or_with_json_and_change_n
             stderr.contains("Confirmation required") && stderr.contains("`--yes`"),
             "{action} must say it needs --yes:\n{stderr}"
         );
-
-        let output = lpm(&project)
-            .env("LPM_REGISTRY_URL", &registry_url)
-            .args(["--json", "env", action])
-            .output()
-            .expect("run env action with --json");
-        assert_eq!(output.status.code(), Some(1), "{action}");
-        let json = parse_json_output(&output.stdout);
-        assert_eq!(
-            json["error_code"], "confirmation_required",
-            "{action}: {json}"
-        );
     }
+}
+
+#[tokio::test]
+async fn env_push_with_json_uploads_without_yes() {
+    let project = TempProject::empty(r#"{"name":"push-json-no-yes","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    let registry_url = mock.url();
+    let vault_id = "vault-push-json-no-yes";
+    project.write_file(
+        "lpm.json",
+        &serde_json::json!({
+            "vault": vault_id,
+            "vaultSync": {
+                "authorityCheckpoints": {
+                    "personal": {
+                        (registry_url.clone()): {
+                            "account-1": {
+                                "version": 7,
+                                "syncedAt": "2026-09-05T00:00:00Z",
+                            },
+                        },
+                    },
+                },
+            },
+        })
+        .to_string(),
+    );
+    write_file_backed_vault(
+        &project,
+        vault_id,
+        serde_json::json!({"environments": {"default": {"API_KEY": "secret"}}}),
+    );
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &registry_url,
+            access_token: Some("session-access-token"),
+            refresh_token: Some("refresh-token"),
+            session_access_expires_at: Some("2030-01-01T00:00:00Z"),
+        }],
+    );
+    Mock::given(method("POST"))
+        .and(path(format!("/api/vaults/{vault_id}/sync")))
+        .respond_with(signed_sync_response(
+            serde_json::json!({"version": 8, "status": "synced"}),
+            "session-access-token",
+            vault_id,
+            TestSyncScope::Personal,
+        ))
+        .expect(1)
+        .mount(mock.server())
+        .await;
+    write_private_file(
+        &project.home().join(".lpm/.vault-key"),
+        hex::encode([0x81; 32]),
+    );
+    mock.with_personal_pull_keys(
+        vault_id,
+        "session-access-token",
+        serde_json::json!({"environments":{"default":{}}}),
+        &[0x81; 32],
+        &[0x82; 32],
+        7,
+    )
+    .await;
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", &registry_url)
+        .args(["--json", "env", "push"])
+        .output()
+        .expect("run env push with --json and no --yes");
+
+    assert!(
+        output.status.success(),
+        "push failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let value = parse_clean_json_stdout(&output);
+    assert_eq!(value["success"], true, "{value}");
+}
+
+#[tokio::test]
+async fn env_pull_with_json_overwrites_local_state_without_yes() {
+    let project = TempProject::empty(r#"{"name":"pull-json-no-yes","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    let vault_id = "vault-pull-json-no-yes";
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: Some("session-access-token"),
+            refresh_token: Some("refresh-token"),
+            session_access_expires_at: Some("2030-01-01T00:00:00Z"),
+        }],
+    );
+    project.write_file(
+        "lpm.json",
+        &serde_json::json!({ "vault": vault_id }).to_string(),
+    );
+    write_file_backed_vault(
+        &project,
+        vault_id,
+        serde_json::json!({"environments": {"default": {"STALE": "local"}}}),
+    );
+    let wrapping_key = [0x52; 32];
+    let data_key = [0x53; 32];
+    write_private_file(
+        &project.home().join(".lpm").join(".vault-key"),
+        hex::encode(wrapping_key),
+    );
+    mock.with_personal_pull_keys(
+        vault_id,
+        "session-access-token",
+        serde_json::json!({"environments": {"default": {"API_URL": "https://api.example.com"}}}),
+        &wrapping_key,
+        &data_key,
+        7,
+    )
+    .await;
+
+    let pull = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .args(["--json", "env", "pull"])
+        .output()
+        .expect("run env pull with --json and no --yes");
+
+    assert!(
+        pull.status.success(),
+        "pull failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pull.stdout),
+        String::from_utf8_lossy(&pull.stderr),
+    );
+    let list = lpm(&project)
+        .args(["--json", "env", "list", "--reveal"])
+        .output()
+        .expect("list the pulled values");
+    assert!(list.status.success());
+    assert_eq!(
+        parse_json_output(&list.stdout),
+        serde_json::json!({"API_URL": "https://api.example.com"})
+    );
 }
 
 #[tokio::test]
@@ -4483,8 +4613,6 @@ async fn personal_rotation_retains_commit_after_checkpoint_failure(fail_key_chec
             .args(["--json", "env"]);
         if disable {
             command.args(["oidc", "disable"]);
-        } else if operation == "push" {
-            command.args([operation, "--yes"]);
         } else {
             command.arg(operation);
         }
