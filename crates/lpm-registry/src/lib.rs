@@ -25,7 +25,7 @@ pub use client::{
     TimedPackageMetadata, TimedPreferredMetadata, TimedPreferredResolution,
     TimedReleaseTimeMetadata, ensure_private_metadata_cache_dir, evaluate_cached_url,
     evaluate_cached_url_for_package, is_https_url, is_localhost_url, parse_capped_api_json,
-    reserve_compressed_tarball_spool,
+    registry_text_without_secrets, reserve_compressed_tarball_spool,
 };
 pub use npmrc::{
     NpmrcConfig, OriginKey, OriginTlsOverrides, RegistryAuth, RegistryKind, RegistryTarget,

@@ -275,7 +275,7 @@ async fn exchange_authorization_code(
             tokio::time::sleep(wait).await;
             continue;
         }
-        let detail = super::web_auth::refusal_reason(&body, &[code, code_verifier])
+        let detail = refusal_reason(&body, &[code, code_verifier])
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
         return Err(LpmError::Http {
             status: status.as_u16(),
@@ -288,6 +288,18 @@ async fn exchange_authorization_code(
             },
         });
     }
+}
+
+/// What a refused exchange's body says, for its message: the Registry's
+/// own words, without `secrets` the request carried, which it may echo.
+fn refusal_reason(body: &[u8], secrets: &[&str]) -> Option<String> {
+    let text = lpm_common::registry_error_body_text(&String::from_utf8_lossy(body))?;
+    Some(lpm_registry::registry_text_without_secrets(&text, |text| {
+        if let std::borrow::Cow::Owned(redacted) = lpm_common::redact_exact_secrets(text, secrets) {
+            *text = redacted;
+        }
+    }))
+    .filter(|text| !text.is_empty())
 }
 
 /// The wait a response's `Retry-After` asks, in whole seconds, or a second
@@ -1026,6 +1038,37 @@ mod tests {
         }
         assert!(message.contains("does not match verifier"), "{message}");
         assert_eq!(error.http_status(), Some(400));
+    }
+
+    #[tokio::test]
+    async fn an_exchange_refusal_that_echoes_the_code_split_by_a_terminal_escape_leaves_it_out() {
+        use wiremock::ResponseTemplate;
+        const CODE: &str = "code-a7d3f0c2e9b14d58";
+        const VERIFIER: &str = "verifier-5c1e8b0f3a9d7e24";
+        let (head, tail) = CODE.split_at(9);
+        let server = exchange_server(vec![ResponseTemplate::new(400).set_body_json(
+            serde_json::json!({ "error": format!("code {head}\u{1b}[0m{tail} expired") }),
+        )])
+        .await;
+        let client = exchange_client(
+            lpm_http::client_builder(),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let error = exchange_authorization_code(
+            &client,
+            &server.uri(),
+            CODE,
+            VERIFIER,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+
+        let shown = format!("{error}\n{}", crate::cli::json_error_value(&error));
+        assert!(!shown.contains(CODE), "{shown}");
+        assert!(shown.contains("code <redacted> expired"), "{shown}");
     }
 
     #[test]

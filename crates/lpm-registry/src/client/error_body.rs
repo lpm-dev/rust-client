@@ -117,6 +117,18 @@ impl RegistryOrigin {
     }
 }
 
+/// Text a registry sent that a caller read itself, as the reason in an
+/// error answer, fit for one terminal row and `--json` as a decoded message
+/// is, and without what `redact` removes or any URL's userinfo and query.
+/// Terminal escapes go first, since one can split a secret the registry
+/// echoed so that only removing it joins the halves, and the bound goes
+/// last, since it can cut a secret so that redaction no longer finds it.
+pub fn registry_text_without_secrets(text: &str, redact: impl FnOnce(&mut String)) -> String {
+    let mut text = sanitize_server_text(text, usize::MAX);
+    redact(&mut text);
+    sanitize_server_text(&lpm_http::redact_urls_in_text(&text), MAX_MESSAGE_CHARS)
+}
+
 fn looks_like_code(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
@@ -347,6 +359,35 @@ pub(super) fn unauthorized(facts: &AnswerFacts, body: &str, origin: &RegistryOri
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn without(secret: &'static str) -> impl FnOnce(&mut String) {
+        move |text| {
+            if let std::borrow::Cow::Owned(redacted) = lpm_common::redact_exact_secret(text, secret)
+            {
+                *text = redacted;
+            }
+        }
+    }
+
+    #[test]
+    fn text_a_caller_read_loses_a_secret_an_escape_split_and_url_credentials() {
+        let text = "refused npm_01234\u{1b}[0m56789abcdef via https://user:p-s3cret@proxy.test/npm?sig=q-s3cret";
+
+        let shown = registry_text_without_secrets(text, without("npm_0123456789abcdef"));
+
+        assert_eq!(shown, "refused <redacted> via https://proxy.test/npm");
+    }
+
+    #[test]
+    fn text_a_caller_read_is_bounded_after_its_secrets_are_gone() {
+        let secret = "npm_0123456789abcdef";
+        let text = format!("{}{secret}", "a".repeat(MAX_MESSAGE_CHARS - 5));
+
+        let shown = registry_text_without_secrets(&text, without(secret));
+
+        assert!(!shown.contains("npm_0"), "{shown}");
+        assert_eq!(shown.chars().count(), MAX_MESSAGE_CHARS);
+    }
 
     fn lpm() -> RegistryOrigin {
         RegistryOrigin {

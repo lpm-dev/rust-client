@@ -27,6 +27,7 @@ mod body;
 mod cache;
 mod config;
 mod error_body;
+pub use self::error_body::registry_text_without_secrets;
 mod firewall;
 mod history_cache;
 mod http;

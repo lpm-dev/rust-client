@@ -122,13 +122,12 @@ pub async fn fetch_npm_web_login_challenge(
         .await
         .map_err(web_auth_response_error)?;
     if !status.is_success() {
-        let challenge = challenge_urls(&body);
-        let challenge: Vec<&str> = challenge.iter().map(String::as_str).collect();
-        let reason = refusal_reason(&body, &challenge)
-            .unwrap_or_else(|| summarize_unexplained_refusal(&body));
         return Err(LpmError::Http {
             status: status.as_u16(),
-            message: format!("npm web login failed (HTTP {status}): {reason}"),
+            message: format!(
+                "npm web login failed: {}",
+                refusal_summary(status, Some(&body))
+            ),
         });
     }
 
@@ -287,24 +286,16 @@ async fn poll_for_token(
                 {
                     // Pending approval answers 202; any other refusal stays a
                     // refusal, so waiting out the timeout would only hide it.
-                    let reason = lpm_http::read_body_capped(response, 64 * 1024)
-                        .await
-                        .ok()
-                        .and_then(|body| {
-                            refusal_reason(&body, &done_url_secrets(done_url, &expected_url))
-                        });
+                    let body =
+                        lpm_http::read_body_capped(response, NPM_WEB_AUTH_RESPONSE_MAX_BYTES)
+                            .await
+                            .ok();
                     return Err(LpmError::Http {
                         status: status.as_u16(),
-                        message: match reason {
-                            Some(reason) => format!(
-                                "{label} failed: the registry answered HTTP {}: {reason}",
-                                status.as_u16()
-                            ),
-                            None => format!(
-                                "{label} failed: the registry answered HTTP {}",
-                                status.as_u16()
-                            ),
-                        },
+                        message: format!(
+                            "{label} failed: {}",
+                            refusal_summary(status, body.as_deref())
+                        ),
                     });
                 } else if status.is_success() {
                     let remaining = timeout.saturating_sub(started_at.elapsed());
@@ -454,62 +445,39 @@ fn retry_after_or_default(headers: &HeaderMap, default: Duration) -> Duration {
 const MIN_POLL_WAIT: Duration = Duration::from_secs(1);
 const MAX_POLL_WAIT: Duration = Duration::from_secs(60);
 
-/// What a refusal's body says, for a message: the registry's own words,
-/// without `secrets`, what the request carried that the registry may echo,
-/// or any URL's credentials. They go before the text is bounded, which
-/// could cut a secret in two and leave part of it.
-pub(crate) fn refusal_reason(body: &[u8], secrets: &[&str]) -> Option<String> {
-    let text = lpm_common::registry_error_body_text(&String::from_utf8_lossy(body))?;
-    let text = lpm_common::redact_exact_secrets(&text, secrets);
-    let text = lpm_http::redact_urls_in_text(&text);
-    Some(lpm_common::sanitize_server_text(
-        &text,
-        lpm_common::REGISTRY_MESSAGE_MAX_CHARS,
-    ))
-    .filter(|text| !text.is_empty())
-}
-
-/// A refusal whose body gives no message [`refusal_reason`] can read,
-/// described without repeating the body, which may echo what the request
-/// carried.
-fn summarize_unexplained_refusal(body: &[u8]) -> String {
-    if body.trim_ascii().is_empty() {
-        "empty response".into()
-    } else {
-        "the registry gave no reason".into()
+/// A refusal, said without the words of its `body`, which may repeat what
+/// the request carried, as a poll's secret or a challenge's URLs: whether
+/// the registry answered with a JSON error, its machine-readable `code` when
+/// that is a plain identifier, and the HTTP status. `None` is a body that
+/// couldn't be read.
+fn refusal_summary(status: reqwest::StatusCode, body: Option<&[u8]>) -> String {
+    let status = status.as_u16();
+    let Some(body) = body else {
+        return format!("the registry refused it (HTTP {status})");
+    };
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Object(fields)) => match fields
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .filter(|code| is_plain_code(code))
+        {
+            Some(code) => format!("the registry refused it with code {code} (HTTP {status})"),
+            None => format!("the registry refused it (HTTP {status})"),
+        },
+        _ if body.trim_ascii().is_empty() => {
+            format!("the registry's answer was empty (HTTP {status})")
+        }
+        _ => format!("the registry's answer was not a JSON error (HTTP {status})"),
     }
 }
 
-/// The login and polling URLs a refused npm web login's body names: a
-/// challenge the registry may have issued anyway, whose `doneUrl` would
-/// hand over the token once someone approves it.
-fn challenge_urls(body: &[u8]) -> Vec<String> {
-    let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(body) else {
-        return Vec::new();
-    };
-    ["loginUrl", "authUrl", "doneUrl"]
-        .into_iter()
-        .filter_map(|field| fields.get(field)?.as_str().map(str::to_owned))
-        .collect()
-}
-
-/// What of `done_url` a poll's refusal must not repeat: the URL, then its
-/// path and query, then each of its path segments and query parts, one of
-/// which is the poll's secret. Parts shorter than a secret, such as `api`
-/// or `/`, are left alone, as they are words a refusal may use.
-fn done_url_secrets<'u>(done_url: &'u str, parsed: &'u reqwest::Url) -> Vec<&'u str> {
-    const SHORTEST_SECRET: usize = 16;
-    std::iter::once(done_url)
-        .chain(std::iter::once(&parsed[url::Position::BeforePath..]))
-        .chain(parsed.path_segments().into_iter().flatten())
-        .chain(
-            parsed
-                .query()
-                .into_iter()
-                .flat_map(|query| query.split(['&', '='])),
-        )
-        .filter(|part| part.len() >= SHORTEST_SECRET)
-        .collect()
+/// Whether `code` is an identifier a refusal may show as it came: capitals,
+/// digits and underscores, as in `WEB_LOGIN_DISABLED`.
+fn is_plain_code(code: &str) -> bool {
+    (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
 #[cfg(test)]
@@ -712,9 +680,14 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    /// What the terminal and `--json` show for `error`.
+    fn rendered(error: &LpmError) -> String {
+        format!("{error}\n{}", crate::cli::json_error_value(error))
+    }
+
     #[tokio::test]
-    async fn a_poll_refusal_that_echoes_the_done_url_or_its_secret_leaves_both_out() {
-        let secret = "poll-secret-5f1d0c9a7b3e2d41";
+    async fn a_poll_refusal_shows_its_status_and_code_but_none_of_its_words() {
+        let secret = "pl-5f1d0c9a";
         let server = MockServer::start().await;
         let done_path = format!("/api/auth/cli-approvals/request-1/{secret}");
         let done_url = format!("{}{done_path}", server.uri());
@@ -722,6 +695,8 @@ mod tests {
             .and(path(done_path.as_str()))
             .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
                 "error": format!("no approval waits at {done_url}; approval {secret} belongs to another account"),
+                "message": format!("poll {secret} again"),
+                "code": "APPROVAL_FORBIDDEN",
             })))
             .expect(1)
             .mount(&server)
@@ -737,21 +712,64 @@ mod tests {
         .await
         .expect_err("a refused poll ends the wait");
 
-        let message = error.to_string();
-        assert!(!message.contains(secret), "{message}");
-        assert!(message.contains("belongs to another account"), "{message}");
+        let shown = rendered(&error);
+        assert!(!shown.contains(secret), "{shown}");
+        assert!(!shown.contains("belongs to another account"), "{shown}");
+        assert_eq!(
+            error.to_string(),
+            "HTTP 403: browser approval failed: the registry refused it with code APPROVAL_FORBIDDEN (HTTP 403)"
+        );
         assert_eq!(error.http_status(), Some(403));
     }
 
     #[tokio::test]
-    async fn an_npm_web_login_refusal_leaves_out_an_echoed_challenge_and_url_credentials() {
+    async fn a_poll_refusal_whose_code_is_not_a_plain_identifier_shows_only_its_status() {
+        let secret = "pl-5f1d0c9a";
+        let server = MockServer::start().await;
+        let done_path = format!("/api/auth/cli-approvals/request-1/{secret}");
+        Mock::given(method("GET"))
+            .and(path(done_path.as_str()))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "code": format!("denied {secret}"),
+            })))
+            .mount(&server)
+            .await;
+
+        let error = poll_for_token(
+            &lpm_registry::RegistryClient::new(),
+            &format!("{}{done_path}", server.uri()),
+            Duration::from_secs(30),
+            Duration::from_millis(1),
+            "browser approval",
+        )
+        .await
+        .expect_err("a refused poll ends the wait");
+
+        let shown = rendered(&error);
+        assert!(!shown.contains(secret), "{shown}");
+        assert!(
+            error
+                .to_string()
+                .ends_with("the registry refused it (HTTP 403)"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_npm_web_login_refusal_repeats_no_part_of_its_challenge() {
+        let login_id = "f00d1e5";
+        let login_url =
+            format!("https://www.npmjs.com/login/cli/{login_id}?next=/login/cli/{login_id}");
+        let done_url = format!("https://registry.npmjs.org/-/v1/done?authId={login_id}");
         let registry = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/-/v1/login"))
             .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
-                "error": "web login is unavailable through https://user:proxy-s3cret@proxy.example.test/",
-                "loginUrl": "https://www.npmjs.com/login?next=/login/cli/login-secret-0a9b8c7d",
-                "doneUrl": "https://registry.npmjs.org/-/v1/done?authId=done-secret-1e2f3a4b",
+                "error": format!("web login {login_id} is unavailable; open {login_url} or poll {done_url} through https://user:proxy-s3cret@proxy.example.test/"),
+                "message": format!("login {login_id} refused"),
+                "code": "WEB_LOGIN_UNAVAILABLE",
+                "loginUrl": login_url,
+                "doneUrl": done_url,
             })))
             .mount(&registry)
             .await;
@@ -760,16 +778,36 @@ mod tests {
             .await
             .expect_err("the registry refused the login");
 
-        let message = error.to_string();
-        for secret in [
-            "proxy-s3cret",
-            "login-secret-0a9b8c7d",
-            "done-secret-1e2f3a4b",
-        ] {
-            assert!(!message.contains(secret), "{message}");
+        let shown = rendered(&error);
+        for secret in [login_id, "proxy-s3cret", "authId", "/login/cli/"] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
         }
-        assert!(message.contains("web login is unavailable"), "{message}");
+        assert_eq!(
+            error.to_string(),
+            "HTTP 400: npm web login failed: the registry refused it with code WEB_LOGIN_UNAVAILABLE (HTTP 400)"
+        );
         assert_eq!(error.http_status(), Some(400));
+    }
+
+    #[tokio::test]
+    async fn an_npm_web_login_refusal_that_is_not_json_says_so() {
+        let registry = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/-/v1/login"))
+            .respond_with(
+                ResponseTemplate::new(502).set_body_string("<html>login f00d1e5 failed</html>"),
+            )
+            .mount(&registry)
+            .await;
+
+        let error = fetch_npm_web_login_challenge(&reqwest::Client::new(), &registry.uri())
+            .await
+            .expect_err("the registry refused the login");
+
+        assert_eq!(
+            error.to_string(),
+            "HTTP 502: npm web login failed: the registry's answer was not a JSON error (HTTP 502)"
+        );
     }
 
     #[test]

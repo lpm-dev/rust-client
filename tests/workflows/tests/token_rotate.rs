@@ -1105,6 +1105,54 @@ async fn mount_approval_challenge(mock: &MockRegistry, accepts_code: bool, has_p
 }
 
 #[tokio::test]
+async fn token_rotate_reports_a_refused_browser_approval_without_repeating_its_poll_secret() {
+    let project = TempProject::empty(r#"{"name":"token-rotate-approval","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    let registry_url = mock.url();
+    seed_stored_fallback(&project, &registry_url);
+    let poll_secret = "pl-5f1d0c9a";
+    let done_path = format!("/api/auth/cli-approvals/approval-1/{poll_secret}");
+    let done_url = format!("{registry_url}{done_path}");
+    let auth_url = format!("{registry_url}/cli/approve/approval-1");
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/rotate"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": "Approve this token's rotation in your browser with your passkey.",
+            "code": "OTP_REQUIRED",
+            "otp": false,
+            "passkey": true,
+            "authUrl": auth_url,
+            "doneUrl": done_url,
+        })))
+        .mount(mock.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(done_path.as_str()))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": format!("no approval waits at {done_url}; approval {poll_secret} belongs to another account"),
+            "message": format!("poll {poll_secret} again from {done_path}"),
+            "code": "APPROVAL_FORBIDDEN",
+        })))
+        .expect(1)
+        .mount(mock.server())
+        .await;
+
+    let output = lpm_with_registry(&project, &registry_url)
+        .args(["token-rotate"])
+        .output()
+        .expect("failed to run lpm token-rotate");
+
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for stream in [&stdout, &stderr] {
+        assert!(!stream.contains(poll_secret), "{stream}");
+    }
+    assert!(stderr.contains("HTTP 403"), "{stderr}");
+    assert!(stderr.contains("APPROVAL_FORBIDDEN"), "{stderr}");
+}
+
+#[tokio::test]
 async fn token_rotate_approves_a_passkey_account_in_the_browser_and_retries_with_the_approval() {
     let project = TempProject::empty(r#"{"name":"token-rotate-approval","version":"1.0.0"}"#);
     let mock = MockRegistry::start().await;
