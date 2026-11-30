@@ -1213,7 +1213,10 @@ async fn publish_asks_no_second_factor_for_a_version_lpm_dev_already_has() {
     let output = publish_to_lpm_and_npm(&project, &mock.url());
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(!stdout.contains("2FA required"), "{stdout}");
+    assert!(
+        !stdout.contains("otp_required") && !stdout.contains("one-time password required"),
+        "{stdout}"
+    );
     let envelope = parse_json_output(&output.stdout);
     let lpm_error = envelope["results"]
         .as_array()
@@ -2169,7 +2172,9 @@ fn publish_secret_scan_human_failure_uses_stderr_only() {
         "expected slim stderr secret-scan failure, got:\n{stderr}"
     );
     assert!(
-        !stderr.contains("Registry error") && !stderr.contains("Error:"),
+        !stderr.contains("Publish error")
+            && !stderr.contains("publish error")
+            && !stderr.contains("Error:"),
         "command-owned failure should not be followed by framework diagnostics:\n{stderr}"
     );
 }
@@ -5920,8 +5925,7 @@ async fn publish_npm_json_upload_failure_emits_single_result_document() {
         "target failure should be captured in the result envelope: {envelope:#}"
     );
     assert!(
-        !stderr.contains("one or more publish targets failed")
-            && !stderr.contains("registry error"),
+        !stderr.contains("one or more publish targets failed") && !stderr.contains("publish error"),
         "publish --json target failure must not emit a second framework diagnostic, got:\n{stderr}"
     );
 }
