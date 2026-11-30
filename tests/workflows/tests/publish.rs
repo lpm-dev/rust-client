@@ -5953,6 +5953,60 @@ async fn publish_npm_rate_limit_with_retry_after_warns_the_context_its_code_cann
 }
 
 #[tokio::test]
+async fn publish_npm_metadata_preflight_refusal_reports_its_code_on_publish_and_dry_run() {
+    let package = "npm-preflight-refusals";
+    for dry_run in [false, true] {
+        for (status, retry_after, code) in [
+            (401, None, "auth_required"),
+            (403, None, "forbidden"),
+            (429, Some("30"), "rate_limited"),
+            (429, None, "http"),
+            (500, None, "registry"),
+        ] {
+            let mock = MockRegistry::start().await;
+            let mut refusal = ResponseTemplate::new(status)
+                .set_body_json(serde_json::json!({ "error": "refused" }));
+            if let Some(seconds) = retry_after {
+                refusal = refusal.insert_header("retry-after", seconds);
+            }
+            Mock::given(method("GET"))
+                .and(path(format!("/{package}")))
+                .respond_with(refusal)
+                .mount(mock.server())
+                .await;
+            let project = custom_npm_registry_project(&mock, package);
+
+            let mut command = lpm(&project);
+            command.args(["--json", "publish", "--npm", "--yes"]);
+            if dry_run {
+                command.arg("--dry-run");
+            }
+            let output = command.output().expect("run lpm publish --npm");
+
+            let envelope = parse_json_output(&output.stdout);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{status} dry_run={dry_run}: {envelope:#}"
+            );
+            let reported = if dry_run {
+                &envelope["error_code"]
+            } else {
+                &envelope["results"][0]["error_code"]
+            };
+            assert_eq!(reported, code, "{status} dry_run={dry_run}: {envelope:#}");
+            let requests = mock.server().received_requests().await.unwrap();
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.method.as_str() != "PUT"),
+                "a refused preflight must not publish"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn publish_npm_sends_to_a_loopback_registry_spelled_as_validation_reads_it() {
     let package = "npm-registry-spellings";
     for source in [
