@@ -614,7 +614,7 @@ pub(crate) fn validate_npm_registry_setting(registry: &str, source: &str) -> Res
 /// HTTPS, or over HTTP to a loopback host. The host is the one the URL
 /// parser reads, as the request is sent, so `http://127.1:4873` is loopback
 /// and `https:/npm.example.com` is `https://npm.example.com`.
-fn registry_may_receive_credentials(url: &reqwest::Url) -> bool {
+pub(crate) fn registry_may_receive_credentials(url: &reqwest::Url) -> bool {
     url.scheme() == "https"
         || url.scheme() == "http" && url.host_str().is_some_and(lpm_common::is_loopback_host)
 }

@@ -1692,6 +1692,42 @@ async fn stage_replies_show_only_their_documented_fields_without_reflected_crede
 }
 
 #[tokio::test]
+async fn stage_list_takes_a_loopback_registry_spelled_as_the_url_parser_reads_it() {
+    let mock = MockRegistry::start().await;
+    Mock::given(method("GET"))
+        .and(path("/-/stage"))
+        .and(header("authorization", format!("Bearer {NPM_TOKEN}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "items": [], "total": 0 })),
+        )
+        .expect(1)
+        .mount(mock.server())
+        .await;
+    let registry = mock.url().replace("127.0.0.1", "127.1");
+    assert_ne!(
+        registry,
+        mock.url(),
+        "the mock registry listens on 127.0.0.1"
+    );
+    let project = TempProject::empty(r#"{"name":"stage-short-loopback","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .env("NPM_TOKEN", NPM_TOKEN)
+        .args(["--json", "stage", "list", "--npm-registry", &registry])
+        .output()
+        .expect("failed to run lpm stage list");
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(parse_json(&output.stdout)["total"], 0);
+}
+
+#[tokio::test]
 async fn stage_publish_reports_a_version_npm_has_as_version_exists_and_a_downgrade_as_publish() {
     for (versions, code, text) in [
         (

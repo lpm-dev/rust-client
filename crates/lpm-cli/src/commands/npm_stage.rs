@@ -171,7 +171,7 @@ fn npm_stage_registry_problem(registry_url: &str) -> Result<(), String> {
             "refusing npm staged publish registry {safe_origin:?}: embedded credentials are not allowed"
         ));
     }
-    if lpm_common::lpm_registry_url_is_accepted(registry_url) {
+    if crate::commands::publish_npm::registry_may_receive_credentials(&parsed) {
         return Ok(());
     }
 
@@ -1335,6 +1335,14 @@ mod tests {
 
         assert_eq!(registry.url(), "http://127.0.0.1:4873");
         assert_eq!(registry.source(), NpmStageRegistrySource::Cli);
+    }
+
+    #[test]
+    fn resolve_npm_stage_registry_reads_a_loopback_host_as_the_url_parser_does() {
+        let registry =
+            resolve_npm_stage_registry_with_source(None, Some("http://127.1:4873")).unwrap();
+
+        assert_eq!(registry.url(), "http://127.1:4873");
     }
 
     #[test]
