@@ -1,3 +1,4 @@
+use crate::elevation::ElevationError;
 use crate::install_ui;
 use lpm_common::color::Painted;
 use lpm_common::{LpmError, UsageKind};
@@ -102,32 +103,38 @@ pub fn run_internal_hosts_file(
     Ok(())
 }
 
+/// Applies `plan`, through the privileged helper when the hosts file needs
+/// it. Its error says whether the person declined the elevation prompt; the
+/// caller adds its context with [`ElevationError::into_error`].
 pub fn apply_hosts_file_plan_with_permission(
     plan: &lpm_runner::local_domains::HostsFilePlan,
-) -> Result<lpm_runner::local_domains::ManagedHostsFile, String> {
+) -> Result<lpm_runner::local_domains::ManagedHostsFile, ElevationError> {
     match lpm_runner::local_domains::apply_hosts_file_plan(plan) {
         Ok(lease) => Ok(lease),
         Err(_) if should_try_privileged_hosts_helper(&plan.path) => {
-            lpm_runner::local_domains::ensure_hosts_file_backup(&plan.path, &plan.backup_path)?;
+            lpm_runner::local_domains::ensure_hosts_file_backup(&plan.path, &plan.backup_path)
+                .map_err(ElevationError::Failed)?;
             run_privileged_hosts_helper("upsert", Some(&plan.block_id), &plan.hosts, None)?;
             Ok(lpm_runner::local_domains::ManagedHostsFile::from_plan(
                 plan, true,
             ))
         }
-        Err(err) => Err(err),
+        Err(err) => Err(ElevationError::Failed(err)),
     }
 }
 
+/// Releases `hosts_file`, through the privileged helper when the hosts file
+/// needs it, with errors as [`apply_hosts_file_plan_with_permission`] gives.
 pub fn release_hosts_file_with_permission(
     hosts_file: lpm_runner::local_domains::ManagedHostsFile,
-) -> Result<(), String> {
+) -> Result<(), ElevationError> {
     let elevated_release = hosts_file.clone();
     match hosts_file.release() {
         Ok(_) => Ok(()),
         Err(_) if should_try_privileged_hosts_helper(elevated_release.path()) => {
             run_privileged_hosts_helper("remove", Some(elevated_release.block_id()), &[], None)
         }
-        Err(err) => Err(err),
+        Err(err) => Err(ElevationError::Failed(err)),
     }
 }
 
@@ -145,12 +152,8 @@ fn run_clean(json_output: bool, yes: bool) -> Result<(), LpmError> {
     }
 
     confirm_hosts_file_clean(&plan, yes, json_output)?;
-    let outcome = apply_hosts_file_clean_plan_with_permission(&plan).map_err(|err| {
-        LpmError::Hosts(format!(
-            "local hosts file cleanup failed for {}: {err}. Review the current block count and file access, then run `lpm hosts clean` again.",
-            plan.path.display()
-        ))
-    })?;
+    let outcome = apply_hosts_file_clean_plan_with_permission(&plan)
+        .map_err(|error| hosts_clean_error(&plan.path, error))?;
 
     if json_output {
         print_clean_json(
@@ -175,9 +178,20 @@ fn run_clean(json_output: bool, yes: bool) -> Result<(), LpmError> {
     Ok(())
 }
 
+/// The error a hosts-file cleanup ends with: a declined elevation prompt
+/// as itself, any other failure with what to do next.
+fn hosts_clean_error(path: &Path, error: ElevationError) -> LpmError {
+    error.into_error(|reason| {
+        LpmError::Hosts(format!(
+            "local hosts file cleanup failed for {}: {reason}. Review the current block count and file access, then run `lpm hosts clean` again.",
+            path.display()
+        ))
+    })
+}
+
 fn apply_hosts_file_clean_plan_with_permission(
     plan: &lpm_runner::local_domains::HostsFileCleanPlan,
-) -> Result<lpm_runner::local_domains::HostsFileCleanOutcome, String> {
+) -> Result<lpm_runner::local_domains::HostsFileCleanOutcome, ElevationError> {
     apply_hosts_file_clean_plan_with(
         plan,
         should_try_privileged_hosts_helper(&plan.path),
@@ -188,15 +202,16 @@ fn apply_hosts_file_clean_plan_with_permission(
 fn apply_hosts_file_clean_plan_with(
     plan: &lpm_runner::local_domains::HostsFileCleanPlan,
     may_elevate: bool,
-    helper: impl FnOnce(usize) -> Result<(), String>,
-) -> Result<lpm_runner::local_domains::HostsFileCleanOutcome, String> {
+    helper: impl FnOnce(usize) -> Result<(), ElevationError>,
+) -> Result<lpm_runner::local_domains::HostsFileCleanOutcome, ElevationError> {
     match lpm_runner::local_domains::apply_hosts_file_clean_plan(plan) {
         Ok(outcome) => Ok(outcome),
         Err(error @ lpm_runner::local_domains::HostsFileCleanError::CountChanged { .. }) => {
-            Err(error.to_string())
+            Err(ElevationError::Failed(error.to_string()))
         }
         Err(_) if may_elevate => {
-            lpm_runner::local_domains::ensure_hosts_file_backup(&plan.path, &plan.backup_path)?;
+            lpm_runner::local_domains::ensure_hosts_file_backup(&plan.path, &plan.backup_path)
+                .map_err(ElevationError::Failed)?;
             helper(plan.block_count)?;
             Ok(lpm_runner::local_domains::HostsFileCleanOutcome {
                 path: plan.path.clone(),
@@ -205,7 +220,7 @@ fn apply_hosts_file_clean_plan_with(
                 changed: plan.block_count > 0,
             })
         }
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(ElevationError::Failed(err.to_string())),
     }
 }
 
@@ -234,14 +249,13 @@ fn run_privileged_hosts_helper(
     block_id: Option<&str>,
     hosts: &[String],
     expected_blocks: Option<usize>,
-) -> Result<(), String> {
+) -> Result<(), ElevationError> {
     let args = internal_hosts_file_args(action, block_id, hosts, expected_blocks);
     crate::elevation::run_current_exe_helper(
         &args,
         "Password for LPM hosts-file update: ",
         "hosts-file",
     )
-    .map_err(|error| error.to_string())
 }
 
 fn internal_hosts_file_args(
@@ -473,8 +487,39 @@ mod tests {
             panic!("must not elevate a changed count")
         })
         .unwrap_err();
-        assert!(error.contains("count changed"), "{error}");
+        assert!(error.to_string().contains("count changed"), "{error}");
         assert!(!plan.backup_path.exists());
+    }
+
+    #[test]
+    fn a_declined_elevation_prompt_ends_hosts_cleanup_as_a_declined_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = lpm_runner::local_domains::HostsFileCleanPlan {
+            path: dir.path().join("missing").join("hosts"),
+            backup_path: dir.path().join("hosts.bak"),
+            block_count: 1,
+        };
+        let declined = "Windows elevation was cancelled for the privileged hosts-file helper";
+
+        let error = apply_hosts_file_clean_plan_with(&plan, true, |count| {
+            assert_eq!(count, 1);
+            Err(ElevationError::Declined(declined.into()))
+        })
+        .unwrap_err();
+        let error = hosts_clean_error(&plan.path, error);
+
+        assert_eq!(error.error_code(), "confirmation_declined");
+        assert_eq!(error.to_string(), declined);
+
+        let failed = hosts_clean_error(
+            &plan.path,
+            ElevationError::Failed("privileged hosts-file helper exited with code 1".into()),
+        );
+        assert_eq!(failed.error_code(), "hosts");
+        assert!(
+            failed.to_string().contains("run `lpm hosts clean` again"),
+            "{failed}"
+        );
     }
 
     #[test]

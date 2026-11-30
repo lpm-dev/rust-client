@@ -3019,11 +3019,11 @@ fn prepare_local_hosts_file(
     };
 
     confirm_hosts_file_update(&plan, yes)?;
-    let lease = crate::commands::hosts::apply_hosts_file_plan_with_permission(&plan).map_err(|err| {
-        LpmError::Hosts(format!(
-            "local hosts file update failed for {}: {err}. Run `lpm dev` with permission to edit the hosts file (sudo on Unix, Administrator on Windows), or use `.localhost` hosts that do not need a hosts-file entry.",
+    let lease = crate::commands::hosts::apply_hosts_file_plan_with_permission(&plan).map_err(|error| {
+        error.into_error(|reason| LpmError::Hosts(format!(
+            "local hosts file update failed for {}: {reason}. Run `lpm dev` with permission to edit the hosts file (sudo on Unix, Administrator on Windows), or use `.localhost` hosts that do not need a hosts-file entry.",
             plan.path.display()
-        ))
+        )))
     })?;
     if lease.changed() {
         dev_ui::done("hosts file updated for local domains");
@@ -3534,8 +3534,13 @@ fn release_hosts_file(
     hosts_file: Option<lpm_runner::local_domains::ManagedHostsFile>,
 ) -> Result<(), LpmError> {
     if let Some(hosts_file) = hosts_file {
-        crate::commands::hosts::release_hosts_file_with_permission(hosts_file)
-            .map_err(|err| LpmError::Hosts(format!("local hosts file cleanup failed: {err}")))?;
+        crate::commands::hosts::release_hosts_file_with_permission(hosts_file).map_err(
+            |error| {
+                error.into_error(|reason| {
+                    LpmError::Hosts(format!("local hosts file cleanup failed: {reason}"))
+                })
+            },
+        )?;
     }
     Ok(())
 }

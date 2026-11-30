@@ -20,7 +20,8 @@ pub(crate) enum ElevationError {
         expect(dead_code, reason = "only UAC reports a declined prompt")
     )]
     Declined(String),
-    /// The helper couldn't run elevated, or exited unsuccessfully.
+    /// The change failed: the helper couldn't run elevated or exited
+    /// unsuccessfully, or the work around it failed.
     Failed(String),
 }
 
