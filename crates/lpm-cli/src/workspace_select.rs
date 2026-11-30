@@ -76,7 +76,7 @@ pub fn select_workspace_target_set(
                 test_patterns: &test_patterns,
             },
         )
-        .map_err(LpmError::Script)?
+        .map_err(LpmError::Workspace)?
     } else {
         HashSet::new()
     };
@@ -105,7 +105,6 @@ fn parse_filter_set(
     filters: &[String],
     follow_prod_deps_only: bool,
 ) -> Result<Vec<lpm_task::filter::FilterExpr>, LpmError> {
-    use lpm_task::filter::FilterEngine;
     let flag_name = if follow_prod_deps_only {
         "--filter-prod"
     } else {
@@ -113,16 +112,24 @@ fn parse_filter_set(
     };
     let mut exprs = Vec::with_capacity(filters.len());
     for raw in filters {
-        let parsed = FilterEngine::parse(raw).map_err(|e| {
-            LpmError::Script(format!(
-                "invalid {flag_name} {raw:?}: {e}\n  \
-                 (substring matching is not supported; use a glob like '*{raw}*' \
-                 if you intended a partial match.)"
-            ))
+        let parsed = parse_filter_expr(raw).map_err(|reason| LpmError::Usage {
+            kind: lpm_common::UsageKind::ValueValidation,
+            message: format!("invalid {flag_name} {raw:?}: {reason}"),
         })?;
         exprs.push(parsed);
     }
     Ok(exprs)
+}
+
+/// Parse one workspace filter expression, as `--filter`, `--filter-prod`
+/// and `lpm filter` take them. The error says why `raw` isn't one.
+pub(crate) fn parse_filter_expr(raw: &str) -> Result<lpm_task::filter::FilterExpr, String> {
+    lpm_task::filter::FilterEngine::parse(raw).map_err(|e| {
+        format!(
+            "{e}\n  (substring matching is not supported; use a glob like '*{raw}*' \
+             if you intended a partial match.)"
+        )
+    })
 }
 
 fn evaluate_filter_set(
@@ -150,7 +157,7 @@ fn evaluate_filter_set(
     );
     Ok(engine
         .evaluate(filters)
-        .map_err(|e| LpmError::Script(format!("filter error: {e}")))?
+        .map_err(|e| LpmError::Workspace(format!("filter error: {e}")))?
         .into_iter()
         .collect())
 }

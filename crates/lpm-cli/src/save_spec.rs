@@ -97,13 +97,6 @@ pub struct SaveConfig {
 }
 
 /// The valid save prefixes — never `*`. `Empty` means "exact, no prefix".
-//
-// variants are constructed by `SavePrefix::parse` (called by the
-// CLI flag parser in Step 5 and the config loader in Step 6). Until those
-// steps land, the helper is exercised only by tests, so the dead-code lint
-// flags the variants as unused. Safe to remove the allow once `--save-prefix`
-// is wired through clap.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SavePrefix {
     Caret,
@@ -120,22 +113,28 @@ impl SavePrefix {
         }
     }
 
-    /// Parse from a config / CLI string. Accepts `^`, `~`, and `""` only.
+    /// Parse a configured save-prefix. Accepts `^`, `~`, and `""` only.
     /// Rejects `*` — wildcards are an explicit-per-package opt-in, not a
     /// default save policy.
-    #[allow(dead_code)] // Wired in Step 5 (CLI flag) + Step 6 (config loader).
     pub fn parse(s: &str) -> Result<Self, LpmError> {
+        Self::parse_value(s).map_err(LpmError::Config)
+    }
+
+    /// Parse a save-prefix as [`SavePrefix::parse`] does; the error is the
+    /// message to show. The `--save-prefix` flag's parser.
+    pub fn parse_value(s: &str) -> Result<Self, String> {
         match s {
-			"^" => Ok(SavePrefix::Caret),
-			"~" => Ok(SavePrefix::Tilde),
-			"" => Ok(SavePrefix::Empty),
-			"*" => Err(LpmError::Registry(
-				"save-prefix '*' is not allowed: wildcards must be requested per-package via `pkg@*`".into(),
-			)),
-			other => Err(LpmError::Registry(format!(
-				"invalid save-prefix '{other}': expected '^', '~', or empty"
-			))),
-		}
+            "^" => Ok(SavePrefix::Caret),
+            "~" => Ok(SavePrefix::Tilde),
+            "" => Ok(SavePrefix::Empty),
+            "*" => Err(
+                "save-prefix '*' is not allowed: wildcards must be requested per-package via `pkg@*`"
+                    .into(),
+            ),
+            other => Err(format!(
+                "invalid save-prefix '{other}': expected '^', '~', or empty"
+            )),
+        }
     }
 
     fn render(self, resolved: &Version) -> String {

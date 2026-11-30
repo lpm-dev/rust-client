@@ -6,8 +6,8 @@ use clap::Args;
 #[derive(Args)]
 pub(crate) struct FetchArgs {
     /// Target platform for OS/CPU/libc package filters, e.g. linux/x64/glibc.
-    #[arg(long, value_name = "OS/ARCH[/LIBC]")]
-    pub(crate) platform: Option<String>,
+    #[arg(long, value_name = "OS/ARCH[/LIBC]", value_parser = commands::fetch::FetchPlatform::parse)]
+    pub(crate) platform: Option<commands::fetch::FetchPlatform>,
 }
 
 #[derive(Args)]
@@ -371,13 +371,13 @@ pub(crate) struct InstallArgs {
     /// - `lpm install react --filter web` adds react to web.
     ///
     /// Mutually exclusive with `-w`.
-    #[arg(long)]
+    #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
 
     /// Filter workspace members with production dependency closures.
     /// Same grammar as `--filter`, but `...` and `^...` do not walk
     /// `devDependencies` edges.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
 
     /// Ignore changed files matching this git-diff glob when evaluating
@@ -436,8 +436,13 @@ pub(crate) struct InstallArgs {
     /// via `pkg@*`. Mutually exclusive with `--exact` and `--tilde`.
     ///
     /// Example: `lpm install zod --save-prefix '~'` saves `"zod": "~4.3.6"`.
-    #[arg(long, value_name = "PREFIX", conflicts_with_all = ["exact", "tilde"])]
-    pub(crate) save_prefix: Option<String>,
+    #[arg(
+        long,
+        value_name = "PREFIX",
+        value_parser = crate::save_spec::SavePrefix::parse_value,
+        conflicts_with_all = ["exact", "tilde"]
+    )]
+    pub(crate) save_prefix: Option<crate::save_spec::SavePrefix>,
 
     /// Save matching package specs through the root catalog instead of
     /// writing a direct range. `--catalog` uses the default catalog and
@@ -569,13 +574,13 @@ pub(crate) struct UninstallArgs {
     ///
     /// Example: `lpm uninstall lodash --filter web` removes lodash from
     /// `packages/web/package.json` only.
-    #[arg(long)]
+    #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
 
     /// Filter workspace members with production dependency closures.
     /// Same grammar as `--filter`, but `...` and `^...` do not walk
     /// `devDependencies` edges.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
 
     /// Ignore changed files matching this git-diff glob when evaluating
@@ -940,13 +945,13 @@ pub(crate) struct DeployArgs {
 
     /// Filter expression identifying the member to deploy. Must match
     /// exactly one workspace member. Same grammar as `lpm run --filter`.
-    #[arg(long)]
+    #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
 
     /// Filter expression using production dependency closures. May be
     /// used instead of or alongside `--filter`; the combined result must
     /// still match exactly one workspace member.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
 
     /// Ignore changed files matching this git-diff glob when evaluating
@@ -1027,10 +1032,14 @@ pub(crate) struct PatchRemoveArgs {
 pub(crate) struct FilterArgs {
     /// Filter expressions. Multiple expressions union; use `!expr` to
     /// exclude. Same grammar as `lpm run --filter`.
+    #[arg(
+        required_unless_present = "filter_prod",
+        value_parser = super::parsers::parse_workspace_filter
+    )]
     pub(crate) exprs: Vec<String>,
 
     /// Filter expressions evaluated with production dependency closures.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
 
     /// Ignore changed files matching this git-diff glob when evaluating
@@ -1102,8 +1111,8 @@ pub(crate) struct GraphArgs {
     pub(crate) package: Option<String>,
 
     /// Output format: tree (default), dot, mermaid, json, stats, html.
-    #[arg(long, default_value = "tree", value_parser = ["tree", "dot", "mermaid", "json", "stats", "html"])]
-    pub(crate) format: String,
+    #[arg(long, value_enum, default_value_t = commands::graph::GraphFormat::Tree)]
+    pub(crate) format: commands::graph::GraphFormat,
 
     /// Explain why a package is in your tree (show its paths from root).
     #[arg(long, name = "WHY")]

@@ -15,25 +15,35 @@ struct ManagedToolRow {
     error: Option<String>,
 }
 
-/// Handle `lpm plugin` subcommands: list, update.
-pub async fn run(
-    action: &str,
-    plugin_name: Option<&str>,
-    json_output: bool,
-) -> Result<(), LpmError> {
-    if matches!(action, "list" | "ls" | "outdated") && plugin_name.is_some() {
-        return Err(LpmError::Script(format!(
-            "lpm plugin {action} does not accept a plugin name"
-        )));
-    }
+/// What `lpm plugin` does.
+#[derive(Clone, Debug, clap::Subcommand)]
+pub enum PluginCmd {
+    /// List installed managed plugins.
+    #[command(alias = "ls")]
+    List,
+    /// List managed plugins with a newer release.
+    Outdated,
+    /// Update a plugin to its latest version.
+    #[command(alias = "upgrade")]
+    Update {
+        /// Plugin to update; omit to update every plugin.
+        name: Option<String>,
+    },
+    /// Remove a plugin.
+    #[command(aliases = ["rm", "uninstall"])]
+    Remove {
+        /// Plugin to remove, as `<name>` for every version or `<name>@<version>`.
+        name: String,
+    },
+}
+
+/// Handle `lpm plugin` subcommands.
+pub async fn run(action: PluginCmd, json_output: bool) -> Result<(), LpmError> {
     match action {
-        "list" | "ls" => list(json_output).await,
-        "outdated" => outdated(json_output).await,
-        "update" | "upgrade" => update(plugin_name, json_output).await,
-        "remove" | "rm" | "uninstall" => remove(plugin_name, json_output),
-        _ => Err(LpmError::Script(format!(
-            "unknown plugin action: '{action}'. Available: list, outdated, update, remove"
-        ))),
+        PluginCmd::List => list(json_output).await,
+        PluginCmd::Outdated => outdated(json_output).await,
+        PluginCmd::Update { name } => update(name.as_deref(), json_output).await,
+        PluginCmd::Remove { name } => remove(&name, json_output),
     }
 }
 
@@ -318,11 +328,7 @@ fn version_is_newer(candidate: &str, current: &str) -> bool {
 }
 
 /// Remove a plugin (specific version or all versions).
-fn remove(plugin_name: Option<&str>, json_output: bool) -> Result<(), LpmError> {
-    let name = plugin_name.ok_or_else(|| {
-        LpmError::Script("missing plugin name. Usage: lpm plugin remove <name>[@version]".into())
-    })?;
-
+fn remove(name: &str, json_output: bool) -> Result<(), LpmError> {
     // Check if name contains @ for specific version: "oxlint@1.57.0"
     let (plugin, version) = if let Some((n, v)) = name.split_once('@') {
         (n, Some(v))
@@ -331,7 +337,7 @@ fn remove(plugin_name: Option<&str>, json_output: bool) -> Result<(), LpmError> 
     };
 
     if PROJECT_OWNED_TOOLS.contains(&plugin) {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Plugin(format!(
             "{plugin} is project-owned. Use `lpm uninstall {plugin}` or edit package.json dependencies."
         )));
     }
@@ -428,7 +434,7 @@ fn remove_engine_plugin(
 async fn update(plugin_name: Option<&str>, json_output: bool) -> Result<(), LpmError> {
     if let Some(name) = plugin_name {
         if PROJECT_OWNED_TOOLS.contains(&name) {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Plugin(format!(
                 "{name} is project-owned and is not updated by `lpm plugin update`. \
                  Use `lpm outdated` or `lpm upgrade`."
             )));

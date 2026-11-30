@@ -61,13 +61,13 @@ pub(crate) struct RunArgs {
     /// Note: removed the legacy substring matcher per design
     /// decision D2. `--filter core` no longer matches `@babel/core` —
     /// write `--filter '*/core'` for that.
-    #[arg(long)]
+    #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
 
     /// Filter workspace packages with production dependency closures.
     /// Same grammar as `--filter`, but `...` and `^...` do not walk
     /// `devDependencies` edges.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
 
     /// Exit with a non-zero status if no workspace package matches the

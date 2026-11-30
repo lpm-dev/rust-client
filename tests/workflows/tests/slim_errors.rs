@@ -26,7 +26,7 @@ fn assert_no_miette_frame(output: &std::process::Output, command_name: &str) {
 }
 
 #[test]
-fn run_workspace_concurrency_validation_error_renders_as_slim_error() {
+fn run_workspace_concurrency_without_a_selector_is_a_slim_usage_error_exiting_two() {
     let project = TempProject::empty(
         r#"{"name":"slim-error-run","version":"1.0.0","scripts":{"build":"node -e \"\" "}}"#,
     );
@@ -42,19 +42,17 @@ fn run_workspace_concurrency_validation_error_renders_as_slim_error() {
         .output()
         .expect("failed to run lpm run validation repro");
 
-    assert_failed(&output, "lpm run --workspace-concurrency");
+    assert_eq!(output.status.code(), Some(2), "a usage error exits 2");
     assert_no_miette_frame(&output, "lpm run --workspace-concurrency");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("✗ Script error"),
+        stderr.contains("✗ Invalid command line"),
         "stderr should carry slim failure headline:\n{stderr}"
     );
     assert!(
-        stderr.contains(
-            "reason --workspace-concurrency requires --all, --filter, --filter-prod, or --affected"
-        ),
-        "stderr should carry validation reason:\n{stderr}"
+        stderr.contains("--workspace-concurrency") && stderr.contains("--all"),
+        "stderr should name the flag and the selectors it needs:\n{stderr}"
     );
 }
 
@@ -73,8 +71,8 @@ fn startup_env_validation_error_renders_as_slim_error() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("✗ Registry error"),
-        "stderr should carry slim registry failure headline:\n{stderr}"
+        stderr.contains("✗ Config error"),
+        "stderr should carry slim config failure headline:\n{stderr}"
     );
     assert!(
         stderr.contains("reason LPM_PROVENANCE_ENFORCE has unknown value `maybe`; must be one of: deny | warn | off"),
@@ -98,7 +96,7 @@ fn startup_env_validation_error_under_json_emits_single_envelope() {
     let envelope: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("stdout should be one JSON envelope");
     assert_eq!(envelope["success"], serde_json::json!(false));
-    assert_eq!(envelope["error_code"], serde_json::json!("registry"));
+    assert_eq!(envelope["error_code"], serde_json::json!("config"));
     assert!(
         envelope["error"]
             .as_str()

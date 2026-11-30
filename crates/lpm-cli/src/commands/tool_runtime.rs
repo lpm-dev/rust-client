@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) fn boundary(project_dir: &Path) -> Result<PathBuf, LpmError> {
     Ok(lpm_workspace::find_workspace_root(project_dir)
-        .map_err(|error| LpmError::Script(format!("workspace error: {error}")))?
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
         .or_else(|| lpm_workspace::find_project_root(project_dir))
         .unwrap_or_else(|| project_dir.to_path_buf()))
 }
@@ -47,7 +47,7 @@ impl InstalledRuntimes {
 fn detected_runtimes(
     project: &Path,
 ) -> Result<Vec<lpm_runtime::detect::DetectedRuntimeVersion>, LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json(project).map_err(LpmError::Script)?;
+    let config = lpm_runner::lpm_json::read_lpm_json(project).map_err(LpmError::Task)?;
     let runtime = |name| {
         config
             .as_ref()

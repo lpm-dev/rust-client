@@ -143,7 +143,7 @@ impl ToolOutcome {
             Some(0) if self.error.is_none() => Ok(()),
             Some(code) if code != 0 => Err(LpmError::ExitCode(code)),
             _ => {
-                Err(LpmError::Script(self.error.clone().unwrap_or_else(|| {
+                Err(LpmError::Plugin(self.error.clone().unwrap_or_else(|| {
                     "tool exited without an exit code".into()
                 })))
             }
@@ -244,7 +244,7 @@ pub(super) fn selected_schedule_state(
             .map(|index| ws_graph.members[*index].name.as_str())
             .collect::<Vec<_>>();
         blocked.sort_unstable();
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Workspace(format!(
             "dependency cycle detected in selected workspace packages: {}",
             blocked.join(", ")
         )));
@@ -339,8 +339,8 @@ mod tests {
             ..Default::default()
         };
         match spawn_failure.into_result() {
-            Err(LpmError::Script(msg)) => assert_eq!(msg, "spawn failed"),
-            other => panic!("expected Script error, got: {other:?}"),
+            Err(LpmError::Plugin(msg)) => assert_eq!(msg, "spawn failed"),
+            other => panic!("expected Plugin error, got: {other:?}"),
         }
     }
 

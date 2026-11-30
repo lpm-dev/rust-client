@@ -7,5 +7,8 @@ const VAULT_UNAVAILABLE_MESSAGE: &str =
 #[allow(unused_variables)]
 pub async fn run(action: &str, json_output: bool) -> Result<(), LpmError> {
     let _ = (action, json_output);
-    Err(LpmError::Script(VAULT_UNAVAILABLE_MESSAGE.into()))
+    Err(LpmError::Usage {
+        kind: lpm_common::UsageKind::InvalidSubcommand,
+        message: VAULT_UNAVAILABLE_MESSAGE.into(),
+    })
 }

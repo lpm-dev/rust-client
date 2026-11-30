@@ -32,18 +32,30 @@ use serde_json::Value;
 /// `lpm schema lpm.config.json --out <path>` and the drift-guard test.
 pub const LPM_CONFIG_SCHEMA: &str = include_str!("../../schemas/lpm.config.schema.json");
 
+/// The config files `lpm schema` has a schema for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SchemaKind {
+    #[value(name = "lpm.json")]
+    LpmJson,
+    #[value(name = "lpm.config.json")]
+    LpmConfigJson,
+}
+
 /// Run the `lpm schema <kind>` subcommand.
-pub fn run(kind: &str, out: Option<&str>) -> Result<(), LpmError> {
+pub fn run(kind: SchemaKind, out: Option<&str>) -> Result<(), LpmError> {
     match out {
         Some(path) => {
             let schema_text = render(kind)?;
-            std::fs::write(path, &schema_text)
-                .map_err(|e| LpmError::Script(format!("could not write {path}: {e}")))?;
+            std::fs::write(path, &schema_text).map_err(|e| {
+                LpmError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("could not write {path}: {e}"),
+                ))
+            })?;
         }
         None => {
             let schema_value = render_value(kind)?;
-            let answer = crate::output::format_json_answer(&schema_value)
-                .map_err(|e| LpmError::Script(format!("could not serialize schema: {e}")))?;
+            let answer = crate::output::format_json_answer(&schema_value)?;
             println!("{answer}");
         }
     }
@@ -54,29 +66,24 @@ pub fn run(kind: &str, out: Option<&str>) -> Result<(), LpmError> {
 ///
 /// Public so the drift-guard test (and any future external consumer)
 /// can produce the canonical bytes without going through the CLI.
-pub fn render(kind: &str) -> Result<String, LpmError> {
+pub fn render(kind: SchemaKind) -> Result<String, LpmError> {
     let value = render_value(kind)?;
     render_pretty(&value)
 }
 
-fn render_value(kind: &str) -> Result<Value, LpmError> {
-    let value = match kind {
-        "lpm.json" => lpm_runner::lpm_json::generate_schema(),
-        "lpm.config.json" => serde_json::from_str::<Value>(LPM_CONFIG_SCHEMA).map_err(|e| {
-            LpmError::Script(format!("baked-in lpm.config.json schema is invalid: {e}"))
-        })?,
-        other => {
-            return Err(LpmError::Script(format!(
-                "unknown schema '{other}' — expected one of: lpm.json, lpm.config.json"
-            )));
+fn render_value(kind: SchemaKind) -> Result<Value, LpmError> {
+    Ok(match kind {
+        SchemaKind::LpmJson => lpm_runner::lpm_json::generate_schema(),
+        SchemaKind::LpmConfigJson => {
+            serde_json::from_str::<Value>(LPM_CONFIG_SCHEMA).map_err(|e| {
+                LpmError::Internal(format!("baked-in lpm.config.json schema is invalid: {e}"))
+            })?
         }
-    };
-    Ok(value)
+    })
 }
 
 fn render_pretty(value: &Value) -> Result<String, LpmError> {
-    serde_json::to_string_pretty(value)
-        .map_err(|e| LpmError::Script(format!("could not serialize schema: {e}")))
+    Ok(serde_json::to_string_pretty(value)?)
 }
 
 #[cfg(test)]
@@ -96,7 +103,7 @@ mod tests {
 
     #[test]
     fn render_lpm_json_returns_json_with_id() {
-        let text = render("lpm.json").expect("lpm.json schema renders");
+        let text = render(SchemaKind::LpmJson).expect("lpm.json schema renders");
         let parsed: serde_json::Value =
             serde_json::from_str(&text).expect("rendered output is JSON");
         assert_eq!(
@@ -107,7 +114,7 @@ mod tests {
 
     #[test]
     fn render_lpm_config_json_returns_json_with_id() {
-        let text = render("lpm.config.json").expect("lpm.config.json schema renders");
+        let text = render(SchemaKind::LpmConfigJson).expect("lpm.config.json schema renders");
         let parsed: serde_json::Value =
             serde_json::from_str(&text).expect("rendered output is JSON");
         assert_eq!(
@@ -117,24 +124,8 @@ mod tests {
     }
 
     #[test]
-    fn render_unknown_kind_errors_with_friendly_message() {
-        let err = render("package.json").expect_err("unknown kind must error");
-        match err {
-            LpmError::Script(msg) => {
-                assert!(msg.contains("unknown schema"), "msg: {msg}");
-                assert!(msg.contains("lpm.json"), "must list valid kinds: {msg}");
-                assert!(
-                    msg.contains("lpm.config.json"),
-                    "must list valid kinds: {msg}"
-                );
-            }
-            other => panic!("expected Script error, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn render_writes_pretty_printed_json() {
-        let text = render("lpm.json").unwrap();
+        let text = render(SchemaKind::LpmJson).unwrap();
         // Pretty-printed JSON should have at least one indented line.
         assert!(text.contains("\n  "), "schema must be pretty-printed");
     }

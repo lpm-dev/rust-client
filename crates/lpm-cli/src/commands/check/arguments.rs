@@ -43,7 +43,9 @@ impl Arguments {
                 .first()
                 .is_some_and(|arg| matches!(arg.as_str(), "--api" | "--lsp"))
         {
-            return Err(error("tsgo server modes are not supported by lpm check"));
+            return Err(usage_error(
+                "tsgo server modes are not supported by lpm check",
+            ));
         }
         let mut audit = Audit {
             build: args
@@ -59,7 +61,7 @@ impl Arguments {
             audit.version || audit.help || audit.all || audit.show_config
         };
         if (!audit.build && audit.init) || (audit.build && audit.clean && !finite) {
-            return Err(error(
+            return Err(usage_error(
                 "lpm check does not create configuration or clean build outputs; run the compiler directly for --init or --clean",
             ));
         }
@@ -82,7 +84,9 @@ impl Audit {
     ) -> Result<(), LpmError> {
         self.tokens = self.tokens.saturating_add(args.len());
         if self.tokens > MAX_ARGUMENTS {
-            return Err(error("compiler arguments exceed the 65536-token limit"));
+            return Err(usage_error(
+                "compiler arguments exceed the 65536-token limit",
+            ));
         }
         let mut index = 0;
         while index < args.len() {
@@ -132,16 +136,16 @@ impl Audit {
         engine: CheckEngine,
     ) -> Result<PathBuf, LpmError> {
         if self.stack.len() >= MAX_DEPTH {
-            return Err(error(
+            return Err(usage_error(
                 "compiler response files exceed the 16-level nesting limit",
             ));
         }
         let path = cwd.join(file);
         let canonical = path
             .canonicalize()
-            .map_err(|e| error(format!("cannot read response file {}: {e}", path.display())))?;
+            .map_err(|e| unreadable_response_file(&path, &e))?;
         if self.stack.contains(&canonical) {
-            return Err(error(format!(
+            return Err(usage_error(format!(
                 "recursive compiler response file: {}",
                 path.display()
             )));
@@ -155,9 +159,9 @@ impl Audit {
         }
         let input = options
             .open(&canonical)
-            .map_err(|e| error(format!("cannot read response file {}: {e}", path.display())))?;
+            .map_err(|e| unreadable_response_file(&path, &e))?;
         if !input.metadata()?.is_file() {
-            return Err(error(format!(
+            return Err(usage_error(format!(
                 "response file is not a regular file: {}",
                 path.display()
             )));
@@ -168,7 +172,7 @@ impl Audit {
             .read_to_end(&mut bytes)?;
         self.bytes += bytes.len();
         if self.bytes > MAX_RESPONSE_BYTES {
-            return Err(error(
+            return Err(usage_error(
                 "compiler response files exceed the 4 MiB input limit",
             ));
         }
@@ -197,10 +201,9 @@ impl Audit {
         if self.snapshots.is_none() {
             self.snapshots = Some(tempfile::Builder::new().prefix("lpm-check-").tempdir()?);
         }
-        let dir = self
-            .snapshots
-            .as_ref()
-            .ok_or_else(|| error("response snapshot directory is unavailable"))?;
+        let dir = self.snapshots.as_ref().ok_or_else(|| {
+            LpmError::Internal("response snapshot directory is unavailable".into())
+        })?;
         let snapshot = dir.path().join(format!("{}.args", self.next_snapshot));
         self.next_snapshot += 1;
         std::fs::write(&snapshot, captured)?;
@@ -209,8 +212,9 @@ impl Audit {
 }
 
 fn snapshot_text(path: &Path) -> Result<&str, LpmError> {
-    path.to_str()
-        .ok_or_else(|| error("compiler response snapshots require a UTF-8 temporary directory"))
+    path.to_str().ok_or_else(|| {
+        LpmError::Internal("compiler response snapshots require a UTF-8 temporary directory".into())
+    })
 }
 
 fn quote_response_token(value: &str) -> Result<String, LpmError> {
@@ -218,8 +222,9 @@ fn quote_response_token(value: &str) -> Result<String, LpmError> {
         return Ok(value.to_owned());
     }
     if value.contains('"') {
-        return Err(error(
-            "compiler response snapshots require a temporary directory without both quotes and whitespace",
+        return Err(LpmError::Internal(
+            "compiler response snapshots require a temporary directory without both quotes and whitespace"
+                .into(),
         ));
     }
     Ok(format!("\"{value}\""))
@@ -301,7 +306,7 @@ fn tokenize(text: &str) -> Result<Vec<(Range<usize>, String)>, LpmError> {
                 index += 1;
             }
             if index == bytes.len() {
-                return Err(error(
+                return Err(usage_error(
                     "unterminated quoted string in compiler response file",
                 ));
             }
@@ -316,7 +321,7 @@ fn tokenize(text: &str) -> Result<Vec<(Range<usize>, String)>, LpmError> {
         };
         tokens.push((start..index, value));
         if tokens.len() > MAX_ARGUMENTS {
-            return Err(error(
+            return Err(usage_error(
                 "compiler response file exceeds the 65536-token limit",
             ));
         }
@@ -328,7 +333,7 @@ fn decode_response(bytes: &[u8]) -> Result<String, LpmError> {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         let little = bytes[0] == 0xff;
         if !bytes.len().is_multiple_of(2) {
-            return Err(error("invalid UTF-16 compiler response file"));
+            return Err(usage_error("invalid UTF-16 compiler response file"));
         }
         let units = bytes[2..].as_chunks::<2>().0.iter().map(|&unit| {
             if little {
@@ -339,7 +344,7 @@ fn decode_response(bytes: &[u8]) -> Result<String, LpmError> {
         });
         char::decode_utf16(units)
             .collect::<Result<String, _>>()
-            .map_err(|_| error("invalid UTF-16 compiler response file"))
+            .map_err(|_| usage_error("invalid UTF-16 compiler response file"))
     } else {
         String::from_utf8(
             bytes
@@ -347,10 +352,22 @@ fn decode_response(bytes: &[u8]) -> Result<String, LpmError> {
                 .unwrap_or(bytes)
                 .to_vec(),
         )
-        .map_err(|_| error("invalid UTF-8 compiler response file"))
+        .map_err(|_| usage_error("invalid UTF-8 compiler response file"))
     }
 }
 
-fn error(message: impl Into<String>) -> LpmError {
-    LpmError::Script(message.into())
+/// A compiler argument, or a response file's contents, that `lpm check`
+/// can't pass on.
+fn usage_error(message: impl Into<String>) -> LpmError {
+    LpmError::Usage {
+        kind: lpm_common::UsageKind::ValueValidation,
+        message: message.into(),
+    }
+}
+
+fn unreadable_response_file(path: &Path, error: &std::io::Error) -> LpmError {
+    LpmError::Io(std::io::Error::new(
+        error.kind(),
+        format!("cannot read response file {}: {error}", path.display()),
+    ))
 }

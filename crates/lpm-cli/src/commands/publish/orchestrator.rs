@@ -1764,8 +1764,7 @@ async fn execute_prepared_inner(
                 .map_prompt_err(|e| LpmError::Registry(e.to_string()))?;
 
             if !confirm {
-                install_ui::skipped("Publish cancelled");
-                return Ok(PublishExecutionReport::successful(json_output));
+                return Err(LpmError::ConfirmationDeclined("Publish cancelled".into()));
             }
         }
     }

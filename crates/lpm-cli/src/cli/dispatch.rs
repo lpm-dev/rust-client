@@ -425,7 +425,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
 
     let allow_background_update = command_allows_background_update(command);
     let sync_result: Option<std::result::Result<(), lpm_common::LpmError>> = match command {
-        Commands::Schema(args) => Some(commands::schema::run(&args.kind, args.out.as_deref())),
+        Commands::Schema(args) => Some(commands::schema::run(args.kind, args.out.as_deref())),
         Commands::Env(args) => {
             let json = cli.json;
             commands::env::try_run_local_sync(
@@ -815,7 +815,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 platform,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            commands::fetch::run(&client, &cwd, platform.as_deref(), cli.json).await
+            commands::fetch::run(&client, &cwd, platform, cli.json).await
         }
         Commands::Tidy(args) => {
             let lifecycle_args::TidyArgs {
@@ -961,10 +961,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 overrides.save_flags = save_spec::SaveFlags {
                     exact,
                     tilde,
-                    save_prefix: save_prefix
-                        .as_deref()
-                        .map(save_spec::SavePrefix::parse)
-                        .transpose()?,
+                    save_prefix,
                 };
                 overrides.advisor_override = advisor;
                 overrides.strict_sandbox = strict_sandbox || paranoid;
@@ -1158,19 +1155,12 @@ async fn async_main(cli: Cli) -> Result<()> {
             );
 
 
-            // build the SaveFlags struct from the per-command CLI
-            // overrides. clap already enforces mutual exclusion between
-            // `--exact`, `--tilde`, and `--save-prefix`, so at most one of
-            // these is set. `--save-prefix` strings are validated here so
-            // bad values fail before we touch the install pipeline.
-            let parsed_save_prefix = match save_prefix.as_deref() {
-                Some(s) => Some(save_spec::SavePrefix::parse(s)?),
-                None => None,
-            };
+            // clap already enforces mutual exclusion between `--exact`,
+            // `--tilde`, and `--save-prefix`, so at most one of these is set.
             let save_flags = save_spec::SaveFlags {
                 exact,
                 tilde,
-                save_prefix: parsed_save_prefix,
+                save_prefix,
             };
 
             let add_options = commands::install::AddInstallOptions {
@@ -2711,11 +2701,8 @@ async fn async_main(cli: Cli) -> Result<()> {
             commands::sbom::run(&client, &cwd, format, output.as_deref(), registry_metadata).await
         }
         Commands::Plugin(args) => {
-            let build_args::PluginArgs {
-                action,
-                name,
-            } = args;
-            commands::plugin::run(&action, name.as_deref(), cli.json).await
+            let build_args::PluginArgs { action } = args;
+            commands::plugin::run(action, cli.json).await
         }
         Commands::Lint(args) => {
             let build_args::LintArgs {
@@ -3386,7 +3373,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 package.as_deref(),
                 why.as_deref(),
                 why_path_limit,
-                &format,
+                format,
                 depth.map(std::num::NonZeroUsize::get),
                 filter.as_deref(),
                 prod,
@@ -3408,7 +3395,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 None,
                 Some(package.as_str()),
                 paths.limit(),
-                "tree",
+                commands::graph::GraphFormat::Tree,
                 depth.map(std::num::NonZeroUsize::get),
                 None,
                 false,
@@ -3604,7 +3591,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             commands::self_update::run(cli.json, args.refresh, args.channel).await
         }
         Commands::Completions(_) => unreachable!("completions returned before startup"),
-        Commands::Schema(args) => commands::schema::run(&args.kind, args.out.as_deref()),
+        Commands::Schema(args) => commands::schema::run(args.kind, args.out.as_deref()),
         Commands::InternalUpdateCheck => {
             // hidden subcommand — unconditionally refresh the
             // update cache. The parent already checked is_stale() before

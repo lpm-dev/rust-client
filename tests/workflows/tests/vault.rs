@@ -63,6 +63,9 @@ fn vault_command_under_json_emits_unavailable_error_envelope() {
         panic!("vault --json unavailable path must emit JSON: {e}\n---\n{stdout}")
     });
     assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(envelope["error_code"], serde_json::json!("usage"));
+    assert_eq!(envelope["kind"], serde_json::json!("invalid_subcommand"));
+    assert_eq!(out.status.code(), Some(2), "an unavailable command exits 2");
 
     let combined = format!("{}{}", envelope, String::from_utf8_lossy(&out.stderr));
     assert!(

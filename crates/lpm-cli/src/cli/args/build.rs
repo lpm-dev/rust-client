@@ -7,10 +7,8 @@ use clap::Args;
 
 #[derive(Args)]
 pub(crate) struct PluginArgs {
-    /// Action: `list` (alias `ls`), `outdated`, `update` (alias `upgrade`), `remove` (aliases `rm`, `uninstall`).
-    pub(crate) action: String,
-    /// Plugin name. Optional for `update` (omit to update all); required for `remove`.
-    pub(crate) name: Option<String>,
+    #[command(subcommand)]
+    pub(crate) action: crate::commands::plugin::PluginCmd,
 }
 
 #[derive(Args)]
@@ -26,10 +24,10 @@ pub(crate) struct LintArgs {
     /// path glob (`./apps/*`), path exact (`{./apps/web}`),
     /// git ref (`[origin/main]`), forward closure (`foo...`, `foo^...`),
     /// reverse closure (`...foo`, `...^foo`), exclusion (`!foo`).
-    #[arg(long)]
+    #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
     /// Filter workspace packages with production dependency closures.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
     /// Run only in packages affected by git changes (vs base branch).
     #[arg(long, conflicts_with = "all")]
@@ -65,10 +63,10 @@ pub(crate) struct FmtArgs {
     pub(crate) all: bool,
     /// Filter workspace packages with the grammar. Can be passed
     /// multiple times: `--filter foo --filter bar` unions the two sets.
-    #[arg(long)]
+    #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
     /// Filter workspace packages with production dependency closures.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
     /// Run only in packages affected by git changes (vs base branch).
     #[arg(long)]
@@ -100,10 +98,10 @@ pub(crate) struct CheckArgs {
     pub(crate) all: bool,
     /// Filter workspace packages with the grammar. Can be passed
     /// multiple times: `--filter foo --filter bar` unions the two sets.
-    #[arg(long)]
+    #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
     /// Filter workspace packages with production dependency closures.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
     /// Run only in packages affected by git changes (vs base branch).
     #[arg(long)]
@@ -138,10 +136,10 @@ pub(crate) struct BundleArgs {
     pub(crate) all: bool,
     /// Filter workspace packages with the grammar. Can be passed
     /// multiple times: `--filter foo --filter bar` unions the two sets.
-    #[arg(long)]
+    #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
     /// Filter workspace packages with production dependency closures.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
     /// Run only in packages affected by git changes (vs base branch).
     #[arg(long)]
@@ -194,10 +192,10 @@ pub(crate) struct PackArgs {
     pub(crate) all: bool,
     /// Filter workspace packages with the grammar. Can be passed
     /// multiple times: `--filter foo --filter bar` unions the two sets.
-    #[arg(long)]
+    #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
     /// Filter workspace packages with production dependency closures.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
     /// Run only in packages affected by git changes (vs base branch).
     #[arg(long)]
@@ -264,10 +262,10 @@ pub(crate) struct TestArgs {
     pub(crate) all: bool,
     /// Filter workspace packages with the grammar. Can be passed
     /// multiple times: `--filter foo --filter bar` unions the two sets.
-    #[arg(long)]
+    #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
     /// Filter workspace packages with production dependency closures.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
     /// Run only in packages affected by git changes (vs base branch).
     #[arg(long)]
@@ -312,10 +310,10 @@ pub(crate) struct BenchArgs {
     pub(crate) all: bool,
     /// Filter workspace packages with the grammar. Can be passed
     /// multiple times: `--filter foo --filter bar` unions the two sets.
-    #[arg(long)]
+    #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
     /// Filter workspace packages with production dependency closures.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
     /// Run only in packages affected by git changes (vs base branch).
     #[arg(long)]
@@ -667,7 +665,8 @@ pub(crate) struct CompletionsArgs {
 #[derive(Args)]
 pub(crate) struct SchemaArgs {
     /// Which schema to emit. Accepts `lpm.json` or `lpm.config.json`.
-    pub(crate) kind: String,
+    #[arg(value_enum)]
+    pub(crate) kind: crate::commands::schema::SchemaKind,
     /// Write to this path instead of stdout.
     #[arg(long, short = 'o')]
     pub(crate) out: Option<String>,

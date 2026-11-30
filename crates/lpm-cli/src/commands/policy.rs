@@ -301,7 +301,7 @@ fn run_doctor(extension: Option<&str>, json_output: bool) -> Result<(), LpmError
             .iter()
             .find(|config| config.name() == extension)
             .ok_or_else(|| {
-                LpmError::Script(format!("policy extension `{extension}` is not configured"))
+                LpmError::NotFound(format!("policy extension `{extension}` is not configured"))
             })?;
         scoped_configs = vec![config.clone()];
         scoped_configs.as_slice()
@@ -328,7 +328,7 @@ async fn run_test(
         .iter()
         .find(|config| config.name() == extension)
         .ok_or_else(|| {
-            LpmError::Script(format!("policy extension `{extension}` is not configured"))
+            LpmError::NotFound(format!("policy extension `{extension}` is not configured"))
         })?;
     let outcome = run_policy_extension_test(config, project_dir, &name, &version).await?;
 
@@ -508,8 +508,7 @@ fn validate_policy_extension_command_available(
 }
 
 fn print_json(value: &serde_json::Value) -> Result<(), LpmError> {
-    let output = serde_json::to_string_pretty(value)
-        .map_err(|error| LpmError::Script(format!("failed to serialize policy output: {error}")))?;
+    let output = serde_json::to_string_pretty(value)?;
     println!("{output}");
     Ok(())
 }

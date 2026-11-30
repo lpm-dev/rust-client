@@ -27,8 +27,7 @@ pub async fn run(
     };
     let otp = otp.map(|code| OtpCode::parse(code, COMMAND)).transpose()?;
     if !confirmed(&target, yes, json_output)? {
-        install_ui::skipped("Unpublish cancelled");
-        return Ok(());
+        return Err(LpmError::ConfirmationDeclined("Unpublish cancelled".into()));
     }
 
     if !json_output {

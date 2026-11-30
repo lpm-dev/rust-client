@@ -782,15 +782,15 @@ impl BoundUpdateCommand {
                 .unwrap_or_else(|| Path::new(std::path::MAIN_SEPARATOR_STR)),
         );
         let child = lpm_sandbox::spawn_tracked_command(&mut command).map_err(|error| {
-            LpmError::Script(format!("failed to run {}: {error}", self.logical_name))
+            LpmError::SelfUpdate(format!("failed to run {}: {error}", self.logical_name))
         })?;
         let status = crate::commands::rebuild::process_tree::wait_with_timeout(
             child,
             &MANAGER_UPDATE_TIMEOUT,
         )
-        .map_err(|error| LpmError::Script(format!("{} {error}", self.logical_name)))?;
+        .map_err(|error| LpmError::SelfUpdate(format!("{} {error}", self.logical_name)))?;
         if !status.success() {
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::SelfUpdate(format!(
                 "{} exited with code {}",
                 self.logical_name,
                 status.code().unwrap_or(-1)

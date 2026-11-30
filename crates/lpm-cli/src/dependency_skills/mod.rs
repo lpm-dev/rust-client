@@ -755,7 +755,7 @@ fn skill_work(project_dir: &Path, settings: Settings) -> Result<Option<SkillWork
         return Ok(None);
     }
     let manifest = serde_json::from_str(lpm_common::strip_utf8_bom_str(&text))
-        .map_err(|error| LpmError::Registry(format!("invalid {}: {error}", path.display())))?;
+        .map_err(|error| LpmError::PackageJson(format!("invalid {}: {error}", path.display())))?;
     Ok(Some(SkillWork {
         manifest,
         importers,

@@ -241,7 +241,7 @@ pub(super) fn discover_workspace_for_publish(
     )
     .map_err(|error| LpmError::Workspace(error.to_string()))?
     .ok_or_else(|| {
-        LpmError::Registry(
+        LpmError::PackageJson(
             "package.json uses workspace: or catalog: dependencies outside a workspace".to_string(),
         )
     })?;
@@ -253,7 +253,7 @@ pub(super) fn discover_workspace_for_publish(
     .map_err(|error| LpmError::Workspace(error.to_string()))?;
     workspace.map_or_else(
         || {
-            Err(LpmError::Registry(
+            Err(LpmError::PackageJson(
                 "package.json uses workspace: or catalog: dependencies outside a workspace"
                     .to_string(),
             ))
@@ -307,28 +307,28 @@ pub(crate) fn read_publish_manifest_from_source(
     )?;
     let pkg_json: serde_json::Value =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
-            .map_err(|e| LpmError::Registry(e.to_string()))?;
+            .map_err(|e| LpmError::PackageJson(e.to_string()))?;
     validate_publish_dependency_fields(&pkg_json)?;
 
     let name = pkg_json
         .get("name")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| LpmError::Registry("package.json missing \"name\"".into()))?
+        .ok_or_else(|| LpmError::PackageJson("package.json missing \"name\"".into()))?
         .to_string();
 
     let version = pkg_json
         .get("version")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| LpmError::Registry("package.json missing \"version\"".into()))?
+        .ok_or_else(|| LpmError::PackageJson("package.json missing \"version\"".into()))?
         .to_string();
     validate_publish_version(&version).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::PackageJson(format!(
             "package.json \"version\" must be a valid semantic version (got \"{version}\"): {error}"
         ))
     })?;
     if let Some(private) = pkg_json.get("private") {
         let Some(private) = private.as_bool() else {
-            return Err(LpmError::Registry(
+            return Err(LpmError::PackageJson(
                 "package.json \"private\" must be a boolean when present".into(),
             ));
         };
@@ -395,7 +395,7 @@ pub(crate) fn select_publish_projection(
         relative,
     )?
     .ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::PackageJson(format!(
             "package.json publishConfig.directory does not exist or is not a safe directory: {}",
             projection_path.display(),
         ))
@@ -423,12 +423,12 @@ fn validate_publish_dependency_fields(pkg_json: &serde_json::Value) -> Result<()
             continue;
         };
         let Some(dependencies) = dependencies.as_object() else {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::PackageJson(format!(
                 "package.json \"{field}\" must be an object of package names to string ranges"
             )));
         };
         if let Some((name, _)) = dependencies.iter().find(|(_, range)| !range.is_string()) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::PackageJson(format!(
                 "package.json \"{field}\" range for \"{}\" must be a string",
                 lpm_common::sanitize_terminal_inline(name),
             )));
@@ -551,14 +551,14 @@ fn prepare_publish_project_from_manifest_with_hook(
     let mut prepared_package_json = package_json_content.into_bytes();
     if publish_common::package_json_value_requires_workspace_projection(&pkg_json) {
         let workspace = workspace.ok_or_else(|| {
-            LpmError::Registry(
+            LpmError::PackageJson(
                 "package.json uses workspace: or catalog: dependencies outside a workspace"
                     .to_string(),
             )
         })?;
         publish_common::rewrite_workspace_deps_in_package_json_value(&mut pkg_json, workspace)?;
         prepared_package_json = serde_json::to_vec_pretty(&pkg_json).map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::PackageJson(format!(
                 "failed to serialize projected package.json while preparing publish metadata: {error}"
             ))
         })?;

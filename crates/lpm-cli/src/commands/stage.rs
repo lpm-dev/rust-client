@@ -199,8 +199,7 @@ async fn publish_current_project_locked(
             .interact()
             .map_prompt_err(|e| LpmError::Registry(e.to_string()))?;
             if !confirm {
-                install_ui::skipped("Stage cancelled");
-                return Ok(());
+                return Err(LpmError::ConfirmationDeclined("Stage cancelled".into()));
             }
         }
     }

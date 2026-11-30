@@ -7,6 +7,31 @@ use std::ffi::OsStr;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+/// How `lpm graph` renders the dependency graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum GraphFormat {
+    Tree,
+    Dot,
+    Mermaid,
+    Json,
+    Stats,
+    Html,
+}
+
+impl GraphFormat {
+    /// The name `--format` takes for this format.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::Dot => "dot",
+            Self::Mermaid => "mermaid",
+            Self::Json => "json",
+            Self::Stats => "stats",
+            Self::Html => "html",
+        }
+    }
+}
+
 /// Run the `lpm graph` command.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -14,7 +39,7 @@ pub async fn run(
     package: Option<&str>,
     why: Option<&str>,
     why_path_limit: Option<usize>,
-    format: &str,
+    format: GraphFormat,
     max_depth: Option<usize>,
     filter: Option<&str>,
     prod_only: bool,
@@ -28,16 +53,20 @@ pub async fn run(
     // `--format html`). Surface a one-line warning so the user sees the
     // flag has no effect in this configuration. Suppressed under --json
     // to keep the JSON contract clean.
-    if no_open && format != "html" && !json_output {
+    if no_open && format != GraphFormat::Html && !json_output {
         install_ui::warn(
             "--no-open has no effect without `--format html` (other formats write to stdout).",
         );
     }
 
-    let format = if json_output { "json" } else { format };
+    let format = if json_output {
+        GraphFormat::Json
+    } else {
+        format
+    };
     let selected =
         lpm_lockfile::Lockfile::read_project_view_with_path(project_dir).map_err(|e| {
-            LpmError::Script(format!(
+            LpmError::Lockfile(format!(
                 "no usable lpm.lock found. Run `lpm install` first: {e}"
             ))
         })?;
@@ -56,12 +85,13 @@ pub async fn run(
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
         ) {
             Ok((content, _)) => Some(
-                serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
-                    .map_err(|e| LpmError::Script(format!("failed to parse package.json: {e}")))?,
+                serde_json::from_str(lpm_common::strip_utf8_bom_str(&content)).map_err(|e| {
+                    LpmError::PackageJson(format!("failed to parse package.json: {e}"))
+                })?,
             ),
             Err(lpm_common::BoundedReadError::NotFound { .. }) => None,
             Err(error) => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::PackageJson(format!(
                     "failed to read package.json: {error}"
                 )));
             }
@@ -130,12 +160,12 @@ pub async fn run(
                 depths_dirty = false;
             }
             Ok(None) => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::NotFound(format!(
                     "package '{pkg_name}' is not in your dependency tree."
                 )));
             }
             Err(choices) => {
-                return Err(LpmError::Script(format!(
+                return Err(LpmError::Ambiguous(format!(
                     "package selector '{pkg_name}' matches multiple dependency contexts. Use one exact key: {}",
                     choices.join(", ")
                 )));
@@ -186,7 +216,7 @@ pub async fn run(
     if let Some(target) = why {
         let stdout = std::io::stdout();
         let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
-        if format == "json" {
+        if format == GraphFormat::Json {
             graph_render::write_why_json(
                 &mut output,
                 &graph,
@@ -195,7 +225,7 @@ pub async fn run(
                 overrides_state.as_ref(),
                 patch_state.as_ref(),
             )
-            .map_err(|e| LpmError::Script(format!("failed to serialize graph why JSON: {e}")))?;
+            .map_err(|e| json_output_error("failed to serialize graph why JSON", e))?;
         } else {
             graph_render::write_why(
                 &mut output,
@@ -205,11 +235,11 @@ pub async fn run(
                 overrides_state.as_ref(),
                 patch_state.as_ref(),
             )
-            .map_err(|e| LpmError::Script(format!("failed to write graph why output: {e}")))?;
+            .map_err(|e| io_output_error("failed to write graph why output", &e))?;
         }
         output
             .flush()
-            .map_err(|e| LpmError::Script(format!("failed to write graph why output: {e}")))?;
+            .map_err(|e| io_output_error("failed to write graph why output", &e))?;
         return Ok(());
     }
 
@@ -217,14 +247,14 @@ pub async fn run(
     // applied above as graph-level mutations, so every renderer below
     // receives the same pruned graph.
     match format {
-        "tree" | "" => {
+        GraphFormat::Tree => {
             let use_color = std::io::IsTerminal::is_terminal(&std::io::stdout())
                 && lpm_common::color::enabled();
             let stdout = std::io::stdout();
             let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
             graph_render::write_tree(&mut output, &graph, use_color)
                 .and_then(|()| output.flush())
-                .map_err(|e| LpmError::Script(format!("failed to write graph tree: {e}")))?;
+                .map_err(|e| io_output_error("failed to write graph tree", &e))?;
             drop(output);
             if !json_output {
                 match max_depth {
@@ -237,33 +267,33 @@ pub async fn run(
                 }
             }
         }
-        "dot" => {
+        GraphFormat::Dot => {
             let stdout = std::io::stdout();
             let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
             graph_render::write_dot(&mut output, &graph)
                 .and_then(|()| output.flush())
-                .map_err(|e| LpmError::Script(format!("failed to write graph DOT: {e}")))?;
+                .map_err(|e| io_output_error("failed to write graph DOT", &e))?;
         }
-        "mermaid" => {
+        GraphFormat::Mermaid => {
             let stdout = std::io::stdout();
             let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
             graph_render::write_mermaid(&mut output, &graph)
                 .and_then(|()| output.flush())
-                .map_err(|e| LpmError::Script(format!("failed to write graph Mermaid: {e}")))?;
+                .map_err(|e| io_output_error("failed to write graph Mermaid", &e))?;
         }
-        "json" => {
+        GraphFormat::Json => {
             let stdout = std::io::stdout();
             let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
             graph_render::write_json(&mut output, &graph)
-                .map_err(|e| LpmError::Script(format!("failed to serialize graph JSON: {e}")))?;
+                .map_err(|e| json_output_error("failed to serialize graph JSON", e))?;
             output
                 .flush()
-                .map_err(|e| LpmError::Script(format!("failed to write graph JSON: {e}")))?;
+                .map_err(|e| io_output_error("failed to write graph JSON", &e))?;
         }
-        "stats" => {
+        GraphFormat::Stats => {
             print!("{}", graph_render::render_stats(&graph));
         }
-        "html" => {
+        GraphFormat::Html => {
             let output_directory = open_graph_output_directory(project_dir)?;
             let out_dir = project_dir.join(".lpm");
             let out_path = out_dir.join("graph.html");
@@ -271,9 +301,8 @@ pub async fn run(
                 &output_directory,
                 OsStr::new("graph.html"),
                 |file| {
-                    graph_render::write_html(file, &graph).map_err(|error| {
-                        LpmError::Script(format!("failed to render graph HTML: {error}"))
-                    })
+                    graph_render::write_html(file, &graph)
+                        .map_err(|error| json_output_error("failed to render graph HTML", error))
                 },
             )?;
             let html_size = output_directory
@@ -299,14 +328,26 @@ pub async fn run(
                 );
             }
         }
-        _ => {
-            return Err(LpmError::Script(format!(
-                "unknown format '{format}'. Available: tree, dot, mermaid, json, stats, html"
-            )));
-        }
     }
 
     Ok(())
+}
+
+/// A failure writing the graph: `action` names what was being written.
+fn io_output_error(action: &str, error: &std::io::Error) -> LpmError {
+    LpmError::Io(std::io::Error::new(
+        error.kind(),
+        format!("{action}: {error}"),
+    ))
+}
+
+/// A failure serializing the graph, which is an I/O error when the writer
+/// under the serializer failed.
+fn json_output_error(action: &str, error: serde_json::Error) -> LpmError {
+    match error.io_error_kind() {
+        Some(kind) => LpmError::Io(std::io::Error::new(kind, format!("{action}: {error}"))),
+        None => LpmError::Json(error),
+    }
 }
 
 fn open_graph_output_directory(project_dir: &Path) -> Result<cap_std::fs::Dir, LpmError> {
@@ -346,7 +387,7 @@ fn build_graph(
             let mut children = Vec::new();
             for peers in [false, true] {
                 let targets = unique_package_targets_for_kind(package, &indexes, peers).map_err(|local| {
-                    LpmError::Script(format!(
+                    LpmError::Lockfile(format!(
                         "legacy lockfile has an ambiguous target for {}@{} dependency {}. Run `lpm install` online to record exact package instances",
                         sanitize_terminal_inline(&package.name), sanitize_terminal_inline(&package.version), sanitize_terminal_inline(local)
                     ))
@@ -368,7 +409,7 @@ fn build_graph(
         let mut legacy_names = HashSet::new();
         for local in direct_deps {
             if let Some(resolution) = lockfile.root_resolutions.get(local) {
-                let package = roots.root_package(local, &resolution.package).ok_or_else(|| LpmError::Script(format!(
+                let package = roots.root_package(local, &resolution.package).ok_or_else(|| LpmError::Lockfile(format!(
                     "lockfile root {} does not identify one package. Run `lpm install` online to record exact package instances",
                     sanitize_terminal_inline(local)
                 )))?;
@@ -1238,7 +1279,7 @@ mod tests {
             None,
             None,
             None,
-            "tree",
+            GraphFormat::Tree,
             None,
             None,
             false,

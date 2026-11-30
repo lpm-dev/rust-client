@@ -1487,9 +1487,10 @@ fn run_hidden_script_cannot_be_invoked_directly() {
         .output()
         .expect("failed to run lpm run .build");
 
-    assert!(
-        !output.status.success(),
-        "direct hidden script must fail; stdout:\n{}\nstderr:\n{}",
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "direct hidden script must fail as a usage error; stdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
@@ -1519,9 +1520,10 @@ fn script_shortcut_hidden_script_cannot_be_invoked_directly() {
         .output()
         .expect("failed to run lpm .build");
 
-    assert!(
-        !output.status.success(),
-        "hidden shortcut must fail; stdout:\n{}\nstderr:\n{}",
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "hidden shortcut must fail as a usage error; stdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
@@ -1562,6 +1564,42 @@ fn run_missing_script_suggestions_omit_hidden_package_json_scripts() {
         !stderr.contains(".build"),
         "stderr must not reveal hidden scripts, got:\n{stderr}"
     );
+}
+
+#[test]
+fn run_of_a_missing_script_is_not_found_and_points_at_lpm_run() {
+    let project = TempProject::empty(
+        r#"{"name":"missing-script","version":"1.0.0","scripts":{"build":"echo built"}}"#,
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "run", "missing"])
+        .output()
+        .expect("failed to run lpm run missing");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Run `lpm run` to list scripts.")),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn run_with_a_malformed_package_json_reports_a_package_json_error() {
+    let project = TempProject::empty(r#"{"name":"broken-manifest","scripts":{"build":"#);
+
+    let output = lpm(&project)
+        .args(["--json", "run", "build"])
+        .output()
+        .expect("failed to run lpm run with a malformed package.json");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "package_json", "{envelope}");
 }
 
 // ─── No package.json ─────────────────────────────────────────────
@@ -7169,7 +7207,7 @@ fn watch_rebuilds_declared_outputs_from_changed_inputs() {
 }
 
 #[test]
-fn watch_rejects_json_before_runtime_checks_or_child_execution() {
+fn watch_with_json_is_a_usage_error_exiting_two_before_runtime_checks_or_child_execution() {
     let project = TempProject::empty(
         r#"{"name":"watch-json","version":"1.0.0","engines":{"node":">=999.0.0"},"scripts":{"build":"node build.js"}}"#,
     );
@@ -7178,15 +7216,17 @@ fn watch_rejects_json_before_runtime_checks_or_child_execution() {
         .args(["run", "build", "--watch", "--json"])
         .output()
         .unwrap();
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(2));
     assert!(!project.file_exists("ran.txt"));
     let actual: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     insta::assert_json_snapshot!(actual, @r#"
     {
       "schema_version": 1,
       "success": false,
-      "error": "script error: --watch cannot be combined with --json; run without --watch for one JSON result",
-      "error_code": "script"
+      "error_code": "usage",
+      "kind": "argument_conflict",
+      "error": "--watch cannot be combined with --json; run without --watch for one JSON result",
+      "hint": "Run `lpm run --help` for command usage."
     }
     "#);
 }

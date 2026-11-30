@@ -145,6 +145,7 @@ fn graph_bare_under_json_without_lockfile_emits_error_envelope_on_stdout() {
     let envelope: serde_json::Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|e| panic!("--json graph must emit JSON: {e}\n---\n{stdout}"));
     assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(envelope["error_code"], serde_json::json!("lockfile"));
     assert!(
         envelope["error"]
             .as_str()

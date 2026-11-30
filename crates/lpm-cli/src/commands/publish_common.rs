@@ -1712,28 +1712,30 @@ pub(crate) fn collect_package_files(
         {
             let stored = lpm_common::sanitize_terminal_inline(stored);
             let quoted = lpm_common::sanitize_terminal_inline(reference);
-            return Err(LpmError::Registry(if kind == ManifestReference::Pattern {
-                format!(
-                    "package.json {field} reaches {stored:?} through {quoted:?}, but publish ships that file as {canonical:?}; rename the file to that"
-                )
-            } else if kind != ManifestReference::Path
-                && single_component(reference) != Some(stored.as_ref())
-            {
-                format!(
-                    "package.json {field} names {stored:?} through {quoted:?}, but publish ships that file as {canonical:?}; spell it as that"
-                )
-            } else {
-                format!(
-                    "package.json {field} names {stored:?}, but publish ships that file as {canonical:?}; spell it as that"
-                )
-            }));
+            return Err(LpmError::PackageJson(
+                if kind == ManifestReference::Pattern {
+                    format!(
+                        "package.json {field} reaches {stored:?} through {quoted:?}, but publish ships that file as {canonical:?}; rename the file to that"
+                    )
+                } else if kind != ManifestReference::Path
+                    && single_component(reference) != Some(stored.as_ref())
+                {
+                    format!(
+                        "package.json {field} names {stored:?} through {quoted:?}, but publish ships that file as {canonical:?}; spell it as that"
+                    )
+                } else {
+                    format!(
+                        "package.json {field} names {stored:?}, but publish ships that file as {canonical:?}; spell it as that"
+                    )
+                },
+            ));
         }
         if let Some(main) = pkg_json.get("main").and_then(serde_json::Value::as_str)
             && let Some(loaded) = main_file(source_dir, main)?
             && loaded != *canonical
             && names_the_same_file(source_dir, &loaded, stored)?
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::PackageJson(format!(
                 "package.json main reaches {:?} through {:?}, the extension Node adds, but publish ships that file as {canonical:?}; spell it as that",
                 lpm_common::sanitize_terminal_inline(stored),
                 lpm_common::sanitize_terminal_inline(main)
@@ -2360,7 +2362,7 @@ fn compile_publish_files_pattern(
         .case_insensitive(true)
         .escape(false);
     ferralk_glob::Pattern::compile(pattern.as_bytes(), options).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::PackageJson(format!(
             "invalid package.json `files` pattern {}: {error}",
             lpm_common::sanitize_terminal_inline(original)
         ))
@@ -2368,7 +2370,7 @@ fn compile_publish_files_pattern(
 }
 
 fn unsafe_publish_files_pattern(pattern: &str) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::PackageJson(format!(
         "package.json `files` entry must stay within the project: {}",
         lpm_common::sanitize_terminal_inline(pattern)
     ))
@@ -2471,7 +2473,7 @@ fn collect_required_manifest_path(
             std::path::Component::ParentDir
             | std::path::Component::RootDir
             | std::path::Component::Prefix(_) => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::PackageJson(format!(
                     "required publish entrypoint must be a project-relative path: {}",
                     lpm_common::sanitize_terminal_inline(manifest_path)
                 )));
@@ -2766,7 +2768,7 @@ fn collect_exact_publish_path(
             match ships_as {
                 Some(canonical) if name.to_str() == Some(canonical) => {}
                 Some(canonical) => {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::PackageJson(format!(
                         "package.json {field} names {:?}, but publish ships that file as {canonical:?}; spell it as that",
                         lpm_common::sanitize_terminal_inline(&relative.to_string_lossy())
                     )));
@@ -2834,7 +2836,7 @@ fn respelled_entrypoint(
             .collect();
         format!("{subject} is listed as {}", names.join(" or "))
     };
-    LpmError::Registry(format!(
+    LpmError::PackageJson(format!(
         "package.json {field} names {}, but {listing}; spell it as listed, as a filesystem \
          that compares names exactly finds no other spelling",
         quoted(typed)
@@ -3081,7 +3083,7 @@ fn bundled_dependency_names(pkg_json: &serde_json::Value) -> Result<Vec<String>,
             .iter()
             .map(|entry| {
                 entry.as_str().map(str::to_string).ok_or_else(|| {
-                    LpmError::Registry(
+                    LpmError::PackageJson(
                         "package.json bundleDependencies/bundledDependencies entries must be package-name strings"
                             .into(),
                     )
@@ -3090,7 +3092,7 @@ fn bundled_dependency_names(pkg_json: &serde_json::Value) -> Result<Vec<String>,
             .collect::<Result<Vec<_>, _>>()?,
         serde_json::Value::Object(map) => map.keys().cloned().collect(),
         _ => {
-            return Err(LpmError::Registry(
+            return Err(LpmError::PackageJson(
                 "package.json bundleDependencies/bundledDependencies must be an array, object, or boolean"
                     .into(),
             ));
@@ -3118,7 +3120,7 @@ fn validate_bundle_name(name: &str) -> Result<(), LpmError> {
         _ => false,
     };
     if !valid || name.contains('\\') {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::PackageJson(format!(
             "invalid bundled dependency name `{name}`"
         )));
     }
@@ -3309,7 +3311,7 @@ pub(crate) fn publish_directory(pkg_json: &serde_json::Value) -> Result<Option<P
         return Ok(None);
     };
     let Some(publish_config) = publish_config.as_object() else {
-        return Err(LpmError::Registry(
+        return Err(LpmError::PackageJson(
             "package.json \"publishConfig\" must be an object".into(),
         ));
     };
@@ -3317,7 +3319,7 @@ pub(crate) fn publish_directory(pkg_json: &serde_json::Value) -> Result<Option<P
         return Ok(None);
     };
     let Some(directory) = directory.as_str() else {
-        return Err(LpmError::Registry(
+        return Err(LpmError::PackageJson(
             "package.json \"publishConfig.directory\" must be a string".into(),
         ));
     };
@@ -3333,7 +3335,7 @@ pub(crate) fn publish_directory(pkg_json: &serde_json::Value) -> Result<Option<P
             )
         })
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::PackageJson(format!(
             "package.json publishConfig.directory must be a non-empty path inside the package directory (got \"{}\")",
             lpm_common::sanitize_terminal_inline(directory),
         )));
@@ -3681,13 +3683,13 @@ pub(crate) fn rewrite_tarball_name_for_publish(
                         lpm_common::strip_utf8_bom_bytes(&content),
                     )
                     .map_err(|error| {
-                        LpmError::Registry(format!(
+                        LpmError::PackageJson(format!(
                             "failed to parse package.json while preparing target tarball: {error}"
                         ))
                     })?;
                     pkg["name"] = serde_json::json!(target_name);
                     content = serde_json::to_vec_pretty(&pkg).map_err(|error| {
-                        LpmError::Registry(format!(
+                        LpmError::PackageJson(format!(
                             "failed to serialize package.json for target {target_name}: {error}"
                         ))
                     })?;
@@ -3751,7 +3753,7 @@ pub(crate) fn rewrite_workspace_deps_in_package_json(
     }
 
     serde_json::to_vec_pretty(&pkg).map(Some).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::PackageJson(format!(
             "failed to serialize rewritten package.json: {error}"
         ))
     })
@@ -3779,7 +3781,7 @@ pub(crate) fn rewrite_workspace_deps_in_package_json_value(
         let mut deps_map = std::collections::HashMap::with_capacity(deps_obj.len());
         for (name, value) in deps_obj {
             let range = value.as_str().ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::PackageJson(format!(
                     "package.json \"{field}\" range for \"{}\" must be a string",
                     lpm_common::sanitize_terminal_inline(name),
                 ))

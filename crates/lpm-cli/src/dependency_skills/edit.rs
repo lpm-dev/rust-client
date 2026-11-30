@@ -42,8 +42,10 @@ impl PolicyEdit {
             &path,
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
         )?;
-        let value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&reviewed))
-            .map_err(|error| LpmError::Registry(format!("invalid {}: {error}", path.display())))?;
+        let value =
+            serde_json::from_str(lpm_common::strip_utf8_bom_str(&reviewed)).map_err(|error| {
+                LpmError::PackageJson(format!("invalid {}: {error}", path.display()))
+            })?;
         Ok(Self {
             path,
             source: PolicySource::Manifest,
@@ -60,7 +62,7 @@ impl PolicyEdit {
         let value = match &reviewed {
             Some(text) => {
                 serde_json::from_str(lpm_common::strip_utf8_bom_str(text)).map_err(|error| {
-                    LpmError::Registry(format!("invalid {}: {error}", path.display()))
+                    LpmError::Config(format!("invalid {}: {error}", path.display()))
                 })?
             }
             None => serde_json::Value::Object(serde_json::Map::new()),
@@ -227,7 +229,7 @@ impl PolicyEdit {
         if current == self.reviewed {
             return Ok(());
         }
-        Err(LpmError::Script(format!(
+        Err(LpmError::ProjectFile(format!(
             "{} changed while its skills policy was being edited; nothing was written. Retry against the current file.",
             self.path.display()
         )))
@@ -243,7 +245,7 @@ impl PolicyEdit {
                 object_entry(lpm, POLICY_KEY, "`lpm.skills`", &document)
             }
             PolicySource::Global if self.value.is_object() => Ok(&mut self.value),
-            PolicySource::Global => Err(LpmError::Registry(format!(
+            PolicySource::Global => Err(LpmError::Config(format!(
                 "{document} is not a JSON object; refusing to edit it"
             ))),
         }
@@ -270,10 +272,14 @@ impl PolicyEdit {
             .entry(list.key())
             .or_insert_with(|| serde_json::Value::Array(Vec::new()));
         entries.as_array_mut().ok_or_else(|| {
-            LpmError::Registry(format!(
+            let message = format!(
                 "{} is not an array; refusing to edit it",
                 source.key(&format!(".{}", list.key()))
-            ))
+            );
+            match source {
+                PolicySource::Manifest => LpmError::PackageJson(message),
+                PolicySource::Global => LpmError::Config(message),
+            }
         })
     }
 
@@ -340,7 +346,7 @@ fn object_entry<'a>(
     document: &str,
 ) -> Result<&'a mut serde_json::Value, LpmError> {
     let object = value.as_object_mut().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::PackageJson(format!(
             "{document} is not a JSON object; refusing to edit it"
         ))
     })?;
@@ -348,7 +354,7 @@ fn object_entry<'a>(
         .entry(key)
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     if !entry.is_object() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::PackageJson(format!(
             "{document} {label} is not an object; refusing to edit it"
         )));
     }

@@ -204,7 +204,7 @@ pub(crate) fn read_optional_project_lockfile(
     match lpm_lockfile::Lockfile::read_project_view(project_dir) {
         Ok(lockfile) => Ok(Some(lockfile)),
         Err(lpm_lockfile::LockfileError::NotFound(_)) => Ok(None),
-        Err(error) => Err(lpm_common::LpmError::Script(format!(
+        Err(error) => Err(lpm_common::LpmError::Lockfile(format!(
             "failed to read project lockfile: {error}"
         ))),
     }

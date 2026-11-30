@@ -228,7 +228,7 @@ mod tty {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn unpublish_defaults_to_no_and_sends_nothing() {
+    async fn a_declined_unpublish_sends_nothing_and_exits_one() {
         let fixture = fixture().await;
         Mock::given(method("POST"))
             .and(path(UNPUBLISH_PATH))
@@ -243,9 +243,10 @@ mod tty {
             &[(CONFIRMATION, b"\r")],
         );
 
-        assert!(
-            status.success(),
-            "a declined unpublish isn't an error:\n{transcript}"
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "a declined unpublish exits 1:\n{transcript}"
         );
         assert_eq!(answered, 1, "{transcript}");
         assert!(transcript.contains("Unpublish cancelled"), "{transcript}");

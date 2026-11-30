@@ -43,6 +43,13 @@ pub(super) fn parse_canonical_release_version(raw: &str) -> Result<String, Strin
     Ok(canonical)
 }
 
+/// clap `value_parser` for a workspace filter expression (`--filter`,
+/// `--filter-prod`, `lpm filter <expr>`).
+pub(super) fn parse_workspace_filter(raw: &str) -> Result<String, String> {
+    crate::workspace_select::parse_filter_expr(raw)?;
+    Ok(raw.to_owned())
+}
+
 /// clap `value_parser` for `--policy`: a known lifecycle-script policy.
 pub(super) fn parse_script_policy(raw: &str) -> Result<String, String> {
     crate::script_policy_config::ScriptPolicy::parse(raw)

@@ -26,11 +26,11 @@ pub(crate) struct ReleaseSelectionArgs {
     pub(crate) base: String,
 
     /// Filter workspace members. Same grammar as `lpm run --filter`.
-    #[arg(long)]
+    #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
 
     /// Filter workspace members with production dependency closures.
-    #[arg(long = "filter-prod")]
+    #[arg(long = "filter-prod", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter_prod: Vec<String>,
 
     /// Ignore changed files matching this git-diff glob when evaluating affected packages.

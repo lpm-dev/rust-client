@@ -217,7 +217,7 @@ impl VerificationScope {
         match value {
             None | Some("approved") => Ok(Self::Approved),
             Some("all") => Ok(Self::All),
-            Some(other) => Err(LpmError::Registry(format!(
+            Some(other) => Err(LpmError::Config(format!(
                 "invalid [sigstore] scope {other:?}; expected approved | all"
             ))),
         }
@@ -240,7 +240,7 @@ impl AvailabilityMode {
         match value {
             None | Some("best-effort") => Ok(Self::BestEffort),
             Some("strict") => Ok(Self::Strict),
-            Some(other) => Err(LpmError::Registry(format!(
+            Some(other) => Err(LpmError::Config(format!(
                 "invalid [sigstore] availability {other:?}; expected best-effort | strict"
             ))),
         }
@@ -346,10 +346,10 @@ impl EnforceMode {
         match value {
             None | Some("deny") | Some("warn") | Some("off") => Ok(()),
             // The sigstore wizard at commands/config.rs uses
-            // `LpmError::Registry` for the same shape of invalid-value
+            // `LpmError::Config` for the same shape of invalid-value
             // rejection (`lpm config sigstore --set <bad>`); mirror that
             // so operators get a uniform diagnostic surface.
-            Some(other) => Err(LpmError::Registry(format!(
+            Some(other) => Err(LpmError::Config(format!(
                 "LPM_PROVENANCE_ENFORCE has unknown value `{other}`; \
                  must be one of: deny | warn | off"
             ))),
@@ -1535,7 +1535,7 @@ mod tests {
     /// internal parser layer (defense-in-depth) — but the
     /// operator-visible enforcement is the
     /// [`EnforceMode::validate_env_value`] startup gate, which
-    /// hard-fails with [`LpmError::Registry`] so a typo never
+    /// hard-fails with [`LpmError::Config`] so a typo never
     /// silently downgrades the posture.
     #[test]
     fn enforce_mode_unknown_value_falls_back_to_deny_internally() {

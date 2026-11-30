@@ -387,7 +387,7 @@ async fn run_under_store_lock(
     // see zero behavior change.
     let requested_capabilities =
         crate::capability::CapabilitySet::from_project(&policy_project_dir.join("package.json"))
-            .map_err(|e| LpmError::Registry(format!("{e}")))?;
+            .map_err(|e| LpmError::PackageJson(format!("{e}")))?;
     let user_bound = crate::security_approval::authorized_capability_user_bound();
 
     // Build the virtual-store link-entry index once before the per-package loop,

@@ -15,7 +15,7 @@ pub enum CatalogCmd {
     /// Show catalog resolution provenance from lpm.lock.
     Show {
         /// Read resolved catalog entries from the lockfile snapshot.
-        #[arg(long)]
+        #[arg(long, required = true)]
         resolved: bool,
     },
 }
@@ -24,11 +24,7 @@ pub fn run(cwd: &Path, action: CatalogCmd, json_output: bool) -> Result<(), LpmE
     match action {
         CatalogCmd::List { unused } => list_catalog_entries(cwd, unused, json_output),
         CatalogCmd::Show { resolved } => {
-            if !resolved {
-                return Err(LpmError::Script(
-                    "`lpm catalog show` currently requires --resolved".to_string(),
-                ));
-            }
+            debug_assert!(resolved, "the parser requires `--resolved`");
             show_resolved_catalog_entries(cwd, json_output)
         }
     }
@@ -168,7 +164,7 @@ fn resolved_catalog_snapshots(
 ) -> Result<lpm_lockfile::CatalogSnapshots, LpmError> {
     let path = context.root_dir.join(lpm_lockfile::LOCKFILE_NAME);
     let lockfile = lpm_lockfile::Lockfile::read_fast(&path).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Lockfile(format!(
             "failed to read catalog snapshot from {}: {error}. Run `lpm install` first.",
             path.display()
         ))
@@ -207,7 +203,7 @@ fn resolved_catalog_snapshots(
                 if let Some(existing) = merged.get(package)
                     && existing != &entry
                 {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Lockfile(format!(
                         "lpm.lock has conflicting resolved catalog snapshots for {catalog}/{package} across workspace importers (including {importer})"
                     )));
                 }
@@ -277,7 +273,7 @@ fn validate_catalog_requirements(
         return Ok(());
     }
     missing.sort_unstable();
-    Err(LpmError::Registry(format!(
+    Err(LpmError::Lockfile(format!(
         "lpm.lock is missing resolved catalog snapshots for {} in importer {importer}. Run `lpm install` to refresh the lockfile.",
         missing.join(", ")
     )))
@@ -313,7 +309,7 @@ fn load_catalog_context(cwd: &Path) -> Result<CatalogContext, LpmError> {
         None => {
             let package_json_path = cwd.join("package.json");
             let package = lpm_workspace::read_package_json(&package_json_path).map_err(|e| {
-                LpmError::Registry(format!(
+                LpmError::PackageJson(format!(
                     "failed to read package manifest {}: {e}",
                     package_json_path.display()
                 ))
@@ -377,8 +373,7 @@ fn print_resolved_catalog_entries(entries: &[ResolvedCatalogEntryReport]) {
 }
 
 fn print_json<T: Serialize>(value: &T) -> Result<(), LpmError> {
-    let json = serde_json::to_string_pretty(value)
-        .map_err(|e| LpmError::Script(format!("failed to serialize catalog output: {e}")))?;
+    let json = serde_json::to_string_pretty(value)?;
     println!("{json}");
     Ok(())
 }

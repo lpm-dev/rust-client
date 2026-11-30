@@ -210,7 +210,7 @@ impl PublishLifecycle {
         if DirectoryIdentity::from_directory(&directory).map_err(LpmError::Io)?
             != self.directory_identity
         {
-            return Err(LpmError::Script(
+            return Err(LpmError::ProjectFile(
                 "publish lifecycle directory changed; retry the command".into(),
             ));
         }
@@ -251,7 +251,7 @@ impl PublishLifecycle {
         if DirectoryIdentity::from_directory(&current).map_err(LpmError::Io)?
             != self.directory_identity
         {
-            return Err(LpmError::Script(
+            return Err(LpmError::ProjectFile(
                 "publish lifecycle directory changed; retry the command".into(),
             ));
         }
@@ -330,7 +330,7 @@ fn require_consent(
     if confirmed {
         Ok(())
     } else {
-        Err(LpmError::Script(format!(
+        Err(LpmError::ConfirmationDeclined(format!(
             "{operation} lifecycle scripts were not authorized; rerun with `--ignore-scripts` to skip them"
         )))
     }
@@ -376,7 +376,7 @@ fn pin_windows_lifecycle_directory(
             .map_err(LpmError::Io)?;
         let metadata = guard.metadata().map_err(LpmError::Io)?;
         if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(LpmError::Script(
+            return Err(LpmError::ProjectFile(
                 "publish lifecycle directory changed; retry the command".into(),
             ));
         }
@@ -385,7 +385,7 @@ fn pin_windows_lifecycle_directory(
     let actual = same_file::Handle::from_file(
         guards
             .last()
-            .ok_or_else(|| LpmError::Script("missing lifecycle directory".into()))?
+            .ok_or_else(|| LpmError::Internal("missing lifecycle directory".into()))?
             .try_clone()
             .map_err(LpmError::Io)?,
     )
@@ -394,7 +394,7 @@ fn pin_windows_lifecycle_directory(
         same_file::Handle::from_file(retained.try_clone().map_err(LpmError::Io)?.into_std_file())
             .map_err(LpmError::Io)?;
     if actual != expected {
-        return Err(LpmError::Script(
+        return Err(LpmError::ProjectFile(
             "publish lifecycle directory changed; retry the command".into(),
         ));
     }

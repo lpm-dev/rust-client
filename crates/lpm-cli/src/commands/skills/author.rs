@@ -70,11 +70,11 @@ pub(crate) fn validate_project(project_dir: &Path) -> Result<ValidationReport, L
             let pkg_json: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(
                 &content,
             ))
-            .map_err(|error| LpmError::Registry(format!("invalid package.json: {error}")))?;
+            .map_err(|error| LpmError::PackageJson(format!("invalid package.json: {error}")))?;
             crate::commands::publish_common::publish_directory(&pkg_json)?
         }
         Err(lpm_common::BoundedReadError::NotFound { .. }) => None,
-        Err(error) => return Err(LpmError::Registry(error.to_string())),
+        Err(error) => return Err(LpmError::PackageJson(error.to_string())),
     };
     let Some(relative) = directory else {
         return validate_publish_directory(&root, project_dir);
@@ -82,7 +82,7 @@ pub(crate) fn validate_project(project_dir: &Path) -> Result<ValidationReport, L
     let published_path = project_dir.join(&relative);
     let published = crate::commands::publish_common::open_cap_directory_path(&root, &relative)?
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::PackageJson(format!(
                 "package.json publishConfig.directory does not exist or is not a safe directory: {}",
                 published_path.display()
             ))

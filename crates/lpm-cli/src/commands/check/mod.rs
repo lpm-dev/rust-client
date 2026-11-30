@@ -26,7 +26,7 @@ fn preflight(cwd: &Path, args: &[String]) -> Result<(), LpmError> {
             .ancestors()
             .any(|dir| dir.join("tsconfig.json").is_file())
     {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::NotFound(format!(
             "no tsconfig.json found in {} or its ancestors. Add one or pass `-p <path>`",
             cwd.display()
         )));
@@ -42,7 +42,7 @@ fn prepare_tsc(
 ) -> Result<Prepared, LpmError> {
     let status = crate::tsc_status::TscStatus::probe_bounded(cwd, boundary);
     let entry = status.local_bin.or(status.system_bin).ok_or_else(|| {
-        LpmError::Script(if status.in_deps {
+        LpmError::NotFound(if status.in_deps {
             "typescript declared in package.json but not installed. Run: lpm install".into()
         } else {
             "typescript not installed. Run: lpm install -D typescript".into()
@@ -124,12 +124,13 @@ pub async fn check(
 
 fn validate_watch(watch: bool, selected: usize, json: bool) -> Result<(), LpmError> {
     if watch && json {
-        return Err(LpmError::Script(
-            "--watch cannot be combined with --json for lpm check".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "--watch cannot be combined with --json for lpm check".into(),
+        });
     }
     if watch && selected != 1 {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Workspace(format!(
             "check watch mode requires exactly one selected workspace member (selected {selected})"
         )));
     }
@@ -150,9 +151,9 @@ pub async fn workspace(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let workspace = lpm_workspace::discover_workspace(cwd)
-        .map_err(|error| LpmError::Script(format!("workspace error: {error}")))?
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
         .ok_or_else(|| {
-            LpmError::Script(
+            LpmError::Workspace(
                 "no workspace found. --all/--filter/--affected require a monorepo".into(),
             )
         })?;
@@ -171,7 +172,7 @@ pub async fn workspace(
         let arguments = Arguments::prepare(cwd, args, engine)?;
         validate_watch(arguments.watch, 0, json_output)?;
         if fail_if_no_match {
-            return Err(LpmError::Script(
+            return Err(LpmError::Workspace(
                 "no workspace packages matched the filter (--fail-if-no-match)".into(),
             ));
         }

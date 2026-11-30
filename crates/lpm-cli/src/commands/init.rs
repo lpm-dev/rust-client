@@ -502,7 +502,7 @@ mod lpm_json_mutation_tests {
 
 fn require_missing_manifest(path: &Path) -> Result<(), LpmError> {
     match std::fs::symlink_metadata(path) {
-        Ok(_) => Err(LpmError::Registry("package.json already exists".into())),
+        Ok(_) => Err(LpmError::PackageJson("package.json already exists".into())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }

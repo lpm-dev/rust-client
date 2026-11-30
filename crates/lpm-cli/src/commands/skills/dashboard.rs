@@ -187,8 +187,12 @@ pub(super) async fn run(
 
     let signal_result = tokio::signal::ctrl_c().await;
     handle.shutdown();
-    signal_result
-        .map_err(|error| LpmError::Script(format!("skills dashboard signal error: {error}")))
+    signal_result.map_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("skills dashboard signal error: {error}"),
+        ))
+    })
 }
 
 async fn start(
@@ -269,15 +273,14 @@ fn loopback_authority_allowlists(port: u16) -> ([String; 2], [String; 2]) {
 }
 
 fn dashboard_bind_error(port: u16, error: std::io::Error) -> LpmError {
-    if error.kind() == std::io::ErrorKind::AddrInUse && port != 0 {
-        LpmError::Script(format!(
+    let message = if error.kind() == std::io::ErrorKind::AddrInUse && port != 0 {
+        format!(
             "skills dashboard port {port} is already in use; omit `--port` to select a free localhost port"
-        ))
+        )
     } else {
-        LpmError::Script(format!(
-            "failed to bind skills dashboard to 127.0.0.1:{port}: {error}"
-        ))
-    }
+        format!("failed to bind skills dashboard to 127.0.0.1:{port}: {error}")
+    };
+    LpmError::Io(std::io::Error::new(error.kind(), message))
 }
 
 async fn index() -> Html<&'static str> {

@@ -37,11 +37,14 @@ pub fn normalize_package_version_input<'a>(
     }
 
     if let (Some(inline_version), Some(flag_version)) = (inline_version, version) {
-        return Err(LpmError::Script(format!(
-            "version specified twice for {name}: positional spec uses '{inline_version}' and \
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: format!(
+                "version specified twice for {name}: positional spec uses '{inline_version}' and \
              --version uses '{flag_version}'. Use one form, for example \
              `lpm {command} {name}@{inline_version}` or `lpm {command} {name} --version {flag_version}`."
-        )));
+            ),
+        });
     }
 
     Ok((name, version.or(inline_version)))

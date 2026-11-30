@@ -27,7 +27,6 @@
 //! `BindingDrift` path at install time.
 
 use crate::install_ui;
-use crate::prompt::PromptResultExt as _;
 use crate::trust_snapshot::{self, SnapshotEntry, TrustSnapshot};
 use clap::Subcommand;
 use lpm_common::LpmError;
@@ -239,7 +238,7 @@ where
             let actual = current_workspace_root
                 .as_deref()
                 .map_or_else(|| "none".to_string(), |root| root.display().to_string());
-            return Err(LpmError::Script(format!(
+            return Err(LpmError::Workspace(format!(
                 "workspace root changed while waiting for the install transaction ({expected} -> {actual}); retry the command"
             )));
         }
@@ -251,7 +250,7 @@ where
 fn discover_workspace_root(project_dir: &Path) -> Result<Option<std::path::PathBuf>, LpmError> {
     lpm_workspace::discover_workspace(project_dir)
         .map(|workspace| workspace.map(|workspace| workspace.root))
-        .map_err(|error| LpmError::Script(format!("workspace discovery failed: {error}")))
+        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))
 }
 
 // ─── lpm trust diff ────────────────────────────────────────────────
@@ -337,7 +336,7 @@ async fn run_diff(project_dir: &Path, json: bool, assert_none: bool) -> Result<(
     }
     let value = crate::commands::manifest_metadata::read_json_file(&pkg_json_path)?;
     let pkg: lpm_workspace::PackageJson = serde_json::from_value(value)
-        .map_err(|e| LpmError::Registry(format!("failed to read package.json: {e}")))?;
+        .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
 
     let snapshot = trust_snapshot::read_snapshot(project_dir);
     let current = TrustSnapshot::capture_current(
@@ -626,10 +625,9 @@ async fn run_prune(
         trust_entry_word(stale.len())
     ))
     .interact()
-    .map_prompt_err(|e| LpmError::Script(format!("prompt failed: {e}")))?;
+    .map_err(crate::prompt::prompt_err)?;
     if !confirmed {
-        install_ui::warn("Nothing pruned");
-        return Ok(());
+        return Err(LpmError::ConfirmationDeclined("Nothing pruned".into()));
     }
 
     scope_project_policy_mutation_from(project_dir, initial_workspace_root, async {
@@ -709,7 +707,7 @@ fn extract_trusted_dependencies(
         return Ok(TrustedDependencies::default());
     };
     serde_json::from_value::<TrustedDependencies>(td_val.clone()).map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::PackageJson(format!(
             "package.json > lpm > trustedDependencies has invalid shape: {e}. \
              Valid forms: [\"name\", ...] (legacy) or \
              {{\"name@version\": {{integrity, scriptHash}}}}."
@@ -738,7 +736,7 @@ fn remove_stale_from_manifest(manifest: &mut serde_json::Value, stale: &[String]
 
 fn write_manifest(path: &Path, manifest: &serde_json::Value) -> Result<(), LpmError> {
     let body = serde_json::to_string_pretty(manifest)
-        .map_err(|e| LpmError::Registry(format!("failed to serialize package.json: {e}")))?;
+        .map_err(|e| LpmError::PackageJson(format!("failed to serialize package.json: {e}")))?;
     lpm_common::write_file_atomic(path, format!("{body}\n")).map_err(LpmError::Io)
 }
 

@@ -15,8 +15,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// The OS, CPU and libc `lpm fetch` selects packages for.
 #[derive(Debug, Clone, Serialize)]
-struct FetchPlatform {
+pub struct FetchPlatform {
     os: String,
     cpu: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -132,14 +133,11 @@ struct FetchJsonSummary {
 pub async fn run(
     client: &RegistryClient,
     project_dir: &Path,
-    platform: Option<&str>,
+    platform: Option<FetchPlatform>,
     json_output: bool,
 ) -> Result<(), LpmError> {
     let started = Instant::now();
-    let target_platform = match platform {
-        Some(raw) => FetchPlatform::parse(raw)?,
-        None => FetchPlatform::current(),
-    };
+    let target_platform = platform.unwrap_or_else(FetchPlatform::current);
     let lockfile = lpm_lockfile::Lockfile::read_full_for_project(project_dir).map_err(|e| {
         LpmError::NotFound(format!(
             "no usable lpm.lock found. Run `lpm install` before `lpm fetch`: {e}"
@@ -808,7 +806,7 @@ fn classify_compatible_package(package: &LockedPackage) -> Result<FetchPlan, Lpm
     let source = match package.source_kind() {
         Some(Ok(source)) => source,
         Some(Err(err)) => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Lockfile(format!(
                 "lpm.lock package {}@{} has invalid source: {err}",
                 package.name, package.version
             )));
@@ -869,7 +867,7 @@ enum FetchPlan {
 
 fn required_integrity(package: &LockedPackage) -> Result<String, LpmError> {
     package.integrity.clone().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Lockfile(format!(
             "lpm.lock package {}@{} is missing integrity; run `lpm install` to refresh the lockfile before `lpm fetch`",
             package.name, package.version
         ))
@@ -1130,14 +1128,15 @@ impl FetchPlatform {
         }
     }
 
-    fn parse(raw: &str) -> Result<Self, LpmError> {
+    /// Parse `--platform`; the error is the message to show.
+    pub fn parse(raw: &str) -> Result<Self, String> {
         let parts = raw.split('/').collect::<Vec<_>>();
         if !(parts.len() == 2 || parts.len() == 3)
             || parts.iter().any(|part| part.trim().is_empty())
         {
-            return Err(LpmError::Script(format!(
+            return Err(format!(
                 "invalid --platform {raw:?}; expected os/arch or os/arch/libc, for example linux/x64/glibc"
-            )));
+            ));
         }
 
         let os = normalize_os(parts[0]);

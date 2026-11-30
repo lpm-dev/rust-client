@@ -2571,7 +2571,7 @@ fn graph_no_open_flag_parses() {
             no_open, format, ..
         }) => {
             assert!(no_open, "--no-open should set no_open=true");
-            assert_eq!(format, "html");
+            assert_eq!(format, commands::graph::GraphFormat::Html);
         }
         _ => panic!("expected Graph command"),
     }

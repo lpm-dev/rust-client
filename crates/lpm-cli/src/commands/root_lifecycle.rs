@@ -127,7 +127,7 @@ impl RootProjectLifecycle {
     pub fn load(project_dir: &Path) -> Result<Self, LpmError> {
         let pkg_json_path = project_dir.join("package.json");
         let pkg = lpm_workspace::read_package_json(&pkg_json_path)
-            .map_err(|e| LpmError::Script(format!("failed to read package.json: {e}")))?;
+            .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
         Ok(Self::from_package(project_dir, &pkg))
     }
 
@@ -333,7 +333,7 @@ fn find_node_gyp(project_dir: &Path) -> Result<NodeGyp, LpmError> {
             .then(|| PathBuf::from(script))
     });
     NodeGyp::find(&project_bins, &host_path, named_by_caller).ok_or_else(|| {
-        LpmError::Script(format!(
+        LpmError::NotFound(format!(
             "{} has a binding.gyp, which an install builds with node-gyp, and none was found: \
              no installed package supplies it, npm isn't installed beside node, and it isn't \
              on PATH. Add node-gyp to devDependencies, or set \"gypfile\": false in \

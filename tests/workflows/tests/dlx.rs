@@ -383,6 +383,38 @@ async fn dlx_applies_project_release_age_policy_and_guards_min_release_age_overr
     );
 }
 
+#[tokio::test]
+async fn dlx_of_a_package_without_a_binary_reports_an_exec_error() {
+    let project = TempProject::empty(r#"{"name":"dlx-no-bin","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    let tarball = make_tarball_from_pkg_json(
+        serde_json::json!({"name":"no-bin-tool","version":"1.0.0"}),
+        &[("index.js", b"module.exports = 1;")],
+    );
+    mock.with_package_published_at(
+        "no-bin-tool",
+        "1.0.0",
+        &tarball,
+        &iso8601_n_secs_ago(72 * 3600),
+    )
+    .await;
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "dlx", "no-bin-tool@1.0.0"])
+        .output()
+        .expect("failed to run lpm dlx on a package without a binary");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope = support::assertions::parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], "exec", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("does not expose a binary")),
+        "{envelope}"
+    );
+}
+
 fn assert_dlx_success(output: &std::process::Output) {
     assert!(
         output.status.success(),

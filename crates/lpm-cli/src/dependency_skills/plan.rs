@@ -260,7 +260,7 @@ pub(crate) fn read_manifest(project_dir: &Path) -> Result<serde_json::Value, Lpm
     let path = project_dir.join("package.json");
     let content = lpm_common::read_text_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)?;
     serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
-        .map_err(|error| LpmError::Registry(format!("invalid {}: {error}", path.display())))
+        .map_err(|error| LpmError::PackageJson(format!("invalid {}: {error}", path.display())))
 }
 
 /// Which kinds of dependency skills a plan links.

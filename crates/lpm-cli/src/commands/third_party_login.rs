@@ -18,7 +18,12 @@ pub async fn run_socket(token: Option<String>, json_output: bool) -> Result<(), 
         None if !json_output && std::io::stdin().is_terminal() => {
             cliclack::password("Socket API token (an organization token with packages:list)")
                 .interact()
-                .map_prompt_err(|e| LpmError::Script(format!("token prompt failed: {e}")))?
+                .map_prompt_err(|e| {
+                    LpmError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("token prompt failed: {e}"),
+                    ))
+                })?
         }
         None => {
             return Err(LpmError::Registry(format!(

@@ -5549,7 +5549,7 @@ require('net').createServer().listen(Number(process.env.PORT), '127.0.0.1');
     // ── self-reference in dependsOn ──
 
     #[test]
-    fn validates_self_dependency() {
+    fn a_service_depending_on_itself_is_an_lpm_dev_configuration_error() {
         let mut services = HashMap::new();
         services.insert("web".to_string(), service_with_dep("true", "web"));
 
@@ -5557,10 +5557,10 @@ require('net').createServer().listen(Number(process.env.PORT), '127.0.0.1');
         let dir = tempfile::TempDir::new().unwrap();
         let result = run_services(dir.path(), &services, options);
 
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
+        let err = result.unwrap_err();
+        assert_eq!(err.error_code(), "dev");
         assert!(
-            err.contains("depends on itself"),
+            err.to_string().contains("depends on itself"),
             "error should say 'depends on itself': {err}"
         );
     }
