@@ -328,3 +328,48 @@ async fn pool_reports_do_not_downgrade_unrelated_rejections() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_graph_past_the_pool_accounting_limit_is_unconfirmed_attribution_before_any_request() {
+    use wiremock::MockServer;
+
+    let server = MockServer::start().await;
+    let roots: Vec<ManagedInstallRoot> = (0..=MAX_MANAGED_POOL_INSTALL_NODES)
+        .map(|index| ManagedInstallRoot::new(format!("@lpm.dev/alice.root-{index}"), "1.0.0"))
+        .collect();
+
+    let error = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_token("test-token")
+        .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.error_code(), "pool_attribution_unconfirmed");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_anonymous_install_check_the_registry_fails_is_its_refusal_with_status() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/install-check"))
+        .respond_with(
+            ResponseTemplate::new(500).set_body_json(serde_json::json!({"error": "check failed"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = RegistryClient::new()
+        .with_base_url(server.uri())
+        .can_install_anonymously(&[ManagedInstallRoot::new("@lpm.dev/alice.root", "1.0.0")])
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.http_status(), Some(500));
+    assert!(error.to_string().contains("check failed"), "{error}");
+}

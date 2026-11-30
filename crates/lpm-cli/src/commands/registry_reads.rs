@@ -342,7 +342,7 @@ pub async fn revalidate_routed_package_metadata(
     // LPM session, so even when that registry is the LPM host a missing
     // credential is .npmrc's to supply.
     let metadata = result.map_err(|error| match error {
-        LpmError::AuthRequired => LpmError::Registry(
+        LpmError::AuthRequired => LpmError::CredentialRequired(
             "info authentication failed. Configure credentials in .npmrc for the selected npm-compatible registry.".into(),
         ),
         error => error,
@@ -352,9 +352,9 @@ pub async fn revalidate_routed_package_metadata(
 
 fn validate_metadata_registry_base(base_url: &str) -> Result<(), LpmError> {
     let parsed = reqwest::Url::parse(base_url)
-        .map_err(|_| LpmError::Registry("invalid metadata registry URL".into()))?;
+        .map_err(|_| LpmError::Config("invalid metadata registry URL".into()))?;
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "metadata registry URL must not contain a query or fragment".into(),
         ));
     }

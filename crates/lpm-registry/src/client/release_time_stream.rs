@@ -1257,7 +1257,7 @@ pub(super) async fn parse_streaming_release_time_metadata_with_timing(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| LpmError::Registry(format!("{context}: failed reading body: {error}")))?
+        .map_err(|error| LpmError::Network(format!("{context}: failed reading body: {error}")))?
     {
         total_bytes = total_bytes.saturating_add(chunk.len() as u64);
         if total_bytes > cap as u64 {

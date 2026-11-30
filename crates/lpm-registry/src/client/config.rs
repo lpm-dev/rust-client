@@ -923,7 +923,7 @@ impl RegistryClient {
     /// (rather than `!is_https_url`) is what enforces that.
     pub fn validate_base_url(&self) -> Result<(), LpmError> {
         let Some(parsed) = self.base_url_parsed.as_ref() else {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "registry URL '{}' uses insecure transport. Use HTTPS, or pass --insecure to allow HTTP non-localhost.",
                 safe_url_for_diagnostic(&self.base_url)
             )));
@@ -933,13 +933,13 @@ impl RegistryClient {
         let is_http = parsed.scheme() == "http";
         let allowed = is_https || is_loopback_http || (self.allow_insecure && is_http);
         if !allowed {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Config(format!(
                 "registry URL '{}' uses insecure transport. Use HTTPS, or pass --insecure to allow HTTP non-localhost.",
                 safe_url_for_diagnostic(&self.base_url)
             )));
         }
         if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(LpmError::Registry(lpm_http::URL_CREDENTIALS_REFUSAL.into()));
+            return Err(LpmError::Config(lpm_http::URL_CREDENTIALS_REFUSAL.into()));
         }
         // When `--insecure` is the path that admitted an HTTP
         // non-loopback URL, surface the DNS-rebinding window
@@ -962,20 +962,28 @@ impl RegistryClient {
         Ok(())
     }
 
+    /// Refuses a request URL LPM built from configuration that carries
+    /// credentials or uses insecure transport.
     pub(super) fn validate_request_url(&self, url: &reqwest::Url) -> Result<(), LpmError> {
+        self.request_url_refusal(url)
+            .map_or(Ok(()), |refusal| Err(LpmError::Config(refusal)))
+    }
+
+    /// Why `url` can't be requested, if it can't: it carries credentials,
+    /// or uses insecure transport. Callers decide whose fault that is.
+    pub(super) fn request_url_refusal(&self, url: &reqwest::Url) -> Option<String> {
         if !url.username().is_empty() || url.password().is_some() {
-            return Err(LpmError::Registry(lpm_http::URL_CREDENTIALS_REFUSAL.into()));
+            return Some(lpm_http::URL_CREDENTIALS_REFUSAL.into());
         }
         let allowed = url.scheme() == "https"
             || super::url_gate::is_loopback_http_url(url)
             || (self.allow_insecure && url.scheme() == "http");
-        if !allowed {
-            return Err(LpmError::Registry(format!(
+        (!allowed).then(|| {
+            format!(
                 "request destination '{}' uses insecure transport. Use HTTPS, or pass --insecure to allow HTTP non-localhost.",
                 safe_url_for_diagnostic(url.as_str())
-            )));
-        }
-        Ok(())
+            )
+        })
     }
 
     /// Validate a tarball URL's scheme. Allows HTTPS, localhost HTTP

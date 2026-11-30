@@ -1654,7 +1654,7 @@ async fn create_publish_upload_states_a_refusal_as_the_publish_would() {
         "Tarball too large (100.01 MiB). Maximum single package size is 100 MiB."
     );
 
-    for (status, body, expected) in [
+    for (status, body, expected_code, expected) in [
         (
             403,
             serde_json::json!({
@@ -1662,11 +1662,13 @@ async fn create_publish_upload_states_a_refusal_as_the_publish_would() {
                 "code": "VERSION_EXISTS",
             })
             .to_string(),
-            "registry error: Version 1.2.3 already exists. Verify the existing release in the registry if an earlier publish was interrupted. To publish different contents, choose a new version.",
+            "version_exists",
+            "Version 1.2.3 already exists. Verify the existing release in the registry if an earlier publish was interrupted. To publish different contents, choose a new version.",
         ),
         (
             409,
             "upstream unavailable".to_string(),
+            "http",
             "answered 409 Conflict: upstream unavailable",
         ),
     ] {
@@ -1686,6 +1688,7 @@ async fn create_publish_upload_states_a_refusal_as_the_publish_would() {
             .unwrap_err();
 
         assert!(error.to_string().ends_with(expected), "{status}: {error}");
+        assert_eq!(error.error_code(), expected_code, "{status}: {error}");
     }
 }
 
@@ -2481,4 +2484,39 @@ async fn npm_verification_verify_reads_the_held_name_and_an_answer_without_one()
         .await
         .unwrap();
     assert!(older.held_name.is_none());
+}
+
+#[tokio::test]
+async fn an_npmrc_search_the_lpm_host_refuses_asks_for_an_npmrc_credential_not_an_lpm_login() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/-/v1/search"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = RegistryClient::new()
+        .with_base_url(server.uri())
+        .search_npm_packages_from(&server.uri(), "kit", 5, None)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.error_code(), "auth_required");
+    assert!(!error.is_lpm_credential_failure());
+    assert!(error.to_string().contains(".npmrc"), "{error}");
+}
+
+#[tokio::test]
+async fn a_search_registry_url_with_a_query_is_a_config_error_before_any_request() {
+    let error = RegistryClient::new()
+        .search_npm_packages_from("https://registry.example.test/?token=abc", "kit", 5, None)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.error_code(), "config");
+    assert!(!error.to_string().contains("token=abc"), "{error}");
 }

@@ -113,13 +113,13 @@ impl CompressedTarballSpoolBudget {
     ) -> Result<CompressedTarballSpoolReservation, LpmError> {
         let bytes = content_length.unwrap_or(per_archive_limit);
         if bytes > MAX_COMPRESSED_TARBALL_SPOOL_BYTES {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Internal(format!(
                 "compressed tarball spool reservation exceeds aggregate limit ({bytes} bytes > {} bytes limit)",
                 MAX_COMPRESSED_TARBALL_SPOOL_BYTES
             )));
         }
         let permits = u32::try_from(compressed_tarball_spool_permits(bytes)).map_err(|_| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "compressed tarball spool reservation exceeds supported size ({bytes} bytes)"
             ))
         })?;
@@ -127,7 +127,7 @@ impl CompressedTarballSpoolBudget {
             .acquire_many_owned(permits)
             .await
             .map_err(|_| {
-                LpmError::Registry("compressed tarball spool budget closed unexpectedly".into())
+                LpmError::Internal("compressed tarball spool budget closed unexpectedly".into())
             })?;
         Ok(CompressedTarballSpoolReservation {
             permit,
@@ -337,7 +337,7 @@ impl RegistryClient {
         if let Some(content_length) = response.content_length()
             && content_length > MAX_COMPRESSED_TARBALL_SIZE
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Archive(format!(
                 "tarball Content-Length exceeds maximum compressed size ({} bytes > {} bytes limit)",
                 content_length, MAX_COMPRESSED_TARBALL_SIZE
             )));
@@ -371,7 +371,7 @@ impl RegistryClient {
         if let Some(content_length) = response.content_length()
             && content_length > max_compressed_size
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Archive(format!(
                 "tarball Content-Length exceeds maximum compressed size ({} bytes > {} bytes limit)",
                 content_length, max_compressed_size
             ))
@@ -407,7 +407,7 @@ impl RegistryClient {
         })? {
             compressed_size += chunk.len() as u64;
             if compressed_size > max_compressed_size {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Archive(format!(
                     "tarball exceeds maximum compressed size ({} bytes > {} bytes limit)",
                     compressed_size, max_compressed_size
                 ))
@@ -504,7 +504,7 @@ impl RegistryClient {
         if let Some(content_length) = response.content_length()
             && content_length > MAX_COMPRESSED_TARBALL_SIZE
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Archive(format!(
                 "tarball Content-Length exceeds maximum compressed size ({} bytes > {} bytes limit)",
                 content_length, MAX_COMPRESSED_TARBALL_SIZE
             )));
@@ -860,12 +860,12 @@ pub(super) async fn read_buffered_tarball_response(
         .await
         .map_err(|error| match error {
             lpm_http::ResponseBodyError::DeclaredTooLarge { declared, cap } => {
-                TarballBodyError::Fatal(LpmError::Registry(format!(
+                TarballBodyError::Fatal(LpmError::Archive(format!(
                     "tarball Content-Length ({declared} bytes) exceeds maximum compressed size ({cap} bytes)"
                 )))
             }
             lpm_http::ResponseBodyError::StreamedTooLarge { cap } => {
-                TarballBodyError::Fatal(LpmError::Registry(format!(
+                TarballBodyError::Fatal(LpmError::Archive(format!(
                     "tarball exceeds maximum compressed size ({cap} bytes)"
                 )))
             }
@@ -889,7 +889,7 @@ async fn verify_downloaded_tarball_integrity(
         Ok(downloaded)
     })
     .await
-    .map_err(|error| LpmError::Registry(format!("tarball integrity task panicked: {error}")))?
+    .map_err(|error| LpmError::Internal(format!("tarball integrity task panicked: {error}")))?
 }
 
 pub(super) fn write_tarball_chunk(

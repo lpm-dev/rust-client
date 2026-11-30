@@ -175,7 +175,7 @@ impl SwiftMeta {
             })
             .unwrap_or((root, root_version));
         if !selected.1.supported_by(current) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Swift(format!(
                 "Swift manifest {} requires tools {}, which this SwiftPM does not support.",
                 selected.0.filename, selected.0.tools_version
             )));
@@ -263,12 +263,23 @@ mod tests {
         );
     }
     #[test]
-    fn incompatible_root_without_a_compatible_alternate_fails() {
-        assert!(
-            metadata("6.5", &[])
-                .select_manifest(SwiftToolsVersion::parse("6.4"))
-                .is_err()
-        );
+    fn a_toolchain_older_than_every_manifest_is_a_swift_error_not_a_registry_one() {
+        let error = metadata("6.5", &[])
+            .select_manifest(SwiftToolsVersion::parse("6.4"))
+            .err()
+            .expect("no manifest fits SwiftPM 6.4");
+
+        assert_eq!(error.error_code(), "swift");
+        assert!(error.to_string().contains("requires tools 6.5"), "{error}");
+    }
+    #[test]
+    fn metadata_lpm_cannot_read_stays_a_registry_error() {
+        let error = metadata("5.9", &[("Package@swift-06.swift", "6")])
+            .select_manifest(SwiftToolsVersion::parse("6.4"))
+            .err()
+            .expect("a noncanonical variant name is refused");
+
+        assert_eq!(error.error_code(), "registry");
     }
     #[test]
     fn ambiguous_or_noncanonical_variants_fail() {

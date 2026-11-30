@@ -53,7 +53,7 @@ async fn buffered_tarball_rejects_chunked_bytes_over_the_limit() {
         .unwrap_err();
     server.await.unwrap();
     assert!(
-        matches!(error, TarballBodyError::Fatal(LpmError::Registry(message)) if message.contains("maximum compressed size (7 bytes)"))
+        matches!(error, TarballBodyError::Fatal(LpmError::Archive(message)) if message.contains("maximum compressed size (7 bytes)"))
     );
 }
 
@@ -1833,13 +1833,13 @@ async fn download_tarball_with_auth_origin_mismatch_returns_error() {
         .download_tarball_to_file_with_auth(&url, Some(&auth))
         .await;
     match result {
-        Err(LpmError::Registry(msg)) => {
+        Err(LpmError::Internal(msg)) => {
             assert!(
                 msg.contains("scope mismatch"),
                 "error must mention scope mismatch: {msg}"
             );
         }
-        other => panic!("expected origin-mismatch Registry error, got {other:?}"),
+        other => panic!("expected origin-mismatch Internal error, got {other:?}"),
     }
 }
 

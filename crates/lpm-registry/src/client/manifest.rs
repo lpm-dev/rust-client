@@ -114,9 +114,9 @@ impl RegistryClient {
 
 fn validate_manifest_registry_base(base_url: &str) -> Result<(), LpmError> {
     let base = reqwest::Url::parse(base_url)
-        .map_err(|_| LpmError::Registry("invalid metadata registry URL".into()))?;
+        .map_err(|_| LpmError::Config("invalid metadata registry URL".into()))?;
     if base.query().is_some() || base.fragment().is_some() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "metadata registry URL must not contain a query or fragment".into(),
         ));
     }

@@ -179,7 +179,7 @@ impl NdjsonBatchEntryStream {
                         std::iter::successors(Some(&e as &dyn std::error::Error), |e| e.source())
                             .map(|e| e.to_string())
                             .collect();
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Network(format!(
                         "NDJSON read error after {} chunks / {} bytes (parse: {:.1}ms, cache_write: {:.1}ms): {} cause(s): {}",
                         self.chunks_read,
                         self.bytes_read,
@@ -2640,7 +2640,7 @@ impl RegistryClient {
                 })
                 .await
                 .map_err(|error| {
-                    LpmError::Registry(format!("history projection task failed: {error}"))
+                    LpmError::Internal(format!("history projection task failed: {error}"))
                 })?;
                 timings.json_decode_ms = parse_ms;
                 let selected = selected.map_err(|error| {

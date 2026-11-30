@@ -315,7 +315,7 @@ impl RegistryClient {
             });
         }
         let body = serde_json::to_vec(&request).map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "failed to encode npm firewall verdict request: {error}"
             ))
         })?;

@@ -78,9 +78,9 @@ impl RegistryClient {
                 .count()
                 > MAX_MANAGED_POOL_INSTALL_LPM_NODES
         {
-            return Err(LpmError::Registry(
-                "The installed dependency graph exceeds the Pool accounting limit".into(),
-            ));
+            return Err(LpmError::PoolAttributionUnconfirmed {
+                reason: "The installed dependency graph exceeds the Pool accounting limit".into(),
+            });
         }
         let url = format!("{}/api/registry/pool/install-report", self.base_url);
         let body = serde_json::json!({ "graph": graph });
@@ -113,7 +113,7 @@ fn legacy_pool_roots(graph: &ManagedInstallGraph) -> Result<Vec<ManagedInstallRo
     let mut roots = std::collections::BTreeSet::new();
     while let Some(index) = pending.pop() {
         let node = graph.nodes.get(index).ok_or_else(|| {
-            LpmError::Registry(
+            LpmError::Internal(
                 "Installed dependency graph contains an invalid node reference".into(),
             )
         })?;
@@ -169,9 +169,13 @@ impl RegistryClient {
                 return Ok(false);
             }
             if !response.status().is_success() {
-                return Err(LpmError::Registry(
-                    "Anonymous install access could not be verified".into(),
-                ));
+                let origin = self.registry_origin(response.url());
+                return Err(super::transport::answer_refusal(
+                    &origin,
+                    response,
+                    &reqwest::header::HeaderMap::new(),
+                )
+                .await);
             }
             let response: InstallAccessResponse =
                 parse_capped_api_json(response, "anonymous install access check").await?;

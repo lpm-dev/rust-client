@@ -337,7 +337,19 @@ pub(super) async fn read_capped_body(
 ) -> Result<Vec<u8>, LpmError> {
     lpm_http::read_body_capped(response, cap)
         .await
-        .map_err(|error| LpmError::Registry(format!("{context}: {error}")))
+        .map_err(|error| capped_body_error(context, &error))
+}
+
+/// The error a capped read of a registry's answer is: a body over its cap
+/// is the registry's answer LPM can't use, a read that broke off is the
+/// network's.
+pub(super) fn capped_body_error(context: &str, error: &lpm_http::ResponseBodyError) -> LpmError {
+    let message = format!("{context}: {error}");
+    match error {
+        lpm_http::ResponseBodyError::Read(_) => LpmError::Network(message),
+        lpm_http::ResponseBodyError::DeclaredTooLarge { .. }
+        | lpm_http::ResponseBodyError::StreamedTooLarge { .. } => LpmError::Registry(message),
+    }
 }
 
 /// Read a metadata-shaped JSON response with the metadata cap.
@@ -359,7 +371,7 @@ pub(super) async fn parse_capped_metadata<T: serde::de::DeserializeOwned + Send 
         metadata_body_memory_budget(),
     )
     .await;
-    read.map_err(|error| LpmError::Registry(format!("{context}: {error}")))?;
+    read.map_err(|error| capped_body_error(context, &error))?;
     if buf.len() < BLOCKING_METADATA_PARSE_THRESHOLD {
         return parse_metadata_buffer(&buf, context);
     }
@@ -380,7 +392,7 @@ pub(super) async fn parse_capped_metadata<T: serde::de::DeserializeOwned + Send 
         },
     )
     .await
-    .map_err(|e| LpmError::Registry(format!("{context}: JSON parse task failed: {e}")))?
+    .map_err(|e| LpmError::Internal(format!("{context}: JSON parse task failed: {e}")))?
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -488,7 +500,7 @@ where
         ),
         ..MetadataBodyTimings::default()
     };
-    let read = read.map_err(|error| LpmError::Registry(format!("{context}: {error}")));
+    let read = read.map_err(|error| capped_body_error(context, &error));
     if let Err(error) = read {
         drop(buf);
         drop(guard);
@@ -539,7 +551,7 @@ where
             (parsed, timings)
         }
         Err(error) => (
-            Err(LpmError::Registry(format!(
+            Err(LpmError::Internal(format!(
                 "{context}: JSON parse task failed: {error}"
             ))),
             timings,

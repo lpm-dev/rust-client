@@ -99,7 +99,7 @@ async fn health_json_refuses_registry_credentials_before_network_access() {
         "health JSON must not expose registry URL credentials: {stdout}"
     );
     let json = parse_json_output(&output.stdout);
-    assert_eq!(json["error_code"], "registry");
+    assert_eq!(json["error_code"], "config");
     assert!(json["error"].as_str().unwrap().contains("registry-scoped"));
     assert!(mock.server().received_requests().await.unwrap().is_empty());
 }

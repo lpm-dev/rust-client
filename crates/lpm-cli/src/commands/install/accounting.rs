@@ -131,8 +131,11 @@ pub(super) async fn report_pool_install_attribution(
         .request_client()?
         .report_managed_pool_install(&graph, accounting)
         .await
-        .map_err(|error| LpmError::PoolAttributionUnconfirmed {
-            reason: error.to_string(),
+        .map_err(|error| match error {
+            LpmError::PoolAttributionUnconfirmed { .. } => error,
+            error => LpmError::PoolAttributionUnconfirmed {
+                reason: error.to_string(),
+            },
         })
 }
 

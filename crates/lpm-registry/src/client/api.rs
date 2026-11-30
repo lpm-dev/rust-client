@@ -272,7 +272,7 @@ impl RegistryClient {
             .send_with_retry_with_npmrc_auth(req, auth)
             .await
             .map_err(|error| match error {
-                LpmError::AuthRequired => LpmError::Registry(
+                LpmError::AuthRequired => LpmError::CredentialRequired(
                     "search authentication failed. Configure credentials in .npmrc for the selected npm-compatible registry.".into(),
                 ),
                 error => error,
@@ -609,7 +609,9 @@ impl RegistryClient {
         let url = reqwest::Url::parse(&upload.upload_url).map_err(|_| {
             LpmError::Registry("the Registry gave a tarball upload URL that isn't valid".into())
         })?;
-        self.validate_request_url(&url)?;
+        if let Some(refusal) = self.request_url_refusal(&url) {
+            return Err(LpmError::Registry(refusal));
+        }
         let mut headers = reqwest::header::HeaderMap::new();
         for (name, value) in &upload.upload_headers {
             let header = reqwest::header::HeaderName::from_bytes(name.as_bytes())
@@ -1171,7 +1173,7 @@ impl RegistryClient {
 fn validate_search_registry_base(base_url: &str) -> Result<(), LpmError> {
     let base = RequestDestination::parse(base_url)?;
     if base.as_url().query().is_some() || base.as_url().fragment().is_some() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "search registry URL must not contain a query or fragment".into(),
         ));
     }

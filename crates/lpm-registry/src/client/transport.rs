@@ -43,10 +43,10 @@ impl RegistryClient {
 
     fn ensure_base_url_scope(&self, url: &str) -> Result<(), LpmError> {
         let parsed = reqwest::Url::parse(url)
-            .map_err(|_| LpmError::Registry("invalid registry endpoint URL".into()))?;
+            .map_err(|_| LpmError::Config("invalid registry endpoint URL".into()))?;
         self.validate_request_url(&parsed)?;
         if !self.is_base_url_scope(url) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Internal(format!(
                 "refusing authenticated registry request outside configured base URL (target origin: {})",
                 lpm_common::safe_url_origin(url)
             )));
@@ -1237,7 +1237,7 @@ fn second_factor_or_unauthorized(
 
 /// A publish refused because the Registry has the version.
 pub(super) fn version_exists_error(version: &str) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::VersionExists(format!(
         "Version {version} already exists. Verify the existing release in the registry if an earlier publish was interrupted. To publish different contents, choose a new version."
     ))
 }
