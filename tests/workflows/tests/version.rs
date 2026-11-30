@@ -859,6 +859,50 @@ fn version_refuses_dash_prefixed_tag_before_mutating_manifest() {
 }
 
 #[test]
+fn version_accepts_a_dash_tag_prefix_when_it_creates_no_tag() {
+    for (args, expected_version) in [
+        (
+            &[
+                "version",
+                "patch",
+                "--no-git-tag-version",
+                "--tag-prefix=-x",
+            ][..],
+            "1.2.4",
+        ),
+        (
+            &[
+                "version",
+                "patch",
+                "--no-git-tag-version",
+                "--tag-prefix=-x",
+                "--dry-run",
+            ],
+            "1.2.3",
+        ),
+    ] {
+        let project = TempProject::empty(r#"{"name":"demo","version":"1.2.3"}"#);
+
+        let output = lpm(&project)
+            .args(args)
+            .output()
+            .expect("failed to run lpm version");
+
+        assert!(
+            output.status.success(),
+            "{args:?} failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            read_package_json(&project, "package.json")["version"],
+            expected_version,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn version_refuses_a_tag_prefix_git_rejects_as_a_usage_error_before_mutating_manifest() {
     let project = TempProject::empty(r#"{"name":"demo","version":"1.2.3"}"#);
     run_git(&project, &["init"]);

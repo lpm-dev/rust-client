@@ -43,16 +43,6 @@ pub(super) fn parse_canonical_release_version(raw: &str) -> Result<String, Strin
     Ok(canonical)
 }
 
-/// clap `value_parser` for `lpm version --tag-prefix`. The tag is the prefix
-/// followed by a version, which starts with a digit, so only the prefix can
-/// start it with the `-` git refuses.
-pub(super) fn parse_tag_prefix(raw: &str) -> Result<String, String> {
-    if raw.starts_with('-') {
-        return Err("git tag names cannot start with `-`".to_owned());
-    }
-    Ok(raw.to_owned())
-}
-
 pub(super) fn parse_rfc3339_utc(raw: &str) -> Result<lpm_common::Timestamp, String> {
     lpm_common::Timestamp::parse_rfc3339(raw)
         .map_err(|error| format!("expected an RFC 3339 timestamp: {error}"))
@@ -91,20 +81,6 @@ mod tests {
     #[test]
     fn canonical_release_version_rejects_incomplete_versions() {
         assert!(parse_canonical_release_version("0.84").is_err());
-    }
-
-    #[test]
-    fn tag_prefix_rejects_a_leading_dash_and_accepts_the_rest() {
-        for raw in ["-", "-v", "--"] {
-            assert_eq!(
-                parse_tag_prefix(raw),
-                Err("git tag names cannot start with `-`".to_owned()),
-                "{raw:?}"
-            );
-        }
-        for raw in ["", "v", "release-", "pkg@"] {
-            assert_eq!(parse_tag_prefix(raw).as_deref(), Ok(raw));
-        }
     }
 
     #[test]

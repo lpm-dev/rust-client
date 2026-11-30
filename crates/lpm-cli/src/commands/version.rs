@@ -277,6 +277,15 @@ fn ensure_version_transaction_scope_unchanged(
 }
 
 fn ensure_tag_available(project_dir: &Path, tag: &str) -> Result<(), LpmError> {
+    // `git check-ref-format` accepts a leading `-`, but `git tag` would read
+    // it as an option.
+    if tag.starts_with('-') {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ValueValidation,
+            message: format!("git tag name `{tag}` is invalid; tags cannot start with `-`"),
+        });
+    }
+
     let tag_ref = format!("refs/tags/{tag}");
     let output = Command::new("git")
         .arg("check-ref-format")
