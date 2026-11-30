@@ -41,6 +41,13 @@ fn validate_string(path: &Path, value: &Value, key: &str, location: &str) -> Res
     Ok(())
 }
 
+/// An `authentication` entry's field path. SwiftPM keys the entries by
+/// host, and a key written as a URL loses its userinfo and query, which can
+/// hold a credential.
+fn authentication_location(authority: &str) -> String {
+    format!("authentication.{}", lpm_http::redact_url_secrets(authority))
+}
+
 fn validate(path: &Path, value: &Value, host: &str) -> Result<(), LpmError> {
     validate_object(path, value, &[])?;
     if value
@@ -54,11 +61,11 @@ fn validate(path: &Path, value: &Value, host: &str) -> Result<(), LpmError> {
             if !entry.is_object() {
                 return Err(invalid(
                     path,
-                    format!("authentication.{authority} must be an object"),
+                    format!("{} must be an object", authentication_location(authority)),
                 ));
             }
             for key in ["type", "loginAPIPath"] {
-                validate_string(path, entry, key, &format!("authentication.{authority}"))?;
+                validate_string(path, entry, key, &authentication_location(authority))?;
             }
         }
     }
@@ -506,4 +513,30 @@ fn update_with_post_commit_cancelable_hook<T>(
     })?;
     post_commit(state, true, original_stamp)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_malformed_authentication_entry_is_named_without_its_credentials() {
+        let path = Path::new("registries.json");
+        for authority in [
+            "https://x-access-token:SWIFT-AUTH-SECRET@registry.example.com/?token=SWIFT-QUERY-SECRET",
+            "x-access-token:SWIFT-AUTH-SECRET@registry.example.com",
+        ] {
+            for entry in [serde_json::json!("token"), serde_json::json!({"type": 7})] {
+                let config = serde_json::json!({ "authentication": { (authority): entry } });
+
+                let error = validate(path, &config, "lpm.dev").unwrap_err();
+
+                let message = error.to_string();
+                assert!(message.contains("registry.example.com"), "{message}");
+                for secret in ["SWIFT-AUTH-SECRET", "SWIFT-QUERY-SECRET", "x-access-token"] {
+                    assert!(!message.contains(secret), "{message}");
+                }
+            }
+        }
+    }
 }
