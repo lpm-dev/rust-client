@@ -239,7 +239,7 @@ pub(super) fn parse_workspace_manifest(
         serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(&original_bytes))
             .map_err(LpmError::Json)?;
     let obj = json.as_object().ok_or_else(|| {
-        LpmError::Workspace(format!(
+        LpmError::PackageJson(format!(
             "{} must contain a JSON object",
             manifest_path.display()
         ))
@@ -270,7 +270,7 @@ pub(super) fn bumped_package(
             .and_then(serde_json::Value::as_str)
             .is_none()
         {
-            return Err(LpmError::Workspace(format!(
+            return Err(LpmError::PackageJson(format!(
                 "{} is missing a string `{field}` field",
                 manifest.manifest_path.display()
             )));
@@ -437,7 +437,7 @@ pub(super) fn replace_top_level_string(
 ) -> Result<(), LpmError> {
     let obj = json
         .as_object_mut()
-        .ok_or_else(|| LpmError::Workspace("package.json must contain a JSON object".into()))?;
+        .ok_or_else(|| LpmError::PackageJson("package.json must contain a JSON object".into()))?;
     let actual = obj.get(key).and_then(serde_json::Value::as_str);
     if actual != Some(expected) {
         return Err(LpmError::Release(format!(
@@ -602,11 +602,29 @@ pub(super) fn read_change_file(
         metadata.len(),
     )
     .map_err(|error| {
+        change_file_read_error(
+            error,
+            format_args!("cannot read {display}"),
+            format_args!("cannot read {display}"),
+        )
+    })
+}
+
+/// A change file over its size limit is a release limit; any other read
+/// failure is I/O and keeps its kind.
+fn change_file_read_error(
+    error: lpm_common::BoundedReadError,
+    limit_context: impl std::fmt::Display,
+    read_context: impl std::fmt::Display,
+) -> LpmError {
+    if matches!(error, lpm_common::BoundedReadError::TooLarge { .. }) {
+        LpmError::Release(format!("{limit_context}: {error}"))
+    } else {
         LpmError::Io(std::io::Error::new(
             error.kind(),
-            format!("cannot read {display}: {error}"),
+            format!("{read_context}: {error}"),
         ))
-    })
+    }
 }
 
 pub(crate) fn load_release_changes(
@@ -688,9 +706,11 @@ pub(crate) fn load_release_changes(
             metadata.len(),
         )
         .map_err(|error| {
-            LpmError::Release(format!(
-                "release changes exceed a file or aggregate byte limit: {error}"
-            ))
+            change_file_read_error(
+                error,
+                "release changes exceed a file or aggregate byte limit",
+                "cannot read release changes",
+            )
         })?;
         total_bytes += content.len() as u64;
         let mut entries = Vec::new();

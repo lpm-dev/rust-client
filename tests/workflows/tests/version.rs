@@ -859,6 +859,33 @@ fn version_refuses_dash_prefixed_tag_before_mutating_manifest() {
 }
 
 #[test]
+fn version_of_a_standalone_package_without_a_version_reports_the_package_json_code() {
+    let project = TempProject::empty(r#"{"name":"app"}"#);
+    run_git(&project, &["init"]);
+    run_git(&project, &["config", "user.email", "test@example.com"]);
+    run_git(&project, &["config", "user.name", "Test User"]);
+    run_git(&project, &["add", "package.json"]);
+    run_git(&project, &["commit", "-m", "initial"]);
+
+    let output = lpm(&project)
+        .args(["version", "patch", "--json"])
+        .output()
+        .expect("failed to run lpm version");
+
+    assert_eq!(output.status.code(), Some(1));
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "package_json", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("is missing a string `version` field"),
+        "{json}"
+    );
+    assert_eq!(project.read_file("package.json"), r#"{"name":"app"}"#);
+}
+
+#[test]
 fn version_accepts_a_dash_tag_prefix_when_it_creates_no_tag() {
     for (args, expected_version) in [
         (

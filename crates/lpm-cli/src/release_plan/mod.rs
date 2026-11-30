@@ -1751,6 +1751,55 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_change_file_is_a_release_limit_and_an_unreadable_one_is_io() {
+        let tmp = TempDir::new().unwrap();
+        let root_path = tmp.path().canonicalize().unwrap();
+        let changes_path = root_path.join(CHANGES_DIR);
+        std::fs::create_dir(&changes_path).unwrap();
+        let open = |path: &Path| {
+            cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority()).unwrap()
+        };
+        let (root, changes) = (open(&root_path), open(&changes_path));
+        let load =
+            || load_release_changes(&root_path, &root).expect_err("the change file must not load");
+
+        std::fs::File::create(changes_path.join("big"))
+            .unwrap()
+            .set_len(lpm_common::CONFIG_FILE_SIZE_CAP_BYTES + 1)
+            .unwrap();
+        let error = load();
+        assert!(
+            matches!(&error, LpmError::Release(message)
+                if message.starts_with("release changes exceed a file or aggregate byte limit: ")),
+            "{error:?}"
+        );
+        let error = read_change_file(&changes, OsStr::new("big"), "lpm-changes/big").unwrap_err();
+        assert!(
+            matches!(&error, LpmError::Release(message)
+                if message.starts_with("cannot read lpm-changes/big: ")),
+            "{error:?}"
+        );
+
+        std::fs::remove_file(changes_path.join("big")).unwrap();
+        std::fs::write(changes_path.join("binary"), [0xff, 0xfe]).unwrap();
+        let error = load();
+        assert!(
+            matches!(&error, LpmError::Io(error)
+                if error.kind() == std::io::ErrorKind::InvalidData
+                    && error.to_string().starts_with("cannot read release changes: ")),
+            "{error:?}"
+        );
+        let error =
+            read_change_file(&changes, OsStr::new("binary"), "lpm-changes/binary").unwrap_err();
+        assert!(
+            matches!(&error, LpmError::Io(error)
+                if error.kind() == std::io::ErrorKind::InvalidData
+                    && error.to_string().starts_with("cannot read lpm-changes/binary: ")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn stale_commit_marker_does_not_commit_a_later_identical_partial_transaction() {
         let (tmp, workspace) = workspace_with_app_dep("^1.2.3");
         let manifests = major_release_manifests(&workspace);
