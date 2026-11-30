@@ -517,10 +517,24 @@ fn auth_policy(registry: &npm_stage::NpmStageRegistry) -> npm_auth::NpmRegistryA
 }
 
 fn read_npm_config(cwd: &Path) -> Result<Option<NpmPublishConfig>, LpmError> {
-    Ok(lpm_json::read_lpm_json(cwd)
-        .map_err(|error| LpmError::Publish(format!("invalid lpm.json: {error}")))?
-        .and_then(|config| config.publish)
-        .and_then(|publish| publish.npm))
+    let path = cwd.join("lpm.json");
+    let content =
+        match lpm_common::read_text_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
+            Ok(content) => content,
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+            Err(error) => {
+                return Err(LpmError::Publish(format!(
+                    "invalid lpm.json: failed to read lpm.json: {error}"
+                )));
+            }
+        };
+    let config = lpm_json::parse_lpm_json_in(cwd, &content).map_err(|error| {
+        LpmError::Publish(format!(
+            "invalid lpm.json: {}",
+            publish::lpm_json_refusal(&content, error)
+        ))
+    })?;
+    Ok(config.publish.and_then(|publish| publish.npm))
 }
 
 fn resolve_stage_access(
@@ -539,9 +553,9 @@ fn resolve_stage_access(
     }
     match access.as_str() {
         "public" | "restricted" => Ok(access),
-        other => Err(LpmError::Publish(format!(
-            "invalid npm access {other:?}: expected public or restricted"
-        ))),
+        _ => Err(LpmError::Publish(
+            "invalid npm access in publish.npm.access: expected public or restricted".into(),
+        )),
     }
 }
 

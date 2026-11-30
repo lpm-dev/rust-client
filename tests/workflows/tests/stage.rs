@@ -848,6 +848,77 @@ async fn stage_publish_blocks_implicit_latest_when_higher_version_exists() {
     );
 }
 
+const LPM_JSON_SECRETS: [&str; 3] = ["stage-url-user", "stage-url-secret", "stage-query-secret"];
+const CREDENTIAL_URL: &str =
+    "https://stage-url-user:stage-url-secret@registry.example.test/?token=stage-query-secret";
+
+#[test]
+fn stage_list_names_the_lpm_json_field_of_the_wrong_type_without_its_value() {
+    let project = TempProject::empty(r#"{"name":"stage-list","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        &format!(r#"{{"publish":{{"registries":"{CREDENTIAL_URL}"}}}}"#),
+    );
+
+    let output = lpm(&project)
+        .env("NPM_TOKEN", NPM_TOKEN)
+        .args(["--json", "stage", "list", "pkg"])
+        .output()
+        .expect("failed to run lpm stage list --json");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    for secret in LPM_JSON_SECRETS {
+        assert!(
+            !stdout.contains(secret) && !stderr.contains(secret),
+            "{secret} leaked:\n{stdout}\n{stderr}"
+        );
+    }
+    let envelope = parse_json(&output.stdout);
+    assert_eq!(envelope["error_code"], "publish", "{envelope:#}");
+    assert!(
+        envelope["error"].as_str().is_some_and(|error| {
+            error.contains("publish.registries") && error.contains("expected a sequence")
+        }),
+        "{envelope:#}"
+    );
+}
+
+#[test]
+fn stage_publish_names_an_invalid_npm_access_without_its_value() {
+    let project = stage_project();
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{"publish":{{"npm":{{"name":"@scope/staged-pkg","access":"{CREDENTIAL_URL}"}}}}}}"#
+        ),
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "stage", "publish", "--dry-run", "--yes"])
+        .output()
+        .expect("failed to run lpm stage publish");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    for secret in LPM_JSON_SECRETS {
+        assert!(
+            !stdout.contains(secret) && !stderr.contains(secret),
+            "{secret} leaked:\n{stdout}\n{stderr}"
+        );
+    }
+    let envelope = parse_json(&output.stdout);
+    assert_eq!(envelope["error_code"], "publish", "{envelope:#}");
+    assert!(
+        envelope["error"].as_str().is_some_and(|error| {
+            error.contains("publish.npm.access") && error.contains("public or restricted")
+        }),
+        "{envelope:#}"
+    );
+}
+
 #[tokio::test]
 async fn stage_list_returns_json_envelope() {
     let mock = MockRegistry::start().await;

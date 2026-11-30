@@ -26,7 +26,7 @@ pub(crate) use orchestrator::{
 };
 pub(crate) use output::format_failure_help;
 pub(crate) use prepare::{
-    PublishManifest, PublishSource, bundled_lpm_json, prepare_publish_project,
+    PublishManifest, PublishSource, bundled_lpm_json, lpm_json_refusal, prepare_publish_project,
     read_publish_manifest_from_source, select_publish_projection, shipped_lpm_json,
     validate_publish_tarball_size, validate_publish_version,
 };

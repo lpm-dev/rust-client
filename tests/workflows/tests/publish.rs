@@ -101,6 +101,41 @@ fn publish_check_rejects_unsupported_swift_tools_version() {
         .failure();
 }
 
+#[test]
+fn publish_check_names_the_lpm_json_field_of_the_wrong_type_without_its_value() {
+    let project = TempProject::empty(
+        r#"{"name":"@lpm.dev/testuser.lpm-json-type","version":"1.0.0","main":"index.js","license":"MIT"}"#,
+    );
+    project.write_file("index.js", "module.exports = {}");
+    project.write_file(
+        "lpm.json",
+        r#"{"publish":{"registries":"https://lpm-json-user:lpm-json-secret@registry.example.test/?token=lpm-json-query"}}"#,
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--check"])
+        .output()
+        .expect("run lpm publish --check");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    for secret in ["lpm-json-user", "lpm-json-secret", "lpm-json-query"] {
+        assert!(
+            !stdout.contains(secret) && !stderr.contains(secret),
+            "{secret} leaked:\n{stdout}\n{stderr}"
+        );
+    }
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], "publish", "{envelope:#}");
+    assert!(
+        envelope["error"].as_str().is_some_and(|error| {
+            error.contains("publish.registries") && error.contains("expected a sequence")
+        }),
+        "{envelope:#}"
+    );
+}
+
 fn authored_skills_project(name: &str) -> TempProject {
     let project = TempProject::empty(&format!(
         r#"{{

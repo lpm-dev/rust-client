@@ -169,6 +169,61 @@ pub(crate) fn bundled_lpm_json(content: &[u8]) -> Result<Option<Vec<u8>>, LpmErr
         .map_err(|error| LpmError::Publish(error.to_string()))
 }
 
+/// Why `lpm.json`'s `content` was refused, which its parser said as
+/// `parse_error`. A value of the wrong type or shape is named by its field
+/// and what the field takes instead, since the parser's message quotes the
+/// value, which can be a URL with its credentials or a token.
+pub(crate) fn lpm_json_refusal(content: &str, parse_error: String) -> String {
+    let mut deserializer =
+        serde_json::Deserializer::from_str(lpm_common::strip_utf8_bom_str(content));
+    let Err(failure) =
+        serde_path_to_error::deserialize::<_, lpm_json::LpmJsonConfig>(&mut deserializer)
+    else {
+        return parse_error;
+    };
+    let field = failure.path().to_string();
+    let error = failure.inner();
+    if error.classify() != serde_json::error::Category::Data
+        || field == "envSchema"
+        || field.starts_with("envSchema.")
+    {
+        return parse_error;
+    }
+    let field: String = field.chars().flat_map(char::escape_default).collect();
+    format!(
+        "invalid lpm.json data at {field} (line {}, column {}): {}",
+        error.line(),
+        error.column(),
+        what_the_field_takes(&error.to_string())
+    )
+}
+
+/// What serde's `message` about a refused value says its field takes, as
+/// in `expected a sequence`, which quotes nothing from the document: the
+/// value it refused comes before the last `, expected`.
+fn what_the_field_takes(message: &str) -> &str {
+    const NAMES_THE_VALUE: [&str; 4] = [
+        "invalid type: ",
+        "invalid value: ",
+        "invalid length ",
+        "unknown variant ",
+    ];
+    let message = message
+        .rfind(" at line ")
+        .map_or(message, |position| &message[..position]);
+    if message.starts_with("missing field `") {
+        return message;
+    }
+    NAMES_THE_VALUE
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+        .then(|| message.rfind(", expected "))
+        .flatten()
+        .map_or("the value has the wrong type or shape", |position| {
+            &message[position + 2..]
+        })
+}
+
 /// The `lpm.json` a publish of the package in `package_dir` ships, or `None`
 /// when it has none. `display_dir` names the directory in errors.
 pub(crate) fn shipped_lpm_json(
@@ -185,7 +240,7 @@ pub(crate) fn shipped_lpm_json(
         return Ok(None);
     };
     let config = lpm_json::parse_lpm_json_with_root(Arc::clone(package_dir), &content)
-        .map_err(LpmError::Publish)?;
+        .map_err(|error| LpmError::Publish(lpm_json_refusal(&content, error)))?;
     Ok(Some(
         published_lpm_json(&config, &content)?.unwrap_or_else(|| content.into_bytes()),
     ))
@@ -350,7 +405,7 @@ pub(crate) fn read_publish_manifest_from_source(
         .as_deref()
         .map(|content| {
             lpm_json::parse_lpm_json_with_root(Arc::clone(&package_json_parent), content)
-                .map_err(LpmError::Publish)
+                .map_err(|error| LpmError::Publish(lpm_json_refusal(content, error)))
         })
         .transpose()?;
     let env_schema_snapshot = lpm_config
@@ -2321,5 +2376,34 @@ mod tests {
             !marker.exists(),
             "Swift started for a rejected deep archive"
         );
+    }
+
+    #[test]
+    fn an_lpm_json_value_of_the_wrong_type_is_named_by_its_field_without_the_value() {
+        for content in [
+            r#"{"publish":{"registries":"https://json-user:json-secret@registry.test/?a=json-query, expected json-tail"}}"#,
+            r#"{"publish":{"npm":{"access":["https://json-user:json-secret@registry.test/"]}}}"#,
+        ] {
+            let parse_error = lpm_json::parse_lpm_json(content).unwrap_err();
+
+            let refusal = lpm_json_refusal(content, parse_error);
+
+            for secret in ["json-user", "json-secret", "json-query", "json-tail"] {
+                assert!(!refusal.contains(secret), "{refusal}");
+            }
+            assert!(
+                refusal.starts_with("invalid lpm.json data at publish."),
+                "{refusal}"
+            );
+            assert!(refusal.contains("expected a"), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn an_lpm_json_syntax_error_keeps_the_parser_s_message() {
+        let content = r#"{"publish":"#;
+        let parse_error = lpm_json::parse_lpm_json(content).unwrap_err();
+
+        assert_eq!(lpm_json_refusal(content, parse_error.clone()), parse_error);
     }
 }

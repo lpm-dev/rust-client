@@ -381,6 +381,50 @@ async fn deploy_reports_a_member_file_selection_refusal_as_a_deploy_error() {
 }
 
 #[test]
+fn deploy_names_a_member_s_lpm_json_field_of_the_wrong_type_without_its_value() {
+    let project = workspace_with_refusable_main("index.js", "index.js");
+    project.write_file(
+        "packages/api/lpm.json",
+        r#"{"publish":{"registries":"https://deploy-json-user:deploy-json-secret@registry.example.test/?token=deploy-json-query"}}"#,
+    );
+    let out = external_output_dir();
+
+    let output = lpm(&project)
+        .args([
+            "--json",
+            "deploy",
+            out.path().to_str().unwrap(),
+            "--filter",
+            "api",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run lpm deploy --dry-run");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    for secret in [
+        "deploy-json-user",
+        "deploy-json-secret",
+        "deploy-json-query",
+    ] {
+        assert!(
+            !stdout.contains(secret) && !stderr.contains(secret),
+            "{secret} leaked:\n{stdout}\n{stderr}"
+        );
+    }
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "deploy", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("publish.registries")),
+        "{envelope}"
+    );
+}
+
+#[test]
 fn deploy_filter_matching_zero_members_reports_not_found() {
     let project = TempProject::from_fixture("workspace-monorepo");
     let out = external_output_dir();
