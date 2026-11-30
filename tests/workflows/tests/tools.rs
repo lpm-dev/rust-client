@@ -1676,7 +1676,18 @@ fn test_multi_member_watch_is_rejected_with_count() {
         .output()
         .expect("failed to run lpm test --all --watch");
 
-    assert!(!output.status.success(), "multi-member watch must reject");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "multi-member watch must reject"
+    );
+    let json_output = lpm(&project)
+        .args(["--json", "test", "--all", "--watch"])
+        .output()
+        .expect("failed to run lpm --json test --all --watch");
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&json_output.stdout).expect("refusal must be one JSON document");
+    assert_eq!(envelope["error_code"], "workspace");
 
     // The renderer line-wraps long error messages with `│ ` continuation
     // markers, so we assert the load-bearing tokens individually.
@@ -2187,16 +2198,73 @@ fn test_with_a_watching_vitest_under_json_is_rejected_instead_of_hanging() {
         .output()
         .expect("failed to run lpm --json test -- --watch");
 
+    assert_eq!(output.status.code(), Some(2));
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let envelope: serde_json::Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|e| panic!("--json test --watch must emit JSON: {e}\n---\n{stdout}"));
     assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(envelope["error_code"], "usage");
+    assert_eq!(envelope["kind"], "argument_conflict");
     assert!(
         envelope["error"].as_str().is_some_and(
             |error| error.contains("--watch cannot be combined with --json for lpm test")
         ),
         "{envelope}"
     );
+}
+
+/// `-w` is a watch flag only because package.json picks vitest (jest reads it
+/// as `--maxWorkers`), so the refusal depends on the project, not the argv.
+#[test]
+fn test_with_vitest_short_watch_under_json_is_refused_as_a_plugin_error() {
+    let project = TempProject::empty(
+        r#"{"name":"test-short-watch-json","version":"1.0.0","devDependencies":{"vitest":"3.0.0"}}"#,
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "test", "--", "-w"])
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("failed to run lpm --json test -- -w");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("refusal must be one JSON document");
+    assert_eq!(envelope["error_code"], "plugin");
+}
+
+#[test]
+fn fmt_watch_with_write_is_a_usage_conflict_before_any_tool_download() {
+    let project = TempProject::empty(r#"{"name":"fmt-watch-write","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "fmt", "--", "--watch", "--write"])
+        .output()
+        .expect("failed to run lpm --json fmt -- --watch --write");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("usage error must be one JSON document");
+    assert_eq!(envelope["error_code"], "usage");
+    assert_eq!(envelope["kind"], "argument_conflict");
+}
+
+#[test]
+fn test_and_bench_workspace_concurrency_without_a_selection_is_rejected_by_the_parser() {
+    let project = TempProject::empty(r#"{"name":"concurrency-no-selection","version":"1.0.0"}"#);
+
+    for tool in ["test", "bench"] {
+        let output = lpm(&project)
+            .args(["--json", tool, "--workspace-concurrency", "2"])
+            .output()
+            .unwrap_or_else(|error| panic!("failed to run lpm {tool}: {error}"));
+
+        assert_eq!(output.status.code(), Some(2), "lpm {tool}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("lpm {tool} must emit one JSON document: {error}"));
+        assert_eq!(envelope["error_code"], "usage");
+        assert_eq!(envelope["kind"], "missing_required_argument");
+    }
 }
 
 // ─── one-member watch IS allowed (hands off to single-package) ──
@@ -2321,7 +2389,14 @@ fn test_zero_member_watch_rejects_with_nothing_to_watch() {
         .output()
         .expect("failed to run lpm test --filter does-not-exist --watch");
 
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
+    let json_output = lpm(&project)
+        .args(["--json", "test", "--filter", "does-not-exist", "--watch"])
+        .output()
+        .expect("failed to run lpm --json test --filter does-not-exist --watch");
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&json_output.stdout).expect("refusal must be one JSON document");
+    assert_eq!(envelope["error_code"], "not_found");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

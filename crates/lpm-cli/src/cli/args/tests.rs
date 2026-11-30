@@ -1123,6 +1123,31 @@ fn bench_workspace_concurrency_flag_parses() {
 }
 
 #[test]
+fn test_and_bench_workspace_concurrency_require_a_workspace_selection() {
+    for command in ["test", "bench"] {
+        let error = Cli::try_parse_from(["lpm", command, "--workspace-concurrency", "2"])
+            .err()
+            .unwrap_or_else(|| {
+                panic!("`lpm {command}` must reject a bare --workspace-concurrency")
+            });
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        for selection in [&["--all"][..], &["--affected"], &["--filter-prod", "web"]] {
+            let mut argv = vec!["lpm", command];
+            argv.extend_from_slice(selection);
+            argv.extend(["--workspace-concurrency", "2"]);
+            assert!(
+                Cli::try_parse_from(&argv).is_ok(),
+                "`{}` must parse",
+                argv.join(" ")
+            );
+        }
+    }
+}
+
+#[test]
 fn run_all_and_filter_conflict() {
     let result = Cli::try_parse_from(["lpm", "run", "build", "--all", "--filter", "web"]);
     assert!(result.is_err(), "--all and --filter must conflict");

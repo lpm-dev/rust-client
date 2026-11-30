@@ -6,7 +6,7 @@ use super::tool_execution::{
 use super::tools_ui;
 use crate::{CheckEngine, install_ui};
 use futures::stream::{FuturesUnordered, StreamExt};
-use lpm_common::LpmError;
+use lpm_common::{LpmError, UsageKind};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -47,7 +47,7 @@ impl RunnerTool {
         match label {
             "test" => Ok(Self::Test),
             "bench" => Ok(Self::Bench),
-            _ => Err(LpmError::Script(format!("unknown runner tool: {label}"))),
+            _ => Err(LpmError::Internal(format!("unknown runner tool: {label}"))),
         }
     }
 
@@ -62,6 +62,24 @@ impl RunnerTool {
         match self {
             Self::Test => "test",
             Self::Bench => "bench",
+        }
+    }
+}
+
+/// A tool that runs once per selected workspace member.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MemberTool {
+    Lint,
+    Fmt,
+    Runner(RunnerTool),
+}
+
+impl MemberTool {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Lint => "lint",
+            Self::Fmt => "fmt",
+            Self::Runner(tool) => tool.label(),
         }
     }
 }
@@ -160,7 +178,7 @@ pub(crate) async fn fmt_for_doctor(project_dir: &Path) -> Result<(), LpmError> {
     let args: Vec<&str> = biome_args.iter().map(String::as_str).collect();
     let (_, _, code) =
         super::doctor::tooling::run_tool_with_timeout(&bin, &args, project_dir, None)
-            .map_err(LpmError::Script)?;
+            .map_err(LpmError::Plugin)?;
     if code == 0 {
         Ok(())
     } else {
@@ -199,9 +217,10 @@ fn validate_fmt_args(args: &[String], check: bool, json_output: bool) -> Result<
         match option {
             "--watch" => {
                 if arg != "--watch" {
-                    return Err(LpmError::Script(
-                        "Biome's --watch flag does not accept a value".into(),
-                    ));
+                    return Err(LpmError::Usage {
+                        kind: UsageKind::TooManyValues,
+                        message: "Biome's --watch flag does not accept a value".into(),
+                    });
                 }
                 watch = true;
             }
@@ -210,46 +229,39 @@ fn validate_fmt_args(args: &[String], check: bool, json_output: bool) -> Result<
         }
     }
     if write && (check || watch) {
-        return Err(LpmError::Script(
-            "--check and --watch cannot be combined with Biome's --write or --fix options".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: UsageKind::ArgumentConflict,
+            message: "--check and --watch cannot be combined with Biome's --write or --fix options"
+                .into(),
+        });
     }
     if watch && json_output {
-        return Err(LpmError::Script(
-            "--watch cannot be combined with --json for lpm fmt".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: UsageKind::ArgumentConflict,
+            message: "--watch cannot be combined with --json for lpm fmt".into(),
+        });
     }
     Ok(watch)
 }
 
 pub use super::check::check;
 
-/// Run `lpm test` — auto-detects test runner and delegates.
-pub async fn test(project_dir: &Path, args: &[String], json_output: bool) -> Result<(), LpmError> {
-    run_single_runner(RunnerTool::Test, project_dir, args, json_output).await
-}
-
-/// Run `lpm bench` — auto-detects benchmark runner and delegates.
-pub async fn bench(project_dir: &Path, args: &[String], json_output: bool) -> Result<(), LpmError> {
-    run_single_runner(RunnerTool::Bench, project_dir, args, json_output).await
-}
-
-/// Auto-detect the benchmark runner from package.json. Extracted from the
-/// inline match in `bench()` so the workspace orchestrator can reuse it
-/// per-member without duplicating the priority logic.
+/// Auto-detect the benchmark runner from package.json.
 #[cfg(test)]
 fn detect_bench_runner(project_dir: &Path) -> Result<DetectedRunner, LpmError> {
     let pkg_json_path = project_dir.join("package.json");
     if !pkg_json_path.exists() {
-        return Err(LpmError::Script("no package.json found".into()));
+        return Err(LpmError::ProjectFile("no package.json found".into()));
     }
 
     let pkg = lpm_workspace::read_package_json(&pkg_json_path)
-        .map_err(|e| LpmError::Script(format!("{e}")))?;
+        .map_err(|e| LpmError::Workspace(format!("{e}")))?;
 
     detect_bench_runner_from_package(&pkg)
 }
 
+/// Run `lpm test` or `lpm bench` in one package: auto-detect its runner and
+/// delegate to it.
 async fn run_single_runner(
     tool: RunnerTool,
     project_dir: &Path,
@@ -258,10 +270,10 @@ async fn run_single_runner(
 ) -> Result<(), LpmError> {
     let pkg_json_path = project_dir.join("package.json");
     if !pkg_json_path.is_file() {
-        return Err(LpmError::Script("no package.json found".into()));
+        return Err(LpmError::ProjectFile("no package.json found".into()));
     }
     let package = lpm_workspace::read_package_json(&pkg_json_path)
-        .map_err(|error| LpmError::Script(error.to_string()))?;
+        .map_err(|error| LpmError::Workspace(error.to_string()))?;
     let runner = match tool {
         RunnerTool::Test => detect_test_runner_from_package(&package),
         RunnerTool::Bench => detect_bench_runner_from_package(&package),
@@ -269,13 +281,20 @@ async fn run_single_runner(
     // A watcher never finishes, and `--json` output only comes once the run
     // does, so the command would sit silent until interrupted.
     if json_output && runner_implies_watch(&runner, args) {
-        let label = match tool {
-            RunnerTool::Test => "test",
-            RunnerTool::Bench => "bench",
-        };
-        return Err(LpmError::Script(format!(
-            "--watch cannot be combined with --json for lpm {label}"
-        )));
+        let message = format!(
+            "--watch cannot be combined with --json for lpm {}",
+            tool.label()
+        );
+        return Err(if enabled_watch_option(args, &["--watch", "--watchAll"]) {
+            LpmError::Usage {
+                kind: UsageKind::ArgumentConflict,
+                message,
+            }
+        } else {
+            // A short `-w` means watch only to the runner package.json picks;
+            // jest reads it as `--maxWorkers`.
+            LpmError::Plugin(message)
+        });
     }
 
     if !json_output {
@@ -325,7 +344,7 @@ async fn run_single_runner(
             })
             .await
             .map_err(|error| {
-                LpmError::Script(format!("{} runner task panicked: {error}", tool.label()))
+                LpmError::Internal(format!("{} runner task panicked: {error}", tool.label()))
             })?
         }
         Err(error) => runner_error(error),
@@ -367,7 +386,7 @@ async fn run_single_runner(
 pub(super) fn runner_boundary(project_dir: &Path) -> Result<PathBuf, LpmError> {
     lpm_workspace::find_workspace_root(project_dir)
         .map(|root| root.unwrap_or_else(|| project_dir.to_path_buf()))
-        .map_err(|error| LpmError::Script(format!("workspace error: {error}")))
+        .map_err(|error| LpmError::Workspace(error.to_string()))
 }
 
 fn detect_test_runner_from_package(
@@ -391,7 +410,7 @@ fn detect_test_runner_from_package(
             invocation: RunnerInvocation::PackageScript("test".into()),
         });
     }
-    Err(LpmError::Script(
+    Err(LpmError::NotFound(
         "no test runner found. Install vitest/jest/mocha or add a 'test' script to package.json"
             .into(),
     ))
@@ -417,7 +436,7 @@ fn detect_bench_runner_from_package(
             invocation: RunnerInvocation::PackageScript("bench".into()),
         });
     }
-    Err(LpmError::Script(
+    Err(LpmError::NotFound(
         "no benchmark runner found. Install vitest or add a 'bench' script to package.json".into(),
     ))
 }
@@ -596,7 +615,7 @@ pub(super) fn read_tool_version(
 ) -> Result<Option<String>, LpmError> {
     lpm_runner::lpm_json::read_lpm_json(project_dir)
         .map(|config| config.and_then(|config| config.tools.get(tool_name).cloned()))
-        .map_err(|error| LpmError::Script(format!("failed to read lpm.json tools config: {error}")))
+        .map_err(|error| LpmError::Plugin(format!("failed to read lpm.json tools config: {error}")))
 }
 
 pub(super) fn effective_tool_version(
@@ -692,11 +711,11 @@ fn runner_implies_watch(runner: &DetectedRunner, args: &[String]) -> bool {
 fn detect_test_runner(project_dir: &Path) -> Result<DetectedRunner, LpmError> {
     let pkg_json_path = project_dir.join("package.json");
     if !pkg_json_path.exists() {
-        return Err(LpmError::Script("no package.json found".into()));
+        return Err(LpmError::ProjectFile("no package.json found".into()));
     }
 
     let pkg = lpm_workspace::read_package_json(&pkg_json_path)
-        .map_err(|e| LpmError::Script(format!("{e}")))?;
+        .map_err(|e| LpmError::Workspace(format!("{e}")))?;
 
     detect_test_runner_from_package(&pkg)
 }
@@ -716,7 +735,7 @@ fn detect_test_runner(project_dir: &Path) -> Result<DetectedRunner, LpmError> {
 ///   than a warning + zero-exit.
 ///
 /// **Execution inputs:**
-/// - `tool`: dispatch key — `"lint" | "fmt" | "check"`.
+/// - `tool`: the command's name — `"lint" | "fmt" | "check"`.
 /// - `args`, `check`: forwarded to the per-member runner.
 /// - `json_output`: when true, swaps subprocess stdio from `Inherit` to
 ///   `Capture` and emits a single JSON envelope at the end.
@@ -736,26 +755,65 @@ pub async fn tool_workspace(
     workspace_concurrency: WorkspaceConcurrency,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    if tool == "check" {
-        return super::check::workspace(
-            project_dir,
-            args,
-            check_engine.unwrap_or(CheckEngine::Tsc),
-            filters,
-            filter_prod,
-            changed_files_ignore_pattern,
-            test_pattern,
-            affected_base,
-            fail_if_no_match,
-            json_output,
-        )
-        .await;
-    }
-    let fmt_watch = tool == "fmt" && validate_fmt_args(args, check, json_output)?;
+    let tool = match tool {
+        "check" => {
+            return super::check::workspace(
+                project_dir,
+                args,
+                check_engine.unwrap_or(CheckEngine::Tsc),
+                filters,
+                filter_prod,
+                changed_files_ignore_pattern,
+                test_pattern,
+                affected_base,
+                fail_if_no_match,
+                json_output,
+            )
+            .await;
+        }
+        "lint" => MemberTool::Lint,
+        "fmt" => MemberTool::Fmt,
+        "test" => MemberTool::Runner(RunnerTool::Test),
+        "bench" => MemberTool::Runner(RunnerTool::Bench),
+        other => return Err(LpmError::Internal(format!("unknown tool: {other}"))),
+    };
+    member_tool_workspace(
+        project_dir,
+        tool,
+        args,
+        check,
+        filters,
+        filter_prod,
+        changed_files_ignore_pattern,
+        test_pattern,
+        affected_base,
+        fail_if_no_match,
+        workspace_concurrency,
+        json_output,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn member_tool_workspace(
+    project_dir: &Path,
+    tool: MemberTool,
+    args: &[String],
+    check: bool,
+    filters: &[String],
+    filter_prod: &[String],
+    changed_files_ignore_pattern: &[String],
+    test_pattern: &[String],
+    affected_base: Option<&str>,
+    fail_if_no_match: bool,
+    workspace_concurrency: WorkspaceConcurrency,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let fmt_watch = tool == MemberTool::Fmt && validate_fmt_args(args, check, json_output)?;
     let workspace = lpm_workspace::discover_workspace(project_dir)
-        .map_err(|e| LpmError::Script(format!("workspace error: {e}")))?
+        .map_err(|e| LpmError::Workspace(e.to_string()))?
         .ok_or_else(|| {
-            LpmError::Script(
+            LpmError::Workspace(
                 "no workspace found. --all/--filter/--affected require a monorepo".into(),
             )
         })?;
@@ -775,7 +833,7 @@ pub async fn tool_workspace(
     )?;
 
     if fmt_watch && target_set.len() != 1 {
-        return Err(LpmError::Script(format!(
+        return Err(LpmError::Workspace(format!(
             "fmt watch mode requires exactly one selected workspace member (selected {})",
             target_set.len()
         )));
@@ -804,7 +862,7 @@ pub async fn tool_workspace(
                     None => base.to_string(),
                 }
             };
-            return Err(LpmError::Script(msg));
+            return Err(LpmError::NotFound(msg));
         }
 
         if json_output {
@@ -818,7 +876,7 @@ pub async fn tool_workspace(
             });
             println!("{}", serde_json::to_string_pretty(&envelope).unwrap());
         } else if affected_only {
-            tools_ui::done_no_packages_affected(tool, affected_base.unwrap_or("main"));
+            tools_ui::done_no_packages_affected(tool.label(), affected_base.unwrap_or("main"));
         } else {
             let hint = crate::commands::filter::format_no_match_hint_for_sets(filters, filter_prod);
             tools_ui::warn_no_packages_matched();
@@ -837,7 +895,7 @@ pub async fn tool_workspace(
     }
 
     let prewarm = match tool {
-        "lint" => Some(
+        MemberTool::Lint => Some(
             prepare_member_plugins(
                 &ws_graph,
                 &workspace.root,
@@ -847,7 +905,7 @@ pub async fn tool_workspace(
             )
             .await,
         ),
-        "fmt" => Some(
+        MemberTool::Fmt => Some(
             prepare_member_plugins(
                 &ws_graph,
                 &workspace.root,
@@ -857,7 +915,7 @@ pub async fn tool_workspace(
             )
             .await,
         ),
-        _ => None,
+        MemberTool::Runner(_) => None,
     };
     let prepared_plugins = match prewarm {
         None => None,
@@ -883,15 +941,21 @@ pub async fn tool_workspace(
                     &lpm_runner::execution::ExecutionSignals::new()?,
                 )?;
             } else {
-                emit_prewarm_failure(tool, &prewarm_err.to_string());
-                emit_human_summary(tool, total, succeeded, failed, target_set.len(), elapsed);
+                emit_prewarm_failure(tool.label(), &prewarm_err.to_string());
+                emit_human_summary(
+                    tool.label(),
+                    total,
+                    succeeded,
+                    failed,
+                    target_set.len(),
+                    elapsed,
+                );
             }
             return Err(LpmError::ExitCode(1));
         }
     };
 
-    let runner_preparations = if matches!(tool, "test" | "bench") {
-        let runner_tool = RunnerTool::from_label(tool)?;
+    let runner_preparations = if let MemberTool::Runner(runner_tool) = tool {
         let boundary = Arc::new(workspace.root.clone());
         let root_hint = super::run::ensure_runtime(&workspace.root).await?;
         let mut tasks = Vec::with_capacity(workspace.members.len());
@@ -964,7 +1028,14 @@ pub async fn tool_workspace(
     if json_output {
         emit_envelope(&member_results, total, succeeded, failed, elapsed, &signals)?;
     } else {
-        emit_human_summary(tool, total, succeeded, failed, target_set.len(), elapsed);
+        emit_human_summary(
+            tool.label(),
+            total,
+            succeeded,
+            failed,
+            target_set.len(),
+            elapsed,
+        );
     }
 
     signals.check()?;
@@ -1048,7 +1119,7 @@ struct RunnerTask {
 async fn run_selected_members(
     ws_graph: &lpm_task::graph::WorkspaceGraph,
     target_set: &HashSet<usize>,
-    tool: &str,
+    tool: MemberTool,
     args: Arc<[String]>,
     check: bool,
     stdio: StdioMode,
@@ -1105,7 +1176,7 @@ async fn run_selected_members(
 async fn run_indexed_member(
     index: usize,
     ws_graph: &lpm_task::graph::WorkspaceGraph,
-    tool: &str,
+    tool: MemberTool,
     args: Arc<[String]>,
     check: bool,
     stdio: StdioMode,
@@ -1137,7 +1208,7 @@ async fn run_indexed_member(
 async fn run_one_member(
     member_dir: &Path,
     member_name: &str,
-    tool: &str,
+    tool: MemberTool,
     args: Arc<[String]>,
     check: bool,
     stdio: StdioMode,
@@ -1151,26 +1222,29 @@ async fn run_one_member(
         install_ui::detail_line(crate::install_ui::terminal_line!(
             "  {} {}",
             install_ui::cyan(&format!("[{member_name}]")),
-            install_ui::yellow(tool)
+            install_ui::yellow(tool.label())
         ));
     }
 
     let outcome_result = match tool {
-        "lint" | "fmt" => {
+        MemberTool::Lint | MemberTool::Fmt => {
             match prepared_plugin.unwrap_or_else(|| Err("tool was not prepared".into())) {
                 Ok(bin) => {
-                    let tool_args = if tool == "fmt" {
+                    let tool_args = if tool == MemberTool::Fmt {
                         build_biome_args(&args, check)
                     } else {
                         args.to_vec()
                     };
                     run_tool_binary(&bin, &tool_args, member_dir, stdio, signals).await
                 }
-                Err(error) => Err(LpmError::Script(error)),
+                // Already the preparing error's own text, code prefix included.
+                Err(error) => Ok(ToolOutcome {
+                    error: Some(error),
+                    ..Default::default()
+                }),
             }
         }
-        "test" | "bench" => Ok(run_runner_member(member_dir, args, stdio, runner_task).await),
-        _ => Err(LpmError::Script(format!("unknown tool: {tool}"))),
+        MemberTool::Runner(_) => Ok(run_runner_member(member_dir, args, stdio, runner_task).await),
     };
 
     let outcome = match outcome_result {
@@ -1260,12 +1334,13 @@ pub async fn dispatch_test_or_bench(
     workspace_concurrency: Option<NonZeroUsize>,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    let tool = RunnerTool::from_label(tool)?;
+    let label = tool.label();
     let workspace_mode = all || affected || !filters.is_empty() || !filter_prod.is_empty();
-    if workspace_concurrency.is_some() && !workspace_mode {
-        return Err(LpmError::Script(format!(
-            "--workspace-concurrency requires --all, --filter, --filter-prod, or --affected for `lpm {tool}`"
-        )));
-    }
+    debug_assert!(
+        workspace_concurrency.is_none() || workspace_mode,
+        "the parser requires a workspace selection for `--workspace-concurrency`"
+    );
 
     // Resolve workspace target selection up-front when watch is requested,
     // so we can hand off to single-package mode for the one-member case
@@ -1275,9 +1350,9 @@ pub async fn dispatch_test_or_bench(
             || vitest_implies_watch(args))
     {
         let workspace = lpm_workspace::discover_workspace(project_dir)
-            .map_err(|e| LpmError::Script(format!("workspace error: {e}")))?
+            .map_err(|e| LpmError::Workspace(e.to_string()))?
             .ok_or_else(|| {
-                LpmError::Script(
+                LpmError::Workspace(
                     "no workspace found. --all/--filter/--affected require a monorepo".into(),
                 )
             })?;
@@ -1298,10 +1373,9 @@ pub async fn dispatch_test_or_bench(
             && enabled_watch_option(args, &["--watch", "--watchAll"]))
             || target_set.iter().any(|index| {
                 let package = &workspace.members[*index].package;
-                let runner = if tool == "test" {
-                    detect_test_runner_from_package(package)
-                } else {
-                    detect_bench_runner_from_package(package)
+                let runner = match tool {
+                    RunnerTool::Test => detect_test_runner_from_package(package),
+                    RunnerTool::Bench => detect_bench_runner_from_package(package),
                 };
                 runner.map_or_else(
                     |_| args_imply_watch(args),
@@ -1311,25 +1385,21 @@ pub async fn dispatch_test_or_bench(
         if watching {
             match target_set.len() {
                 0 => {
-                    return Err(LpmError::Script(format!(
-                        "no workspace member matched the selection — nothing to watch with `lpm {tool} --watch`."
+                    return Err(LpmError::NotFound(format!(
+                        "no workspace member matched the selection — nothing to watch with `lpm {label} --watch`."
                     )));
                 }
                 1 => {
                     let idx = *target_set.iter().next().expect("len == 1");
                     let member_dir = ws_graph.members[idx].path.clone();
-                    return match tool {
-                        "test" => test(&member_dir, args, json_output).await,
-                        "bench" => bench(&member_dir, args, json_output).await,
-                        other => Err(LpmError::Script(format!("unknown runner tool: {other}"))),
-                    };
+                    return run_single_runner(tool, &member_dir, args, json_output).await;
                 }
                 n => {
-                    return Err(LpmError::Script(format!(
-                        "--watch is not supported when the selection resolves to {n} members for `lpm {tool}` \
+                    return Err(LpmError::Workspace(format!(
+                        "--watch is not supported when the selection resolves to {n} members for `lpm {label}` \
                      (would start one watcher per member). Narrow the selection so it resolves to exactly \
-                     one member, e.g. `lpm {tool} --filter <single-name> --watch`, or run from the member's \
-                     directory with `cd <member> && lpm {tool} --watch`."
+                     one member, e.g. `lpm {label} --filter <single-name> --watch`, or run from the member's \
+                     directory with `cd <member> && lpm {label} --watch`."
                     )));
                 }
             }
@@ -1338,12 +1408,11 @@ pub async fn dispatch_test_or_bench(
 
     if workspace_mode {
         let affected_ref = if affected { Some(base_ref) } else { None };
-        tool_workspace(
+        member_tool_workspace(
             project_dir,
-            tool,
+            MemberTool::Runner(tool),
             args,
             false,
-            None,
             filters,
             filter_prod,
             changed_files_ignore_pattern,
@@ -1357,11 +1426,7 @@ pub async fn dispatch_test_or_bench(
         )
         .await
     } else {
-        match tool {
-            "test" => test(project_dir, args, json_output).await,
-            "bench" => bench(project_dir, args, json_output).await,
-            other => Err(LpmError::Script(format!("unknown runner tool: {other}"))),
-        }
+        run_single_runner(tool, project_dir, args, json_output).await
     }
 }
 

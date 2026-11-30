@@ -252,6 +252,11 @@ pub(crate) struct PackArgs {
 }
 
 #[derive(Args)]
+#[command(group(
+    clap::ArgGroup::new("workspace_selection")
+        .args(["all", "filter", "filter_prod", "affected"])
+        .multiple(true)
+))]
 pub(crate) struct TestArgs {
     /// Run in all workspace packages. Mutually exclusive with filters
     /// and `--affected` — pick one selection mode.
@@ -282,7 +287,12 @@ pub(crate) struct TestArgs {
     #[arg(long)]
     pub(crate) fail_if_no_match: bool,
     /// Limit concurrently running workspace packages.
-    #[arg(long = "workspace-concurrency", value_name = "N", value_parser = parse_workspace_concurrency)]
+    #[arg(
+        long = "workspace-concurrency",
+        value_name = "N",
+        value_parser = parse_workspace_concurrency,
+        requires = "workspace_selection"
+    )]
     pub(crate) workspace_concurrency: Option<std::num::NonZeroUsize>,
     /// Extra arguments passed to the test runner.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -290,6 +300,11 @@ pub(crate) struct TestArgs {
 }
 
 #[derive(Args)]
+#[command(group(
+    clap::ArgGroup::new("workspace_selection")
+        .args(["all", "filter", "filter_prod", "affected"])
+        .multiple(true)
+))]
 pub(crate) struct BenchArgs {
     /// Run in all workspace packages. Mutually exclusive with filters
     /// and `--affected` — pick one selection mode.
@@ -320,7 +335,12 @@ pub(crate) struct BenchArgs {
     #[arg(long)]
     pub(crate) fail_if_no_match: bool,
     /// Limit concurrently running workspace packages.
-    #[arg(long = "workspace-concurrency", value_name = "N", value_parser = parse_workspace_concurrency)]
+    #[arg(
+        long = "workspace-concurrency",
+        value_name = "N",
+        value_parser = parse_workspace_concurrency,
+        requires = "workspace_selection"
+    )]
     pub(crate) workspace_concurrency: Option<std::num::NonZeroUsize>,
     /// Extra arguments passed to the bench runner.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
