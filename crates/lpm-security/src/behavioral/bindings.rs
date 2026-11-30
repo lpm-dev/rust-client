@@ -218,6 +218,11 @@ struct Memo {
     /// 2⁸ times.
     settled: bool,
     origins: std::cell::RefCell<HashMap<(usize, usize), Option<Origin>>>,
+    /// [`is_worker_constructor`] of a binding, by its symbol and depth.
+    /// Following a binding reads every reference to it for a later
+    /// assignment and the whole pattern it was destructured from, and a
+    /// file can construct the same binding once per call.
+    workers: std::cell::RefCell<HashMap<(SymbolId, usize), bool>>,
 }
 
 impl Memo {
@@ -634,6 +639,7 @@ fn imports_from(
 fn is_worker_constructor(
     callee: &Expression<'_>,
     semantic: &Semantic<'_>,
+    memo: &Memo,
     mentions_worker_threads: bool,
     depth: usize,
 ) -> bool {
@@ -641,7 +647,13 @@ fn is_worker_constructor(
         return true;
     }
     let follow = |expression: &Expression<'_>| {
-        is_worker_constructor(expression, semantic, mentions_worker_threads, depth + 1)
+        is_worker_constructor(
+            expression,
+            semantic,
+            memo,
+            mentions_worker_threads,
+            depth + 1,
+        )
     };
     match callee.get_inner_expression() {
         Expression::StaticMemberExpression(member) => {
@@ -659,6 +671,9 @@ fn is_worker_constructor(
             let Some((symbol, declaration)) = declaration_of(identifier, semantic) else {
                 return named_worker && mentions_worker_threads;
             };
+            if let Some(&known) = memo.workers.borrow().get(&(symbol, depth)) {
+                return known;
+            }
             let declared = match semantic.nodes().kind(declaration) {
                 AstKind::ImportSpecifier(specifier) => {
                     specifier.imported.name() == "Worker"
@@ -680,7 +695,9 @@ fn is_worker_constructor(
                 },
                 _ => named_worker && mentions_worker_threads,
             };
-            declared || assigned_values(symbol, semantic).any(follow)
+            let worker = declared || assigned_values(symbol, semantic).any(follow);
+            memo.workers.borrow_mut().insert((symbol, depth), worker);
+            worker
         }
         _ => false,
     }
@@ -1710,8 +1727,13 @@ pub(super) fn analyze(program: &Program<'_>, complete_input: bool) -> CallFacts 
                 facts.dynamic_load.get_or_insert(import.span.start as usize);
             }
             AstKind::NewExpression(expression) => {
-                let worker =
-                    is_worker_constructor(&expression.callee, semantic, mentions_worker_threads, 0);
+                let worker = is_worker_constructor(
+                    &expression.callee,
+                    semantic,
+                    &memo,
+                    mentions_worker_threads,
+                    0,
+                );
                 if worker
                     && (computed_script(&expression.arguments, semantic)
                         || worker_runs_code(&expression.arguments)

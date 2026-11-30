@@ -1078,7 +1078,62 @@ mod tests {
         source
     }
 
-    fn time_to_analyze(sources: &[String]) -> std::time::Duration {
+    /// The CPU work the calling thread has done, in a unit that only
+    /// compares with itself: nanoseconds of CPU time on Unix, and cycles on
+    /// Windows, whose thread CPU time advances only once per clock tick.
+    /// Neither grows while the thread waits for a core, so other jobs on a
+    /// busy runner don't stretch it the way they stretch wall-clock time.
+    fn thread_work() -> u64 {
+        #[cfg(unix)]
+        {
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `time` is writable storage of the type the call fills.
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) },
+                0
+            );
+            let time = std::time::Duration::new(
+                u64::try_from(time.tv_sec).unwrap(),
+                u32::try_from(time.tv_nsec).unwrap(),
+            );
+            u64::try_from(time.as_nanos()).unwrap()
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::{
+                Threading::GetCurrentThread, WindowsProgramming::QueryThreadCycleTime,
+            };
+            let mut cycles = 0;
+            // SAFETY: the pseudo-handle names the calling thread, and
+            // `cycles` is writable storage of the type the call fills.
+            assert_ne!(
+                unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) },
+                0
+            );
+            cycles
+        }
+    }
+
+    fn work_to_analyze(source: &str) -> u64 {
+        let started = thread_work();
+        let result = super::super::analyze_bytes("index.js", source.as_bytes());
+        let work = thread_work() - started;
+        assert_eq!(result.unparsed_files, 0, "{}", &source[..80]);
+        work
+    }
+
+    /// Asserts that analyzing each of `shapes` takes less than five times
+    /// the work of analyzing the baseline beside it, a source of about the
+    /// same size whose work grows linearly. Each side counts its cheapest of
+    /// up to three alternating runs, so one run slowed by the machine can't
+    /// fail it, while a walk that repeats per call costs every run twenty
+    /// times or more. Shapes are weighed one by one: a cheap one summed
+    /// with a quadratic one would hide it.
+    fn assert_linear(shapes: &[String], baselines: &[String]) {
+        assert_eq!(shapes.len(), baselines.len());
         // Parsing recurses once per level, and a debug build parses the
         // deepest of these sources in more than the 64 MiB stack a deep
         // parse falls back to.
@@ -1086,17 +1141,28 @@ mod tests {
             std::thread::Builder::new()
                 .stack_size(256 * 1024 * 1024)
                 .spawn_scoped(scope, || {
-                    let started = std::time::Instant::now();
-                    for source in sources {
-                        let result = super::super::analyze_bytes("index.js", source.as_bytes());
-                        assert_eq!(result.unparsed_files, 0, "{}", &source[..80]);
+                    for (shape, baseline) in shapes.iter().zip(baselines) {
+                        let mut shape_work = u64::MAX;
+                        let mut baseline_work = u64::MAX;
+                        for _ in 0..3 {
+                            baseline_work = baseline_work.min(work_to_analyze(baseline));
+                            shape_work = shape_work.min(work_to_analyze(shape));
+                            if shape_work < baseline_work.saturating_mul(5) {
+                                break;
+                            }
+                        }
+                        assert!(
+                            shape_work < baseline_work.saturating_mul(5),
+                            "{}…: {shape_work} against {baseline_work} for the baseline \
+                             (CPU nanoseconds, cycles on Windows)",
+                            &shape[..60]
+                        );
                     }
-                    started.elapsed()
                 })
                 .unwrap()
                 .join()
-                .unwrap()
-        })
+                .unwrap();
+        });
     }
 
     #[test]
@@ -1130,12 +1196,7 @@ mod tests {
             .iter()
             .map(|source| "eval(a);".repeat(source.len() / 8 + 1))
             .collect();
-        let nested_time = time_to_analyze(&nested_calls);
-        let flat_time = time_to_analyze(&side_by_side);
-        assert!(
-            nested_time < flat_time * 5,
-            "nested {nested_time:?}, side by side {flat_time:?}"
-        );
+        assert_linear(&nested_calls, &side_by_side);
     }
 
     #[test]
@@ -1203,12 +1264,35 @@ mod tests {
             .iter()
             .map(|source| "eval(a);".repeat(source.len() / 8 + 1))
             .collect();
-        let repeated_time = time_to_analyze(&repeated);
-        let flat_time = time_to_analyze(&side_by_side);
-        assert!(
-            repeated_time < flat_time * 5,
-            "repeated {repeated_time:?}, side by side {flat_time:?}"
-        );
+        assert_linear(&repeated, &side_by_side);
+    }
+
+    #[test]
+    fn a_binding_constructed_thousands_of_times_is_followed_once() {
+        // Each construction asked whether its callee is `worker_threads`'
+        // `Worker` by reading every reference to the binding for a later
+        // assignment, and the whole pattern it was destructured from.
+        let constructions = 8_000;
+        let shapes = [
+            format!("eval(a);class C{{}}{}", "new C();".repeat(constructions)),
+            format!(
+                "eval(a);const {{{}Worker}}=require('worker_threads');{}",
+                (0..constructions)
+                    .map(|i| format!("a{i},"))
+                    .collect::<String>(),
+                "new Worker('./w.js');".repeat(constructions)
+            ),
+            format!(
+                "eval(a);let W=class{{}};{}{}",
+                "W=class{};".repeat(constructions),
+                "new W();".repeat(constructions)
+            ),
+        ];
+        let side_by_side: Vec<String> = shapes
+            .iter()
+            .map(|source| "eval(a);".repeat(source.len() / 8 + 1))
+            .collect();
+        assert_linear(&shapes, &side_by_side);
     }
 
     #[test]
@@ -1221,12 +1305,7 @@ mod tests {
             "const fs=require('fs'),path=require('path');const p=path.join('a','b',{spreads});const data=fs.readFileSync(p);{uploads}"
         )];
         let side_by_side = ["eval(a);".repeat(repeated[0].len() / 8 + 1)];
-        let repeated_time = time_to_analyze(&repeated);
-        let flat_time = time_to_analyze(&side_by_side);
-        assert!(
-            repeated_time < flat_time * 5,
-            "repeated {repeated_time:?}, side by side {flat_time:?}"
-        );
+        assert_linear(&repeated, &side_by_side);
     }
 
     #[test]
@@ -1256,12 +1335,7 @@ mod tests {
             .iter()
             .map(|source| "eval(a);".repeat(source.len() / 8 + 1))
             .collect();
-        let shapes_time = time_to_analyze(&shapes);
-        let flat_time = time_to_analyze(&side_by_side);
-        assert!(
-            shapes_time < flat_time * 5,
-            "shapes {shapes_time:?}, side by side {flat_time:?}"
-        );
+        assert_linear(&shapes, &side_by_side);
     }
 
     #[test]
@@ -1278,12 +1352,7 @@ mod tests {
             "const {{rmSync}}=require('fs');var x;{removals}{}",
             nested("{", "", "}", depth)
         )];
-        let deep_time = time_to_analyze(&deep);
-        let shallow_time = time_to_analyze(&shallow);
-        assert!(
-            deep_time < shallow_time * 5,
-            "deep {deep_time:?}, shallow {shallow_time:?}"
-        );
+        assert_linear(&deep, &shallow);
     }
 
     #[test]
