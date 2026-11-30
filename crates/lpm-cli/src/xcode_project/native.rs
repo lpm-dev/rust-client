@@ -96,7 +96,7 @@ fn output_cancelable(
         };
         return Err(LpmError::Swift(format!(
             "{operation} failed: {}",
-            lpm_common::sanitize_terminal_inline(&String::from_utf8_lossy(diagnostic))
+            crate::swift_manifest::tool_diagnostic(diagnostic)
         )));
     }
     Ok(result.stdout)
@@ -316,4 +316,29 @@ pub(super) fn deployment_targets_cancelable(
         }
     }
     Ok(platforms)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_xcodebuild_run_leaves_out_url_credentials_it_printed() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "echo 'fetching https://x-access-token:XCODE-SECRET@github.com/org/repo.git?token=QUERY-SECRET failed' >&2; exit 1",
+        ]);
+
+        let error =
+            output_cancelable(command, "xcodebuild -resolvePackageDependencies", None).unwrap_err();
+
+        let message = error.to_string();
+        assert_eq!(error.error_code(), "swift");
+        assert!(message.contains("github.com/org/repo.git"), "{message}");
+        assert!(
+            !message.contains("XCODE-SECRET") && !message.contains("QUERY-SECRET"),
+            "{message}"
+        );
+    }
 }

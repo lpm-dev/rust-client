@@ -320,8 +320,8 @@ const SWIFT_DIAGNOSTIC_CHARS: usize = 4096;
 /// that killed it), then its diagnostics made safe for one terminal line, or
 /// that it printed none.
 pub(crate) fn swift_failure_reason(status: &std::process::ExitStatus, stderr: &[u8]) -> String {
-    let diagnostic = String::from_utf8_lossy(stderr)
-        .trim()
+    let stderr = String::from_utf8_lossy(stderr);
+    let diagnostic = lpm_http::redact_urls_in_text(stderr.trim())
         .chars()
         .take(SWIFT_DIAGNOSTIC_CHARS)
         .collect::<String>();
@@ -331,6 +331,15 @@ pub(crate) fn swift_failure_reason(status: &std::process::ExitStatus, stderr: &[
     } else {
         format!("{status}: {}", diagnostic.trim())
     }
+}
+
+/// What `swift` or `xcodebuild` printed, as one line of an error message.
+/// SwiftPM quotes dependency URLs as `Package.swift` and `Package.resolved`
+/// spell them, so each URL loses its userinfo and query, which can hold a
+/// token.
+pub(crate) fn tool_diagnostic(output: &[u8]) -> String {
+    let output = String::from_utf8_lossy(output);
+    lpm_common::sanitize_terminal_inline(&lpm_http::redact_urls_in_text(&output)).into_owned()
 }
 
 pub(crate) fn swift_command() -> std::process::Command {
@@ -2762,17 +2771,23 @@ struct ResolvedSwiftDependency {
 pub fn validate_swift_dependency_graph(
     project_dir: &Path,
 ) -> Result<lpm_registry::ManagedInstallGraph, LpmError> {
-    let mut command = swift_command();
+    validate_swift_dependency_graph_with_program(project_dir, std::ffi::OsStr::new("swift"))
+}
+
+fn validate_swift_dependency_graph_with_program(
+    project_dir: &Path,
+    program: &std::ffi::OsStr,
+) -> Result<lpm_registry::ManagedInstallGraph, LpmError> {
+    let mut command = swift_command_for(program);
     command
         .args(["package", "show-dependencies", "--format", "json"])
         .current_dir(project_dir);
     paths::append_to(&mut command)?;
     let output = run_bounded_swift_output(command, "swift package show-dependencies")?;
     if !output.status.success() {
-        let diagnostic = String::from_utf8_lossy(&output.stderr);
         return Err(LpmError::Swift(format!(
             "Swift dependency validation failed: {}. Check required products and dependency compatibility.",
-            lpm_common::sanitize_terminal_inline(&diagnostic),
+            tool_diagnostic(&output.stderr),
         )));
     }
     let graph: ResolvedSwiftDependency = serde_json::from_slice(&output.stdout)
@@ -3284,6 +3299,56 @@ mod tests {
                 "swift package dump-package failed: exit status: 3: error: invalid manifest"
             ),
             "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn failing_swift(directory: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let program = directory.join("swift-fails");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\necho 'error: failed to clone https://x-access-token:SWIFT-SECRET@github.com/org/repo.git?token=QUERY-SECRET' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_dump_package_leaves_out_url_credentials_swift_printed() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = failing_swift(directory.path());
+
+        let error = spm_targets_with_program(directory.path(), program.as_os_str()).unwrap_err();
+
+        let message = error.to_string();
+        assert_eq!(error.error_code(), "swift");
+        assert!(message.contains("github.com/org/repo.git"), "{message}");
+        assert!(
+            !message.contains("SWIFT-SECRET") && !message.contains("QUERY-SECRET"),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_dependency_validation_leaves_out_url_credentials_swift_printed() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = failing_swift(directory.path());
+
+        let error =
+            validate_swift_dependency_graph_with_program(directory.path(), program.as_os_str())
+                .unwrap_err();
+
+        let message = error.to_string();
+        assert_eq!(error.error_code(), "swift");
+        assert!(message.contains("github.com/org/repo.git"), "{message}");
+        assert!(
+            !message.contains("SWIFT-SECRET") && !message.contains("QUERY-SECRET"),
+            "{message}"
         );
     }
 
