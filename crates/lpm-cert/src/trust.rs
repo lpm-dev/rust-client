@@ -662,6 +662,12 @@ fn quote_windows_arg(arg: &str) -> String {
 }
 
 fn install_ca_test(ca_cert_path: &Path, trust_store_path: &Path) -> Result<(), LpmError> {
+    #[cfg(test)]
+    if DECLINE_NEXT_INSTALL.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(elevated_certutil_launch_error(
+            std::io::Error::from_raw_os_error(WINDOWS_ERROR_CANCELLED),
+        ));
+    }
     if let Some(parent) = trust_store_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| LpmError::Cert(format!("failed to create test trust store: {e}")))?;
@@ -755,6 +761,17 @@ static FAIL_INSTALL_AFTER_MUTATION: std::sync::atomic::AtomicBool =
 #[cfg(test)]
 static FAIL_UNINSTALL_AFTER_MUTATION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+static DECLINE_NEXT_INSTALL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Has the next test trust-store install refused as a dismissed Windows UAC
+/// prompt does, before anything is installed.
+#[cfg(test)]
+pub(crate) fn decline_next_install() {
+    DECLINE_NEXT_INSTALL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
 
 #[cfg(test)]
 pub(crate) fn fail_next_install_after_mutation() {
