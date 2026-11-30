@@ -9,7 +9,6 @@ description = "PubGrub-based dependency resolution for LPM"
 
 [dependencies]
 lpm-common = { workspace = true }
-lpm-http = { workspace = true }
 lpm-semver = { workspace = true }
 lpm-registry = { workspace = true }
 pubgrub = { workspace = true }

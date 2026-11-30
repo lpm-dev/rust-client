@@ -56,10 +56,7 @@ mod tests {
                 "jsr:https://example.invalid/x?token=abc lpm-test-token",
                 "'jsr:https://example.invalid/x'",
             ),
-            (
-                "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
-                "'example.invalid/x.tgz'",
-            ),
+            ("lpm-test-user:lpm-test-secret@example.invalid/x.tgz", "'…'"),
         ] {
             let error = parse_manifest_spec("widget", spec).unwrap_err();
             let message = error.to_string();

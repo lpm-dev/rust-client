@@ -595,11 +595,9 @@ impl DependencyProvider for LpmDependencyProvider {
             let npm_range = match NpmRange::parse_registry_spec(dep_range_str) {
                 Ok(r) => r,
                 Err(e) => {
-                    let detail = format!(
-                        "invalid range for {pkg}@{}: {e}",
-                        crate::spec_without_url_secrets(dep_range_str)
-                    );
-                    tracing::debug!("provisionally skipping dep {dep_name}@{dep_range_str}: {e}");
+                    let shown_range = crate::spec_without_url_secrets(dep_range_str);
+                    let detail = format!("invalid range for {pkg}@{shown_range}: {e}");
+                    tracing::debug!("provisionally skipping dep {dep_name}@{shown_range}: {e}");
                     self.record_skipped_dependency(SkippedDependency::new(
                         package,
                         version,
@@ -617,7 +615,10 @@ impl DependencyProvider for LpmDependencyProvider {
                 Ok(()) => {}
                 Err(e) => {
                     let warn_auth = pkg.is_lpm() && e.is_auth_failure();
-                    let detail = format!("failed to resolve {pkg}@{dep_range_str}: {e}");
+                    let detail = format!(
+                        "failed to resolve {pkg}@{}: {e}",
+                        crate::spec_without_url_secrets(dep_range_str)
+                    );
                     tracing::debug!("provisionally skipping dep {dep_name}: {e}");
                     let failure = match e {
                         ProviderError::Fetch { failure, .. } => Some(failure),

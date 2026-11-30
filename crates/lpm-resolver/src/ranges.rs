@@ -313,11 +313,11 @@ mod tests {
             ),
             (
                 "https:lpm-test-user:lpm-test/secret@example.invalid/x.tgz",
-                "invalid range 'example.invalid/x.tgz'",
+                "invalid range '…'",
             ),
             (
                 "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
-                "invalid range 'example.invalid/x.tgz'",
+                "invalid range '…'",
             ),
         ] {
             let error = NpmRange::parse(input).unwrap_err();

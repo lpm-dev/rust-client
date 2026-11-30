@@ -631,7 +631,27 @@ mod tests {
             ),
             (
                 "widget@lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
-                "'example.invalid/x.tgz'",
+                "'…'",
+            ),
+            (
+                "widget@https://lpm-test-user:lpm-test-secret@example.invalid/x?sig=a@lpm-test-token",
+                "'https://…'",
+            ),
+            (
+                "widget@https://lpm-test-user:abc/lpm-test-secret@example.invalid/x.tgz",
+                "'https://…'",
+            ),
+            (
+                "widget@git+https://lpm-test-user:pa#lpm-test-secret@example.invalid/r.git",
+                "'git+https://…'",
+            ),
+            (
+                "widget@lpm-test-user:lpm-test-secret@example.invalid/x.tgz?next=https://cdn.example.invalid/y",
+                "'…'",
+            ),
+            (
+                "widget@file:./vendor/releases://pkg@1.0.0.tgz",
+                "'file:./vendor/releases://pkg@1.0.0.tgz'",
             ),
         ] {
             let error = super::parse_user_save_intent(spec).unwrap_err();

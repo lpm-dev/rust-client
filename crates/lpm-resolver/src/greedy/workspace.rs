@@ -322,7 +322,9 @@ fn union_root_dependencies(roots: &[RootDependencies]) -> Result<UnionRoots, Res
         for (slot_index, (local, raw)) in entries.into_iter().enumerate() {
             let (target, range, alias) = match Specifier::parse(raw).map_err(|error| {
                 ResolveError::Internal(format!(
-                    "failed to parse workspace root dependency {local:?}: {error}"
+                    "failed to parse workspace root dependency {local:?} ('{}'): {}",
+                    crate::spec_without_url_secrets(raw),
+                    error.reason(),
                 ))
             })? {
                 Specifier::SemverRange(range) => (local.clone(), range, false),
@@ -1395,6 +1397,22 @@ fn normalize_peer_bindings(
 mod tests {
     use super::*;
     use crate::provider::CachedDistInfo;
+
+    #[test]
+    fn a_root_dependency_that_does_not_parse_is_named_without_its_url_secrets() {
+        let roots = [RootDependencies::required(HashMap::from([(
+            "widget".to_string(),
+            "github:lpm-test-user:lpm-test-secret@example.invalid/x".to_string(),
+        )]))];
+
+        let Err(ResolveError::Internal(message)) = union_root_dependencies(&roots) else {
+            panic!("an unparseable root dependency must fail");
+        };
+        assert!(message.contains("\"widget\" ('…')"), "{message}");
+        for secret in ["lpm-test-user", "lpm-test-secret"] {
+            assert!(!message.contains(secret), "{message}");
+        }
+    }
 
     type DependencyFixture<'a> = (&'a str, &'a str);
     type PackageFixture<'a> = (

@@ -601,9 +601,11 @@ pub(super) fn workspace_member_cache_info(
                     lpm_resolver::normalize_jsr_dependency(&local_name, &raw_specifier)
                         .map_err(|error| {
                             LpmError::Workspace(format!(
-                                "workspace member `{}` dependency `{local_name}` has invalid spec `{raw_specifier}` in {}: {error}",
+                                "workspace member `{}` dependency `{local_name}` has invalid spec `{}` in {}: {}",
                                 member.name,
+                                lpm_resolver::spec_without_url_secrets(&raw_specifier),
                                 pkg_json_path.display(),
+                                error.reason(),
                             ))
                         })?
                         .unwrap_or(raw_specifier);
@@ -631,9 +633,11 @@ pub(super) fn workspace_member_cache_info(
         let effective_specifier = lpm_resolver::normalize_jsr_dependency(&local_name, &raw_specifier)
             .map_err(|error| {
                 LpmError::Workspace(format!(
-                    "workspace member `{}` peer dependency `{local_name}` has invalid spec `{raw_specifier}` in {}: {error}",
+                    "workspace member `{}` peer dependency `{local_name}` has invalid spec `{}` in {}: {}",
                     member.name,
+                    lpm_resolver::spec_without_url_secrets(&raw_specifier),
                     pkg_json_path.display(),
+                    error.reason(),
                 ))
             })?
             .unwrap_or(raw_specifier);

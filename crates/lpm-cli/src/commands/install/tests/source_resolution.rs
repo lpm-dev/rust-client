@@ -1199,7 +1199,7 @@ fn classify_source_dep_refuses_an_unparsed_spec_as_one_value_without_its_url_sec
         ),
         (
             "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
-            "(\"example.invalid/x.tgz\")",
+            "(\"…\")",
         ),
     ] {
         let error = classify_source_dep(dir.path(), raw, "child")
@@ -1264,12 +1264,12 @@ fn archive_nested_source_refusal_shows_local_archives_and_git_refs_as_written() 
         ),
         (
             "tarball+file:./vendor/pkg?v=1#latest.tgz",
-            "git+https://lpm-test-user:lpm-test-secret@example.invalid/nested.git?token=lpm-test-token#v1",
+            "git+https://lpm-test-user:lpm-test-secret@example.invalid/nested.git#v1",
             "\"tarball+file:./vendor/pkg?v=1#latest.tgz\"",
             "(\"git+https://example.invalid/nested.git#v1\")",
         ),
         (
-            "git+https://lpm-test-user:lpm-test-secret@example.invalid/parent.git?token=lpm-test-token#0123abc",
+            "git+https://lpm-test-user:lpm-test-secret@example.invalid/parent.git#0123abc",
             "github:owner/repo#main",
             "\"git+https://example.invalid/parent.git#0123abc\"",
             "(\"github:owner/repo#main\")",

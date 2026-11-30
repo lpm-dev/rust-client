@@ -160,9 +160,26 @@ async fn json_a_credentialed_url_version_token_is_refused_without_its_credential
             "github:https://example.invalid/x?sig=a'lpm-test-token",
             "'github:https://example.invalid/x'",
         ),
+        ("lpm-test-user:lpm-test-secret@example.invalid/x.tgz", "'…'"),
         (
-            "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
-            "'example.invalid/x.tgz'",
+            "https://lpm-test-user:lpm-test-secret@example.invalid/x?sig=a@lpm-test-token",
+            "'https://…'",
+        ),
+        (
+            "https://lpm-test-user:abc/lpm-test-secret@example.invalid/x.tgz",
+            "'https://…'",
+        ),
+        (
+            "git+https://lpm-test-user:pa#lpm-test-secret@example.invalid/r.git",
+            "'git+https://…'",
+        ),
+        (
+            "lpm-test-user:lpm-test-secret@example.invalid/x.tgz?next=https://cdn.example.invalid/y",
+            "'…'",
+        ),
+        (
+            "file:./vendor/releases://pkg@1.0.0.tgz",
+            "'file:./vendor/releases://pkg@1.0.0.tgz'",
         ),
     ] {
         let registry = versions().await;
@@ -179,6 +196,65 @@ async fn json_a_credentialed_url_version_token_is_refused_without_its_credential
         assert!(
             envelope["error"].as_str().unwrap().contains(shown),
             "{token}: {envelope}"
+        );
+        assert_no_url_secret(&output);
+    }
+}
+
+#[tokio::test]
+async fn json_forced_catalog_refusal_names_an_existing_source_only_as_far_as_it_is_unambiguous() {
+    for (spec, shown) in [
+        (
+            "https://lpm-test-user:lpm-test-secret@example.invalid/x?sig=a@lpm-test-token",
+            "widget@https://…",
+        ),
+        (
+            "https://lpm-test-user:abc/lpm-test-secret@example.invalid/x.tgz",
+            "widget@https://…",
+        ),
+        (
+            "git+https://lpm-test-user:pa#lpm-test-secret@example.invalid/r.git",
+            "widget@git+https://…",
+        ),
+        (
+            "git+https://lpm-test-user:lpm-test-secret@example.invalid/r.git#v1",
+            "widget@git+https://example.invalid/r.git#v1",
+        ),
+        (
+            "file:./vendor/releases://pkg@1.0.0.tgz",
+            "widget@file:./vendor/releases://pkg@1.0.0.tgz",
+        ),
+    ] {
+        let registry = MockRegistry::start().await;
+        let manifest = serde_json::json!({
+            "name": "consumer",
+            "version": "1.0.0",
+            "dependencies": {"widget": spec},
+            "catalogs": {"default": {"widget": "^1.0.0"}}
+        })
+        .to_string();
+        let project = TempProject::empty(&manifest);
+        let output = lpm_with_registry(&project, &registry.url())
+            .env("LPM_TYPOSQUAT_GUARD", "0")
+            .args([
+                "--json",
+                "install",
+                "widget",
+                "--catalog",
+                "--no-security-summary",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "{spec}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], "workspace", "{envelope}");
+        assert!(
+            envelope["error"].as_str().unwrap().contains(&format!(
+                "--catalog cannot replace a source dependency: {shown}"
+            )),
+            "{spec}: {envelope}"
         );
         assert_no_url_secret(&output);
     }

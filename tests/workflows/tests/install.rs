@@ -8696,7 +8696,23 @@ fn json_install_refuses_an_unparsed_nested_spec_in_a_local_dependency_as_one_val
         ),
         (
             "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
-            "(\"example.invalid/x.tgz\")",
+            "(\"…\")",
+        ),
+        (
+            "htps://lpm-test-user:lpm-test-secret@example.invalid/x?sig=a@lpm-test-token",
+            "(\"htps://…\")",
+        ),
+        (
+            "lpm-test-user:lpm-test-secret@example.invalid/x.tgz?next=https://cdn.example.invalid/y",
+            "(\"…\")",
+        ),
+        (
+            "https://lpm-test-user:lpm-test-secret@example.invalid/x?sig=a@lpm-test-token",
+            "(\"https://…\", a tarball URL)",
+        ),
+        (
+            "https://lpm-test-user:abc/lpm-test-secret@example.invalid/x.tgz",
+            "(\"https://…\", a tarball URL)",
         ),
     ] {
         let project = TempProject::empty(
@@ -8730,6 +8746,81 @@ fn json_install_refuses_an_unparsed_nested_spec_in_a_local_dependency_as_one_val
             assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
             assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
         }
+    }
+}
+
+#[test]
+fn json_install_shows_a_nested_local_path_holding_a_url_shape_as_written() {
+    let nested = "file:./vendor/releases://pkg@1.0.0.tgz";
+    let project = TempProject::empty(
+        r#"{"name":"file-dep-test","version":"1.0.0","dependencies":{"local-pkg":"file:./packages/local-pkg"}}"#,
+    );
+    project.write_file(
+        "packages/local-pkg/package.json",
+        &serde_json::json!({
+            "name": "local-pkg",
+            "version": "0.1.0",
+            "dependencies": {"nested": nested}
+        })
+        .to_string(),
+    );
+
+    let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = assertions::parse_json_output(&output.stdout);
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("(\"{nested}\")")),
+        "{json}"
+    );
+}
+
+#[tokio::test]
+async fn pubgrub_debug_log_names_a_transitive_range_without_its_url_secrets() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "ui-kit",
+            "version": "2.1.0",
+            "dependencies": {
+                "nested": "htps://lpm-test-user:lpm-test-secret@example.invalid/x.tgz?token=lpm-test-token"
+            }
+        }),
+        &[],
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{"name":"pubgrub-log-redaction","version":"1.0.0","dependencies":{"ui-kit":"2.1.0"}}"#,
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("LPM_RESOLVER", "pubgrub")
+        .env("RUST_LOG", "lpm_resolver=debug")
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run an install whose transitive range does not parse");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("provisionally skipping dep nested@htps://example.invalid/x.tgz"),
+        "{stderr}"
+    );
+    for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+        assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+        assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
     }
 }
 
@@ -8794,9 +8885,18 @@ fn json_install_refuses_an_invalid_direct_dependency_spec_without_its_credential
             "github:https://example.invalid/x",
         ),
         ("github:", "github:"),
+        ("lpm-test-user:lpm-test-secret@example.invalid/x.tgz", "…"),
         (
-            "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
-            "example.invalid/x.tgz",
+            "htps://lpm-test-user:lpm-test-secret@example.invalid/x?sig=a@lpm-test-token",
+            "htps://…",
+        ),
+        (
+            "htps://lpm-test-user:abc/lpm-test-secret@example.invalid/x.tgz",
+            "htps://…",
+        ),
+        (
+            "lpm-test-user:lpm-test-secret@example.invalid/x.tgz?next=https://cdn.example.invalid/y",
+            "…",
         ),
     ] {
         let project = TempProject::empty(

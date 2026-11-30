@@ -3,127 +3,163 @@
 //! A spec is one value, never prose: a URL in it runs from its scheme to the
 //! end of the spec, so a quote, a space or any other character in its
 //! userinfo or query can't end it early and leave the rest of a secret
-//! behind.
+//! behind. A URL shows its scheme and host only when where its userinfo ends
+//! is certain; otherwise the spec is shown as `scheme://…`, or as `…` when it
+//! has no scheme.
 
 use std::borrow::Cow;
 
 use crate::specifier::{Specifier, SpecifierParseError};
 
+/// What a spec shows in place of everything an error may not show.
+const ELIDED: &str = "…";
+
 /// `spec`, a dependency spec as a manifest or the command line holds it, as
 /// an error or warning may show it.
 ///
-/// - A spec holding `://` loses its URL's userinfo, query and fragment, the
-///   URL running from the scheme before the first `://` to the end of the
-///   spec. A Git spec keeps its `#ref`.
-/// - A spec that holds no `://` and isn't a source, such as one that failed
-///   to parse, loses everything up to its last `@` when a `:` comes before
-///   it (`user:password@host/x.tgz`), and the query and fragment after it.
-/// - Local paths, Git host shorthands, package aliases and ranges are shown
-///   as written.
+/// - A spec holding `://` shows its scheme, host and path when the part
+///   after the scheme holds no `@`, or one `@` before the first `/`, `?` or
+///   `#`: the userinfo, query and fragment are left out, and a Git spec keeps
+///   its `#ref` unless a `?` comes before it. Any other URL is shown as
+///   `scheme://…`, with what comes before its scheme (`github:`,
+///   `npm:widget@`) as written.
+/// - A spec without `://` that holds an `@` after a `:`, or a `?` or `#`
+///   outside a Git ref, is shown as `…`.
+/// - Local paths (`file:`, `link:`, `workspace:`, a drive-letter path) are
+///   shown as written, even when the path holds `://`; so are Git host
+///   shorthands, package aliases and ranges.
 ///
 /// Borrowed when nothing is removed.
 pub fn spec_without_url_secrets(spec: &str) -> Cow<'_, str> {
+    let body_start = spec.len() - spec.trim_start().len();
     match Specifier::parse(spec) {
-        Ok(Specifier::Git { .. }) => git_without_url_secrets(spec),
-        Ok(
-            Specifier::Tarball { .. }
-            | Specifier::File { .. }
-            | Specifier::Link { .. }
-            | Specifier::Workspace(_),
-        )
-        | Err(SpecifierParseError::WindowsDriveLetterPath(_)) => url_without_secrets(spec),
-        Ok(Specifier::NpmAlias { .. }) => {
-            let body_start = spec.len() - spec.trim_start().len();
+        Ok(Specifier::File { .. } | Specifier::Link { .. } | Specifier::Workspace(_))
+        | Err(SpecifierParseError::WindowsDriveLetterPath(_)) => Cow::Borrowed(spec),
+        Ok(Specifier::Git { .. }) => location_without_secrets(spec, body_start, Location::Git),
+        Ok(Specifier::NpmAlias { .. } | Specifier::Tarball { .. } | Specifier::SemverRange(_))
+        | Err(_) => {
+            // An alias's target is shown after its `npm:` or `jsr:`, valid or
+            // not, so the protocol's `:` isn't read as a password's.
             let body_start = ["npm:", "jsr:"]
                 .iter()
                 .find(|prefix| spec[body_start..].starts_with(*prefix))
                 .map_or(body_start, |prefix| body_start + prefix.len());
-            unparsed_without_url_secrets(spec, body_start)
+            location_without_secrets(spec, body_start, Location::Other)
         }
-        Ok(Specifier::SemverRange(_)) | Err(_) => unparsed_without_url_secrets(spec, 0),
     }
 }
 
 /// `source`, where a resolved package came from as the lockfile records it
 /// (`tarball+https://…`, `tarball+file:…`, `git+https://…#ref`), as an error
-/// or warning may show it: only a source holding `://` changes, losing its
-/// URL's userinfo, query and fragment, and a Git source keeps its `#ref`.
-/// Borrowed when nothing is removed.
+/// or warning may show it, by the rules of [`spec_without_url_secrets`]: a
+/// local source is shown as written. Borrowed when nothing is removed.
 pub fn source_without_url_secrets(source: &str) -> Cow<'_, str> {
-    if source.starts_with("git+") {
-        keeping_git_ref(source, url_without_secrets)
-    } else {
-        url_without_secrets(source)
+    if ["file:", "link:", "tarball+file:", "workspace:"]
+        .iter()
+        .any(|local| source.starts_with(local))
+    {
+        return Cow::Borrowed(source);
     }
-}
-
-fn git_without_url_secrets(spec: &str) -> Cow<'_, str> {
-    keeping_git_ref(spec, |location| {
-        if location.contains("://") {
-            url_without_secrets(location)
-        } else {
-            unparsed_without_url_secrets(location, 0)
-        }
-    })
-}
-
-/// `value` with the part before its first `#` rewritten by `redact`, and
-/// the `#ref` after it kept as written.
-fn keeping_git_ref<'a>(value: &'a str, redact: impl FnOnce(&str) -> Cow<'_, str>) -> Cow<'a, str> {
-    let (location, git_ref) = match value.split_once('#') {
-        Some((location, git_ref)) => (location, Some(git_ref)),
-        None => (value, None),
+    let kind = if source.starts_with("git+") {
+        Location::Git
+    } else {
+        Location::Other
     };
-    match redact(location) {
-        Cow::Borrowed(_) => Cow::Borrowed(value),
-        Cow::Owned(mut redacted) => {
-            if let Some(git_ref) = git_ref {
-                redacted.reserve(git_ref.len() + 1);
-                redacted.push('#');
-                redacted.push_str(git_ref);
+    location_without_secrets(source, 0, kind)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Location {
+    /// A Git location, whose `#ref` names a commit, branch or tag.
+    Git,
+    Other,
+}
+
+/// `value` with everything from `body_start` on shown as
+/// [`spec_without_url_secrets`] describes.
+fn location_without_secrets(value: &str, body_start: usize, kind: Location) -> Cow<'_, str> {
+    let body = &value[body_start..];
+    let shown = match body.find("://") {
+        Some(separator) => url_shown(body, separator, kind),
+        None => schemeless_shown(body, kind),
+    };
+    match shown {
+        Shown::Whole => Cow::Borrowed(value),
+        Shown::Parts(parts) => {
+            let mut redacted = String::with_capacity(
+                body_start + parts.iter().map(|part| part.len()).sum::<usize>(),
+            );
+            redacted.push_str(&value[..body_start]);
+            for part in parts {
+                redacted.push_str(part);
             }
             Cow::Owned(redacted)
         }
     }
 }
 
-/// `value` with the URL that starts at the scheme before its first `://`
-/// redacted to the end of `value` as one URL. A value without `://` is
-/// returned as it is.
-fn url_without_secrets(value: &str) -> Cow<'_, str> {
-    let Some(separator) = value.find("://") else {
-        return Cow::Borrowed(value);
+/// What a location may show of itself.
+enum Shown<'a> {
+    Whole,
+    Parts(Vec<&'a str>),
+}
+
+/// `body`, which holds `://` at `separator`, as it may be shown.
+fn url_shown(body: &str, separator: usize, kind: Location) -> Shown<'_> {
+    let scheme_start = url_scheme_start(&body[..separator]);
+    let before_scheme = &body[..scheme_start];
+    if holds_userinfo(before_scheme) || before_scheme.contains(['?', '#']) {
+        return Shown::Parts(vec![ELIDED]);
+    }
+    let authority_start = separator + "://".len();
+    let scheme = &body[..authority_start];
+    let rest = &body[authority_start..];
+    let elided = || Shown::Parts(vec![scheme, ELIDED]);
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let mut at_signs = rest.match_indices('@').map(|(index, _)| index);
+    let host_start = match (at_signs.next(), at_signs.next()) {
+        (None, _) => 0,
+        (Some(at), None) if at < authority_end => at + 1,
+        _ => return elided(),
     };
-    let start = url_scheme_start(&value[..separator]);
-    match lpm_http::redact_url_secrets(&value[start..]) {
-        Cow::Borrowed(_) => Cow::Borrowed(value),
-        Cow::Owned(url) => {
-            let mut redacted = String::with_capacity(start + url.len());
-            redacted.push_str(&value[..start]);
-            redacted.push_str(&url);
-            Cow::Owned(redacted)
+    let query = rest.find('?');
+    let fragment = rest.find('#');
+    let git_ref = match (kind, fragment) {
+        (Location::Git, Some(fragment)) if query.is_some_and(|query| query < fragment) => {
+            return elided();
         }
+        (Location::Git, Some(fragment)) => &rest[fragment..],
+        _ => "",
+    };
+    let location_end = match (query, fragment) {
+        (Some(query), Some(fragment)) => query.min(fragment),
+        (Some(end), None) | (None, Some(end)) => end,
+        (None, None) => rest.len(),
+    };
+    if host_start == 0 && location_end + git_ref.len() == rest.len() {
+        return Shown::Whole;
+    }
+    Shown::Parts(vec![scheme, &rest[host_start..location_end], git_ref])
+}
+
+/// `body`, which holds no `://`, as it may be shown.
+fn schemeless_shown(body: &str, kind: Location) -> Shown<'_> {
+    let location = match kind {
+        Location::Git => body.split_once('#').map_or(body, |(location, _)| location),
+        Location::Other => body,
+    };
+    if holds_userinfo(body) || location.contains(['?', '#']) {
+        Shown::Parts(vec![ELIDED])
+    } else {
+        Shown::Whole
     }
 }
 
-/// `value`, a spec with no source shape, from `body_start` on redacted: a
-/// URL holding `://` as [`url_without_secrets`] does, or else everything up
-/// to the last `@` when a `:` comes before it, with the query and fragment
-/// of what's left. A password can hold a `/`, so the userinfo runs to the
-/// last `@`, not to the first `/`.
-fn unparsed_without_url_secrets(value: &str, body_start: usize) -> Cow<'_, str> {
-    let body = &value[body_start..];
-    if body.contains("://") {
-        return url_without_secrets(value);
-    }
-    let Some(at) = body.rfind('@').filter(|&at| body[..at].contains(':')) else {
-        return Cow::Borrowed(value);
-    };
-    let host = lpm_http::redact_url_secrets(&body[at + 1..]);
-    let mut redacted = String::with_capacity(body_start + host.len());
-    redacted.push_str(&value[..body_start]);
-    redacted.push_str(&host);
-    Cow::Owned(redacted)
+/// Whether `value` holds an `@` after a `:`, as a `user:password@` does.
+fn holds_userinfo(value: &str) -> bool {
+    value
+        .find(':')
+        .is_some_and(|colon| value[colon..].contains('@'))
 }
 
 /// Where the URL scheme that ends `prefix` begins: the first letter of the
@@ -198,12 +234,53 @@ mod tests {
     }
 
     #[test]
-    fn a_git_spec_loses_its_urls_secrets_and_keeps_its_ref() {
+    fn a_url_whose_userinfo_may_end_at_more_than_one_place_shows_only_its_scheme() {
         assert_shown(
             spec_without_url_secrets,
             &[
                 (
-                    "git+https://lpm-test-user:lpm-test-secret@example.invalid/r.git?token=lpm-test-token#v1",
+                    "https://lpm-test-user:lpm-test-secret@example.invalid/x?sig=a@lpm-test-token",
+                    "https://…",
+                ),
+                (
+                    "https://example.invalid/x.tgz?next=lpm-test-user@lpm-test-secret",
+                    "https://…",
+                ),
+                (
+                    "https://lpm-test-user:abc/lpm-test-secret@example.invalid/x.tgz",
+                    "https://…",
+                ),
+                (
+                    "https://lpm-test-user:abc?lpm-test-secret@example.invalid/x.tgz",
+                    "https://…",
+                ),
+                (
+                    "https://lpm-test-user:abc#lpm-test-secret@example.invalid/x.tgz",
+                    "https://…",
+                ),
+                (
+                    "htps://lpm-test-user:lpm-test-secret@example.invalid/x?sig=a@lpm-test-token",
+                    "htps://…",
+                ),
+                (
+                    "github:https://lpm-test-user:abc/lpm-test-secret@example.invalid/x",
+                    "github:https://…",
+                ),
+                (
+                    "npm:widget@https://lpm-test-user:abc/lpm-test-secret@example.invalid/x.tgz",
+                    "npm:widget@https://…",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_git_spec_keeps_its_ref_only_when_its_url_is_certain() {
+        assert_shown(
+            spec_without_url_secrets,
+            &[
+                (
+                    "git+https://lpm-test-user:lpm-test-secret@example.invalid/r.git#v1",
                     "git+https://example.invalid/r.git#v1",
                 ),
                 (
@@ -211,8 +288,24 @@ mod tests {
                     "git+ssh://example.invalid/r.git#semver:^1",
                 ),
                 (
+                    "git+https://lpm-test-user:lpm-test-secret@example.invalid/r.git?token=lpm-test-token#v1",
+                    "git+https://…",
+                ),
+                (
+                    "git+https://lpm-test-user:pa#lpm-test-secret@example.invalid/r.git",
+                    "git+https://…",
+                ),
+                (
+                    "git+https://lpm-test-user:pa/lpm-test-secret@example.invalid/r.git#v1",
+                    "git+https://…",
+                ),
+                (
                     "git+lpm-test-user:lpm-test-secret@example.invalid:r.git#main",
-                    "example.invalid:r.git#main",
+                    "…",
+                ),
+                (
+                    "git+lpm-test-user:pa#lpm-test-secret@example.invalid:r.git",
+                    "…",
                 ),
                 ("github:owner/repo#v1.2.3", "github:owner/repo#v1.2.3"),
                 ("owner/repo#semver:^1", "owner/repo#semver:^1"),
@@ -225,29 +318,35 @@ mod tests {
     }
 
     #[test]
-    fn a_spec_that_failed_to_parse_loses_what_would_be_its_userinfo() {
+    fn a_credentialed_spec_without_a_scheme_is_shown_as_an_ellipsis() {
         assert_shown(
             spec_without_url_secrets,
             &[
-                (
-                    "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
-                    "example.invalid/x.tgz",
-                ),
+                ("lpm-test-user:lpm-test-secret@example.invalid/x.tgz", "…"),
                 (
                     "lpm-test-user:lpm-test/secret@example.invalid/x.tgz?token=lpm-test-token",
-                    "example.invalid/x.tgz",
+                    "…",
+                ),
+                (
+                    "lpm-test-user:lpm-test-secret@example.invalid/x.tgz?next=https://cdn.example.invalid/y",
+                    "…",
+                ),
+                (
+                    "example.invalid/x.tgz?next=https://lpm-test-user:lpm-test-secret@cdn.example.invalid/y",
+                    "…",
                 ),
                 (
                     "github:lpm-test-user:lpm-test-secret@example.invalid/x",
-                    "example.invalid/x",
+                    "…",
                 ),
                 (
                     "https:lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
-                    "example.invalid/x.tgz",
+                    "…",
                 ),
+                ("example.invalid/x.tgz?token=lpm-test-token", "…"),
                 (
                     "npm:lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
-                    "npm:example.invalid/x.tgz",
+                    "npm:…",
                 ),
             ],
         );
@@ -257,12 +356,16 @@ mod tests {
     fn local_paths_aliases_and_ranges_are_shown_as_written() {
         for spec in [
             "file:./vendor/pkg?v=1#latest.tgz",
+            "file:./vendor/releases://pkg@1.0.0.tgz",
+            "link:./vendor/releases://user:pkg@1.0.0",
             "file:../@scope/pkg",
             "link:C:/Users/me/@scope/pkg",
             r"C:\Users\me\@scope\pkg",
+            "C:/vendor/releases://pkg@1.0.0.tgz",
             "workspace:^",
             "npm:@scope/pkg@^1.2.0",
             "jsr:@std/path@^1.1.0",
+            "jsr:@std/path name@^1.1.0",
             "^1.2.3 || >=2.0.0-beta.1",
             "latest",
             "magic:bar",
@@ -300,10 +403,26 @@ mod tests {
                     "tarball+https://example.invalid/x.tgz",
                 ),
                 (
-                    "git+https://lpm-test-user:lpm-test-secret@example.invalid/r.git?token=lpm-test-token#0123abc",
+                    "git+https://lpm-test-user:lpm-test-secret@example.invalid/r.git#0123abc",
                     "git+https://example.invalid/r.git#0123abc",
                 ),
+                (
+                    "git+https://lpm-test-user:lpm-test-secret@example.invalid/r.git?token=lpm-test-token#0123abc",
+                    "git+https://…",
+                ),
+                (
+                    "tarball+https://lpm-test-user:lpm-test-secret@example.invalid/x?sig=a@lpm-test-token",
+                    "tarball+https://…",
+                ),
                 ("tarball+file:@scope/pkg.tgz", "tarball+file:@scope/pkg.tgz"),
+                (
+                    "tarball+file:./vendor/releases://pkg@1.0.0.tgz",
+                    "tarball+file:./vendor/releases://pkg@1.0.0.tgz",
+                ),
+                (
+                    "file:./vendor/releases://pkg@1.0.0",
+                    "file:./vendor/releases://pkg@1.0.0",
+                ),
                 ("tarball+file:pkg@1.0.0.tgz", "tarball+file:pkg@1.0.0.tgz"),
                 (
                     "tarball+file:./vendor/pkg?v=1#latest.tgz",

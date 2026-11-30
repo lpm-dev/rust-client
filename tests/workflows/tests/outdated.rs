@@ -111,6 +111,40 @@ fn outdated_rejects_invalid_lpm_dependency_names() {
     );
 }
 
+#[test]
+fn json_outdated_names_an_invalid_specifier_without_its_url_secrets() {
+    let project = TempProject::empty(
+        &serde_json::json!({
+            "name": "invalid-specifier-secret",
+            "version": "1.0.0",
+            "dependencies": {"widget": "github:lpm-test-user:lpm-test-secret@example.invalid/x"}
+        })
+        .to_string(),
+    );
+
+    let out = lpm(&project)
+        .args(["outdated", "--json"])
+        .output()
+        .expect("spawn with an invalid dependency specifier");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON error");
+    assert_eq!(envelope["error_code"], "package_json", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("dependency `widget` uses invalid package specifier `…`"),
+        "{envelope}"
+    );
+    for secret in ["lpm-test-user", "lpm-test-secret"] {
+        assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+        assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+    }
+}
+
 // ─── Error + edge paths ─────────────────────────────────────────────────
 
 #[tokio::test]

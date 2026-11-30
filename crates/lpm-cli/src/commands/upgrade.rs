@@ -240,7 +240,9 @@ pub async fn run(
     for (name, manifest_value, dependency_kind) in all_deps {
         let parsed_specifier = Specifier::parse(&manifest_value).map_err(|error| {
             LpmError::PackageJson(format!(
-                "dependency `{name}` uses invalid package specifier `{manifest_value}`: {error}"
+                "dependency `{name}` uses invalid package specifier `{}`: {}",
+                lpm_resolver::spec_without_url_secrets(&manifest_value),
+                error.reason(),
             ))
         })?;
         if manifest_value.trim_start().starts_with("catalog:")

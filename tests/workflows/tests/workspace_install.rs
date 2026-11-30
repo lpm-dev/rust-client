@@ -2375,6 +2375,67 @@ async fn json_union_workspace_install_reports_the_member_dependency_the_registry
     assert!(!project.path().join("lpm.lock").exists());
 }
 
+#[test]
+fn json_member_install_names_a_sibling_members_invalid_jsr_spec_without_its_url_secrets() {
+    for (section, spec, shown) in [
+        (
+            "dependencies",
+            "jsr:https://lpm-test-user:lpm-test-secret@example.invalid/x?token=lpm-test-token",
+            "`jsr:https://example.invalid/x`",
+        ),
+        (
+            "peerDependencies",
+            "jsr:https://example.invalid/y?token=lpm-test-token",
+            "`jsr:https://example.invalid/y`",
+        ),
+    ] {
+        let project =
+            TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+        project.write_file(
+            "packages/core/package.json",
+            &serde_json::json!({
+                "name": "core",
+                "version": "1.0.0",
+                section: {"x": spec}
+            })
+            .to_string(),
+        );
+        project.write_file(
+            "packages/web/package.json",
+            r#"{"name":"web","version":"1.0.0","dependencies":{"web-dep":"1.0.0"}}"#,
+        );
+
+        let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+            .current_dir(project.path().join("packages/web"))
+            .args(["--json", "install"])
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("install a member whose sibling has an invalid spec");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{section}: {stdout}\n{stderr}"
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("one JSON envelope: {error}\n{stdout}"));
+        assert_eq!(json["error_code"], "workspace", "{section}: {json}");
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("has invalid spec {shown}")),
+            "{section}: {json}"
+        );
+        for secret in ["lpm-test-secret@", "lpm-test-token"] {
+            assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+            assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn json_workspace_install_whose_pool_reports_fail_installs_every_member_and_commits_lpm_lock()
 {
