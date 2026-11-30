@@ -1218,6 +1218,26 @@ fn format_cert_prompt_field(label: &'static str, value: &str) -> install_ui::Ter
     crate::install_ui::terminal_line!("    {} {}", install_ui::dim(&format!("{label:<12}")), value,)
 }
 
+/// Runs the `.env` and HTTPS setups to the end and races the runtime
+/// download against them. A failed or cancelled setup drops the download,
+/// but only once the other setup has finished too: a blocking setup left
+/// running as the process exits could stop halfway through a trust-store
+/// install, or with its consent prompt holding the terminal in raw mode.
+async fn join_startup_setup<Env, Https, Runtime>(
+    env_setup: impl std::future::Future<Output = Result<Env, LpmError>>,
+    https_setup: impl std::future::Future<Output = Result<Https, LpmError>>,
+    runtime_download: impl std::future::Future<Output = Runtime>,
+) -> Result<(Env, Https, Runtime), LpmError> {
+    let ((env, https), runtime) = tokio::try_join!(
+        async {
+            let (env, https) = tokio::join!(env_setup, https_setup);
+            Ok::<_, LpmError>((env?, https?))
+        },
+        async { Ok(runtime_download.await) },
+    )?;
+    Ok((env, https, runtime))
+}
+
 /// Run the `lpm dev` command with zero-config detection.
 ///
 /// Auto-detects features from lpm.json: tunnel.domain, services.
@@ -1434,9 +1454,7 @@ pub async fn run(
         .map(lpm_runtime::detect::DetectedRuntimeVersion::source_label);
     let dev_entrypoint_compatibility_bins = dev_entrypoint_compatibility_bins(project_dir);
 
-    // The first failure, such as a cancelled certificate prompt, drops the
-    // other two, so a runtime download doesn't run on after the user stopped.
-    let (env_status, https_setup, runtime_hint) = tokio::try_join!(
+    let (env_status, https_setup, runtime_hint) = join_startup_setup(
         async {
             let dir = env_dir.clone();
             tokio::task::spawn_blocking(move || auto_copy_env_example(&dir))
@@ -1498,8 +1516,9 @@ pub async fn run(
                 Ok::<_, LpmError>(None)
             }
         },
-        async { Ok::<_, LpmError>(super::run::ensure_detected_runtimes(detected_runtimes).await) },
-    )?;
+        super::run::ensure_detected_runtimes(detected_runtimes),
+    )
+    .await?;
 
     startup.env_status = env_status;
     let https_setup: Option<DevCertSetup> = https_setup;
@@ -5160,6 +5179,46 @@ mod tests {
             matches!(cancelled, LpmError::ExitCode(130)),
             "{cancelled:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_startup_setup_waits_for_the_other_and_drops_the_runtime_download() {
+        let https_setup_finished = Arc::new(AtomicBool::new(false));
+        let runtime_download_finished = Arc::new(AtomicBool::new(false));
+
+        let result = join_startup_setup(
+            async { Err::<(), _>(LpmError::Dev("inspect .env.example failed".to_string())) },
+            {
+                let finished = Arc::clone(&https_setup_finished);
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        finished.store(true, Ordering::Release);
+                    })
+                    .await
+                    .unwrap();
+                    Ok::<_, LpmError>(())
+                }
+            },
+            {
+                let finished = Arc::clone(&runtime_download_finished);
+                async move {
+                    std::future::pending::<()>().await;
+                    finished.store(true, Ordering::Release);
+                }
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(&result, Err(LpmError::Dev(message)) if message == "inspect .env.example failed"),
+            "{result:?}"
+        );
+        assert!(
+            https_setup_finished.load(Ordering::Acquire),
+            "the HTTPS setup was detached while it was still running"
+        );
+        assert!(!runtime_download_finished.load(Ordering::Acquire));
     }
 
     /// An inspector whose capture database lost its tables after it was
