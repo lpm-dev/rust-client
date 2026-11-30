@@ -58,6 +58,8 @@ pub struct PtyOptions {
     pub term: Option<&'static str>,
     /// Signals lpm starts out ignoring, as under `nohup`.
     pub ignored_signals: &'static [libc::c_int],
+    /// The registry lpm talks to; `None` leaves it unset.
+    pub registry_url: Option<String>,
 }
 
 impl Default for PtyOptions {
@@ -69,6 +71,7 @@ impl Default for PtyOptions {
             nonblocking_stdin: false,
             term: Some("xterm-256color"),
             ignored_signals: &[],
+            registry_url: None,
         }
     }
 }
@@ -400,7 +403,7 @@ fn run(
             );
         }
     }
-    let mut command = super::lpm_command(cwd, lpm_home, None, args);
+    let mut command = super::lpm_command(cwd, lpm_home, options.registry_url.as_deref(), args);
     match options.term {
         Some(term) => command.env("TERM", term),
         None => command.env_remove("TERM"),

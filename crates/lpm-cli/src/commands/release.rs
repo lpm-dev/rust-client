@@ -521,7 +521,13 @@ async fn publish_intent_members(
                     &error_summary,
                     &[],
                 );
-                emit_release_publish_results(&results, members.len(), options, json_output, false)?;
+                emit_release_publish_results(
+                    &results,
+                    members.len(),
+                    options,
+                    json_output,
+                    ReleasePublishEnd::Failed,
+                )?;
                 return Err(LpmError::ExitCode(1));
             }
             results.push(serde_json::json!({
@@ -557,7 +563,13 @@ async fn publish_intent_members(
                     &error_summary,
                     &[],
                 );
-                emit_release_publish_results(&results, members.len(), options, json_output, false)?;
+                emit_release_publish_results(
+                    &results,
+                    members.len(),
+                    options,
+                    json_output,
+                    ReleasePublishEnd::Failed,
+                )?;
                 return Err(LpmError::ExitCode(1));
             }
         };
@@ -579,7 +591,13 @@ async fn publish_intent_members(
                     &error_summary,
                     &[],
                 );
-                emit_release_publish_results(&results, members.len(), options, json_output, false)?;
+                emit_release_publish_results(
+                    &results,
+                    members.len(),
+                    options,
+                    json_output,
+                    ReleasePublishEnd::Failed,
+                )?;
                 return Err(LpmError::ExitCode(1));
             }
             results.push(serde_json::json!({
@@ -604,8 +622,40 @@ async fn publish_intent_members(
                     &failure_summary,
                     &report.results,
                 );
-                emit_release_publish_results(&results, members.len(), options, json_output, false)?;
+                emit_release_publish_results(
+                    &results,
+                    members.len(),
+                    options,
+                    json_output,
+                    ReleasePublishEnd::Failed,
+                )?;
                 return Err(LpmError::ExitCode(1));
+            }
+            Err(error @ (LpmError::ConfirmationDeclined(_) | LpmError::ExitCode(130))) => {
+                let status = if matches!(error, LpmError::ConfirmationDeclined(_)) {
+                    "declined"
+                } else {
+                    "interrupted"
+                };
+                append_stopped_and_unattempted_results(
+                    &mut results,
+                    member,
+                    status,
+                    &members[index + 1..],
+                );
+                emit_release_publish_results(
+                    &results,
+                    members.len(),
+                    options,
+                    json_output,
+                    ReleasePublishEnd::Stopped,
+                )?;
+                // The prompt never runs under `--json`, but if it did, the
+                // results document above already reports the stop.
+                return Err(match error {
+                    LpmError::ConfirmationDeclined(_) if json_output => LpmError::ExitCode(1),
+                    error => error,
+                });
             }
             Err(error) => {
                 let error_summary = release_publish_error_summary(&error);
@@ -616,7 +666,13 @@ async fn publish_intent_members(
                     &error_summary,
                     &[],
                 );
-                emit_release_publish_results(&results, members.len(), options, json_output, false)?;
+                emit_release_publish_results(
+                    &results,
+                    members.len(),
+                    options,
+                    json_output,
+                    ReleasePublishEnd::Failed,
+                )?;
                 return Err(LpmError::ExitCode(1));
             }
         }
@@ -628,7 +684,13 @@ async fn publish_intent_members(
         }));
     }
 
-    emit_release_publish_results(&results, members.len(), options, json_output, true)
+    emit_release_publish_results(
+        &results,
+        members.len(),
+        options,
+        json_output,
+        ReleasePublishEnd::Completed,
+    )
 }
 
 fn append_failed_and_unattempted_results(
@@ -661,6 +723,40 @@ fn append_failed_and_unattempted_results(
     }
 }
 
+fn append_stopped_and_unattempted_results(
+    results: &mut Vec<serde_json::Value>,
+    stopped: &ReleasePublishMember,
+    status: &'static str,
+    remaining: &[ReleasePublishMember],
+) {
+    results.reserve(remaining.len() + 1);
+    results.push(serde_json::json!({
+        "name": stopped.intent.package_name(),
+        "version": stopped.intent.package_version(),
+        "path": stopped.path,
+        "status": status,
+    }));
+    for member in remaining {
+        results.push(serde_json::json!({
+            "name": member.intent.package_name(),
+            "version": member.intent.package_version(),
+            "path": member.path,
+            "status": "not_attempted",
+            "reason": "publishing was stopped at a previous package",
+        }));
+    }
+}
+
+/// How a release publish ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleasePublishEnd {
+    Completed,
+    Failed,
+    /// The user stopped it at a package's publish prompt, with a "no" or
+    /// Ctrl+C.
+    Stopped,
+}
+
 fn release_publish_error_summary(error: &LpmError) -> String {
     match error {
         LpmError::ExitCode(_) => "one or more publish targets failed".to_string(),
@@ -676,21 +772,25 @@ fn emit_release_publish_results(
     package_count: usize,
     options: &ReleasePublishOptions,
     json_output: bool,
-    success: bool,
+    end: ReleasePublishEnd,
 ) -> Result<(), LpmError> {
+    let success = end == ReleasePublishEnd::Completed;
     let uploaded = results.iter().any(|result| {
         result["status"] == "published"
             || result["targets"]
                 .as_array()
                 .is_some_and(|targets| targets.iter().any(|target| target["success"] == true))
     });
-    let warning = (!success).then_some({
-        if uploaded {
-            "Publishing is not transactional. Successful uploads were not rolled back; retry only failed and not-attempted packages."
-        } else {
-            "Publishing stopped before all selected packages were processed; retry failed and not-attempted packages."
-        }
-    });
+    let warning = match end {
+        ReleasePublishEnd::Completed => None,
+        ReleasePublishEnd::Failed | ReleasePublishEnd::Stopped if uploaded => Some(
+            "Publishing is not transactional. Successful uploads were not rolled back; retry only failed and not-attempted packages.",
+        ),
+        ReleasePublishEnd::Failed => Some(
+            "Publishing stopped before all selected packages were processed; retry failed and not-attempted packages.",
+        ),
+        ReleasePublishEnd::Stopped => None,
+    };
     let mut json = serde_json::json!({
         "success": success,
         "dry_run": options.dry_run,
@@ -713,7 +813,7 @@ fn emit_release_publish_results(
         }
         if let Some(warning) = warning {
             install_ui::warn_untrusted(warning);
-        } else {
+        } else if success {
             install_ui::done_untrusted(&format!(
                 "release publish processed {package_count} packages"
             ));

@@ -235,4 +235,35 @@ mod tty {
             "accepted confirmation must prune the stale entry: {manifest}"
         );
     }
+
+    #[test]
+    fn trust_prune_declined_keeps_every_entry_and_exits_one() {
+        let project = TempDir::new().expect("create project");
+        let lpm_home = TempDir::new().expect("create LPM home");
+        seed_project(project.path());
+        let before = std::fs::read(project.path().join("package.json")).unwrap();
+        let (mut master, slave) = open_pty();
+        let mut command =
+            common::lpm_command(project.path(), lpm_home.path(), None, &["trust", "prune"]);
+        command
+            .stdin(Stdio::from(slave.try_clone().expect("clone PTY stdin")))
+            .stdout(Stdio::from(slave.try_clone().expect("clone PTY stdout")))
+            .stderr(Stdio::from(slave));
+        attach_controlling_terminal(&mut command);
+        let mut child = command.spawn().expect("spawn human trust prune");
+        let (status, transcript, response_sent) = collect_until_exit(
+            &mut child,
+            &mut master,
+            Some((b"Remove 1 stale trust entry from package.json?", b"n")),
+        );
+        let transcript = common::strip_ansi(&transcript);
+
+        assert!(response_sent, "trust prune did not prompt:\n{transcript}");
+        assert_eq!(status.code(), Some(1), "{transcript}");
+        assert!(transcript.contains("Nothing pruned"), "{transcript}");
+        assert_eq!(
+            std::fs::read(project.path().join("package.json")).unwrap(),
+            before
+        );
+    }
 }
