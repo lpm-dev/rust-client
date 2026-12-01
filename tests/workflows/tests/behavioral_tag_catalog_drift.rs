@@ -29,7 +29,7 @@
 //!    note**. Standalone CI without the docs repo just sees the test
 //!    pass.
 
-use lpm_security::query::{BehavioralTagInfo, TagGroup, behavioral_tag_catalog};
+use lpm_security::query::{BehavioralTagInfo, PseudoClass, TagGroup, behavioral_tag_catalog};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -101,7 +101,7 @@ fn candidate_dirs_under(root: &Path) -> Vec<PathBuf> {
 /// - first column is `` `:token` `` (single-backtick code span)
 /// - second column is the description (we strip surrounding whitespace)
 /// - separator rows (`| --- | --- |`) and header rows are ignored
-fn parse_tag_rows(mdx: &str) -> HashMap<String, String> {
+fn parse_tag_rows(mdx: &str) -> HashMap<String, Vec<String>> {
     let mut rows = HashMap::new();
     for line in mdx.lines() {
         let trimmed = line.trim();
@@ -138,49 +138,59 @@ fn parse_tag_rows(mdx: &str) -> HashMap<String, String> {
         let is_simple_token = !body.is_empty()
             && body
                 .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         if !is_simple_token {
             continue;
         }
         let description = cells[1..].join(" | ");
-        rows.insert(token.to_string(), description);
+        rows.entry(token.to_string())
+            .or_insert_with(Vec::new)
+            .push(description);
     }
     rows
 }
 
-fn assert_doc_covers_catalog(
-    page_label: &str,
-    mdx_path: &Path,
+/// Where a page's tag rows differ from the catalog.
+#[derive(Debug, Default)]
+struct CatalogDrift {
+    /// Catalog tokens no row names.
+    missing: Vec<&'static str>,
+    /// Each row naming a catalog token with another description, as the
+    /// token and the row's description.
+    mismatched: Vec<(&'static str, String)>,
+}
+
+/// Compares every row, duplicates included, against the catalog.
+fn catalog_drift(
+    rows: &HashMap<String, Vec<String>>,
     catalog: &[BehavioralTagInfo],
-    expected_tokens: &HashSet<&str>,
-) {
+) -> CatalogDrift {
+    let mut drift = CatalogDrift::default();
+    for tag in catalog {
+        match rows.get(tag.token) {
+            None => drift.missing.push(tag.token),
+            Some(doc_descriptions) => drift.mismatched.extend(
+                doc_descriptions
+                    .iter()
+                    .filter(|doc_description| *doc_description != tag.description)
+                    .map(|doc_description| (tag.token, doc_description.clone())),
+            ),
+        }
+    }
+    drift
+}
+
+fn assert_doc_covers_catalog(page_label: &str, mdx_path: &Path, catalog: &[BehavioralTagInfo]) {
     let mdx = std::fs::read_to_string(mdx_path).unwrap_or_else(|e| {
         panic!(
             "could not read {}: {e}\nIs LPM_DOCS_DIR pointed at the right place?",
             mdx_path.display()
         )
     });
-    let rows = parse_tag_rows(&mdx);
-
-    // Every catalog entry the doc claims to cover must have a row.
-    let mut missing = Vec::new();
-    let mut mismatched = Vec::new();
-    for tag in catalog {
-        if !expected_tokens.contains(tag.token) {
-            continue;
-        }
-        match rows.get(tag.token) {
-            None => missing.push(tag.token),
-            Some(doc_desc) => {
-                if doc_desc != tag.description {
-                    mismatched.push(format!(
-                        "  {} {}\n    catalog: {}\n    doc:     {}",
-                        tag.token, page_label, tag.description, doc_desc
-                    ));
-                }
-            }
-        }
-    }
+    let CatalogDrift {
+        missing,
+        mismatched,
+    } = catalog_drift(&parse_tag_rows(&mdx), catalog);
     if !missing.is_empty() || !mismatched.is_empty() {
         let missing_msg = if missing.is_empty() {
             String::new()
@@ -190,10 +200,19 @@ fn assert_doc_covers_catalog(
         let mismatched_msg = if mismatched.is_empty() {
             String::new()
         } else {
-            format!(
-                "\ndescription drift in {page_label}:\n{}",
-                mismatched.join("\n")
-            )
+            let lines: Vec<String> = mismatched
+                .iter()
+                .map(|(token, doc_description)| {
+                    let catalog_description = catalog
+                        .iter()
+                        .find(|tag| tag.token == *token)
+                        .map_or("", |tag| tag.description);
+                    format!(
+                        "  {token} {page_label}\n    catalog: {catalog_description}\n    doc:     {doc_description}"
+                    )
+                })
+                .collect();
+            format!("\ndescription drift in {page_label}:\n{}", lines.join("\n"))
         };
         panic!(
             "behavioral tag catalog drift detected at {}:{}{}\n\n\
@@ -204,6 +223,22 @@ fn assert_doc_covers_catalog(
             mismatched_msg,
         );
     }
+}
+
+#[test]
+fn every_row_naming_a_tag_carries_its_catalog_description_even_when_another_row_does() {
+    let catalog = behavioral_tag_catalog();
+    let eval = catalog.iter().find(|tag| tag.token == ":eval").unwrap();
+    let mdx = format!(
+        "| Tag | Detects |\n\
+         | --- | --- |\n\
+         | `:eval` | Runs code. |\n\
+         | `:eval` | {} |\n",
+        eval.description
+    );
+    let drift = catalog_drift(&parse_tag_rows(&mdx), &catalog);
+    assert!(!drift.missing.contains(&":eval"));
+    assert_eq!(drift.mismatched, [(":eval", "Runs code.".to_owned())]);
 }
 
 #[test]
@@ -228,21 +263,18 @@ fn security_audit_links_to_the_complete_tag_reference() {
             || overview.contains("](/docs/packages/query#behavioral-tags)"),
         "security-audit.mdx must link readers to the complete query tag reference"
     );
-    let catalog = behavioral_tag_catalog();
-    let all_tokens: HashSet<&str> = catalog.iter().map(|t| t.token).collect();
     assert_doc_covers_catalog(
         "query.mdx",
         &dir.join("packages").join("query.mdx"),
-        &catalog,
-        &all_tokens,
+        &behavioral_tag_catalog(),
     );
 }
 
 /// query.mdx splits the catalog into a "Behavioral tags" table (the
-/// 10 source + 7 supply-chain) and a "Dependency state" table that
-/// includes the 6 manifest tags plus state tokens (`:scripts`,
-/// `:built`, etc.). Every behavioral tag MUST appear somewhere on the
-/// page.
+/// source and supply-chain tags) and a dependency-state table with the
+/// manifest tags and the state selectors (`:scripts`, `:built`, …). Every
+/// behavioral tag MUST appear somewhere on the page, and every row naming
+/// one MUST carry its catalog description.
 #[test]
 fn query_mdx_mirrors_catalog() {
     let dir = match locate_docs_dir() {
@@ -259,44 +291,55 @@ fn query_mdx_mirrors_catalog() {
         ),
     };
     let mdx_path = dir.join("packages").join("query.mdx");
-    let catalog = behavioral_tag_catalog();
-    let all_tokens: HashSet<&str> = catalog.iter().map(|t| t.token).collect();
-    assert_doc_covers_catalog("query.mdx", &mdx_path, &catalog, &all_tokens);
+    assert_doc_covers_catalog("query.mdx", &mdx_path, &behavioral_tag_catalog());
 
-    // Reverse-direction stray-tag check.
-    // Without it, an extra `:bogus-tag` row added to query.mdx would
-    // pass CI as long as none of the real catalog rows go missing.
+    // Reverse direction: without it, an extra `:bogus-tag` row added to
+    // query.mdx would pass as long as none of the real catalog rows go missing.
     let mdx = std::fs::read_to_string(&mdx_path).unwrap();
-    let rows = parse_tag_rows(&mdx);
-    let mut stray = Vec::new();
-    for token in rows.keys() {
-        if all_tokens.contains(token.as_str()) {
-            continue;
-        }
-        const NON_BEHAVIORAL: &[&str] = &[
-            ":scripts",
-            ":built",
-            ":vulnerable",
-            ":deprecated",
-            ":lpm",
-            ":npm",
-            ":critical",
-            ":high",
-            ":medium",
-            ":info",
-            ":root",
-            ":workspace-root",
-        ];
-        if NON_BEHAVIORAL.contains(&token.as_str()) {
-            continue;
-        }
-        stray.push(token.clone());
-    }
+    let stray = rows_naming_no_selector(&parse_tag_rows(&mdx));
     assert!(
         stray.is_empty(),
-        "query.mdx has tag rows that aren't in the catalog: {stray:?}\n\
-         Either add them to lpm_security::query::PseudoClass + \
-         behavioral_tag_catalog() or remove them from the doc."
+        "query.mdx has tag rows that name no selector lpm query evaluates: {stray:?}\n\
+         Either add them to lpm_security::query::PseudoClass and its from_name, \
+         or remove them from the doc."
+    );
+}
+
+/// The row tokens that name no selector `lpm query` evaluates, sorted: none
+/// that [`PseudoClass`] parses, or one only a security verdict decides, which
+/// `lpm query` refuses. State, severity and special selectors such as
+/// `:skills` need no behavioral catalog entry, only a selector the code knows.
+fn rows_naming_no_selector(rows: &HashMap<String, Vec<String>>) -> Vec<String> {
+    let mut stray: Vec<String> = rows
+        .keys()
+        .filter(|token| {
+            token
+                .strip_prefix(':')
+                .and_then(PseudoClass::from_name)
+                .is_none_or(PseudoClass::needs_security_verdict)
+        })
+        .cloned()
+        .collect();
+    stray.sort_unstable();
+    stray
+}
+
+#[test]
+fn a_query_doc_row_is_stray_unless_it_names_a_selector_lpm_query_evaluates() {
+    let mdx = "| Selector | Matches |\n\
+               | --- | --- |\n\
+               | `:skills` | Packages that ship an Agent Skill. |\n\
+               | `:skill(name, ...)` | Packages that ship the named skills. |\n\
+               | `:not(:a)` | Packages `:a` doesn't match. |\n\
+               | `:workspace-root` | The workspace root. |\n\
+               | `:eval` | Uses eval. |\n\
+               | `:malware` | A verdict calls it malicious. |\n\
+               | `:bogus-tag` | Nothing. |\n\
+               | `:bogus_tag` | Nothing. |\n\
+               | `:Bogus` | Nothing. |\n";
+    assert_eq!(
+        rows_naming_no_selector(&parse_tag_rows(mdx)),
+        [":Bogus", ":bogus-tag", ":bogus_tag", ":malware"]
     );
 }
 

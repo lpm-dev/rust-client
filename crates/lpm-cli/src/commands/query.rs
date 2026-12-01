@@ -160,7 +160,7 @@ impl QuerySelector {
 /// can evaluate.
 pub(crate) fn parse_query_selector(raw: &str) -> Result<QuerySelector, String> {
     let parsed = parse_selector(raw).map_err(|e| format!("Invalid selector: {e}"))?;
-    if selector_uses_pseudo_class(&parsed, |class| class == PseudoClass::Malware) {
+    if selector_uses_pseudo_class(&parsed, PseudoClass::needs_security_verdict) {
         return Err(
             "`:malware` needs a security verdict, which `lpm query` doesn't fetch; skills policies (`package.json > lpm > skills`) get verdicts once `skills.security-provider` is socket".into(),
         );

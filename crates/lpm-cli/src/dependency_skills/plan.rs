@@ -472,7 +472,7 @@ fn plan(
     if sources.provider == SecurityProvider::None
         && (sources.other || mode == PlanMode::Inspect)
         && policy.allow.iter().chain(&policy.deny).any(|entry| {
-            selector_uses_pseudo_class(&entry.selector, |class| class == PseudoClass::Malware)
+            selector_uses_pseudo_class(&entry.selector, PseudoClass::needs_security_verdict)
         })
     {
         plan.problems.push(format!(
@@ -483,7 +483,7 @@ fn plan(
     let book = checks.filter(|_| sources.provider == SecurityProvider::Socket);
     let reads_malware = book.is_some()
         && policy.allow.iter().chain(&policy.deny).any(|entry| {
-            selector_uses_pseudo_class(&entry.selector, |class| class == PseudoClass::Malware)
+            selector_uses_pseudo_class(&entry.selector, PseudoClass::needs_security_verdict)
         });
     let scope = Scope {
         policy,
