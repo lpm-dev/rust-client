@@ -291,7 +291,7 @@ function reusableCall(job) {
 }
 
 function planScript() {
-  return fs.readFileSync(path.join(repoRoot, "scripts/ci/ci-plan.py"), "utf8");
+  return readRepoFile("scripts/ci/ci-plan.py");
 }
 
 function planJobs(group) {
