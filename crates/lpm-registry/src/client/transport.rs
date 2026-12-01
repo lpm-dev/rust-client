@@ -237,6 +237,19 @@ impl RegistryClient {
             .await
     }
 
+    /// [`Self::send_once_preserving_status`], with the credentials the
+    /// request carried, for the caller to keep out of what it shows from the
+    /// answer.
+    pub(super) async fn send_once_preserving_status_with_credentials(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<(reqwest::Response, SentCredentials), LpmError> {
+        let request = build_request(request)?;
+        let credentials = SentCredentials::of(request.headers());
+        let response = self.send_built_once_preserving_status(request).await?;
+        Ok((response, credentials))
+    }
+
     pub(super) async fn send_built_once_preserving_status(
         &self,
         mut request: reqwest::Request,
@@ -1394,14 +1407,6 @@ impl FailedResponse {
 
 /// The seconds a 429's `Retry-After` asks to wait, in seconds or as an HTTP
 /// date, for a change that isn't retried and reports the wait instead.
-pub(super) fn retry_after_seconds(response: &reqwest::Response) -> Option<u64> {
-    response
-        .headers()
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| super::error_body::retry_after_secs(value, std::time::SystemTime::now()))
-}
-
 /// Exponential backoff with capped delay.
 /// attempt 0 → 1s, attempt 1 → 2s, attempt 2 → 4s, capped at 10s.
 ///
