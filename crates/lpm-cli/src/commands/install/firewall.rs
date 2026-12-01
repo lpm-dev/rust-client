@@ -3300,7 +3300,7 @@ pub(super) async fn run_npm_firewall_preflight(
             // What reached the download before this check, such as a tarball
             // URL a rule let through, stays reported; a block lists it itself.
             if let Some(released) = released_bypasses {
-                super::close_released_firewall_bypasses(released, error);
+                super::close_released_firewall_bypasses(released, error, firewall_bypass_report);
             }
         },
     )

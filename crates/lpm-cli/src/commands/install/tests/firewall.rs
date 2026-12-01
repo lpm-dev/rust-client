@@ -4196,6 +4196,14 @@ async fn versions_resolved_before_streaming_go_out_a_chunk_at_a_time() {
             ..chunked_config(NpmFirewallMode::Enforce)
         },
     );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while server.received_requests().await.unwrap().len() < 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "full seeded chunks go out while the resolver is still running"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     selected_tx.send(selected_event("left-pad")).await.unwrap();
     drop(selected_tx);
     let collect = async {
@@ -4239,4 +4247,39 @@ fn a_version_asked_about_twice_keeps_the_publish_time_one_of_its_rows_gives() {
         requested[0].published_at.as_deref(),
         Some("2025-01-01T00:00:00.000Z")
     );
+}
+
+#[tokio::test]
+async fn an_install_ending_on_an_error_hands_what_reached_the_download_to_the_commands_report() {
+    let downloaded = lifted_verdict("downloaded-tool").await;
+    let listed = lifted_verdict("listed-tool").await;
+    let block =
+        LpmError::NpmFirewallBlocked(Box::new(lpm_common::NpmFirewallBlockedErrorContext {
+            source: lpm_common::NpmFirewallBlockSource::Preflight,
+            packages: Vec::new(),
+            unattributed_count: 0,
+            unchecked_reason: None,
+            bypassed: vec![lpm_common::NpmFirewallBypassedPackage {
+                name: "listed-tool".into(),
+                version: "1.0.0".into(),
+                rule: "listed-tool".into(),
+            }],
+            bypass_command: None,
+            bypass_unavailable_reason: None,
+        }));
+    let failure = LpmError::Workspace("the verdict request failed".into());
+
+    for (error, expected) in [
+        (&block, vec!["downloaded-tool"]),
+        (&failure, vec!["downloaded-tool", "listed-tool"]),
+    ] {
+        let released = super::super::ReleasedFirewallBypasses::default();
+        assert!(released.record_released(NpmFirewallMode::Enforce, [&downloaded, &listed]));
+        let report = super::super::FirewallBypassReport::default();
+
+        super::super::close_released_firewall_bypasses(&released, error, Some(&report));
+
+        assert_eq!(record_names(&report.take()), expected, "{error}");
+        assert!(released.close().bypassed.is_empty());
+    }
 }

@@ -1355,13 +1355,22 @@ fn settle_released_firewall_bypasses(
 
 /// Closes `released` for an install ending with `error`: into the record of
 /// what blocked checks let through, which a block's own list leaves out, or
-/// else into what the process let through.
-fn close_released_firewall_bypasses(released: &ReleasedFirewallBypasses, error: &LpmError) {
-    released.close_into(if matches!(error, LpmError::NpmFirewallBlocked(_)) {
+/// else into what the process let through. A command keeping its own
+/// `command_report`, as one that reports a failed install and goes on does,
+/// gets what reached the download that `error` doesn't list itself.
+fn close_released_firewall_bypasses(
+    released: &ReleasedFirewallBypasses,
+    error: &LpmError,
+    command_report: Option<&FirewallBypassReport>,
+) {
+    let record = released.close_into(if matches!(error, LpmError::NpmFirewallBlocked(_)) {
         &BLOCKED_FIREWALL_DOWNLOADS
     } else {
         &PROCESS_FIREWALL_BYPASSES
     });
+    if let Some(report) = command_report {
+        report.record_all(&without_versions_the_error_lists(record, error));
+    }
 }
 
 /// Why an install stops before it downloads once its command has started
@@ -2401,7 +2410,11 @@ async fn run_with_options_under_store_lock(
                 Err(error) => {
                     // What reached the downloader stays reported whichever
                     // error the command ends with; a block lists it itself.
-                    close_released_firewall_bypasses(released_firewall_bypasses, &error);
+                    close_released_firewall_bypasses(
+                        released_firewall_bypasses,
+                        &error,
+                        expectations.firewall_bypass_report.as_deref(),
+                    );
                     return Err(error);
                 }
             }
