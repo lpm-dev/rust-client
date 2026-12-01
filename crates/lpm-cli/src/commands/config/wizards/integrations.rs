@@ -2,7 +2,7 @@ use super::prelude::*;
 use crate::lpm_skills_config::{
     SECURITY_PROVIDER_SETTING, SecurityProvider, security_provider, write_security_provider,
 };
-use crate::socket_config::{FIREWALL_SETTING, read_firewall, write_firewall};
+use crate::socket_config::{FIREWALL_SETTING, firewall_configured, read_firewall, write_firewall};
 use console::Term;
 
 pub(in crate::commands::config) const INTEGRATIONS_GUIDED_MENU_LABEL: &str = "Integrations";
@@ -137,12 +137,21 @@ pub(in crate::commands::config) async fn persist_socket_firewall(
     Ok(enabled)
 }
 
+/// The settings as installs see them: an unset firewall is the one the
+/// approved posture or a managed policy keeps.
 pub(in crate::commands::config) fn read_socket_settings(
     config_path: &std::path::Path,
 ) -> Result<SocketSettings, LpmError> {
     let global = GlobalConfig::from_value(read_config(config_path)?)?;
+    let firewall = if firewall_configured(&global) {
+        read_firewall(&global)?
+    } else {
+        crate::security_approval::load_effective_authorized_posture()?
+            .posture
+            .socket_firewall()
+    };
     Ok(SocketSettings {
-        firewall: read_firewall(&global)?,
+        firewall,
         skills_check: security_provider(&global)? == SecurityProvider::Socket,
     })
 }
@@ -299,6 +308,34 @@ mod tests {
 
         assert!(persist_socket_firewall(&path, "maybe", true).await.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn an_unset_firewall_shows_the_value_the_posture_or_managed_policy_keeps() {
+        let (home, _env) = isolated_home();
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        assert!(!read_socket_settings(&path).unwrap().firewall);
+
+        std::fs::write(
+            home.path().join("managed-security-policy.toml"),
+            "[socket]\nfirewall = true\n",
+        )
+        .unwrap();
+        assert!(read_socket_settings(&path).unwrap().firewall);
+
+        std::fs::remove_file(home.path().join("managed-security-policy.toml")).unwrap();
+        crate::security_approval::persist_authorized_posture(
+            &crate::security_approval::AuthorizedPosture {
+                socket_firewall: true,
+                ..crate::security_approval::AuthorizedPosture::default()
+            },
+        )
+        .unwrap();
+        assert!(read_socket_settings(&path).unwrap().firewall);
+
+        std::fs::write(&path, "[socket]\nfirewall = false\n").unwrap();
+        assert!(!read_socket_settings(&path).unwrap().firewall);
     }
 
     #[test]
