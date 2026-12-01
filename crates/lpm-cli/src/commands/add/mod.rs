@@ -1013,24 +1013,28 @@ async fn run_locked(
                     if !field.required {
                         prompt = prompt.item(String::new(), "None", "");
                     }
-                    let initial = match initial {
-                        Some(value) if field.has_option(&value) => value,
+                    let start = match &initial {
+                        Some(value) if field.has_option(value) => value.clone(),
                         _ if !field.required => String::new(),
                         _ => field.option_values().next().unwrap_or_default().to_string(),
                     };
-                    prompt
-                        .initial_value(initial)
-                        .interact()
-                        .map_err(prompt_err)?
+                    let chosen: String =
+                        prompt.initial_value(start).interact().map_err(prompt_err)?;
+                    // None kept with nothing to start from stays unanswered,
+                    // as `--yes` leaves it.
+                    if chosen.is_empty() && initial.is_none() {
+                        continue;
+                    }
+                    chosen
                 }
                 lpm_source_config::FieldKind::String => {
-                    let typed: String = cliclack::input(label)
-                        .default_input(&crate::prompt::untrusted(
-                            initial.as_deref().unwrap_or_default(),
-                        ))
-                        .required(field.required)
-                        .interact()
-                        .map_err(prompt_err)?;
+                    let mut prompt = cliclack::input(label).required(field.required);
+                    // A starting value, even an empty one, turns off the
+                    // prompt's own check that a required answer isn't blank.
+                    if let Some(initial) = &initial {
+                        prompt = prompt.default_input(&crate::prompt::untrusted(initial));
+                    }
+                    let typed: String = prompt.interact().map_err(prompt_err)?;
                     // Left blank with nothing to start from, it stays
                     // unanswered, as `--yes` leaves it.
                     if typed.is_empty() && initial.is_none() {
@@ -1305,17 +1309,26 @@ async fn run_locked(
             format!("failed to snapshot install state: {e}"),
         ))
     })?;
+    // The record was read before the questions, so a change made while
+    // they were open stops the add instead of being overwritten.
     for (path, bytes) in added_sources_state_snapshot.files {
-        tx.snapshot_optional_path_with_bytes(&path, bytes)
-            .map_err(|error| {
-                LpmError::Io(std::io::Error::new(
-                    error.kind(),
-                    format!(
-                        "failed to snapshot source package record '{}': {error}",
-                        path.display()
-                    ),
-                ))
-            })?;
+        match bytes {
+            Some(bytes) => tx.snapshot_path_with_bytes_if_unchanged(&path, bytes),
+            None if path.symlink_metadata().is_ok() => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} changed since it was read", path.display()),
+            )),
+            None => tx.snapshot_optional_path_with_bytes(&path, None),
+        }
+        .map_err(|error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "failed to snapshot source package record '{}': {error}",
+                    path.display()
+                ),
+            ))
+        })?;
     }
     let package_state_key = target.json_name();
     let previous_package_record = added_sources_state.take_package(&package_state_key);

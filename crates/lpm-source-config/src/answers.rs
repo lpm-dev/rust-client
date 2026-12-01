@@ -109,8 +109,9 @@ pub fn initial_answer(config: &SourceConfig, key: &str, saved: &Answers) -> Opti
 
 /// Answers every question nobody answered, without prompting: from the
 /// saved answers, else the package defaults, else, for a required field, a
-/// boolean's `false` or a select's only option. Any other required field
-/// is an error; an optional one stays unanswered.
+/// boolean's `false` or a select's only option. A multi-select stays
+/// unanswered, which takes every option, and so does an optional field;
+/// any other required field is an error.
 pub fn resolve_unattended(
     config: &SourceConfig,
     answers: &mut Answers,
@@ -136,7 +137,7 @@ pub fn resolve_unattended(
             .map(|value| value.into_owned())
             .or_else(fallback)
         else {
-            if field.required {
+            if field.required && !field.is_multi_select() {
                 return Err(LpmError::SourcePackage(format!(
                     "required configuration '{key}' has no default; provide it in the package spec as '?{key}=value'"
                 )));
@@ -385,6 +386,20 @@ mod tests {
         let error = resolve_unattended(&config, &mut Answers::new(), &Answers::new()).unwrap_err();
 
         assert!(error.to_string().contains("'?name=value'"), "{error}");
+    }
+
+    #[test]
+    fn an_unattended_required_checklist_takes_every_option_as_the_prompt_starts() {
+        let config = config(json!({"configSchema": {
+            "parts": {"type": "select", "multiSelect": true, "options": ["a", "b"], "required": true}
+        }}));
+        let mut resolved = Answers::new();
+
+        resolve_unattended(&config, &mut resolved, &Answers::new()).unwrap();
+
+        assert!(resolved.is_empty());
+        let selection = Selection::new(&config, &resolved);
+        assert_eq!(selection.values("parts"), ["a", "b"]);
     }
 
     #[test]
