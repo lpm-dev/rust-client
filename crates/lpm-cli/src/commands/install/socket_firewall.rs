@@ -1387,6 +1387,12 @@ async fn run_gate(
     let mut held = Vec::new();
     let mut uncached = Vec::new();
     while let Some(event) = selected_rx.recv().await {
+        if upstream_blocked
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            downstream.open = false;
+        }
         let Some(release) = super::firewall::npm_firewall_package_from_selected_event(
             &event,
             &route_table,
@@ -1728,10 +1734,16 @@ mod tests {
             releases(&[("fine", "3.0.0"), ("a", "1.0.0")]),
             false,
         ));
-        let mut requests = 0;
-        while requests == 0 {
+        let mut lookups = 0;
+        while lookups == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
-            requests = server.received_requests().await.unwrap().len();
+            lookups = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.method.as_str() == "POST")
+                .count();
         }
         let second = tokio::spawn(check(
             firewall.clone(),
@@ -2078,6 +2090,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn once_stopped_the_gate_passes_on_nothing_more_even_versions_already_answered() {
+        let (_home, _env) = isolated_home();
+        let server = socket_api(&[CLEAN_ROW], 1).await;
+        let firewall = active(&server);
+        check(firewall.clone(), releases(&[("fine", "3.0.0")]), false).await;
+        let stopped = tokio_util::sync::CancellationToken::new();
+        let (gate, selected_tx, mut fetch_rx) =
+            gate_for_seeded(firewall, None, Some(stopped.clone()));
+
+        stopped.cancel();
+        selected_tx
+            .send(lpm_resolver::SelectedPackageEvent {
+                version: "3.0.0".to_string(),
+                ..selected("fine")
+            })
+            .await
+            .unwrap();
+        drop(selected_tx);
+        gate.finish(Vec::new(), false).settle().await;
+
+        assert!(fetch_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_gate_whose_stop_token_stays_uncancelled_asks_about_what_it_held() {
+        let (_home, _env) = isolated_home();
+        let server = socket_api(&[A_ROW], 1).await;
+        let stopped = tokio_util::sync::CancellationToken::new();
+        let (gate, selected_tx, mut fetch_rx) =
+            gate_for_seeded(active(&server), None, Some(stopped.clone()));
+
+        selected_tx.send(selected("a")).await.unwrap();
+        drop(selected_tx);
+        let verdicts = gate.finish(Vec::new(), false).settle().await;
+
+        assert_eq!(verdicts.request_count, 1);
+        assert_eq!(fetch_rx.recv().await.unwrap().name, "a");
+        assert!(!stopped.is_cancelled());
+    }
+
+    #[tokio::test]
     async fn checks_in_one_scope_share_the_socket_dev_endpoint_they_resolve() {
         let _env = crate::test_env::ScopedEnv::set([
             ("SOCKET_CLI_API_TOKEN", "scope-token".into()),
@@ -2231,10 +2284,16 @@ mod tests {
         let ledger = Ledger::for_endpoint(endpoint_of(&firewall)).await;
 
         let first = tokio::spawn(check(firewall.clone(), releases(&[("a", "1.0.0")]), false));
-        let mut requests = 0;
-        while requests == 0 {
+        let mut lookups = 0;
+        while lookups == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
-            requests = server.received_requests().await.unwrap().len();
+            lookups = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.method.as_str() == "POST")
+                .count();
         }
         let second = tokio::spawn(check(firewall.clone(), releases(&[("b", "1.0.0")]), false));
         eventually(|| lock(&ledger.state).queued.contains("b@1.0.0")).await;

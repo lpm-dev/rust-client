@@ -1920,9 +1920,39 @@ async fn dlx_checks_again_after_an_install_socket_dev_could_not_check() {
         "{}",
         String::from_utf8_lossy(&unchecked.stderr)
     );
+    assert!(
+        published_dlx_entries(&project).is_empty(),
+        "an install Socket.dev couldn't check runs from its own staging and is never published"
+    );
     let checked = dlx();
 
     assert!(!checked.status.success());
     let envelope: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
     assert_eq!(envelope["error_code"], "socket_firewall_blocked");
+}
+
+/// The dlx cache entries `project`'s runs have published, staging and lock
+/// files aside.
+fn published_dlx_entries(project: &TempProject) -> Vec<String> {
+    let cache = project.home().join(".lpm/cache/dlx");
+    let mut entries = Vec::new();
+    let mut directories = vec![cache];
+    while let Some(directory) = directories.pop() {
+        let Ok(read) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.join(".generation").is_file() {
+                entries.push(path.display().to_string());
+            } else if path.is_dir() {
+                directories.push(path);
+            }
+        }
+    }
+    entries
 }

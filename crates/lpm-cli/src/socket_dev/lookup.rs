@@ -189,7 +189,7 @@ pub(crate) fn parse_answer(body: &[u8], purls: &[String]) -> Vec<Answer> {
         .collect();
     let mut answers = vec![Answer::default(); purls.len()];
     for line in body.split(|byte| *byte == b'\n') {
-        let Ok(row) = serde_json::from_slice::<RawRow<'_>>(line) else {
+        let Ok(mut row) = serde_json::from_slice::<RawRow<'_>>(line) else {
             continue;
         };
         let answered = match text_of(row.row_type) {
@@ -204,7 +204,7 @@ pub(crate) fn parse_answer(body: &[u8], purls: &[String]) -> Vec<Answer> {
                 (
                     position,
                     Row::Artifact {
-                        alerts: row.alerts.and_then(alerts_of),
+                        alerts: row.alerts.take(),
                     },
                 )
             }),
@@ -216,84 +216,289 @@ pub(crate) fn parse_answer(body: &[u8], purls: &[String]) -> Vec<Answer> {
     answers
 }
 
-/// One answer row, borrowed from the response: only the fields LPM reads,
-/// each kept raw so a field given as `null` stays apart from one left out.
-#[derive(serde::Deserialize)]
-struct RawRow<'a> {
-    #[serde(rename = "_type", borrow, default, deserialize_with = "present")]
-    row_type: Option<&'a RawValue>,
-    #[serde(borrow, default, deserialize_with = "present")]
-    value: Option<&'a RawValue>,
-    #[serde(rename = "inputPurl", borrow, default, deserialize_with = "present")]
-    input_purl: Option<&'a RawValue>,
-    #[serde(rename = "type", borrow, default, deserialize_with = "present")]
-    ecosystem: Option<&'a RawValue>,
-    #[serde(borrow, default, deserialize_with = "present")]
-    namespace: Option<&'a RawValue>,
-    #[serde(borrow, default, deserialize_with = "present")]
-    name: Option<&'a RawValue>,
-    #[serde(borrow, default, deserialize_with = "present")]
-    version: Option<&'a RawValue>,
-    #[serde(borrow, default, deserialize_with = "present")]
-    alerts: Option<&'a RawValue>,
-}
-
-#[derive(serde::Deserialize)]
-struct RawPurlError<'a> {
-    #[serde(rename = "inputPurl", borrow, default, deserialize_with = "present")]
-    input_purl: Option<&'a RawValue>,
-    #[serde(borrow, default, deserialize_with = "present")]
-    retryable: Option<&'a RawValue>,
-}
-
-#[derive(serde::Deserialize, Default)]
-struct RawAlert<'a> {
-    #[serde(rename = "type", borrow, default, deserialize_with = "present")]
-    kind: Option<&'a RawValue>,
-    #[serde(borrow, default, deserialize_with = "present")]
-    action: Option<&'a RawValue>,
-}
-
 type RawValue = serde_json::value::RawValue;
 
-/// A field that is present, `null` included.
-fn present<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<&'de RawValue>, D::Error> {
-    <&'de RawValue as serde::Deserialize>::deserialize(deserializer).map(Some)
+/// One answer row, borrowed from the response: the fields LPM reads, each
+/// kept raw so a field given as `null` stays apart from one left out, and
+/// the alerts, read as it goes. Only a JSON object is a row, and a repeated
+/// key counts with its last value, as in a parsed object.
+#[derive(Default)]
+struct RawRow<'a> {
+    row_type: Option<&'a RawValue>,
+    value: Option<&'a RawValue>,
+    input_purl: Option<&'a RawValue>,
+    ecosystem: Option<&'a RawValue>,
+    namespace: Option<&'a RawValue>,
+    name: Option<&'a RawValue>,
+    version: Option<&'a RawValue>,
+    alerts: Option<Vec<Alert>>,
 }
 
-/// A raw field as text: `None` when it is left out or `null`, an error when
-/// it is anything but a string.
-fn text_of(raw: Option<&RawValue>) -> Result<Option<std::borrow::Cow<'_, str>>, ()> {
-    match raw.map(RawValue::get) {
-        None | Some("null") => Ok(None),
-        Some(json) if json.starts_with('"') => serde_json::from_str(json).map(Some).map_err(drop),
-        Some(_) => Err(()),
+#[derive(serde::Deserialize)]
+#[serde(field_identifier)]
+enum RowField {
+    #[serde(rename = "_type")]
+    RowType,
+    #[serde(rename = "value")]
+    Value,
+    #[serde(rename = "inputPurl")]
+    InputPurl,
+    #[serde(rename = "type")]
+    Ecosystem,
+    #[serde(rename = "namespace")]
+    Namespace,
+    #[serde(rename = "name")]
+    Name,
+    #[serde(rename = "version")]
+    Version,
+    #[serde(rename = "alerts")]
+    Alerts,
+    #[serde(other)]
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for RawRow<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RowVisitor;
+        impl<'de> serde::de::Visitor<'de> for RowVisitor {
+            type Value = RawRow<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an answer row")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut row = RawRow::default();
+                while let Some(field) = map.next_key::<RowField>()? {
+                    match field {
+                        RowField::RowType => row.row_type = Some(map.next_value()?),
+                        RowField::Value => row.value = Some(map.next_value()?),
+                        RowField::InputPurl => row.input_purl = Some(map.next_value()?),
+                        RowField::Ecosystem => row.ecosystem = Some(map.next_value()?),
+                        RowField::Namespace => row.namespace = Some(map.next_value()?),
+                        RowField::Name => row.name = Some(map.next_value()?),
+                        RowField::Version => row.version = Some(map.next_value()?),
+                        RowField::Alerts => row.alerts = map.next_value::<Alerts>()?.0,
+                        RowField::Other => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(row)
+            }
+        }
+        deserializer.deserialize_map(RowVisitor)
     }
 }
 
-fn alerts_of(raw: &RawValue) -> Option<Vec<Alert>> {
-    let alerts = serde_json::from_str::<Vec<&RawValue>>(raw.get()).ok()?;
-    Some(
-        alerts
-            .into_iter()
-            .map(|alert| {
-                let alert = serde_json::from_str::<RawAlert<'_>>(alert.get()).unwrap_or_default();
-                let text = |raw| {
-                    text_of(raw)
+/// A `purlError` row's value: an object only, the last of repeated keys
+/// counting.
+#[derive(Default)]
+struct RawPurlError<'a> {
+    input_purl: Option<&'a RawValue>,
+    retryable: Option<&'a RawValue>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(field_identifier)]
+enum PurlErrorField {
+    #[serde(rename = "inputPurl")]
+    InputPurl,
+    #[serde(rename = "retryable")]
+    Retryable,
+    #[serde(other)]
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for RawPurlError<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PurlErrorVisitor;
+        impl<'de> serde::de::Visitor<'de> for PurlErrorVisitor {
+            type Value = RawPurlError<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a purlError value")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut error = RawPurlError::default();
+                while let Some(field) = map.next_key::<PurlErrorField>()? {
+                    match field {
+                        PurlErrorField::InputPurl => error.input_purl = Some(map.next_value()?),
+                        PurlErrorField::Retryable => error.retryable = Some(map.next_value()?),
+                        PurlErrorField::Other => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(error)
+            }
+        }
+        deserializer.deserialize_map(PurlErrorVisitor)
+    }
+}
+
+/// An `alerts` value as the alerts it lists: none unless it is an array.
+struct Alerts(Option<Vec<Alert>>);
+
+/// One element of `alerts`: an alert with no type or action unless it is an
+/// object.
+struct AlertEntry(Alert);
+
+#[derive(serde::Deserialize)]
+#[serde(field_identifier)]
+enum AlertField {
+    #[serde(rename = "type")]
+    Kind,
+    #[serde(rename = "action")]
+    Action,
+    #[serde(other)]
+    Other,
+}
+
+/// Visitor methods that take any JSON scalar as `$value`.
+macro_rules! scalars_as {
+    ($value:expr) => {
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok($value)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok($value)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok($value)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok($value)
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok($value)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok($value)
+        }
+    };
+}
+
+impl<'de> serde::Deserialize<'de> for Alerts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AlertsVisitor;
+        impl<'de> serde::de::Visitor<'de> for AlertsVisitor {
+            type Value = Alerts;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an alerts value")
+            }
+
+            scalars_as!(Alerts(None));
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut alerts = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(AlertEntry(alert)) = seq.next_element()? {
+                    alerts.push(alert);
+                }
+                Ok(Alerts(Some(alerts)))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(Alerts(None))
+            }
+        }
+        deserializer.deserialize_any(AlertsVisitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for AlertEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AlertVisitor;
+        impl<'de> serde::de::Visitor<'de> for AlertVisitor {
+            type Value = AlertEntry;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an alert")
+            }
+
+            scalars_as!(AlertEntry(Alert {
+                kind: None,
+                action: None
+            }));
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(AlertEntry(Alert {
+                    kind: None,
+                    action: None,
+                }))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut kind: Option<&'de RawValue> = None;
+                let mut action: Option<&'de RawValue> = None;
+                while let Some(field) = map.next_key::<AlertField>()? {
+                    match field {
+                        AlertField::Kind => kind = Some(map.next_value()?),
+                        AlertField::Action => action = Some(map.next_value()?),
+                        AlertField::Other => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(AlertEntry(Alert {
+                    kind: text_of(kind)
                         .ok()
                         .flatten()
-                        .map(|text| text.trim().to_string())
-                        .filter(|text| !text.is_empty())
-                };
-                Alert {
-                    kind: text(alert.kind),
-                    action: text(alert.action).as_deref().and_then(AlertAction::parse),
-                }
-            })
-            .collect(),
-    )
+                        .map(|kind| kind.trim().to_string())
+                        .filter(|kind| !kind.is_empty()),
+                    action: text_of(action)
+                        .ok()
+                        .flatten()
+                        .and_then(|action| AlertAction::parse(&action)),
+                }))
+            }
+        }
+        deserializer.deserialize_any(AlertVisitor)
+    }
+}
+
+/// A raw field as text, borrowed when it holds no escapes: `None` when it is
+/// left out or `null`, an error when it is anything but a string.
+fn text_of(raw: Option<&RawValue>) -> Result<Option<std::borrow::Cow<'_, str>>, ()> {
+    match raw.map(RawValue::get) {
+        None | Some("null") => Ok(None),
+        Some(json) if json.len() >= 2 && json.starts_with('"') => {
+            let content = &json[1..json.len() - 1];
+            if content.contains('\\') {
+                serde_json::from_str::<String>(json)
+                    .map(|text| Some(std::borrow::Cow::Owned(text)))
+                    .map_err(drop)
+            } else {
+                Ok(Some(std::borrow::Cow::Borrowed(content)))
+            }
+        }
+        Some(_) => Err(()),
+    }
 }
 
 /// How an artifact row names the release it answers for, by one of its two
@@ -506,6 +711,52 @@ mod tests {
                 {"purl": lpm_common::npm_package_purl("a\"b", "1")},
             ]})
         );
+    }
+
+    #[test]
+    fn a_repeated_key_counts_with_its_last_value_as_in_a_parsed_object() {
+        let packages = batch(&[("evil", "1.0.0"), ("twice", "1.0.0")]);
+        let body = [
+            r#"{"type":"npm","name":"evil","version":"1.0.0","alerts":[{"type":"malware","action":"warn","action":"error"}]}"#,
+            r#"{"type":"npm","name":"twice","version":"1.0.0","alerts":[],"alerts":[{"type":"malware","action":"error"}]}"#,
+        ]
+        .join("\n");
+
+        let answers = parse_answer(body.as_bytes(), &purls(&packages));
+
+        for answer in &answers {
+            assert_eq!(
+                answer.rows,
+                [Row::Artifact {
+                    alerts: Some(vec![alert("malware", Some(AlertAction::Error))])
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn arrays_where_objects_belong_answer_nothing() {
+        let packages = batch(&[("x", "1.0.0"), ("y", "1.0.0"), ("z", "1.0.0")]);
+        let body = [
+            r#"[null,null,"pkg:npm/x@1.0.0",null,null,null,null,[]]"#,
+            r#"{"type":"npm","name":"y","version":"1.0.0","alerts":[["malware","error"]]}"#,
+            r#"{"_type":"purlError","value":["pkg:npm/z@1.0.0",true]}"#,
+        ]
+        .join("\n");
+
+        let answers = parse_answer(body.as_bytes(), &purls(&packages));
+
+        assert!(answers[0].rows.is_empty());
+        assert_eq!(
+            answers[1].rows,
+            [Row::Artifact {
+                alerts: Some(vec![Alert {
+                    kind: None,
+                    action: None
+                }])
+            }]
+        );
+        assert!(answers[2].rows.is_empty());
     }
 
     #[test]
