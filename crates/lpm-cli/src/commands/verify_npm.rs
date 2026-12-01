@@ -443,7 +443,9 @@ async fn wait_for_proof(
         };
         let pause = match &error {
             LpmError::RateLimited { retry_after_secs } => Duration::from_secs(*retry_after_secs),
-            LpmError::RegistryHttp(answer) if answer.code.as_deref() == Some("RATE_LIMITED") => {
+            LpmError::RegistryHttp(answer)
+                if answer.status == 429 || answer.code.as_deref() == Some("RATE_LIMITED") =>
+            {
                 answer
                     .retry_after_secs
                     .map_or(interval, Duration::from_secs)
@@ -1705,6 +1707,38 @@ mod tests {
                 )
                 .insert_header("retry-after", "1"),
             )
+            .up_to_n_times(1)
+            .mount(&registry)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/registry/-/npm-verification/verify"))
+            .respond_with(verify_answer(
+                200,
+                serde_json::json!({ "npmUsername": "me", "username": "me", "claimed": "me" }),
+            ))
+            .mount(&registry)
+            .await;
+        let client = RegistryClient::new()
+            .with_base_url(registry.uri())
+            .with_token("session-token");
+
+        let proof = wait_for_proof(
+            &client,
+            "me",
+            Duration::from_secs(10),
+            Duration::from_millis(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proof.claimed.as_deref(), Some("me"));
+    }
+
+    #[tokio::test]
+    async fn waits_out_a_bare_rate_limit_that_names_no_wait() {
+        let registry = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/registry/-/npm-verification/verify"))
+            .respond_with(ResponseTemplate::new(429))
             .up_to_n_times(1)
             .mount(&registry)
             .await;
