@@ -150,41 +150,47 @@ fn parse_tag_rows(mdx: &str) -> HashMap<String, Vec<String>> {
     rows
 }
 
-fn assert_doc_covers_catalog(
-    page_label: &str,
-    mdx_path: &Path,
+/// Where a page's tag rows differ from the catalog.
+#[derive(Debug, Default)]
+struct CatalogDrift {
+    /// Catalog tokens no row names.
+    missing: Vec<&'static str>,
+    /// Each row naming a catalog token with another description, as the
+    /// token and the row's description.
+    mismatched: Vec<(&'static str, String)>,
+}
+
+/// Compares every row, duplicates included, against the catalog.
+fn catalog_drift(
+    rows: &HashMap<String, Vec<String>>,
     catalog: &[BehavioralTagInfo],
-    expected_tokens: &HashSet<&str>,
-) {
+) -> CatalogDrift {
+    let mut drift = CatalogDrift::default();
+    for tag in catalog {
+        match rows.get(tag.token) {
+            None => drift.missing.push(tag.token),
+            Some(doc_descriptions) => drift.mismatched.extend(
+                doc_descriptions
+                    .iter()
+                    .filter(|doc_description| *doc_description != tag.description)
+                    .map(|doc_description| (tag.token, doc_description.clone())),
+            ),
+        }
+    }
+    drift
+}
+
+fn assert_doc_covers_catalog(page_label: &str, mdx_path: &Path, catalog: &[BehavioralTagInfo]) {
     let mdx = std::fs::read_to_string(mdx_path).unwrap_or_else(|e| {
         panic!(
             "could not read {}: {e}\nIs LPM_DOCS_DIR pointed at the right place?",
             mdx_path.display()
         )
     });
-    let rows = parse_tag_rows(&mdx);
-
-    // Every catalog entry the doc claims to cover must have a row.
-    let mut missing = Vec::new();
-    let mut mismatched = Vec::new();
-    for tag in catalog {
-        if !expected_tokens.contains(tag.token) {
-            continue;
-        }
-        match rows.get(tag.token) {
-            None => missing.push(tag.token),
-            Some(doc_descriptions) => {
-                for doc_desc in doc_descriptions {
-                    if doc_desc != tag.description {
-                        mismatched.push(format!(
-                            "  {} {}\n    catalog: {}\n    doc:     {}",
-                            tag.token, page_label, tag.description, doc_desc
-                        ));
-                    }
-                }
-            }
-        }
-    }
+    let CatalogDrift {
+        missing,
+        mismatched,
+    } = catalog_drift(&parse_tag_rows(&mdx), catalog);
     if !missing.is_empty() || !mismatched.is_empty() {
         let missing_msg = if missing.is_empty() {
             String::new()
@@ -194,10 +200,19 @@ fn assert_doc_covers_catalog(
         let mismatched_msg = if mismatched.is_empty() {
             String::new()
         } else {
-            format!(
-                "\ndescription drift in {page_label}:\n{}",
-                mismatched.join("\n")
-            )
+            let lines: Vec<String> = mismatched
+                .iter()
+                .map(|(token, doc_description)| {
+                    let catalog_description = catalog
+                        .iter()
+                        .find(|tag| tag.token == *token)
+                        .map_or("", |tag| tag.description);
+                    format!(
+                        "  {token} {page_label}\n    catalog: {catalog_description}\n    doc:     {doc_description}"
+                    )
+                })
+                .collect();
+            format!("\ndescription drift in {page_label}:\n{}", lines.join("\n"))
         };
         panic!(
             "behavioral tag catalog drift detected at {}:{}{}\n\n\
@@ -208,6 +223,22 @@ fn assert_doc_covers_catalog(
             mismatched_msg,
         );
     }
+}
+
+#[test]
+fn every_row_naming_a_tag_carries_its_catalog_description_even_when_another_row_does() {
+    let catalog = behavioral_tag_catalog();
+    let eval = catalog.iter().find(|tag| tag.token == ":eval").unwrap();
+    let mdx = format!(
+        "| Tag | Detects |\n\
+         | --- | --- |\n\
+         | `:eval` | Runs code. |\n\
+         | `:eval` | {} |\n",
+        eval.description
+    );
+    let drift = catalog_drift(&parse_tag_rows(&mdx), &catalog);
+    assert!(!drift.missing.contains(&":eval"));
+    assert_eq!(drift.mismatched, [(":eval", "Runs code.".to_owned())]);
 }
 
 #[test]
@@ -232,13 +263,10 @@ fn security_audit_links_to_the_complete_tag_reference() {
             || overview.contains("](/docs/packages/query#behavioral-tags)"),
         "security-audit.mdx must link readers to the complete query tag reference"
     );
-    let catalog = behavioral_tag_catalog();
-    let all_tokens: HashSet<&str> = catalog.iter().map(|t| t.token).collect();
     assert_doc_covers_catalog(
         "query.mdx",
         &dir.join("packages").join("query.mdx"),
-        &catalog,
-        &all_tokens,
+        &behavioral_tag_catalog(),
     );
 }
 
@@ -263,9 +291,7 @@ fn query_mdx_mirrors_catalog() {
         ),
     };
     let mdx_path = dir.join("packages").join("query.mdx");
-    let catalog = behavioral_tag_catalog();
-    let all_tokens: HashSet<&str> = catalog.iter().map(|t| t.token).collect();
-    assert_doc_covers_catalog("query.mdx", &mdx_path, &catalog, &all_tokens);
+    assert_doc_covers_catalog("query.mdx", &mdx_path, &behavioral_tag_catalog());
 
     // Reverse direction: without it, an extra `:bogus-tag` row added to
     // query.mdx would pass as long as none of the real catalog rows go missing.
