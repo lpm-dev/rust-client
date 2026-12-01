@@ -337,6 +337,7 @@ test("the plan only reads, and only merge queue runs can cancel runs, and nothin
   assert.ok(cancel, "missing the job that cancels dead merge-group runs");
   assert.match(cancel, /^    if: github\.event_name == 'merge_group'$/m, "only merge queue runs may get a token that cancels runs");
   assert.match(cancel, /^    permissions:\n      actions: write\n      contents: read\n/m);
+  assert.match(cancel, /^          persist-credentials: false$/m, "the token that can cancel runs must not be left in .git/config");
   assert.match(ciStep(cancel, "Cancel the runs of dead merge groups") ?? "", /^        run: python3 scripts\/ci\/ci-plan\.py cancel$/m);
   assert.doesNotMatch(
     planScript().replace(/api\('POST', f'repos\/\{\{repo\}\}\/actions\/runs\/\{run\}\/cancel'\)/, ""),
