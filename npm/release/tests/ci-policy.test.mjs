@@ -54,10 +54,13 @@ test("CI compiles experimental HTTP/3 with the required reqwest cfg", () => {
   assert.match(job, /cargo check --locked -p lpm-cli --features experimental-http3/);
 });
 
+// Windows checks text files out with CRLF line endings.
+function readRepoFile(relative) {
+  return fs.readFileSync(path.join(repoRoot, relative), "utf8").replaceAll("\r\n", "\n");
+}
+
 function readWorkflow(name) {
-  return fs
-    .readFileSync(path.join(repoRoot, ".github/workflows", name), "utf8")
-    .replaceAll("\r\n", "\n");
+  return readRepoFile(`.github/workflows/${name}`);
 }
 
 function readCiWorkflow() {
@@ -337,18 +340,15 @@ function workflowFiles() {
 }
 
 function localActionFiles() {
-  const actions = path.join(repoRoot, ".github/actions");
   const found = [];
   const walk = (dir) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (entry.name === "action.yml") {
-        found.push([path.relative(repoRoot, full), fs.readFileSync(full, "utf8").replaceAll("\r\n", "\n")]);
-      }
+    for (const entry of fs.readdirSync(path.join(repoRoot, dir), { withFileTypes: true })) {
+      const relative = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) walk(relative);
+      else if (entry.name === "action.yml") found.push([relative, readRepoFile(relative)]);
     }
   };
-  walk(actions);
+  walk(".github/actions");
   return found;
 }
 
@@ -409,7 +409,7 @@ test("every job that restores the cargo cache saves it after its last build", ()
 });
 
 test("the cargo cache keeps only third-party build output", () => {
-  const save = fs.readFileSync(path.join(repoRoot, ".github/actions/cargo-cache/save/action.yml"), "utf8");
+  const save = readRepoFile(".github/actions/cargo-cache/save/action.yml");
   const steps = compositeSteps(save);
   const prune = steps.findIndex((step) => /cargo clean --locked --workspace\n/.test(step));
   const store = steps.findIndex((step) => /uses: actions\/cache\/save@/.test(step));
@@ -433,7 +433,7 @@ test("the cargo cache keeps only third-party build output", () => {
 
   assert.match(steps[prune], /^        rm -rf target\/nextest$/m, "a saved cache must not carry one run's test reports into another");
 
-  const restore = fs.readFileSync(path.join(repoRoot, ".github/actions/cargo-cache/restore/action.yml"), "utf8");
+  const restore = readRepoFile(".github/actions/cargo-cache/restore/action.yml");
   const dropReports = compositeSteps(restore).find((step) => /rm -rf target\/nextest/.test(step)) ?? "";
   assert.match(dropReports, /^      if: steps\.key\.outputs\.target == 'true'$/m, "an older cache's test reports must not pass for this run's");
   assert.match(restore, /week="\$family\$\(date -u \+%G-W%V\)-"/, "keys start afresh each week, so stale artifacts don't live for ever");
@@ -472,7 +472,7 @@ test("lpm-rs unit tests run in parallel processes, never serially in one", () =>
 });
 
 test("CI runs nextest with the profile that retries flaky tests and reports timings", () => {
-  const config = fs.readFileSync(path.join(repoRoot, ".config/nextest.toml"), "utf8").replaceAll("\r\n", "\n");
+  const config = readRepoFile(".config/nextest.toml");
   const profile = config.match(/^\[profile\.ci\]\n((?:(?!\[).*\n)*)/m)?.[1];
   assert.ok(profile, "missing nextest ci profile");
   assert.match(profile, /^retries = 1$/m);
@@ -504,7 +504,7 @@ test("the compat audit builds one binary without LTO per platform", () => {
 });
 
 test("every test run under the retrying profile annotates its retried tests", () => {
-  const wrapper = fs.readFileSync(path.join(repoRoot, "scripts/ci/nextest-run.py"), "utf8");
+  const wrapper = readRepoFile("scripts/ci/nextest-run.py");
   assert.match(wrapper, /report\.unlink\(missing_ok=True\)\n    status = run\(\['cargo', 'nextest', 'run', \*arguments\]\)/,
     "a run that fails before writing its report must not reuse the last one");
   assert.match(wrapper, /run\(\[sys\.executable, str\(reporter\), str\(report\)\]\)\n    return status$/m, "the wrapper must keep nextest's status");
