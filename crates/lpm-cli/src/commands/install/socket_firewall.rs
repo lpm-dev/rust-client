@@ -77,7 +77,7 @@ impl SocketFirewall {
         if !Self::authorize(global, project_dir, json_output)? {
             return Ok(Self::Off);
         }
-        Ok(match SharedSocketEndpoint::resolve() {
+        Ok(match SocketScope::resolve() {
             None => Self::MissingToken,
             Some(Ok(endpoint)) => Self::Active(endpoint),
             Some(Err(reason)) => Self::Unusable(reason),
@@ -148,30 +148,34 @@ impl SocketFirewall {
     }
 }
 
-/// The Socket.dev API and token a command resolves once and shares with every
-/// install it runs, such as a recursive workspace install's members, so the
-/// token is read from the credential store once.
+/// What the Socket.dev checks of one command share, such as a recursive
+/// workspace install's members: the API and token, resolved once so the
+/// token is read from the credential store once, and whether a check left
+/// versions unchecked.
 #[derive(Default)]
-pub(crate) struct SharedSocketEndpoint(OnceLock<ResolvedEndpoint>);
+pub(crate) struct SocketScope {
+    endpoint: OnceLock<ResolvedEndpoint>,
+    left_unchecked: std::sync::atomic::AtomicBool,
+}
 
 type ResolvedEndpoint = Option<Result<Arc<Endpoint>, Arc<str>>>;
 
 tokio::task_local! {
-    static SHARED_SOCKET_ENDPOINT: Arc<SharedSocketEndpoint>;
+    static SOCKET_SCOPE: Arc<SocketScope>;
 }
 
-impl SharedSocketEndpoint {
+impl SocketScope {
     pub(crate) fn new() -> Arc<Self> {
         Arc::default()
     }
 
-    /// Runs `future` with `shared` as the endpoint every install in it uses.
-    pub(crate) async fn scope<F: std::future::Future>(shared: Arc<Self>, future: F) -> F::Output {
-        SHARED_SOCKET_ENDPOINT.scope(shared, future).await
+    /// Runs `future` with `scope` shared by every check in it.
+    pub(crate) async fn run<F: std::future::Future>(scope: Arc<Self>, future: F) -> F::Output {
+        SOCKET_SCOPE.scope(scope, future).await
     }
 
-    /// The endpoint for the current command: the shared one when a scope set
-    /// one, resolved now otherwise.
+    /// The endpoint for the current command: the scope's when one is set,
+    /// resolved now otherwise.
     fn resolve() -> ResolvedEndpoint {
         let resolve = || {
             Endpoint::resolve_if_token().map(|endpoint| {
@@ -180,9 +184,30 @@ impl SharedSocketEndpoint {
                     .map_err(|failure| failure.reason.into())
             })
         };
-        SHARED_SOCKET_ENDPOINT
-            .try_with(|shared| shared.0.get_or_init(resolve).clone())
+        SOCKET_SCOPE
+            .try_with(|scope| scope.endpoint.get_or_init(resolve).clone())
             .unwrap_or_else(|_| resolve())
+    }
+
+    fn note_unchecked() {
+        let _ = SOCKET_SCOPE.try_with(|scope| {
+            scope
+                .left_unchecked
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    /// Whether a check in the current scope left versions unchecked since
+    /// this was last asked, so what it installed isn't kept for reuse as if
+    /// it had been checked.
+    pub(crate) fn take_left_unchecked() -> bool {
+        SOCKET_SCOPE
+            .try_with(|scope| {
+                scope
+                    .left_unchecked
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(false)
     }
 }
 
@@ -327,7 +352,8 @@ impl SocketMaterialization {
         &mut self,
         downloads: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<(), LpmError> {
-        if !self.firewall.is_active() {
+        let mut downloads = downloads.into_iter().peekable();
+        if !self.firewall.is_active() || downloads.peek().is_none() {
             return Ok(());
         }
         let mut seen: HashSet<String> = self
@@ -502,6 +528,9 @@ impl SocketVerdicts {
     /// those the policy warns about, then the blocked ones as the error that
     /// stops the command.
     pub(crate) fn report(self, json_output: bool) -> Result<Self, LpmError> {
+        if self.unchecked_count > 0 {
+            SocketScope::note_unchecked();
+        }
         if !json_output {
             if let Some(reason) = &self.unchecked_reason {
                 output::warn(&format!(
@@ -770,54 +799,55 @@ impl Ledger {
                 }
             }
         }
-        let mut asked = false;
-        while !waiting.is_empty() {
-            let _asking = self.asking.lock().await;
-            let batch = {
-                let mut state = lock(&self.state);
-                let now = now_ms();
-                waiting.retain(|(key, name, version)| match Self::known(&state, key, now) {
-                    Some(Known::Verdict(verdict)) if asked => {
-                        verdicts.apply(name, version, verdict);
-                        false
-                    }
-                    Some(Known::Verdict(verdict)) => {
-                        verdicts.apply_held(name, version, verdict);
-                        false
-                    }
-                    Some(Known::Unanswered(reason)) => {
-                        verdicts.leave_unchecked(1, reason);
-                        false
-                    }
-                    None if asked => {
-                        verdicts.leave_unchecked(1, UNREADABLE_ANSWER);
-                        false
-                    }
-                    None => true,
-                });
-                if waiting.is_empty() {
-                    break;
+        if waiting.is_empty() {
+            return writes;
+        }
+        let asking = self.asking.lock().await;
+        let batch = {
+            let mut state = lock(&self.state);
+            let now = now_ms();
+            waiting.retain(|(key, name, version)| match Self::known(&state, key, now) {
+                Some(Known::Verdict(verdict)) => {
+                    verdicts.apply_held(name, version, verdict);
+                    false
                 }
-                if let Some(wait_ms) = state.quota_wait_ms(now) {
-                    verdicts.leave_unchecked(waiting.len(), &quota_wait_reason(wait_ms));
-                    break;
+                Some(Known::Unanswered(reason)) => {
+                    verdicts.leave_unchecked(1, reason);
+                    false
                 }
-                let mut batch = std::mem::take(&mut state.pending);
-                batch.retain(|(name, version)| {
-                    Self::known(&state, &entry_key(name, version), now).is_none()
-                });
-                for (key, name, version) in &waiting {
-                    if !state.queued.contains(key) {
-                        batch.push(((*name).to_string(), (*version).to_string()));
-                    }
+                None => true,
+            });
+            if waiting.is_empty() {
+                return writes;
+            }
+            if let Some(wait_ms) = state.quota_wait_ms(now) {
+                verdicts.leave_unchecked(waiting.len(), &quota_wait_reason(wait_ms));
+                return writes;
+            }
+            let mut batch = std::mem::take(&mut state.pending);
+            batch.retain(|(name, version)| {
+                Self::known(&state, &entry_key(name, version), now).is_none()
+            });
+            for (key, name, version) in &waiting {
+                if !state.queued.contains(key) {
+                    batch.push(((*name).to_string(), (*version).to_string()));
                 }
-                state.queued.clear();
-                batch
-            };
-            asked = true;
-            let (requests, write) = self.ask(endpoint, batch).await;
-            verdicts.request_count += requests;
-            writes.0.extend(write);
+            }
+            state.queued.clear();
+            batch
+        };
+        let (requests, write) = self.ask(endpoint, batch).await;
+        drop(asking);
+        verdicts.request_count += requests;
+        writes.0.extend(write);
+        let state = lock(&self.state);
+        let now = now_ms();
+        for (key, name, version) in &waiting {
+            match Self::known(&state, key, now) {
+                Some(Known::Verdict(verdict)) => verdicts.apply(name, version, verdict),
+                Some(Known::Unanswered(reason)) => verdicts.leave_unchecked(1, reason),
+                None => verdicts.leave_unchecked(1, UNREADABLE_ANSWER),
+            }
         }
         writes
     }
@@ -1151,13 +1181,14 @@ impl VerdictCache {
         quota_wait_until_ms: Option<u64>,
         now: u64,
     ) {
-        // The lock sits beside the directory, not in it: opening the directory
-        // can purge it of untrusted files, lock files included, so that runs
-        // under the lock too.
-        let lock_path = self
-            .cache_root
-            .join(format!("{CACHE_SUBDIR}-{}.lock", self.filename));
+        // One lock for the whole directory, beside it rather than in it:
+        // opening the directory can purge it of untrusted files, every token's
+        // and the lock files included, so that runs under the lock too.
+        let lock_path = self.cache_root.join(format!("{CACHE_SUBDIR}.lock"));
         let _ = lpm_common::with_exclusive_lock(lock_path, || {
+            // A merge can run after one a later request started, so what the
+            // file holds is judged by the time the lock is held.
+            let now = now_ms().max(now);
             let Some(opened) =
                 crate::private_cache_dir::open_nofollow(&self.cache_root, CACHE_SUBDIR, true)
             else {
@@ -1448,7 +1479,6 @@ mod tests {
         Alert {
             kind: kind.map(str::to_string),
             action,
-            severity: None,
         }
     }
 
@@ -1984,7 +2014,7 @@ mod tests {
     fn no_verdict_never_replaces_a_fresh_verdict() {
         let (home, _env) = isolated_home();
         let cache = VerdictCache::open("no-verdict-test").unwrap();
-        let now = 10 * VERDICT_TTL_MS;
+        let now = now_ms();
         let blocked = |at_ms| CachedVerdict {
             at_ms,
             block: vec!["malware".to_string()],
@@ -2048,20 +2078,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn installs_in_one_scope_share_the_socket_dev_endpoint_they_resolve() {
+    async fn checks_in_one_scope_share_the_socket_dev_endpoint_they_resolve() {
         let _env = crate::test_env::ScopedEnv::set([
             ("SOCKET_CLI_API_TOKEN", "scope-token".into()),
             ("LPM_SOCKET_API_URL", "".into()),
         ]);
 
-        let (first, second) = SharedSocketEndpoint::scope(SharedSocketEndpoint::new(), async {
-            (
-                SharedSocketEndpoint::resolve(),
-                SharedSocketEndpoint::resolve(),
-            )
+        let (first, second) = SocketScope::run(SocketScope::new(), async {
+            (SocketScope::resolve(), SocketScope::resolve())
         })
         .await;
-        let outside = SharedSocketEndpoint::resolve();
+        let outside = SocketScope::resolve();
 
         let (Some(Ok(first)), Some(Ok(second)), Some(Ok(outside))) = (first, second, outside)
         else {
@@ -2069,6 +2096,29 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &outside));
+    }
+
+    #[tokio::test]
+    async fn a_scope_remembers_a_report_that_left_versions_unchecked_until_asked() {
+        let firewall = SocketFirewall::MissingToken;
+        let (clean, unchecked, asked_again) = SocketScope::run(SocketScope::new(), async {
+            SocketVerdicts::new(&firewall).report(true).unwrap();
+            let clean = SocketScope::take_left_unchecked();
+            let mut verdicts = SocketVerdicts::new(&firewall);
+            verdicts.leave_unchecked(1, "Socket.dev is down");
+            verdicts.report(true).unwrap();
+            (
+                clean,
+                SocketScope::take_left_unchecked(),
+                SocketScope::take_left_unchecked(),
+            )
+        })
+        .await;
+
+        assert!(!clean);
+        assert!(unchecked);
+        assert!(!asked_again);
+        assert!(!SocketScope::take_left_unchecked());
     }
 
     #[test]
@@ -2115,10 +2165,95 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_that_runs_late_keeps_answers_written_after_it_was_started() {
+        let (home, _env) = isolated_home();
+        let cache = VerdictCache::open("late-merge-test").unwrap();
+        let started = now_ms();
+        std::thread::sleep(Duration::from_millis(5));
+        let written = now_ms();
+
+        cache.merge(
+            vec![(
+                "evil@1".into(),
+                CachedVerdict {
+                    at_ms: written,
+                    block: vec!["malware".to_string()],
+                    ..CachedVerdict::default()
+                },
+            )],
+            None,
+            written,
+        );
+        cache.merge(
+            vec![(
+                "fine@1".into(),
+                CachedVerdict {
+                    at_ms: started,
+                    ..CachedVerdict::default()
+                },
+            )],
+            None,
+            started,
+        );
+
+        let file = cache.read(now_ms());
+        assert_eq!(file.entries["evil@1"].block, ["malware"]);
+        assert!(file.entries.contains_key("fine@1"));
+        drop(home);
+    }
+
+    #[tokio::test]
+    async fn a_check_that_asked_settles_without_waiting_for_the_next_checks_request() {
+        let (_home, _env) = isolated_home();
+        let server = MockServer::start().await;
+        organizations(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/v0/orgs/acme/purl"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(A_ROW)
+                    .set_delay(Duration::from_secs(1)),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v0/orgs/acme/purl"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(B_ROW)
+                    .set_delay(Duration::from_secs(60)),
+            )
+            .mount(&server)
+            .await;
+        let firewall = active(&server);
+        let ledger = Ledger::for_endpoint(endpoint_of(&firewall)).await;
+
+        let first = tokio::spawn(check(firewall.clone(), releases(&[("a", "1.0.0")]), false));
+        let mut requests = 0;
+        while requests == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            requests = server.received_requests().await.unwrap().len();
+        }
+        let second = tokio::spawn(check(firewall.clone(), releases(&[("b", "1.0.0")]), false));
+        eventually(|| lock(&ledger.state).queued.contains("b@1.0.0")).await;
+
+        let first = tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("the first check settles once its own request is answered")
+            .unwrap();
+        second.abort();
+
+        assert_eq!(first.request_count, 1);
+        assert_eq!(first.unchecked_count, 0);
+    }
+
+    #[test]
     fn concurrent_merges_keep_every_answer_the_newer_of_two_and_the_later_wait() {
         let (home, _env) = isolated_home();
         let cache = VerdictCache::open("merge-test").unwrap();
-        let now = 10 * VERDICT_TTL_MS;
+        let now = now_ms();
         let verdict = |at_ms, block: &[&str]| CachedVerdict {
             at_ms,
             block: block.iter().map(|alert| (*alert).to_string()).collect(),
@@ -2153,7 +2288,7 @@ mod tests {
 
         let (home, _env) = isolated_home();
         let cache = VerdictCache::open("heal-test").unwrap();
-        let now = 10 * VERDICT_TTL_MS;
+        let now = now_ms();
         cache.merge(
             vec![(
                 "planted@1".into(),

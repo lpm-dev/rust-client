@@ -486,6 +486,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 fetch_overlap_allowed_local && !tarball_prefetch_held;
                             let serialize_fetch_after_workspace_firewall =
                                 resolve_ahead && npm_firewall_mode.disables_tarball_prefetch();
+                            // Stops the Socket.dev gate once nothing more downloads:
+                            // LPM Firewall's check blocked, or resolution failed.
+                            let socket_gate_stop =
+                                socket_active.then(tokio_util::sync::CancellationToken::new);
                             let selected_package_tx = if selected_package_fetch_overlap_allowed {
                                 if serialize_fetch_after_workspace_firewall {
                                     None
@@ -517,8 +521,6 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                     // LPM Firewall's chunks stream during resolution;
                                     // the Socket.dev gate sits behind them, so its wait
                                     // for one request never delays LPM Firewall's.
-                                    let lpm_firewall_stopped =
-                                        tokio_util::sync::CancellationToken::new();
                                     let fetch_tx = if socket_active {
                                         let (gated_tx, gated_rx) =
                                             selected_package_channel(&fetch_semaphore);
@@ -531,9 +533,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                                     route_table: route_table.clone(),
                                                     client: arc_client.clone(),
                                                     offline,
-                                                    upstream_blocked: Some(
-                                                        lpm_firewall_stopped.clone(),
-                                                    ),
+                                                    upstream_blocked: socket_gate_stop.clone(),
                                                 },
                                                 socket_precheck.as_ref(),
                                             ));
@@ -556,7 +556,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                                 chunk_size: npm_firewall_chunk_size,
                                                 released_bypasses: npm_firewall_released_bypasses
                                                     .clone(),
-                                                stopped: Some(lpm_firewall_stopped),
+                                                stopped: socket_gate_stop.clone(),
                                             },
                                         ));
                                     Some(selected_tx)
@@ -605,7 +605,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                                     route_table: route_table.clone(),
                                                     client: arc_client.clone(),
                                                     offline,
-                                                    upstream_blocked: None,
+                                                    upstream_blocked: socket_gate_stop.clone(),
                                                 },
                                                 socket_precheck.as_ref(),
                                             ));
@@ -636,6 +636,14 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             } else {
                                 None
                             };
+                            // The selected versions' channel stays open until the
+                            // outcome is known, and a failed resolution stops the
+                            // gate before it closes: the guard drops first.
+                            let held_selected_tx =
+                                socket_gate_stop.as_ref().and(selected_package_tx.clone());
+                            let resolution_failed = socket_gate_stop
+                                .clone()
+                                .map(tokio_util::sync::CancellationToken::drop_guard);
                             if socket_active
                                 && socket_firewall_gate.is_none()
                                 && fetch_overlap_allowed_local
@@ -711,6 +719,11 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                     skipped_auth: dispatcher_counters.skipped_auth,
                                 });
                             }
+                            match resolution_failed {
+                                Some(guard) if res.is_ok() => drop(guard.disarm()),
+                                guard => drop(guard),
+                            }
+                            drop(held_selected_tx);
                             (res, 0u128)
                         } else {
                             let dep_names: Vec<String> = deps

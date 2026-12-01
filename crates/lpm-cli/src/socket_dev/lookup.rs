@@ -44,7 +44,6 @@ pub(crate) struct Alert {
     /// What the organization's policy does about it; `None` when the row
     /// named no action LPM knows.
     pub(crate) action: Option<AlertAction>,
-    pub(crate) severity: Option<String>,
 }
 
 /// One row Socket.dev answered for a version.
@@ -190,24 +189,22 @@ pub(crate) fn parse_answer(body: &[u8], purls: &[String]) -> Vec<Answer> {
         .collect();
     let mut answers = vec![Answer::default(); purls.len()];
     for line in body.split(|byte| *byte == b'\n') {
-        let Ok(row) = serde_json::from_slice::<serde_json::Value>(line) else {
+        let Ok(row) = serde_json::from_slice::<RawRow<'_>>(line) else {
             continue;
         };
-        let answered = match row.get("_type").and_then(serde_json::Value::as_str) {
-            Some("purlError") => row.get("value").and_then(|value| {
-                let position = positions.get(value.get("inputPurl")?.as_str()?)?;
-                let retryable = value
-                    .get("retryable")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
+        let answered = match text_of(row.row_type) {
+            Ok(Some(row_type)) if row_type == "purlError" => row.value.and_then(|value| {
+                let error = serde_json::from_str::<RawPurlError<'_>>(value.get()).ok()?;
+                let position = positions.get(text_of(error.input_purl).ok()??.as_ref())?;
+                let retryable = error.retryable.is_some_and(|raw| raw.get() == "true");
                 Some((*position, Row::PurlError { retryable }))
             }),
-            Some(_) => None,
-            None => artifact_position(&row, &positions).map(|position| {
+            Ok(Some(_)) => None,
+            _ => artifact_position(&row, &positions).map(|position| {
                 (
                     position,
                     Row::Artifact {
-                        alerts: alerts_of(&row),
+                        alerts: row.alerts.and_then(alerts_of),
                     },
                 )
             }),
@@ -219,23 +216,80 @@ pub(crate) fn parse_answer(body: &[u8], purls: &[String]) -> Vec<Answer> {
     answers
 }
 
-fn alerts_of(row: &serde_json::Value) -> Option<Vec<Alert>> {
-    let alerts = row.get("alerts")?.as_array()?;
+/// One answer row, borrowed from the response: only the fields LPM reads,
+/// each kept raw so a field given as `null` stays apart from one left out.
+#[derive(serde::Deserialize)]
+struct RawRow<'a> {
+    #[serde(rename = "_type", borrow, default, deserialize_with = "present")]
+    row_type: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    value: Option<&'a RawValue>,
+    #[serde(rename = "inputPurl", borrow, default, deserialize_with = "present")]
+    input_purl: Option<&'a RawValue>,
+    #[serde(rename = "type", borrow, default, deserialize_with = "present")]
+    ecosystem: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    namespace: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    name: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    version: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    alerts: Option<&'a RawValue>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawPurlError<'a> {
+    #[serde(rename = "inputPurl", borrow, default, deserialize_with = "present")]
+    input_purl: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    retryable: Option<&'a RawValue>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct RawAlert<'a> {
+    #[serde(rename = "type", borrow, default, deserialize_with = "present")]
+    kind: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    action: Option<&'a RawValue>,
+}
+
+type RawValue = serde_json::value::RawValue;
+
+/// A field that is present, `null` included.
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<&'de RawValue>, D::Error> {
+    <&'de RawValue as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+/// A raw field as text: `None` when it is left out or `null`, an error when
+/// it is anything but a string.
+fn text_of(raw: Option<&RawValue>) -> Result<Option<std::borrow::Cow<'_, str>>, ()> {
+    match raw.map(RawValue::get) {
+        None | Some("null") => Ok(None),
+        Some(json) if json.starts_with('"') => serde_json::from_str(json).map(Some).map_err(drop),
+        Some(_) => Err(()),
+    }
+}
+
+fn alerts_of(raw: &RawValue) -> Option<Vec<Alert>> {
+    let alerts = serde_json::from_str::<Vec<&RawValue>>(raw.get()).ok()?;
     Some(
         alerts
-            .iter()
+            .into_iter()
             .map(|alert| {
-                let text = |key: &str| {
-                    alert
-                        .get(key)
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
+                let alert = serde_json::from_str::<RawAlert<'_>>(alert.get()).unwrap_or_default();
+                let text = |raw| {
+                    text_of(raw)
+                        .ok()
+                        .flatten()
+                        .map(|text| text.trim().to_string())
                         .filter(|text| !text.is_empty())
                 };
                 Alert {
-                    kind: text("type").map(str::to_string),
-                    action: text("action").and_then(AlertAction::parse),
-                    severity: text("severity").map(str::to_string),
+                    kind: text(alert.kind),
+                    action: text(alert.action).as_deref().and_then(AlertAction::parse),
                 }
             })
             .collect(),
@@ -254,7 +308,7 @@ enum Identity {
 /// The position of the version an artifact row answers for: the one its
 /// `inputPurl` names and, when the row also names a release by its
 /// coordinates, that same one; else the one its coordinates name.
-fn artifact_position(row: &serde_json::Value, positions: &HashMap<&str, usize>) -> Option<usize> {
+fn artifact_position(row: &RawRow<'_>, positions: &HashMap<&str, usize>) -> Option<usize> {
     match (input_identity(row), coordinates_identity(row)) {
         (Identity::Purl(input), Identity::Purl(coordinates)) => {
             let position = positions.get(input.as_str())?;
@@ -267,11 +321,11 @@ fn artifact_position(row: &serde_json::Value, positions: &HashMap<&str, usize>) 
     }
 }
 
-fn input_identity(row: &serde_json::Value) -> Identity {
-    match row.get("inputPurl") {
-        None | Some(serde_json::Value::Null) => Identity::Absent,
-        Some(serde_json::Value::String(purl)) => Identity::Purl(purl.clone()),
-        Some(_) => Identity::Invalid,
+fn input_identity(row: &RawRow<'_>) -> Identity {
+    match text_of(row.input_purl) {
+        Ok(None) => Identity::Absent,
+        Ok(Some(purl)) => Identity::Purl(purl.into_owned()),
+        Err(()) => Identity::Invalid,
     }
 }
 
@@ -279,38 +333,36 @@ fn input_identity(row: &serde_json::Value) -> Identity {
 /// `version` name. A row claims coordinates with any of `type`, `name` or
 /// `version`, even null, or a non-null `namespace`, and then every one it
 /// needs must be a string.
-fn coordinates_identity(row: &serde_json::Value) -> Identity {
-    let claimed = ["type", "name", "version"]
-        .iter()
-        .any(|key| row.get(key).is_some())
-        || row.get("namespace").is_some_and(|value| !value.is_null());
+fn coordinates_identity(row: &RawRow<'_>) -> Identity {
+    let claimed = row.ecosystem.is_some()
+        || row.name.is_some()
+        || row.version.is_some()
+        || row.namespace.is_some_and(|raw| raw.get() != "null");
     if !claimed {
         return Identity::Absent;
     }
-    let field = |key: &str| match row.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(text)) => Ok(Some(text.as_str())),
-        Some(_) => Err(()),
-    };
-    let (Ok(Some("npm")), Ok(namespace), Ok(Some(name)), Ok(Some(version))) = (
-        field("type"),
-        field("namespace"),
-        field("name"),
-        field("version"),
+    let (Ok(Some(ecosystem)), Ok(namespace), Ok(Some(name)), Ok(Some(version))) = (
+        text_of(row.ecosystem),
+        text_of(row.namespace),
+        text_of(row.name),
+        text_of(row.version),
     ) else {
         return Identity::Invalid;
     };
+    if ecosystem != "npm" {
+        return Identity::Invalid;
+    }
     let package = match namespace.filter(|namespace| !namespace.is_empty()) {
         Some(namespace) => {
             let scope = namespace
                 .strip_prefix("%40")
                 .or_else(|| namespace.strip_prefix('@'))
-                .unwrap_or(namespace);
+                .unwrap_or(&namespace);
             format!("@{scope}/{name}")
         }
-        None => name.to_string(),
+        None => name.into_owned(),
     };
-    Identity::Purl(lpm_common::npm_package_purl(&package, version))
+    Identity::Purl(lpm_common::npm_package_purl(&package, &version))
 }
 
 #[cfg(test)]
@@ -333,12 +385,11 @@ mod tests {
         Alert {
             kind: Some(kind.to_string()),
             action,
-            severity: None,
         }
     }
 
     #[test]
-    fn rows_keep_each_alerts_type_policy_action_and_severity() {
+    fn rows_keep_each_alerts_type_and_policy_action() {
         let packages = batch(&[("event-stream", "3.3.6"), ("odd", "1.0.0")]);
         let body = [
             r#"{"type":"npm","name":"event-stream","version":"3.3.6","alerts":[{"type":"criticalCVE","action":"warn","severity":"critical","key":"k"}]}"#,
@@ -354,7 +405,6 @@ mod tests {
                 alerts: Some(vec![Alert {
                     kind: Some("criticalCVE".into()),
                     action: Some(AlertAction::Warn),
-                    severity: Some("critical".into()),
                 }])
             }]
         );
@@ -366,7 +416,6 @@ mod tests {
                     Alert {
                         kind: None,
                         action: Some(AlertAction::Error),
-                        severity: None
                     },
                 ])
             }]

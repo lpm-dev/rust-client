@@ -856,3 +856,24 @@ async fn an_offline_install_applies_the_answers_it_holds_and_asks_nothing() {
     assert_eq!(socket_lookups(&socket).await.len(), 1);
     assert!(!project.path().join("node_modules/evil").exists());
 }
+
+#[tokio::test]
+async fn an_install_whose_resolution_fails_asks_socket_dev_nothing() {
+    let registry = registry_with(&["clean"]).await;
+    let socket = socket_answering(&[socket_row("clean", "1.0.0", &[])]).await;
+    let project = TempProject::empty(
+        r#"{"name":"app","version":"1.0.0","dependencies":{"clean":"1.0.0","missing-everywhere":"^9.0.0"}}"#,
+    );
+    turn_socket_firewall_on(&project);
+
+    let output = run(
+        &project,
+        &registry,
+        &socket,
+        Some(SOCKET_TOKEN),
+        &["install", "--no-skills"],
+    );
+
+    assert!(!output.status.success(), "{}", combined(&output));
+    assert!(socket_lookups(&socket).await.is_empty());
+}

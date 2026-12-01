@@ -466,8 +466,8 @@ pub async fn dlx(
     options: DlxOptions<'_>,
 ) -> Result<(), LpmError> {
     let root = LpmRoot::from_env()?;
-    crate::commands::install::socket_firewall::SharedSocketEndpoint::scope(
-        crate::commands::install::socket_firewall::SharedSocketEndpoint::new(),
+    crate::commands::install::socket_firewall::SocketScope::run(
+        crate::commands::install::socket_firewall::SocketScope::new(),
         lpm_common::with_shared_lock_async(
             root.store_lock(),
             dlx_under_store_lock(client, project_dir, package_spec, options, &root),
@@ -535,10 +535,13 @@ async fn dlx_under_store_lock(
                     &target.install_spec, stage.path(), std::time::Duration::from_secs(lpm_runner::dlx::CACHE_TTL_SECS),
                 );
                 install_dlx_target(client, &caller_root, &target, &staged_install, &options, &caller_policy.routes).await?;
+                // An install Socket.dev couldn't fully check runs this once
+                // and is checked again next time rather than reused.
+                let fully_checked = !crate::commands::install::socket_firewall::SocketScope::take_left_unchecked();
                 installed_dlx_identity(&target, stage.path())?;
                 let command = lpm_runner::dlx::build_dlx_command(project_dir, stage.path(), &target.install_spec, options.extra_args)?;
                 check_dlx_execution_engines(&command, project_dir, &caller_root, stage.path(), options.reserve_stdout)?;
-                if let Some(receipt) = receipt { std::fs::write(stage.path().join(".caller-policy"), receipt)?; }
+                if fully_checked && let Some(receipt) = receipt { std::fs::write(stage.path().join(".caller-policy"), receipt)?; }
                 let generation = hex::encode(rand::random::<[u8; 16]>());
                 std::fs::write(stage.path().join(".generation"), &generation)?;
                 lpm_runner::dlx::touch_cache(stage.path());

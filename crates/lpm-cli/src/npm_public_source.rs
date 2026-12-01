@@ -262,16 +262,11 @@ fn public_npm_url(url: &str) -> Option<reqwest::Url> {
 }
 
 /// A tarball URL on a host that serves the public npm registry's tarballs:
-/// npm's own, over HTTPS or plain HTTP, or Yarn's mirror of it, with or
-/// without the DNS root's trailing dot.
+/// npm's own or Yarn's mirror of it, over HTTPS or plain HTTP on any port
+/// its front end answers on, with or without the DNS root's trailing dot.
 fn npm_registry_tarball_url(url: &str) -> Option<reqwest::Url> {
     let parsed = reqwest::Url::parse(url.trim()).ok()?;
-    let default_port = match parsed.scheme() {
-        "https" => 443,
-        "http" => 80,
-        _ => return None,
-    };
-    if parsed.port_or_known_default() != Some(default_port) {
+    if !matches!(parsed.scheme(), "https" | "http") {
         return None;
     }
     let host = parsed.host_str()?.to_ascii_lowercase();
@@ -438,6 +433,8 @@ mod tests {
             "https://registry.npmjs.org./evil/-/evil-1.0.0.tgz",
             "https://REGISTRY.NPMJS.ORG/evil/-/evil-1.0.0.tgz",
             "http://registry.npmjs.org/evil/-/evil-1.0.0.tgz",
+            "https://registry.npmjs.org:8443/evil/-/evil-1.0.0.tgz",
+            "http://registry.npmjs.org:443/evil/-/evil-1.0.0.tgz",
         ] {
             assert_eq!(public_npm_tarball(url), release("evil", "1.0.0"), "{url}");
         }
@@ -474,8 +471,6 @@ mod tests {
     fn a_tarball_url_off_the_public_npm_registry_is_elsewhere() {
         for url in [
             "https://example.com/evil/-/evil-1.0.0.tgz",
-            "https://registry.npmjs.org:8443/evil/-/evil-1.0.0.tgz",
-            "http://registry.npmjs.org:443/evil/-/evil-1.0.0.tgz",
             "https://registry.npmjs.org.example.com/evil/-/evil-1.0.0.tgz",
             "https://registry.npmjs.org../evil/-/evil-1.0.0.tgz",
             "ftp://registry.npmjs.org/evil/-/evil-1.0.0.tgz",
