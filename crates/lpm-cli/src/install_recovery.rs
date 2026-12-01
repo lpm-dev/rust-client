@@ -880,7 +880,10 @@ mod tests {
     use super::*;
 
     /// Runs `body` in a recovery scope with source recovery on, in a fresh
-    /// project, and returns the project root and whether a cleanup ran.
+    /// project that has a delivered file, registering a cleanup after it.
+    /// Returns the project's directory and root, the scope's result, and
+    /// what the cleanup saw: `None` when it didn't run, else whether the
+    /// delivered file was still there.
     async fn scope_with_source_cleanup(
         body: impl FnOnce(&Path) -> Result<(), LpmError>,
     ) -> (
@@ -919,6 +922,22 @@ mod tests {
         let cleanup = after_failed_source_restore(Box::new(|| {}));
 
         assert!(cleanup.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_source_cleanup_is_handed_back_in_a_scope_without_source_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".lpm")).unwrap();
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+
+        let handed_back = scope(&root, root_dir, async {
+            Ok::<_, LpmError>(after_failed_source_restore(Box::new(|| {})).is_some())
+        })
+        .await
+        .unwrap();
+
+        assert!(handed_back);
     }
 
     #[tokio::test]
