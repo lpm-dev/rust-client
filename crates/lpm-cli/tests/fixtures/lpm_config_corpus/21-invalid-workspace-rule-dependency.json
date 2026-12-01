@@ -1,0 +1,5 @@
+{
+  "files": [
+    { "src": "a.ts", "devDependencies": ["local-tool@workspace:*"] }
+  ]
+}

@@ -55,16 +55,26 @@
     },
     "dependencies": {
       "type": "object",
-      "description": "Conditional dependency injection map. Outer keys match `configSchema` field names; inner keys match the answer for that field: each selected option of a multi-select (every option when the field is unanswered), `true` or `false` for a boolean (`false` when unanswered), or the exact answer of a single select or string; values are arrays of dependency entries that get added to the consumer's `package.json`. Each entry is either a bare name (`\"react\"`) or a name@range spec (`\"react@^18\"`, `\"lodash@4.17.21\"`, `\"react@latest\"`, `\"lodash@*\"`). Save-spec policy mirrors `lpm install <pkg>`: bare names and dist-tags (`@latest`, `@beta`, etc.) resolve against the registry — bare and stable-resolved dist-tags write `^resolvedLatest` (or whatever `~/.lpm/config.toml > save-prefix|save-exact` says), prerelease-resolved dist-tags pin exact for safety; explicit ranges (`^18`, `~1.2`), exact versions (`1.2.3`), and explicit wildcards (`*`) are preserved verbatim. Names from any registry are accepted — npm-published, `.npmrc`-declared private registries, and `@lpm.dev/*` packages all flow through the same path; resolution dispatches per-package via the route table the same way the resolver walker does. The package manager `lpm add` was invoked with (`--pm` selects between `lpm`, `npm`, `pnpm`, `yarn`, `bun`, or `auto` for project-state detection; default `lpm`) runs the install. Auth or access errors for bare and dist-tag entries surface at resolve time, before `package.json` is mutated; explicit-version entries (ranges, exacts, wildcards) skip pre-resolution and can fail later during the install step instead. Declaring this field opts out of the legacy `package.json#dependencies` + `peerDependencies` fallback even when no conditional branch matches the consumer's config.",
+      "description": "Conditional dependency injection map. Outer keys match `configSchema` field names; inner keys match the answer for that field: each selected option of a multi-select (every option when the field is unanswered), `true` or `false` for a boolean (`false` when unanswered), or the exact answer of a single select or string; values are arrays of dependency entries that get added to the consumer's `package.json` `dependencies`. Each entry is either a bare name (`\"react\"`) or a name@range spec (`\"react@^18\"`, `\"lodash@4.17.21\"`, `\"react@latest\"`, `\"lodash@*\"`). Save-spec policy mirrors `lpm install <pkg>`: bare names and dist-tags (`@latest`, `@beta`, etc.) resolve against the registry — bare and stable-resolved dist-tags write `^resolvedLatest` (or whatever `~/.lpm/config.toml > save-prefix|save-exact` says), prerelease-resolved dist-tags pin exact for safety; explicit ranges (`^18`, `~1.2`), exact versions (`1.2.3`), and explicit wildcards (`*`) are preserved verbatim. Names from any registry are accepted — npm-published, `.npmrc`-declared private registries, and `@lpm.dev/*` packages all flow through the same path; resolution dispatches per-package via the route table the same way the resolver walker does. The package manager `lpm add` was invoked with (`--pm` selects between `lpm`, `npm`, `pnpm`, `yarn`, `bun`, or `auto` for project-state detection; default `lpm`) runs the install. Auth or access errors for bare and dist-tag entries surface at resolve time, before `package.json` is mutated; explicit-version entries (ranges, exacts, wildcards) skip pre-resolution and can fail later during the install step instead. Declaring this field, `devDependencies`, or a file rule's `dependencies` or `devDependencies`, even empty, opts out of the legacy `package.json#dependencies` + `peerDependencies` fallback, also when nothing matches the answers. An entry the consumer's package.json already has, in any section, is kept as it is.",
       "additionalProperties": {
         "type": "object",
         "additionalProperties": {
           "type": "array",
           "items": {
-            "type": "string",
-            "not": {
-              "pattern": "@workspace:"
-            }
+            "$ref": "#/$defs/dependencySpec"
+          }
+        }
+      }
+    },
+    "devDependencies": {
+      "type": "object",
+      "description": "Like `dependencies`, for packages the delivered files need only to develop, such as a test runner for delivered tests: `lpm add` adds new entries to the consumer's `devDependencies`. A package both maps or rules name is added to `dependencies`.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/dependencySpec"
           }
         }
       }
@@ -174,7 +184,7 @@
       "properties": {
         "src": {
           "type": "string",
-          "description": "Source path or glob (relative to the tarball root). Trailing `/**` and `/*` are supported."
+          "description": "Source path, relative to the tarball root: a file, `folder/**` for every file under a folder, or a `*` pattern for the names directly in one folder, such as `folder/*` or `folder/*.test.ts`."
         },
         "dest": {
           "type": "string",
@@ -192,9 +202,34 @@
         },
         "condition": {
           "type": "object",
-          "description": "Required when `include` is `when`, and used only then. Map of field name → expected value; every entry must match. Native booleans and numbers are accepted alongside strings. A multi-select matches when the expected value is among its selected options. An unanswered field matches as `configSchema` describes. A key `configSchema` doesn't declare can never be answered, so it doesn't narrow the condition.",
+          "description": "Required when `include` is `when`, and used only then. Map of field name → expected value, or a list of values any of which matches; every entry must match. Native booleans and numbers are accepted alongside strings. A multi-select matches when the expected value is among its selected options. An unanswered field matches as `configSchema` describes. A key `configSchema` doesn't declare can never be answered, so it doesn't narrow the condition.",
           "additionalProperties": {
-            "$ref": "#/$defs/configValue"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/configValue"
+              },
+              {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/$defs/configValue"
+                }
+              }
+            ]
+          }
+        },
+        "dependencies": {
+          "type": "array",
+          "description": "Packages this rule's files need at runtime. `lpm add` adds them to the consumer's `dependencies` when the rule copies at least one file, so a package arrives exactly with the files that import it.",
+          "items": {
+            "$ref": "#/$defs/dependencySpec"
+          }
+        },
+        "devDependencies": {
+          "type": "array",
+          "description": "Packages this rule's files need only to develop, such as `vitest` for delivered tests. `lpm add` adds them to the consumer's `devDependencies` when the rule copies at least one file.",
+          "items": {
+            "$ref": "#/$defs/dependencySpec"
           }
         }
       },
@@ -217,6 +252,13 @@
           }
         }
       ]
+    },
+    "dependencySpec": {
+      "type": "string",
+      "description": "A registry dependency: a bare name (`react`) or name@range (`react@^18`, `lodash@4.17.21`, `react@latest`). Bare names and dist-tags resolve against the registry and save as `^resolved` (or as `~/.lpm/config.toml > save-prefix|save-exact` says); ranges, exact versions and `*` are saved verbatim. `workspace:` selectors are refused.",
+      "not": {
+        "pattern": "@workspace:"
+      }
     }
   }
 }

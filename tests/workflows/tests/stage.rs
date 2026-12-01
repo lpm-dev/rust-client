@@ -36,6 +36,60 @@ fn stage_publish_rejects_minimum_quality_score_outside_the_percentage_range() {
     );
 }
 
+#[test]
+fn stage_publish_refuses_a_source_config_lpm_add_would_trip_on() {
+    let project = TempProject::empty(
+        r#"{"name": "stage-source-config", "version": "1.0.0", "license": "MIT"}"#,
+    );
+    project.write_file("a.ts", "export {};\n");
+    project.write_file(
+        "lpm.config.json",
+        r#"{"files": [{"src": "missing.ts"}], "importAlias": "@/"}"#,
+    );
+
+    let output = lpm(&project)
+        .args(["stage", "publish", "--dry-run"])
+        .output()
+        .expect("run stage publish with an unusable source config");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("files[0].src 'missing.ts' names no file in the package"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn stage_publish_json_reports_source_config_warnings() {
+    let project = TempProject::empty(
+        r#"{"name": "stage-source-warnings", "version": "1.0.0", "license": "MIT"}"#,
+    );
+    project.write_file("a.ts", "export {};\n");
+    project.write_file(
+        "lpm.config.json",
+        r#"{"configSchema": {"tests": {"type": "boolean"}}, "files": [{"src": "a.ts", "include": "when", "condition": {"tests": false}}]}"#,
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "stage", "publish", "--dry-run"])
+        .output()
+        .expect("run stage publish --dry-run --json with a source config warning");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["warnings"],
+        serde_json::json!([
+            "'tests' has no default, and older lpm versions read an unanswered 'tests' differently; a default makes every version deliver the same files"
+        ])
+    );
+}
+
 const STAGE_ID: &str = "123e4567-e89b-12d3-a456-426614174000";
 const NPM_TOKEN: &str = "stage-token";
 const NPM_ID_TOKEN: &str = "stage-oidc-id-token";

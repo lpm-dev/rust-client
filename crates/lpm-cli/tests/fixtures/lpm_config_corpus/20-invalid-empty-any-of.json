@@ -1,0 +1,8 @@
+{
+  "configSchema": {
+    "dates": { "type": "select", "options": ["intl"] }
+  },
+  "files": [
+    { "src": "a.ts", "include": "when", "condition": { "dates": [] } }
+  ]
+}

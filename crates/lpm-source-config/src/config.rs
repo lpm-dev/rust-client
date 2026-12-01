@@ -30,7 +30,14 @@ pub struct SourceConfig {
     pub files: Option<Vec<FileRule>>,
     #[serde(default)]
     pub dependencies: Option<DependencyMap>,
+    #[serde(rename = "devDependencies", default)]
+    pub dev_dependencies: Option<DependencyMap>,
 }
+
+/// The first LPM CLI release that reads file rules' dependencies, the
+/// `devDependencies` map, listed condition values and templates. Earlier
+/// ones refuse a config that uses them.
+pub const NEW_RULES_MINIMUM_CLI: &str = "0.90.0";
 
 /// Field name → answer → dependency specifications.
 pub type DependencyMap = IndexMap<String, IndexMap<String, Vec<String>>>;
@@ -161,7 +168,33 @@ pub struct FileRule {
     #[serde(default)]
     pub include: Include,
     #[serde(default)]
-    pub condition: Option<IndexMap<String, ConfigValue>>,
+    pub condition: Option<IndexMap<String, ConditionValue>>,
+    /// Packages the rule's files need at runtime, added when the rule
+    /// delivers at least one file.
+    #[serde(default)]
+    pub dependencies: Option<Vec<String>>,
+    /// Packages the rule's files need only to develop, such as a test
+    /// runner for delivered tests.
+    #[serde(rename = "devDependencies", default)]
+    pub dev_dependencies: Option<Vec<String>>,
+}
+
+/// What a condition expects of one field: a value, or a list of values any
+/// of which matches.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum ConditionValue {
+    One(ConfigValue),
+    AnyOf(Vec<ConfigValue>),
+}
+
+impl ConditionValue {
+    pub fn values(&self) -> &[ConfigValue] {
+        match self {
+            Self::One(value) => std::slice::from_ref(value),
+            Self::AnyOf(values) => values,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -181,6 +214,34 @@ impl SourceConfig {
                 "lpm.config.json passed its schema but not the configuration model: {error}"
             ))
         })
+    }
+
+    /// Whether lpm.config.json declares the package's dependencies anywhere,
+    /// even as an empty list: `lpm add` then takes none from the package's
+    /// own package.json.
+    pub fn declares_dependencies(&self) -> bool {
+        self.dependencies.is_some()
+            || self.dev_dependencies.is_some()
+            || self
+                .files
+                .iter()
+                .flatten()
+                .any(|rule| rule.dependencies.is_some() || rule.dev_dependencies.is_some())
+    }
+
+    /// Whether the config uses a rule LPM CLI before
+    /// [`NEW_RULES_MINIMUM_CLI`] refuses.
+    pub fn uses_new_rules(&self) -> bool {
+        self.dev_dependencies.is_some()
+            || self.files.iter().flatten().any(|rule| {
+                rule.dependencies.is_some()
+                    || rule.dev_dependencies.is_some()
+                    || rule
+                        .condition
+                        .iter()
+                        .flatten()
+                        .any(|(_, expected)| matches!(expected, ConditionValue::AnyOf(_)))
+            })
     }
 
     pub fn field(&self, key: &str) -> Option<&Field> {

@@ -646,7 +646,7 @@ fn publish_check_json_lists_the_tarball_files() {
         },
     ];
 
-    let json = publish_check_json(None, &[], &std::collections::HashMap::new(), &files);
+    let json = publish_check_json(None, &[], &std::collections::HashMap::new(), &files, &[]);
 
     assert_eq!(json["files"], 2);
     assert_eq!(
@@ -664,7 +664,7 @@ fn custom_publish_check_json_exposes_only_registry_origin() {
     let target_names =
         std::collections::HashMap::from([(target.key(), "custom-package".to_string())]);
 
-    let json = publish_check_json(None, &[target], &target_names, &[]);
+    let json = publish_check_json(None, &[target], &target_names, &[], &[]);
 
     assert_eq!(
         json["targets"][0]["registry"],

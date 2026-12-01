@@ -1,0 +1,34 @@
+{
+  "$schema": "https://cli.lpm.dev/schemas/lpm.config.json",
+  "configSchema": {
+    "dates": {
+      "type": "select",
+      "options": ["intl", "date-fns", "dayjs"]
+    },
+    "tests": {
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "files": [
+    {
+      "src": "variants/format-date.date-fns.ts",
+      "dest": "format-date.ts",
+      "include": "when",
+      "condition": { "dates": "date-fns" },
+      "dependencies": ["date-fns@^4"]
+    },
+    {
+      "src": "tests/format-date.test.ts",
+      "dest": "__tests__/",
+      "include": "when",
+      "condition": { "tests": true, "dates": ["intl", "date-fns", "dayjs"] },
+      "devDependencies": ["vitest@^5"]
+    }
+  ],
+  "devDependencies": {
+    "tests": {
+      "true": ["@testing-library/react@^16"]
+    }
+  }
+}

@@ -1,5 +1,5 @@
 use crate::config::{
-    ConfigValue, DependencyMap, Field, FieldKind, FileRule, Include, SourceConfig,
+    ConditionValue, DependencyMap, Field, FieldKind, FileRule, Include, SourceConfig,
 };
 use indexmap::IndexMap;
 use lpm_common::LpmError;
@@ -36,7 +36,7 @@ pub fn check_answers(config: &SourceConfig, answers: &mut Answers) -> Result<(),
     Ok(())
 }
 
-fn canonical_answer(key: &str, field: &Field, value: &str) -> Result<String, LpmError> {
+pub(crate) fn canonical_answer(key: &str, field: &Field, value: &str) -> Result<String, LpmError> {
     if value.is_empty() {
         if field.kind == FieldKind::Boolean {
             return Ok("false".to_string());
@@ -149,6 +149,30 @@ pub fn resolve_unattended(
     Ok(())
 }
 
+/// Whether a package needs a dependency to run or only to develop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyKind {
+    Runtime,
+    Development,
+}
+
+impl DependencyKind {
+    /// The package.json section `lpm add` writes a new entry to.
+    pub fn section(self) -> &'static str {
+        match self {
+            Self::Runtime => "dependencies",
+            Self::Development => "devDependencies",
+        }
+    }
+}
+
+/// A dependency lpm.config.json declares, as its specification reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclaredDependency<'a> {
+    pub spec: &'a str,
+    pub kind: DependencyKind,
+}
+
 /// What a set of answers selects. A question nobody answered still has a
 /// meaning: a multi-select takes every option, a boolean is `false`, and a
 /// single select or a string matches nothing.
@@ -174,12 +198,16 @@ impl<'a> Selection<'a> {
         }
     }
 
-    /// Whether every key of a condition matches. A key the package doesn't
-    /// declare can never be answered, so it doesn't narrow the condition.
-    pub fn matches(&self, condition: &IndexMap<String, ConfigValue>) -> bool {
-        condition
-            .iter()
-            .all(|(key, expected)| self.answer_is(key, &expected.as_answer()))
+    /// Whether every key of a condition matches one of the values it
+    /// lists. A key the package doesn't declare can never be answered, so
+    /// it doesn't narrow the condition.
+    pub fn matches(&self, condition: &IndexMap<String, ConditionValue>) -> bool {
+        condition.iter().all(|(key, expected)| {
+            expected
+                .values()
+                .iter()
+                .any(|value| self.answer_is(key, &value.as_answer()))
+        })
     }
 
     fn answer_is(&self, key: &str, expected: &str) -> bool {
@@ -230,6 +258,48 @@ impl<'a> Selection<'a> {
         }
     }
 
+    /// The dependencies a delivery needs, in the order lpm.config.json
+    /// declares them: those its `dependencies` and `devDependencies` maps
+    /// select, then those of each rule that `delivers` says copies files.
+    pub fn dependencies(&self, delivers: impl Fn(usize) -> bool) -> Vec<DeclaredDependency<'a>> {
+        let config = self.config;
+        let mut declared = Vec::new();
+        for (map, kind) in [
+            (config.dependencies.as_ref(), DependencyKind::Runtime),
+            (
+                config.dev_dependencies.as_ref(),
+                DependencyKind::Development,
+            ),
+        ] {
+            if let Some(map) = map {
+                declared.extend(
+                    self.map_dependencies(map)
+                        .map(|spec| DeclaredDependency { spec, kind }),
+                );
+            }
+        }
+        for (index, rule) in config.files.iter().flatten().enumerate() {
+            if !delivers(index) {
+                continue;
+            }
+            for (specs, kind) in [
+                (rule.dependencies.as_deref(), DependencyKind::Runtime),
+                (
+                    rule.dev_dependencies.as_deref(),
+                    DependencyKind::Development,
+                ),
+            ] {
+                declared.extend(
+                    specs
+                        .into_iter()
+                        .flatten()
+                        .map(|spec| DeclaredDependency { spec, kind }),
+                );
+            }
+        }
+        declared
+    }
+
     /// The specifications a `dependencies` map selects, in the order the
     /// map lists fields and a field lists its values. A key no question
     /// declares and no answer gives selects every branch, as a condition on
@@ -278,7 +348,7 @@ mod tests {
         }))
     }
 
-    fn condition(document: serde_json::Value) -> IndexMap<String, ConfigValue> {
+    fn condition(document: serde_json::Value) -> IndexMap<String, ConditionValue> {
         serde_json::from_value(document).unwrap()
     }
 
@@ -572,6 +642,80 @@ mod tests {
             json!({"src": "a", "include": "when", "condition": {"tests": false}})
         )));
         assert!(selection.includes(&rule(json!({"src": "a", "condition": {"tests": false}}))));
+    }
+
+    #[test]
+    fn a_listed_condition_value_matches_any_of_its_values() {
+        let config = sample();
+        let given = answers(&[("dates", "dayjs"), ("parts", "slug")]);
+        let selection = Selection::new(&config, &given);
+
+        assert!(selection.matches(&condition(json!({"dates": ["intl", "dayjs"]}))));
+        assert!(selection.matches(&condition(
+            json!({"parts": ["cn", "slug"], "dates": "dayjs"})
+        )));
+        assert!(!selection.matches(&condition(json!({"dates": ["intl"]}))));
+        assert!(!selection.matches(&condition(json!({"dates": []}))));
+    }
+
+    #[test]
+    fn declared_dependencies_come_from_both_maps_then_from_each_delivering_rule() {
+        let config = config(json!({
+            "configSchema": {"tests": {"type": "boolean"}},
+            "files": [
+                {"src": "a.ts", "dependencies": ["a-runtime@1"], "devDependencies": ["a-dev@1"]},
+                {"src": "b.ts", "dependencies": ["b-runtime@1"]},
+                {"src": "c.ts", "devDependencies": ["c-dev@1"]}
+            ],
+            "dependencies": {"tests": {"false": ["map-runtime@1"]}},
+            "devDependencies": {"tests": {"false": ["map-dev@1"]}}
+        }));
+        let none = Answers::new();
+
+        let declared = Selection::new(&config, &none).dependencies(|rule| rule != 1);
+
+        let runtime = DependencyKind::Runtime;
+        let development = DependencyKind::Development;
+        assert_eq!(
+            declared,
+            [
+                DeclaredDependency {
+                    spec: "map-runtime@1",
+                    kind: runtime
+                },
+                DeclaredDependency {
+                    spec: "map-dev@1",
+                    kind: development
+                },
+                DeclaredDependency {
+                    spec: "a-runtime@1",
+                    kind: runtime
+                },
+                DeclaredDependency {
+                    spec: "a-dev@1",
+                    kind: development
+                },
+                DeclaredDependency {
+                    spec: "c-dev@1",
+                    kind: development
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn any_declared_list_even_empty_stops_the_package_json_fallback() {
+        for document in [
+            json!({"files": [{"src": "a.ts", "devDependencies": []}]}),
+            json!({"devDependencies": {}}),
+            json!({"dependencies": {}}),
+        ] {
+            assert!(
+                config(document.clone()).declares_dependencies(),
+                "{document}"
+            );
+        }
+        assert!(!config(json!({"files": [{"src": "a.ts"}]})).declares_dependencies());
     }
 
     #[test]

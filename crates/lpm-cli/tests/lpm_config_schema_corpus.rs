@@ -142,6 +142,7 @@ fn corpus_covers_the_documented_field_surface() {
         "defaultConfig",
         "files",
         "dependencies",
+        "devDependencies",
         "importAlias",
     ];
     let corpus = load_corpus();

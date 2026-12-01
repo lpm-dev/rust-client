@@ -47,60 +47,45 @@ pub(super) fn read_lpm_config(
     lpm_source_config::SourceConfig::from_validated(document).map(Some)
 }
 
-/// The files the rules `selection` includes deliver, as source and
-/// destination paths relative to the package and the install directory.
+/// What a package's file rules deliver for a set of answers.
+#[derive(Debug)]
+pub(super) struct ConfiguredFiles {
+    /// Source and destination paths, relative to the package and the
+    /// install directory.
+    pub files: Vec<(String, String)>,
+    /// Whether each rule delivers at least one file, by its index.
+    pub delivering_rules: Vec<bool>,
+}
+
+/// The files the rules `selection` includes deliver.
 pub(super) fn filter_config_files(
     extract_dir: &Path,
     files_rules: &[lpm_source_config::FileRule],
     selection: &lpm_source_config::Selection<'_>,
-) -> Result<Vec<(String, String)>, LpmError> {
-    let mut result = Vec::new();
+) -> Result<ConfiguredFiles, LpmError> {
+    let mut files = Vec::new();
+    let mut delivering_rules = vec![false; files_rules.len()];
     let mut dir_cache = ScopedSourceIndex::new(extract_dir);
 
-    for rule in files_rules {
+    for (index, rule) in files_rules.iter().enumerate() {
         if !selection.includes(rule) {
             continue;
         }
-        let src_pattern = rule.src.as_str();
-        let dest = rule.dest.as_deref();
-
-        // Expand src pattern to actual file paths
-        validate_source_selector(src_pattern)?;
-        let src_pattern = normalize_logical_path(src_pattern);
+        validate_source_selector(&rule.src)?;
+        let src_pattern = normalize_logical_path(&rule.src);
         let expanded = dir_cache.expand_pattern(&src_pattern)?;
-
-        // Compute the base directory of the src pattern (strip trailing /** or /*)
-        let pattern_base = src_pattern
-            .split('/')
-            .take_while(|part| !part.contains('*'))
-            .collect::<Vec<_>>()
-            .join("/");
-        let directory_selector = src_pattern.contains('*');
-        for (path, src_rel) in expanded {
-            let dest_rel = if let Some(d) = dest {
-                if directory_selector {
-                    let rel_from_base = src_rel
-                        .strip_prefix(&pattern_base)
-                        .and_then(|value| value.strip_prefix('/'))
-                        .unwrap_or(&src_rel);
-                    format!("{}/{}", d.trim_end_matches('/'), rel_from_base)
-                } else if d.ends_with('/') {
-                    format!(
-                        "{}{}",
-                        d,
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    )
-                } else {
-                    d.to_string()
-                }
-            } else {
-                src_rel.clone()
-            };
-            result.push((src_rel, dest_rel));
+        delivering_rules[index] = !expanded.is_empty();
+        for (_, src_rel) in expanded {
+            let dest_rel =
+                lpm_source_config::destination(&src_pattern, rule.dest.as_deref(), &src_rel);
+            files.push((src_rel, dest_rel));
         }
     }
 
-    Ok(result)
+    Ok(ConfiguredFiles {
+        files,
+        delivering_rules,
+    })
 }
 
 struct ScopedSourceIndex<'a> {
@@ -804,6 +789,7 @@ mod tests {
                 &lpm_source_config::Selection::new(&config, &answers),
             )
             .unwrap()
+            .files
         }
 
         fn tests_rule() -> serde_json::Value {
@@ -879,8 +865,9 @@ mod tests {
                 &lpm_source_config::Selection::new(&config, &answers),
             )
             .unwrap();
+            assert_eq!(out.delivering_rules, [true, true, true]);
             assert_eq!(
-                out,
+                out.files,
                 vec![
                     ("src/index.ts".to_string(), "index.ts".to_string()),
                     ("src/ui/a.tsx".to_string(), "ui/a.tsx".to_string()),

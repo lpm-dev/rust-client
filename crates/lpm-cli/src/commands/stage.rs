@@ -62,6 +62,15 @@ async fn publish_current_project_locked(
     if let Some(lifecycle) = &publish_lifecycle {
         lifecycle.run_after_pack(project_dir, options.json_output)?;
     }
+    let warnings = match &prepared.lpm_config {
+        Some(document) => publish::check_source_config(document, &prepared.tarball_files, false)?,
+        None => Vec::new(),
+    };
+    if !options.json_output {
+        for warning in &warnings {
+            crate::install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(warning));
+        }
+    }
     let npm_config = prepared
         .publish_config
         .as_ref()
@@ -172,7 +181,7 @@ async fn publish_current_project_locked(
     })?;
 
     if options.dry_run {
-        let json = serde_json::json!({
+        let mut json = serde_json::json!({
             "success": true,
             "dry_run": true,
             "target": "npm",
@@ -185,6 +194,9 @@ async fn publish_current_project_locked(
             "tarball_size": rewritten_tarball.as_ref().map_or(prepared.tarball_size, |tarball| tarball.len()),
             "quality": publish::quality_json(&quality),
         });
+        if !warnings.is_empty() {
+            json["warnings"] = serde_json::json!(warnings);
+        }
         if options.json_output {
             println!("{}", serde_json::to_string_pretty(&json).unwrap());
         } else {
@@ -278,7 +290,7 @@ async fn publish_current_project_locked(
     }
 
     if options.json_output {
-        print_json(serde_json::json!({
+        let mut json = serde_json::json!({
             "success": true,
             "target": "npm",
             "registry": registry.url(),
@@ -286,7 +298,11 @@ async fn publish_current_project_locked(
             "stageId": result.stage_id,
             "duration_ms": result.duration.as_millis() as u64,
             "data": result.data,
-        }));
+        });
+        if !warnings.is_empty() {
+            json["warnings"] = serde_json::json!(warnings);
+        }
+        print_json(json);
     } else {
         let elapsed = install_ui::green(&install_ui::format_duration(started_at.elapsed()));
         install_ui::done_line(crate::install_ui::terminal_line!(

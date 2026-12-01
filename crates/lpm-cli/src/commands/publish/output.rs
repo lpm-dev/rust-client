@@ -92,6 +92,7 @@ pub(super) fn publish_check_json(
     targets: &[PublishTarget],
     target_names: &HashMap<String, String>,
     files: &[TarballFile],
+    warnings: &[String],
 ) -> serde_json::Value {
     let mut json = serde_json::json!({
         "quality": quality_report.map(quality_json),
@@ -119,6 +120,9 @@ pub(super) fn publish_check_json(
                 .collect(),
         ),
     );
+    if !warnings.is_empty() {
+        obj.insert("warnings".to_string(), serde_json::json!(warnings));
+    }
 
     json
 }

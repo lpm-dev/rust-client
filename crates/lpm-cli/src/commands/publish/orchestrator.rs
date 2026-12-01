@@ -202,6 +202,9 @@ pub(crate) struct PreparedPublish {
     /// What the skill checks found that doesn't stop the publish, reported
     /// with the LPM.dev result.
     skill_notices: Vec<String>,
+    /// What the lpm.config.json checks found that doesn't stop the publish,
+    /// reported with every target's result.
+    source_config_warnings: Vec<String>,
     pkg_json: serde_json::Value,
     name: String,
     version: String,
@@ -1247,6 +1250,17 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         &validated_skills,
         !allow_secrets,
     )?;
+    let source_config_warnings = match &lpm_config {
+        Some(document) => {
+            super::source_config::check_source_config(document, &tarball_files, targets_lpm)?
+        }
+        None => Vec::new(),
+    };
+    if !json_output {
+        for warning in &source_config_warnings {
+            install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(warning));
+        }
+    }
     let publish_config_ref = publish_config.as_ref();
 
     let npm_config = publish_config_ref.and_then(|p| p.npm.as_ref());
@@ -1435,6 +1449,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         has_skills,
         local_skills_digest,
         skill_notices,
+        source_config_warnings,
         pkg_json,
         name,
         version,
@@ -1512,6 +1527,7 @@ async fn execute_prepared_inner(
         has_skills,
         local_skills_digest,
         skill_notices,
+        source_config_warnings,
         pkg_json,
         name,
         version,
@@ -1658,11 +1674,17 @@ async fn execute_prepared_inner(
     // Check-only and dry-run modes stop before publishing.
     if check_only {
         if emit_summary && json_output {
+            let warnings: Vec<String> = source_config_warnings
+                .iter()
+                .chain(&skill_notices)
+                .cloned()
+                .collect();
             let json = publish_check_json(
                 quality_report.as_ref(),
                 &targets,
                 &target_names,
                 &tarball_files,
+                &warnings,
             );
             println!("{}", serde_json::to_string_pretty(&json).unwrap());
         } else if emit_summary {
@@ -1775,7 +1797,7 @@ async fn execute_prepared_inner(
             lifecycle.run_after_publish(&publish_lifecycle_dir, json_output)?;
         }
         if emit_summary && json_output {
-            let json = serde_json::json!({
+            let mut json = serde_json::json!({
                 "success": true,
                 "dry_run": true,
                 "name": name,
@@ -1790,6 +1812,9 @@ async fn execute_prepared_inner(
                     serde_json::json!({"registry": t.output_key(), "name": name})
                 }).collect::<Vec<_>>(),
             });
+            if !source_config_warnings.is_empty() {
+                json["warnings"] = serde_json::json!(source_config_warnings);
+            }
             println!("{}", serde_json::to_string_pretty(&json).unwrap());
         } else if emit_summary {
             let eco = detected_ecosystem.clone();
@@ -2010,8 +2035,9 @@ async fn execute_prepared_inner(
                             }
                         }
                         results.push(PublishResult {
-                            warnings: skill_notices
+                            warnings: source_config_warnings
                                 .iter()
+                                .chain(&skill_notices)
                                 .cloned()
                                 .chain(registry_warnings(&resp, &skill_notices).map(str::to_string))
                                 .collect(),
@@ -2247,7 +2273,7 @@ async fn execute_prepared_inner(
                     }
 
                     Ok(PublishResult {
-                        warnings: Vec::new(),
+                        warnings: source_config_warnings.clone(),
                         target: target.output_key(),
                         success: npm_result.refusal.is_none(),
                         error: npm_result.refusal.as_ref().map(|refusal| {

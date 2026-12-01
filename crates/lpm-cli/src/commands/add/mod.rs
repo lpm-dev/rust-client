@@ -21,8 +21,8 @@ use crate::prompt::prompt_err;
 use crate::{install_ui, output};
 use conflict::{ConflictAction, handle_file_conflict};
 use dependencies::{
-    DependencyOutcome, collect_source_pkg_deps, handle_dependencies, pm_lockfile_paths,
-    preflight_no_manifest_with_deps, refresh_dependency_install,
+    DependencyOutcome, DependencyOwnership, collect_source_pkg_deps, handle_dependencies,
+    pm_lockfile_paths, preflight_no_manifest_with_deps, refresh_dependency_install,
 };
 use display::{dependencies_word, files_word, print_add_file, print_add_project_structure};
 use lpm_common::LpmError;
@@ -1119,9 +1119,12 @@ async fn run_locked(
     let rules = lpm_config
         .as_ref()
         .and_then(|config| config.files.as_deref());
-    let files = match (rules, &selection) {
-        (Some(rules), Some(selection)) => filter_config_files(temp_dir.path(), rules, selection)?,
-        _ => collect_source_with_fallback(temp_dir.path())?,
+    let (files, delivering_rules) = match (rules, &selection) {
+        (Some(rules), Some(selection)) => {
+            let configured = filter_config_files(temp_dir.path(), rules, selection)?;
+            (configured.files, configured.delivering_rules)
+        }
+        _ => (collect_source_with_fallback(temp_dir.path())?, Vec::new()),
     };
 
     if files.is_empty() {
@@ -1139,7 +1142,7 @@ async fn run_locked(
     )?;
     let planned_dependency_entries = match (&lpm_config, &selection) {
         (Some(config), Some(selection)) => {
-            collect_source_pkg_deps(config, selection, temp_dir.path())?
+            collect_source_pkg_deps(config, selection, &delivering_rules, temp_dir.path())?
         }
         _ => Vec::new(),
     };
@@ -1665,7 +1668,7 @@ async fn run_locked(
 
     let desired_dependency_names: HashSet<&str> = planned_dependency_entries
         .iter()
-        .map(|(name, _)| name.as_str())
+        .map(|dependency| dependency.name.as_str())
         .collect();
     let exclusively_owned_dependencies =
         exclusively_owned_dependencies(&added_sources_state, previous_package_record.as_ref());
@@ -1699,7 +1702,23 @@ async fn run_locked(
             &route_table,
             project_dir,
             &planned_dependency_entries,
-            &exclusively_owned_dependencies,
+            &DependencyOwnership {
+                owned: &exclusively_owned_dependencies,
+                held_by_others: added_sources_state
+                    .packages
+                    .values()
+                    .flat_map(|record| record.dependencies.keys().cloned())
+                    .collect(),
+                placed_dev_by_others: added_sources_state
+                    .packages
+                    .values()
+                    .flat_map(|record| &record.dependencies)
+                    .filter(|(_, dependency)| {
+                        dependency.inserted && dependency.section == "devDependencies"
+                    })
+                    .map(|(name, dependency)| (name.clone(), dependency.spec.clone()))
+                    .collect(),
+            },
             ecosystem,
             yes,
             json_output,
@@ -1717,6 +1736,7 @@ async fn run_locked(
             requirements: Vec::new(),
             inserted: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
+            moved: Vec::new(),
         }
     } else {
         let count = planned_dependency_entries.len();
@@ -1729,8 +1749,20 @@ async fn run_locked(
             requirements: Vec::new(),
             inserted: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
+            moved: Vec::new(),
         }
     };
+    // Every other record that lists an entry this add rewrote follows it,
+    // so the record still matches package.json when its package is added
+    // again or removed.
+    for moved in &dependency_outcome.moved {
+        for record in added_sources_state.packages.values_mut() {
+            if let Some(dependency) = record.dependencies.get_mut(&moved.name) {
+                dependency.spec.clone_from(&moved.spec);
+                moved.section.clone_into(&mut dependency.section);
+            }
+        }
+    }
     let installed_with_lpm = effective_pm == PackageManager::Lpm
         && (removed_stale_dependencies || !dependency_outcome.requirements.is_empty());
     let mut completion = dependency_outcome.completion;
