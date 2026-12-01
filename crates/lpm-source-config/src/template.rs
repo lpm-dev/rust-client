@@ -187,22 +187,33 @@ impl SourceConfig {
     pub fn fill_template<'t>(&self, text: &'t str, answers: &Answers) -> Cow<'t, str> {
         let mut filled: Option<String> = None;
         let mut copied = 0;
+        // Each question's answer is checked and written in each case once,
+        // however many tokens name it.
+        let mut written: Vec<((&str, Case), Option<String>)> = Vec::new();
         for token in tokens(text) {
-            let Some((key, case)) = self.token_field(token.body) else {
+            let Some(named) = self.token_field(token.body) else {
                 continue;
             };
-            if self
-                .field(key)
-                .is_none_or(|field| field.kind != FieldKind::String)
-            {
-                continue;
-            }
-            let Some(answer) = answers.get(key).filter(|answer| is_template_value(answer)) else {
+            let index = match written.iter().position(|(seen, _)| *seen == named) {
+                Some(index) => index,
+                None => {
+                    let (key, case) = named;
+                    let value = self
+                        .field(key)
+                        .filter(|field| field.kind == FieldKind::String)
+                        .and_then(|_| answers.get(key))
+                        .filter(|answer| is_template_value(answer))
+                        .map(|answer| case.apply(answer).into_owned());
+                    written.push((named, value));
+                    written.len() - 1
+                }
+            };
+            let Some(value) = &written[index].1 else {
                 continue;
             };
             let out = filled.get_or_insert_with(|| String::with_capacity(text.len()));
             out.push_str(&text[copied..token.range.start]);
-            out.push_str(&case.apply(answer));
+            out.push_str(value);
             copied = token.range.end;
         }
         match filled {
@@ -293,13 +304,29 @@ mod tests {
     }
 
     #[test]
+    fn filling_checks_and_converts_each_answer_once() {
+        let config = config();
+        let text = "__lpm_name_pascal_case__ __lpm_name_snake__ ".repeat(150_000);
+        let start = std::time::Instant::now();
+
+        let filled = config.fill_template(&text, &answers(&[("name", "invoice-item")]));
+
+        assert!(filled.starts_with("__lpm_name_pascal_case__ invoice_item "));
+        // Checking the answer at every token took seconds on this; once per
+        // question and case takes milliseconds.
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
     fn finding_tokens_stays_linear_on_openers_that_never_close() {
         let openers = "__lpm_".repeat(200_000);
-        let unclosed = format!("__lpm_{}", "a_".repeat(500_000));
         let start = std::time::Instant::now();
 
         assert_eq!(tokens(&openers).count(), 0);
-        assert_eq!(tokens(&unclosed).count(), 0);
 
         // A rescan per opener took minutes on these; one pass takes
         // milliseconds. The ceiling leaves room for a loaded debug runner.

@@ -56,10 +56,14 @@ pub fn template_files(config: &SourceConfig, paths: &BTreeSet<String>) -> BTreeS
         .collect()
 }
 
-/// The answer the checks give a template's question that has none, so its
-/// paths are compared filled. One word reads the same in every case but
-/// letter case, so two tokens that differ only by case meet on it.
-const SAMPLE_ANSWER: &str = "sample";
+/// The answer the checks give the `n`th template question when it has
+/// none, so its paths are compared filled. One word reads the same in every
+/// case but letter case, so two tokens of one question that differ only by
+/// case meet on it, while each question's own word keeps two questions'
+/// files apart.
+fn sample_answer(n: usize) -> String {
+    format!("sample{}", n + 1)
+}
 
 /// Checks `config` against `paths`, the package's files as `/`-separated
 /// paths from its root. `dependency_name` reads a dependency specification
@@ -349,7 +353,7 @@ impl<'a> Checker<'a> {
     /// separators normalized, and letter case ignored. The default answers
     /// are checked, then each answer one field can take while the others
     /// keep their defaults, then the default answers with every template
-    /// question answered [`SAMPLE_ANSWER`]; a template question left
+    /// question answered its own [`sample_answer`]; a template question left
     /// unanswered takes it too.
     fn destinations(&mut self) {
         let config = self.config;
@@ -371,11 +375,17 @@ impl<'a> Checker<'a> {
             })
             .collect();
         let defaults = default_answers(config);
+        let samples: Vec<(&str, String)> = self
+            .template_fields
+            .iter()
+            .enumerate()
+            .map(|(n, key)| (*key, sample_answer(n)))
+            .collect();
         let with_samples = |mut answers: Answers| {
-            for key in &self.template_fields {
+            for (key, sample) in &samples {
                 let answer = answers.entry((*key).to_string()).or_default();
                 if answer.is_empty() {
-                    SAMPLE_ANSWER.clone_into(answer);
+                    answer.clone_from(sample);
                 }
             }
             answers
@@ -384,10 +394,10 @@ impl<'a> Checker<'a> {
             .chain(variations(config, &defaults))
             .map(with_samples)
             .collect();
-        if !self.template_fields.is_empty() {
+        if !samples.is_empty() {
             let mut sampled = defaults;
-            for key in &self.template_fields {
-                sampled.insert((*key).to_string(), SAMPLE_ANSWER.to_string());
+            for (key, sample) in &samples {
+                sampled.insert((*key).to_string(), sample.clone());
             }
             answer_sets.push(sampled);
         }
@@ -1176,11 +1186,31 @@ mod tests {
         assert_eq!(
             errors(&found),
             [
-                "files[2] copies two files to 'pages/Sample.ts' with the answers index=index&name=invoice-item&page=sample, which lpm add refuses",
-                "files[3] and files[4] both copy to 'index.ts' with the answers index=index&name=invoice-item&page=sample, which lpm add refuses",
-                "files[0] and files[1] both copy to 'lib/sample.ts' with the answers index=sample&name=sample&page=sample, which lpm add refuses",
+                "files[2] copies two files to 'pages/Sample3.ts' with the answers index=index&name=invoice-item&page=sample3, which lpm add refuses",
+                "files[3] and files[4] both copy to 'index.ts' with the answers index=index&name=invoice-item&page=sample3, which lpm add refuses",
+                "files[0] and files[1] both copy to 'lib/sample2.ts' with the answers index=sample1&name=sample2&page=sample3, which lpm add refuses",
             ]
         );
+    }
+
+    #[test]
+    fn files_named_by_different_template_questions_stay_apart() {
+        let found = problems_with_text(
+            json!({
+                "configSchema": {
+                    "model": {"type": "string", "default": "user"},
+                    "service": {"type": "string"}
+                },
+                "files": [
+                    {"src": "src/__lpm_model__.ts", "template": true},
+                    {"src": "src/__lpm_service__.ts", "template": true}
+                ]
+            }),
+            &["src/__lpm_model__.ts", "src/__lpm_service__.ts"],
+            &[],
+        );
+
+        assert!(errors(&found).is_empty(), "{found:?}");
     }
 
     #[test]

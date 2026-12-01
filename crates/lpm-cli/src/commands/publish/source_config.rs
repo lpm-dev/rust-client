@@ -38,7 +38,8 @@ pub(crate) fn check_source_config(
     let read_template = |path: &str| match packed.get(path) {
         Some(PackedTemplate::Text(text)) => TemplateFile::Text(text),
         Some(PackedTemplate::TooLarge) => TemplateFile::TooLarge,
-        Some(PackedTemplate::Binary) | None => TemplateFile::Binary,
+        Some(PackedTemplate::Binary) => TemplateFile::Binary,
+        None => unreachable!("every template file was read from the tarball"),
     };
     for problem in lpm_source_config::check(
         &config,
@@ -116,6 +117,11 @@ fn read_packed_templates(
             })
         },
     )?;
+    if let Some(missing) = wanted.iter().find(|path| !found.contains_key(*path)) {
+        return Err(LpmError::Publish(format!(
+            "can't find {missing} in the publish tarball to check its template tokens"
+        )));
+    }
     Ok(found)
 }
 
@@ -253,6 +259,23 @@ mod tests {
             "{error}"
         );
         assert_eq!(error.matches("\n  - ").count(), 1, "{error}");
+    }
+
+    #[test]
+    fn a_template_file_missing_from_the_tarball_stops_the_publish() {
+        let error = check_source_config(
+            &template_document(),
+            &files(&["src/a.ts"]),
+            &tarball(&[("src/other.ts", b"export {};")]),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            error.contains("can't find src/a.ts in the publish tarball"),
+            "{error}"
+        );
     }
 
     #[test]
