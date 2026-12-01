@@ -220,6 +220,13 @@ class FollowVerdictTests(unittest.TestCase):
         self.assertEqual(self.verdict(0), 0)
         self.assertEqual(self.verdict(1), 1)
 
+    def test_a_frozen_follower_fails_without_waiting(self):
+        arguments = ci_plan.argparse.Namespace(mode='follow', branch='main', deadline_minutes=1, interval=0)
+        env = {'NEEDS': ci_plan.json.dumps(everything_else_skipped(passed())), 'GITHUB_EVENT_NAME': 'merge_group',
+               'MERGE_FREEZE': 'promoting 0.90.0'}
+        with patch.dict(os.environ, env), patch.object(ci_plan, 'run_follow', side_effect=AssertionError('no wait')):
+            self.assertEqual(quietly(ci_plan.run_verdict, arguments), 1)
+
     def test_other_modes_never_wait(self):
         arguments = ci_plan.argparse.Namespace(mode='pr', branch='', deadline_minutes=1, interval=0)
         env = {'NEEDS': ci_plan.json.dumps(everything_else_skipped(passed(*ci_plan.TIER))), 'GITHUB_EVENT_NAME': 'pull_request'}
@@ -299,6 +306,11 @@ class RetryTests(unittest.TestCase):
             ValueError('Expecting value: line 1 column 1 (char 0)'),
             http.client.IncompleteRead(b'{"o'),
             '{"ok": true}'])
+        self.assertEqual((result, len(pauses)), ({'ok': True}, 2))
+
+    def test_a_failed_tls_or_socket_read_is_retried(self):
+        import ssl
+        result, pauses = self.call([ssl.SSLError('record layer failure'), OSError('reset'), '{"ok": true}'])
         self.assertEqual((result, len(pauses)), ({'ok': True}, 2))
 
     def test_an_empty_accepted_response_is_an_empty_result(self):
@@ -516,6 +528,31 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(cancelled, ['repos/{repo}/actions/runs/5/cancel'] * 2,
                          'one cancel per status listed: queued and in progress')
 
+    def test_one_failed_cancellation_does_not_stop_the_rest(self):
+        cancelled = []
+
+        def api(method, path, body=None):
+            if method == 'GET':
+                return {'workflow_runs': [
+                    {'id': 5, 'head_branch': f'gh-readonly-queue/main/pr-10-{"1" * 40}', 'head_sha': 'e' * 40},
+                    {'id': 6, 'head_branch': f'gh-readonly-queue/main/pr-10-{"2" * 40}', 'head_sha': 'f' * 40}]}
+            if path.endswith('/runs/5/cancel'):
+                raise SystemExit('POST cancel failed: 409 Cannot cancel a workflow run that is completed.')
+            cancelled.append(path)
+            return {}
+
+        env = {'GITHUB_REPOSITORY': 'o/r', 'GITHUB_TOKEN': 't', 'GITHUB_SHA': SHA, 'GITHUB_RUN_ID': '9',
+               'MERGE_GROUP_HEAD_REF': f'gh-readonly-queue/main/pr-10-{SHA}'}
+        with patch.dict(os.environ, env), patch.object(ci_plan, 'github', return_value=api):
+            self.assertEqual(quietly(ci_plan.run_cancel, ci_plan.argparse.Namespace()), 0)
+        self.assertIn('repos/{repo}/actions/runs/6/cancel', cancelled)
+
+    def test_an_unexpected_queue_ref_builds_for_itself(self):
+        outputs = self.plan('merge_group', lambda *a, **k: {'workflow_runs': []},
+                            MERGE_GROUP_HEAD_REF='refs/heads/gh-readonly-queue/main/something-new',
+                            MERGE_GROUP_BASE_REF='refs/heads/main', MERGE_FREEZE='')
+        self.assertEqual(outputs['mode'], 'queue')
+
     def test_a_failed_cancellation_only_warns(self):
         def api(method, path, body=None):
             raise SystemExit('GET runs failed: 503')
@@ -601,6 +638,13 @@ class PlanTests(unittest.TestCase):
 
 
 class WorkflowAgreementTests(unittest.TestCase):
+    def test_the_job_names_mirror_evidence_reads_match_the_workflow(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        plan = re.search(r'^  plan:\n((?:    .*\n|\n)+)', workflow, re.M).group(1)
+        gate = re.search(r'^  gate:\n((?:    .*\n|\n)+)', workflow, re.M).group(1)
+        self.assertIn('    name: Plan\n', plan, 'built_in_queue tells a building run from a following one by this name')
+        self.assertIn(f'    name: {ci_plan.GATE}\n', gate)
+
     def test_the_gate_waits_for_every_job_the_modes_name(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         gate = re.search(r'^  gate:\n((?:    .*\n|\n)+)', workflow, re.M)

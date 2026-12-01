@@ -26,7 +26,6 @@ import json
 import os
 import random
 import re
-import socket
 import sys
 import time
 import urllib.error
@@ -206,7 +205,10 @@ def github(repository, token, base, attempts=6, pause=time.sleep, deadline=None,
                     raise SystemExit(f'{method} {path} failed: {error.code} {detail}')
                 wait = float(error.headers.get('Retry-After') or 0) or 2 ** attempt * 5
                 failure = f'{error.code}'
-            except (urllib.error.URLError, socket.timeout, ConnectionError, http.client.HTTPException, ValueError) as error:
+            # URLError, socket timeouts, TLS and connection errors are all
+            # OSErrors; a cut-off body is an HTTPException, a garbled one a
+            # ValueError.
+            except (OSError, http.client.HTTPException, ValueError) as error:
                 if attempt == attempts - 1:
                     raise SystemExit(f'{method} {path} failed: {error}')
                 wait = 2 ** attempt * 5
@@ -298,7 +300,11 @@ def cancel_superseded(api, number, own_sha, current_run):
         runs = api('GET', f'repos/{{repo}}/actions/workflows/ci.yml/runs?{query}').get('workflow_runs', [])
         for run in superseded_runs(runs, number, own_sha, current_run):
             print(f'Cancelling run {run}, which built a dead merge group of #{number}.')
-            api('POST', f'repos/{{repo}}/actions/runs/{run}/cancel')
+            try:
+                api('POST', f'repos/{{repo}}/actions/runs/{run}/cancel')
+            except SystemExit as error:
+                # Most often the run finished between the listing and now.
+                print(f'::warning::Could not cancel run {run}: {error}')
 
 
 def run_cancel(arguments):
@@ -329,14 +335,13 @@ def run_plan(arguments):
         # A lookup that fails after its retries costs this run its shortcut,
         # never its verdict: the entry builds for itself, the push runs
         # every tier.
-        if event == 'merge_group':
-            number = queue_pull_number(os.environ['MERGE_GROUP_HEAD_REF'])
+        if event == 'merge_group' and not freeze:
             branch = os.environ['MERGE_GROUP_BASE_REF'].removeprefix('refs/heads/')
-            if not freeze:
-                try:
-                    queue_top = stack_top(queue_entries(api, repository, branch), number, branch)
-                except SystemExit as error:
-                    print(f'::warning::Could not read the merge queue, so this entry builds for itself: {error}')
+            try:
+                number = queue_pull_number(os.environ['MERGE_GROUP_HEAD_REF'])
+                queue_top = stack_top(queue_entries(api, repository, branch), number, branch)
+            except (SystemExit, ValueError) as error:
+                print(f'::warning::Could not read the merge queue, so this entry builds for itself: {error}')
         if event == 'push':
             try:
                 passed = passed_in_queue(api, os.environ['GITHUB_SHA'])
@@ -464,14 +469,13 @@ def run_follow(arguments, clock=time.monotonic, pause=time.sleep):
 
 
 def run_verdict(arguments):
-    problems = []
-    if arguments.mode == 'follow':
-        # The gate waits itself, so the queue is read for the last time right
-        # before this entry's verdict is reported.
-        if run_follow(arguments) != 0:
-            problems.append('the build this stack member follows did not pass while the queue still held it')
     freeze = bool(os.environ.get('MERGE_FREEZE', '').strip())
-    problems += verdict(arguments.mode, json.loads(os.environ['NEEDS']), os.environ.get('GITHUB_EVENT_NAME', ''), freeze)
+    problems = verdict(arguments.mode, json.loads(os.environ['NEEDS']), os.environ.get('GITHUB_EVENT_NAME', ''), freeze)
+    # A following member's gate waits itself, so the queue is read for the
+    # last time right before its verdict is reported. A verdict that already
+    # fails, a freeze included, needs no wait.
+    if arguments.mode == 'follow' and not problems and run_follow(arguments) != 0:
+        problems.append('the build this stack member follows did not pass while the queue still held it')
     for problem in problems:
         print(f'::error::{problem}')
     if not problems:
