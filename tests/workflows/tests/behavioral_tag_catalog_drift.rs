@@ -29,7 +29,9 @@
 //!    note**. Standalone CI without the docs repo just sees the test
 //!    pass.
 
-use lpm_security::query::{BehavioralTagInfo, PseudoClass, TagGroup, behavioral_tag_catalog};
+use lpm_security::query::{
+    BehavioralTagInfo, PseudoClass, TagGroup, behavioral_tag_catalog, parse_selector,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -84,68 +86,42 @@ fn candidate_dirs_under(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Pull the `(token, description)` rows out of every Markdown table in
-/// the file whose first column is a `:tag` token. Doc-source-of-truth
-/// for the user-facing prose.
-///
-/// Doc tables look like:
+/// The rows of every Markdown table in `mdx` whose first cell is one code
+/// span holding a selector, keyed by that selector, each with its description:
+/// the rest of the row, empty cells kept.
 ///
 /// ```markdown
 /// | Tag | Detects |
 /// | --- | --- |
 /// | `:eval` | `eval`, `Function()`, or `vm.runInThisContext` |
+/// | `:not(:a)` | The selector does not match. |
 /// ```
 ///
-/// The parser is intentionally narrow:
-/// - row begins with `| `
-/// - first column is `` `:token` `` (single-backtick code span)
-/// - second column is the description (we strip surrounding whitespace)
-/// - separator rows (`| --- | --- |`) and header rows are ignored
+/// Header, separator and prose rows have no such first cell.
 fn parse_tag_rows(mdx: &str) -> HashMap<String, Vec<String>> {
     let mut rows = HashMap::new();
     for line in mdx.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('|') {
+        let Some(inner) = line.trim().strip_prefix('|') else {
             continue;
-        }
-        // Split the row into cells, dropping the leading + trailing pipes
-        let cells: Vec<&str> = trimmed
-            .split('|')
-            .map(|c| c.trim())
-            .filter(|c| !c.is_empty())
-            .collect();
-        if cells.len() < 2 {
-            continue;
-        }
-        let first = cells[0];
-        // Skip separator lines `--- ---`
-        if first.chars().all(|c| c == '-' || c == ':') {
-            continue;
-        }
-        // Skip headers (no backtick + colon)
-        if !first.starts_with("`:") || !first.ends_with('`') {
-            continue;
-        }
-        let token = first.trim_start_matches('`').trim_end_matches('`');
-        // Reject anything that isn't a simple `:name` token. The
-        // Combinators table on query.mdx contains rows like `` `:a, :b` ``
-        // and `` `:root > :child` `` — those are syntax samples, not real
-        // tag tokens, and must not be treated as catalog entries.
-        let body = match token.strip_prefix(':') {
-            Some(b) => b,
-            None => continue,
         };
-        let is_simple_token = !body.is_empty()
-            && body
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        if !is_simple_token {
+        let inner = inner.strip_suffix('|').unwrap_or(inner);
+        let cells: Vec<&str> = inner.split('|').map(str::trim).collect();
+        let [first, rest @ ..] = cells.as_slice() else {
+            continue;
+        };
+        if rest.is_empty() {
             continue;
         }
-        let description = cells[1..].join(" | ");
-        rows.entry(token.to_string())
+        let Some(selector) = first
+            .strip_prefix('`')
+            .and_then(|cell| cell.strip_suffix('`'))
+            .filter(|selector| selector.starts_with(':') && !selector.contains('`'))
+        else {
+            continue;
+        };
+        rows.entry(selector.to_owned())
             .or_insert_with(Vec::new)
-            .push(description);
+            .push(rest.join(" | "));
     }
     rows
 }
@@ -233,12 +209,16 @@ fn every_row_naming_a_tag_carries_its_catalog_description_even_when_another_row_
         "| Tag | Detects |\n\
          | --- | --- |\n\
          | `:eval` | Runs code. |\n\
+         | `:eval` | |\n\
          | `:eval` | {} |\n",
         eval.description
     );
     let drift = catalog_drift(&parse_tag_rows(&mdx), &catalog);
     assert!(!drift.missing.contains(&":eval"));
-    assert_eq!(drift.mismatched, [(":eval", "Runs code.".to_owned())]);
+    assert_eq!(
+        drift.mismatched,
+        [(":eval", "Runs code.".to_owned()), (":eval", String::new())]
+    );
 }
 
 #[test]
@@ -305,23 +285,50 @@ fn query_mdx_mirrors_catalog() {
     );
 }
 
-/// The row tokens that name no selector `lpm query` evaluates, sorted: none
-/// that [`PseudoClass`] parses, or one only a security verdict decides, which
-/// `lpm query` refuses. State, severity and special selectors such as
-/// `:skills` need no behavioral catalog entry, only a selector the code knows.
+/// The row selectors `lpm query` doesn't evaluate, sorted: ones it can't
+/// parse once their placeholders are filled in, and ones a security verdict
+/// decides, which `lpm query` refuses. State, severity and special selectors
+/// such as `:skills` need no behavioral catalog entry, only a selector the
+/// code knows.
 fn rows_naming_no_selector(rows: &HashMap<String, Vec<String>>) -> Vec<String> {
     let mut stray: Vec<String> = rows
         .keys()
-        .filter(|token| {
-            token
-                .strip_prefix(':')
-                .and_then(PseudoClass::from_name)
-                .is_none_or(PseudoClass::needs_security_verdict)
-        })
+        .filter(|selector| !lpm_query_evaluates(selector))
         .cloned()
         .collect();
     stray.sort_unstable();
     stray
+}
+
+/// Whether `lpm query` evaluates the reference's selector: it parses once its
+/// placeholders are filled in, and no security verdict decides it.
+fn lpm_query_evaluates(selector: &str) -> bool {
+    parse_selector(&with_placeholders_filled(selector))
+        .is_ok_and(|parsed| !parsed.uses_pseudo_class(PseudoClass::needs_security_verdict))
+}
+
+/// The reference's selector syntax as a selector to parse: its placeholder
+/// selectors `:a` and `:b` become real ones, and an argument list's `, ...`
+/// tail goes, as `:skill(name, ...)` becomes `:skill(name)`.
+fn with_placeholders_filled(template: &str) -> String {
+    let template = template.replace(", ...", "");
+    let mut filled = String::with_capacity(template.len() + 16);
+    let mut rest = template.as_str();
+    while let Some(colon) = rest.find(':') {
+        filled.push_str(&rest[..=colon]);
+        rest = &rest[colon + 1..];
+        let name_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(rest.len());
+        filled.push_str(match &rest[..name_len] {
+            "a" => "eval",
+            "b" => "network",
+            name => name,
+        });
+        rest = &rest[name_len..];
+    }
+    filled.push_str(rest);
+    filled
 }
 
 #[test]
@@ -331,15 +338,31 @@ fn a_query_doc_row_is_stray_unless_it_names_a_selector_lpm_query_evaluates() {
                | `:skills` | Packages that ship an Agent Skill. |\n\
                | `:skill(name, ...)` | Packages that ship the named skills. |\n\
                | `:not(:a)` | Packages `:a` doesn't match. |\n\
+               | `:a:b` | Both selectors match. |\n\
+               | `:a,:b` | Either selector matches. |\n\
+               | `:root > :a` | A direct dependency matches `:a`. |\n\
+               | `:workspace-root > :a` | A workspace root dependency matches `:a`. |\n\
                | `:workspace-root` | The workspace root. |\n\
                | `:eval` | Uses eval. |\n\
+               | `:high` | High severity. |\n\
                | `:malware` | A verdict calls it malicious. |\n\
+               | `:root > :malware` | A direct dependency a verdict calls malicious. |\n\
+               | `:skil(name)` | Nothing. |\n\
+               | `:nto(:a)` | Nothing. |\n\
                | `:bogus-tag` | Nothing. |\n\
                | `:bogus_tag` | Nothing. |\n\
                | `:Bogus` | Nothing. |\n";
     assert_eq!(
         rows_naming_no_selector(&parse_tag_rows(mdx)),
-        [":Bogus", ":bogus-tag", ":bogus_tag", ":malware"]
+        [
+            ":Bogus",
+            ":bogus-tag",
+            ":bogus_tag",
+            ":malware",
+            ":nto(:a)",
+            ":root > :malware",
+            ":skil(name)",
+        ]
     );
 }
 

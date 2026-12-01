@@ -78,7 +78,7 @@ impl QueryDataRequirements {
                 || human_list
                 || verbose_json
                 || selector.is_some_and(|selector| {
-                    selector_uses_pseudo_class(selector, |class| {
+                    selector.uses_pseudo_class(|class| {
                         class.behavioral_policy().is_some()
                             || matches!(
                                 class,
@@ -96,13 +96,13 @@ impl QueryDataRequirements {
             built: human_list
                 || verbose_json
                 || selector.is_some_and(|selector| {
-                    selector_uses_pseudo_class(selector, |class| class == PseudoClass::Built)
+                    selector.uses_pseudo_class(|class| class == PseudoClass::Built)
                 }),
             vulnerabilities: count_mode
                 || verbose_json
                 || selector.is_some_and(selector_needs_vulnerabilities),
             deprecations: selector.is_some_and(|selector| {
-                selector_uses_pseudo_class(selector, |class| class == PseudoClass::Deprecated)
+                selector.uses_pseudo_class(|class| class == PseudoClass::Deprecated)
             }),
             skills: selector.is_some_and(Selector::uses_skills),
         }
@@ -114,33 +114,11 @@ impl QueryDataRequirements {
 }
 
 fn selector_needs_scripts(selector: &Selector) -> bool {
-    selector_uses_pseudo_class(selector, |class| {
-        matches!(class, PseudoClass::Scripts | PseudoClass::High)
-    })
+    selector.uses_pseudo_class(|class| matches!(class, PseudoClass::Scripts | PseudoClass::High))
 }
 
 fn selector_needs_vulnerabilities(selector: &Selector) -> bool {
-    selector_uses_pseudo_class(selector, |class| {
-        matches!(class, PseudoClass::Vulnerable | PseudoClass::High)
-    })
-}
-
-pub(crate) fn selector_uses_pseudo_class(
-    selector: &Selector,
-    predicate: impl Copy + Fn(PseudoClass) -> bool,
-) -> bool {
-    match selector {
-        Selector::PseudoClass(class) => predicate(*class),
-        Selector::And(parts) | Selector::Or(parts) => parts
-            .iter()
-            .any(|part| selector_uses_pseudo_class(part, predicate)),
-        Selector::Not(inner) => selector_uses_pseudo_class(inner, predicate),
-        Selector::DirectChild { parent, child } => {
-            selector_uses_pseudo_class(parent, predicate)
-                || selector_uses_pseudo_class(child, predicate)
-        }
-        Selector::Id(_) | Selector::Skill(_) => false,
-    }
+    selector.uses_pseudo_class(|class| matches!(class, PseudoClass::Vulnerable | PseudoClass::High))
 }
 
 /// A `lpm query` selector as typed, with its parsed form.
@@ -160,7 +138,7 @@ impl QuerySelector {
 /// can evaluate.
 pub(crate) fn parse_query_selector(raw: &str) -> Result<QuerySelector, String> {
     let parsed = parse_selector(raw).map_err(|e| format!("Invalid selector: {e}"))?;
-    if selector_uses_pseudo_class(&parsed, PseudoClass::needs_security_verdict) {
+    if parsed.uses_pseudo_class(PseudoClass::needs_security_verdict) {
         return Err(
             "`:malware` needs a security verdict, which `lpm query` doesn't fetch; skills policies (`package.json > lpm > skills`) get verdicts once `skills.security-provider` is socket".into(),
         );
@@ -289,7 +267,7 @@ pub(crate) async fn run(
         .is_some_and(Selector::needs_dependency_graph)
         || format == QueryFormat::Mermaid;
     let uses_root_anchor = selector.as_ref().is_some_and(|selector| {
-        selector_uses_pseudo_class(selector, |class| {
+        selector.uses_pseudo_class(|class| {
             matches!(class, PseudoClass::Root | PseudoClass::WorkspaceRoot)
         })
     });

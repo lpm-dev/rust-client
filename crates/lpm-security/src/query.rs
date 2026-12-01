@@ -71,6 +71,22 @@ impl Selector {
         }
     }
 
+    /// Whether any pseudo-class in the selector, however nested, satisfies
+    /// `predicate`.
+    pub fn uses_pseudo_class(&self, predicate: impl Copy + Fn(PseudoClass) -> bool) -> bool {
+        match self {
+            Self::PseudoClass(class) => predicate(*class),
+            Self::And(parts) | Self::Or(parts) => {
+                parts.iter().any(|part| part.uses_pseudo_class(predicate))
+            }
+            Self::Not(inner) => inner.uses_pseudo_class(predicate),
+            Self::DirectChild { parent, child } => {
+                parent.uses_pseudo_class(predicate) || child.uses_pseudo_class(predicate)
+            }
+            Self::Id(_) | Self::Skill(_) => false,
+        }
+    }
+
     /// Return whether matching reads the skills a package ships.
     pub fn uses_skills(&self) -> bool {
         match self {
@@ -3800,6 +3816,20 @@ mod tests {
                 "{selector}"
             );
         }
+    }
+
+    #[test]
+    fn uses_pseudo_class_finds_a_class_at_any_depth_and_never_in_names_or_skills() {
+        let selector =
+            parse_selector(":not(:eval), #express > :root:network, :skill(core)").unwrap();
+        for class in [PseudoClass::Eval, PseudoClass::Network, PseudoClass::Root] {
+            assert!(
+                selector.uses_pseudo_class(|found| found == class),
+                "{class:?}"
+            );
+        }
+        assert!(!selector.uses_pseudo_class(|found| found == PseudoClass::Skills));
+        assert!(!selector.uses_pseudo_class(PseudoClass::needs_security_verdict));
     }
 
     #[test]
