@@ -4429,6 +4429,10 @@ mod tests {
             .tree_manifest_path(&prepared.record.tree_digest)
             .unwrap();
         let original_mtime = fs::metadata(&manifest_path).unwrap().modified().unwrap();
+        // A change in the clock tick of the write the cache fingerprinted keeps
+        // that write's change time (Windows ticks every 15.6 ms), so the tamper
+        // waits for the tick to pass.
+        std::thread::sleep(SETTLED_BLOB_MTIME_MARGIN + Duration::from_millis(20));
         let mut bytes = fs::read(&manifest_path).unwrap();
         bytes[0] ^= 0x01;
         fs::write(&manifest_path, bytes).unwrap();
