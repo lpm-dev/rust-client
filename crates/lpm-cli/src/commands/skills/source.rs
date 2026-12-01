@@ -220,14 +220,14 @@ pub fn discover(tree: &SourceTree, full_depth: bool) -> Result<Vec<DiscoveredSki
     }
     skills.sort_by(|left, right| left.name.cmp(&right.name));
     if skills.is_empty() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::NotFound(
             "no standard SKILL.md files were found; use `--full-depth` to search outside standard skill locations"
             .into(),
         ));
     }
     for pair in skills.windows(2) {
         if pair[0].name == pair[1].name {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "duplicate skill name `{}` was discovered at {} and {}; standalone skill names must be unique within a source",
                 pair[0].name,
                 pair[0].directory.display(),
@@ -245,7 +245,7 @@ pub fn ensure_agents_are_compatible(
     for skill in skills {
         for agent in agents {
             if skill.unsupported_agents.contains(agent) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Skills(format!(
                     "skill `{}` uses agent-specific frontmatter that is not compatible with {}",
                     skill.name,
                     agent_slug(*agent)
@@ -265,7 +265,7 @@ pub fn ensure_skills_are_safe(skills: &[&DiscoveredSkill]) -> Result<(), LpmErro
     if findings == 0 {
         return Ok(());
     }
-    Err(LpmError::Registry(format!(
+    Err(LpmError::Skills(format!(
         "standalone security scan found {findings} issue(s); installation was blocked before any files were written"
     )))
 }
@@ -283,24 +283,24 @@ fn load_local(input: &str, base: &Path) -> Result<SourceTree, LpmError> {
     };
     let metadata = std::fs::symlink_metadata(&resolved)?;
     if metadata.file_type().is_symlink() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "refusing symlinked standalone source: {}",
             resolved.display()
         )));
     }
     let root = if metadata.is_file() {
         if resolved.file_name().is_none_or(|name| name != "SKILL.md") {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Skills(
                 "a local file source must be named SKILL.md".into(),
             ));
         }
         resolved.parent().map(Path::to_path_buf).ok_or_else(|| {
-            LpmError::Registry("local SKILL.md source has no parent directory".into())
+            LpmError::Internal("local SKILL.md source has no parent directory".into())
         })?
     } else if metadata.is_dir() {
         resolved
     } else {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Skills(
             "local standalone source must be a directory".into(),
         ));
     };
@@ -348,7 +348,7 @@ pub(super) fn visit_bounded_skill_directory(
 ) -> Result<(), LpmError> {
     let metadata = std::fs::symlink_metadata(root)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "skill root is not a regular directory: {}",
             root.display()
         )));
@@ -411,7 +411,7 @@ fn visit_local_files(
     progress: &mut LocalReadProgress,
 ) -> Result<(), LpmError> {
     if depth > MAX_DIRECTORY_DEPTH {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "{} exceeds the {MAX_DIRECTORY_DEPTH}-directory nesting limit",
             traversal.label
         )));
@@ -425,7 +425,7 @@ fn visit_local_files(
         if let Some(limit) = traversal.max_entries
             && progress.entries > limit
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "{} exceeds the {limit}-entry limit",
                 traversal.label
             )));
@@ -433,7 +433,7 @@ fn visit_local_files(
         let path = entry.path();
         let metadata = std::fs::symlink_metadata(&path)?;
         if metadata.file_type().is_symlink() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "refusing symlink in {}: {}",
                 traversal.label,
                 path.display(),
@@ -444,34 +444,34 @@ fn visit_local_files(
             continue;
         }
         if !metadata.is_file() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "refusing non-regular file in {}: {}",
                 traversal.label,
                 path.display(),
             )));
         }
         if progress.files >= MAX_FILE_COUNT {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "{} exceeds the {MAX_FILE_COUNT}-file limit",
                 traversal.label
             )));
         }
         if metadata.len() > MAX_FILE_BYTES as u64 {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "{} file exceeds the {MAX_FILE_BYTES}-byte limit: {}",
                 traversal.label,
                 path.display(),
             )));
         }
         let relative = path.strip_prefix(root).map_err(|_| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "source entry escaped selected root: {}",
                 path.display()
             ))
         })?;
         let remaining = traversal.max_total_bytes.saturating_sub(progress.bytes);
         if metadata.len() > remaining as u64 {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "{} exceeds the {}-byte content limit",
                 traversal.label, traversal.max_total_bytes
             )));
@@ -481,13 +481,13 @@ fn visit_local_files(
             .take((MAX_FILE_BYTES.min(remaining) + 1) as u64)
             .read_to_end(&mut content)?;
         if content.len() > remaining {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "{} exceeds the {}-byte content limit",
                 traversal.label, traversal.max_total_bytes
             )));
         }
         if content.len() > MAX_FILE_BYTES {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "{} file exceeds the {MAX_FILE_BYTES}-byte limit: {}",
                 traversal.label,
                 path.display(),
@@ -519,16 +519,18 @@ impl GithubLocation {
     fn parse(input: &str) -> Result<Self, LpmError> {
         let path = if let Some(path) = input.strip_prefix("https://github.com/") {
             if path.contains('?') || path.contains('#') {
-                return Err(LpmError::Registry(
-                    "GitHub skill URLs must not include query strings or fragments".into(),
-                ));
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::ValueValidation,
+                    message: "GitHub skill URLs must not include query strings or fragments".into(),
+                });
             }
             path
         } else if input.starts_with("http://") || input.contains("://") || input.starts_with("git@")
         {
-            return Err(LpmError::Registry(
-                "standalone remote sources must be HTTPS GitHub URLs".into(),
-            ));
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::ValueValidation,
+                message: "standalone remote sources must be HTTPS GitHub URLs".into(),
+            });
         } else {
             input
         };
@@ -545,20 +547,26 @@ impl GithubLocation {
                 *repo,
                 GithubPath::Blob(rest.iter().map(|part| (*part).to_string()).collect()),
             ),
-            _ => return Err(LpmError::Registry(
+            _ => return Err(LpmError::Skills(
                 "standalone sources must be `owner/repo` or an HTTPS GitHub repository, tree, or SKILL.md blob URL"
                     .into(),
             )),
         };
+        if let GithubPath::Blob(parts) = &github_path
+            && parts.last().is_none_or(|name| name != "SKILL.md")
+        {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::ValueValidation,
+                message: "GitHub blob skill URLs must point to a SKILL.md file".into(),
+            });
+        }
         if !is_github_component(owner)
             || !is_github_component(repo)
             || github_path.parts().iter().any(|part| {
                 part.is_empty() || matches!(part.as_str(), "." | "..") || part.contains('\\')
             })
         {
-            return Err(LpmError::Registry(
-                "invalid GitHub standalone source".into(),
-            ));
+            return Err(LpmError::Skills("invalid GitHub standalone source".into()));
         }
         Ok(Self {
             owner: owner.to_string(),
@@ -588,6 +596,9 @@ fn is_github_component(value: &str) -> bool {
         })
 }
 
+/// Where GitHub's REST API answers.
+const GITHUB_API: &str = "https://api.github.com";
+
 async fn load_github(location: GithubLocation) -> Result<SourceTree, LpmError> {
     let authentication = github_authentication_header()?;
     let api_client = build_github_client()?;
@@ -596,48 +607,22 @@ async fn load_github(location: GithubLocation) -> Result<SourceTree, LpmError> {
     let (reference, subpath, commit) = resolve_github_location(
         &api_client,
         authentication.as_ref(),
+        GITHUB_API,
         &repository,
         &location.path,
     )
     .await?;
     if commit.len() != 40 || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Skills(
             "GitHub returned a non-immutable commit identifier".into(),
         ));
     }
-    let archive_url = format!("https://api.github.com/repos/{repository}/tarball/{commit}");
-    let archive_response = github_api_get(&api_client, &archive_url, authentication.as_ref())
-        .send()
-        .await
-        .map_err(|error| {
-            LpmError::Registry(format!("failed to request GitHub archive: {error}"))
-        })?;
-    let location_header = archive_response
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| {
-            LpmError::Registry("GitHub archive response did not redirect to codeload".into())
-        })?;
-    if !location_header.starts_with("https://codeload.github.com/") {
-        return Err(LpmError::Registry(
-            "refusing GitHub archive redirect outside https://codeload.github.com/".into(),
-        ));
-    }
-    let archive_response = archive_client
-        .get(location_header)
-        .send()
-        .await
-        .map_err(|error| {
-            LpmError::Registry(format!("failed to download pinned GitHub archive: {error}"))
-        })?;
-    if !archive_response.status().is_success() {
-        return Err(LpmError::Registry(format!(
-            "GitHub archive download failed: HTTP {}",
-            archive_response.status()
-        )));
-    }
-    let archive = read_limited_response(archive_response).await?;
+    let archive_url = format!("{GITHUB_API}/repos/{repository}/tarball/{commit}");
+    let subject = format!("`{repository}` at `{reference}`");
+    let location =
+        github_archive_location(&api_client, &archive_url, authentication.as_ref(), &subject)
+            .await?;
+    let archive = download_github_archive(&archive_client, &location, &subject).await?;
     let extracted = extract_github_archive(&archive)?;
     let extracted = if subpath.as_os_str().is_empty() {
         extracted
@@ -656,13 +641,128 @@ async fn load_github(location: GithubLocation) -> Result<SourceTree, LpmError> {
     })
 }
 
+/// Where GitHub's archive of a commit can be downloaded: the codeload URL
+/// the API's tarball request redirects to. `subject` names the repository
+/// and reference for errors.
+async fn github_archive_location(
+    client: &reqwest::Client,
+    archive_url: &str,
+    authentication: Option<&reqwest::header::HeaderValue>,
+    subject: &str,
+) -> Result<String, LpmError> {
+    let response = github_api_get(client, archive_url, authentication)
+        .send()
+        .await
+        .map_err(|error| {
+            LpmError::Network(format!(
+                "failed to request GitHub archive: {}",
+                lpm_http::display_error(&error)
+            ))
+        })?;
+    let status = response.status();
+    if !status.is_success() && !status.is_redirection() {
+        return Err(github_refusal(
+            &response,
+            &format!("GitHub archive request for {subject} failed"),
+        ));
+    }
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            LpmError::Skills("GitHub archive response did not redirect to codeload".into())
+        })?;
+    if !location.starts_with("https://codeload.github.com/") {
+        return Err(LpmError::Skills(
+            "refusing GitHub archive redirect outside https://codeload.github.com/".into(),
+        ));
+    }
+    Ok(location.to_owned())
+}
+
+/// Downloads the archive GitHub redirected to. For a private repository,
+/// `location` carries a temporary token in its query. `subject` names the
+/// repository and reference for errors.
+async fn download_github_archive(
+    client: &reqwest::Client,
+    location: &str,
+    subject: &str,
+) -> Result<Vec<u8>, LpmError> {
+    let response = client.get(location).send().await.map_err(|error| {
+        LpmError::Network(format!(
+            "failed to download pinned GitHub archive: {}",
+            lpm_http::display_error(&error)
+        ))
+    })?;
+    if !response.status().is_success() {
+        return Err(github_refusal(
+            &response,
+            &format!("GitHub archive download for {subject} failed"),
+        ));
+    }
+    read_limited_response(response).await
+}
+
+/// GitHub's refusal of the request `context` describes. A 403 or 429 is
+/// `rate_limited` when GitHub said how long to wait: in `Retry-After`, or,
+/// for a used-up rate limit, in `x-ratelimit-reset`; `context` then goes to
+/// a warning, since that error carries only the wait. Any other refusal is
+/// an HTTP error with GitHub's status and `context`.
+fn github_refusal(response: &reqwest::Response, context: &str) -> LpmError {
+    let status = response.status().as_u16();
+    let headers = response.headers();
+    let used_up = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|remaining| remaining.trim() == "0");
+    let rate_limited = status == 429 || (status == 403 && used_up);
+    if matches!(status, 403 | 429) {
+        let wait = crate::outbound_http::retry_after_secs(headers).or_else(|| {
+            used_up
+                .then(|| github_rate_limit_reset_wait(headers))
+                .flatten()
+        });
+        if let Some(retry_after_secs) = wait {
+            let (error, unreported) = LpmError::RateLimited { retry_after_secs }
+                .with_note(format!("{context}: GitHub rate limited the request"));
+            if let Some(note) = unreported {
+                crate::output::warn(&note);
+            }
+            return error;
+        }
+    }
+    LpmError::Http {
+        status,
+        message: if rate_limited {
+            format!("{context}: GitHub rate limited the request without saying when to retry")
+        } else {
+            context.to_owned()
+        },
+    }
+}
+
+/// The seconds until the time `x-ratelimit-reset` gives, in seconds since
+/// the Unix epoch, when GitHub's rate limit allows requests again.
+fn github_rate_limit_reset_wait(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let reset_at = headers
+        .get("x-ratelimit-reset")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    Some(reset_at.saturating_sub(now).max(1))
+}
+
 fn github_authentication_header() -> Result<Option<reqwest::header::HeaderValue>, LpmError> {
     if let Some(token) = std::env::var_os("GH_TOKEN").or_else(|| std::env::var_os("GITHUB_TOKEN")) {
         let token = token.into_string().map_err(|_| {
-            LpmError::Registry("GitHub authentication token is not valid UTF-8".into())
+            LpmError::Config("GitHub authentication token is not valid UTF-8".into())
         })?;
         let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| LpmError::Registry("GitHub authentication token is invalid".into()))?;
+            .map_err(|_| LpmError::Config("GitHub authentication token is invalid".into()))?;
         value.set_sensitive(true);
         Ok(Some(value))
     } else {
@@ -675,7 +775,7 @@ fn build_github_client() -> Result<reqwest::Client, LpmError> {
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("lpm-skills")
         .build()
-        .map_err(|error| LpmError::Registry(format!("failed to create GitHub client: {error}")))
+        .map_err(|error| LpmError::Network(format!("failed to create GitHub client: {error}")))
 }
 
 fn github_api_get(
@@ -711,25 +811,33 @@ fn github_reference_candidates(path: &GithubPath) -> Vec<(String, PathBuf)> {
     }
 }
 
+/// The reference, the path below it and the commit `path` names in
+/// `repository`, trying the longest reference first, as GitHub reads a
+/// URL. A blob URL whose whole path is a reference names no file in it:
+/// it is refused, as ambiguous when a shorter reference leaves it the
+/// `SKILL.md` it ends with. `api` is GitHub's API.
 async fn resolve_github_location(
     client: &reqwest::Client,
     authentication: Option<&reqwest::header::HeaderValue>,
+    api: &str,
     repository: &str,
     path: &GithubPath,
 ) -> Result<(String, PathBuf, String), LpmError> {
     let candidates = github_reference_candidates(path);
     let mut last_status = None;
+    let mut whole_path_reference = None;
     for (reference, mut subpath) in candidates {
         let resolve_url = format!(
-            "https://api.github.com/repos/{repository}/commits/{}",
+            "{api}/repos/{repository}/commits/{}",
             urlencoding::encode(&reference)
         );
         let response = github_api_get(client, &resolve_url, authentication)
             .send()
             .await
             .map_err(|error| {
-                LpmError::Registry(format!(
-                    "failed to resolve immutable GitHub commit: {error}"
+                LpmError::Network(format!(
+                    "failed to resolve immutable GitHub commit: {}",
+                    lpm_http::display_error(&error)
                 ))
             })?;
         if !response.status().is_success() {
@@ -739,13 +847,23 @@ async fn resolve_github_location(
                 last_status = Some(response.status());
                 continue;
             }
-            return Err(LpmError::Registry(format!(
-                "GitHub could not resolve `{repository}` at `{reference}`: HTTP {}",
-                response.status()
+            return Err(github_refusal(
+                &response,
+                &format!("GitHub could not resolve `{repository}` at `{reference}`"),
+            ));
+        }
+        let is_blob = matches!(path, GithubPath::Blob(_));
+        if is_blob && subpath.as_os_str().is_empty() {
+            whole_path_reference = Some(reference);
+            continue;
+        }
+        if let Some(whole) = &whole_path_reference {
+            return Err(LpmError::Skills(format!(
+                "the blob URL is ambiguous in `{repository}`: `{whole}` and `{reference}` are both branches, tags, or commits; use a tree URL for the skill's folder"
             )));
         }
         let value: serde_json::Value = response.json().await.map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Skills(format!(
                 "GitHub returned an invalid commit response: {error}"
             ))
         })?;
@@ -753,20 +871,25 @@ async fn resolve_github_location(
             .get("sha")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| {
-                LpmError::Registry("GitHub commit response did not include an immutable SHA".into())
+                LpmError::Skills("GitHub commit response did not include an immutable SHA".into())
             })?
             .to_string();
-        if matches!(path, GithubPath::Blob(_)) {
+        if is_blob {
             if subpath.file_name().is_none_or(|name| name != "SKILL.md") {
-                return Err(LpmError::Registry(
-                    "GitHub blob skill URLs must point to a SKILL.md file".into(),
-                ));
+                return Err(LpmError::Skills(format!(
+                    "GitHub resolved `{reference}` in `{repository}` to a path that is not a SKILL.md file"
+                )));
             }
             subpath.pop();
         }
         return Ok((reference, subpath, commit));
     }
-    Err(LpmError::Registry(format!(
+    if let Some(whole) = whole_path_reference {
+        return Err(LpmError::NotFound(format!(
+            "`{whole}` is a branch, tag, or commit in `{repository}`, so the blob URL names no SKILL.md file in it"
+        )));
+    }
+    Err(LpmError::NotFound(format!(
         "GitHub could not resolve a branch, tag, or commit for `{repository}`{}",
         last_status.map_or_else(String::new, |status| format!(": HTTP {status}"))
     )))
@@ -777,7 +900,7 @@ async fn read_limited_response(response: reqwest::Response) -> Result<Vec<u8>, L
         .content_length()
         .is_some_and(|length| length > MAX_ARCHIVE_BYTES as u64)
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "GitHub archive exceeds the {MAX_ARCHIVE_BYTES}-byte download limit"
         )));
     }
@@ -785,13 +908,16 @@ async fn read_limited_response(response: reqwest::Response) -> Result<Vec<u8>, L
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
-            LpmError::Registry(format!("failed while downloading GitHub archive: {error}"))
+            LpmError::Network(format!(
+                "failed while downloading GitHub archive: {}",
+                lpm_http::display_error(&error)
+            ))
         })?;
         let next_len = bytes.len().checked_add(chunk.len()).ok_or_else(|| {
-            LpmError::Registry("GitHub archive length overflowed the local limit".into())
+            LpmError::Internal("GitHub archive length overflowed the local limit".into())
         })?;
         if next_len > MAX_ARCHIVE_BYTES {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "GitHub archive exceeds the {MAX_ARCHIVE_BYTES}-byte download limit"
             )));
         }
@@ -821,28 +947,28 @@ fn extract_github_archive(bytes: &[u8]) -> Result<ExtractedGithubArchive, LpmErr
         let entry_type = entry.header().entry_type();
         let entry_size = entry.size();
         if entry_size > (MAX_EXPANDED_BYTES - expanded_bytes) as u64 {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "GitHub archive exceeds the {MAX_EXPANDED_BYTES}-byte expanded limit"
             )));
         }
         expanded_bytes += entry_size as usize;
         let path = entry.path().to_path_buf();
         if !is_safe_relative_path(&path) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "refusing unsafe path in GitHub archive: {}",
                 path.display()
             )));
         }
         let mut components = path.components();
         let Some(Component::Normal(first)) = components.next() else {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Skills(
                 "GitHub archive entry has no root directory".into(),
             ));
         };
         let entry_root = PathBuf::from(first);
         if let Some(root) = &root {
             if root != &entry_root {
-                return Err(LpmError::Registry(
+                return Err(LpmError::Skills(
                     "GitHub archive contains multiple top-level roots".into(),
                 ));
             }
@@ -854,12 +980,12 @@ fn extract_github_archive(bytes: &[u8]) -> Result<ExtractedGithubArchive, LpmErr
             return Ok(std::ops::ControlFlow::<()>::Continue(()));
         }
         if relative.as_os_str().is_empty() || !is_safe_relative_path(&relative) {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Skills(
                 "GitHub archive entry escapes its root".into(),
             ));
         }
         if relative.components().count() > MAX_DIRECTORY_DEPTH + 1 {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "GitHub archive exceeds the {MAX_DIRECTORY_DEPTH}-directory nesting limit: {}",
                 relative.display()
             )));
@@ -891,10 +1017,13 @@ fn extract_github_archive(bytes: &[u8]) -> Result<ExtractedGithubArchive, LpmErr
         }
         let mut content = Vec::with_capacity(entry_size as usize);
         entry.read_to_end(&mut content).map_err(|error| {
-            LpmError::Registry(format!("failed to read GitHub archive entry: {error}"))
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to read GitHub archive entry: {error}"),
+            ))
         })?;
         if files.insert(relative.clone(), content).is_some() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "GitHub archive contains duplicate entry: {}",
                 relative.display()
             )));
@@ -902,9 +1031,7 @@ fn extract_github_archive(bytes: &[u8]) -> Result<ExtractedGithubArchive, LpmErr
         Ok(std::ops::ControlFlow::<()>::Continue(()))
     })?;
     if files.is_empty() {
-        return Err(LpmError::Registry(
-            "GitHub archive contains no files".into(),
-        ));
+        return Err(LpmError::Skills("GitHub archive contains no files".into()));
     }
     Ok(ExtractedGithubArchive {
         files,
@@ -926,7 +1053,7 @@ fn restrict_to_subpath(
         })
         .collect();
     if files.is_empty() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::NotFound(format!(
             "GitHub subpath `{}` contains no files",
             subpath.display()
         )));
@@ -953,7 +1080,7 @@ fn discover_skill(tree: &SourceTree, directory: &Path) -> Result<DiscoveredSkill
         .take_while(|(path, _)| path.starts_with(directory))
         .next()
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "skill at {} contains a {kind}, which standalone skills may not materialize: {}",
             directory.display(),
             path.display()
@@ -963,12 +1090,12 @@ fn discover_skill(tree: &SourceTree, directory: &Path) -> Result<DiscoveredSkill
     let content = tree
         .files
         .get(&skill_path)
-        .ok_or_else(|| LpmError::Registry(format!("missing {}", skill_path.display())))?;
+        .ok_or_else(|| LpmError::Skills(format!("missing {}", skill_path.display())))?;
     let content = std::str::from_utf8(content)
-        .map_err(|_| LpmError::Registry(format!("{} is not UTF-8 text", skill_path.display())))?;
+        .map_err(|_| LpmError::Skills(format!("{} is not UTF-8 text", skill_path.display())))?;
     let (meta, _, errors) = parse_agent_skill_frontmatter(content);
     if !errors.is_empty() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "{} has invalid frontmatter: {}",
             skill_path.display(),
             errors.join("; ")
@@ -976,10 +1103,10 @@ fn discover_skill(tree: &SourceTree, directory: &Path) -> Result<DiscoveredSkill
     }
     let name = meta
         .name
-        .ok_or_else(|| LpmError::Registry("skill is missing a name".into()))?;
+        .ok_or_else(|| LpmError::Skills("skill is missing a name".into()))?;
     let description = meta
         .description
-        .ok_or_else(|| LpmError::Registry(format!("skill `{name}` is missing a description")))?;
+        .ok_or_else(|| LpmError::Skills(format!("skill `{name}` is missing a description")))?;
     let mut findings = Vec::new();
     let mut context_chars = 0usize;
     for (path, content) in tree.files.range(directory.to_path_buf()..) {
@@ -1084,6 +1211,285 @@ fn agent_slug(agent: AgentTarget) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_archive_download_leaves_out_its_temporary_token() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let hang_up = std::thread::spawn(move || {
+            let (connection, _) = listener.accept().unwrap();
+            drop(connection);
+        });
+        let location =
+            format!("http://{address}/owner/repo/legacy.tar.gz/abc?token=ARCHIVE-TOKEN-SECRET");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let error = download_github_archive(&client, &location, "`owner/repo` at `main`")
+            .await
+            .unwrap_err();
+        hang_up.join().unwrap();
+
+        assert_eq!(error.error_code(), "network");
+        assert!(
+            error
+                .to_string()
+                .starts_with("network error: failed to download pinned GitHub archive"),
+            "{error}"
+        );
+        assert!(
+            !error.to_string().contains("ARCHIVE-TOKEN-SECRET"),
+            "{error}"
+        );
+    }
+
+    async fn archive_location_answered_with(
+        response: wiremock::ResponseTemplate,
+    ) -> Result<String, LpmError> {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let client = build_github_client().unwrap();
+        github_archive_location(&client, &server.uri(), None, "`org/repo` at `main`").await
+    }
+
+    fn seconds_from_now(seconds: u64) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + seconds
+    }
+
+    #[tokio::test]
+    async fn a_refused_github_request_keeps_its_status_or_waits_as_long_as_github_said() {
+        let unavailable = archive_location_answered_with(wiremock::ResponseTemplate::new(503))
+            .await
+            .unwrap_err();
+        let limited = archive_location_answered_with(
+            wiremock::ResponseTemplate::new(429).insert_header("retry-after", "30"),
+        )
+        .await
+        .unwrap_err();
+        let limited_until =
+            archive_location_answered_with(wiremock::ResponseTemplate::new(429).insert_header(
+                "retry-after",
+                httpdate::fmt_http_date(
+                    std::time::SystemTime::now() + std::time::Duration::from_secs(90),
+                ),
+            ))
+            .await
+            .unwrap_err();
+        let limited_without_a_wait =
+            archive_location_answered_with(wiremock::ResponseTemplate::new(429))
+                .await
+                .unwrap_err();
+        let out_of_requests = archive_location_answered_with(
+            wiremock::ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-reset", seconds_from_now(120).to_string()),
+        )
+        .await
+        .unwrap_err();
+        let out_of_requests_without_a_reset = archive_location_answered_with(
+            wiremock::ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0"),
+        )
+        .await
+        .unwrap_err();
+        let forbidden = archive_location_answered_with(
+            wiremock::ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "41"),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(unavailable.error_code(), "http", "{unavailable}");
+        assert_eq!(unavailable.http_status(), Some(503), "{unavailable}");
+        assert!(
+            matches!(
+                limited,
+                LpmError::RateLimited {
+                    retry_after_secs: 30
+                }
+            ),
+            "{limited}"
+        );
+        assert!(
+            matches!(
+                limited_until,
+                LpmError::RateLimited {
+                    retry_after_secs: 80..=90
+                }
+            ),
+            "{limited_until:?}"
+        );
+        assert_eq!(
+            limited_without_a_wait.error_code(),
+            "http",
+            "{limited_without_a_wait}"
+        );
+        assert_eq!(limited_without_a_wait.http_status(), Some(429));
+        assert!(
+            limited_without_a_wait.to_string().contains(
+                "GitHub archive request for `org/repo` at `main` failed: GitHub rate limited the request without saying when to retry"
+            ),
+            "{limited_without_a_wait}"
+        );
+        assert!(
+            matches!(
+                out_of_requests,
+                LpmError::RateLimited {
+                    retry_after_secs: 110..=120
+                }
+            ),
+            "{out_of_requests:?}"
+        );
+        for refused in [out_of_requests_without_a_reset, forbidden] {
+            assert_eq!(refused.error_code(), "http", "{refused}");
+            assert_eq!(refused.http_status(), Some(403), "{refused}");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("GitHub archive request for `org/repo` at `main` failed"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_archive_answer_without_a_codeload_redirect_is_a_skills_error() {
+        for (response, message) in [
+            (
+                wiremock::ResponseTemplate::new(302),
+                "did not redirect to codeload",
+            ),
+            (
+                wiremock::ResponseTemplate::new(200),
+                "did not redirect to codeload",
+            ),
+            (
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("location", "https://example.com/owner/repo.tar.gz"),
+                "outside https://codeload.github.com/",
+            ),
+        ] {
+            let error = archive_location_answered_with(response).await.unwrap_err();
+
+            assert_eq!(error.error_code(), "skills", "{error}");
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        let codeload = "https://codeload.github.com/owner/repo/legacy.tar.gz/abc?token=t";
+        assert_eq!(
+            archive_location_answered_with(
+                wiremock::ResponseTemplate::new(302).insert_header("location", codeload)
+            )
+            .await
+            .unwrap(),
+            codeload
+        );
+    }
+
+    #[test]
+    fn a_blob_url_tries_the_longest_reference_first() {
+        let path = GithubPath::Blob(vec![
+            "main".into(),
+            "skills".into(),
+            "notes".into(),
+            "SKILL.md".into(),
+        ]);
+
+        let candidates = github_reference_candidates(&path);
+
+        assert_eq!(
+            candidates,
+            [
+                ("main/skills/notes/SKILL.md".to_string(), PathBuf::new()),
+                ("main/skills/notes".to_string(), PathBuf::from("SKILL.md")),
+                ("main/skills".to_string(), PathBuf::from("notes/SKILL.md")),
+                ("main".to_string(), PathBuf::from("skills/notes/SKILL.md")),
+            ]
+        );
+    }
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// A GitHub API that knows `references` of `org/repo`, each at
+    /// [`COMMIT`], and no other.
+    async fn github_with_references(references: &[&str]) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        for reference in references {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/repos/org/repo/commits/{}",
+                    urlencoding::encode(reference)
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "sha": COMMIT })),
+                )
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    #[tokio::test]
+    async fn a_blob_url_resolves_the_longest_reference_that_leaves_its_skill_file() {
+        let resolved = resolve_blob(&["main"], &["main", "skills", "notes", "SKILL.md"])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resolved,
+            ("main".into(), PathBuf::from("skills/notes"), COMMIT.into())
+        );
+    }
+
+    async fn resolve_blob(
+        references: &[&str],
+        blob: &[&str],
+    ) -> Result<(String, PathBuf, String), LpmError> {
+        let github = github_with_references(references).await;
+        let path = GithubPath::Blob(blob.iter().map(|part| (*part).to_owned()).collect());
+        resolve_github_location(
+            &build_github_client().unwrap(),
+            None,
+            &github.uri(),
+            "org/repo",
+            &path,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_blob_url_that_reads_as_two_references_is_refused_naming_both() {
+        let error = resolve_blob(&["main", "main/SKILL.md"], &["main", "SKILL.md"])
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.error_code(), "skills", "{error}");
+        assert!(
+            error.to_string().contains(
+                "the blob URL is ambiguous in `org/repo`: `main/SKILL.md` and `main` are both branches, tags, or commits"
+            ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blob_url_whose_whole_path_is_the_only_reference_names_no_skill_file() {
+        let error = resolve_blob(&["main/SKILL.md"], &["main", "SKILL.md"])
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.error_code(), "not_found", "{error}");
+        assert!(
+            error.to_string().contains(
+                "`main/SKILL.md` is a branch, tag, or commit in `org/repo`, so the blob URL names no SKILL.md file in it"
+            ),
+            "{error}"
+        );
+    }
 
     #[test]
     fn bounded_directory_stops_before_reading_beyond_total_budget() {

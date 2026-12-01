@@ -24,7 +24,7 @@ pub(super) fn target_link<'a>(
     path: &str,
 ) -> Result<Cow<'a, str>, LpmError> {
     let project = find_project_object_id(content)
-        .ok_or_else(|| LpmError::Registry("Missing Xcode project object".into()))?;
+        .ok_or_else(|| LpmError::Swift("Missing Xcode project object".into()))?;
     let initial_index = PbxObjectIndex::build(content);
 
     let needs_project_ref =

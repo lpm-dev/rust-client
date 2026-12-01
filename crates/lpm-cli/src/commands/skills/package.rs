@@ -87,7 +87,7 @@ pub(crate) fn materialize(
     let target = root.join(&package);
     let had_previous = match std::fs::symlink_metadata(&target) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "refusing to replace package skill path that is not a regular directory: {}",
                 target.display()
             )));
@@ -101,7 +101,7 @@ pub(crate) fn materialize(
         .then(|| materialized_directory_manifest(&target, &package))
         .flatten();
     if had_previous && previous.is_none() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "package skills contain local changes or an invalid manifest: {}. Back up and move this directory before retrying",
             target.display()
         )));
@@ -146,9 +146,9 @@ pub(crate) fn materialize(
         (manifest.package.clone(), version.to_string(), approvals)
     });
     let mut manifest_content = serde_json::to_vec_pretty(&manifest).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Json(serde::ser::Error::custom(format!(
             "failed to serialize package skill manifest: {error}"
-        ))
+        )))
     })?;
     manifest_content.push(b'\n');
     std::fs::write(staging.path().join(MANIFEST_FILE), manifest_content)?;
@@ -166,9 +166,12 @@ pub(crate) fn materialize(
         if had_previous && let Err(restore_error) = std::fs::rename(&backup, &target) {
             let retained_backup = backup_root.keep();
             let _ = std::fs::remove_dir_all(&staging_path);
-            return Err(LpmError::Registry(format!(
-                "failed to replace package skills: {error}; failed to restore previous skills: {restore_error}. Previous files remain in {}",
-                retained_backup.join("previous").display()
+            return Err(LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "failed to replace package skills: {error}; failed to restore previous skills: {restore_error}. Previous files remain in {}",
+                    retained_backup.join("previous").display()
+                ),
             )));
         }
         let _ = std::fs::remove_dir_all(&staging_path);
@@ -198,9 +201,9 @@ pub(crate) fn mark_added(project_dir: &Path, package: &str) -> Result<(), LpmErr
     }
     manifest.origin = SetOrigin::Added;
     let mut content = serde_json::to_vec_pretty(&manifest).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Json(serde::ser::Error::custom(format!(
             "failed to serialize package skill manifest: {error}"
-        ))
+        )))
     })?;
     content.push(b'\n');
     lpm_common::write_file_atomic(&directory.join(MANIFEST_FILE), content)?;
@@ -256,7 +259,7 @@ pub(crate) fn validate_response(response: &SkillsResponse) -> Result<(), LpmErro
             Some(version) => format!("{}@{version}", response.name),
             None => response.name.clone(),
         };
-        return Err(LpmError::Registry(reason.message(&label)));
+        return Err(LpmError::Skills(reason.message(&label)));
     }
     validate(&response.skills)
 }
@@ -264,25 +267,44 @@ pub(crate) fn validate_response(response: &SkillsResponse) -> Result<(), LpmErro
 /// Refuses `response` unless it describes `package` (`owner.package`) and,
 /// when one was asked for, `version`, and names the version it describes:
 /// a review record is kept for exactly the release the answer was about.
+/// An answer naming a malformed version is refused without repeating it,
+/// since later messages and the skill manifest quote the version, and a
+/// refusal repeats the registry's package name only when it is well formed.
 pub(crate) fn answers_for(
     response: &SkillsResponse,
     package: &str,
     version: Option<&str>,
 ) -> Result<(), LpmError> {
+    let answered = response.version.as_deref();
+    if answered.is_some_and(|answered| lpm_semver::Version::parse(answered).is_err()) {
+        return Err(LpmError::Registry(format!(
+            "the registry's skills answer about {package} names a malformed version"
+        )));
+    }
     let named = response
         .name
         .strip_prefix("@lpm.dev/")
         .unwrap_or(&response.name);
-    let answered = response.version.as_deref();
     if named != package || answered.is_none() || (version.is_some() && answered != version) {
+        let answered_for = if is_canonical_package_name(&response.name) {
+            response.name.as_str()
+        } else {
+            "a malformed package name"
+        };
         return Err(LpmError::Registry(format!(
-            "the registry answered for {}@{} when asked about {package}@{}",
-            response.name,
+            "the registry answered for {answered_for}@{} when asked about {package}@{}",
             answered.unwrap_or("an unnamed version"),
             version.unwrap_or("its latest version")
         )));
     }
     Ok(())
+}
+
+/// Whether `name` is an LPM package name exactly as LPM writes one, in its
+/// scoped or short form.
+fn is_canonical_package_name(name: &str) -> bool {
+    lpm_common::PackageName::parse(name)
+        .is_ok_and(|parsed| parsed.scoped() == name || parsed.short() == name)
 }
 
 pub(crate) fn validate(skills: &[Skill]) -> Result<(), LpmError> {
@@ -353,13 +375,13 @@ pub(crate) fn remove(project_dir: &Path, package: &str) -> Result<u64, LpmError>
         Err(error) => return Err(LpmError::Io(error)),
     };
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "refusing to remove package skill path that is not a regular directory: {}",
             directory.display()
         )));
     }
     if materialized_directory_manifest(&directory, &package).is_none() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "package skills contain local changes or an invalid manifest: {}. Back up and move this directory before retrying",
             directory.display()
         )));
@@ -713,9 +735,9 @@ fn materialized_content(skill: &Skill) -> Result<Cow<'_, str>, LpmError> {
 
 fn push_yaml_string(output: &mut String, value: &str) -> Result<(), LpmError> {
     let encoded = serde_json::to_string(value).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Json(serde::ser::Error::custom(format!(
             "failed to encode package skill frontmatter: {error}"
-        ))
+        )))
     })?;
     output.push_str(&encoded);
     Ok(())
@@ -767,6 +789,40 @@ mod tests {
             ..response(None, Some(true), 1)
         };
         assert!(answers_for(&unversioned, "owner.package", Some("1.0.0")).is_err());
+    }
+
+    #[test]
+    fn an_answer_naming_a_malformed_version_is_refused_without_repeating_it() {
+        let malformed = "https://x-access-token:SKILLS-VERSION-SECRET@example.com/\u{1b}[2J";
+        for asked in [None, Some("1.0.0")] {
+            let answer = SkillsResponse {
+                version: Some(malformed.into()),
+                ..response(Some("rejected"), Some(false), 1)
+            };
+
+            let error = answers_for(&answer, "owner.package", asked).unwrap_err();
+
+            let message = error.to_string();
+            assert!(message.contains("owner.package"), "{message}");
+            assert!(
+                !message.contains("SKILLS-VERSION-SECRET") && !message.contains('\u{1b}'),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_for_a_malformed_package_name_is_refused_without_repeating_it() {
+        let answer = SkillsResponse {
+            name: "https://x-access-token:SKILLS-NAME-SECRET@example.com/".into(),
+            ..response(None, Some(true), 1)
+        };
+
+        let error = answers_for(&answer, "owner.package", None).unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("owner.package"), "{message}");
+        assert!(!message.contains("SKILLS-NAME-SECRET"), "{message}");
     }
 
     #[test]
@@ -838,9 +894,10 @@ mod tests {
     fn unavailable_skills_name_the_version_and_keep_existing_skills() {
         let error = validate_response(&response(Some("rejected"), Some(false), 1)).unwrap_err();
 
+        assert_eq!(error.error_code(), "skills");
         assert_eq!(
             error.to_string(),
-            "registry error: package skills for @lpm.dev/owner.package@1.0.0 were rejected by security review; existing skills were kept"
+            "skills error: package skills for @lpm.dev/owner.package@1.0.0 were rejected by security review; existing skills were kept"
         );
     }
 

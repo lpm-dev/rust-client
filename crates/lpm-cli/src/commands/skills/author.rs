@@ -61,7 +61,8 @@ impl ValidationReport {
 /// names one, else of the project.
 pub(crate) fn validate_project(project_dir: &Path) -> Result<ValidationReport, LpmError> {
     let canonical = project_dir.canonicalize().map_err(LpmError::Io)?;
-    let root = crate::commands::publish_common::open_tarball_source_root(&canonical)?;
+    let root = crate::commands::publish_common::open_tarball_source_root(&canonical)
+        .map_err(skills_path_error)?;
     let directory = match lpm_common::read_text_file_capped_nofollow(
         &canonical.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
@@ -80,7 +81,8 @@ pub(crate) fn validate_project(project_dir: &Path) -> Result<ValidationReport, L
         return validate_publish_directory(&root, project_dir);
     };
     let published_path = project_dir.join(&relative);
-    let published = crate::commands::publish_common::open_cap_directory_path(&root, &relative)?
+    let published = crate::commands::publish_common::open_cap_directory_path(&root, &relative)
+        .map_err(skills_path_error)?
         .ok_or_else(|| {
             LpmError::PackageJson(format!(
                 "package.json publishConfig.directory does not exist or is not a safe directory: {}",
@@ -119,7 +121,7 @@ pub(crate) fn validate_publish_directory(
             });
         }
         Err(_) => {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "package skill path is unsafe: {}",
                 project_path.join(AUTHORED_SKILLS_DIR).display()
             )));
@@ -393,18 +395,38 @@ fn read_skill_file(
         skills_dir,
         Path::new(path),
         &format!("{SKILLS_PREFIX}{path}"),
-    )?;
+    )
+    .map_err(skills_path_error)?;
     let mut bytes = Vec::with_capacity(size as usize);
     file.take(lpm_skill::MAX_SKILL_SIZE + 1)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
+/// Reports a publish helper's refusal of a path the skills check opens, or
+/// its failure to open one, as a skills failure, keeping its message and,
+/// for an I/O failure whose message doesn't say it, its kind.
+fn skills_path_error(error: LpmError) -> LpmError {
+    match error {
+        LpmError::Publish(message) => LpmError::Skills(message),
+        LpmError::Io(error) => {
+            let message = error.to_string();
+            let kind = error.kind().to_string();
+            if message.to_lowercase().contains(&kind) {
+                LpmError::Skills(message)
+            } else {
+                LpmError::Skills(format!("{message} ({kind})"))
+            }
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn compute_digest(project_dir: &Path) -> Result<String, LpmError> {
     let report = validate_project(project_dir)?;
     if !report.is_valid() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "cannot compute package skill digest: {}",
             report.errors.join(", ")
         )));
@@ -444,6 +466,23 @@ mod tests {
             std::fs::write(path, content).unwrap();
         }
         project
+    }
+
+    #[test]
+    fn a_project_directory_that_cannot_be_opened_is_a_skills_error() {
+        let parent = tempfile::tempdir().unwrap();
+        let not_a_directory = parent.path().join("project");
+        std::fs::write(&not_a_directory, "a file where the project should be").unwrap();
+
+        let error = validate_project(&not_a_directory).unwrap_err();
+
+        assert_eq!(error.error_code(), "skills", "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("failed to open publish source directory")
+                && message.contains("project"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -560,6 +599,22 @@ mod tests {
             report.errors,
             ["lpm-skills/linked.md: package skill entries must not be symlinks"]
         );
+    }
+
+    #[test]
+    fn a_skill_file_that_changed_before_it_was_read_is_a_skills_error() {
+        let project = project_with_skills(&[("usage.md", valid_skill("usage"))]);
+        let skills_dir = cap_std::fs::Dir::open_ambient_dir(
+            project.path().join("lpm-skills"),
+            cap_std::ambient_authority(),
+        )
+        .unwrap();
+        std::fs::remove_file(project.path().join("lpm-skills/usage.md")).unwrap();
+
+        let error = read_skill_file(&skills_dir, "usage.md", 0).unwrap_err();
+
+        assert_eq!(error.error_code(), "skills");
+        assert!(error.to_string().contains("lpm-skills/usage.md"), "{error}");
     }
 
     #[test]

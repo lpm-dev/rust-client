@@ -1310,9 +1310,10 @@ async fn skills_add_lpm_package_rejects_standalone_full_depth_flag() {
         .output()
         .expect("failed to add package-published skills with --full-depth");
 
-    assert!(
-        !output.status.success(),
-        "package-published skill add must reject standalone-only --full-depth"
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "package-published skill add must reject standalone-only --full-depth as a usage error"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

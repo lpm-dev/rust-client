@@ -94,7 +94,7 @@ pub(crate) fn write_tree(
             SkillEntryKind::Directory => directory.create_dir_all(&entry.path)?,
             SkillEntryKind::File => {
                 let Some(content) = entry.content.as_deref() else {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Skills(format!(
                         "skill `{skill}` file {} was not read",
                         entry.path
                     )));
@@ -105,7 +105,7 @@ pub(crate) fn write_tree(
                 write_read_only(directory, &entry.path, content)?;
             }
             SkillEntryKind::Symlink | SkillEntryKind::Other => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Skills(format!(
                     "skill `{skill}` entry {} is not a file or directory",
                     entry.path
                 )));
@@ -144,7 +144,7 @@ pub(crate) fn snapshot_entries(
     skill: &str,
 ) -> Result<Vec<SkillDirectoryEntry>, LpmError> {
     let root = open_root(site)?
-        .ok_or_else(|| LpmError::Registry(format!("LPM's copy of `{skill}` is missing")))?;
+        .ok_or_else(|| LpmError::Skills(format!("LPM's copy of `{skill}` is missing")))?;
     Ok(super::discovery::read_skill_tree(
         &root.open_dir_nofollow(skill)?,
     )?)

@@ -45,7 +45,7 @@ pub enum SkillsCmd {
     /// Diagnose managed agent targets and externally discovered broken links.
     Doctor(DoctorArgs),
     /// Resolve managed standalone sources again and preview their changes.
-    Update(ManageArgs),
+    Update(UpdateArgs),
     /// Remove managed standalone skills and their agent targets.
     #[command(visible_alias = "rm")]
     Remove(ManageArgs),
@@ -148,11 +148,32 @@ pub struct DoctorArgs {
 #[derive(Debug, Args, Default)]
 pub struct ManageArgs {
     /// Managed skill names. Omit only with `--all`.
-    #[arg(value_name = "SKILL")]
+    #[arg(value_name = "SKILL", required_unless_present = "all")]
     pub selectors: Vec<String>,
     /// Restrict the operation to these agent targets.
     #[arg(long, value_enum, value_name = "AGENT")]
     pub agent: Vec<AgentTarget>,
+    /// Operate on global managed skills instead of the current project.
+    #[arg(long)]
+    pub global: bool,
+    /// Select every managed skill in the chosen scope.
+    #[arg(long)]
+    pub all: bool,
+    /// Print the mutation plan without applying it.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Confirm a non-interactive mutation.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+/// `lpm skills update` refreshes the content every enabled target of a skill
+/// shares, so unlike [`ManageArgs`] it takes no `--agent`.
+#[derive(Debug, Args, Default)]
+pub struct UpdateArgs {
+    /// Managed skill names. Omit only with `--all`.
+    #[arg(value_name = "SKILL", required_unless_present = "all")]
+    pub selectors: Vec<String>,
     /// Operate on global managed skills instead of the current project.
     #[arg(long)]
     pub global: bool,
@@ -399,7 +420,7 @@ fn prompt_for_source(source: Option<String>, json_output: bool) -> Result<String
         return Ok(source);
     }
     if !is_interactive(json_output) {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Skills(
             "a source is required outside a TTY; pass `lpm skills add <source>`".into(),
         ));
     }
@@ -424,10 +445,10 @@ fn prompt_for_source(source: Option<String>, json_output: bool) -> Result<String
         .map_err(crate::prompt::prompt_err)?;
     let source = source.trim();
     if source.is_empty() {
-        return Err(LpmError::Registry("a skill source is required".into()));
+        return Err(LpmError::Skills("a skill source is required".into()));
     }
     if kind == "package" && !source.starts_with("@lpm.dev/") {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Skills(
             "LPM.dev package sources must start with `@lpm.dev/`".into(),
         ));
     }
@@ -448,20 +469,21 @@ async fn add_package_skills(
         || args.copy
         || args.full_depth
     {
-        return Err(LpmError::Registry(
-            "`--skill`, `--agent`, scope, `--copy`, and `--full-depth` apply only to standalone skills; package-published skills are materialized as one package-owned set".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "`--skill`, `--agent`, scope, `--copy`, and `--full-depth` apply only to standalone skills; package-published skills are materialized as one package-owned set".into(),
+        });
     }
     let name = lpm_common::PackageName::parse(package)?;
     let version = package
         .strip_prefix("@lpm.dev/")
         .and_then(|spec| spec.split_once('@').map(|(_, version)| version));
     if let Some(version) = version {
-        lpm_semver::Version::parse(version).map_err(|_| {
-            LpmError::Registry(
+        lpm_semver::Version::parse(version).map_err(|_| LpmError::Usage {
+            kind: lpm_common::UsageKind::ValueValidation,
+            message:
                 "package skills require an exact version, such as @lpm.dev/owner.package@1.0.0"
                     .into(),
-            )
         })?;
     }
     let response = client.get_skills(&name.short(), version).await?;
@@ -568,7 +590,7 @@ fn select_skills<'a>(
     json_output: bool,
 ) -> Result<Vec<&'a source::DiscoveredSkill>, LpmError> {
     if discovered.is_empty() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::NotFound(
             "no standard SKILL.md skills found".into(),
         ));
     }
@@ -587,7 +609,7 @@ fn select_skills<'a>(
                 .map(|skill| skill.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::NotFound(format!(
                 "requested skill was not discovered; available: {available}"
             )));
         }
@@ -597,9 +619,14 @@ fn select_skills<'a>(
         return Ok(vec![&discovered[0]]);
     }
     if !is_interactive(json_output) {
-        return Err(LpmError::Registry(
-            "multiple skills were discovered; pass `--skill <name>` or `--skill '*'`".into(),
-        ));
+        let candidates = discovered
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(LpmError::Ambiguous(format!(
+            "multiple skills were discovered ({candidates}); pass `--skill <name>` or `--skill '*'`"
+        )));
     }
     let mut prompt = cliclack::multiselect("Select skills  (space=toggle  a=all  enter=confirm)");
     for skill in discovered {
@@ -614,7 +641,7 @@ fn select_skills<'a>(
     }
     let selected_names: Vec<String> = prompt.interact().map_err(crate::prompt::prompt_err)?;
     if selected_names.is_empty() {
-        return Err(LpmError::Registry("no skills selected".into()));
+        return Err(LpmError::ConfirmationDeclined("no skills selected".into()));
     }
     let selected_names: BTreeSet<_> = selected_names.into_iter().collect();
     Ok(discovered
@@ -635,7 +662,7 @@ fn choose_scope(
         return Ok(managed::Scope::Global);
     }
     if !is_interactive(json_output) {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Skills(
             "standalone installs outside a TTY require `--project` or `--global`".into(),
         ));
     }
@@ -661,7 +688,7 @@ fn choose_agents(
         return Ok(requested.to_vec());
     }
     if !is_interactive(json_output) {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Skills(
             "standalone installs outside a TTY require at least one `--agent`".into(),
         ));
     }
@@ -670,7 +697,7 @@ fn choose_agents(
         .filter(|agent| skills.iter().all(|skill| skill.supports(*agent)))
         .collect();
     if compatible.is_empty() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Skills(
             "the selected skills have no common compatible agent target".into(),
         ));
     }
@@ -688,7 +715,9 @@ fn choose_agents(
         .interact()
         .map_err(crate::prompt::prompt_err)?;
     if agents.is_empty() {
-        return Err(LpmError::Registry("no agent targets selected".into()));
+        return Err(LpmError::ConfirmationDeclined(
+            "no agent targets selected".into(),
+        ));
     }
     Ok(agents)
 }
@@ -1242,7 +1271,7 @@ fn validate_skills(project_dir: &Path, json_output: bool) -> Result<(), LpmError
                 "total_size_bytes": report.total_size_bytes,
                 "quality_impact": if report.valid_files.len() >= 3 { 10 } else if !report.valid_files.is_empty() { 7 } else { 0 },
             }))
-            .map_err(|error| LpmError::Registry(format!("failed to serialize validation result: {error}")))?
+            .map_err(|error| LpmError::Json(serde::ser::Error::custom(format!("failed to serialize validation result: {error}"))))?
         );
     } else {
         if !report.skill_directories.is_empty() || !report.skill_directory_problems.is_empty() {
@@ -1392,13 +1421,13 @@ fn clean_skills(project_dir: &Path, args: CleanArgs, json_output: bool) -> Resul
     for target in &plan.targets {
         let directory = std::path::PathBuf::from(&target.directory);
         let metadata = std::fs::symlink_metadata(&directory).map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Skills(format!(
                 "refusing to clean package skill directory whose type changed after preview: {} ({error})",
                 directory.display()
             ))
         })?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "refusing to clean package skill directory whose type changed after preview: {}",
                 directory.display()
             )));
@@ -1410,7 +1439,7 @@ fn clean_skills(project_dir: &Path, args: CleanArgs, json_output: bool) -> Resul
         if directory.file_name().and_then(|name| name.to_str()) != Some(expected_package)
             || !package::is_materialized_directory(&directory)
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "refusing to clean package skill directory whose ownership changed after preview: {}",
                 directory.display()
             )));
@@ -1455,7 +1484,7 @@ fn plan_package_clean(skills_dir: &Path) -> Result<PackageCleanPlan, LpmError> {
         Err(error) => return Err(LpmError::Io(error)),
     };
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "refusing to clean package skill path that is not a regular directory: {}",
             skills_dir.display()
         )));
@@ -1599,9 +1628,9 @@ fn print_clean_json(
     }
     println!(
         "{}",
-        serde_json::to_string_pretty(&output).map_err(|error| LpmError::Registry(format!(
-            "failed to serialize cleanup result: {error}"
-        )))?
+        serde_json::to_string_pretty(&output).map_err(|error| LpmError::Json(
+            serde::ser::Error::custom(format!("failed to serialize cleanup result: {error}"))
+        ))?
     );
     Ok(())
 }

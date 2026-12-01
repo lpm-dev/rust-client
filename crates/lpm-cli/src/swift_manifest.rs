@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod paths;
 mod requirement_edit;
+mod tool_output;
+
+use tool_output::run_forwarding_output;
+pub(crate) use tool_output::{swift_failure_reason, tool_diagnostic};
 
 const SWIFT_PROCESS_OUTPUT_LIMIT: usize = lpm_common::CONFIG_FILE_SIZE_CAP_BYTES as usize;
 
@@ -60,14 +64,14 @@ fn spm_targets_with_program(
     let output = run_bounded_swift_output(command, "swift package dump-package")?;
 
     if !output.status.success() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Swift(format!(
             "swift package dump-package failed: {}",
             swift_failure_reason(&output.status, &output.stderr)
         )));
     }
 
     let manifest: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| LpmError::Registry(format!("failed to parse manifest: {e}")))?;
+        .map_err(|e| LpmError::Swift(format!("failed to parse manifest: {e}")))?;
 
     let targets = manifest
         .get("targets")
@@ -155,7 +159,7 @@ fn validate_registry_identity(value: &str) -> Result<(), LpmError> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Internal(format!(
             "Invalid registry identity: {value:?}"
         )));
     }
@@ -183,10 +187,14 @@ fn validate_regular_single_link_file(
     path: &Path,
     label: &str,
 ) -> Result<std::fs::Metadata, LpmError> {
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| LpmError::Registry(format!("failed to inspect {label}: {error}")))?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("failed to inspect {label}: {error}"),
+        ))
+    })?;
     if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Swift(format!(
             "refusing {label} that is not a regular file: {}",
             path.display()
         )));
@@ -195,7 +203,7 @@ fn validate_regular_single_link_file(
     {
         use std::os::unix::fs::MetadataExt as _;
         if metadata.nlink() != 1 {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Swift(format!(
                 "refusing hard-linked {label}: {}",
                 path.display()
             )));
@@ -207,22 +215,32 @@ fn validate_regular_single_link_file(
 fn read_managed_text(path: &Path, label: &str) -> Result<String, LpmError> {
     let metadata = validate_regular_single_link_file(path, label)?;
     if metadata.len() > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Swift(format!(
             "{label} exceeds the {} byte input limit: {}",
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
             path.display()
         )));
     }
-    lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-        .map_err(|error| LpmError::Registry(format!("failed to read {label}: {error}")))
+    lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES).map_err(
+        |error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to read {label}: {error}"),
+            ))
+        },
+    )
 }
 
 fn write_managed_text(path: &Path, label: &str, content: &str) -> Result<(), LpmError> {
     if path.exists() {
         validate_regular_single_link_file(path, label)?;
     }
-    lpm_common::write_file_atomic(path, content)
-        .map_err(|error| LpmError::Registry(format!("failed to write {label}: {error}")))
+    lpm_common::write_file_atomic(path, content).map_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("failed to write {label}: {error}"),
+        ))
+    })
 }
 
 fn replace_managed_text(
@@ -233,7 +251,7 @@ fn replace_managed_text(
 ) -> Result<(), LpmError> {
     let current = read_managed_text(path, label)?;
     if current != expected {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Swift(format!(
             "{label} changed during the operation: {}",
             path.display()
         )));
@@ -245,7 +263,7 @@ fn ensure_real_directory(path: &Path, label: &str) -> Result<(), LpmError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_dir() {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Swift(format!(
                     "refusing {label} that is not a real directory: {}",
                     path.display()
                 )));
@@ -253,16 +271,16 @@ fn ensure_real_directory(path: &Path, label: &str) -> Result<(), LpmError> {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir(path).map_err(|error| {
-                LpmError::Registry(format!(
-                    "failed to create {label} {}: {error}",
-                    path.display()
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("failed to create {label} {}: {error}", path.display()),
                 ))
             })?;
         }
         Err(error) => {
-            return Err(LpmError::Registry(format!(
-                "failed to inspect {label} {}: {error}",
-                path.display()
+            return Err(LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to inspect {label} {}: {error}", path.display()),
             )));
         }
     }
@@ -296,26 +314,6 @@ pub(crate) fn sanitize_swift_environment(command: &mut std::process::Command) {
         if sensitive_swift_environment_key(&key) {
             command.env_remove(key);
         }
-    }
-}
-
-/// The longest stretch of a failed Swift command's diagnostics a message shows.
-const SWIFT_DIAGNOSTIC_CHARS: usize = 4096;
-
-/// Why a Swift command failed: how it ended (an exit status, or the signal
-/// that killed it), then its diagnostics made safe for one terminal line, or
-/// that it printed none.
-pub(crate) fn swift_failure_reason(status: &std::process::ExitStatus, stderr: &[u8]) -> String {
-    let diagnostic = String::from_utf8_lossy(stderr)
-        .trim()
-        .chars()
-        .take(SWIFT_DIAGNOSTIC_CHARS)
-        .collect::<String>();
-    let diagnostic = lpm_common::sanitize_terminal_inline(&diagnostic);
-    if diagnostic.trim().is_empty() {
-        format!("{status}, without output")
-    } else {
-        format!("{status}: {}", diagnostic.trim())
     }
 }
 
@@ -832,7 +830,7 @@ fn spawn_cancelable_command<'a>(
     display_name: &str,
 ) -> Result<SpawnedCancelableChild<'a>, LpmError> {
     if cancel.is_some_and(ProcessCancellation::is_cancelled) {
-        return Err(LpmError::Registry(format!("{display_name} was cancelled")));
+        return Err(LpmError::Swift(format!("{display_name} was cancelled")));
     }
 
     #[cfg(unix)]
@@ -859,7 +857,7 @@ fn spawn_cancelable_command<'a>(
     let windows_job = if cancel.is_some() {
         use std::os::windows::process::CommandExt as _;
         let job = lpm_common::process_job::ProcessJob::new().map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Swift(format!(
                 "failed to create Windows Job for {display_name}: {error}"
             ))
         })?;
@@ -873,7 +871,7 @@ fn spawn_cancelable_command<'a>(
 
     let mut child = command
         .spawn()
-        .map_err(|error| LpmError::Registry(format!("failed to run {display_name}: {error}")))?;
+        .map_err(|error| LpmError::Swift(format!("failed to run {display_name}: {error}")))?;
 
     #[cfg(windows)]
     if let Some(job) = &windows_job
@@ -884,7 +882,7 @@ fn spawn_cancelable_command<'a>(
         let _ = job.end(std::time::Duration::from_millis(500));
         let _ = child.kill();
         let _ = child.wait();
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Swift(format!(
             "failed to attach {display_name} to Windows Job: {error}"
         )));
     }
@@ -897,7 +895,7 @@ fn spawn_cancelable_command<'a>(
             let pid = libc::pid_t::try_from(child.id()).map_err(|_| {
                 let _ = child.kill();
                 let _ = child.wait();
-                LpmError::Registry(format!("invalid process ID for {display_name}"))
+                LpmError::Internal(format!("invalid process ID for {display_name}"))
             })?;
             pgid = Some(pid);
             ActiveChild::UnixProcessGroup(pid)
@@ -923,7 +921,7 @@ fn spawn_cancelable_command<'a>(
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(LpmError::Registry(format!("{display_name} was cancelled")));
+                return Err(LpmError::Swift(format!("{display_name} was cancelled")));
             }
         }
     } else {
@@ -970,17 +968,19 @@ fn wait_child_until_exited_unreaped(
             if err.raw_os_error() == Some(libc::ECHILD) {
                 spawned.may_be_reaped = true;
             }
-            return Err(LpmError::Registry(format!(
-                "failed to wait for {display_name}: {err}"
+            return Err(LpmError::Io(std::io::Error::new(
+                err.kind(),
+                format!("failed to wait for {display_name}: {err}"),
             )));
         }
     }
     let _ = cancel;
-    spawned
-        .child
-        .wait()
-        .map(Some)
-        .map_err(|error| LpmError::Registry(format!("failed to wait for {display_name}: {error}")))
+    spawned.child.wait().map(Some).map_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("failed to wait for {display_name}: {error}"),
+        ))
+    })
 }
 
 fn reap_spawned_child(
@@ -1002,11 +1002,14 @@ fn reap_spawned_child(
     let status = match already_reaped {
         Some(status) => Ok(status),
         None => spawned.child.wait().map_err(|error| {
-            LpmError::Registry(format!("failed to wait for {display_name}: {error}"))
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to wait for {display_name}: {error}"),
+            ))
         }),
     };
     if was_cancelled {
-        return Err(LpmError::Registry(format!("{display_name} was cancelled")));
+        return Err(LpmError::Swift(format!("{display_name} was cancelled")));
     }
     status
 }
@@ -1181,8 +1184,9 @@ fn drain_pipes_unix(
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(LpmError::Registry(format!(
-                "failed to poll {display_name} output pipes: {err}"
+            return Err(LpmError::Io(std::io::Error::new(
+                err.kind(),
+                format!("failed to poll {display_name} output pipes: {err}"),
             )));
         }
 
@@ -1212,8 +1216,9 @@ fn drain_pipes_unix(
                     break;
                 }
                 Err(error) => {
-                    return Err(LpmError::Registry(format!(
-                        "failed to read {display_name} stdout: {error}"
+                    return Err(LpmError::Io(std::io::Error::new(
+                        error.kind(),
+                        format!("failed to read {display_name} stdout: {error}"),
                     )));
                 }
             }
@@ -1235,8 +1240,9 @@ fn drain_pipes_unix(
                     break;
                 }
                 Err(error) => {
-                    return Err(LpmError::Registry(format!(
-                        "failed to read {display_name} stderr: {error}"
+                    return Err(LpmError::Io(std::io::Error::new(
+                        error.kind(),
+                        format!("failed to read {display_name} stderr: {error}"),
                     )));
                 }
             }
@@ -1259,11 +1265,11 @@ pub(crate) fn run_bounded_swift_output_cancelable(
     let mut spawned = spawn_cancelable_command(command, cancel, display_name)?;
     let stdout =
         spawned.child.stdout.take().ok_or_else(|| {
-            LpmError::Registry(format!("failed to capture {display_name} stdout"))
+            LpmError::Internal(format!("failed to capture {display_name} stdout"))
         })?;
     let stderr =
         spawned.child.stderr.take().ok_or_else(|| {
-            LpmError::Registry(format!("failed to capture {display_name} stderr"))
+            LpmError::Internal(format!("failed to capture {display_name} stderr"))
         })?;
 
     #[cfg(unix)]
@@ -1283,7 +1289,7 @@ pub(crate) fn run_bounded_swift_output_cancelable(
         };
         let status = reap_spawned_child(&mut spawned, cancel, already_reaped, display_name)?;
         if stdout_exceeded || stderr_exceeded {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Swift(format!(
                 "{display_name} output exceeded the {} byte limit",
                 SWIFT_PROCESS_OUTPUT_LIMIT
             )));
@@ -1303,22 +1309,31 @@ pub(crate) fn run_bounded_swift_output_cancelable(
             let stderr_reader =
                 std::thread::spawn(move || read_bounded_pipe(stderr, SWIFT_PROCESS_OUTPUT_LIMIT));
             let status = spawned.child.wait().map_err(|error| {
-                LpmError::Registry(format!("failed to wait for {display_name}: {error}"))
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("failed to wait for {display_name}: {error}"),
+                ))
             })?;
             let (stdout, stdout_exceeded) = stdout_reader
                 .join()
-                .map_err(|_| LpmError::Registry(format!("{display_name} stdout reader panicked")))?
+                .map_err(|_| LpmError::Internal(format!("{display_name} stdout reader panicked")))?
                 .map_err(|error| {
-                    LpmError::Registry(format!("failed to read {display_name} stdout: {error}"))
+                    LpmError::Io(std::io::Error::new(
+                        error.kind(),
+                        format!("failed to read {display_name} stdout: {error}"),
+                    ))
                 })?;
             let (stderr, stderr_exceeded) = stderr_reader
                 .join()
-                .map_err(|_| LpmError::Registry(format!("{display_name} stderr reader panicked")))?
+                .map_err(|_| LpmError::Internal(format!("{display_name} stderr reader panicked")))?
                 .map_err(|error| {
-                    LpmError::Registry(format!("failed to read {display_name} stderr: {error}"))
+                    LpmError::Io(std::io::Error::new(
+                        error.kind(),
+                        format!("failed to read {display_name} stderr: {error}"),
+                    ))
                 })?;
             if stdout_exceeded || stderr_exceeded {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Swift(format!(
                     "{display_name} output exceeded the {} byte limit",
                     SWIFT_PROCESS_OUTPUT_LIMIT
                 )));
@@ -1406,23 +1421,29 @@ pub(crate) fn run_bounded_swift_output_cancelable(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
             .ok_or_else(|| {
-                LpmError::Registry(format!("{display_name} stdout reader did not finish"))
+                LpmError::Internal(format!("{display_name} stdout reader did not finish"))
             })?
             .map_err(|error| {
-                LpmError::Registry(format!("failed to read {display_name} stdout: {error}"))
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("failed to read {display_name} stdout: {error}"),
+                ))
             })?;
         let (stderr, stderr_exceeded) = stderr_slot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
             .ok_or_else(|| {
-                LpmError::Registry(format!("{display_name} stderr reader did not finish"))
+                LpmError::Internal(format!("{display_name} stderr reader did not finish"))
             })?
             .map_err(|error| {
-                LpmError::Registry(format!("failed to read {display_name} stderr: {error}"))
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("failed to read {display_name} stderr: {error}"),
+                ))
             })?;
         if stdout_exceeded || stderr_exceeded {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Swift(format!(
                 "{display_name} output exceeded the {} byte limit",
                 SWIFT_PROCESS_OUTPUT_LIMIT
             )));
@@ -1972,7 +1993,7 @@ pub fn reconcile_registry_dependencies(
     }
 
     let (package_open, package_close) = find_package_call(&content)
-        .ok_or_else(|| LpmError::Registry("Could not find Package(...) in Package.swift".into()))?;
+        .ok_or_else(|| LpmError::Swift("Could not find Package(...) in Package.swift".into()))?;
     let deps_array =
         find_direct_argument_array(&content, package_open, package_close, "dependencies");
     let mut existing_pkg_calls: HashMap<String, CallSpan> = HashMap::new();
@@ -1994,7 +2015,7 @@ pub fn reconcile_registry_dependencies(
                 })
         })
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Swift(format!(
                 "Could not find target '{target_name}' in Package.swift"
             ))
         })?;
@@ -2100,7 +2121,7 @@ pub fn reconcile_registry_dependencies(
             new_deps.push_str(trailing_indent);
             (insertion..insertion, new_deps)
         } else {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "Could not find 'dependencies:' in Package.swift".into(),
             ));
         };
@@ -2260,7 +2281,7 @@ fn insert_into_dependencies_array(
 ) -> Result<String, LpmError> {
     let _ = before_keyword;
     let (package_open, package_close) = find_package_call(content)
-        .ok_or_else(|| LpmError::Registry("Could not find Package(...) in Package.swift".into()))?;
+        .ok_or_else(|| LpmError::Swift("Could not find Package(...) in Package.swift".into()))?;
 
     let (bracket_start, close_pos) = match find_direct_argument_array(
         content,
@@ -2289,7 +2310,7 @@ fn insert_into_dependencies_array(
                 new_content.push_str(&content[insertion..]);
                 return Ok(new_content);
             }
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "Could not find 'dependencies:' in Package.swift".into(),
             ));
         }
@@ -2365,7 +2386,7 @@ fn insert_into_target_deps(
     entry: &str,
 ) -> Result<String, LpmError> {
     let target = target_call(content, target_name).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Swift(format!(
             "Could not find target '{target_name}' in Package.swift"
         ))
     })?;
@@ -2656,7 +2677,7 @@ pub(crate) fn run_swift_resolve_with_force_cancelable(
     cancel: Option<&ProcessCancellation>,
 ) -> Result<(), LpmError> {
     if cancel.is_some_and(ProcessCancellation::is_cancelled) {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Swift(
             "swift package resolve was cancelled".into(),
         ));
     }
@@ -2665,19 +2686,15 @@ pub(crate) fn run_swift_resolve_with_force_cancelable(
         command.args(["package", "reset"]);
         paths::append_to(&mut command)?;
         command.current_dir(project_dir);
-        let mut spawned = spawn_cancelable_command(command, cancel, "swift package reset")?;
-        let already_reaped =
-            wait_child_until_exited_unreaped(&mut spawned, cancel, "swift package reset")?;
-        let status =
-            reap_spawned_child(&mut spawned, cancel, already_reaped, "swift package reset")?;
+        let status = run_forwarding_output(command, cancel, "swift package reset")?;
         if !status.success() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "Swift package reset failed before the forced install".into(),
             ));
         }
     }
     if cancel.is_some_and(ProcessCancellation::is_cancelled) {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Swift(
             "swift package resolve was cancelled".into(),
         ));
     }
@@ -2687,22 +2704,11 @@ pub(crate) fn run_swift_resolve_with_force_cancelable(
     if force {
         command.arg("--disable-dependency-cache");
     }
-    command
-        .current_dir(project_dir)
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
-    let mut spawned = spawn_cancelable_command(command, cancel, "swift package resolve")?;
-    let already_reaped =
-        wait_child_until_exited_unreaped(&mut spawned, cancel, "swift package resolve")?;
-    let status = reap_spawned_child(
-        &mut spawned,
-        cancel,
-        already_reaped,
-        "swift package resolve",
-    )?;
+    command.current_dir(project_dir);
+    let status = run_forwarding_output(command, cancel, "swift package resolve")?;
 
     if !status.success() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Swift(
             "swift package resolve failed after automatic Registry setup. See the Swift output \
              above for the actual cause. If Registry configuration or the signing roots are \
              stale or corrupt, repair them with `lpm swift-registry --force`."
@@ -2725,21 +2731,27 @@ struct ResolvedSwiftDependency {
 pub fn validate_swift_dependency_graph(
     project_dir: &Path,
 ) -> Result<lpm_registry::ManagedInstallGraph, LpmError> {
-    let mut command = swift_command();
+    validate_swift_dependency_graph_with_program(project_dir, std::ffi::OsStr::new("swift"))
+}
+
+fn validate_swift_dependency_graph_with_program(
+    project_dir: &Path,
+    program: &std::ffi::OsStr,
+) -> Result<lpm_registry::ManagedInstallGraph, LpmError> {
+    let mut command = swift_command_for(program);
     command
         .args(["package", "show-dependencies", "--format", "json"])
         .current_dir(project_dir);
     paths::append_to(&mut command)?;
     let output = run_bounded_swift_output(command, "swift package show-dependencies")?;
     if !output.status.success() {
-        let diagnostic = String::from_utf8_lossy(&output.stderr);
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Swift(format!(
             "Swift dependency validation failed: {}. Check required products and dependency compatibility.",
-            lpm_common::sanitize_terminal_inline(&diagnostic),
+            tool_diagnostic(&output.stderr),
         )));
     }
     let graph: ResolvedSwiftDependency = serde_json::from_slice(&output.stdout)
-        .map_err(|error| LpmError::Registry(format!("Invalid Swift dependency graph: {error}")))?;
+        .map_err(|error| LpmError::Swift(format!("Invalid Swift dependency graph: {error}")))?;
     resolved_swift_install_graph(&graph)
 }
 
@@ -2760,7 +2772,7 @@ fn resolved_swift_install_graph(
     while let Some((dependency, parent)) = pending.pop() {
         visited += 1;
         if visited > lpm_registry::MAX_MANAGED_POOL_INSTALL_NODES {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "Swift dependency graph exceeds 10000 nodes".into(),
             ));
         }
@@ -2768,14 +2780,14 @@ fn resolved_swift_install_graph(
             .identity
             .as_deref()
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| LpmError::Registry("Swift dependency has no identity".into()))?;
+            .ok_or_else(|| LpmError::Swift("Swift dependency has no identity".into()))?;
         let native_identity = (dependency.url == dependency.identity)
             .then(|| identity.strip_prefix("lpmdev."))
             .flatten();
         let name = if let Some(identifier) = native_identity {
-            let (owner, name) = identifier.split_once('_').ok_or_else(|| {
-                LpmError::Registry("Invalid LPM Swift dependency identity".into())
-            })?;
+            let (owner, name) = identifier
+                .split_once('_')
+                .ok_or_else(|| LpmError::Swift("Invalid LPM Swift dependency identity".into()))?;
             PackageName::parse(&format!("@lpm.dev/{owner}.{name}"))?.scoped()
         } else {
             format!("swift:{identity}")
@@ -2785,13 +2797,13 @@ fn resolved_swift_install_graph(
             .as_deref()
             .filter(|value| !value.is_empty());
         if native_identity.is_some() && version.is_none() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "LPM Swift dependency has no resolved version".into(),
             ));
         }
         let version = version.unwrap_or("unspecified");
         if name.len() > 214 || version.len() > 128 {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "Swift dependency identity or version exceeds the accounting limit".into(),
             ));
         }
@@ -2905,7 +2917,7 @@ fn ensure_wrapper_package_with_hooks(
 
     let check_cancel = || -> Result<(), LpmError> {
         if cancel.is_some_and(ProcessCancellation::is_cancelled) {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "Xcode wrapper scaffolding was cancelled".into(),
             ));
         }
@@ -3027,9 +3039,9 @@ pub(crate) fn reconcile_wrapper_platforms(
     }
     let content = read_managed_text(manifest_path, "LPMDependencies Package.swift")?;
     let (open, close) = find_package_call(&content)
-        .ok_or_else(|| LpmError::Registry("Missing wrapper Package declaration".into()))?;
+        .ok_or_else(|| LpmError::Swift("Missing wrapper Package declaration".into()))?;
     let array = find_direct_argument_array(&content, open, close, "platforms")
-        .ok_or_else(|| LpmError::Registry("Missing managed wrapper platforms array".into()))?;
+        .ok_or_else(|| LpmError::Swift("Missing managed wrapper platforms array".into()))?;
     let mut merged = platforms.clone();
     for call in direct_calls_in_array(&content, array) {
         let name = content[call.start + 1..call.open].trim();
@@ -3040,7 +3052,7 @@ pub(crate) fn reconcile_wrapper_platforms(
             value.trim_matches('"').to_owned()
         };
         let parsed = crate::xcode_project::deployment_version(&version).ok_or_else(|| {
-            LpmError::Registry("Cannot update a nonliteral wrapper deployment target".into())
+            LpmError::Swift("Cannot update a nonliteral wrapper deployment target".into())
         })?;
         let entry = merged
             .entry(name.to_owned())
@@ -3099,7 +3111,7 @@ pub fn reconcile_wrapper_dependencies(
     }
     let exports_path = manifest_path
         .parent()
-        .ok_or_else(|| LpmError::Registry("wrapper manifest has no parent directory".into()))?
+        .ok_or_else(|| LpmError::Internal("wrapper manifest has no parent directory".into()))?
         .join("Sources")
         .join(LPM_DEPS_PACKAGE_NAME)
         .join("Exports.swift");
@@ -3142,7 +3154,7 @@ pub fn remove_wrapper_dependencies(
 
     let exports_path = manifest_path
         .parent()
-        .ok_or_else(|| LpmError::Registry("wrapper manifest has no parent directory".into()))?
+        .ok_or_else(|| LpmError::Internal("wrapper manifest has no parent directory".into()))?
         .join("Sources")
         .join(LPM_DEPS_PACKAGE_NAME)
         .join("Exports.swift");
@@ -3153,8 +3165,9 @@ pub fn remove_wrapper_dependencies(
         )?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
-            return Err(LpmError::Registry(format!(
-                "failed to inspect LPMDependencies Exports.swift: {error}"
+            return Err(LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to inspect LPMDependencies Exports.swift: {error}"),
             )));
         }
     };
@@ -3199,36 +3212,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_swift_failure_names_how_the_process_ended_even_without_output() {
-        use std::os::unix::process::ExitStatusExt;
-
-        let killed = swift_failure_reason(&std::process::ExitStatus::from_raw(9), b"");
-        assert!(killed.starts_with("signal: 9"), "{killed}");
-        assert!(killed.ends_with("without output"), "{killed}");
-
-        let failed = swift_failure_reason(
-            &std::process::ExitStatus::from_raw(1 << 8),
-            b"  error: no such module 'Missing'\n\x1b[31mred\x1b[0m\n",
-        );
-        assert!(
-            failed.starts_with("exit status: 1: error: no such module 'Missing'"),
-            "{failed}"
-        );
-        assert!(!failed.contains('\x1b'), "{failed}");
-
-        let long = swift_failure_reason(
-            &std::process::ExitStatus::from_raw(1 << 8),
-            "x".repeat(10_000).as_bytes(),
-        );
-        assert!(long.chars().count() < 4_200, "{}", long.len());
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn a_failed_dump_package_says_how_swift_ended() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let directory = tempfile::tempdir().unwrap();
+        let _home = swiftpm_home(directory.path());
         let program = directory.path().join("swift-fails");
         std::fs::write(
             &program,
@@ -3246,6 +3234,74 @@ mod tests {
                 "swift package dump-package failed: exit status: 3: error: invalid manifest"
             ),
             "{error}"
+        );
+    }
+
+    /// Holds HOME at `directory` while a test runs `swift`, whose SwiftPM
+    /// paths come from HOME, which other tests change.
+    #[cfg(unix)]
+    fn swiftpm_home(directory: &Path) -> crate::test_env::ScopedEnv {
+        crate::test_env::ScopedEnv::update([
+            ("HOME", Some(directory.as_os_str().to_owned())),
+            ("XDG_CONFIG_HOME", None),
+        ])
+    }
+
+    #[cfg(unix)]
+    fn failing_swift(directory: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let program = directory.join("swift-fails");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\necho 'error: failed to clone https://x-access-token:SWIFT-SECRET@github.com/org/repo.git?token=QUERY-SECRET' >&2\nprintf 'error: failed to clone https://x-access-token:\\033[31mCOLORED-SECRET\\033[0m@github.com/org/colored.git\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_dump_package_leaves_out_url_credentials_swift_printed() {
+        let directory = tempfile::tempdir().unwrap();
+        let _home = swiftpm_home(directory.path());
+        let program = failing_swift(directory.path());
+
+        let error = spm_targets_with_program(directory.path(), program.as_os_str()).unwrap_err();
+
+        let message = error.to_string();
+        assert_eq!(error.error_code(), "swift");
+        assert!(message.contains("github.com/org/repo.git"), "{message}");
+        assert!(message.contains("github.com/org/colored.git"), "{message}");
+        assert!(
+            !message.contains("SWIFT-SECRET")
+                && !message.contains("QUERY-SECRET")
+                && !message.contains("COLORED-SECRET"),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_dependency_validation_leaves_out_url_credentials_swift_printed() {
+        let directory = tempfile::tempdir().unwrap();
+        let _home = swiftpm_home(directory.path());
+        let program = failing_swift(directory.path());
+
+        let error =
+            validate_swift_dependency_graph_with_program(directory.path(), program.as_os_str())
+                .unwrap_err();
+
+        let message = error.to_string();
+        assert_eq!(error.error_code(), "swift");
+        assert!(message.contains("github.com/org/repo.git"), "{message}");
+        assert!(message.contains("github.com/org/colored.git"), "{message}");
+        assert!(
+            !message.contains("SWIFT-SECRET")
+                && !message.contains("QUERY-SECRET")
+                && !message.contains("COLORED-SECRET"),
+            "{message}"
         );
     }
 
@@ -4880,6 +4936,13 @@ let package = Package(
     #[cfg(unix)]
     #[test]
     fn waitid_error_under_ignored_sigchld_unregisters_child_and_leaves_no_stale_pid() {
+        // An ignored SIGCHLD reaps every child of the process, so other
+        // tests' waits would fail with ECHILD while this one runs.
+        if !crate::test_env::alone_in_a_process(
+            "swift_manifest::tests::waitid_error_under_ignored_sigchld_unregisters_child_and_leaves_no_stale_pid",
+        ) {
+            return;
+        }
         struct RestoreSigchld(libc::sighandler_t);
         impl Drop for RestoreSigchld {
             fn drop(&mut self) {
@@ -4890,8 +4953,8 @@ let package = Package(
             }
         }
 
-        // SAFETY: Setting SIGCHLD to SIG_IGN for this single-threaded unit test
-        // and restoring it unconditionally on drop.
+        // SAFETY: Setting SIGCHLD to SIG_IGN in a process that runs only this
+        // test, and restoring it unconditionally on drop.
         let prev = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
         let _restore = RestoreSigchld(prev);
 

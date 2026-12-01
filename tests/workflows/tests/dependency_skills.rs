@@ -1663,6 +1663,50 @@ async fn link_needs_a_selector_or_a_terminal_and_unattended_changes_need_yes() {
     assert!(!project.read_file("package.json").contains("\"skills\""));
 }
 
+#[test]
+fn link_and_unlink_refuse_an_invalid_selector_as_a_usage_error() {
+    let manifest = r#"{"name":"app","version":"1.0.0"}"#;
+    let project = TempProject::empty(manifest);
+
+    for action in ["link", "unlink"] {
+        let output = lpm(&project)
+            .args(["--json", "skills", action, "#pkg:skill(", "--yes"])
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(2), "{}", combined(&output));
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], "usage", "{envelope}");
+        assert!(
+            envelope["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("is not a valid selector")),
+            "{envelope}"
+        );
+    }
+    assert_eq!(project.read_file("package.json"), manifest);
+}
+
+#[test]
+fn link_without_a_selector_or_a_terminal_is_a_skills_error() {
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "skills", "link"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "skills", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("pass a selector")),
+        "{envelope}"
+    );
+}
+
 #[tokio::test]
 async fn unlink_removes_an_equal_entry_or_denies_what_a_broader_one_allows() {
     let (registry, project) =

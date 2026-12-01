@@ -122,11 +122,60 @@ fn mcp_rejects_relative_home_without_editing_project_configs() {
         !output.status.success(),
         "relative HOME must be rejected: {output:?}"
     );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error_code"], "mcp", "{result}");
     assert_eq!(
         std::fs::read_to_string(project.path().join(".claude.json")).unwrap(),
         "{}"
     );
 }
+
+#[test]
+fn mcp_serve_with_json_is_a_usage_error_because_the_protocol_owns_stdout() {
+    let project = TempProject::empty(r#"{"name":"mcp-serve-json"}"#);
+
+    let output = lpm(&project)
+        .args(["mcp", "serve", "--json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error_code"], "usage", "{result}");
+    assert_eq!(result["kind"], "argument_conflict", "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("cannot be combined with `--json`")),
+        "{result}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_setup_reports_an_unreadable_editor_config_as_an_mcp_error_and_leaves_it() {
+    let project = TempProject::empty(r#"{"name":"mcp-broken-config"}"#);
+    let config = project.home().join(".cursor/mcp.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "{ not json").unwrap();
+
+    let output = lpm(&project)
+        .args(["mcp", "setup", "--json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error_code"], "mcp", "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("failed to parse MCP config")),
+        "{result}"
+    );
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "{ not json");
+}
+
 const HOSTILE_SERVER_NAME: &str =
     "safe\nFORGED\rrewritten\u{8}\u{1b}]52;c;AAAA\u{7}\u{0090}hidden\u{009c}end";
 
@@ -514,7 +563,20 @@ impl McpServer {
     }
 
     fn spawn(project: &TempProject, registry_url: &str, stateless: bool) -> Self {
+        Self::spawn_command(
+            lpm_spawnable_with_registry(project, registry_url),
+            stateless,
+        )
+    }
+
+    /// A server logging with `RUST_LOG` set to `filter`.
+    fn spawn_logging(project: &TempProject, registry_url: &str, filter: &str) -> Self {
         let mut command = lpm_spawnable_with_registry(project, registry_url);
+        command.env("RUST_LOG", filter);
+        Self::spawn_command(command, false)
+    }
+
+    fn spawn_command(mut command: std::process::Command, stateless: bool) -> Self {
         command
             .args(["mcp", "serve"])
             .stdin(std::process::Stdio::piped());
@@ -660,6 +722,67 @@ impl Drop for McpServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[tokio::test]
+async fn mcp_serve_refuses_a_client_that_skips_the_handshake_without_repeating_its_message() {
+    let registry = MockRegistry::start().await;
+    let project = TempProject::empty(r#"{"name":"mcp-handshake"}"#);
+    let mut server = McpServer::spawn(&project, &registry.url(), false);
+
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/workspace-source",
+        "params": {
+            "url": "https://x-access-token:MCP-HANDSHAKE-SECRET@github.com/org/repo.git?token=MCP-QUERY-SECRET",
+        },
+    }));
+    let (status, stderr) = server.stop();
+
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("couldn't start"), "{stderr}");
+    for secret in ["MCP-HANDSHAKE-SECRET", "MCP-QUERY-SECRET", "x-access-token"] {
+        assert!(
+            !stderr.contains(secret),
+            "stderr must not show {secret}:\n{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_serve_debug_logging_leaves_out_what_the_client_sent_in_its_handshake() {
+    let registry = MockRegistry::start().await;
+    let project = TempProject::empty(r#"{"name":"mcp-debug-log"}"#);
+    let mut server = McpServer::spawn_logging(&project, &registry.url(), "rmcp=debug");
+
+    let initialized = server.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2099-01-01 MCP-VERSION-SECRET",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "https://x-access-token:MCP-CLIENT-SECRET@github.com/org/repo.git",
+                "version": "MCP-CLIENT-VERSION-SECRET",
+            },
+        }),
+    );
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "lpm");
+    server.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    server.tool_names();
+    let (status, stderr) = server.stop();
+
+    assert!(status.success(), "{stderr}");
+    for secret in [
+        "MCP-VERSION-SECRET",
+        "MCP-CLIENT-SECRET",
+        "MCP-CLIENT-VERSION-SECRET",
+        "x-access-token",
+    ] {
+        assert!(
+            !stderr.contains(secret),
+            "stderr must not show {secret}:\n{stderr}"
+        );
     }
 }
 

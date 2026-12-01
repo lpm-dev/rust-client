@@ -46,17 +46,13 @@ impl Container {
 }
 
 pub(crate) fn containers(directory: &Path, project: &Path) -> Result<Vec<Container>, LpmError> {
-    let canonical = project
-        .canonicalize()
-        .map_err(|e| LpmError::Registry(e.to_string()))?;
-    let boundary = directory
-        .canonicalize()
-        .map_err(|e| LpmError::Registry(e.to_string()))?;
+    let canonical = project.canonicalize()?;
+    let boundary = directory.canonicalize()?;
     let mut parent = project.parent();
     let mut containers = Vec::new();
     while let Some(directory) = parent {
-        for entry in std::fs::read_dir(directory).map_err(|e| LpmError::Registry(e.to_string()))? {
-            let path = entry.map_err(|e| LpmError::Registry(e.to_string()))?.path();
+        for entry in std::fs::read_dir(directory)? {
+            let path = entry?.path();
             if path.extension() == Some(std::ffi::OsStr::new("xcworkspace"))
                 && workspace_projects(&path)?
                     .iter()
@@ -98,9 +94,9 @@ fn output_cancelable(
         } else {
             &result.stderr
         };
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Swift(format!(
             "{operation} failed: {}",
-            lpm_common::sanitize_terminal_inline(&String::from_utf8_lossy(diagnostic))
+            crate::swift_manifest::tool_diagnostic(diagnostic)
         )));
     }
     Ok(result.stdout)
@@ -112,7 +108,7 @@ fn json_cancelable(
     cancel: Option<&crate::swift_manifest::ProcessCancellation>,
 ) -> Result<serde_json::Value, LpmError> {
     serde_json::from_slice(&output_cancelable(command, operation, cancel)?)
-        .map_err(|e| LpmError::Registry(format!("Invalid {operation} JSON: {e}")))
+        .map_err(|e| LpmError::Swift(format!("Invalid {operation} JSON: {e}")))
 }
 
 pub(crate) fn resolve_cancelable(
@@ -121,7 +117,7 @@ pub(crate) fn resolve_cancelable(
 ) -> Result<(), LpmError> {
     for container in containers {
         if cancel.is_some_and(crate::swift_manifest::ProcessCancellation::is_cancelled) {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "Xcode package resolution was cancelled".into(),
             ));
         }
@@ -131,14 +127,14 @@ pub(crate) fn resolve_cancelable(
             let listing = json_cancelable(command, "Xcode scheme discovery", cancel)?;
             let mut schemes = listing["workspace"]["schemes"]
                 .as_array()
-                .ok_or_else(|| LpmError::Registry("Xcode workspace did not report schemes".into()))?
+                .ok_or_else(|| LpmError::Swift("Xcode workspace did not report schemes".into()))?
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect::<Vec<_>>();
             schemes.sort();
             schemes.dedup();
             if schemes.is_empty() || schemes.len() > 128 {
-                return Err(LpmError::Registry(
+                return Err(LpmError::Swift(
                     "Xcode workspace must expose between 1 and 128 schemes for package resolution"
                         .into(),
                 ));
@@ -179,10 +175,10 @@ pub(super) fn deployment_targets_cancelable(
     let configurations = listing["project"]["configurations"]
         .as_array()
         .ok_or_else(|| {
-            LpmError::Registry("Xcode project did not report build configurations".into())
+            LpmError::Swift("Xcode project did not report build configurations".into())
         })?;
     if configurations.is_empty() || configurations.len() > 128 {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Swift(
             "Xcode project must expose between 1 and 128 build configurations".into(),
         ));
     }
@@ -191,7 +187,7 @@ pub(super) fn deployment_targets_cancelable(
         .map(|configuration| {
             configuration
                 .as_str()
-                .ok_or_else(|| LpmError::Registry("Invalid Xcode build configuration".into()))
+                .ok_or_else(|| LpmError::Swift("Invalid Xcode build configuration".into()))
         })
         .collect::<Result<_, _>>()?;
 
@@ -258,7 +254,7 @@ pub(super) fn deployment_targets_cancelable(
         .enumerate()
         .map(|(idx, entry)| {
             entry.ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Swift(format!(
                     "Xcode build settings worker stopped before querying {}",
                     config_names[idx]
                 ))
@@ -276,7 +272,7 @@ pub(super) fn deployment_targets_cancelable(
             })
             .and_then(|row| row["buildSettings"].as_object())
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Swift(format!(
                     "Xcode did not report settings for {target} ({name})"
                 ))
             })?;
@@ -306,7 +302,7 @@ pub(super) fn deployment_targets_cancelable(
                 .filter(|v| !v.is_empty())
             {
                 if deployment_version(value).is_none() {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Swift(format!(
                         "Unresolved {key} for {target} ({name}): {value}"
                     )));
                 }
@@ -320,4 +316,32 @@ pub(super) fn deployment_targets_cancelable(
         }
     }
     Ok(platforms)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_xcodebuild_run_leaves_out_url_credentials_it_printed() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "echo 'fetching https://x-access-token:XCODE-SECRET@github.com/org/repo.git?token=QUERY-SECRET failed' >&2; printf 'fetching https://x-access-token:\\033[31mCOLORED-SECRET\\033[0m@github.com/org/colored.git failed\\n' >&2; exit 1",
+        ]);
+
+        let error =
+            output_cancelable(command, "xcodebuild -resolvePackageDependencies", None).unwrap_err();
+
+        let message = error.to_string();
+        assert_eq!(error.error_code(), "swift");
+        assert!(message.contains("github.com/org/repo.git"), "{message}");
+        assert!(message.contains("github.com/org/colored.git"), "{message}");
+        assert!(
+            !message.contains("XCODE-SECRET")
+                && !message.contains("QUERY-SECRET")
+                && !message.contains("COLORED-SECRET"),
+            "{message}"
+        );
+    }
 }

@@ -425,7 +425,7 @@ pub(crate) fn global_site() -> Result<Site, LpmError> {
 
 fn root_and_site() -> Result<(LpmRoot, Site), LpmError> {
     let home = dirs::home_dir().ok_or_else(|| {
-        LpmError::Registry("could not determine the home folder for global skills".into())
+        LpmError::Skills("could not determine the home folder for global skills".into())
     })?;
     let root = LpmRoot::from_env()?;
     let site = Site::global(&home, root.root());

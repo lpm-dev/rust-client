@@ -3479,6 +3479,51 @@ async fn add_package_skill_fetch_failure_is_nonfatal_and_json_stays_valid() {
 }
 
 #[tokio::test]
+async fn add_warns_about_package_skills_it_could_not_materialize_without_the_error_kind() {
+    let mock = MockRegistry::start().await;
+    let package = "@lpm.dev/owner.widget";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"ecosystem": "js", "files": [{"src": "Widget.ts"}]}),
+        &[("Widget.ts", b"export const widget = true;\n")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    mock.with_package_skills_response(
+        "owner.widget",
+        json!({
+            "name": "owner.widget",
+            "version": "1.0.0",
+            "available": false,
+            "skillsStatus": "rejected",
+            "skills": [],
+        }),
+    )
+    .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["add", package, "--yes", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let warnings = json["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings.iter().any(|warning| warning.as_str()
+            == Some(
+                "source files were added, but package skills for owner.widget could not be materialized: package skills for owner.widget@1.0.0 were rejected by security review; existing skills were kept"
+            )),
+        "{json}"
+    );
+}
+
+#[tokio::test]
 async fn add_records_installed_digest_and_original_backup_for_forced_overwrite() {
     use sha2::{Digest, Sha256};
 

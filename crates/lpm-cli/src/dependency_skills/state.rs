@@ -128,7 +128,7 @@ impl Site {
 /// anything but a plain directory.
 fn open_or_create_plain_dir(parent: &Dir, name: &str, shown: &Path) -> Result<Dir, LpmError> {
     let refuse = |error: io::Error| {
-        LpmError::Registry(format!(
+        LpmError::Skills(format!(
             "refusing to keep linked skills in {}, which is not a plain directory: {error}",
             shown.display()
         ))
@@ -438,7 +438,9 @@ pub(crate) fn write_state(site: &Site, state: &LinkState) -> Result<(), LpmError
     let mut state = state.clone();
     state.schema_version = STATE_VERSION;
     let content = serde_json::to_vec_pretty(&state).map_err(|error| {
-        LpmError::Registry(format!("failed to serialize linked skills: {error}"))
+        LpmError::Json(serde::ser::Error::custom(format!(
+            "failed to serialize linked skills: {error}"
+        )))
     })?;
     lpm_common::write_file_atomic_in_dir_with(&root, std::ffi::OsStr::new(STATE_FILE), |file| {
         use std::io::Write as _;

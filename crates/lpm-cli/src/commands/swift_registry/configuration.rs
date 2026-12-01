@@ -7,7 +7,7 @@ pub(super) fn global_path() -> Result<PathBuf, LpmError> {
 }
 
 fn invalid(path: &Path, detail: impl std::fmt::Display) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Swift(format!(
         "Invalid SwiftPM configuration at {}: {detail}. Correct the existing file before retrying.",
         path.display()
     ))
@@ -41,6 +41,70 @@ fn validate_string(path: &Path, value: &Value, key: &str, location: &str) -> Res
     Ok(())
 }
 
+/// How an error names an `authentication` entry: by its key when that is
+/// the Swift registry LPM configures, `host` with or without a port, as LPM
+/// writes that key itself, and otherwise by its position in the file, since
+/// any other key can be a pasted token or a URL with a credential in it,
+/// however much it looks like a host.
+enum AuthenticationEntry<'a> {
+    Keyed(&'a str),
+    /// The entry's 0-based index in file order.
+    Position(usize),
+}
+
+impl<'a> AuthenticationEntry<'a> {
+    fn new(index: usize, authority: &'a str, host: &str) -> Self {
+        let is_lpm_registry = !host.is_empty()
+            && authority
+                .strip_prefix(host)
+                .is_some_and(|port| port.is_empty() || port.strip_prefix(':').is_some_and(is_port));
+        if is_lpm_registry {
+            Self::Keyed(authority)
+        } else {
+            Self::Position(index)
+        }
+    }
+
+    fn entry(&self) -> String {
+        match self {
+            Self::Keyed(authority) => format!("authentication.{authority}"),
+            Self::Position(index) => {
+                format!("the {} `authentication` entry", ordinal(index + 1))
+            }
+        }
+    }
+
+    fn field(&self, key: &str) -> String {
+        match self {
+            Self::Keyed(authority) => format!("authentication.{authority}.{key}"),
+            Self::Position(index) => {
+                format!(
+                    "`{key}` in the {} `authentication` entry",
+                    ordinal(index + 1)
+                )
+            }
+        }
+    }
+}
+
+/// `position` as an English ordinal, such as 1st, 2nd, 3rd, 11th or 21st.
+fn ordinal(position: usize) -> String {
+    let suffix = match (position % 10, position % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{position}{suffix}")
+}
+
+fn is_port(port: &str) -> bool {
+    (1..=5).contains(&port.len())
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
 fn validate(path: &Path, value: &Value, host: &str) -> Result<(), LpmError> {
     validate_object(path, value, &[])?;
     if value
@@ -50,15 +114,20 @@ fn validate(path: &Path, value: &Value, host: &str) -> Result<(), LpmError> {
         return Err(invalid(path, "version must be 1"));
     }
     if let Some(authentication) = validate_object(path, value, &["authentication"])? {
-        for (authority, entry) in authentication.as_object().into_iter().flatten() {
+        for (index, (authority, entry)) in
+            authentication.as_object().into_iter().flatten().enumerate()
+        {
+            let name = AuthenticationEntry::new(index, authority, host);
             if !entry.is_object() {
-                return Err(invalid(
-                    path,
-                    format!("authentication.{authority} must be an object"),
-                ));
+                return Err(invalid(path, format!("{} must be an object", name.entry())));
             }
             for key in ["type", "loginAPIPath"] {
-                validate_string(path, entry, key, &format!("authentication.{authority}"))?;
+                if entry.get(key).is_some_and(|field| !field.is_string()) {
+                    return Err(invalid(
+                        path,
+                        format!("{} must be a string", name.field(key)),
+                    ));
+                }
             }
         }
     }
@@ -340,7 +409,7 @@ pub(super) fn exclusive_lock_within(
     let lock_file = open_lock_file(lock_path)?;
     lpm_common::paths::acquire_single_file_exclusive_lock_from_file_within(lock_file, timeout)?
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Swift(format!(
                 "Timed out waiting for SwiftPM registry lock at {}",
                 lock_path.display()
             ))
@@ -359,7 +428,7 @@ fn exclusive_lock_cancelable(
     const LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
     loop {
         if cancel.is_cancelled() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "SwiftPM registry configuration update was cancelled".into(),
             ));
         }
@@ -370,7 +439,7 @@ fn exclusive_lock_cancelable(
             return Ok(guard);
         }
         if cancel.wait_cancelled_for(LOCK_POLL_INTERVAL) {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "SwiftPM registry configuration update was cancelled".into(),
             ));
         }
@@ -462,7 +531,7 @@ fn update_with_post_commit_cancelable_hook<T>(
 ) -> Result<bool, LpmError> {
     let check_cancel = || -> Result<(), LpmError> {
         if cancel.is_some_and(crate::swift_manifest::ProcessCancellation::is_cancelled) {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Swift(
                 "SwiftPM registry configuration update was cancelled".into(),
             ));
         }
@@ -495,7 +564,130 @@ fn update_with_post_commit_cancelable_hook<T>(
     verify_unchanged_before_commit(path, original.as_deref(), original_stamp)?;
     before_commit();
     check_cancel()?;
-    lpm_common::write_file_atomic(path, rendered).map_err(|error| invalid(path, error))?;
+    lpm_common::write_file_atomic(path, rendered).map_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "failed to write SwiftPM configuration at {}: {error}",
+                path.display()
+            ),
+        ))
+    })?;
     post_commit(state, true, original_stamp)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_malformed_authentication_entry_not_keyed_by_the_lpm_swift_registry_is_named_by_position() {
+        let path = Path::new("registries.json");
+        for authority in [
+            "https://x-access-token:SWIFT-AUTH-SECRET@registry.example.com/?token=SWIFT-QUERY-SECRET",
+            "x-access-token:SWIFT-AUTH-SECRET@registry.example.com",
+            "SWIFTBARETOKENSECRET",
+            "ghp_SWIFTBARETOKENSECRET",
+            "registry.example.com/SWIFT-PATH-SECRET",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJTV0lGVCJ9.SWIFT4SIGNATURE9SECRET",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJMUE0ifQ.SIGNATUREsecretPART",
+            "registry.example.com",
+            "registry.example.com:8443",
+            "127.0.0.1:8080",
+            "lpm.dev.example.com",
+            "lpm.dev:SECRET",
+        ] {
+            for (entry, expected) in [
+                (
+                    serde_json::json!("token"),
+                    "the 2nd `authentication` entry must be an object",
+                ),
+                (
+                    serde_json::json!({"type": 7}),
+                    "`type` in the 2nd `authentication` entry must be a string",
+                ),
+            ] {
+                let config = serde_json::json!({
+                    "authentication": {
+                        "lpm.dev": { "type": "token" },
+                        (authority): entry,
+                    }
+                });
+
+                let error = validate(path, &config, "lpm.dev").unwrap_err();
+
+                let message = error.to_string();
+                assert!(message.contains(expected), "{message}");
+                assert!(!message.contains(authority), "{message}");
+                for secret in [
+                    "SECRET",
+                    "secret",
+                    "x-access-token",
+                    "registry.example",
+                    "eyJ",
+                ] {
+                    assert!(!message.contains(secret), "{message}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_authentication_entry_for_the_lpm_swift_registry_is_named_by_its_key() {
+        let path = Path::new("registries.json");
+        for (host, authority) in [
+            ("lpm.dev", "lpm.dev"),
+            ("lpm.dev", "lpm.dev:8443"),
+            ("localhost", "localhost:3000"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("::1", "::1:8443"),
+        ] {
+            let config = serde_json::json!({ "authentication": { (authority): {"type": 7} } });
+
+            let error = validate(path, &config, host).unwrap_err();
+
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("authentication.{authority}.type must be a string")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn authentication_entries_are_counted_in_english_ordinals() {
+        for (index, ordinal) in [
+            (0, "1st"),
+            (1, "2nd"),
+            (2, "3rd"),
+            (3, "4th"),
+            (10, "11th"),
+            (11, "12th"),
+            (12, "13th"),
+            (20, "21st"),
+            (21, "22nd"),
+            (22, "23rd"),
+            (100, "101st"),
+            (110, "111th"),
+            (111, "112th"),
+        ] {
+            let config = serde_json::json!({
+                "authentication": (0..index)
+                    .map(|position| (format!("entry{position}"), serde_json::json!({})))
+                    .chain([("malformed".to_owned(), serde_json::json!(7))])
+                    .collect::<serde_json::Map<_, _>>(),
+            });
+
+            let error = validate(Path::new("registries.json"), &config, "lpm.dev").unwrap_err();
+
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!(
+                    "the {ordinal} `authentication` entry must be an object"
+                )),
+                "{message}"
+            );
+        }
+    }
 }

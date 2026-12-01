@@ -6,7 +6,7 @@ use super::inventory::{
     target_path,
 };
 use super::source::{self, DiscoveredSkill, SourceDescriptor, SourceTree};
-use super::{AgentTarget, ManageArgs, PruneArgs};
+use super::{AgentTarget, ManageArgs, PruneArgs, UpdateArgs};
 use diff::bounded_diff;
 use lpm_common::{LpmError, LpmRoot};
 use serde::{Deserialize, Serialize};
@@ -437,7 +437,7 @@ fn plan_install_against_state(
             && store.record_descriptor(&existing.source).stable_identity()
                 != descriptor.stable_identity()
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "managed skill name `{}` already belongs to {}; remove it before adding a different source",
                 skill.name,
                 existing.source.display()
@@ -613,7 +613,7 @@ fn ensure_source_does_not_hold(source_root: &Path, written: &Path) -> Result<(),
         .unwrap_or(written)
         .starts_with(source_root)
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "the skill source {} holds {}, which installing its skills writes; add a directory that holds only skills, such as ./skills",
             source_root.display(),
             written.display()
@@ -629,7 +629,7 @@ pub fn apply_install(
     plan: InstallPlan,
 ) -> Result<(), LpmError> {
     if skills.len() != plan.pending.len() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Internal(
             "managed skill install plan no longer matches selected skills".into(),
         ));
     }
@@ -698,7 +698,7 @@ fn apply_install_batch(
         let mut record = operation.pending.record.clone();
         for target in &operation.pending.targets {
             let target_record = record.targets.get(&target.agent).ok_or_else(|| {
-                LpmError::Registry("managed install plan omitted a target record".into())
+                LpmError::Internal("managed install plan omitted a target record".into())
             })?;
             let owner = operation
                 .pending
@@ -771,12 +771,12 @@ fn foreign_target_error(store: &Store, target: &Path) -> LpmError {
         } else {
             ("dependency", "")
         };
-        return LpmError::Registry(format!(
+        return LpmError::Skills(format!(
             "{} is the skill `{skill}` linked from the {owner} {package}; run `lpm skills unlink{flag} '#{package}:skill({skill})'` first",
             target.display()
         ));
     }
-    LpmError::Registry(format!(
+    LpmError::Skills(format!(
         "refusing to replace an external skill target: {}",
         target.display()
     ))
@@ -790,7 +790,7 @@ fn preflight_install_operations(
     for operation in operations {
         let previous = state.skills.get(&operation.skill.name);
         if previous != operation.pending.expected_record.as_ref() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "managed skill `{}` changed after preview; review the install plan again",
                 operation.skill.name
             )));
@@ -798,7 +798,7 @@ fn preflight_install_operations(
         if let Some(retired) = operation.pending.retired.iter().find(|retired| {
             store.keeps_old_codex_copy(&retired.path, &retired.record, &retired.canonical)
         }) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "{} was edited after preview; review the install plan again",
                 retired.path.display()
             )));
@@ -822,7 +822,7 @@ fn preflight_install_operations(
             };
             let previous_canonical = store.root.join(&previous_record.canonical_dir);
             if !target_is_owned(&target.path, previous_target, &previous_canonical) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Skills(format!(
                     "refusing to replace a target that is no longer LPM-managed: {}",
                     target.path.display()
                 )));
@@ -839,7 +839,7 @@ fn stage_canonical_skill(
     canonical: &Path,
 ) -> Result<StagedCanonical, LpmError> {
     let parent = canonical.parent().ok_or_else(|| {
-        LpmError::Registry("managed canonical skill path has no parent directory".into())
+        LpmError::Internal("managed canonical skill path has no parent directory".into())
     })?;
     store.prepare_storage_directory(parent)?;
     let staging = tempfile::Builder::new()
@@ -853,10 +853,10 @@ fn stage_canonical_skill(
             break;
         }
         let relative = path.strip_prefix(&skill.directory).map_err(|_| {
-            LpmError::Registry("selected skill file escaped its source directory".into())
+            LpmError::Internal("selected skill file escaped its source directory".into())
         })?;
         if relative.as_os_str().is_empty() || !safe_relative_path(relative) {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Skills(
                 "selected skill contains an unsafe relative path".into(),
             ));
         }
@@ -887,7 +887,7 @@ fn stage_target(
 ) -> Result<StagedTarget, LpmError> {
     let parent = target
         .parent()
-        .ok_or_else(|| LpmError::Registry("agent target path has no parent directory".into()))?;
+        .ok_or_else(|| LpmError::Internal("agent target path has no parent directory".into()))?;
     store.prepare_target_directory(agent, parent)?;
     let transaction = tempfile::Builder::new()
         .prefix(".lpm-skill-transaction-")
@@ -1023,14 +1023,14 @@ fn stage_owned_removal(
         });
     }
     if !target_is_owned(target, record, canonical) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "refusing to remove target that is no longer LPM-managed: {}",
             target.display()
         )));
     }
     let parent = target
         .parent()
-        .ok_or_else(|| LpmError::Registry("agent target path has no parent directory".into()))?;
+        .ok_or_else(|| LpmError::Internal("agent target path has no parent directory".into()))?;
     store.prepare_target_directory(agent, parent)?;
     let transaction = tempfile::Builder::new()
         .prefix(".lpm-skill-removal-")
@@ -1075,7 +1075,7 @@ fn commit_target_stages(stages: &mut [StagedTarget]) -> Result<(), LpmError> {
                 target_is_owned(&stage.target, record, canonical)
             });
             if !owned {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Skills(format!(
                     "{} appeared or changed while LPM was placing a managed skill there, so LPM left it alone",
                     stage.target.display()
                 )));
@@ -1232,7 +1232,7 @@ fn materialize_target_at(
     );
     let parent = destination
         .parent()
-        .ok_or_else(|| LpmError::Registry("agent target path has no parent directory".into()))?;
+        .ok_or_else(|| LpmError::Internal("agent target path has no parent directory".into()))?;
     std::fs::create_dir_all(parent)?;
     if requested == Materialization::Link {
         #[cfg(unix)]
@@ -1261,7 +1261,7 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), LpmError> {
         let entry = entry?;
         let metadata = std::fs::symlink_metadata(entry.path())?;
         if metadata.file_type().is_symlink() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "refusing unexpected symlink in managed source: {}",
                 entry.path().display()
             )));
@@ -2289,12 +2289,17 @@ pub fn view(
         [] => {}
         [skill] => return print_external_view(skill, json_output),
         _ => {
-            return Err(LpmError::Registry(format!(
-                "external skill `{selector}` exists for multiple agent targets; use `lpm skills list --kind external` to choose its location"
+            let candidates = matches
+                .iter()
+                .map(|skill| format!("{} at {}", agent_slug(skill.agent), skill.path))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(LpmError::Ambiguous(format!(
+                "external skill `{selector}` exists for multiple agent targets ({candidates}); use `lpm skills list --kind external` to choose its location"
             )));
         }
     }
-    Err(LpmError::Registry(format!(
+    Err(LpmError::NotFound(format!(
         "skill `{selector}` was not found"
     )))
 }
@@ -2674,7 +2679,7 @@ fn plan_mutation(
         project_dir,
     )?;
     let state = load_state(&store)?;
-    let names = select_record_names(&state, &args)?;
+    let names = select_record_names(&state, &args.selectors, args.all)?;
     let changes = mutation_changes(&store, &state, &names, &args.agent, mutation)?;
     preflight_mutation(&store, &state, &names, &args.agent, mutation)?;
     Ok(ManagedMutationPlan {
@@ -2702,7 +2707,7 @@ pub(super) fn apply_mutation_plan(
     let _lock = lpm_common::acquire_exclusive_lock(store.root.join(".mutation.lock"))?;
     let mut state = load_state(&store)?;
     if state_snapshot(&state)? != preview_snapshot {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Skills(
             "managed skill state changed after preview; review the operation again".into(),
         ));
     }
@@ -2738,7 +2743,7 @@ pub(super) fn apply_mutation_plan(
             Mutation::Enable => {
                 let canonical = store.root.join(&record.canonical_dir);
                 if !is_regular_directory(&canonical) {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Skills(format!(
                         "cannot enable `{}` because its managed content is missing; run `lpm skills update {}`",
                         record.name, record.name
                     )));
@@ -2948,7 +2953,7 @@ pub fn prune(project_dir: &Path, args: PruneArgs, json_output: bool) -> Result<(
     let _lock = lpm_common::acquire_exclusive_lock(store.root.join(".mutation.lock"))?;
     let mut state = load_state(&store)?;
     if state_snapshot(&state)? != preview_snapshot {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Skills(
             "managed skill state changed after preview; review the prune operation again".into(),
         ));
     }
@@ -3072,7 +3077,7 @@ fn prune_plan(store: &Store, state: &ManagedState) -> PrunePlan {
 
 pub async fn update(
     project_dir: &Path,
-    args: ManageArgs,
+    args: UpdateArgs,
     json_output: bool,
 ) -> Result<(), LpmError> {
     let dry_run = args.dry_run;
@@ -3160,9 +3165,8 @@ pub(super) async fn plan_dashboard_update(
 ) -> Result<ManagedUpdatePlan, LpmError> {
     plan_update(
         project_dir,
-        ManageArgs {
+        UpdateArgs {
             selectors: vec![name],
-            agent: Vec::new(),
             global,
             all: false,
             dry_run: false,
@@ -3172,7 +3176,7 @@ pub(super) async fn plan_dashboard_update(
     .await
 }
 
-async fn plan_update(project_dir: &Path, args: ManageArgs) -> Result<ManagedUpdatePlan, LpmError> {
+async fn plan_update(project_dir: &Path, args: UpdateArgs) -> Result<ManagedUpdatePlan, LpmError> {
     plan_update_with_loader(project_dir, args, |input| async move {
         source::load_update(input, project_dir).await
     })
@@ -3181,19 +3185,13 @@ async fn plan_update(project_dir: &Path, args: ManageArgs) -> Result<ManagedUpda
 
 async fn plan_update_with_loader<F, Fut>(
     project_dir: &Path,
-    args: ManageArgs,
+    args: UpdateArgs,
     mut load: F,
 ) -> Result<ManagedUpdatePlan, LpmError>
 where
     F: FnMut(source::UpdateSource) -> Fut,
     Fut: std::future::Future<Output = Result<SourceTree, LpmError>>,
 {
-    if !args.agent.is_empty() {
-        return Err(LpmError::Registry(
-            "`lpm skills update` refreshes shared managed content and all recorded targets; `--agent` cannot safely narrow an update"
-                .into(),
-        ));
-    }
     let store = Store::for_scope(
         if args.global {
             Scope::Global
@@ -3203,7 +3201,7 @@ where
         project_dir,
     )?;
     let state = load_state(&store)?;
-    let names = select_record_names(&state, &args)?;
+    let names = select_record_names(&state, &args.selectors, args.all)?;
     let mut updates = Vec::with_capacity(names.len());
     let mut sources: BTreeMap<
         source::UpdateSource,
@@ -3211,7 +3209,7 @@ where
     > = BTreeMap::new();
     for name in names {
         let record = state.skills.get(&name).ok_or_else(|| {
-            LpmError::Registry(format!("managed skill `{name}` is no longer present"))
+            LpmError::Internal(format!("managed skill `{name}` is no longer present"))
         })?;
         let input = record.source.update_source();
         if !sources.contains_key(&input) {
@@ -3224,9 +3222,9 @@ where
         }
         let (tree, discovered) = sources
             .get(&input)
-            .ok_or_else(|| LpmError::Registry("managed source snapshot was not retained".into()))?;
+            .ok_or_else(|| LpmError::Internal("managed source snapshot was not retained".into()))?;
         let skill = discovered.get(&record.name).cloned().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Skills(format!(
                 "updated source no longer contains managed skill `{}`",
                 record.name
             ))
@@ -3348,12 +3346,123 @@ where
     Ok(summary)
 }
 
-/// What a skill error says in a warning: skill errors are registry errors
-/// by kind, whatever their source, so the kind is left out.
+/// What a skill error says in a warning, which already names the skill and
+/// what failed: the error's message without its kind. An invalid name,
+/// version, range or integrity keeps its kind, since its message may be
+/// only the value that was invalid, and an error whose message is built
+/// from its fields reads as it always does. Every variant is listed, so a
+/// new one can't bring its kind into these warnings unnoticed.
 pub(crate) fn warning_detail(error: &LpmError) -> String {
     match error {
-        LpmError::Registry(message) => message.clone(),
-        other => other.to_string(),
+        LpmError::Registry(message)
+        | LpmError::PublicationUnavailable(message)
+        | LpmError::PeerDependency(message)
+        | LpmError::Network(message)
+        | LpmError::CredentialRequired(message)
+        | LpmError::CredentialStorage(message)
+        | LpmError::CredentialStorageLocked(message)
+        | LpmError::ConfirmationDeclined(message)
+        | LpmError::Forbidden(message)
+        | LpmError::NotFound(message)
+        | LpmError::Script(message)
+        | LpmError::Cert(message)
+        | LpmError::LpmHome(message)
+        | LpmError::Sandbox(message)
+        | LpmError::Tunnel(message)
+        | LpmError::Proxy(message)
+        | LpmError::Store(message)
+        | LpmError::ProjectFile(message)
+        | LpmError::ProjectLayout(message)
+        | LpmError::Task(message)
+        | LpmError::Plugin(message)
+        | LpmError::Engine(message)
+        | LpmError::Workspace(message)
+        | LpmError::Global(message)
+        | LpmError::Patch(message)
+        | LpmError::Dev(message)
+        | LpmError::Release(message)
+        | LpmError::Migrate(message)
+        | LpmError::Deploy(message)
+        | LpmError::Runtime(message)
+        | LpmError::Audit(message)
+        | LpmError::Exec(message)
+        | LpmError::Lockfile(message)
+        | LpmError::PackageJson(message)
+        | LpmError::Config(message)
+        | LpmError::Hosts(message)
+        | LpmError::Ports(message)
+        | LpmError::Query(message)
+        | LpmError::Ambiguous(message)
+        | LpmError::ReviewRequired(message)
+        | LpmError::Internal(message)
+        | LpmError::Archive(message)
+        | LpmError::DependencySource(message)
+        | LpmError::SourcePackage(message)
+        | LpmError::InstallPolicy(message)
+        | LpmError::Skills(message)
+        | LpmError::Swift(message)
+        | LpmError::Mcp(message)
+        | LpmError::Publish(message)
+        | LpmError::VersionExists(message)
+        | LpmError::ProvenanceSigning(message)
+        | LpmError::Oidc(message)
+        | LpmError::NativeApproval(message)
+        | LpmError::BrowserAuth(message)
+        | LpmError::Tidy(message)
+        | LpmError::Env(message)
+        | LpmError::EnvValidation(message)
+        | LpmError::EnvProjectRefused(message)
+        | LpmError::PersonalOverridesUnreported(message)
+        | LpmError::SelfUpdatePaused(message)
+        | LpmError::SelfUpdateRateLimited(message)
+        | LpmError::ProvenanceVerification(message)
+        | LpmError::ProvenanceUnavailable(message)
+        | LpmError::SelfUpdate(message)
+        | LpmError::SecurityFloor(message)
+        | LpmError::SecurityApprovalStore(message)
+        | LpmError::History { message, .. }
+        | LpmError::Usage { message, .. } => message.clone(),
+        LpmError::Io(error) => error.to_string(),
+        LpmError::Json(error) => error.to_string(),
+        error @ (LpmError::InvalidPackageName(_)
+        | LpmError::InvalidIntegrity(_)
+        | LpmError::IntegrityMismatch { .. }
+        | LpmError::InvalidVersion(_)
+        | LpmError::InvalidVersionRange(_)
+        | LpmError::PackageInstallDenied { .. }
+        | LpmError::PoolAttributionUnconfirmed { .. }
+        | LpmError::Resolution(_)
+        | LpmError::TyposquatSuspected(_)
+        | LpmError::Http { .. }
+        | LpmError::RegistryHttp(_)
+        | LpmError::AuthRequired
+        | LpmError::EnvTokenRejected
+        | LpmError::SudoNotSupported
+        | LpmError::SessionExpired
+        | LpmError::UnsupportedAuthSource { .. }
+        | LpmError::CredentialImportUnavailable { .. }
+        | LpmError::CredentialImportRejected { .. }
+        | LpmError::OtpRequired { .. }
+        | LpmError::BrowserApprovalRequired { .. }
+        | LpmError::BrowserApprovalUnavailable { .. }
+        | LpmError::OtpInvalid { .. }
+        | LpmError::ConfirmationRequired { .. }
+        | LpmError::NpmFirewallBlocked(_)
+        | LpmError::NpmFirewallEntitlementRequired { .. }
+        | LpmError::UpstreamProxyEntitlementRequired { .. }
+        | LpmError::ArtifactUnavailable(_)
+        | LpmError::RateLimited { .. }
+        | LpmError::TunnelAccess { .. }
+        | LpmError::TunnelDomain { .. }
+        | LpmError::ScriptWithOutput { .. }
+        | LpmError::ScriptPhase { .. }
+        | LpmError::ExitCode(_)
+        | LpmError::CatalogEntryInvalidRecursiveDefinition { .. }
+        | LpmError::EnvGeneration { .. }
+        | LpmError::EngineMismatch(_)
+        | LpmError::RunEngineMismatch(_)
+        | LpmError::StandaloneSelfUpdate { .. }
+        | LpmError::SecurityApprovalRequired(_)) => error.to_string(),
     }
 }
 
@@ -3434,7 +3543,7 @@ where
     };
     let mut tree = load(input).await?;
     if tree.descriptor.revision() != descriptor.revision() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Skills(
             "the source no longer has the recorded revision; run `lpm skills update` to take its current content"
                 .into(),
         ));
@@ -3460,7 +3569,7 @@ fn plan_restore<'a>(
     record: &ManagedSkillRecord,
 ) -> Result<InstallOperation<'a>, LpmError> {
     let skill = *skills.get(record.name.as_str()).ok_or_else(|| {
-        LpmError::Registry("the recorded revision no longer contains this skill".into())
+        LpmError::Skills("the recorded revision no longer contains this skill".into())
     })?;
     source::ensure_skills_are_safe(&[skill])?;
     let targets: BTreeMap<_, _> = record
@@ -3471,7 +3580,7 @@ fn plan_restore<'a>(
     let pending = plan_install_against_state(store, state, tree, &[skill], &targets)?
         .pending
         .pop()
-        .ok_or_else(|| LpmError::Registry("managed skill restore planned no record".into()))?;
+        .ok_or_else(|| LpmError::Internal("managed skill restore planned no record".into()))?;
     Ok(InstallOperation {
         tree,
         skill,
@@ -3491,7 +3600,7 @@ pub(super) fn apply_update_plan(plan: ManagedUpdatePlan) -> Result<Vec<PlannedCh
         .iter()
         .map(|update| {
             let pending = update.plan.pending.first().cloned().ok_or_else(|| {
-                LpmError::Registry("managed skill update plan omitted its record".into())
+                LpmError::Internal("managed skill update plan omitted its record".into())
             })?;
             Ok(InstallOperation {
                 tree: &update.tree,
@@ -3594,7 +3703,7 @@ fn source_skill_text(tree: &SourceTree, skill: &DiscoveredSkill) -> Result<Strin
             break;
         }
         let relative = path.strip_prefix(&skill.directory).map_err(|_| {
-            LpmError::Registry("selected skill file escaped its source directory".into())
+            LpmError::Internal("selected skill file escaped its source directory".into())
         })?;
         let display_content = display_skill_file_content(content);
         append_skill_text(&mut text, relative, &display_content);
@@ -3648,7 +3757,7 @@ fn discovered_finding_identities(
             let path = Path::new(&finding.path)
                 .strip_prefix(&skill.directory)
                 .map_err(|_| {
-                    LpmError::Registry(format!(
+                    LpmError::Internal(format!(
                         "security finding path escaped skill `{}`: {}",
                         skill.name, finding.path
                     ))
@@ -3696,7 +3805,7 @@ fn mutation_changes(
     let mut changes = Vec::new();
     for name in names {
         let record = state.skills.get(name).ok_or_else(|| {
-            LpmError::Registry(format!("managed skill `{name}` is no longer present"))
+            LpmError::Internal(format!("managed skill `{name}` is no longer present"))
         })?;
         let selected_agents: BTreeSet<_> = if agents.is_empty() {
             record.targets.keys().copied().collect()
@@ -3760,11 +3869,11 @@ fn preflight_mutation(
 ) -> Result<(), LpmError> {
     for name in names {
         let record = state.skills.get(name).ok_or_else(|| {
-            LpmError::Registry(format!("managed skill `{name}` is no longer present"))
+            LpmError::Internal(format!("managed skill `{name}` is no longer present"))
         })?;
         let canonical = store.root.join(&record.canonical_dir);
         if matches!(mutation, Mutation::Enable) && !is_regular_directory(&canonical) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "cannot enable `{}` because its managed content is missing; run `lpm skills update {}`",
                 record.name, record.name
             )));
@@ -3797,7 +3906,7 @@ fn preflight_mutation(
             if recorded.symlink_metadata().is_ok()
                 && !target_is_owned(&recorded, target, &canonical)
             {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Skills(format!(
                     "refusing to modify target that is no longer LPM-managed: {}",
                     recorded.display()
                 )));
@@ -3807,19 +3916,24 @@ fn preflight_mutation(
     Ok(())
 }
 
-fn select_record_names(state: &ManagedState, args: &ManageArgs) -> Result<Vec<String>, LpmError> {
-    if args.all {
+/// The records `selectors` name, or every record with `all`. The argument
+/// parser requires one or the other.
+fn select_record_names(
+    state: &ManagedState,
+    selectors: &[String],
+    all: bool,
+) -> Result<Vec<String>, LpmError> {
+    debug_assert!(
+        all || !selectors.is_empty(),
+        "managed skill selection names no skill"
+    );
+    if all {
         return Ok(state.skills.keys().cloned().collect());
     }
-    if args.selectors.is_empty() {
-        return Err(LpmError::Registry(
-            "select managed skills by name or pass `--all`".into(),
-        ));
-    }
-    let selected: BTreeSet<_> = args.selectors.iter().cloned().collect();
+    let selected: BTreeSet<_> = selectors.iter().cloned().collect();
     for name in &selected {
         if !state.skills.contains_key(name) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::NotFound(format!(
                 "managed skill `{name}` was not found"
             )));
         }
@@ -3902,7 +4016,7 @@ fn read_state_file(store: &Store, path: &Path) -> Result<Option<ManagedState>, L
             Err(error) => return Err(error.into()),
         };
     let mut state: ManagedState = serde_json::from_str(&content).map_err(|error| {
-        LpmError::Registry(format!("failed to parse {}: {error}", path.display()))
+        LpmError::Skills(format!("failed to parse {}: {error}", path.display()))
     })?;
     for record in state.skills.values_mut() {
         with_portable_separators(&mut record.canonical_dir);
@@ -3911,7 +4025,7 @@ fn read_state_file(store: &Store, path: &Path) -> Result<Option<ManagedState>, L
         }
     }
     if state.state_version > STATE_VERSION {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "{} has state version {} but this lpm supports up to {STATE_VERSION}",
             path.display(),
             state.state_version
@@ -3937,14 +4051,14 @@ fn with_portable_separators(path: &mut String) {
 
 fn validate_managed_state(store: &Store, state: &ManagedState) -> Result<(), LpmError> {
     if state.state_version != STATE_VERSION {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "managed skill state version {} is not supported",
             state.state_version
         )));
     }
     for (key, record) in &state.skills {
         if key != &record.name || !lpm_common::is_safe_skill_name(&record.name) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "managed skill state contains an invalid record name: {key}"
             )));
         }
@@ -3954,7 +4068,7 @@ fn validate_managed_state(store: &Store, state: &ManagedState) -> Result<(), Lpm
             .join(record.source.revision())
             .join(&record.name);
         if Path::new(&record.canonical_dir) != expected_canonical {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "managed skill `{}` has an invalid canonical path",
                 record.name
             )));
@@ -3966,14 +4080,14 @@ fn validate_managed_state(store: &Store, state: &ManagedState) -> Result<(), Lpm
             let in_old_codex_folder = store.is_old_codex_entry(*agent, &recorded)
                 && recorded.file_name() == expected_path.file_name();
             if recorded != expected_path && !in_old_codex_folder {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Skills(format!(
                     "managed skill `{}` has an invalid {} target path",
                     record.name,
                     agent_slug(*agent)
                 )));
             }
             if target.id != expected_id {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Skills(format!(
                     "managed skill `{}` has an invalid ownership identifier",
                     record.name
                 )));
@@ -4016,7 +4130,7 @@ fn validate_source_descriptor(source: &SourceDescriptor) -> Result<(), LpmError>
     if valid {
         Ok(())
     } else {
-        Err(LpmError::Registry(
+        Err(LpmError::Skills(
             "managed skill state contains an invalid source descriptor".into(),
         ))
     }
@@ -4038,7 +4152,9 @@ fn github_reference_is_safe(reference: &str) -> bool {
 
 fn state_snapshot(state: &ManagedState) -> Result<Vec<u8>, LpmError> {
     serde_json::to_vec(state).map_err(|error| {
-        LpmError::Registry(format!("failed to snapshot managed skill state: {error}"))
+        LpmError::Json(serde::ser::Error::custom(format!(
+            "failed to snapshot managed skill state: {error}"
+        )))
     })
 }
 
@@ -4052,7 +4168,9 @@ fn write_state(store: &Store, state: &ManagedState) -> Result<(), LpmError> {
     validate_managed_state(store, state)?;
     store.prepare_root()?;
     let mut content = serde_json::to_vec_pretty(state).map_err(|error| {
-        LpmError::Registry(format!("failed to serialize managed skill state: {error}"))
+        LpmError::Json(serde::ser::Error::custom(format!(
+            "failed to serialize managed skill state: {error}"
+        )))
     })?;
     content.push(b'\n');
     let path = store.state_path();
@@ -4075,18 +4193,18 @@ fn write_state(store: &Store, state: &ManagedState) -> Result<(), LpmError> {
     match std::fs::remove_file(&legacy) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(match publish_state_bytes(&path, previous.as_deref()) {
-            Ok(()) => LpmError::Io(std::io::Error::new(
-                error.kind(),
-                format!("failed to remove {}: {error}", legacy.display()),
-            )),
-            Err(restore_error) => LpmError::Registry(format!(
-                "failed to remove {} ({error}), and {} could not be put back ({restore_error}); remove the earlier record, then check {}",
-                legacy.display(),
-                path.display(),
-                path.display()
-            )),
-        }),
+        Err(error) => {
+            let removal = format!("failed to remove {}: {error}", legacy.display());
+            let message = match publish_state_bytes(&path, previous.as_deref()) {
+                Ok(()) => removal,
+                Err(restore_error) => format!(
+                    "{removal}; {} could not be put back ({restore_error}); remove the earlier record, then check {}",
+                    path.display(),
+                    path.display()
+                ),
+            };
+            Err(LpmError::Io(std::io::Error::new(error.kind(), message)))
+        }
     }
 }
 
@@ -4156,7 +4274,7 @@ fn configured_home(variable: &str, fallback: PathBuf) -> PathBuf {
 
 fn home_dir() -> Result<PathBuf, LpmError> {
     dirs::home_dir().ok_or_else(|| {
-        LpmError::Registry("could not determine home directory for global agent skills".into())
+        LpmError::Skills("could not determine home directory for global agent skills".into())
     })
 }
 
@@ -4202,7 +4320,7 @@ fn safe_relative_path(path: &Path) -> bool {
 fn validate_canonical_directory(path: &Path) -> Result<bool, LpmError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            Err(LpmError::Registry(format!(
+            Err(LpmError::Skills(format!(
                 "managed canonical path is not a regular directory: {}",
                 path.display()
             )))
@@ -4227,10 +4345,10 @@ fn canonical_matches_skill(
             break;
         }
         let relative = path.strip_prefix(&skill.directory).map_err(|_| {
-            LpmError::Registry("selected skill file escaped its source directory".into())
+            LpmError::Internal("selected skill file escaped its source directory".into())
         })?;
         if relative.as_os_str().is_empty() || !safe_relative_path(relative) {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Skills(
                 "selected skill contains an unsafe relative path".into(),
             ));
         }
@@ -4451,6 +4569,15 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn update_args(name: &str) -> UpdateArgs {
+        UpdateArgs {
+            selectors: vec![name.to_string()],
+            global: true,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_global_link_through_a_users_dotfiles_folder_resolves_and_a_dangling_one_is_broken() {
         let (home, _env, store) = global_home();
@@ -4561,7 +4688,7 @@ mod tests {
             .path = store.recorded_target_path(&old);
         write_state_unchecked(&store, &state);
 
-        let plan = plan_update_with_loader(home.path(), manage("release-notes"), |_| {
+        let plan = plan_update_with_loader(home.path(), update_args("release-notes"), |_| {
             std::future::ready(Ok(tree.clone()))
         })
         .await
@@ -4675,7 +4802,7 @@ mod tests {
             "Codex still reads its old folder, so the entry works until it moves"
         );
 
-        let plan = plan_update_with_loader(home.path(), manage("release-notes"), |_| {
+        let plan = plan_update_with_loader(home.path(), update_args("release-notes"), |_| {
             std::future::ready(Ok(tree.clone()))
         })
         .await
@@ -4708,7 +4835,7 @@ mod tests {
         std::fs::create_dir_all(&foreign).unwrap();
         std::fs::write(foreign.join("SKILL.md"), "the user's own skill").unwrap();
 
-        let result = plan_update_with_loader(home.path(), manage("release-notes"), |_| {
+        let result = plan_update_with_loader(home.path(), update_args("release-notes"), |_| {
             std::future::ready(Ok(tree.clone()))
         })
         .await;
@@ -4811,7 +4938,7 @@ mod tests {
         copy_directory(&old, &new).unwrap();
         std::fs::write(new.join("SKILL.md"), "the user's edited copy").unwrap();
 
-        let update = plan_update_with_loader(home.path(), manage("release-notes"), |_| {
+        let update = plan_update_with_loader(home.path(), update_args("release-notes"), |_| {
             std::future::ready(Ok(tree.clone()))
         })
         .await;
@@ -4844,7 +4971,7 @@ mod tests {
         let old = move_to_old_codex_folder(&store, "release-notes");
         std::fs::write(old.join("NOTES.md"), "the user's own notes").unwrap();
 
-        let plan = plan_update_with_loader(home.path(), manage("release-notes"), |_| {
+        let plan = plan_update_with_loader(home.path(), update_args("release-notes"), |_| {
             std::future::ready(Ok(tree.clone()))
         })
         .await
@@ -4881,7 +5008,7 @@ mod tests {
         )
         .unwrap();
         let old = move_to_old_codex_folder(&store, "release-notes");
-        let plan = plan_update_with_loader(home.path(), manage("release-notes"), |_| {
+        let plan = plan_update_with_loader(home.path(), update_args("release-notes"), |_| {
             std::future::ready(Ok(tree.clone()))
         })
         .await
@@ -5111,7 +5238,7 @@ mod tests {
         let calls = Cell::new(0);
         let plan = plan_update_with_loader(
             project.path(),
-            ManageArgs {
+            UpdateArgs {
                 all: true,
                 ..Default::default()
             },
@@ -5167,7 +5294,7 @@ mod tests {
         let mut calls = BTreeSet::new();
         let plan = plan_update_with_loader(
             project.path(),
-            ManageArgs {
+            UpdateArgs {
                 all: true,
                 ..Default::default()
             },
@@ -6277,13 +6404,61 @@ mod tests {
         .unwrap();
 
         assert!(summary.restored.is_empty());
-        // No registry is involved, as the install's other skill warnings
-        // say without the error's kind.
         assert!(
-            summary.warnings[0].contains("lpm skills update")
-                && !summary.warnings[0].contains("registry error"),
+            summary.warnings[0].ends_with(
+                ": the source no longer has the recorded revision; run `lpm skills update` to take its current content"
+            ) && !summary.warnings[0].contains(" error: "),
             "{:?}",
             summary.warnings
+        );
+    }
+
+    #[test]
+    fn skill_warnings_leave_out_the_kind_of_every_message_error() {
+        let errors = [
+            LpmError::Skills("the source no longer has the recorded revision".into()),
+            LpmError::Network("failed to download pinned GitHub archive".into()),
+            LpmError::NotFound("GitHub subpath contains no files".into()),
+            LpmError::Internal("managed skill restore planned no record".into()),
+            LpmError::Registry("registry returned duplicate package skill name".into()),
+            LpmError::Io(std::io::Error::other("failed to read SKILL.md")),
+            LpmError::Swift("Swift toolchain check failed".into()),
+            LpmError::Config("GitHub authentication token is invalid".into()),
+            LpmError::Usage {
+                kind: lpm_common::UsageKind::ValueValidation,
+                message: "GitHub blob skill URLs must point to a SKILL.md file".into(),
+            },
+            LpmError::History {
+                code: "history_unavailable",
+                message: "the skill's history could not be read".into(),
+            },
+            LpmError::Http {
+                status: 503,
+                message: "GitHub archive request failed".into(),
+            },
+        ];
+
+        let details: Vec<_> = errors.iter().map(warning_detail).collect();
+
+        assert_eq!(
+            details,
+            [
+                "the source no longer has the recorded revision",
+                "failed to download pinned GitHub archive",
+                "GitHub subpath contains no files",
+                "managed skill restore planned no record",
+                "registry returned duplicate package skill name",
+                "failed to read SKILL.md",
+                "Swift toolchain check failed",
+                "GitHub authentication token is invalid",
+                "GitHub blob skill URLs must point to a SKILL.md file",
+                "the skill's history could not be read",
+                "HTTP 503: GitHub archive request failed",
+            ]
+        );
+        assert_eq!(
+            warning_detail(&LpmError::InvalidVersion("1.x".into())),
+            "invalid version: 1.x"
         );
     }
 

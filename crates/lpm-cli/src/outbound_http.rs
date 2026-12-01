@@ -76,7 +76,7 @@ pub(crate) fn rate_limit_error(retry_after_secs: Option<u64>, message: String) -
     }
 }
 
-/// The seconds a 429's `Retry-After` asks to wait, given in seconds or as
+/// The seconds `Retry-After` asks to wait, given in seconds or as
 /// an HTTP date, or None when it has neither.
 pub(crate) fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let value = headers

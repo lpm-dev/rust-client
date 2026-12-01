@@ -90,7 +90,7 @@ impl StoredRegistryUrl {
 
 /// Whether the global `--registry` was typed on the command line, which
 /// clap prefers over `LPM_REGISTRY_URL`.
-fn registry_flag_on_command_line<I>(args: I) -> bool
+pub(crate) fn registry_flag_on_command_line<I>(args: I) -> bool
 where
     I: IntoIterator,
     I::Item: Into<std::ffi::OsString>,

@@ -17,13 +17,13 @@ pub(super) fn ensure_contained_directory(
         current.push(component.as_os_str());
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Skills(format!(
                     "refusing to write {label} through symlinked directory: {}",
                     current.display()
                 )));
             }
             Ok(metadata) if !metadata.is_dir() => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Skills(format!(
                     "refusing to write {label} through non-directory path: {}",
                     current.display()
                 )));
@@ -40,14 +40,14 @@ pub(super) fn ensure_contained_directory(
         }
         let metadata = std::fs::symlink_metadata(&current)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "refusing to write {label} through non-directory or symlinked path: {}",
                 current.display()
             )));
         }
         let canonical = current.canonicalize().map_err(LpmError::Io)?;
         if !canonical.starts_with(&canonical_anchor) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "refusing {label} path outside its intended root: {}",
                 current.display()
             )));
@@ -77,20 +77,20 @@ pub(super) fn canonicalize_contained_directory(
             Err(error) => return Err(LpmError::Io(error)),
         };
         if metadata.file_type().is_symlink() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "refusing {label} through symlinked directory: {}",
                 current.display()
             )));
         }
         if !metadata.is_dir() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "refusing {label} through non-directory path: {}",
                 current.display()
             )));
         }
         canonical_directory = current.canonicalize().map_err(LpmError::Io)?;
         if !canonical_directory.starts_with(&canonical_anchor) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Skills(format!(
                 "refusing {label} path outside its intended root: {}",
                 current.display()
             )));
@@ -105,7 +105,7 @@ fn contained_relative_path<'a>(
     label: &str,
 ) -> Result<&'a Path, LpmError> {
     let relative = directory.strip_prefix(anchor).map_err(|_| {
-        LpmError::Registry(format!(
+        LpmError::Skills(format!(
             "refusing {label} path outside its intended root: {}",
             directory.display()
         ))
@@ -114,7 +114,7 @@ fn contained_relative_path<'a>(
         .components()
         .any(|component| !matches!(component, Component::Normal(_)))
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Skills(format!(
             "refusing unsafe {label} path: {}",
             directory.display()
         )));

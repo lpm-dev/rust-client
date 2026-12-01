@@ -64,7 +64,13 @@ fn main() {
             })
             .unwrap_or_else(|_| "6.4.0".into())
         ),
-        (Some("package"), Some("reset")) => {}
+        (Some("package"), Some("reset")) => {
+            if std::env::var_os("LPM_TEST_SWIFT_RESOLVE_PRINTS_CREDENTIALS").is_some() {
+                println!(
+                    "Removing https://x-access-token:RESET-STDOUT-SECRET@github.com/org/reset.git?token=RESET-QUERY-SECRET"
+                );
+            }
+        }
         (Some("package"), Some("show-dependencies")) => {
             let exit_code = std::env::var("LPM_TEST_SWIFT_GRAPH_EXIT_CODE")
                 .ok()
@@ -126,8 +132,16 @@ fn main() {
                 .parse::<i32>()
                 .expect("LPM_TEST_SWIFT_RESOLVE_EXIT_CODE must be an integer");
             if exit_code != 0 {
-                println!("inherited Swift stdout");
-                eprintln!("inherited Swift stderr");
+                println!("Swift resolve stdout");
+                eprintln!("Swift resolve stderr");
+                if std::env::var_os("LPM_TEST_SWIFT_RESOLVE_PRINTS_CREDENTIALS").is_some() {
+                    println!(
+                        "Fetching https://x-access-token:RESOLVE-STDOUT-SECRET@github.com/org/private.git?token=STDOUT-QUERY-SECRET"
+                    );
+                    eprintln!(
+                        "error: failed to clone https://x-access-token:\u{1b}[31mRESOLVE-STDERR-SECRET\u{1b}[0m@github.com/org/colored.git"
+                    );
+                }
             }
             std::process::exit(exit_code);
         }
@@ -204,11 +218,23 @@ fn main() {
                     .map_or_else(|| "argv".to_string(), |mode| format!("{mode:o}"));
                 std::fs::write(path, mode).expect("write Swift login token file mode");
             }
+            #[cfg(unix)]
+            if std::env::var_os("LPM_TEST_SWIFT_LOGIN_LOCKS_TOKEN_DIRECTORY").is_some() {
+                use std::os::unix::fs::PermissionsExt;
+
+                let directory = token_file
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .expect("Swift login must receive a token file");
+                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o555))
+                    .expect("make the token file's directory read-only");
+            }
             let exit_code = std::env::var("LPM_TEST_SWIFT_LOGIN_EXIT_CODE")
                 .ok()
                 .and_then(|value| value.parse::<i32>().ok())
                 .unwrap_or(0);
             if exit_code == 0
+                && std::env::var_os("LPM_TEST_SWIFT_LOGIN_SKIPS_AUTHENTICATION").is_none()
                 && let Some(config_path) = remaining
                     .windows(2)
                     .find(|pair| pair[0] == "--config-path")

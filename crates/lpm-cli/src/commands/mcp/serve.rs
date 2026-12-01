@@ -8,7 +8,7 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, ErrorData, Implementation, ListToolsResult,
     PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, SubscriptionFilter,
 };
-use rmcp::service::{Peer, RequestContext, SubscriptionContext};
+use rmcp::service::{Peer, RequestContext, ServerInitializeError, SubscriptionContext};
 use rmcp::{RoleServer, ServerHandler, ServiceExt};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,13 +60,36 @@ pub(super) async fn serve(
     let running = server
         .serve(rmcp::transport::stdio_pipes())
         .await
-        .map_err(|error| LpmError::Registry(format!("the MCP server couldn't start: {error}")))?;
-    running
-        .waiting()
-        .await
-        .map_err(|error| LpmError::Registry(format!("the MCP server stopped: {error}")))?;
+        .map_err(startup_failure)?;
+    running.waiting().await.map_err(service_task_failed)?;
     let _ = retired.await;
     Ok(())
+}
+
+/// Why the stdio server couldn't start. A handshake the client got wrong is
+/// described without what it sent or asked for: either can carry a URL with
+/// credentials, and an editor keeps this text in its logs.
+fn startup_failure(error: ServerInitializeError) -> LpmError {
+    let reason = match error {
+        ServerInitializeError::ExpectedInitializeRequest(_) => {
+            "the client's first message wasn't an initialize request".to_owned()
+        }
+        ServerInitializeError::InitializeFailed(refusal) => format!(
+            "the client's initialize request was refused with JSON-RPC error {}",
+            refusal.code.0
+        ),
+        error @ (ServerInitializeError::ConnectionClosed(_)
+        | ServerInitializeError::UnexpectedInitializeResponse(_)
+        | ServerInitializeError::TransportError { .. }
+        | ServerInitializeError::Cancelled) => error.to_string(),
+        _ => "the MCP handshake failed".to_owned(),
+    };
+    LpmError::Mcp(format!("the MCP server couldn't start: {reason}"))
+}
+
+/// The server's task ended without returning: it panicked or was cancelled.
+fn service_task_failed(error: tokio::task::JoinError) -> LpmError {
+    LpmError::Internal(format!("the MCP server stopped: {error}"))
 }
 
 struct LpmServer {
@@ -235,5 +258,40 @@ impl ServerHandler for LpmServer {
             }
         };
         Ok(result.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_task_that_never_finished_is_an_internal_error() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+
+        let error = service_task_failed(task.await.unwrap_err());
+
+        assert_eq!(error.error_code(), "internal");
+        assert!(
+            error.to_string().contains("the MCP server stopped"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_refused_handshake_leaves_out_what_the_client_asked_for() {
+        let requested: rmcp::model::ProtocolVersion = serde_json::from_value(serde_json::json!(
+            "https://x-access-token:MCP-VERSION-SECRET@example.com/"
+        ))
+        .unwrap();
+        let refusal = ErrorData::unsupported_protocol_version(requested, &[]);
+
+        let error = startup_failure(ServerInitializeError::InitializeFailed(refusal));
+
+        let message = error.to_string();
+        assert_eq!(error.error_code(), "mcp");
+        assert!(message.contains("couldn't start"), "{message}");
+        assert!(!message.contains("MCP-VERSION-SECRET"), "{message}");
     }
 }

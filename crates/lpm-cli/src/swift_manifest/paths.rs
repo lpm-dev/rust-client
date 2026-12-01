@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 fn shared_root(home: &Path, xdg: Option<&Path>, macos: bool) -> Result<PathBuf, LpmError> {
     if xdg.is_some_and(|path| !path.is_absolute()) {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "XDG_CONFIG_HOME must be an absolute path for SwiftPM".into(),
         ));
     }
@@ -17,9 +17,8 @@ fn shared_root(home: &Path, xdg: Option<&Path>, macos: bool) -> Result<PathBuf, 
 }
 
 fn directory(name: &str) -> Result<PathBuf, LpmError> {
-    let home = dirs::home_dir().ok_or_else(|| {
-        LpmError::Registry("Could not determine the SwiftPM home directory".into())
-    })?;
+    let home = dirs::home_dir()
+        .ok_or_else(|| LpmError::Swift("Could not determine the SwiftPM home directory".into()))?;
     let xdg = std::env::var_os("XDG_CONFIG_HOME");
     let path = shared_root(
         &home,
@@ -40,13 +39,13 @@ fn directory(name: &str) -> Result<PathBuf, LpmError> {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 missing.push(
-                    existing.file_name().ok_or_else(|| {
-                        LpmError::Registry("SwiftPM directory has no parent".into())
-                    })?,
+                    existing
+                        .file_name()
+                        .ok_or_else(|| LpmError::Swift("SwiftPM directory has no parent".into()))?,
                 );
                 existing = existing
                     .parent()
-                    .ok_or_else(|| LpmError::Registry("SwiftPM directory has no parent".into()))?;
+                    .ok_or_else(|| LpmError::Swift("SwiftPM directory has no parent".into()))?;
             }
             Err(error) => return Err(error.into()),
         }
