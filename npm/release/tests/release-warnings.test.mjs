@@ -18,9 +18,9 @@ const job = (source, name, nextName) => {
 test("PR CI rejects release-profile warnings on every supported operating system", () => {
   const check = job(workflow("ci.yml"), "release-check", "lint");
   assert.deepEqual(
-    check.match(/^ {4}if:.*$/gm),
-    ["    if: ${{ !github.event.pull_request.draft }}"],
-    "release warnings may skip draft PRs and nothing else",
+    check.match(/^ {4}(?:needs|if):.*$/gm),
+    ["    needs: plan", "    if: needs.plan.outputs.tier == 'true'"],
+    "release warnings run in the pull request tier, which skips only draft PRs",
   );
   assert.doesNotMatch(check, /^ +continue-on-error:/m);
   assert.match(check, /os: \[ubuntu-latest, macos-15, windows-latest\]/);
