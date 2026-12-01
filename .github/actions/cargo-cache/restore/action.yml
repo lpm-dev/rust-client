@@ -1,0 +1,93 @@
+name: Restore the cargo cache
+description: >-
+  Restores the crates.io sources and, when asked, the third-party build output
+  that a run on main saved for this job. Pair it with cargo-cache/save at the
+  end of the job.
+
+inputs:
+  name:
+    description: >-
+      The cache's name, unique to what the job builds. Jobs that build the same
+      thing on the same runner may share one.
+    required: true
+  target:
+    description: >-
+      Whether the target directory is cached as well. Worth it only when the
+      job compiles enough third-party code to outweigh restoring it.
+    required: false
+    default: "false"
+
+outputs:
+  cache-hit:
+    description: Whether the cache for this exact lockfile and toolchain was restored.
+    value: ${{ steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Choose the cache key
+      id: key
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        TARGET: ${{ inputs.target }}
+        # The toolchain file names the compiler every cached artifact came from.
+        SOURCES: ${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
+        SAVES: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+      run: |
+        set -euo pipefail
+        case "$TARGET" in
+          true) contents=build ;;
+          false) contents=registry ;;
+          *) echo "::error::cargo-cache target must be true or false, not '$TARGET'."; exit 1 ;;
+        esac
+        # A cache restored from an older lockfile keeps that lockfile's
+        # artifacts, and saving it again would carry them forward for ever.
+        # Keys start afresh each ISO week, and a run that saves only builds on
+        # this week's caches, so stale output lasts a week at most.
+        family="cargo-$RUNNER_OS-$RUNNER_ARCH-$NAME-$contents-"
+        week="$family$(date -u +%G-W%V)-"
+        restore_keys="$week"
+        if [ "$SAVES" != true ]; then
+          restore_keys+=$'\n'"$family"
+        fi
+        paths=$'~/.cargo/registry\n~/.cargo/git'
+        if [ "$TARGET" = true ]; then paths+=$'\ntarget'; fi
+        {
+          echo "target=$TARGET"
+          echo "key=$week$SOURCES"
+          echo "restore-keys<<LPM_CARGO_CACHE_KEYS"
+          echo "$restore_keys"
+          echo "LPM_CARGO_CACHE_KEYS"
+          echo "paths<<LPM_CARGO_CACHE_PATHS"
+          echo "$paths"
+          echo "LPM_CARGO_CACHE_PATHS"
+        } >> "$GITHUB_OUTPUT"
+        {
+          echo "LPM_CARGO_CACHE_KEY=$week$SOURCES"
+          echo "LPM_CARGO_CACHE_TARGET=$TARGET"
+          echo "LPM_CARGO_CACHE_PATHS<<LPM_CARGO_CACHE_PATHS"
+          echo "$paths"
+          echo "LPM_CARGO_CACHE_PATHS"
+        } >> "$GITHUB_ENV"
+
+    - name: Restore
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.paths }}
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.restore-keys }}
+
+    # Caches saved before reports were pruned may hold an older run's JUnit
+    # report, which a job failing before its tests would upload as its own.
+    - name: Drop restored test reports
+      if: steps.key.outputs.target == 'true'
+      shell: bash
+      run: rm -rf target/nextest
+
+    - name: Record whether the exact cache was restored
+      shell: bash
+      env:
+        HIT: ${{ steps.restore.outputs.cache-hit }}
+      run: echo "LPM_CARGO_CACHE_HIT=${HIT:-false}" >> "$GITHUB_ENV"

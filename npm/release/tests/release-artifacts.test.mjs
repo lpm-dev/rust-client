@@ -384,7 +384,7 @@ test("Windows filesystem gate runs every lpm-runner and lpm-proxy unit test", ()
   const end = workflow.indexOf("\n      - name: ", start + 1);
   const step = workflow.slice(start, end === -1 ? undefined : end);
 
-  assert.match(step, /cargo nextest run --locked -p lpm-runner -p lpm-proxy\b/);
+  assert.match(step, /python scripts\/ci\/nextest-run\.py --locked -p lpm-runner -p lpm-proxy\b/);
   assert.doesNotMatch(step, /\s-E\s|--filterset|--skip|--run-ignored/);
 });
 

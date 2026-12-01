@@ -9,20 +9,18 @@ name: macOS without developer tools
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+    # Only the updater, its signature checks and the installer. A dependency
+    # bump or a change to shared code reaches these jobs through the daily run;
+    # one pull request starts three macOS jobs, and the plan has five slots.
     paths:
-      - 'Cargo.lock'
-      - 'crates/lpm-cli/Cargo.toml'
-      - 'crates/lpm-cli/src/cli/format.rs'
       - 'crates/lpm-cli/src/json_contract.rs'
       - 'crates/lpm-cli/src/release_channel.rs'
       - 'crates/lpm-cli/src/commands/self_update*'
       - 'crates/lpm-cli/src/commands/self_update/**'
       - 'crates/lpm-cli/src/sigstore*'
       - 'crates/lpm-cli/src/sigstore_verify/**'
-      - 'crates/lpm-common/src/error.rs'
       - 'crates/lpm-common/src/process_output*'
       - 'crates/lpm-cli/src/release_lookup.rs'
-      - 'crates/lpm-http/**'
       - 'install.sh'
       - 'tests/install-sh/**'
       - 'scripts/ci/macos-apple-services.sh'
@@ -30,6 +28,7 @@ on:
       - 'scripts/ci/macos-developer-tools.sh'
       - 'scripts/ci/test-macos-developer-tools.sh'
       - '.github/workflows/macos-without-developer-tools.yml'
+      - '.github/actions/cargo-cache/**'
   # The latest releases change without a commit here, so the checks also run
   # daily.
   schedule:
@@ -89,14 +88,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: '1.99.1'
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ matrix.runner }}-without-developer-tools-1.99.1-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ matrix.runner }}-without-developer-tools-1.99.1-
+          name: registry
 
       - name: Build this updater and its signed-release tests
         run: |
@@ -256,3 +251,6 @@ jobs:
       - name: Restore Apple's services
         if: always() && matrix.apple-services == 'blocked'
         run: bash scripts/ci/macos-apple-services.sh restore "$RUNNER_TEMP/apple-services"
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save

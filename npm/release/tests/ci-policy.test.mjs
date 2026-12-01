@@ -14,7 +14,7 @@ test("live OSV contracts run separately on scheduled and manual CI", () => {
   assert.ok(job, "missing separate live OSV job");
   assert.match(job, /if: github\.event_name == 'workflow_dispatch' \|\| github\.event_name == 'schedule'/);
   assert.match(job, /cargo build --locked -p lpm-cli --bin lpm-rs/);
-  assert.match(job, /cargo nextest run --locked -p lpm-workflows --test osv_live --run-ignored only/);
+  assert.match(job, /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-workflows --test osv_live --run-ignored only/);
   assert.doesNotMatch(job, /continue-on-error|LPM_OSV_URL/);
 });
 
@@ -54,10 +54,13 @@ test("CI compiles experimental HTTP/3 with the required reqwest cfg", () => {
   assert.match(job, /cargo check --locked -p lpm-cli --features experimental-http3/);
 });
 
+// Windows checks text files out with CRLF line endings.
+function readRepoFile(relative) {
+  return fs.readFileSync(path.join(repoRoot, relative), "utf8").replaceAll("\r\n", "\n");
+}
+
 function readWorkflow(name) {
-  return fs
-    .readFileSync(path.join(repoRoot, ".github/workflows", name), "utf8")
-    .replaceAll("\r\n", "\n");
+  return readRepoFile(`.github/workflows/${name}`);
 }
 
 function readCiWorkflow() {
@@ -150,7 +153,7 @@ test("macOS workspace tests compile lpm-rs once, with the hermetic test feature"
   );
   assert.match(
     ciStep(job, "Workspace tests") ?? "",
-    new RegExp(`^        run: scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt cargo nextest run ${selection} `, "m"),
+    new RegExp(`^        run: scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt python3 scripts/ci/nextest-run\\.py ${selection} `, "m"),
   );
 });
 
@@ -327,4 +330,194 @@ test("Full CI runs its tier where the plan says, and never for a draft or an unr
   for (const [id, job] of Object.entries(jobs)) {
     if (id !== "report") assert.doesNotMatch(job, /^    permissions:/m, `${id} must not widen the workflow token`);
   }
+});
+
+function workflowFiles() {
+  return fs
+    .readdirSync(path.join(repoRoot, ".github/workflows"))
+    .filter((name) => /\.ya?ml$/.test(name))
+    .map((name) => [`.github/workflows/${name}`, readWorkflow(name)]);
+}
+
+function localActionFiles() {
+  const found = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(path.join(repoRoot, dir), { withFileTypes: true })) {
+      const relative = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) walk(relative);
+      else if (entry.name === "action.yml") found.push([relative, readRepoFile(relative)]);
+    }
+  };
+  walk(".github/actions");
+  return found;
+}
+
+function compositeSteps(action) {
+  return [...action.matchAll(/^    - ([\s\S]*?)(?=^    - |(?![\s\S]))/gm)].map(([step]) => step);
+}
+
+const SAVES_ONLY_ON_MAIN = /^github\.ref == 'refs\/heads\/main' && github\.event_name != 'pull_request'(?: && (?:(?!\|\|).)+)?$/;
+
+function stepCondition(step) {
+  const block = step.match(/^      if: >-\n((?:        .*\n)+)/m)?.[1];
+  if (block) return block.replace(/^ {8}/gm, "").trim().replace(/\s*\n\s*/g, " ");
+  return step.match(/^      if: (.+)$/m)?.[1].trim();
+}
+
+test("only runs on main write the Actions cache", () => {
+  for (const [file, text] of [...workflowFiles(), ...localActionFiles()]) {
+    assert.doesNotMatch(
+      text,
+      /uses: actions\/cache@/,
+      `${file} saves its cache on every event; restore with actions/cache/restore and save through a main-only step`,
+    );
+  }
+  for (const [file, text] of workflowFiles()) {
+    assert.doesNotMatch(text, /uses: actions\/cache\/save@/, `${file} must save through a shared action that only main runs`);
+  }
+
+  const savers = localActionFiles().filter(([, text]) => /uses: actions\/cache\/save@/.test(text));
+  assert.deepEqual(
+    savers.map(([file]) => file).sort(),
+    [".github/actions/cargo-cache/save/action.yml", ".github/actions/prepare-verdaccio/action.yml"],
+  );
+  for (const [file, text] of savers) {
+    for (const step of compositeSteps(text).filter((step) => /uses: actions\/cache\/save@/.test(step))) {
+      assert.match(stepCondition(step) ?? "", SAVES_ONLY_ON_MAIN, `${file} saves a cache outside main`);
+    }
+  }
+});
+
+test("every job that restores the cargo cache saves it after its last build", () => {
+  let restoring = 0;
+  for (const [file, text] of workflowFiles()) {
+    for (const [id, job] of workflowJobs(text)) {
+      const restore = job.indexOf("uses: ./.github/actions/cargo-cache/restore\n");
+      const saves = [...job.matchAll(/uses: \.\/\.github\/actions\/cargo-cache\/save\n/g)];
+      if (restore === -1) {
+        assert.equal(saves.length, 0, `${file} job ${id} saves a cargo cache it never restored`);
+        continue;
+      }
+      restoring += 1;
+      assert.equal(saves.length, 1, `${file} job ${id} must save its cargo cache once`);
+      assert.ok(saves[0].index > restore, `${file} job ${id} saves its cargo cache before restoring it`);
+      const after = job.slice(saves[0].index);
+      assert.doesNotMatch(after, /\bcargo (?:build|test|nextest|clippy|check|rustc|run|miri|fuzz|doc)\b/, `${file} job ${id} builds after saving its cache`);
+    }
+  }
+  assert.ok(restoring > 10, "the cargo cache is no longer restored where CI builds");
+});
+
+test("the cargo cache keeps only third-party build output", () => {
+  const save = readRepoFile(".github/actions/cargo-cache/save/action.yml");
+  const steps = compositeSteps(save);
+  const prune = steps.findIndex((step) => /cargo clean --locked --workspace\n/.test(step));
+  const store = steps.findIndex((step) => /uses: actions\/cache\/save@/.test(step));
+  assert.notEqual(prune, -1, "the workspace's own artifacts must be cleaned before saving");
+  assert.ok(prune < store, "the cache must be pruned before it is saved");
+  assert.match(steps[prune], /cargo clean --locked --workspace --release\n/, "optimized workspace artifacts must be cleaned too");
+  assert.match(stepCondition(steps[prune]) ?? "", SAVES_ONLY_ON_MAIN, "only main may prune before saving");
+  assert.match(steps[prune], /cargo clean --locked --workspace --target "\$triple"\n/, "cross-compiled workspace output must be pruned too");
+  const fetch = steps.findIndex((step) => /cargo "\+\$pinned" fetch --locked\n/.test(step));
+  assert.ok(fetch !== -1 && fetch < store, "a shared registry cache must hold every locked crate before it is saved");
+  assert.match(stepCondition(steps[fetch]) ?? "", /env\.LPM_CARGO_CACHE_TARGET != 'true'/);
+  for (const index of [prune, fetch, store]) {
+    assert.match(steps[index], /^      continue-on-error: true$/m, "a cache that can't be saved must not fail the job");
+  }
+  assert.match(stepCondition(steps[store]) ?? "", /steps\.prune\.outcome != 'failure'/, "an unpruned cache must not be saved");
+  assert.match(stepCondition(steps[store]) ?? "", /steps\.fetch\.outcome != 'failure'/);
+  assert.match(stepCondition(steps[store]) ?? "", /steps\.fetch\.outputs\.skip != 'true'/, "a job without the pinned toolchain leaves the save to another");
+  assert.match(steps[fetch], /tr -d '\\r' < rust-toolchain\.toml/, "Windows checks rust-toolchain.toml out with CRLF line endings");
+  assert.match(steps[fetch], /2>\/dev\/null \|\| true\)/, "a missing pin must reach the skip, not end the step first");
+  assert.match(steps[fetch], /if \[ -z "\$pinned" \] \|\|/, "an unreadable pin must skip the save, not match every toolchain");
+
+  assert.match(steps[prune], /^        rm -rf target\/nextest$/m, "a saved cache must not carry one run's test reports into another");
+
+  const restore = readRepoFile(".github/actions/cargo-cache/restore/action.yml");
+  const dropReports = compositeSteps(restore).find((step) => /rm -rf target\/nextest/.test(step)) ?? "";
+  assert.match(dropReports, /^      if: steps\.key\.outputs\.target == 'true'$/m, "an older cache's test reports must not pass for this run's");
+  assert.match(restore, /week="\$family\$\(date -u \+%G-W%V\)-"/, "keys start afresh each week, so stale artifacts don't live for ever");
+  assert.match(restore, /if \[ "\$SAVES" != true \]; then\n {10}restore_keys\+=\$'\\n'"\$family"/, "only runs that don't save may build on older weeks' caches");
+});
+
+test("Windows gate steps build only the workflow test binaries they run", () => {
+  const job = workflowJobs(readWorkflow("windows-filesystem-gate.yml")).find(([id]) => id === "verify")?.[1];
+  assert.ok(job, "missing Windows gate job");
+  let workflowSteps = 0;
+  for (const [, name, body] of job.matchAll(/^      - name: (.*)\n([\s\S]*?)(?=^      - |(?![\s\S]))/gm)) {
+    const script = body.match(/^        run: (?:[>|]-?\n)?([\s\S]*)$/m)?.[1] ?? "";
+    for (const command of script.replace(/\n {10}(?=-)/g, " ").split("\n")) {
+      if (!/(?:cargo nextest run|scripts\/ci\/nextest-run\.py)\b/.test(command) || !/-p lpm-workflows\b/.test(command)) continue;
+      workflowSteps += 1;
+      assert.match(command, /--test \w+/, `"${name}" compiles every workflow test binary to run a few`);
+    }
+  }
+  assert.ok(workflowSteps > 5, "the Windows gate no longer runs workflow tests");
+});
+
+test("lpm-rs unit tests run in parallel processes, never serially in one", () => {
+  const gate = workflowJobs(readWorkflow("windows-filesystem-gate.yml")).find(([id]) => id === "verify")?.[1] ?? "";
+  assert.match(
+    ciStep(gate, "Windows CLI unit tests") ?? "",
+    /^        run: python scripts\/ci\/nextest-run\.py --locked -p lpm-cli --bin lpm-rs /m,
+    "the Windows gate must run every lpm-rs unit test",
+  );
+  for (const [file, text] of workflowFiles()) {
+    assert.doesNotMatch(
+      text,
+      /cargo test\b(?=[^\n]*(?:-p|--package) lpm-cli\b)(?=[^\n]*--bin lpm-rs\b)(?![^\n]*--bin lpm-rs [a-z_:]+ --)(?=[^\n]*--test-threads[= ]1\b)/,
+      `${file} runs the lpm-rs unit tests one at a time`,
+    );
+  }
+});
+
+test("CI runs nextest with the profile that retries flaky tests and reports timings", () => {
+  const config = readRepoFile(".config/nextest.toml");
+  const profile = config.match(/^\[profile\.ci\]\n((?:(?!\[).*\n)*)/m)?.[1];
+  assert.ok(profile, "missing nextest ci profile");
+  assert.match(profile, /^retries = 1$/m);
+  assert.match(config, /^\[profile\.ci\.junit\]\npath = "junit\.xml"$/m);
+  for (const name of ["ci.yml", "windows-filesystem-gate.yml", "macos-workspace-tests.yml", "release.yml"]) {
+    const env = readWorkflow(name).match(/^env:\n((?:  .*\n)+)/m)?.[1] ?? "";
+    assert.match(env, /^  NEXTEST_PROFILE: ci$/m, `${name} must run nextest with the ci profile`);
+  }
+});
+
+test("the compat audit builds one binary without LTO per platform", () => {
+  const workflow = readWorkflow("audit-fixtures.yml");
+  const env = workflow.match(/^env:\n((?:  .*\n)+)/m)?.[1] ?? "";
+  assert.match(env, /^  CARGO_PROFILE_RELEASE_LTO: "false"$/m);
+  assert.match(env, /^  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"$/m);
+  const [[, job]] = workflowJobs(workflow);
+  assert.equal(job.match(/cargo build /g)?.length, 1, "the audit must build lpm-rs once for both stores");
+  assert.match(job, /^          LPM_STORE_VERSION: v1$/m);
+  const ranV2 = "(steps.v2.outcome == 'success' || steps.v2.outcome == 'failure')";
+  for (const name of ["Run audit fixtures (v1 rollback store)", "Upload v1 audit results"]) {
+    assert.equal(
+      ciStep(job, name)?.match(/^        if: (.*)$/m)?.[1],
+      `\${{ !cancelled() && inputs.rollback-store && ${ranV2} }}`,
+      `${name} must run after the v2 fixtures ran, pass or fail, and not after a setup failure`,
+    );
+  }
+  const linux = ciJob(readCiWorkflow(), "audit-fixtures");
+  assert.match(linux ?? "", /^      runner: ubuntu-latest\n      rollback-store: true$/m);
+});
+
+test("every test run under the retrying profile annotates its retried tests", () => {
+  const wrapper = readRepoFile("scripts/ci/nextest-run.py");
+  assert.match(wrapper, /report\.unlink\(missing_ok=True\)\n    status = run\(\['cargo', 'nextest', 'run', \*arguments\]\)/,
+    "a run that fails before writing its report must not reuse the last one");
+  assert.match(wrapper, /run\(\[sys\.executable, str\(reporter\), str\(report\)\]\)\n    return status$/m, "the wrapper must keep nextest's status");
+  for (const [file, text] of workflowFiles()) {
+    if (!/^  NEXTEST_PROFILE: ci$/m.test(text)) continue;
+    for (const line of text.split("\n").filter((line) => /cargo nextest run\b/.test(line))) {
+      assert.match(line, /--no-run\b| -P audit /, `${file} runs tests outside scripts/ci/nextest-run.py: ${line.trim()}`);
+    }
+  }
+  // Under Git Bash, Windows sandbox tests whose helper starts scripts as
+  // another identity failed; the tests keep the shells they ran under before.
+  const gate = workflowJobs(readWorkflow("windows-filesystem-gate.yml")).find(([id]) => id === "verify")?.[1] ?? "";
+  const bash = [...gate.matchAll(/^      - name: (.*)\n((?:        (?!run:).*\n)*)        shell: bash$/gm)].map(([, name]) => name);
+  assert.deepEqual(bash.sort(), ["Windows source removal and recursive-add recovery", "Windows version transactions and Git recovery"]);
+  assert.doesNotMatch(gate, /python3 scripts\/ci\/nextest-run\.py/, "Windows runners call Python `python`");
 });

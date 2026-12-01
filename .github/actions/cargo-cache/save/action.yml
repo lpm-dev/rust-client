@@ -1,0 +1,84 @@
+name: Save the cargo cache from main
+description: >-
+  Saves what cargo-cache/restore restored, plus what this job downloaded and
+  built, for later runs. Only runs on main write the cache. A cache written on
+  a pull request belongs to that pull request's merge ref, so nothing but its
+  own reruns can read it, yet it counts against the repository's 10 GB and
+  pushes main's caches out. A cache that can't be pruned or saved costs the
+  next run time, never this run its result, so those steps only warn.
+
+runs:
+  using: composite
+  steps:
+    - name: Check that the cache was restored first
+      shell: bash
+      run: |
+        if [ -z "${LPM_CARGO_CACHE_KEY:-}" ]; then
+          echo "::error::cargo-cache/save needs cargo-cache/restore earlier in the job."
+          exit 1
+        fi
+
+    # A fresh checkout makes every workspace source newer than its cached
+    # build, so cargo rebuilds the workspace crates whatever the cache holds.
+    # Only third-party output is worth keeping, for the host and every target
+    # the job cross-compiled to.
+    - name: Drop the workspace's own build output
+      id: prune
+      if: >-
+        github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+        env.LPM_CARGO_CACHE_HIT != 'true' && env.LPM_CARGO_CACHE_TARGET == 'true'
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        rm -rf target/nextest
+        cargo clean --locked --workspace
+        if [ -d target/release ]; then
+          cargo clean --locked --workspace --release
+        fi
+        for directory in target/*/; do
+          triple=$(basename "$directory")
+          case "$triple" in
+            debug|release|doc|package|tmp|nextest|vendor-*) continue ;;
+          esac
+          if [ -d "$directory/debug" ]; then
+            cargo clean --locked --workspace --target "$triple"
+          fi
+          if [ -d "$directory/release" ]; then
+            cargo clean --locked --workspace --target "$triple" --release
+          fi
+        done
+
+    # Many jobs share the registry cache, and whichever saves first wins. A
+    # small job downloads a few crates, so the saver fetches every crate the
+    # lockfile names before saving. A job on another toolchain, such as Miri's
+    # nightly, leaves the save to a job that has the pinned one installed.
+    - name: Fetch every locked crate
+      id: fetch
+      if: >-
+        github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+        env.LPM_CARGO_CACHE_HIT != 'true' && env.LPM_CARGO_CACHE_TARGET != 'true'
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Windows checks the pin out with CRLF line endings.
+        pinned=$({ tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\(.*\)"$/\1/p'; } 2>/dev/null || true)
+        installed=$(rustup toolchain list)
+        if [ -z "$pinned" ] || ! grep -qF -- "$pinned-" <<<"$installed"; then
+          echo "::notice::The pinned toolchain ${pinned:-(unreadable)} isn't installed here; another job saves the registry cache."
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        cargo "+$pinned" fetch --locked
+
+    - name: Save
+      if: >-
+        github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+        env.LPM_CARGO_CACHE_HIT != 'true' && steps.prune.outcome != 'failure' && steps.fetch.outcome != 'failure' &&
+        steps.fetch.outputs.skip != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.LPM_CARGO_CACHE_PATHS }}
+        key: ${{ env.LPM_CARGO_CACHE_KEY }}

@@ -15,6 +15,7 @@ on:
       - 'install.sh'
       - 'tests/install-sh/**'
       - '.github/workflows/release-upgrade-compatibility.yml'
+      - '.github/actions/cargo-cache/**'
   workflow_dispatch:
 
 permissions:
@@ -43,14 +44,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: '1.99.1'
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-release-upgrade-1.99.1-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-release-upgrade-1.99.1-
+          name: registry
       - name: Linux native credential dependencies
         if: runner.os == 'Linux'
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev fish
@@ -98,3 +95,6 @@ jobs:
           done
           export LPM_TEST_MACOS_RELEASE_ARCHIVES="$RUNNER_TEMP/v0.76.5/lpm-darwin-arm64.zip:$RUNNER_TEMP/v0.77.0-nightly.20260909.177.e3196a5/lpm-darwin-arm64.zip"
           cargo test --locked -p lpm-cli --bin lpm-rs signed_macos_releases_pass_validation -- --ignored --nocapture
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
