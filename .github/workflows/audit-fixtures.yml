@@ -98,10 +98,11 @@ jobs:
           path: bench/audit-fixtures/results/
           retention-days: 14
 
-      # The harness reads the newest result of each fixture, so the v1 run
-      # starts from an empty results directory.
+      # Runs whether the v2 fixtures passed or failed, so one run reports both
+      # stores, but not after a setup step failed. The harness reads the newest
+      # result of each fixture, so the v1 run starts from an empty directory.
       - name: Run audit fixtures (v1 rollback store)
-        if: ${{ !cancelled() && inputs.rollback-store }}
+        if: ${{ !cancelled() && inputs.rollback-store && (steps.v2.outcome == 'success' || steps.v2.outcome == 'failure') }}
         shell: bash
         run: |
           rm -rf bench/audit-fixtures/results
@@ -112,7 +113,7 @@ jobs:
           LPM_STORE_VERSION: v1
 
       - name: Upload v1 audit results
-        if: ${{ !cancelled() && inputs.rollback-store }}
+        if: ${{ !cancelled() && inputs.rollback-store && (steps.v2.outcome == 'success' || steps.v2.outcome == 'failure') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: audit-fixtures-results-${{ inputs.runner }}-v1

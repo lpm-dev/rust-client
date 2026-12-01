@@ -356,7 +356,13 @@ function compositeSteps(action) {
   return [...action.matchAll(/^    - ([\s\S]*?)(?=^    - |(?![\s\S]))/gm)].map(([step]) => step);
 }
 
-const SAVES_ONLY_ON_MAIN = /github\.ref == 'refs\/heads\/main' && github\.event_name != 'pull_request'/;
+const SAVES_ONLY_ON_MAIN = /^github\.ref == 'refs\/heads\/main' && github\.event_name != 'pull_request'(?: &&|$)/;
+
+function stepCondition(step) {
+  const block = step.match(/^      if: >-\n((?:        .*\n)+)/m)?.[1];
+  if (block) return block.replace(/^ {8}/gm, "").trim().replace(/\s*\n\s*/g, " ");
+  return step.match(/^      if: (.+)$/m)?.[1].trim();
+}
 
 test("only runs on main write the Actions cache", () => {
   for (const [file, text] of [...workflowFiles(), ...localActionFiles()]) {
@@ -377,7 +383,7 @@ test("only runs on main write the Actions cache", () => {
   );
   for (const [file, text] of savers) {
     for (const step of compositeSteps(text).filter((step) => /uses: actions\/cache\/save@/.test(step))) {
-      assert.match(step, SAVES_ONLY_ON_MAIN, `${file} saves a cache outside main`);
+      assert.match(stepCondition(step) ?? "", SAVES_ONLY_ON_MAIN, `${file} saves a cache outside main`);
     }
   }
 });
@@ -410,7 +416,7 @@ test("the cargo cache keeps only third-party build output", () => {
   assert.notEqual(prune, -1, "the workspace's own artifacts must be cleaned before saving");
   assert.ok(prune < store, "the cache must be pruned before it is saved");
   assert.match(steps[prune], /cargo clean --locked --workspace --release\n/, "optimized workspace artifacts must be cleaned too");
-  assert.match(steps[prune], SAVES_ONLY_ON_MAIN);
+  assert.match(stepCondition(steps[prune]) ?? "", SAVES_ONLY_ON_MAIN, "only main may prune before saving");
 });
 
 test("Windows gate steps build only the workflow test binaries they run", () => {
@@ -429,6 +435,12 @@ test("Windows gate steps build only the workflow test binaries they run", () => 
 });
 
 test("lpm-rs unit tests run in parallel processes, never serially in one", () => {
+  const gate = workflowJobs(readWorkflow("windows-filesystem-gate.yml")).find(([id]) => id === "verify")?.[1] ?? "";
+  assert.match(
+    ciStep(gate, "Windows CLI unit tests") ?? "",
+    /^        run: cargo nextest run --locked -p lpm-cli --bin lpm-rs /m,
+    "the Windows gate must run every lpm-rs unit test",
+  );
   for (const [file, text] of workflowFiles()) {
     assert.doesNotMatch(
       text,
@@ -458,11 +470,14 @@ test("the compat audit builds one binary without LTO per platform", () => {
   const [[, job]] = workflowJobs(workflow);
   assert.equal(job.match(/cargo build /g)?.length, 1, "the audit must build lpm-rs once for both stores");
   assert.match(job, /^          LPM_STORE_VERSION: v1$/m);
-  assert.match(
-    ciStep(job, "Run audit fixtures (v1 rollback store)") ?? "",
-    /^        if: \$\{\{ !cancelled\(\) && inputs\.rollback-store \}\}$/m,
-    "the v1 run must not depend on the v2 run passing",
-  );
+  const ranV2 = "(steps.v2.outcome == 'success' || steps.v2.outcome == 'failure')";
+  for (const name of ["Run audit fixtures (v1 rollback store)", "Upload v1 audit results"]) {
+    assert.equal(
+      ciStep(job, name)?.match(/^        if: (.*)$/m)?.[1],
+      `\${{ !cancelled() && inputs.rollback-store && ${ranV2} }}`,
+      `${name} must run after the v2 fixtures ran, pass or fail, and not after a setup failure`,
+    );
+  }
   const linux = ciJob(readCiWorkflow(), "audit-fixtures");
   assert.match(linux ?? "", /^      runner: ubuntu-latest\n      rollback-store: true$/m);
 });

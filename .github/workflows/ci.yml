@@ -545,7 +545,7 @@ jobs:
       - name: Restore cargo cache
         uses: ./.github/actions/cargo-cache/restore
         with:
-          name: linux-test
+          name: linux-full-nextest
           target: true
 
       - name: Install Linux keyring build deps
