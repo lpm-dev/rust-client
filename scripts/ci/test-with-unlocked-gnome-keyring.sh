@@ -18,7 +18,8 @@ fail() {
 #   the config's listen address and any service dirs or includes in it, then
 #   prints its address to fd 3 and runs until stopped. $LPM_TEST_BUS_EXIT makes
 #   it exit before it prints, $LPM_TEST_BUS_SILENT keeps it from printing.
-# - gnome-keyring-daemon records its arguments and environment, writes its pid
+# - gnome-keyring-daemon records its arguments, environment and whether its
+#   data dir has a keyrings dir, writes its pid
 #   once it has started (never, when $LPM_TEST_DAEMON_EXIT makes it exit at
 #   once), runs until stopped, and exits 4 on SIGUSR1.
 # - Both take a moment to stop, so a helper that doesn't wait for them misses
@@ -61,7 +62,9 @@ cat > "$fixture/bin/gnome-keyring-daemon" <<'EOF'
 set -euo pipefail
 trap '/bin/sleep 0.2; echo "gnome-keyring-daemon stopped" >> "$LPM_TEST_LOG"; exit 0' TERM
 trap 'exit 4' USR1
-echo "gnome-keyring-daemon $* runtime_dir=$XDG_RUNTIME_DIR session=${XDG_SESSION_ID:-unset} data_home=${XDG_DATA_HOME:-unset} password=$(cat)" >> "$LPM_TEST_LOG"
+keyrings=missing
+[ ! -d "${XDG_DATA_HOME:-/nonexistent}/keyrings" ] || keyrings=present
+echo "gnome-keyring-daemon $* runtime_dir=$XDG_RUNTIME_DIR session=${XDG_SESSION_ID:-unset} data_home=${XDG_DATA_HOME:-unset} keyrings=$keyrings password=$(cat)" >> "$LPM_TEST_LOG"
 echo "fake daemon diagnostics" >&2
 [ -z "${LPM_TEST_DAEMON_EXIT:-}" ] || exit "$LPM_TEST_DAEMON_EXIT"
 echo $$ > "$LPM_TEST_DAEMON_PID"
@@ -150,7 +153,7 @@ start_helper() {
 # The command runs once the Secret Service is registered and its default
 # collection unlocked, in the private runtime dir and on a bus that can't start
 # a daemon on demand, and its exit status is the helper's. The daemon runs in
-# the foreground with its own data dir and no login session, and the helper
+# the foreground with its own keyrings dir and no login session, and the helper
 # waits for it to stop, then for the bus. A failed command shows the daemon's
 # state and log.
 reset
@@ -166,7 +169,7 @@ case "$runtime_dir" in
 esac
 [ ! -e "$runtime_dir" ] || fail "the private runtime dir was left behind: $runtime_dir"
 expected="dbus-daemon runtime_dir=$runtime_dir mode=700 servicedirs=0 includes=0
-gnome-keyring-daemon --foreground --unlock --components=secrets runtime_dir=$runtime_dir session=unset data_home=$runtime_dir/data password=lpm-ci
+gnome-keyring-daemon --foreground --unlock --components=secrets runtime_dir=$runtime_dir session=unset data_home=$runtime_dir/data keyrings=present password=lpm-ci
 command runtime_dir=$runtime_dir bus=unix:path=/fake/bus,guid=0123
 gnome-keyring-daemon stopped
 dbus-daemon stopped"

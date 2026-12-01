@@ -134,10 +134,11 @@ export DBUS_SESSION_BUS_ADDRESS=$bus_address XDG_RUNTIME_DIR=$runtime_dir
 # The daemon keeps its keyrings in this run's own data dir, so a login keyring
 # left elsewhere with another password can't stay locked, and without
 # XDG_SESSION_ID logind can't stop it when the runner's login session closes.
+# The keyrings dir has to exist, or gnome-keyring uses ~/.gnome2/keyrings.
 # In the foreground it stays this script's child: it registers
 # org.freedesktop.secrets itself, and if it exits, its status and log say why.
 data_home=$runtime_dir/data
-mkdir -p "$data_home"
+mkdir -p "$data_home/keyrings"
 daemon_log=$runtime_dir/gnome-keyring-daemon.log
 printf lpm-ci |
   env -u XDG_SESSION_ID XDG_DATA_HOME="$data_home" \
