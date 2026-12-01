@@ -257,7 +257,7 @@ pub(super) async fn run_swift_install_xcode_batch(
         xcodeproj_path,
         project_root,
         options.client.base_url(),
-        || {},
+        |_| {},
     )
     .await?;
     let prepared = prepare_swift_installs(requests, true).await?;
@@ -431,7 +431,7 @@ async fn run_xcode_preflight_and_wrapper_blocking(
     xcodeproj_path: &Path,
     project_root: &Path,
     base_url: &str,
-    before_scaffold: impl FnOnce() + Send + 'static,
+    before_scaffold: impl FnOnce(&crate::swift_manifest::ProcessCancellation) + Send + 'static,
 ) -> Result<
     (
         Vec<crate::xcode_project::native::Container>,
@@ -459,7 +459,7 @@ async fn run_xcode_preflight_and_wrapper_blocking(
         let wrapper = crate::swift_manifest::ensure_wrapper_package_with_hook(
             &project_root,
             Some(cancel),
-            before_scaffold,
+            || before_scaffold(cancel),
         )?;
         Ok((containers, wrapper))
     })
@@ -1196,49 +1196,54 @@ exit 0
     #[tokio::test]
     async fn cancelling_xcode_preflight_before_scaffolding_prevents_post_rollback_wrapper_creation()
     {
-        use std::sync::{Arc, Barrier};
-        use std::time::Duration;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
 
         let dir = tempfile::tempdir().unwrap();
         let project_dir = dir.path().join("app");
         let xcodeproj = project_dir.join("MyApp.xcodeproj");
         std::fs::create_dir_all(&xcodeproj).unwrap();
 
-        let arrived = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let arrived_worker = Arc::clone(&arrived);
-        let release_worker = Arc::clone(&release);
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let resumed_on_cancel = Arc::new(AtomicBool::new(false));
+        let resumed_on_cancel_worker = Arc::clone(&resumed_on_cancel);
+        let mut fut = Box::pin(run_xcode_preflight_and_wrapper_blocking(
+            &project_dir,
+            &xcodeproj,
+            &project_dir,
+            "https://lpm.dev",
+            move |cancel| {
+                let _ = arrived_tx.send(());
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let mut cancelled = false;
+                while !cancelled && Instant::now() < deadline {
+                    cancelled = cancel
+                        .wait_cancelled_for(deadline.saturating_duration_since(Instant::now()));
+                }
+                resumed_on_cancel_worker.store(cancelled, Ordering::SeqCst);
+            },
+        ));
 
-        let project_dir_clone = project_dir.clone();
-        let xcodeproj_clone = xcodeproj.clone();
-        let mut fut = Box::pin(async move {
-            run_xcode_preflight_and_wrapper_blocking(
-                &project_dir_clone,
-                &xcodeproj_clone,
-                &project_dir_clone,
-                "https://lpm.dev",
-                move || {
-                    arrived_worker.wait();
-                    release_worker.wait();
+        // Cancel only once the worker is parked before scaffolding: a cancel that
+        // lands earlier ends the preflight before the hook and tests nothing.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                Ok(()) = arrived_rx => {}
+                result = &mut fut => match result {
+                    Ok(_) => panic!("Xcode preflight finished without stopping at the scaffolding hook"),
+                    Err(error) => panic!("Xcode preflight failed before scaffolding: {error}"),
                 },
-            )
-            .await
-        });
-
-        let arrived_waiter = Arc::clone(&arrived);
-        let release_waiter = Arc::clone(&release);
-        let releaser = std::thread::spawn(move || {
-            arrived_waiter.wait();
-            std::thread::sleep(Duration::from_millis(60));
-            release_waiter.wait();
-        });
-
-        // Cancel the install future while the blocking worker is parked at the barrier.
-        let timed_out = tokio::time::timeout(Duration::from_millis(20), &mut fut).await;
-        assert!(timed_out.is_err());
+            }
+        })
+        .await
+        .expect("the preflight worker reaches the scaffolding hook within 30 s");
         drop(fut);
-        let _ = releaser.join();
 
+        assert!(
+            resumed_on_cancel.load(Ordering::SeqCst),
+            "dropping the install future must cancel the worker parked before scaffolding and wait for it"
+        );
         assert!(
             !project_dir
                 .join(crate::swift_manifest::LPM_DEPS_REL_PATH)
