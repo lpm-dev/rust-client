@@ -1,0 +1,42 @@
+name: Save the cargo cache from main
+description: >-
+  Saves what cargo-cache/restore restored, plus what this job downloaded and
+  built, for later runs. Only runs on main write the cache. A cache written on
+  a pull request belongs to that pull request's merge ref, so nothing but its
+  own reruns can read it, yet it counts against the repository's 10 GB and
+  pushes main's caches out.
+
+runs:
+  using: composite
+  steps:
+    - name: Check that the cache was restored first
+      shell: bash
+      run: |
+        if [ -z "${LPM_CARGO_CACHE_KEY:-}" ]; then
+          echo "::error::cargo-cache/save needs cargo-cache/restore earlier in the job."
+          exit 1
+        fi
+
+    # A fresh checkout makes every workspace source newer than its cached
+    # build, so cargo rebuilds the workspace crates whatever the cache holds.
+    # Only third-party output is worth keeping.
+    - name: Drop the workspace's own build output
+      if: >-
+        github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+        env.LPM_CARGO_CACHE_HIT != 'true' && env.LPM_CARGO_CACHE_TARGET == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo clean --locked --workspace
+        if [ -d target/release ]; then
+          cargo clean --locked --workspace --release
+        fi
+
+    - name: Save
+      if: >-
+        github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+        env.LPM_CARGO_CACHE_HIT != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.LPM_CARGO_CACHE_PATHS }}
+        key: ${{ env.LPM_CARGO_CACHE_KEY }}

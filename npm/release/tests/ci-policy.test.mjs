@@ -328,3 +328,141 @@ test("Full CI runs its tier where the plan says, and never for a draft or an unr
     if (id !== "report") assert.doesNotMatch(job, /^    permissions:/m, `${id} must not widen the workflow token`);
   }
 });
+
+function workflowFiles() {
+  return fs
+    .readdirSync(path.join(repoRoot, ".github/workflows"))
+    .filter((name) => /\.ya?ml$/.test(name))
+    .map((name) => [`.github/workflows/${name}`, readWorkflow(name)]);
+}
+
+function localActionFiles() {
+  const actions = path.join(repoRoot, ".github/actions");
+  const found = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name === "action.yml") {
+        found.push([path.relative(repoRoot, full), fs.readFileSync(full, "utf8").replaceAll("\r\n", "\n")]);
+      }
+    }
+  };
+  walk(actions);
+  return found;
+}
+
+function compositeSteps(action) {
+  return [...action.matchAll(/^    - ([\s\S]*?)(?=^    - |(?![\s\S]))/gm)].map(([step]) => step);
+}
+
+const SAVES_ONLY_ON_MAIN = /github\.ref == 'refs\/heads\/main' && github\.event_name != 'pull_request'/;
+
+test("only runs on main write the Actions cache", () => {
+  for (const [file, text] of [...workflowFiles(), ...localActionFiles()]) {
+    assert.doesNotMatch(
+      text,
+      /uses: actions\/cache@/,
+      `${file} saves its cache on every event; restore with actions/cache/restore and save through a main-only step`,
+    );
+  }
+  for (const [file, text] of workflowFiles()) {
+    assert.doesNotMatch(text, /uses: actions\/cache\/save@/, `${file} must save through a shared action that only main runs`);
+  }
+
+  const savers = localActionFiles().filter(([, text]) => /uses: actions\/cache\/save@/.test(text));
+  assert.deepEqual(
+    savers.map(([file]) => file).sort(),
+    [".github/actions/cargo-cache/save/action.yml", ".github/actions/prepare-verdaccio/action.yml"],
+  );
+  for (const [file, text] of savers) {
+    for (const step of compositeSteps(text).filter((step) => /uses: actions\/cache\/save@/.test(step))) {
+      assert.match(step, SAVES_ONLY_ON_MAIN, `${file} saves a cache outside main`);
+    }
+  }
+});
+
+test("every job that restores the cargo cache saves it after its last build", () => {
+  let restoring = 0;
+  for (const [file, text] of workflowFiles()) {
+    for (const [id, job] of workflowJobs(text)) {
+      const restore = job.indexOf("uses: ./.github/actions/cargo-cache/restore\n");
+      const saves = [...job.matchAll(/uses: \.\/\.github\/actions\/cargo-cache\/save\n/g)];
+      if (restore === -1) {
+        assert.equal(saves.length, 0, `${file} job ${id} saves a cargo cache it never restored`);
+        continue;
+      }
+      restoring += 1;
+      assert.equal(saves.length, 1, `${file} job ${id} must save its cargo cache once`);
+      assert.ok(saves[0].index > restore, `${file} job ${id} saves its cargo cache before restoring it`);
+      const after = job.slice(saves[0].index);
+      assert.doesNotMatch(after, /\bcargo (?:build|test|nextest|clippy|check|rustc)\b/, `${file} job ${id} builds after saving its cache`);
+    }
+  }
+  assert.ok(restoring > 10, "the cargo cache is no longer restored where CI builds");
+});
+
+test("the cargo cache keeps only third-party build output", () => {
+  const save = fs.readFileSync(path.join(repoRoot, ".github/actions/cargo-cache/save/action.yml"), "utf8");
+  const steps = compositeSteps(save);
+  const prune = steps.findIndex((step) => /cargo clean --locked --workspace\n/.test(step));
+  const store = steps.findIndex((step) => /uses: actions\/cache\/save@/.test(step));
+  assert.notEqual(prune, -1, "the workspace's own artifacts must be cleaned before saving");
+  assert.ok(prune < store, "the cache must be pruned before it is saved");
+  assert.match(steps[prune], /cargo clean --locked --workspace --release\n/, "optimized workspace artifacts must be cleaned too");
+  assert.match(steps[prune], SAVES_ONLY_ON_MAIN);
+});
+
+test("Windows gate steps build only the workflow test binaries they run", () => {
+  const job = workflowJobs(readWorkflow("windows-filesystem-gate.yml")).find(([id]) => id === "verify")?.[1];
+  assert.ok(job, "missing Windows gate job");
+  let workflowSteps = 0;
+  for (const [, name, body] of job.matchAll(/^      - name: (.*)\n([\s\S]*?)(?=^      - |(?![\s\S]))/gm)) {
+    const script = body.match(/^        run: (?:[>|]-?\n)?([\s\S]*)$/m)?.[1] ?? "";
+    for (const command of script.replace(/\n {10}(?=-)/g, " ").split("\n")) {
+      if (!/cargo nextest run\b/.test(command) || !/-p lpm-workflows\b/.test(command)) continue;
+      workflowSteps += 1;
+      assert.match(command, /--test \w+/, `"${name}" compiles every workflow test binary to run a few`);
+    }
+  }
+  assert.ok(workflowSteps > 5, "the Windows gate no longer runs workflow tests");
+});
+
+test("lpm-rs unit tests run in parallel processes, never serially in one", () => {
+  for (const [file, text] of workflowFiles()) {
+    assert.doesNotMatch(
+      text,
+      /cargo test [^\n]*-p lpm-cli --bin lpm-rs -- [^\n]*--test-threads=1/,
+      `${file} runs the lpm-rs unit tests one at a time`,
+    );
+  }
+});
+
+test("CI runs nextest with the profile that retries flaky tests and reports timings", () => {
+  const config = fs.readFileSync(path.join(repoRoot, ".config/nextest.toml"), "utf8").replaceAll("\r\n", "\n");
+  const profile = config.match(/^\[profile\.ci\]\n((?:(?!\[).*\n)*)/m)?.[1];
+  assert.ok(profile, "missing nextest ci profile");
+  assert.match(profile, /^retries = 1$/m);
+  assert.match(config, /^\[profile\.ci\.junit\]\npath = "junit\.xml"$/m);
+  for (const name of ["ci.yml", "windows-filesystem-gate.yml", "macos-workspace-tests.yml", "release.yml"]) {
+    const env = readWorkflow(name).match(/^env:\n((?:  .*\n)+)/m)?.[1] ?? "";
+    assert.match(env, /^  NEXTEST_PROFILE: ci$/m, `${name} must run nextest with the ci profile`);
+  }
+});
+
+test("the compat audit builds one binary without LTO per platform", () => {
+  const workflow = readWorkflow("audit-fixtures.yml");
+  const env = workflow.match(/^env:\n((?:  .*\n)+)/m)?.[1] ?? "";
+  assert.match(env, /^  CARGO_PROFILE_RELEASE_LTO: "false"$/m);
+  assert.match(env, /^  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"$/m);
+  const [[, job]] = workflowJobs(workflow);
+  assert.equal(job.match(/cargo build /g)?.length, 1, "the audit must build lpm-rs once for both stores");
+  assert.match(job, /^          LPM_STORE_VERSION: v1$/m);
+  assert.match(
+    ciStep(job, "Run audit fixtures (v1 rollback store)") ?? "",
+    /^        if: \$\{\{ !cancelled\(\) && inputs\.rollback-store \}\}$/m,
+    "the v1 run must not depend on the v2 run passing",
+  );
+  const linux = ciJob(readCiWorkflow(), "audit-fixtures");
+  assert.match(linux ?? "", /^      runner: ubuntu-latest\n      rollback-store: true$/m);
+});

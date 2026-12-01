@@ -19,6 +19,8 @@ env:
   LPM_TEST_REQUIRE_ADMIN_SHARES: "1"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  # Retries and JUnit reports; see .config/nextest.toml.
+  NEXTEST_PROFILE: ci
 
 jobs:
   verify:
@@ -33,15 +35,11 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-filesystem-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-filesystem-${{ env.RUST_TOOLCHAIN }}-
+          name: windows-filesystem
+          target: true
 
       - name: Install nextest
         uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
@@ -110,9 +108,10 @@ jobs:
           --test-threads=1
           --no-fail-fast --status-level slow --final-status-level fail
 
-      # Every lpm-rs unit test, serially as the Linux fast-test job runs them.
-      - name: Windows CLI unit tests (serial libtest)
-        run: cargo test --locked -p lpm-cli --bin lpm-rs -- --test-threads=1
+      # nextest runs each test in a process of its own, so the tests that set
+      # environment variables run in parallel without seeing each other's.
+      - name: Windows CLI unit tests
+        run: cargo nextest run --locked -p lpm-cli --bin lpm-rs --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows certificate contracts
         run: cargo nextest run --locked -p lpm-workflows --test cert --no-fail-fast --status-level slow --final-status-level fail
@@ -159,6 +158,7 @@ jobs:
       - name: Windows install and bin-shim workflows
         run: >-
           cargo nextest run --locked -p lpm-workflows
+          --test install --test dlx --test uninstall --test tarball_security
           -E 'test(install_single_package_via_mock_registry) |
           test(install_creates_bin_symlink_for_binary_package) |
           test(install_v2_bin_shim_resolves_project_context_from_transitive_runtime) |
@@ -186,3 +186,6 @@ jobs:
           test(publish_dry_run_executes_publish_lifecycle_scripts_in_npm_order) |
           test(publish_lifecycle_does_not_receive_ambient_secrets)'
           --no-fail-fast --status-level slow --final-status-level fail
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save

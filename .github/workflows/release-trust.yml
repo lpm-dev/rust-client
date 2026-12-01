@@ -161,14 +161,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: '1.99.1'
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: release-trust-sigstore-1.99.1-${{ hashFiles('Cargo.lock') }}
-          restore-keys: release-trust-sigstore-1.99.1-
+          name: registry
 
       - name: Install Linux build dependencies
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev
@@ -200,6 +196,9 @@ jobs:
             sigstore_verify::tests::rekor_v2::a_bundle_signed_through_sigstores_live_rekor_v2_log_verifies \
             | tee "$RUNNER_TEMP/rekor-v2-live.log"
           grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/rekor-v2-live.log"
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
 
   previous-stable-updates-to-newest:
     name: Latest stable updates itself to the newest release (${{ matrix.runner }})

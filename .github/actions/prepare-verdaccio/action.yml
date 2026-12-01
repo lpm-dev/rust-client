@@ -1,0 +1,42 @@
+name: Prepare Verdaccio
+description: >-
+  Puts the Verdaccio version the workflow tests pin into the npm cache, so the
+  tests that start a local registry don't download it under their deadline.
+  Needs Node. Like the cargo cache, only runs on main save it.
+
+runs:
+  using: composite
+  steps:
+    - name: Choose the Verdaccio version
+      id: version
+      shell: bash
+      run: |
+        set -euo pipefail
+        version=$(grep -oE 'VERDACCIO_VERSION: &str = "[^"]+"' tests/workflows/tests/support/verdaccio.rs | sed -E 's/.*"([^"]+)".*/\1/')
+        if [ -z "$version" ]; then
+          echo "::error::Could not extract VERDACCIO_VERSION from verdaccio.rs"
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the npm cache
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.npm
+        key: npm-verdaccio-${{ runner.os }}-${{ steps.version.outputs.version }}
+
+    - name: Put Verdaccio in the npm cache
+      shell: bash
+      env:
+        VERDACCIO_VERSION: ${{ steps.version.outputs.version }}
+      run: npx --yes "verdaccio@$VERDACCIO_VERSION" --version
+
+    - name: Save the npm cache
+      if: >-
+        github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+        steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.npm
+        key: npm-verdaccio-${{ runner.os }}-${{ steps.version.outputs.version }}

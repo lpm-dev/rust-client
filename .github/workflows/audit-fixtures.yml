@@ -1,0 +1,123 @@
+name: Hoisted-mode compat audit
+
+# The suite catches mode-asymmetric regressions: a fix that lands and
+# accidentally breaks hoisted (or isolated) for a real-world package shape.
+# Equal-outcome failures across modes don't gate the build; asymmetric
+# outcomes, install deadlines, and harness errors do.
+#
+# Every run covers the active v2 virtual store backend. With rollback-store it
+# also covers the explicit v1 rollback path (`LPM_STORE_VERSION=v1`), which
+# users fall back to on a v2 regression; both must produce the same
+# per-fixture outcomes.
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: The runner image.
+        type: string
+        required: true
+      rollback-store:
+        description: Whether the fixtures run on the v1 rollback store as well.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  # The fixtures test install behaviour, not code generation, and the release
+  # workflow builds and tests the shipped LTO binary itself. Without LTO the
+  # optimized build takes minutes instead of most of an hour on Windows.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+jobs:
+  audit:
+    name: Hoisted-mode compat audit (${{ inputs.runner }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
+        with:
+          name: audit
+          target: true
+
+      - name: Install Linux keyring build deps
+        if: runner.os == 'Linux'
+        run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev
+
+      - name: Install Node 22
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      # The audit harness alternates lpm + bun on every fixture so each
+      # mode sees the same network state. Bun ships prebuilt binaries
+      # via npm; the official action handles platform detection.
+      - name: Install bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+
+      - name: Build lpm-rs (optimized)
+        run: cargo build --locked --release -p lpm-cli
+
+      - name: Audit install deadline tests
+        shell: bash
+        run: python3 bench/test_audit_install_timeout.py
+
+      - name: Install audit security policy
+        if: runner.os == 'Linux'
+        run: sudo ./bench/install-audit-security-policy.sh
+
+      # Git Bash drives the harness on Windows; `shell: bash` resolves to it.
+      - name: Run audit fixtures (v2 store)
+        id: v2
+        shell: bash
+        run: ./bench/audit-fixtures/run-all.sh
+        env:
+          LPM_NO_SKILLS: "1"
+          LPM_AUDIT_ALLOW_NEW: ${{ runner.os == 'Linux' && '1' || '' }}
+
+      # Result JSONs help triage mode-asymmetric outcomes without a local rerun.
+      - name: Upload v2 audit results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audit-fixtures-results-${{ inputs.runner }}-v2
+          path: bench/audit-fixtures/results/
+          retention-days: 14
+
+      # The harness reads the newest result of each fixture, so the v1 run
+      # starts from an empty results directory.
+      - name: Run audit fixtures (v1 rollback store)
+        if: ${{ !cancelled() && inputs.rollback-store }}
+        shell: bash
+        run: |
+          rm -rf bench/audit-fixtures/results
+          ./bench/audit-fixtures/run-all.sh
+        env:
+          LPM_NO_SKILLS: "1"
+          LPM_AUDIT_ALLOW_NEW: ${{ runner.os == 'Linux' && '1' || '' }}
+          LPM_STORE_VERSION: v1
+
+      - name: Upload v1 audit results
+        if: ${{ !cancelled() && inputs.rollback-store }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audit-fixtures-results-${{ inputs.runner }}-v1
+          path: bench/audit-fixtures/results/
+          retention-days: 14
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save

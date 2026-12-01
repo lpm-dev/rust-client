@@ -47,8 +47,7 @@ Before opening a pull request, run the fast PR-equivalent build and test gate:
 cargo build --workspace --locked
 cargo nextest run --locked -p lpm-workflows --test native_build_cache --no-fail-fast --status-level slow --final-status-level fail
 cargo nextest run --locked --workspace --exclude lpm-workflows --exclude lpm-cli --no-fail-fast --status-level slow --final-status-level fail
-cargo test --locked -p lpm-cli --bin lpm-rs -- --test-threads=1
-cargo nextest run --locked -p lpm-cli -E 'not binary_id(/bin\/lpm-rs/)' --no-fail-fast --status-level slow --final-status-level fail
+cargo nextest run --locked -p lpm-cli --no-fail-fast --status-level slow --final-status-level fail
 ```
 
 Also run the formatting and lint checks:

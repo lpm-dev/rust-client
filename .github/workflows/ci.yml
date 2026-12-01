@@ -36,6 +36,8 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  # Retries and JUnit reports; see .config/nextest.toml.
+  NEXTEST_PROFILE: ci
 jobs:
   # The Windows filesystem gates and the macOS workspace tests take most of a
   # run's runner time. A pull request leaves them to the Full CI workflow,
@@ -75,13 +77,10 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-cargo-release-check-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
+          name: registry
 
       - name: Install Linux keyring build deps
         if: runner.os == 'Linux'
@@ -89,6 +88,9 @@ jobs:
 
       - name: Check release binaries without warnings
         run: cargo check --locked --release -p lpm-cli -p lpm-sandbox --bins
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
 
   lint:
     if: ${{ !github.event.pull_request.draft }}
@@ -105,15 +107,11 @@ jobs:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-lint-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-lint-${{ env.RUST_TOOLCHAIN }}-
+          name: lint
+          target: true
 
       - name: Test bounded APT helper
         run: bash scripts/ci/test-install-apt-packages.sh
@@ -260,6 +258,9 @@ jobs:
       - name: npm release artifact tests
         run: node --test npm/release/tests/*.test.mjs
 
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
+
   musl:
     if: ${{ !github.event.pull_request.draft }}
     name: Linux musl x64
@@ -274,14 +275,10 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: x86_64-unknown-linux-musl
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-24.04-cargo-musl-registry-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-24.04-cargo-musl-registry-${{ env.RUST_TOOLCHAIN }}-
+          name: registry
 
       - name: Install musl build tools
         run: |
@@ -322,6 +319,9 @@ jobs:
             node:22-alpine@sha256:b74031e546d7f4faf561d797ac1b76beccac856a042815ca77db4fd047581605 \
             sh /work/tests/npm-musl/run.sh /work/$binary
 
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
+
   experimental-http3:
     if: ${{ !github.event.pull_request.draft }}
     name: Experimental HTTP/3 feature
@@ -337,15 +337,10 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-http3-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-http3-${{ env.RUST_TOOLCHAIN }}-
+          name: registry
 
       - name: Install Linux keyring build deps
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev
@@ -355,6 +350,9 @@ jobs:
 
       - name: Check CLI HTTP/3 feature forwarding
         run: cargo check --locked -p lpm-cli --features experimental-http3
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
 
   test:
     if: ${{ !github.event.pull_request.draft }}
@@ -369,14 +367,11 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-
+          name: linux-test
+          target: true
 
       - name: Install Linux keyring build deps
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev
@@ -447,11 +442,10 @@ jobs:
       - name: Unit and integration tests (non-workflow, non-CLI)
         run: cargo nextest run --locked --workspace --exclude lpm-workflows --exclude lpm-cli --no-fail-fast --status-level slow --final-status-level fail
 
-      - name: CLI unit tests (serial libtest)
-        run: cargo test --locked -p lpm-cli --bin lpm-rs -- --test-threads=1
-
-      - name: CLI binary-surface tests
-        run: cargo nextest run --locked -p lpm-cli -E 'not binary_id(/bin\/lpm-rs/)' --no-fail-fast --status-level slow --final-status-level fail
+      # nextest runs each test in a process of its own, so the unit tests that
+      # set environment variables run in parallel without seeing each other's.
+      - name: CLI unit and binary-surface tests
+        run: cargo nextest run --locked -p lpm-cli --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Release signature verification boundaries
         env:
@@ -460,6 +454,9 @@ jobs:
         run: |
           cargo test --release --locked -p lpm-vault --test acceptance_response_signing
           cargo test --release --locked -p lpm-vault --features acceptance-test-hooks --test acceptance_response_signing
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
 
   macos-build-checks:
     if: ${{ !github.event.pull_request.draft }}
@@ -475,15 +472,11 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-macos-build-checks-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-macos-build-checks-${{ env.RUST_TOOLCHAIN }}-
+          name: macos-build-checks
+          target: true
 
       - name: Check standalone macOS keyring consumers
         run: |
@@ -511,6 +504,9 @@ jobs:
       # no developer tools, Gatekeeper assessor or Apple service.
       - name: Shell installer regressions on macOS
         run: sh tests/install-sh/run.sh
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
 
   macos-workspace:
     name: macOS workspace checks
@@ -546,15 +542,11 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-full-nextest-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-full-nextest-${{ env.RUST_TOOLCHAIN }}-
+          name: linux-test
+          target: true
 
       - name: Install Linux keyring build deps
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev
@@ -569,29 +561,25 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Cache npm (Verdaccio test harness)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.npm
-          key: ${{ runner.os }}-npm-verdaccio-${{ hashFiles('tests/workflows/tests/support/verdaccio.rs') }}
-          restore-keys: ${{ runner.os }}-npm-verdaccio-
-
-      - name: Pre-warm Verdaccio in npm cache
-        run: |
-          set -e
-          VERDACCIO_VERSION=$(grep -oE 'VERDACCIO_VERSION: &str = "[^"]+"' tests/workflows/tests/support/verdaccio.rs | sed -E 's/.*"([^"]+)".*/\1/')
-          if [ -z "$VERDACCIO_VERSION" ]; then
-            echo "::error::Could not extract VERDACCIO_VERSION from verdaccio.rs"
-            exit 1
-          fi
-          echo "Pre-warming npm cache for verdaccio@$VERDACCIO_VERSION"
-          npx --yes "verdaccio@$VERDACCIO_VERSION" --version
+      - name: Prepare Verdaccio
+        uses: ./.github/actions/prepare-verdaccio
 
       - name: Full workspace nextest
         run: scripts/ci/with-hermetic-workflow-cli.sh cargo nextest run --locked --workspace --ignore-default-filter --no-fail-fast --status-level slow --final-status-level fail
 
+      - name: Upload test timings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-linux-workspace
+          path: target/nextest/ci/junit.xml
+          retention-days: 14
+
       - name: Audit-scale workflow fixtures
         run: cargo nextest run --locked -P audit -p lpm-workflows --test install_realworld --run-ignored only --no-fail-fast --status-level slow --final-status-level fail
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
 
   osv-live:
     name: Live OSV API contracts
@@ -606,15 +594,10 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-osv-live-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-osv-live-${{ env.RUST_TOOLCHAIN }}-
+          name: registry
 
       - name: Install Linux keyring build deps
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev
@@ -630,6 +613,9 @@ jobs:
       - name: Verify production OSV batch queries and advisory hydration
         run: cargo nextest run --locked -p lpm-workflows --test osv_live --run-ignored only --no-fail-fast --status-level slow --final-status-level fail
 
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
+
   fuzz-smoke:
     name: Fuzz smoke
     runs-on: ubuntu-latest
@@ -643,15 +629,10 @@ jobs:
         with:
           toolchain: nightly
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            fuzz/target
-          key: ${{ runner.os }}-cargo-fuzz-nightly-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-fuzz-nightly-
+          name: registry
 
       - name: Verify fuzz dependency lockfile
         run: cargo +nightly metadata --locked --manifest-path fuzz/Cargo.toml --format-version=1 > /dev/null
@@ -680,6 +661,9 @@ jobs:
       - name: Env backup passphrase fuzz smoke
         run: cargo +nightly fuzz run env_backup_passphrase -- -runs=2000
 
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
+
   wiping-allocator-miri:
     if: ${{ !github.event.pull_request.draft }}
     name: Wiping allocator under Miri
@@ -694,23 +678,18 @@ jobs:
           toolchain: nightly
           components: miri, rust-src
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-cargo-miri-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-miri-
-
-      # The env engine installs this allocator for the whole process, so its
-      # wiping and resizing, and the engine releasing results through it,
-      # must be defined behavior.
+          name: registry
       - name: Wiping allocator and engine result release
         run: |
           cargo +nightly miri test --locked -p lpm-env-backup --lib wiping_allocator::
           cargo +nightly miri test --locked -p lpm-env-backup --test global_wiping_allocator
           cargo +nightly miri test --locked -p lpm-env-ffi backup::tests::null_pointers_with_a_length_are_invalid_input -- --exact
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
 
   engine-compatibility:
     if: ${{ !github.event.pull_request.draft }}
@@ -728,19 +707,10 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-cargo-compat-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-compat-${{ env.RUST_TOOLCHAIN }}-
-
-      # CLI 0.84.0 and LPM Vault 1.1.0 ship this engine. Every state local
-      # history leaves, mid-crash ones included, must be a valid project they
-      # write to, and every interrupted step one they finish: a step they
-      # can't finish is repaired by a project-wide discard, which loses "off".
+          name: registry
       - name: Every history state and override change through the v0.84.0 engine
         run: bash scripts/ci/check-engine-compatibility.sh v0.84.0
 
@@ -748,6 +718,9 @@ jobs:
       # accept every override change this release plans, and read them.
       - name: Every history state and override change through the v0.82.0 engine
         run: bash scripts/ci/check-engine-compatibility.sh v0.82.0
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
 
   windows-platform-backends:
     if: ${{ !github.event.pull_request.draft }}
@@ -762,15 +735,10 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache cargo
-        continue-on-error: true
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-cargo-platform-backends-registry-v1-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: ${{ runner.os }}-cargo-platform-backends-registry-v1-${{ env.RUST_TOOLCHAIN }}-
+          name: registry
 
       - name: Install Node 22
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -857,6 +825,9 @@ jobs:
 
   # Lint and the macOS job run Clippy on Unix only, so code behind
   # `cfg(windows)` or `cfg(not(unix))` is linted nowhere else.
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
   windows-clippy:
     if: ${{ !github.event.pull_request.draft }}
     name: Windows clippy
@@ -871,118 +842,32 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
 
-      - name: Cache cargo
-        continue-on-error: true
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-clippy-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-clippy-${{ env.RUST_TOOLCHAIN }}-
+          name: windows-clippy
+          target: true
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
+
+  # Linux covers both store backends with one optimized build; Windows covers
+  # the v2 default through Git Bash.
   audit-fixtures:
-    name: Hoisted-mode compat audit (${{ matrix.os }} / ${{ matrix.store_version }})
     if: github.event_name != 'pull_request'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 45 }}
-    # Run the audit fixtures on main, scheduled, and manual CI. The
-    # suite catches mode-asymmetric regressions: a fix that lands and
-    # accidentally breaks hoisted (or isolated) for a real-world package
-    # shape. Equal-outcome failures across modes don't gate the build;
-    # asymmetric outcomes, install deadlines, and harness errors do.
-    #
-    # The matrix runs the suite under both the active v2 virtual store
-    # backend and the explicit v1 rollback path (`LPM_STORE_VERSION=v1`).
-    # Both must produce the same per-fixture outcomes:
-    # - v2 row gates the active production install pipeline.
-    # - v1 row gates the downgrade-rollback path for users hitting a v2
-    #   regression.
-    #
-    # Cross-platform audit: Linux covers both store backends; Windows
-    # covers the v2 default through Git Bash. All matrix rows hard-gate
-    # asymmetric fixture regressions.
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        store_version: ["v2", "v1"]
-        # Windows row: only run the v2 default — the v1 downgrade path
-        # is tested explicitly on Linux while the Windows row catches
-        # cross-platform v2 regressions.
-        exclude:
-          - os: windows-latest
-            store_version: "v1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    uses: ./.github/workflows/audit-fixtures.yml
+    with:
+      runner: ubuntu-latest
+      rollback-store: true
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - name: Cache cargo
-        continue-on-error: ${{ matrix.os == 'windows-latest' }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-audit-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-audit-${{ env.RUST_TOOLCHAIN }}-
-
-      - name: Install Linux keyring build deps
-        if: runner.os == 'Linux'
-        run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev
-
-      - name: Install Node 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22"
-
-      # The audit harness alternates lpm + bun on every fixture so each
-      # mode sees the same network state. Bun ships prebuilt binaries
-      # via npm; the official action handles platform detection.
-      - name: Install bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-
-      - name: Build lpm-rs (release)
-        run: cargo build --locked --release -p lpm-cli
-
-      - name: Audit install deadline tests
-        shell: bash
-        run: python3 bench/test_audit_install_timeout.py
-
-      - name: Install audit security policy
-        if: runner.os == 'Linux'
-        run: sudo ./bench/install-audit-security-policy.sh
-
-      # §3b: drive the bash harness from Git Bash on Windows. The
-      # `windows-latest` runner has Git Bash preinstalled at
-      # `C:\Program Files\Git\bin\bash.exe`; `shell: bash` resolves to
-      # it natively.
-      - name: Run audit fixtures
-        shell: bash
-        run: ./bench/audit-fixtures/run-all.sh
-        env:
-          LPM_NO_SKILLS: "1"
-          LPM_AUDIT_ALLOW_NEW: ${{ runner.os == 'Linux' && '1' || '' }}
-          LPM_STORE_VERSION: ${{ matrix.store_version == 'v1' && 'v1' || '' }}
-
-      # Always upload result JSONs — useful for triaging mode-asymmetric
-      # outcomes in CI without re-running locally.
-      - name: Upload audit result artifacts
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: audit-fixtures-results-${{ matrix.os }}-${{ matrix.store_version }}
-          path: bench/audit-fixtures/results/
-          retention-days: 14
+  audit-fixtures-windows:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/audit-fixtures.yml
+    with:
+      runner: windows-latest
 
   realworld-audit:
     name: Real-world project audit
@@ -1001,15 +886,10 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-realworld-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-realworld-${{ env.RUST_TOOLCHAIN }}-
+          name: registry
 
       - name: Install Linux build dependencies
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev jq
@@ -1041,6 +921,9 @@ jobs:
           path: bench/realworld-audit/results/
           retention-days: 30
 
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
+
   top-npm-audit:
     name: Top-N npm package audit
     runs-on: ubuntu-latest
@@ -1059,15 +942,10 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-topnpm-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-topnpm-${{ env.RUST_TOOLCHAIN }}-
+          name: registry
 
       - name: Install Linux build dependencies
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev jq
@@ -1101,6 +979,9 @@ jobs:
           path: bench/audit-fixtures/results/top-npm-*
           retention-days: 30
 
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
+
   bench:
     name: Benchmarks
     runs-on: ubuntu-latest
@@ -1115,15 +996,10 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-bench-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-bench-${{ env.RUST_TOOLCHAIN }}-
+          name: registry
 
       - name: Run benchmarks
         shell: bash
@@ -1139,3 +1015,6 @@ jobs:
           fi
           echo "Benchmarks completed:"
           cat bench-output.txt
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
