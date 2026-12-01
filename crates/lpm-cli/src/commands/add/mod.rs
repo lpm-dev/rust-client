@@ -1763,7 +1763,7 @@ async fn run_locked(
         .collect();
     let exclusively_owned_dependencies =
         exclusively_owned_dependencies(&added_sources_state, previous_package_record.as_ref());
-    let removed_stale_dependencies = if no_install_deps {
+    let mut removed_stale_dependencies = if no_install_deps {
         Vec::new()
     } else {
         reconcile_stale_dependencies(
@@ -1828,6 +1828,7 @@ async fn run_locked(
             written: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
+            yielded: Vec::new(),
         }
     } else {
         let count = planned_dependency_entries.len();
@@ -1841,6 +1842,7 @@ async fn run_locked(
             written: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
+            yielded: Vec::new(),
         }
     };
     // Every other record that lists an entry this add rewrote follows it,
@@ -1871,6 +1873,7 @@ async fn run_locked(
             .await?,
         );
     }
+    removed_stale_dependencies.extend(dependency_outcome.yielded);
     let written_dependencies = &dependency_outcome.written;
     if !json_output {
         let dev = |section: &str| (section == "devDependencies").then_some("(dev)");

@@ -62,6 +62,9 @@ pub(super) struct DependencyOutcome {
     /// Entries other source packages' records list that now read
     /// differently: every record that lists one follows it.
     pub moved: Vec<MovedDependency>,
+    /// Entries this package owned that it removed, as the project has its
+    /// own entry for the package in the section it now wants.
+    pub yielded: Vec<super::plan::RemovedDependency>,
 }
 
 /// A package.json entry other source packages rely on, as an add left it.
@@ -366,6 +369,7 @@ pub(super) async fn handle_dependencies(
             written: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
+            yielded: Vec::new(),
         });
     }
 
@@ -388,6 +392,7 @@ pub(super) async fn handle_dependencies(
                 written: Vec::new(),
                 completion: crate::commands::install::InstallCompletion::confirmed(),
                 moved: Vec::new(),
+                yielded: Vec::new(),
             });
         }
         Err(e) => {
@@ -425,6 +430,7 @@ pub(super) async fn handle_dependencies(
         YieldToProject {
             name: String,
             section: String,
+            spec: String,
             kept_section: &'static str,
             kept_spec: String,
             shared: bool,
@@ -489,6 +495,7 @@ pub(super) async fn handle_dependencies(
                     planned.push(PlannedEntry::YieldToProject {
                         name: name.clone(),
                         section: section.to_string(),
+                        spec,
                         kept_section: desired_section,
                         kept_spec,
                         shared,
@@ -634,6 +641,7 @@ pub(super) async fn handle_dependencies(
     let mut requirements = Vec::with_capacity(planned.len());
     let mut written = Vec::with_capacity(entries_needing_spec.len());
     let mut moved = Vec::new();
+    let mut yielded = Vec::new();
     {
         let object = doc.as_object_mut().ok_or_else(|| {
             LpmError::PackageJson("package.json root must be a JSON object".to_string())
@@ -739,6 +747,7 @@ pub(super) async fn handle_dependencies(
                 PlannedEntry::YieldToProject {
                     name,
                     section,
+                    spec,
                     kept_section,
                     kept_spec,
                     shared,
@@ -756,11 +765,10 @@ pub(super) async fn handle_dependencies(
                         .expect("the owned entry was found in its section")
                         .remove(&name);
                     doc_mutated = true;
-                    written.push(WrittenDependency {
+                    yielded.push(super::plan::RemovedDependency {
                         name: name.clone(),
-                        spec: kept_spec.clone(),
-                        section: kept_section,
-                        change: DependencyChange::Updated,
+                        section,
+                        spec,
                     });
                     requirements.push(DependencyRequirement {
                         name,
@@ -837,6 +845,7 @@ pub(super) async fn handle_dependencies(
         written,
         completion,
         moved,
+        yielded,
     })
 }
 

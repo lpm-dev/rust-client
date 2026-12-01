@@ -2369,6 +2369,10 @@ async fn lpm_add_json_envelope_of_a_rerun_that_removes_a_file_and_a_dependency_m
         String::from_utf8_lossy(&out.stderr)
     );
     let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["stale_files"][0]["action"], "remove");
+    assert_eq!(envelope["stale_files"][0]["path"], "vendor/b.ts");
+    assert_eq!(envelope["dependencies_removed"][0]["name"], leaf);
+    assert_eq!(envelope["dependencies_installed"], 0);
     insta::with_settings!({
         filters => vec![(r"http://127\.0\.0\.1:\d+", "[REGISTRY]")],
     }, {
@@ -5252,8 +5256,7 @@ async fn a_runtime_need_moves_another_source_package_s_dev_entry_to_dependencies
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(&format!("~ {leaf}@1.0.0\n")), "{stderr}");
     assert!(
-        stderr.contains("Done · added 1 file and updated 1 dependency in")
-            || stderr.contains("Done · added 1 file, updated 1 dependency in"),
+        stderr.contains("Done · added 1 file, updated 1 dependency in"),
         "{stderr}"
     );
     let (manifest, record) = manifest_and_record(&project);
@@ -5327,8 +5330,15 @@ async fn an_owned_dev_entry_yields_to_the_project_s_own_runtime_entry() {
         &serde_json::to_string_pretty(&manifest).unwrap(),
     );
 
-    add_source_version(&project, &mock.url(), "yield-up-source", "2.0.0");
+    let output = add_source_version(&project, &mock.url(), "yield-up-source", "2.0.0");
 
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&format!("- {leaf} (dev)")), "{stderr}");
+    assert!(!stderr.contains(&format!("~ {leaf}")), "{stderr}");
+    assert!(
+        stderr.contains("Done · removed 1 dependency in"),
+        "{stderr}"
+    );
     let (manifest, record) = manifest_and_record(&project);
     assert_eq!(manifest["dependencies"][leaf], "^1.0.0", "{manifest:#}");
     assert!(
