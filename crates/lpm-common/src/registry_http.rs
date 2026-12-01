@@ -153,6 +153,14 @@ impl RegistryHttpError {
                 None => format!("{host} failed to answer. Retry in a moment."),
             }),
             _ if self.message_from_registry => None,
+            (429, _) => Some(match self.retry_after_secs {
+                Some(secs) => format!(
+                    "{host} is limiting requests; wait {secs}s, then run the command again."
+                ),
+                None => format!(
+                    "{host} is limiting requests and didn't say for how long. Wait a minute, then run the command again."
+                ),
+            }),
             _ => Some(format!(
                 "{host} gave no reason. Retry, or check the registry's status."
             )),
@@ -292,6 +300,18 @@ mod tests {
         assert_eq!(answer(403, RegistryKind::Lpm, true).hint(), None);
         assert_eq!(answer(409, RegistryKind::Custom, true).hint(), None);
         assert!(answer(409, RegistryKind::Custom, false).hint().is_some());
+    }
+
+    #[test]
+    fn tells_an_unexplained_rate_limit_to_wait_before_running_again() {
+        let bare = answer(429, RegistryKind::Lpm, false).hint().unwrap();
+        assert!(bare.contains("limiting requests"), "{bare}");
+        assert!(bare.contains("didn't say for how long"), "{bare}");
+        assert!(!bare.contains("gave no reason"), "{bare}");
+        let mut timed = answer(429, RegistryKind::Custom, false);
+        timed.retry_after_secs = Some(30);
+        assert!(timed.hint().unwrap().contains("wait 30s"));
+        assert_eq!(answer(429, RegistryKind::Lpm, true).hint(), None);
     }
 
     #[test]
