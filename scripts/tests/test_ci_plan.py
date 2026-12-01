@@ -143,7 +143,6 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(ci_plan.mode_for('merge_group', queue_top=top), 'follow')
         self.assertEqual(ci_plan.mode_for('merge_group', freeze=True, queue_top=top), 'frozen')
         self.assertEqual(ci_plan.mode_for('push', passed_in_queue=True), 'mirror')
-        self.assertEqual(ci_plan.mode_for('push', passed_in_queue=True, cache_inputs_changed=True), 'full')
         self.assertEqual(ci_plan.mode_for('push'), 'full')
         self.assertEqual(ci_plan.mode_for('schedule'), 'full')
         self.assertEqual(ci_plan.mode_for('workflow_dispatch'), 'full')
@@ -227,16 +226,6 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(ci_plan.built_in_queue(failed))
         self.assertFalse(ci_plan.built_in_queue([]))
 
-    def test_a_push_changing_the_lockfile_or_toolchain_refreshes_caches(self):
-        self.assertTrue(ci_plan.changes_cache_inputs({'files': [{'filename': 'Cargo.lock'}]}))
-        self.assertTrue(ci_plan.changes_cache_inputs({'files': [{'filename': 'rust-toolchain.toml'}]}))
-        self.assertTrue(ci_plan.changes_cache_inputs({'files': [{'filename': 'vendor/winx/Cargo.lock'}]}),
-                        'every lockfile feeds the cache key')
-        self.assertFalse(ci_plan.changes_cache_inputs({'files': [{'filename': 'crates/lpm-cli/Cargo.lock.md'}]}))
-        self.assertFalse(ci_plan.changes_cache_inputs({'files': [{'filename': 'docs/rust-toolchain.toml'}]}))
-        self.assertTrue(ci_plan.changes_cache_inputs({}), 'a comparison without files may hide a lockfile change')
-        self.assertTrue(ci_plan.changes_cache_inputs({'files': [{'filename': f'f{i}'} for i in range(300)]}))
-
 
 def http_error(code, body='', headers=None):
     message = email.message.Message()
@@ -289,6 +278,37 @@ class RetryTests(unittest.TestCase):
             self.call([http_error(503)] * 6)
 
 
+class GraphqlTests(unittest.TestCase):
+    def test_transient_graphql_errors_are_retried(self):
+        replies = iter([
+            {'errors': [{'type': 'RATE_LIMITED', 'message': 'API rate limit exceeded'}]},
+            {'errors': [{'message': 'Something went wrong while executing your query.'}]},
+            {'data': {'repository': {'pullRequest': {'merged': True}}}},
+        ])
+        pauses = []
+        api = lambda method, path, body=None: next(replies)  # noqa: E731
+        data = quietly(ci_plan.graphql, api, 'o/r', ci_plan.PULL_QUERY, pause=pauses.append, number=1)
+        self.assertEqual(data, {'repository': {'pullRequest': {'merged': True}}})
+        self.assertEqual(len(pauses), 2)
+
+    def test_a_query_error_fails_at_once(self):
+        api = lambda method, path, body=None: {'errors': [{'type': 'NOT_FOUND', 'message': 'Could not resolve'}]}  # noqa: E731
+        with self.assertRaises(SystemExit):
+            quietly(ci_plan.graphql, api, 'o/r', ci_plan.PULL_QUERY, pause=lambda seconds: None, number=1)
+
+
+class SupersededRunTests(unittest.TestCase):
+    def test_older_queue_runs_of_the_same_pull_request_are_cancelled(self):
+        runs = [
+            {'id': 1, 'head_branch': f'gh-readonly-queue/main/pr-10-{"1" * 40}', 'head_sha': 'a1' * 20},
+            {'id': 2, 'head_branch': f'gh-readonly-queue/main/pr-10-{"2" * 40}', 'head_sha': SHA},
+            {'id': 3, 'head_branch': f'gh-readonly-queue/main/pr-11-{"1" * 40}', 'head_sha': 'b1' * 20},
+            {'id': 4, 'head_branch': f'gh-readonly-queue/main/pr-100-{"1" * 40}', 'head_sha': 'c1' * 20},
+            {'id': 9, 'head_branch': f'gh-readonly-queue/main/pr-10-{"3" * 40}', 'head_sha': 'd1' * 20},
+        ]
+        self.assertEqual(ci_plan.superseded_runs(runs, 10, SHA, current_run=9), [1])
+
+
 class FollowTests(unittest.TestCase):
     OWN_SHA = 'd' * 40
     REF = f'refs/heads/gh-readonly-queue/main/pr-10-{SHA}'
@@ -308,7 +328,10 @@ class FollowTests(unittest.TestCase):
         def api(method, path, body=None):
             if method == 'POST':
                 if 'mergeQueue' in body['query']:
-                    current['entries'], current['gates'] = next(rounds)
+                    step = next(rounds)
+                    if isinstance(step, BaseException):
+                        raise step
+                    current['entries'], current['gates'] = step
                     return {'data': {'repository': {'mergeQueue': {'entries': {'nodes': current['entries']}}}}}
                 self.assertEqual(body['variables']['number'], 10)
                 return {'data': {'repository': {'pullRequest': {'merged': merged}}}}
@@ -353,8 +376,34 @@ class FollowTests(unittest.TestCase):
         merged_meanwhile = [(self.queue(), self.gate('completed', 'success')), ([], [])]
         self.assertEqual(self.follow(merged_meanwhile, merged=True), 0, 'the group merged with this entry in it')
 
-    def test_a_member_fails_when_nothing_above_it_is_still_being_built(self):
+    def test_a_member_fails_when_nothing_above_it_is_left_in_the_queue(self):
         self.assertEqual(self.follow([(self.queue(), []), (self.queue(top=False), [])]), 1)
+
+    def test_a_member_waits_while_the_queue_rebuilds_the_member_it_follows(self):
+        waiting = self.queue()
+        waiting[1] = entry(2, 12, 'top', 'bottom', sha=TOP_SHA, state='QUEUED')
+        no_commit = self.queue()
+        no_commit[1]['headCommit'] = None
+        self.assertEqual(self.follow([
+            (self.queue(), self.gate('in_progress')),
+            (waiting, []),
+            (no_commit, []),
+            (self.queue(top_sha='c' * 40), self.gate('completed', 'success')),
+            (self.queue(top_sha='c' * 40), []),
+        ]), 0)
+
+    def test_a_member_fails_when_the_member_above_it_can_no_longer_merge(self):
+        stuck = self.queue()
+        stuck[1] = entry(2, 12, 'top', 'bottom', sha=TOP_SHA, state='UNMERGEABLE')
+        self.assertEqual(self.follow([(self.queue(), []), (stuck, [])]), 1)
+
+    def test_a_failed_poll_is_polled_again(self):
+        self.assertEqual(self.follow([
+            (self.queue(), []),
+            SystemExit('POST graphql failed: 502'),
+            (self.queue(), self.gate('completed', 'success')),
+            (self.queue(), []),
+        ]), 0)
 
     def test_a_member_whose_own_group_was_rebuilt_stops_waiting(self):
         self.assertEqual(self.follow([(self.queue(), []), (self.queue(own_sha='e' * 40), [])]), 1)
@@ -389,10 +438,30 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(self.plan('pull_request'), {
             'mode': 'pr', 'tier': 'true', 'platform': 'false', 'post_merge': 'false', 'follow': 'false'})
 
+    def test_a_queue_entry_cancels_the_runs_of_its_dead_merge_groups(self):
+        cancelled = []
+
+        def api(method, path, body=None):
+            if path == 'graphql':
+                return {'data': {'repository': {'mergeQueue': {'entries': {'nodes': []}}}}}
+            if method == 'GET':
+                self.assertIn('event=merge_group', path)
+                return {'workflow_runs': [
+                    {'id': 5, 'head_branch': f'gh-readonly-queue/main/pr-10-{"1" * 40}', 'head_sha': 'e' * 40}]}
+            cancelled.append(path)
+            return {}
+
+        self.plan('merge_group', api, MERGE_GROUP_HEAD_REF=f'gh-readonly-queue/main/pr-10-{SHA}',
+                  MERGE_GROUP_BASE_REF='refs/heads/main', MERGE_FREEZE='', GITHUB_RUN_ID='9')
+        self.assertEqual(cancelled, ['repos/{repo}/actions/runs/5/cancel'] * 2,
+                         'one cancel per status listed: queued and in progress')
+
     def test_a_stack_member_in_the_queue_follows_the_top_build(self):
         entries = [entry(1, 10, 'bottom', 'main'), entry(2, 11, 'top', 'bottom', sha=TOP_SHA)]
 
         def api(method, path, body=None):
+            if method == 'GET':
+                return {'workflow_runs': []}
             self.assertEqual(path, 'graphql')
             self.assertEqual(body['variables'], {'owner': 'o', 'name': 'r', 'branch': 'main'})
             return {'data': {'repository': {'mergeQueue': {'entries': {'nodes': entries}}}}}
@@ -402,12 +471,16 @@ class PlanTests(unittest.TestCase):
         self.assertEqual((outputs['mode'], outputs['follow'], outputs['tier']), ('follow', 'true', 'false'))
 
     def test_a_freeze_fails_the_queue_without_reading_it(self):
-        outputs = self.plan('merge_group', lambda *a, **k: self.fail('the queue must not be read'),
+        def api(method, path, body=None):
+            if path == 'graphql':
+                self.fail('the queue must not be read')
+            return {'workflow_runs': []}
+        outputs = self.plan('merge_group', api,
                             MERGE_GROUP_HEAD_REF=f'gh-readonly-queue/main/pr-10-{SHA}',
                             MERGE_GROUP_BASE_REF='refs/heads/main', MERGE_FREEZE='0.90.0 is being promoted')
         self.assertEqual(outputs['mode'], 'frozen')
 
-    def push_api(self, jobs, files=None):
+    def push_api(self, jobs):
         def api(method, path, body=None):
             if '/actions/workflows/ci.yml/runs?' in path:
                 for expected in ('event=merge_group', f'head_sha={SHA}'):
@@ -416,44 +489,35 @@ class PlanTests(unittest.TestCase):
                 return {'workflow_runs': [{'id': 77}]}
             if '/actions/runs/77/jobs?' in path:
                 return {'jobs': jobs}
-            if '/compare/' in path:
-                self.assertIn(f'compare/{"c" * 40}...{SHA}', path)
-                return {'files': files or [{'filename': 'crates/lpm-cli/src/main.rs'}]}
             self.fail(f'unexpected call {path}')
         return api
 
     BUILT = [{'name': 'CI gate', 'conclusion': 'success'}, {'name': ci_plan.FOLLOW_JOB, 'conclusion': 'skipped'}]
 
     def test_a_push_the_queue_built_and_passed_only_mirrors_it(self):
-        self.assertEqual(self.plan('push', self.push_api(self.BUILT), PUSH_BEFORE='c' * 40)['mode'], 'mirror')
+        self.assertEqual(self.plan('push', self.push_api(self.BUILT))['mode'], 'mirror',
+                         'a lockfile change too: the daily run refreshes caches, not an hour of repeated tests')
 
     def test_a_push_whose_queue_run_only_followed_runs_everything(self):
         followed = [{'name': 'CI gate', 'conclusion': 'success'}, {'name': ci_plan.FOLLOW_JOB, 'conclusion': 'success'}]
-        self.assertEqual(self.plan('push', self.push_api(followed), PUSH_BEFORE='c' * 40)['mode'], 'full')
+        self.assertEqual(self.plan('push', self.push_api(followed))['mode'], 'full')
 
-    def test_a_push_changing_the_lockfile_runs_everything(self):
-        api = self.push_api(self.BUILT, files=[{'filename': 'Cargo.lock'}])
-        self.assertEqual(self.plan('push', api, PUSH_BEFORE='c' * 40)['mode'], 'full')
 
-    def test_a_push_without_a_previous_commit_runs_everything(self):
-        for before in ('0' * 40, ''):
-            with self.subTest(before=before):
-                self.assertEqual(self.plan('push', self.push_api(self.BUILT), PUSH_BEFORE=before)['mode'], 'full')
 
     def test_a_push_runs_everything_when_the_queue_cannot_be_asked(self):
         def api(method, path, body=None):
             raise SystemExit('GET runs failed: 503')
-        self.assertEqual(self.plan('push', api, PUSH_BEFORE='c' * 40)['mode'], 'full')
+        self.assertEqual(self.plan('push', api)['mode'], 'full')
 
     def test_a_queue_entry_builds_for_itself_when_the_queue_cannot_be_read(self):
         def api(method, path, body=None):
-            raise SystemExit('POST graphql failed: 502')
+            raise SystemExit(f'{method} {path} failed: 502')
         outputs = self.plan('merge_group', api, MERGE_GROUP_HEAD_REF=f'gh-readonly-queue/main/pr-10-{SHA}',
                             MERGE_GROUP_BASE_REF='refs/heads/main', MERGE_FREEZE='')
         self.assertEqual(outputs['mode'], 'queue')
 
     def test_a_push_the_queue_never_tested_runs_everything(self):
-        self.assertEqual(self.plan('push', lambda *a, **k: {'workflow_runs': []}, PUSH_BEFORE='c' * 40)['mode'], 'full')
+        self.assertEqual(self.plan('push', lambda *a, **k: {'workflow_runs': []})['mode'], 'full')
 
 
 class WorkflowAgreementTests(unittest.TestCase):

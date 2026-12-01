@@ -53,8 +53,10 @@ jobs:
     name: Plan
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # actions: write lets a merge queue run cancel the runs of its pull
+    # request's dead merge groups, which GitHub leaves running.
     permissions:
-      actions: read
+      actions: write
       contents: read
       pull-requests: read
     outputs:
@@ -75,7 +77,6 @@ jobs:
           MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
           MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
           MERGE_FREEZE: ${{ vars.MERGE_FREEZE }}
-          PUSH_BEFORE: ${{ github.event.before }}
         run: python3 scripts/ci/ci-plan.py plan --github-output "$GITHUB_OUTPUT"
 
   # The Windows filesystem gate and the focused macOS workspace tests take

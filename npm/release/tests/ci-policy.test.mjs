@@ -218,6 +218,8 @@ test("the CI workflow token can only read the repository", () => {
     if (grant[1].trim() === "{}") continue;
     assert.equal(grant[1].trim(), "", `job ${id} grants an unexpected token: ${grant[0]}`);
     for (const line of grant[2].trim().split("\n")) {
+      // The plan cancels the runs of a pull request's dead merge groups.
+      if (id === "plan" && line.trim() === "actions: write") continue;
       assert.match(line.trim(), /^[a-z-]+: read$/, `job ${id} widens the workflow token beyond reading: ${line.trim()}`);
     }
   }
@@ -326,11 +328,16 @@ test("every gated job waits for the plan and runs only when its tier is switched
   assert.doesNotMatch(reusableCall(ciJob(ci, "macos-workspace-tests")), /suite: full/, "release verification runs the full macOS suite");
 });
 
-test("the plan reads the merge group, the freeze switch and nothing it could change", () => {
+test("the plan reads the merge group and the freeze switch, and writes nothing but run cancellations", () => {
   const plan = ciJob(readCiWorkflow(), "plan");
   assert.ok(plan, "missing plan job");
   assert.match(plan, /^    if: \$\{\{ !github\.event\.pull_request\.draft \}\}$/m);
-  assert.match(plan, /^    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n/m);
+  assert.match(plan, /^    permissions:\n      actions: write\n      contents: read\n      pull-requests: read\n/m);
+  assert.doesNotMatch(
+    planScript().replace(/api\('POST', f'repos\/\{\{repo\}\}\/actions\/runs\/\{run\}\/cancel'\)/, ""),
+    /api\('(?:POST|PUT|PATCH|DELETE)', f?'repos/,
+    "the plan's write access is for cancelling dead merge-group runs and nothing else",
+  );
   for (const output of ["mode", "tier", "platform", "post_merge", "follow"]) {
     assert.match(plan, new RegExp(`^      ${output}: \\$\\{\\{ steps\\.plan\\.outputs\\.${output} \\}\\}$`, "m"));
   }
@@ -338,7 +345,6 @@ test("the plan reads the merge group, the freeze switch and nothing it could cha
   assert.match(step, /^          MERGE_GROUP_HEAD_REF: \$\{\{ github\.event\.merge_group\.head_ref \}\}$/m);
   assert.match(step, /^          MERGE_GROUP_BASE_REF: \$\{\{ github\.event\.merge_group\.base_ref \}\}$/m);
   assert.match(step, /^          MERGE_FREEZE: \$\{\{ vars\.MERGE_FREEZE \}\}$/m);
-  assert.match(step, /^          PUSH_BEFORE: \$\{\{ github\.event\.before \}\}$/m, "a push that changes the lockfile must rebuild main's caches");
   assert.match(step, /^        run: python3 scripts\/ci\/ci-plan\.py plan --github-output "\$GITHUB_OUTPUT"$/m);
 });
 

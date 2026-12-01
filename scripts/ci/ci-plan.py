@@ -13,7 +13,7 @@ Modes:
           queue builds every entry, and the higher build holds this one's
           commits, so this entry waits for its verdict instead of building
   mirror  a push to main of a commit the merge queue built and passed: only
-          the post-merge jobs
+          the post-merge jobs; the daily run refreshes main's caches
   full    any other run on main: every tier
   frozen  a merge queue entry while MERGE_FREEZE is set: fails
 """
@@ -33,12 +33,6 @@ GATE = 'CI gate'
 # The follow job's name. A queue run in which it ran only waited for another
 # build, so it is no evidence that its own commit was tested.
 FOLLOW_JOB = "Wait for the stack's top in the merge queue"
-# Pushes that change any lockfile or the toolchain pin, which the cache keys
-# hash, get every tier, so main's caches for them are saved at once instead
-# of by the next daily run.
-def is_cache_input(filename):
-    return filename == 'rust-toolchain.toml' or filename == 'Cargo.lock' or filename.endswith('/Cargo.lock')
-
 TIER = frozenset({
     'release-check', 'lint', 'musl', 'experimental-http3', 'workspace-tests',
     'special-tests', 'macos-build-checks', 'wiping-allocator-miri',
@@ -116,7 +110,7 @@ def stack_top(entries, number, base_branch):
         followed = current
 
 
-def mode_for(event, freeze=False, queue_top=None, passed_in_queue=False, cache_inputs_changed=False):
+def mode_for(event, freeze=False, queue_top=None, passed_in_queue=False):
     """The run's mode, from facts the caller looked up."""
     if event == 'pull_request':
         return 'pr'
@@ -124,7 +118,7 @@ def mode_for(event, freeze=False, queue_top=None, passed_in_queue=False, cache_i
         if freeze:
             return 'frozen'
         return 'follow' if queue_top is not None else 'queue'
-    if event == 'push' and passed_in_queue and not cache_inputs_changed:
+    if event == 'push' and passed_in_queue:
         return 'mirror'
     return 'full'
 
@@ -179,19 +173,6 @@ def built_in_queue(jobs):
     its gate passed and it did not merely wait for another entry's build."""
     by_name = {job.get('name'): job.get('conclusion') for job in jobs}
     return by_name.get(GATE) == 'success' and by_name.get(FOLLOW_JOB) in ('skipped', None)
-
-
-def changes_cache_inputs(compare):
-    """Whether a push's comparison touches the lockfile or the toolchain pin.
-    A comparison GitHub truncated may hide them, so it counts as touching."""
-    files = compare.get('files')
-    if files is None or len(files) >= 300:
-        return True
-    return any(is_cache_input(file.get('filename', '')) for file in files)
-
-
-class Transient(Exception):
-    pass
 
 
 def github(repository, token, base, attempts=6, pause=time.sleep):
@@ -249,12 +230,25 @@ query($owner: String!, $name: String!, $number: Int!) {
 '''
 
 
-def graphql(api, repository, query, **variables):
+def graphql(api, repository, query, pause=time.sleep, attempts=5, **variables):
+    """Run a GraphQL query, retrying the errors GitHub reports in a successful
+    response for rate limits and server-side timeouts."""
     owner, name = repository.split('/')
-    data = api('POST', 'graphql', {'query': query, 'variables': {'owner': owner, 'name': name, **variables}})
-    if data.get('errors'):
-        raise SystemExit(f'GraphQL query failed: {data["errors"]}')
-    return data.get('data') or {}
+    for attempt in range(attempts):
+        data = api('POST', 'graphql', {'query': query, 'variables': {'owner': owner, 'name': name, **variables}})
+        errors = data.get('errors')
+        if not errors:
+            return data.get('data') or {}
+        transient = all(
+            error.get('type') == 'RATE_LIMITED' or 'something went wrong' in error.get('message', '').lower()
+            or 'timeout' in error.get('message', '').lower()
+            for error in errors)
+        if not transient or attempt == attempts - 1:
+            raise SystemExit(f'GraphQL query failed: {errors}')
+        wait = 2 ** attempt * 5
+        print(f'GraphQL query: retrying in {wait}s after {errors}', file=sys.stderr)
+        pause(wait)
+    raise AssertionError('unreachable')
 
 
 def queue_entries(api, repository, branch):
@@ -273,44 +267,62 @@ def passed_in_queue(api, sha):
     return False
 
 
+def superseded_runs(runs, number, own_sha, current_run):
+    """The older runs of this pull request's dead merge groups. The queue
+    rebuilds an entry on a new base when one ahead of it leaves, under a new
+    ref, and GitHub doesn't cancel the old group's run, which keeps holding
+    runners the new one needs."""
+    dead = []
+    for run in runs:
+        match = QUEUE_REF.search(run.get('head_branch') or '')
+        if (match and int(match.group(1)) == number and run.get('head_sha') != own_sha
+                and int(run['id']) < int(current_run)):
+            dead.append(int(run['id']))
+    return sorted(dead)
+
+
+def cancel_superseded(api, number, own_sha, current_run):
+    for status in ('in_progress', 'queued'):
+        query = urllib.parse.urlencode({'event': 'merge_group', 'status': status, 'per_page': 100})
+        runs = api('GET', f'repos/{{repo}}/actions/workflows/ci.yml/runs?{query}').get('workflow_runs', [])
+        for run in superseded_runs(runs, number, own_sha, current_run):
+            print(f'Cancelling run {run}, which built a dead merge group of #{number}.')
+            api('POST', f'repos/{{repo}}/actions/runs/{run}/cancel')
+
+
 def run_plan(arguments):
     event = os.environ['GITHUB_EVENT_NAME']
     freeze = bool(os.environ.get('MERGE_FREEZE', '').strip())
     queue_top = None
     passed = False
-    changed = False
     if event in ('merge_group', 'push'):
         repository = os.environ['GITHUB_REPOSITORY']
         api = github(repository, os.environ['GITHUB_TOKEN'], os.environ.get('GITHUB_API_URL', 'https://api.github.com'))
         # A lookup that fails after its retries costs this run its shortcut,
         # never its verdict: the entry builds for itself, the push runs
         # every tier.
-        if event == 'merge_group' and not freeze:
+        if event == 'merge_group':
             number = queue_pull_number(os.environ['MERGE_GROUP_HEAD_REF'])
             branch = os.environ['MERGE_GROUP_BASE_REF'].removeprefix('refs/heads/')
             try:
-                queue_top = stack_top(queue_entries(api, repository, branch), number, branch)
+                cancel_superseded(api, number, os.environ['GITHUB_SHA'], os.environ.get('GITHUB_RUN_ID', '0'))
             except SystemExit as error:
-                print(f'::warning::Could not read the merge queue, so this entry builds for itself: {error}')
+                print(f'::warning::Could not cancel the runs of dead merge groups: {error}')
+            if not freeze:
+                try:
+                    queue_top = stack_top(queue_entries(api, repository, branch), number, branch)
+                except SystemExit as error:
+                    print(f'::warning::Could not read the merge queue, so this entry builds for itself: {error}')
         if event == 'push':
-            sha = os.environ['GITHUB_SHA']
-            before = os.environ.get('PUSH_BEFORE', '')
             try:
-                passed = passed_in_queue(api, sha)
-                if passed:
-                    changed = not re.fullmatch(r'[0-9a-f]{40}', before) or set(before) == {'0'} or changes_cache_inputs(
-                        api('GET', f'repos/{{repo}}/compare/{before}...{sha}'))
+                passed = passed_in_queue(api, os.environ['GITHUB_SHA'])
             except SystemExit as error:
                 print(f'::warning::Could not tell whether the merge queue passed this commit, so every tier runs: {error}')
-                passed = False
-    mode = mode_for(event, freeze, queue_top, passed, changed)
+    mode = mode_for(event, freeze, queue_top, passed)
     print(f'mode: {mode}')
     if queue_top is not None:
         print(f'#{queue_top["pullRequest"]["number"]}, higher in this stack, is being built behind this entry; '
               f'this entry passes or fails with that build ({queue_top["headCommit"]["oid"]}).')
-    if passed and changed:
-        print('The merge queue passed this commit, but it changes the lockfile or the toolchain, so every tier runs '
-              'and saves main\'s caches.')
     if arguments.github_output:
         with open(arguments.github_output, 'a') as output:
             output.write(f'mode={mode}\n')
@@ -324,26 +336,56 @@ def pull_merged(api, repository, number):
     return bool(pull.get('merged'))
 
 
+def members_above(entries, number, base_branch):
+    """The entries of `number`'s stack queued behind it, lowest first, in any
+    state."""
+    def own(entry):
+        pull = entry.get('pullRequest') or {}
+        return bool(pull) and not pull.get('isCrossRepository') and pull.get('headRefName') != base_branch
+
+    current = next((entry for entry in entries if (entry.get('pullRequest') or {}).get('number') == number), None)
+    if current is None or not own(current):
+        return []
+    chain, above = {number}, []
+    while True:
+        later = [
+            entry for entry in entries
+            if own(entry)
+            and entry['pullRequest']['baseRefName'] == current['pullRequest']['headRefName']
+            and entry['position'] > current['position']
+            and entry['pullRequest']['number'] not in chain
+        ]
+        if not later:
+            return above
+        current = min(later, key=lambda entry: entry['position'])
+        chain.add(current['pullRequest']['number'])
+        above.append(current)
+
+
 def standing(entries, number, own_sha, branch):
-    """Where this queue entry stands: ('gone', None) when it left the queue,
-    ('fail', reason) when the queue rebuilt it or nothing above it is being
-    built, else ('follow', the entry whose build vouches for it)."""
+    """Where this queue entry stands: ('gone', None) when it left the queue;
+    ('fail', reason) when the queue rebuilt it or no member above it can still
+    land; ('wait', reason) while the member above it waits for its new build;
+    else ('follow', the entry whose build vouches for it)."""
     own = next((entry for entry in entries if (entry.get('pullRequest') or {}).get('number') == number), None)
     if own is None:
         return 'gone', None
     if (own.get('headCommit') or {}).get('oid') != own_sha:
         return 'fail', f'The queue rebuilt #{number}; its new run gives the verdict.'
     followed = stack_top(entries, number, branch)
-    if followed is None:
-        return 'fail', f'No member above #{number} is being built any more, so nothing vouches for it.'
-    return 'follow', followed
+    if followed is not None:
+        return 'follow', followed
+    if any(entry.get('state') != 'UNMERGEABLE' for entry in members_above(entries, number, branch)):
+        return 'wait', f'The member above #{number} is waiting for its new build.'
+    return 'fail', f'No member above #{number} can still land, so nothing vouches for it.'
 
 
 def run_follow(arguments, clock=time.monotonic, pause=time.sleep):
     """Wait for the build that vouches for this queue entry. Each poll reads
     the queue again: an entry the queue rebuilt or dropped has a new run or no
     future, and a followed build the queue rebuilt is followed anew. A passing
-    gate counts only if, read after it, the queue still holds that build."""
+    gate counts only if, read after it, the queue still holds that build. A
+    poll that fails is polled again, until the deadline."""
     repository = os.environ['GITHUB_REPOSITORY']
     own_sha = os.environ['GITHUB_SHA']
     number = queue_pull_number(os.environ['MERGE_GROUP_HEAD_REF'])
@@ -359,29 +401,40 @@ def run_follow(arguments, clock=time.monotonic, pause=time.sleep):
             return 'fail', f'#{number} left the merge queue without merging.'
         return state, detail
 
-    state, detail = where()
-    while True:
-        if state != 'follow':
-            print(detail)
-            return 0 if state == 'pass' else 1
-        sha = detail['headCommit']['oid']
+    def verdict_of(followed):
+        sha = followed['headCommit']['oid']
         gate = latest_gate(api('GET', f'repos/{{repo}}/commits/{sha}/check-runs?{query}').get('check_runs', []))
-        if gate and gate.get('status') == 'completed':
-            print(f'{GATE} of #{detail["pullRequest"]["number"]} on {sha}: {gate.get("conclusion")} ({gate.get("html_url")})')
-            if gate.get('conclusion') != 'success':
-                return 1
-            state, after = where()
-            if state == 'follow' and after['headCommit']['oid'] == sha:
-                return 0
+        if not gate or gate.get('status') != 'completed':
+            return None
+        print(f'{GATE} of #{followed["pullRequest"]["number"]} on {sha}: {gate.get("conclusion")} ({gate.get("html_url")})')
+        return gate.get('conclusion')
+
+    while True:
+        try:
+            state, detail = where()
+            if state in ('pass', 'fail'):
+                print(detail)
+                return 0 if state == 'pass' else 1
             if state == 'follow':
-                print(f'The queue rebuilt the build #{number} follows while its verdict was read; following the new one.')
-            detail = after
-            continue
+                conclusion = verdict_of(detail)
+                if conclusion is not None and conclusion != 'success':
+                    return 1
+                if conclusion == 'success':
+                    again, after = where()
+                    if again == 'pass' or (again == 'follow' and after['headCommit']['oid'] == detail['headCommit']['oid']):
+                        return 0
+                    if again == 'fail':
+                        print(after)
+                        return 1
+                    print(f'The queue changed what vouches for #{number} while its verdict was read; waiting again.')
+            else:
+                print(detail)
+        except SystemExit as error:
+            print(f'::warning::A poll failed and will be retried: {error}')
         if clock() >= deadline:
             print(f'The build #{number} follows did not finish within {arguments.deadline_minutes} minutes.')
             return 1
         pause(arguments.interval + random.uniform(0, arguments.interval / 4))
-        state, detail = where()
 
 
 def run_verdict(arguments):
