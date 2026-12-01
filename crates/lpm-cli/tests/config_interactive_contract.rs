@@ -480,14 +480,15 @@ mod unix {
             ],
         );
 
+        // The prompt keeps a refused answer for editing, so the second
+        // input completes it. No backspace: the terminal is in raw mode only
+        // while the prompt reads a key, and an erase that arrives between
+        // reads is lost.
         let (status, output) = run_in_terminal(
             command,
             &[
-                ("Feature name", b"../x\r"),
-                (
-                    "single '_' or '-' between them",
-                    b"\x7f\x7f\x7f\x7finvoice-item\r",
-                ),
+                ("Feature name", b"invoice-\r"),
+                ("single '_' or '-' between them", b"item\r"),
             ],
         );
 
