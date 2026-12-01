@@ -184,7 +184,7 @@
       "properties": {
         "src": {
           "type": "string",
-          "description": "Source path or glob (relative to the tarball root). Trailing `/**` and `/*` are supported."
+          "description": "Source path, relative to the tarball root: a file, `folder/**` for every file under a folder, or a `*` pattern for the names directly in one folder, such as `folder/*` or `folder/*.test.ts`."
         },
         "dest": {
           "type": "string",

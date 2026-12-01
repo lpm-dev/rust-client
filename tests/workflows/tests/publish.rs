@@ -5906,6 +5906,42 @@ fn custom_npm_registry_project(mock: &MockRegistry, package: &str) -> TempProjec
     project
 }
 
+#[tokio::test]
+async fn an_npm_publish_and_its_dry_run_report_source_config_warnings_in_json() {
+    let mock = MockRegistry::start().await;
+    let package = "npm-source-config-warnings";
+    let project = custom_npm_registry_project(&mock, package);
+    project.write_file(
+        "lpm.config.json",
+        r#"{"configSchema": {"tests": {"type": "boolean"}}, "files": [{"src": "index.js", "include": "when", "condition": {"tests": false}}]}"#,
+    );
+    let warning = serde_json::json!([
+        "'tests' has no default, and older lpm versions read an unanswered 'tests' differently; a default makes every version deliver the same files"
+    ]);
+    mount_npm_publish_answer(
+        &mock,
+        package,
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})),
+    )
+    .await;
+
+    let dry_run = lpm(&project)
+        .args(["--json", "publish", "--npm", "--dry-run", "--yes"])
+        .output()
+        .expect("run lpm publish --npm --dry-run");
+    let published = lpm(&project)
+        .args(["--json", "publish", "--npm", "--yes"])
+        .output()
+        .expect("run lpm publish --npm");
+
+    let dry_run_envelope = parse_json_output(&dry_run.stdout);
+    assert!(dry_run.status.success(), "{dry_run_envelope:#}");
+    assert_eq!(dry_run_envelope["warnings"], warning);
+    let envelope = parse_json_output(&published.stdout);
+    assert!(published.status.success(), "{envelope:#}");
+    assert_eq!(envelope["results"][0]["warnings"], warning);
+}
+
 async fn mount_npm_publish_answer(mock: &MockRegistry, package: &str, answer: ResponseTemplate) {
     Mock::given(method("GET"))
         .and(path(format!("/{package}")))
