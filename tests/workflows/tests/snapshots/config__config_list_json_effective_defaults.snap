@@ -5,7 +5,7 @@ expression: snapshot
 {
   "success": true,
   "action": "list",
-  "count": 38,
+  "count": 39,
   "entries": [
     {
       "key": "save-prefix",
@@ -165,6 +165,12 @@ expression: snapshot
     },
     {
       "key": "install-time-source-analysis",
+      "value": false,
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "socket.firewall",
       "value": false,
       "source": "built-in default",
       "group": "Supply-chain security"

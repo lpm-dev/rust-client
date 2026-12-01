@@ -1,6 +1,7 @@
 mod common;
 mod editor;
 mod firewall;
+mod integrations;
 mod integrity;
 mod lpm_dev;
 mod lpm_skills;
@@ -51,6 +52,10 @@ pub(in crate::commands::config) use firewall::{
 pub(in crate::commands::config) use firewall::{
     FIREWALL_GUIDED_MENU_LABEL, apply_firewall_mode, format_current_firewall_mode,
     parse_firewall_mode_selection, run_firewall_wizard,
+};
+pub(in crate::commands::config) use integrations::{
+    INTEGRATIONS_GUIDED_MENU_LABEL, format_socket_settings, persist_socket_firewall,
+    read_socket_settings, run_integrations_menu, run_socket_wizard,
 };
 #[cfg(test)]
 pub(in crate::commands::config) use integrity::read_integrity_policy;

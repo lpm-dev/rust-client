@@ -24,6 +24,7 @@ pub(crate) enum SecurityScopeSelector {
     TyposquatDisable,
     FirewallDisable,
     SourceAnalysisDisable,
+    SocketFirewallDisable,
     FloorEdit,
 }
 
@@ -54,6 +55,7 @@ impl SecurityScopeSelector {
             Self::TyposquatDisable => ApprovalScope::TyposquatDisable.as_str(),
             Self::FirewallDisable => ApprovalScope::FirewallDisable.as_str(),
             Self::SourceAnalysisDisable => ApprovalScope::SourceAnalysisDisable.as_str(),
+            Self::SocketFirewallDisable => ApprovalScope::SocketFirewallDisable.as_str(),
             Self::FloorEdit => ApprovalScope::FloorEdit.as_str(),
         }
     }
@@ -81,6 +83,7 @@ impl SecurityScopeSelector {
             Self::TyposquatDisable => vec![ApprovalScope::TyposquatDisable],
             Self::FirewallDisable => vec![ApprovalScope::FirewallDisable],
             Self::SourceAnalysisDisable => vec![ApprovalScope::SourceAnalysisDisable],
+            Self::SocketFirewallDisable => vec![ApprovalScope::SocketFirewallDisable],
             Self::FloorEdit => vec![ApprovalScope::FloorEdit],
         }
     }
@@ -657,6 +660,11 @@ fn print_security_status(status: &security_approval::SecurityStatus) {
             "install-time source analysis",
             bool_policy_value(floor.install_time_source_analysis).to_owned(),
             sources.install_time_source_analysis,
+        ),
+        (
+            "Socket.dev firewall",
+            bool_policy_value(floor.socket_firewall).to_owned(),
+            sources.socket_firewall,
         ),
     ] {
         let value = if source == security_approval::PostureSourceKind::BuiltinDefault {

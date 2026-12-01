@@ -1522,6 +1522,21 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
             })
         })
         .transpose()?;
+    let socket_firewall = table
+        .get(crate::socket_config::SOCKET_TABLE)
+        .map(|value| {
+            value
+                .as_table()
+                .ok_or_else(|| managed_policy_error(&path, "must set `[socket]` to a TOML table"))
+        })
+        .transpose()?
+        .and_then(|socket| socket.get(crate::socket_config::FIREWALL_KEY))
+        .map(|value| {
+            value.as_bool().ok_or_else(|| {
+                managed_policy_error(&path, "must set `[socket].firewall` to a boolean")
+            })
+        })
+        .transpose()?;
 
     let mut enforced_controls = Vec::new();
     if script_policy.is_some() {
@@ -1558,6 +1573,9 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         enforced_controls
             .push(crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY.to_string());
     }
+    if socket_firewall.is_some() {
+        enforced_controls.push(crate::socket_config::FIREWALL_SETTING.to_string());
+    }
 
     Ok(Some(ManagedPolicy {
         status: ManagedPolicyStatus {
@@ -1577,6 +1595,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         firewall_policies,
         firewall_bypass,
         install_time_source_analysis,
+        socket_firewall,
     }))
 }
 

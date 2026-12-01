@@ -373,6 +373,125 @@ fn config_source_analysis_disabled_default_remains_editable_under_force_floor() 
 }
 
 #[test]
+fn config_socket_firewall_turns_on_freely_and_off_only_with_security_approval() {
+    let project = TempProject::empty(r#"{"name":"config-socket","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "config", "set", "socket.firewall", "true"])
+        .output()
+        .expect("failed to run lpm config set socket.firewall true");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    insta::assert_json_snapshot!(envelope, @r###"
+    {
+      "success": true,
+      "action": "set",
+      "key": "socket.firewall",
+      "value": true
+    }
+    "###);
+    assert!(
+        std::fs::read_to_string(config_path(&project))
+            .unwrap()
+            .contains("[socket]\nfirewall = true")
+    );
+
+    for args in [
+        vec!["--json", "config", "set", "socket.firewall", "false"],
+        vec!["--json", "config", "delete", "socket.firewall"],
+        vec!["--json", "config", "delete", "socket"],
+    ] {
+        let output = lpm(&project).args(&args).output().unwrap();
+        let envelope = assertions::assert_security_approval_required(&output);
+        assert_eq!(
+            envelope["error"]["requested_scopes"],
+            serde_json::json!(["socket-firewall-disable"]),
+            "{args:?}"
+        );
+        assert!(
+            std::fs::read_to_string(config_path(&project))
+                .unwrap()
+                .contains("firewall = true"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn config_socket_firewall_stays_on_under_the_force_floor() {
+    let project = TempProject::empty(r#"{"name":"config-socket-floor","version":"1.0.0"}"#);
+    seed_config(
+        &project,
+        "force-security-floor = true\n\n[socket]\nfirewall = true\n",
+    );
+
+    for args in [
+        vec!["--json", "config", "set", "socket.firewall", "false"],
+        vec!["--json", "config", "delete", "socket.firewall"],
+    ] {
+        let output = lpm(&project).args(&args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], "security_floor", "{args:?}");
+    }
+    assert!(
+        std::fs::read_to_string(config_path(&project))
+            .unwrap()
+            .contains("firewall = true")
+    );
+}
+
+#[test]
+fn config_socket_section_and_editor_point_scripts_at_the_setting() {
+    let project = TempProject::empty(r#"{"name":"config-socket-editor","version":"1.0.0"}"#);
+
+    for args in [
+        vec!["config", "set", "socket", "true"],
+        vec!["config", "socket"],
+        vec!["config", "socket", "--set", "true"],
+    ] {
+        let output = lpm(&project).args(&args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("lpm config set socket.firewall"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(!config_path(&project).exists());
+}
+
+#[test]
+fn config_list_reports_the_socket_dev_firewall_the_environment_turns_on() {
+    let project = TempProject::empty(r#"{"name":"config-socket-env","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "config", "list"])
+        .env("LPM_SOCKET_FIREWALL", "1")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let entry = envelope["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["key"] == "socket.firewall")
+        .unwrap();
+    assert_eq!(entry["value"], true);
+    assert_eq!(entry["source"], "LPM_SOCKET_FIREWALL");
+}
+
+#[test]
 fn config_release_age_default_reports_cooldown_is_off() {
     let project = TempProject::empty(r#"{"name":"default-release-age","version":"1.0.0"}"#);
     let output = lpm(&project)
@@ -1305,6 +1424,7 @@ fn config_list_json_reports_every_known_effective_key() {
             "firewall.npm.policies.lpm_ai_suspicious",
             "integrity",
             "install-time-source-analysis",
+            "socket.firewall",
             "fetch-lpm-security-insights",
             "engine-strict",
             "strict-peer-dependencies",
@@ -1327,6 +1447,7 @@ fn config_list_json_reports_every_known_effective_key() {
         ("minimum-release-age-secs", serde_json::json!(0)),
         ("typosquat-guard", serde_json::json!("default")),
         ("install-time-source-analysis", serde_json::json!(false)),
+        ("socket.firewall", serde_json::json!(false)),
     ] {
         let entry = entries.iter().find(|entry| entry["key"] == key).unwrap();
         assert_eq!(entry["value"], expected, "unexpected default for {key}");

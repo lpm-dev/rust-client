@@ -686,6 +686,12 @@ pub(super) fn guard_generic_delete_against_force_floor(
         "force-security-floor" if crate::security_floor::force_security_floor_enabled(global) => {
             authorize_force_floor_removal()?;
         }
+        crate::socket_config::SOCKET_TABLE | crate::socket_config::FIREWALL_SETTING => {
+            crate::security_floor::reject_looser_socket_firewall_write(
+                global,
+                crate::socket_config::DEFAULT_FIREWALL,
+            )?
+        }
         crate::npm_firewall_config::FIREWALL_CONFIG_SECTION | "firewall.mode" => {
             // A section delete also drops the policy table, whose floor
             // check would otherwise answer before a managed policy holding

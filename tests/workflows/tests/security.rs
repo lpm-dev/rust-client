@@ -146,6 +146,14 @@ fn security_status_json_defaults_to_project_target() {
         envelope["status"]["floor_sources"]["install_time_source_analysis"],
         serde_json::json!("builtin-default")
     );
+    assert_eq!(
+        envelope["status"]["effective_floor"]["socket_firewall"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        envelope["status"]["floor_sources"]["socket_firewall"],
+        serde_json::json!("builtin-default")
+    );
 }
 
 #[test]
@@ -592,6 +600,74 @@ fn security_unlock_source_analysis_disable_scope_reaches_approval_guard() {
     assert_eq!(
         envelope["error"]["requested_scopes"][0],
         "source-analysis-disable"
+    );
+}
+
+#[test]
+fn security_unlock_socket_firewall_disable_scope_reaches_approval_guard() {
+    let project = TempProject::empty(r#"{"name":"security-test","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args([
+            "--json",
+            "security",
+            "unlock",
+            "socket-firewall-disable",
+            "--project",
+            ".",
+        ])
+        .output()
+        .expect("failed to run lpm --json security unlock socket-firewall-disable");
+
+    assert!(
+        !output.status.success(),
+        "non-interactive socket-firewall-disable unlock must require approval"
+    );
+    let envelope = json_output(
+        &output,
+        "lpm --json security unlock socket-firewall-disable",
+    );
+    assert_eq!(
+        envelope["error_code"],
+        serde_json::json!("security_approval_required")
+    );
+    assert_eq!(
+        envelope["error"]["requested_scopes"][0],
+        "socket-firewall-disable"
+    );
+}
+
+#[test]
+fn security_status_reports_the_socket_dev_firewall_turned_on_and_the_approved_posture() {
+    let project = TempProject::empty(r#"{"name":"security-test","version":"1.0.0"}"#);
+    lpm(&project)
+        .args(["config", "set", "socket.firewall", "true"])
+        .assert()
+        .success();
+
+    let output = lpm(&project)
+        .args(["--json", "security", "status"])
+        .output()
+        .expect("failed to run lpm --json security status");
+
+    let envelope = json_output(&output, "lpm --json security status");
+    assert_eq!(
+        envelope["status"]["effective_floor"]["socket_firewall"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        envelope["status"]["floor_sources"]["socket_firewall"],
+        serde_json::json!("approved-store")
+    );
+
+    let human = lpm(&project)
+        .args(["security", "status"])
+        .output()
+        .expect("failed to run lpm security status");
+    assert!(
+        String::from_utf8_lossy(&human.stdout).contains("Socket.dev firewall"),
+        "{}",
+        String::from_utf8_lossy(&human.stdout)
     );
 }
 

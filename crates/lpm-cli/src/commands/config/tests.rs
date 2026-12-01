@@ -157,7 +157,8 @@ fn guided_config_summary_uses_product_defaults_when_unset() {
             release_age: "default (off)".to_string(),
             release_age_policy: "direct".to_string(),
             source_analysis: "disabled",
-            skill_settings: "lpm.dev=enabled, npm=enabled, check=none".to_string(),
+            skill_settings: "lpm.dev=enabled, npm=enabled".to_string(),
+            integrations: "Socket.dev firewall=disabled, skills check=disabled".to_string(),
             lpm_insights: "enabled",
         }
     );
@@ -191,6 +192,12 @@ availability = "strict"
 
 [firewall]
 mode = "enforce"
+
+[skills]
+security-provider = "socket"
+
+[socket]
+firewall = true
 "#,
     )
     .unwrap();
@@ -214,7 +221,8 @@ mode = "enforce"
             release_age: "3d".to_string(),
             release_age_policy: "strict".to_string(),
             source_analysis: "disabled",
-            skill_settings: "lpm.dev=disabled, npm=enabled, check=none".to_string(),
+            skill_settings: "lpm.dev=disabled, npm=enabled".to_string(),
+            integrations: "Socket.dev firewall=enabled, skills check=enabled".to_string(),
             lpm_insights: "disabled",
         }
     );

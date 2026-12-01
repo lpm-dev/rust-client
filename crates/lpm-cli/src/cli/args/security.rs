@@ -62,7 +62,7 @@ pub(crate) struct ConfigArgs {
     /// Action: get, set, delete, list, scripts, triage, sandbox,
     /// sigstore, signatures, trust-policy, typosquat, firewall, integrity,
     /// release-age, release-age-policy, release-age-exclude, source-analysis, lpm-dev,
-    /// lpm-skills, lpm-insights.
+    /// lpm-skills, lpm-insights, socket.
     /// Omit to open the guided configuration editor.
     pub(crate) action: Option<String>,
     /// Config key (for get/set/delete).

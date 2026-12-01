@@ -25,6 +25,7 @@ pub enum PersistentSecuritySetting {
     TyposquatGuard(crate::commands::config::TyposquatGuardSelection),
     FirewallMode(crate::npm_firewall_config::NpmFirewallMode),
     InstallTimeSourceAnalysis(bool),
+    SocketFirewall(bool),
 }
 
 impl PersistentSecuritySetting {
@@ -66,6 +67,10 @@ impl PersistentSecuritySetting {
                 !requested && posture.install_time_source_analysis(),
                 sources.install_time_source_analysis,
             ),
+            Self::SocketFirewall(requested) => (
+                !requested && posture.socket_firewall(),
+                sources.socket_firewall,
+            ),
         }
     }
 
@@ -79,6 +84,7 @@ impl PersistentSecuritySetting {
             Self::TyposquatGuard(_) => ApprovalScope::TyposquatDisable,
             Self::FirewallMode(_) => ApprovalScope::FirewallDisable,
             Self::InstallTimeSourceAnalysis(_) => ApprovalScope::SourceAnalysisDisable,
+            Self::SocketFirewall(_) => ApprovalScope::SocketFirewallDisable,
         }
     }
 
@@ -125,6 +131,11 @@ impl PersistentSecuritySetting {
                 crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY,
                 requested.to_string(),
                 posture.install_time_source_analysis().to_string(),
+            ),
+            Self::SocketFirewall(requested) => (
+                crate::socket_config::FIREWALL_SETTING,
+                requested.to_string(),
+                posture.socket_firewall().to_string(),
             ),
         }
     }
@@ -249,6 +260,14 @@ pub(super) fn managed_policy_blocks_scope(
         {
             Some(crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
         }
+        ApprovalScope::SocketFirewallDisable
+            if matches!(
+                effective.sources.socket_firewall,
+                PostureSourceKind::ManagedPolicy
+            ) =>
+        {
+            Some(crate::socket_config::FIREWALL_SETTING)
+        }
         _ => None,
     }?;
     Some(managed_policy_scope_error(
@@ -294,6 +313,9 @@ pub(super) fn managed_policy_blocks_scope_direct(
         }
         ApprovalScope::SourceAnalysisDisable if policy.install_time_source_analysis.is_some() => {
             Some(crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
+        }
+        ApprovalScope::SocketFirewallDisable if policy.socket_firewall.is_some() => {
+            Some(crate::socket_config::FIREWALL_SETTING)
         }
         _ => None,
     }?;
@@ -1102,6 +1124,39 @@ pub fn authorize_persistent_install_time_source_analysis(
         return Ok(());
     }
     posture.install_time_source_analysis = requested;
+    persist_authorized_posture(&posture)
+}
+
+/// Saves `requested` as the approved Socket.dev firewall setting. Turning it
+/// off where the approved posture keeps it on needs approval first;
+/// turning it on never does.
+pub fn authorize_persistent_socket_firewall(
+    requested: bool,
+    json_output: bool,
+    command_hint: &str,
+) -> Result<(), LpmError> {
+    let effective = load_effective_authorized_posture()?;
+    let current = effective.posture.socket_firewall();
+    let weakens_current = !requested && current;
+    PersistentSecuritySetting::SocketFirewall(requested).refuse_where_managed(&effective)?;
+
+    let mut posture = load_authorized_posture()?;
+    if weakens_current {
+        confirm_persistent_weakening(
+            ApprovalScope::SocketFirewallDisable,
+            json_output,
+            command_hint,
+            "Turning the Socket.dev firewall off weakens the approved machine posture.",
+        )?;
+    } else if requested == current
+        && (!matches!(
+            effective.approved_posture_source,
+            PostureSourceKind::ApprovedStore
+        ) || posture.socket_firewall == requested)
+    {
+        return Ok(());
+    }
+    posture.socket_firewall = requested;
     persist_authorized_posture(&posture)
 }
 

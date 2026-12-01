@@ -138,6 +138,10 @@ pub fn load_effective_authorized_posture() -> Result<EffectiveAuthorizedPosture,
             posture.install_time_source_analysis = install_time_source_analysis;
             sources.install_time_source_analysis = PostureSourceKind::ManagedPolicy;
         }
+        if let Some(socket_firewall) = policy.socket_firewall {
+            posture.socket_firewall = socket_firewall;
+            sources.socket_firewall = PostureSourceKind::ManagedPolicy;
+        }
     }
 
     Ok(EffectiveAuthorizedPosture {
@@ -260,6 +264,22 @@ fn active_runtime_overrides(
             control: crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY.to_string(),
             value: requested_source_analysis.to_string(),
             source: "~/.lpm/config.toml install-time-source-analysis".to_string(),
+        });
+    }
+    let requested_socket_firewall = crate::socket_config::firewall_request(&global)?;
+    if requested_socket_firewall.enabled != effective.posture.socket_firewall() {
+        overrides.push(RuntimeOverride {
+            control: crate::socket_config::FIREWALL_SETTING.to_string(),
+            value: requested_socket_firewall.enabled.to_string(),
+            source: match requested_socket_firewall.source {
+                crate::socket_config::FirewallRequestSource::Env => {
+                    crate::socket_config::FIREWALL_ENV.to_string()
+                }
+                crate::socket_config::FirewallRequestSource::Config
+                | crate::socket_config::FirewallRequestSource::Default => {
+                    "~/.lpm/config.toml [socket].firewall".to_string()
+                }
+            },
         });
     }
     Ok(overrides)

@@ -173,6 +173,96 @@ fn persistent_source_analysis_disable_is_signed_and_reenable_strengthens_without
 }
 
 #[test]
+fn authorized_posture_leaves_the_socket_dev_firewall_off_by_default() {
+    assert!(!AuthorizedPosture::default().socket_firewall());
+}
+
+#[test]
+fn turning_the_socket_dev_firewall_on_needs_no_approval_and_turning_it_off_is_signed() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        without_test_native_auth(|| {
+            authorize_persistent_socket_firewall(true, true, "lpm config set socket.firewall true")
+        })
+        .unwrap();
+        assert!(load_authorized_posture().unwrap().socket_firewall());
+
+        authorize_persistent_socket_firewall(false, false, "lpm config set socket.firewall false")
+            .unwrap();
+
+        assert!(!load_authorized_posture().unwrap().socket_firewall());
+        assert_eq!(guarded_attempts(), 1);
+    });
+}
+
+#[test]
+fn turning_the_socket_dev_firewall_off_unattended_needs_approval() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        authorize_persistent_socket_firewall(true, true, "lpm config set socket.firewall true")
+            .unwrap();
+
+        let error = without_test_native_auth(|| {
+            authorize_persistent_socket_firewall(
+                false,
+                true,
+                "lpm config set socket.firewall false",
+            )
+        })
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            LpmError::SecurityApprovalRequired(ref approval)
+                if approval.requested_scopes == ["socket-firewall-disable"]
+        ));
+        assert!(load_authorized_posture().unwrap().socket_firewall());
+    });
+}
+
+#[test]
+fn a_managed_socket_dev_firewall_policy_holds_the_firewall_on() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        write_managed_policy(temp.path(), "[socket]\nfirewall = true\n");
+
+        let effective = load_effective_authorized_posture().unwrap();
+        assert!(effective.posture.socket_firewall());
+        assert_eq!(
+            effective.sources.socket_firewall,
+            PostureSourceKind::ManagedPolicy
+        );
+        assert!(
+            effective
+                .managed_policy
+                .unwrap()
+                .enforced_controls
+                .contains(&"socket.firewall".to_string())
+        );
+
+        let error = authorize_persistent_socket_firewall(
+            false,
+            false,
+            "lpm config set socket.firewall false",
+        )
+        .unwrap_err();
+        assert_eq!(error.error_code(), "security_floor");
+        assert!(error.to_string().contains("socket.firewall"), "{error}");
+    });
+}
+
+#[test]
+fn a_managed_policy_whose_socket_dev_firewall_is_not_a_boolean_is_refused() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        for body in ["socket = true\n", "[socket]\nfirewall = \"yes\"\n"] {
+            write_managed_policy(temp.path(), body);
+            assert!(load_effective_authorized_posture().is_err(), "{body}");
+        }
+    });
+}
+
+#[test]
 fn runtime_source_analysis_disable_requires_project_unlock_when_posture_is_enabled() {
     let temp = tempdir().unwrap();
     let project = temp.path().join("project");
@@ -340,6 +430,7 @@ fn default_unlock_bundle_excludes_trust_capability_and_floor_scopes() {
     assert!(scopes.contains(&ApprovalScope::CooldownBypass));
     assert!(scopes.contains(&ApprovalScope::SandboxNone));
     assert!(scopes.contains(&ApprovalScope::SourceAnalysisDisable));
+    assert!(scopes.contains(&ApprovalScope::SocketFirewallDisable));
     assert!(!scopes.contains(&ApprovalScope::TrustBulkApprove));
     assert!(!scopes.contains(&ApprovalScope::TrustScopeWiden));
     assert!(!scopes.contains(&ApprovalScope::CapabilityWiden));
