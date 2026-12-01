@@ -51,13 +51,42 @@ impl AddTarget {
     }
 }
 
-/// Output of `resolve_add_target`: the parsed target identity, an
-/// optional explicit version spec (everything after the trailing `@`),
-/// and any inline `?key=val&key=val` config picked up from the input.
-pub(super) type ResolvedAddInput = (AddTarget, Option<String>, HashMap<String, String>);
+/// Splits the `lpm add` argument at its first `?` into the package request
+/// and the `key=value` configuration after it. An entry the error rejects is
+/// left out of it, as text pasted after `?` can be a credential.
+pub(super) fn split_inline_configuration(
+    argument: &str,
+) -> Result<(&str, HashMap<String, String>), LpmError> {
+    let Some((requested, query)) = argument.split_once('?') else {
+        return Ok((argument, HashMap::new()));
+    };
+    let mut inline_config = HashMap::new();
+    for param in query.split('&') {
+        let Some((key, value)) = param.split_once('=') else {
+            return Err(invalid_inline_configuration(
+                "invalid inline configuration; expected key=value entries joined by '&', as in \
+                 pkg?theme=dark&size=sm"
+                    .to_string(),
+            ));
+        };
+        let key = decode_config_component(key)?;
+        let value = decode_config_component(value)?;
+        if key.is_empty() {
+            return Err(invalid_inline_configuration(
+                "inline configuration keys cannot be empty".to_string(),
+            ));
+        }
+        if inline_config.insert(key.clone(), value).is_some() {
+            return Err(invalid_inline_configuration(format!(
+                "inline configuration '{key}' was provided more than once"
+            )));
+        }
+    }
+    Ok((requested, inline_config))
+}
 
-/// Resolve a user-supplied `lpm add <spec>` argument to an `AddTarget`,
-/// stripping any `@version` suffix and `?key=val` query params.
+/// The package an `lpm add` request names, and the version selector after
+/// its trailing `@`, if any.
 ///
 /// Bare, dotted, and non-`@lpm.dev/` inputs flow to `AddTarget::Npm`
 /// verbatim. Dotted-name auto-prepending would silently rewrite real npm
@@ -65,73 +94,47 @@ pub(super) type ResolvedAddInput = (AddTarget, Option<String>, HashMap<String, S
 /// `lodash.throttle` into the `@lpm.dev/` namespace where they do not
 /// exist. Only `@lpm.dev/owner.name` identifies an lpm.dev-hosted
 /// package, so the resolver does no rewriting outside that scope.
-pub(super) fn resolve_add_target(spec: &str) -> Result<ResolvedAddInput, LpmError> {
-    let mut inline_config = HashMap::new();
-
-    // Split on `?` for query params (e.g., `pkg?component=dialog`).
-    let rest = if let Some(pos) = spec.find('?') {
-        let q = &spec[pos + 1..];
-        for param in q.split('&') {
-            let Some((key, value)) = param.split_once('=') else {
-                return Err(LpmError::Registry(format!(
-                    "invalid inline configuration '{param}'; expected key=value"
-                )));
-            };
-            let key = decode_config_component(key)?;
-            let value = decode_config_component(value)?;
-            if key.is_empty() {
-                return Err(LpmError::Registry(
-                    "inline configuration keys cannot be empty".to_string(),
-                ));
-            }
-            if inline_config.insert(key.clone(), value).is_some() {
-                return Err(LpmError::Registry(format!(
-                    "inline configuration '{key}' was provided more than once"
-                )));
-            }
-        }
-        &spec[..pos]
-    } else {
-        spec
-    };
-
+pub(super) fn parse_add_target(requested: &str) -> Result<(AddTarget, Option<String>), LpmError> {
     // Split on `@` for version, handling scoped packages whose first
     // char is also `@`.
-    let (name, version) = if let Some(stripped) = rest.strip_prefix('@') {
+    let (name, version) = if let Some(stripped) = requested.strip_prefix('@') {
         // `@scope/name@version` — find the `@` that follows the scope.
         if let Some(at_pos) = stripped.find('@') {
             let at_pos = at_pos + 1; // +1 to account for the stripped '@'
             (
-                rest[..at_pos].to_string(),
-                Some(rest[at_pos + 1..].to_string()),
+                requested[..at_pos].to_string(),
+                Some(requested[at_pos + 1..].to_string()),
             )
         } else {
-            (rest.to_string(), None)
+            (requested.to_string(), None)
         }
-    } else if let Some(at_pos) = rest.find('@') {
+    } else if let Some(at_pos) = requested.find('@') {
         (
-            rest[..at_pos].to_string(),
-            Some(rest[at_pos + 1..].to_string()),
+            requested[..at_pos].to_string(),
+            Some(requested[at_pos + 1..].to_string()),
         )
     } else {
-        (rest.to_string(), None)
+        (requested.to_string(), None)
     };
 
     if name.is_empty() {
         return Err(LpmError::InvalidPackageName(format!(
-            "could not parse package name from '{spec}'"
+            "could not parse package name from '{requested}'"
         )));
     }
 
-    // Identity rule: only `@lpm.dev/` inputs route through `PackageName`.
-    // Everything else stays verbatim and flows through npm/`.npmrc`.
-    let target = if name.starts_with("@lpm.dev/") {
-        AddTarget::Lpm(PackageName::parse(&name)?)
-    } else {
-        AddTarget::Npm { spec: name }
-    };
+    Ok((add_target_for_name(name)?, version))
+}
 
-    Ok((target, version, inline_config))
+/// The target `name` identifies: only `@lpm.dev/` names route through
+/// `PackageName`; everything else stays verbatim and flows through npm or
+/// `.npmrc`.
+pub(super) fn add_target_for_name(name: String) -> Result<AddTarget, LpmError> {
+    if name.starts_with("@lpm.dev/") {
+        Ok(AddTarget::Lpm(PackageName::parse(&name)?))
+    } else {
+        Ok(AddTarget::Npm { spec: name })
+    }
 }
 
 fn decode_config_component(value: &str) -> Result<String, LpmError> {
@@ -142,7 +145,7 @@ fn decode_config_component(value: &str) -> Result<String, LpmError> {
                 .get(index + 1..index + 3)
                 .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
         {
-            return Err(LpmError::Registry(
+            return Err(invalid_inline_configuration(
                 "inline configuration contains invalid percent encoding".into(),
             ));
         }
@@ -150,12 +153,46 @@ fn decode_config_component(value: &str) -> Result<String, LpmError> {
     let form_value = value.replace('+', " ");
     urlencoding::decode(&form_value)
         .map(|decoded| decoded.into_owned())
-        .map_err(|_| LpmError::Registry("inline configuration must contain valid UTF-8".into()))
+        .map_err(|_| {
+            invalid_inline_configuration("inline configuration must contain valid UTF-8".into())
+        })
+}
+
+/// The `?key=value` part of the `lpm add` argument can't be read.
+fn invalid_inline_configuration(message: String) -> LpmError {
+    LpmError::Usage {
+        kind: lpm_common::UsageKind::InvalidValue,
+        message,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parsed target, version selector and inline configuration.
+    type ResolvedAddInput = (AddTarget, Option<String>, HashMap<String, String>);
+
+    fn resolve_add_target(argument: &str) -> Result<ResolvedAddInput, LpmError> {
+        let (requested, config) = split_inline_configuration(argument)?;
+        let (target, version) = parse_add_target(requested)?;
+        Ok((target, version, config))
+    }
+
+    #[test]
+    fn inline_configuration_errors_leave_the_rejected_text_out() {
+        for argument in ["pkg?ghp_secretValue", "pkg?theme=dark&ghp_secretValue"] {
+            let error = resolve_add_target(argument).unwrap_err();
+            assert!(!error.to_string().contains("ghp_secretValue"), "{error}");
+            assert!(error.to_string().contains("expected key=value"), "{error}");
+        }
+        let error = resolve_add_target("?token=ghp_secretValue").unwrap_err();
+        assert!(
+            matches!(error, LpmError::InvalidPackageName(_)),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("ghp_secretValue"), "{error}");
+    }
 
     #[test]
     fn inline_configuration_decodes_reserved_characters_and_unicode() {

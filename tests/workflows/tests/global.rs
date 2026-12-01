@@ -20,10 +20,13 @@ mod support;
 
 use lpm_common::Timestamp;
 use lpm_global::{GlobalManifest, PackageEntry, PackageSource, WalReader, WalRecord};
-use support::mock_registry::{MockRegistry, compute_integrity, make_tarball};
+use support::auth_state::{SessionSeed, seed_sessions};
+use support::mock_registry::{
+    MockRegistry, compute_integrity, make_tarball, make_tarball_from_pkg_json,
+};
 use support::request_gate::{RequestGate, run_while};
 use support::{TempProject, lpm, lpm_spawnable, lpm_spawnable_with_registry, lpm_with_registry};
-use wiremock::matchers::{method, path as wm_path};
+use wiremock::matchers::{header, method, path as wm_path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 fn global_update_metadata(request: &Request) -> ResponseTemplate {
@@ -2930,4 +2933,86 @@ fn global_update_with_nothing_installed_does_not_load_registry_tls_settings() {
         stderr.contains("No globally-installed packages to update"),
         "{stderr}"
     );
+}
+
+#[tokio::test]
+async fn install_g_of_an_lpm_dev_package_completes_when_the_session_refreshes_during_its_lookup() {
+    let name = "@lpm.dev/acme.refreshed-cli";
+    let project = TempProject::empty(r#"{"name":"global-refresh","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    Mock::given(method("GET"))
+        .and(wm_path(format!("/api/registry/{name}")))
+        .and(header("authorization", "Bearer stale-global-access"))
+        .respond_with(ResponseTemplate::new(401))
+        .with_priority(1)
+        .expect(1)
+        .mount(mock.server())
+        .await;
+    mock.with_refresh(
+        "global-refresh",
+        "fresh-global-access",
+        "rotated-global-refresh",
+        "2099-01-01T00:00:00Z",
+    )
+    .await;
+    let tarball = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": name,
+            "version": "1.0.0",
+            "bin": { "refreshed-cli": "cli.js" }
+        }),
+        &[("cli.js", b"#!/usr/bin/env node\n")],
+    );
+    mock.with_package_metadata_and_tarballs(
+        name,
+        serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": name,
+                    "version": "1.0.0",
+                    "bin": { "refreshed-cli": "cli.js" },
+                    "dist": {
+                        "tarball": mock.tarball_url(name, "1.0.0"),
+                        "integrity": compute_integrity(&tarball),
+                    },
+                    "dependencies": {}
+                }
+            },
+            "time": { "1.0.0": "2025-01-01T00:00:00.000Z" }
+        }),
+        &[("1.0.0", tarball)],
+    )
+    .await;
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: Some("stale-global-access"),
+            refresh_token: Some("global-refresh"),
+            session_access_expires_at: None,
+        }],
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "-g",
+            &format!("{name}@1.0.0"),
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .expect("run lpm install -g");
+
+    assert!(
+        output.status.success(),
+        "a refreshed session is not a failure:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest =
+        lpm_global::read_for(&isolated_lpm_root(&project)).expect("read global manifest");
+    assert!(manifest.packages.contains_key(name));
 }

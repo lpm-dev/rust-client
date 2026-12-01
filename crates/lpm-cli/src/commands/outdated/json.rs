@@ -49,7 +49,7 @@ impl Serialize for OutdatedJson<'_> {
                     self.failures.len()
                 ),
             )?;
-            map.serialize_entry("error_code", "registry")?;
+            map.serialize_entry("error_code", shared_error_code(self.failures))?;
         }
         if !self.skipped_private.is_empty() {
             map.serialize_entry("skipped_private_count", &self.skipped_private.len())?;
@@ -65,6 +65,18 @@ impl Serialize for OutdatedJson<'_> {
             map.serialize_entry("skipped_non_registry_reason", "Local, workspace, Git, tarball, and JSR dependencies do not use registry version metadata and were skipped.")?;
         }
         map.end()
+    }
+}
+
+/// The code every failed lookup shares, or `registry` for lookups that
+/// failed in different ways.
+fn shared_error_code(failures: &[LookupFailure]) -> &'static str {
+    let mut codes = failures.iter().map(|failure| failure.error_code);
+    let first = codes.next().unwrap_or("registry");
+    if codes.all(|code| code == first) {
+        first
+    } else {
+        "registry"
     }
 }
 
@@ -93,6 +105,7 @@ impl Serialize for FailureRows<'_> {
                 "name": failure.name,
                 "section": failure.section,
                 "reason": failure.reason.as_ref(),
+                "error_code": failure.error_code,
             })
         }))
     }

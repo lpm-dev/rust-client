@@ -59,20 +59,91 @@ fn resolve_without_packages_fails_before_registry_lookup() {
         .output()
         .expect("failed to run lpm resolve");
 
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !output.status.success(),
-        "resolve without packages must exit non-zero"
+        stderr.contains("required arguments were not provided") && stderr.contains("<PACKAGES>"),
+        "expected the missing package argument to be named, got:\n{stderr}"
     );
+}
 
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+#[test]
+fn json_resolve_without_packages_is_a_usage_error() {
+    let project = TempProject::empty(r#"{"name":"resolve-test","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["resolve", "--json"])
+        .output()
+        .expect("failed to run lpm resolve --json");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "missing_required_argument", "{envelope}");
+}
+
+#[test]
+fn json_resolve_with_two_ranges_for_one_name_is_a_usage_error() {
+    let project = TempProject::empty(r#"{"name":"resolve-test","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["resolve", "left-pad@^1.0.0", "left-pad@^2.0.0", "--json"])
+        .output()
+        .expect("failed to run lpm resolve --json");
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "argument_conflict", "{envelope}");
+    assert_eq!(
+        envelope["error"],
+        "conflicting requests for left-pad: '^1.0.0' and '^2.0.0'; specify one range per local package name",
+        "{envelope}"
     );
-    assert!(
-        combined.contains("no packages specified"),
-        "expected empty-input error, got:\n{combined}"
-    );
+}
+
+#[test]
+fn json_resolve_leaves_credentials_in_a_rejected_selector_out_of_its_error() {
+    let project = TempProject::empty(r#"{"name":"resolve-test","version":"1.0.0"}"#);
+
+    for (requests, error_code) in [
+        (
+            [
+                "left-pad@https://deploy:resolve-secret-pass@example.com/left-pad.tgz?token=resolve-secret-token",
+                "left-pad@^1.0.0",
+            ],
+            "usage",
+        ),
+        (
+            [
+                "https://deploy:resolve-secret-pass@example.com/a.tgz?token=resolve-secret-token",
+                "https://deploy:resolve-secret-pass@example.com/b.tgz",
+            ],
+            "invalid_package_name",
+        ),
+    ] {
+        let output = lpm(&project)
+            .arg("resolve")
+            .args(requests)
+            .arg("--json")
+            .output()
+            .expect("failed to run lpm resolve --json");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stdout.contains("resolve-secret") && !stderr.contains("resolve-secret"),
+            "{requests:?} echoed a credential:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], error_code, "{envelope}");
+        assert!(
+            envelope["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("example.com")),
+            "the error must still show which selector it rejected: {envelope}"
+        );
+    }
 }
 
 #[tokio::test]

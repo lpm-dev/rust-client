@@ -83,19 +83,9 @@ pub(super) async fn run_scan(
     } else {
         let names: Vec<String> = lpm_packages.iter().map(|(name, _)| name.clone()).collect();
         let client = registry.client_for(project_dir, json_output)?;
-        Some(tokio::spawn(async move {
-            client.batch_metadata(&names).await.map_err(|error| {
-                // A refused credential or a registry's own refusal keeps its
-                // kind, so `--json` and the hint say what to do.
-                if error.is_credential_failure() || error.http_status().is_some() {
-                    error
-                } else {
-                    LpmError::Registry(format!(
-                        "LPM registry metadata lookup failed during audit: {error}"
-                    ))
-                }
-            })
-        }))
+        Some(tokio::spawn(
+            async move { client.batch_metadata(&names).await },
+        ))
     };
     let osv_task = tokio::spawn(run_osv_queries(
         collect_osv_queries(&discovery.packages),

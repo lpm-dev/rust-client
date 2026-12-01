@@ -21,17 +21,32 @@ pub async fn run(
     packages: &[String],
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let mut deps = HashMap::with_capacity(packages.len());
+    debug_assert!(!packages.is_empty(), "clap requires at least one package");
+    let mut deps: HashMap<String, String> = HashMap::with_capacity(packages.len());
     let mut requested_roots = Vec::with_capacity(packages.len());
     let mut top_level_specs = Vec::with_capacity(packages.len());
     for input in packages {
         let (name, range) = normalize_package_version_input("resolve", input, None)?;
+        // An unscoped name ends at the first `@`, so a URL's userinfo would
+        // land in it.
+        if name.contains("://") {
+            return Err(LpmError::InvalidPackageName(format!(
+                "'{}' is a URL, not a package name; lpm resolve takes package names, each with \
+                 an optional range after '@'",
+                lpm_http::redact_urls_in_text(input)
+            )));
+        }
         let range = range.unwrap_or("*");
         if let Some(previous) = deps.get(name) {
             if previous != range {
-                return Err(LpmError::Registry(format!(
-                    "conflicting requests for {name}: '{previous}' and '{range}'; specify one range per local package name"
-                )));
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message: format!(
+                        "conflicting requests for {name}: '{}' and '{}'; specify one range per local package name",
+                        lpm_http::redact_urls_in_text(previous),
+                        lpm_http::redact_urls_in_text(range)
+                    ),
+                });
             }
             continue;
         }
@@ -41,9 +56,6 @@ pub async fn run(
                 .map_or_else(|| name.to_owned(), |alias| alias.target),
         );
         deps.insert(name.to_owned(), range.to_owned());
-    }
-    if deps.is_empty() {
-        return Err(LpmError::Registry("no packages specified".into()));
     }
     let start = Instant::now();
     if !json_output {
@@ -81,8 +93,7 @@ pub async fn run(
         });
         println!(
             "{}",
-            serde_json::to_string_pretty(&json)
-                .map_err(|error| LpmError::Registry(error.to_string()))?
+            serde_json::to_string_pretty(&json).map_err(LpmError::Json)?
         );
     } else {
         println!();

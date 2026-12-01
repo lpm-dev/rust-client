@@ -358,7 +358,7 @@ async fn fetch_artifact(
 
     let first_target = targets
         .first()
-        .ok_or_else(|| LpmError::Registry("fetch artifact has no target packages".to_string()))?;
+        .ok_or_else(|| LpmError::Internal("fetch artifact has no target packages".to_string()))?;
     let routing_name = first_target.name.as_str();
     let downloaded = match &source {
         FetchSource::GitHub { url } => {
@@ -442,7 +442,7 @@ async fn fetch_artifact(
         Ok(targets)
     })
     .await
-    .map_err(|e| LpmError::Registry(format!("fetch store worker failed to join: {e}")))??;
+    .map_err(|e| LpmError::Internal(format!("fetch store worker failed to join: {e}")))??;
 
     Ok(targets
         .iter()

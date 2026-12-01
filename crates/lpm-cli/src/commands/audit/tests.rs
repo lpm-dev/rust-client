@@ -1,7 +1,7 @@
 use super::behavior::analysis_to_issues;
 use super::discovery::{DiscoveredPackage, ManagerKind, ScanMode};
 use super::osv::{cvss_score_to_label, osv_override_is_accepted, query_osv_batch};
-use super::policy::{FailPolicy, severity_level};
+use super::policy::severity_level;
 use super::registry::collect_registry_issues;
 use super::types::{AuditIssue, AuditResult};
 use super::*;
@@ -154,38 +154,6 @@ fn cvss_score_parsing() {
     assert_eq!(cvss_score_to_label("2.0"), "LOW");
     assert_eq!(cvss_score_to_label("CVSS:3.1/AV:N/AC:L"), "UNKNOWN");
     assert_eq!(cvss_score_to_label("unknown"), "UNKNOWN");
-}
-
-#[test]
-fn fail_policy_parse_valid() {
-    assert_eq!(FailPolicy::parse("vuln").unwrap(), FailPolicy::Vuln);
-    assert_eq!(
-        FailPolicy::parse("vulnerability").unwrap(),
-        FailPolicy::Vuln
-    );
-    assert_eq!(
-        FailPolicy::parse("vulnerabilities").unwrap(),
-        FailPolicy::Vuln
-    );
-    assert_eq!(FailPolicy::parse("behavior").unwrap(), FailPolicy::Behavior);
-    assert_eq!(
-        FailPolicy::parse("behavioral").unwrap(),
-        FailPolicy::Behavior
-    );
-    assert_eq!(
-        FailPolicy::parse("behaviour").unwrap(),
-        FailPolicy::Behavior
-    );
-    assert_eq!(FailPolicy::parse("secret").unwrap(), FailPolicy::Secrets);
-    assert_eq!(FailPolicy::parse("secrets").unwrap(), FailPolicy::Secrets);
-    assert_eq!(FailPolicy::parse("all").unwrap(), FailPolicy::All);
-    assert_eq!(FailPolicy::parse("VULN").unwrap(), FailPolicy::Vuln);
-}
-
-#[test]
-fn fail_policy_parse_invalid() {
-    assert!(FailPolicy::parse("invalid").is_err());
-    assert!(FailPolicy::parse("").is_err());
 }
 
 #[test]

@@ -240,5 +240,5 @@ impl<W: Write> TreeWriter<'_, W> {
 }
 
 fn graph_error(message: &str) -> LpmError {
-    LpmError::Registry(format!("invalid resolved graph: {message}"))
+    LpmError::Internal(format!("invalid resolved graph: {message}"))
 }

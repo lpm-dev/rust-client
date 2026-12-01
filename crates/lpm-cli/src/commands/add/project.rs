@@ -473,7 +473,7 @@ pub(super) fn validate_target_dir(
     target_dir: &Path,
 ) -> Result<(), lpm_common::LpmError> {
     let relative = target_dir.strip_prefix(project_dir).map_err(|_| {
-        lpm_common::LpmError::Registry(format!(
+        lpm_common::LpmError::SourcePackage(format!(
             "target path '{}' is outside project '{}'",
             target_dir.display(),
             project_dir.display()
@@ -487,7 +487,7 @@ pub(super) fn validate_target_dir(
                 | std::path::Component::Prefix(_)
         )
     }) {
-        return Err(lpm_common::LpmError::Registry(format!(
+        return Err(lpm_common::LpmError::SourcePackage(format!(
             "target path '{}' must stay inside the project",
             target_dir.display()
         )));
@@ -499,7 +499,7 @@ pub(super) fn validate_target_dir(
     let mut existing = target_dir;
     while !existing.exists() {
         existing = existing.parent().ok_or_else(|| {
-            lpm_common::LpmError::Registry(format!(
+            lpm_common::LpmError::SourcePackage(format!(
                 "target path '{}' has no existing ancestor",
                 target_dir.display()
             ))
@@ -510,14 +510,14 @@ pub(super) fn validate_target_dir(
         .map_err(lpm_common::LpmError::Io)?
         .is_dir()
     {
-        return Err(lpm_common::LpmError::Registry(format!(
+        return Err(lpm_common::LpmError::SourcePackage(format!(
             "target path '{}' has a non-directory ancestor '{}'",
             target_dir.display(),
             existing.display()
         )));
     }
     if !existing_canonical.starts_with(&project_canonical) {
-        return Err(lpm_common::LpmError::Registry(format!(
+        return Err(lpm_common::LpmError::SourcePackage(format!(
             "target path '{}' resolves outside project '{}'",
             target_dir.display(),
             project_dir.display()
@@ -531,14 +531,14 @@ pub(super) fn planned_target_root(target_dir: &Path) -> Result<PathBuf, lpm_comm
     let mut missing = Vec::new();
     while !existing.exists() {
         let name = existing.file_name().ok_or_else(|| {
-            lpm_common::LpmError::Registry(format!(
+            lpm_common::LpmError::SourcePackage(format!(
                 "target path '{}' has no existing ancestor",
                 target_dir.display()
             ))
         })?;
         missing.push(name.to_os_string());
         existing = existing.parent().ok_or_else(|| {
-            lpm_common::LpmError::Registry(format!(
+            lpm_common::LpmError::SourcePackage(format!(
                 "target path '{}' has no existing ancestor",
                 target_dir.display()
             ))

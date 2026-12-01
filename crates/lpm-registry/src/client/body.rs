@@ -511,9 +511,7 @@ where
         let _entered = span.enter();
         tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
         let parse_start = std::time::Instant::now();
-        let parsed = parse(buf).map_err(|error| {
-            LpmError::Registry(format!("{context}: failed to parse JSON: {error}"))
-        });
+        let parsed = parse(buf).map_err(|error| json_parse_error(context, &error));
         timings.json_parse_ms = parse_start.elapsed().as_millis();
         tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = parsed.is_ok());
         return (parsed, timings);
@@ -536,9 +534,7 @@ where
             let _entered = worker_span.enter();
             tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
             let parse_start = std::time::Instant::now();
-            let parsed = parse(buf).map_err(|error| {
-                LpmError::Registry(format!("{context_owned}: failed to parse JSON: {error}"))
-            });
+            let parsed = parse(buf).map_err(|error| json_parse_error(&context_owned, &error));
             tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = parsed.is_ok());
             (parsed, parse_start.elapsed().as_millis())
         },
@@ -559,12 +555,67 @@ where
     }
 }
 
+/// The error for a registry answer that isn't the JSON `context` expected.
+fn json_parse_error(context: &str, error: &serde_json::Error) -> LpmError {
+    LpmError::Registry(format!(
+        "{context}: failed to parse JSON: {}",
+        json_error_without_values(error)
+    ))
+}
+
+/// `error` from parsing a registry's answer without the values it quotes,
+/// which repeat whatever the answer held: the kind of mistake, what was
+/// expected, and where. Syntax errors quote nothing from the input.
+pub(super) fn json_error_without_values(error: &serde_json::Error) -> String {
+    let rendered = error.to_string();
+    let position = format!(" at line {} column {}", error.line(), error.column());
+    let message = rendered.strip_suffix(&position).unwrap_or(&rendered);
+    let message = match error.classify() {
+        serde_json::error::Category::Data => data_error_without_values(message),
+        serde_json::error::Category::Io
+        | serde_json::error::Category::Syntax
+        | serde_json::error::Category::Eof => std::borrow::Cow::Borrowed(message),
+    };
+    if error.line() == 0 {
+        message.into_owned()
+    } else {
+        format!("{message}{position}")
+    }
+}
+
+/// serde's data errors read `invalid type: {found}, expected {expected}`,
+/// with `invalid value`, `invalid length`, `unknown field` and `unknown
+/// variant` in the same shape; `missing field` and `duplicate field` name
+/// a field of the expected type. The last `, expected` is taken, as a quoted
+/// value can hold one too.
+fn data_error_without_values(message: &str) -> std::borrow::Cow<'_, str> {
+    for kind in [
+        "invalid type",
+        "invalid value",
+        "invalid length",
+        "unknown field",
+        "unknown variant",
+    ] {
+        if message.starts_with(kind) {
+            return std::borrow::Cow::Owned(match message.rfind(", expected ") {
+                Some(expected) => format!("{kind}{}", &message[expected..]),
+                None => kind.to_string(),
+            });
+        }
+    }
+    if message.starts_with("missing field ") || message.starts_with("duplicate field ") {
+        std::borrow::Cow::Borrowed(message)
+    } else {
+        std::borrow::Cow::Borrowed("unexpected value")
+    }
+}
+
 fn parse_metadata_buffer<T: serde::de::DeserializeOwned>(
     buf: &[u8],
     context: &str,
 ) -> Result<T, LpmError> {
     serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(buf))
-        .map_err(|e| LpmError::Registry(format!("{context}: failed to parse JSON: {e}")))
+        .map_err(|error| json_parse_error(context, &error))
 }
 
 /// Read a non-metadata JSON response (whoami, token check, etc.) with
@@ -578,7 +629,7 @@ pub async fn parse_capped_api_json<T: serde::de::DeserializeOwned>(
 ) -> Result<T, LpmError> {
     let buf = read_capped_body(response, MAX_API_RESPONSE_BYTES, context).await?;
     serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(&buf))
-        .map_err(|e| LpmError::Registry(format!("{context}: failed to parse JSON: {e}")))
+        .map_err(|error| json_parse_error(context, &error))
 }
 
 pub(super) async fn parse_capped_api_json_with_timing<T: serde::de::DeserializeOwned>(
@@ -591,7 +642,7 @@ pub(super) async fn parse_capped_api_json_with_timing<T: serde::de::DeserializeO
 
     let parse_start = std::time::Instant::now();
     let parsed = serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(&buf))
-        .map_err(|e| LpmError::Registry(format!("{context}: failed to parse JSON: {e}")))?;
+        .map_err(|error| json_parse_error(context, &error))?;
     let json_parse_ms = elapsed_millis(parse_start);
 
     Ok((
@@ -755,6 +806,56 @@ pub(super) fn elapsed_millis(start: std::time::Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Answer {
+        name: String,
+        count: u64,
+        kind: Kind,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    enum Kind {
+        Package,
+    }
+
+    #[test]
+    fn json_errors_keep_the_expected_type_and_place_without_the_answers_values() {
+        for (body, says) in [
+            (
+                r#"{"name": "n", "count": "secret-value", "kind": "Package"}"#,
+                "invalid type, expected u64 at line 1 column ",
+            ),
+            (
+                r#"{"name": "n", "count": 1, "kind": "secret-value"}"#,
+                "unknown variant, expected `Package` at line 1 column ",
+            ),
+            (
+                r#"{"name": "n", "count": 1, "kind": "Package", "secret-value": 1}"#,
+                "unknown field, expected one of `name`, `count`, `kind` at line 1 column ",
+            ),
+            (
+                r#"{"name": "n", "count": "secret-value, expected anything", "kind": "Package"}"#,
+                "invalid type, expected u64 at line 1 column ",
+            ),
+            (
+                r#"{"name": "n", "count": -1, "kind": "Package"}"#,
+                "invalid value, expected u64 at line 1 column ",
+            ),
+            (r#"{"count": 1, "kind": "Package"}"#, "missing field `name`"),
+            (r#"{"name": "secret-value""#, "EOF while parsing an object"),
+        ] {
+            let error = serde_json::from_str::<Answer>(body).unwrap_err();
+
+            let message = json_error_without_values(&error);
+
+            assert!(message.contains(says), "{body}: {message}");
+            assert!(!message.contains("secret-value"), "{body}: {message}");
+        }
+    }
 
     #[tokio::test]
     async fn cancelling_large_metadata_parse_retains_permit_until_worker_finishes() {

@@ -383,3 +383,25 @@ fn tidy_recognizes_aliases_in_bom_prefixed_configuration() {
         assert_clean(&project);
     }
 }
+
+#[test]
+fn json_tidy_reports_an_unparseable_installed_manifest_as_a_tidy_error() {
+    let project = TempProject::empty(
+        r#"{"name":"broken-installed","version":"1.0.0","dependencies":{"fixture":"1.0.0"}}"#,
+    );
+    project.write_file("src/index.js", "import 'fixture';");
+    project.write_file("node_modules/fixture/package.json", "{not json");
+
+    let output = lpm(&project).args(["tidy", "--json"]).output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "tidy", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("tidy error: failed to parse installed package manifest "),
+        "{envelope}"
+    );
+}

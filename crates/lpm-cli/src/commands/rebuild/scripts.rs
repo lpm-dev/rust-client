@@ -506,15 +506,17 @@ pub(super) fn select_named_packages<'a>(
             if matches.len() != 1 {
                 let mut alternatives = matches.iter().copied().collect::<Vec<_>>();
                 alternatives.sort_unstable();
-                return Err(lpm_common::LpmError::Registry(format!(
-                    "ambiguous package {}; use an exact name: {}",
+                return Err(lpm_common::LpmError::Ambiguous(format!(
+                    "{}; use an exact name: {}",
                     lpm_common::sanitize_for_terminal(request),
                     lpm_common::sanitize_for_terminal(&alternatives.join(", ")),
                 )));
             }
             matches.iter().next().copied().unwrap_or_default()
         } else {
-            missing.push(lpm_common::sanitize_for_terminal(request));
+            missing.push(lpm_common::sanitize_for_terminal(
+                &lpm_http::redact_urls_in_text(request),
+            ));
             continue;
         };
         if let Some(indices) = names.get(canonical) {
@@ -524,8 +526,8 @@ pub(super) fn select_named_packages<'a>(
         }
     }
     if !missing.is_empty() {
-        return Err(lpm_common::LpmError::Registry(format!(
-            "requested packages {} have no lifecycle scripts or are not installed",
+        return Err(lpm_common::LpmError::NotFound(format!(
+            "requested packages {} have no lifecycle scripts or are not installed; run `lpm install` first, or `lpm query :scripts` to list the packages that have them",
             missing.join(", ")
         )));
     }

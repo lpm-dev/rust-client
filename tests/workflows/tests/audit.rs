@@ -1421,6 +1421,45 @@ async fn audit_lpm_metadata_failure_exits_nonzero() {
 }
 
 #[tokio::test]
+async fn audit_leaves_rejected_registry_values_out_of_a_metadata_parse_failure() {
+    let package = "@lpm.dev/test.audit-unparseable-metadata";
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"metadata-unparseable","version":"1.0.0","dependencies":{{"{package}":"1.0.0"}}}}"#
+    ));
+    let mock = MockRegistry::start().await;
+    install_one(&project, &mock, package).await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/batch-metadata"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "packages": "audit-secret-value" })),
+        )
+        .with_priority(1)
+        .mount(mock.server())
+        .await;
+
+    let out = run_audit_json(&project, &mock, &[]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("audit-secret-value") && !stderr.contains("audit-secret-value"),
+        "the rejected value was echoed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let error: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        error["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("expected a map")),
+        "the error must still say what the answer got wrong: {error}"
+    );
+}
+
+#[tokio::test]
 async fn audit_starts_registry_and_osv_requests_concurrently() {
     let package = "@lpm.dev/test.concurrent-audit";
     let project = TempProject::empty(&format!(

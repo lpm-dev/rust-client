@@ -386,6 +386,39 @@ struct NeededRegistryEntry {
     integrity: Option<String>,
 }
 
+/// Why enriching one locked package from its registry metadata failed. The
+/// fetches report nothing themselves, so only the failure the SBOM returns
+/// says what it was fetching.
+enum PackumentFailure {
+    Fetch { name: String, error: LpmError },
+    Other(LpmError),
+}
+
+impl From<LpmError> for PackumentFailure {
+    fn from(error: LpmError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl PackumentFailure {
+    /// The registry's error for a locked package's metadata, under its own
+    /// code and naming the package, with what the SBOM was fetching joined
+    /// to it or warned when the error can't carry text.
+    fn into_error(self) -> LpmError {
+        let (name, error) = match self {
+            Self::Fetch { name, error } => (name, error),
+            Self::Other(error) => return error,
+        };
+        let (error, unreported) = error
+            .with_registry_subject(name.as_str())
+            .with_note(format_args!("failed to fetch registry metadata for {name}"));
+        if let Some(note) = unreported {
+            crate::output::warn(&note);
+        }
+        error
+    }
+}
+
 async fn fetch_registry_and_provenance(
     client: &RegistryClient,
     project_dir: &Path,
@@ -475,22 +508,26 @@ async fn fetch_registry_and_provenance(
                 let route_table = &context.route_table;
                 let prov_tx = prov_tx.clone();
                 async move {
-                    let result: Result<Vec<(String, ManifestMetadata)>, LpmError> = async {
+                    let result: Result<Vec<(String, ManifestMetadata)>, PackumentFailure> = async {
                         let versions = if name.starts_with("@lpm.dev/") {
                             let required_versions: Vec<&str> =
                                 needed.iter().map(|entry| entry.version.as_str()).collect();
-                            let parsed = lpm_common::PackageName::parse(&name).map_err(|error| {
-                                LpmError::Registry(format!(
-                                    "failed to fetch registry metadata for {name}: {error}"
-                                ))
-                            })?;
+                            let parsed = lpm_common::PackageName::parse(&name).map_err(
+                                |error| match error {
+                                    LpmError::InvalidPackageName(reason) => {
+                                        LpmError::InvalidPackageName(format!(
+                                            "locked package {name}: {reason}"
+                                        ))
+                                    }
+                                    other => other,
+                                },
+                            )?;
                             client
                                 .get_package_manifest_metadata(&parsed, &required_versions)
                                 .await
-                                .map_err(|error| {
-                                    LpmError::Registry(format!(
-                                        "failed to fetch registry metadata for {name}: {error}"
-                                    ))
+                                .map_err(|error| PackumentFailure::Fetch {
+                                    name: name.clone(),
+                                    error,
                                 })?
                         } else {
                             let destination = format!("{}/{name}", url.trim_end_matches('/'));
@@ -501,10 +538,9 @@ async fn fetch_registry_and_provenance(
                                     route_table.auth_for_url(&destination),
                                 )
                                 .await
-                                .map_err(|error| {
-                                    LpmError::Registry(format!(
-                                        "failed to fetch registry metadata for {name}: {error}"
-                                    ))
+                                .map_err(|error| PackumentFailure::Fetch {
+                                    name: name.clone(),
+                                    error,
                                 })?
                         };
 
@@ -556,7 +592,7 @@ async fn fetch_registry_and_provenance(
         .await;
         drop(prov_tx);
 
-        type PackumentBatchResult = Result<Vec<(String, ManifestMetadata)>, LpmError>;
+        type PackumentBatchResult = Result<Vec<(String, ManifestMetadata)>, PackumentFailure>;
         let mut ordered: Vec<Option<PackumentBatchResult>> =
             (0..task_count).map(|_| None).collect();
         for (order, outcome) in results {
@@ -564,7 +600,7 @@ async fn fetch_registry_and_provenance(
         }
         let mut manifest_by_key = BTreeMap::new();
         for slot in ordered.into_iter().flatten() {
-            for (key, manifest) in slot? {
+            for (key, manifest) in slot.map_err(PackumentFailure::into_error)? {
                 manifest_by_key.insert(key, manifest);
             }
         }
@@ -1593,7 +1629,7 @@ fn write_sbom_json(
         }
         SbomFormat::Spdx => serde_json::to_writer_pretty(&mut writer, &SpdxDocument(document)),
     };
-    result.map_err(|error| LpmError::Registry(format!("failed to serialize SBOM: {error}")))?;
+    result.map_err(|error| crate::output::json_output_error(error, "failed to serialize SBOM"))?;
     std::io::Write::write_all(&mut writer, b"\n").map_err(LpmError::Io)?;
     std::io::Write::flush(&mut writer).map_err(LpmError::Io)
 }

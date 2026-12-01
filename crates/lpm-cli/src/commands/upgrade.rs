@@ -356,7 +356,7 @@ pub async fn run(
         .clone_with_config()
         .without_metadata_memory_cache();
     let mut candidates = Vec::with_capacity(upgradeable_deps.len());
-    let mut fetch_failures: Vec<(usize, usize, String)> = Vec::new();
+    let mut fetch_failures: Vec<UpgradeStatusFailure> = Vec::new();
     {
         let planning_client_ref = &planning_client;
         let release_age_policy_ref = &release_age_policy;
@@ -424,8 +424,8 @@ pub async fn run(
                         return Err(error);
                     }
                     let Some(&first_dependency_index) = job.dependency_indices.first() else {
-                        return Err(LpmError::Registry(format!(
-                            "internal upgrade planner error: metadata job for {} has no dependencies",
+                        return Err(LpmError::Internal(format!(
+                            "upgrade planner error: metadata job for {} has no dependencies",
                             job.lookup_name
                         )));
                     };
@@ -439,11 +439,13 @@ pub async fn run(
                         job.lookup_name,
                         detail
                     );
-                    fetch_failures.push((
+                    fetch_failures.push(UpgradeStatusFailure {
                         first_dependency_index,
                         affected_count,
-                        format!("{package_names}: {detail}"),
-                    ));
+                        message: format!("{package_names}: {detail}"),
+                        package_names,
+                        error: error.with_registry_subject(job.lookup_name),
+                    });
                     continue;
                 }
             };
@@ -463,15 +465,17 @@ pub async fn run(
                     &overrides,
                 ) {
                     Ok(planned) => candidates.extend(planned),
-                    Err(error) => fetch_failures.push((
-                        dependency_index,
-                        1,
-                        format!(
+                    Err(error) => fetch_failures.push(UpgradeStatusFailure {
+                        first_dependency_index: dependency_index,
+                        affected_count: 1,
+                        message: format!(
                             "{}: {}",
                             dependency.name,
                             truncate_metadata_failure_detail(&error.to_string())
                         ),
-                    )),
+                        package_names: dependency.name.clone(),
+                        error: error.with_registry_subject(dependency.name.as_str()),
+                    }),
                 }
             }
         }
@@ -484,16 +488,8 @@ pub async fn run(
     drop(release_age_policy);
 
     if !fetch_failures.is_empty() {
-        fetch_failures.sort_by_key(|(dependency_index, _, _)| *dependency_index);
-        let affected_count = fetch_failures
-            .iter()
-            .map(|(_, affected_count, _)| affected_count)
-            .sum::<usize>();
-        let messages = join_bounded_metadata_failures(&fetch_failures);
-        return Err(LpmError::Registry(format!(
-            "could not determine upgrade status for {} package(s): {}",
-            affected_count, messages
-        )));
+        fetch_failures.sort_by_key(|failure| failure.first_dependency_index);
+        return Err(upgrade_status_error(fetch_failures));
     }
     let fetch_errors = 0;
 
@@ -858,7 +854,7 @@ fn seed_selected_metadata_for_install(
         let metadata = candidate.selected_metadata.take();
         if seeded.insert((candidate.route, candidate.lookup_name.clone())) {
             let Some(metadata) = metadata else {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Internal(format!(
                     "failed to retain validated upgrade metadata for '{}'",
                     candidate.lookup_name
                 )));
@@ -868,7 +864,7 @@ fn seed_selected_metadata_for_install(
                 &candidate.route.upstream_route(),
                 metadata,
             ) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Internal(format!(
                     "failed to retain validated upgrade metadata for '{}'",
                     candidate.lookup_name
                 )));
@@ -938,9 +934,54 @@ fn truncate_metadata_failure_detail(detail: &str) -> String {
     truncated
 }
 
-fn join_bounded_metadata_failures(failures: &[(usize, usize, String)]) -> String {
+/// A dependency, or the aliases sharing one lookup, whose upgrade status
+/// couldn't be determined.
+struct UpgradeStatusFailure {
+    first_dependency_index: usize,
+    affected_count: usize,
+    package_names: String,
+    message: String,
+    error: LpmError,
+}
+
+/// The error for lookups that left upgrade status unknown: the failure's
+/// own, under its code and with the package it was for, when every failure
+/// shares that code, such as one `rate_limited` answer with its wait, and
+/// one `registry` error listing each failure otherwise. `failures` is
+/// non-empty and sorted.
+fn upgrade_status_error(failures: Vec<UpgradeStatusFailure>) -> LpmError {
+    let affected_count = failures
+        .iter()
+        .map(|failure| failure.affected_count)
+        .sum::<usize>();
+    let messages = join_bounded_metadata_failures(&failures);
+    let shared_code = failures
+        .windows(2)
+        .all(|pair| pair[0].error.error_code() == pair[1].error.error_code());
+    let mut failures = failures.into_iter();
+    let (Some(first), true) = (failures.next(), shared_code) else {
+        return LpmError::Registry(format!(
+            "could not determine upgrade status for {affected_count} package(s): {messages}"
+        ));
+    };
+    let note = if failures.len() == 0 {
+        format!(
+            "could not determine upgrade status for {}",
+            first.package_names
+        )
+    } else {
+        format!("could not determine upgrade status for {affected_count} package(s): {messages}")
+    };
+    let (error, unreported) = first.error.with_note(note);
+    if let Some(note) = unreported {
+        crate::output::warn(&note);
+    }
+    error
+}
+
+fn join_bounded_metadata_failures(failures: &[UpgradeStatusFailure]) -> String {
     let mut joined = String::with_capacity(MAX_METADATA_FAILURES_MESSAGE_BYTES);
-    for (position, (_, _, message)) in failures.iter().enumerate() {
+    for (position, UpgradeStatusFailure { message, .. }) in failures.iter().enumerate() {
         let separator_len = usize::from(position != 0) * 2;
         if joined
             .len()

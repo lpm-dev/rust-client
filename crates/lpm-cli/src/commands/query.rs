@@ -143,35 +143,53 @@ pub(crate) fn selector_uses_pseudo_class(
     }
 }
 
+/// A `lpm query` selector as typed, with its parsed form.
+#[derive(Debug, Clone)]
+pub(crate) struct QuerySelector {
+    raw: String,
+    parsed: Selector,
+}
+
+impl QuerySelector {
+    fn into_parts(self) -> (String, Selector) {
+        (self.raw, self.parsed)
+    }
+}
+
+/// clap `value_parser` for the `lpm query` selector: a selector `lpm query`
+/// can evaluate.
+pub(crate) fn parse_query_selector(raw: &str) -> Result<QuerySelector, String> {
+    let parsed = parse_selector(raw).map_err(|e| format!("Invalid selector: {e}"))?;
+    if selector_uses_pseudo_class(&parsed, |class| class == PseudoClass::Malware) {
+        return Err(
+            "`:malware` needs a security verdict, which `lpm query` doesn't fetch; skills policies (`package.json > lpm > skills`) get verdicts once `skills.security-provider` is socket".into(),
+        );
+    }
+    Ok(QuerySelector {
+        raw: raw.to_owned(),
+        parsed,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-pub async fn run(
+pub(crate) async fn run(
     client: &RegistryClient,
     project_dir: &Path,
-    selector_str: Option<&str>,
+    selector: Option<QuerySelector>,
     count_mode: bool,
     json_output: bool,
     verbose: bool,
     assert_none: bool,
     format: QueryFormat,
 ) -> Result<(), LpmError> {
+    debug_assert_ne!(
+        count_mode,
+        selector.is_some(),
+        "clap requires a selector unless --count, and rejects both"
+    );
     let store_version = lpm_store::StoreVersion::from_env();
-    let selector = if count_mode {
-        None
-    } else {
-        let selector_str = selector_str.ok_or_else(|| {
-            LpmError::Registry(
-                "No selector provided. Usage: lpm query \":eval\" or lpm query --count".into(),
-            )
-        })?;
-        let selector = parse_selector(selector_str)
-            .map_err(|e| LpmError::Registry(format!("Invalid selector: {e}")))?;
-        if selector_uses_pseudo_class(&selector, |class| class == PseudoClass::Malware) {
-            return Err(LpmError::Registry(
-                "`:malware` needs a security verdict, which `lpm query` doesn't fetch; skills policies (`package.json > lpm > skills`) get verdicts once `skills.security-provider` is socket".into(),
-            ));
-        }
-        Some(selector)
-    };
+    let (selector_raw, selector) = selector.map(QuerySelector::into_parts).unzip();
+    let selector_str = selector_raw.as_deref();
     let requirements = QueryDataRequirements::for_request(
         selector.as_ref(),
         count_mode,
@@ -195,7 +213,7 @@ pub async fn run(
         pre_discovery.manager == crate::commands::audit::discovery::ManagerKind::Lpm;
 
     if format == QueryFormat::Mermaid && !is_lpm_project {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Query(
             "Mermaid output is only supported for LPM-managed projects.".into(),
         ));
     }
@@ -346,10 +364,10 @@ pub async fn run(
         return Ok(());
     }
 
-    let selector_str = selector_str.expect("selector mode validates the selector before discovery");
+    let selector_str = selector_str.expect("clap requires a selector unless --count");
     let selector = selector
         .as_ref()
-        .expect("selector mode parses the selector before discovery");
+        .expect("clap requires a selector unless --count");
 
     // ── Build PackageContexts ───────────────────────────────────────────
 
@@ -532,7 +550,7 @@ pub async fn run(
         }
         // For npm projects, Mermaid output is not yet supported
         // (would need to build edges from DiscoveredPackage deps)
-        return Err(LpmError::Registry(
+        return Err(LpmError::Query(
             "Mermaid output is only supported for LPM-managed projects.".into(),
         ));
     }
@@ -651,7 +669,7 @@ fn query_assertion_result(
     if json_output {
         return Err(LpmError::ExitCode(1));
     }
-    Err(LpmError::Registry(format!(
+    Err(LpmError::Query(format!(
         "assertion failed: {count} package{} matched selector '{selector}'",
         if count == 1 { "" } else { "s" }
     )))

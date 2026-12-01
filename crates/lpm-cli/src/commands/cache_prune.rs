@@ -280,10 +280,7 @@ pub(crate) fn apply_for_doctor(root: &LpmRoot) -> Result<PruneSummary, LpmError>
 fn execute_prune(root: &LpmRoot, flags: &PruneFlags<'_>) -> Result<PruneSummary, LpmError> {
     let v2_store = V2Store::from_lpm_root_for_version(root, lpm_store::StoreVersion::V2);
     let v3_store = V2Store::from_lpm_root_for_version(root, lpm_store::StoreVersion::V3);
-    let max_age = match flags.max_age {
-        Some(s) => Some(parse_duration(s)?),
-        None => None,
-    };
+    let max_age = flags.max_age;
 
     if flags.apply {
         with_exclusive_lock(root.store_lock(), || {
@@ -1666,35 +1663,25 @@ fn add_canonical_if_link_descendant(
     }
 }
 
-fn parse_duration(s: &str) -> Result<Age, LpmError> {
-    let (num_str, unit) = if let Some(stripped) = s.strip_suffix('d') {
-        (stripped, 'd')
+/// clap `value_parser` for `lpm cache prune --max-age`: a whole number of
+/// days (`7d`) or hours (`24h`).
+pub(crate) fn parse_max_age(s: &str) -> Result<Age, String> {
+    let (num_str, unit_secs) = if let Some(stripped) = s.strip_suffix('d') {
+        (stripped, 86_400)
     } else if let Some(stripped) = s.strip_suffix('h') {
-        (stripped, 'h')
+        (stripped, 3_600)
     } else {
-        return Err(LpmError::Registry(format!(
-            "cache prune: invalid --max-age {s} (use '7d' or '24h')"
-        )));
+        return Err(format!("invalid --max-age {s} (use '7d' or '24h')"));
     };
     let num: i64 = num_str
         .parse()
-        .map_err(|_| LpmError::Registry(format!("cache prune: invalid number in --max-age {s}")))?;
+        .map_err(|_| format!("invalid number in --max-age {s}"))?;
     if num <= 0 {
-        return Err(LpmError::Registry(format!(
-            "cache prune: --max-age must be positive, got {s}"
-        )));
+        return Err(format!("--max-age must be positive, got {s}"));
     }
-    match unit {
-        'd' => num.checked_mul(86_400),
-        'h' => num.checked_mul(3_600),
-        _ => unreachable!(),
-    }
-    .map(Age::seconds)
-    .ok_or_else(|| {
-        LpmError::Registry(format!(
-            "cache prune: --max-age {s} is too large to represent"
-        ))
-    })
+    num.checked_mul(unit_secs)
+        .map(Age::seconds)
+        .ok_or_else(|| format!("--max-age {s} is too large to represent"))
 }
 
 fn sum_orphan_dir_sizes(groups: &[&[PathBuf]], serialized_volume: bool) -> u64 {
@@ -2465,10 +2452,10 @@ mod tests {
     fn prune_max_age_rejects_values_too_large_to_represent() {
         for value in ["9223372036854775807d", "9223372036854775807h"] {
             let error =
-                parse_duration(value).expect_err("an overflowing duration must return an error");
+                parse_max_age(value).expect_err("an overflowing duration must return an error");
 
             assert!(
-                error.to_string().contains("too large"),
+                error.contains("too large"),
                 "overflow should produce a useful validation error: {error}",
             );
         }

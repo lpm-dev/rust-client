@@ -18,12 +18,9 @@ use super::policy::FailPolicy;
 pub async fn run_secrets(
     project_dir: &Path,
     json_output: bool,
-    fail_on: Option<&str>,
+    fail_on: Option<FailPolicy>,
 ) -> Result<(), LpmError> {
-    let fail_policy = match fail_on {
-        Some(value) => FailPolicy::parse(value)?,
-        None => FailPolicy::All,
-    };
+    let fail_policy = fail_on.unwrap_or(FailPolicy::All);
     if !json_output {
         install_ui::phase("Scanning installed packages for secrets");
     }

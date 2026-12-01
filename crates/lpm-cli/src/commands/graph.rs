@@ -225,7 +225,9 @@ pub async fn run(
                 overrides_state.as_ref(),
                 patch_state.as_ref(),
             )
-            .map_err(|e| json_output_error("failed to serialize graph why JSON", e))?;
+            .map_err(|e| {
+                crate::output::json_output_error(e, "failed to serialize graph why JSON")
+            })?;
         } else {
             graph_render::write_why(
                 &mut output,
@@ -284,8 +286,9 @@ pub async fn run(
         GraphFormat::Json => {
             let stdout = std::io::stdout();
             let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
-            graph_render::write_json(&mut output, &graph)
-                .map_err(|e| json_output_error("failed to serialize graph JSON", e))?;
+            graph_render::write_json(&mut output, &graph).map_err(|e| {
+                crate::output::json_output_error(e, "failed to serialize graph JSON")
+            })?;
             output
                 .flush()
                 .map_err(|e| io_output_error("failed to write graph JSON", &e))?;
@@ -301,8 +304,9 @@ pub async fn run(
                 &output_directory,
                 OsStr::new("graph.html"),
                 |file| {
-                    graph_render::write_html(file, &graph)
-                        .map_err(|error| json_output_error("failed to render graph HTML", error))
+                    graph_render::write_html(file, &graph).map_err(|error| {
+                        crate::output::json_output_error(error, "failed to render graph HTML")
+                    })
                 },
             )?;
             let html_size = output_directory
@@ -339,15 +343,6 @@ fn io_output_error(action: &str, error: &std::io::Error) -> LpmError {
         error.kind(),
         format!("{action}: {error}"),
     ))
-}
-
-/// A failure serializing the graph, which is an I/O error when the writer
-/// under the serializer failed.
-fn json_output_error(action: &str, error: serde_json::Error) -> LpmError {
-    match error.io_error_kind() {
-        Some(kind) => LpmError::Io(std::io::Error::new(kind, format!("{action}: {error}"))),
-        None => LpmError::Json(error),
-    }
 }
 
 fn open_graph_output_directory(project_dir: &Path) -> Result<cap_std::fs::Dir, LpmError> {

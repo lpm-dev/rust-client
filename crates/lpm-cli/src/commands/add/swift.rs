@@ -1,4 +1,4 @@
-use super::run_locked;
+use super::{AddRequest, run_locked};
 use crate::commands::install::FirewallBypassReport;
 use crate::output;
 use lpm_common::{LpmError, sanitize_terminal_inline};
@@ -36,7 +36,7 @@ impl SwiftTraversal {
         if existing == version {
             return Ok(false);
         }
-        Err(LpmError::Registry(format!(
+        Err(LpmError::SourcePackage(format!(
             "Swift source dependency '{}' resolved to incompatible versions '{}' and '{}'",
             sanitize_terminal_inline(package),
             sanitize_terminal_inline(existing),
@@ -49,7 +49,7 @@ impl SwiftTraversal {
             return Ok(false);
         };
         let requirement = lpm_semver::VersionReq::parse(range).map_err(|_| {
-            LpmError::Registry(format!(
+            LpmError::InvalidVersionRange(format!(
                 "invalid Swift source dependency range '{}' for '{}'",
                 sanitize_terminal_inline(range),
                 sanitize_terminal_inline(package)
@@ -65,7 +65,7 @@ impl SwiftTraversal {
         if requirement.matches(&resolved) {
             return Ok(true);
         }
-        Err(LpmError::Registry(format!(
+        Err(LpmError::SourcePackage(format!(
             "Swift source dependency '{}' requires '{}', but the source graph already selected '{}'",
             sanitize_terminal_inline(package),
             sanitize_terminal_inline(range),
@@ -134,11 +134,13 @@ pub(super) async fn handle_swift_lpm_deps(
                 sanitize_terminal_inline(dep_range)
             ));
         }
-        let dependency_spec = format!("{dep_name}@{dep_range}");
         let installed = Box::pin(run_locked(
             client,
             project_dir,
-            &dependency_spec,
+            AddRequest::SwiftDependency {
+                name: dep_name,
+                range: dep_range,
+            },
             None,
             yes,
             json_output,

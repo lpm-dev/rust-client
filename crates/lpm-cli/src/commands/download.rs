@@ -152,7 +152,7 @@ pub async fn run(
         result.map(|files| (target_dir, files))
     })
     .await
-    .map_err(|error| LpmError::Registry(format!("download extraction worker failed: {error}")))??;
+    .map_err(|error| LpmError::Internal(format!("download extraction worker failed: {error}")))??;
 
     let elapsed = start.elapsed();
 

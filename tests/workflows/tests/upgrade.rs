@@ -2565,6 +2565,51 @@ async fn upgrade_metadata_failure_is_not_reported_as_up_to_date() {
     assert_eq!(envelope["success"], serde_json::json!(false));
 }
 
+#[tokio::test]
+async fn upgrade_reports_one_failed_lookup_under_its_own_code() {
+    for (package, answer, error_code) in [
+        (
+            "@lpm.dev/owner.unknown-upgrade",
+            ResponseTemplate::new(404).set_body_json(serde_json::json!({"error": "Not found"})),
+            "not_found",
+        ),
+        (
+            "@lpm.dev/owner.limited-upgrade",
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "3600")
+                .set_body_json(serde_json::json!({"error": "Too many requests"})),
+            "rate_limited",
+        ),
+    ] {
+        let project = TempProject::empty("");
+        seed_pinned_dep(&project, package, "^1.0.0", "1.0.0");
+        let mock = MockRegistry::start().await;
+        Mock::given(method("GET"))
+            .and(wiremock_path(format!("/api/registry/{package}")))
+            .respond_with(answer)
+            .mount(mock.server())
+            .await;
+
+        let out = lpm_with_registry(&project, &mock.url())
+            .args(["upgrade", "-y", "--json"])
+            .output()
+            .expect("spawn upgrade with one failed lookup");
+
+        assert!(!out.status.success(), "[{error_code}]");
+        let envelope = parse_stdout_json(&out.stdout, &out.stderr);
+        assert_eq!(envelope["error_code"], error_code, "{envelope}");
+        assert!(
+            envelope["error"]
+                .as_str()
+                .is_some_and(|message| message.contains(package)),
+            "the error must name the package: {envelope}"
+        );
+        if error_code == "rate_limited" {
+            assert_eq!(envelope["retry_after_secs"], 3600, "{envelope}");
+        }
+    }
+}
+
 #[test]
 fn upgrade_rejects_invalid_lpm_dependency_names() {
     let invalid_name = "@lpm.dev/invalid name";

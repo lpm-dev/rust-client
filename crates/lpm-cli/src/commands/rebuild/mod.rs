@@ -645,7 +645,7 @@ async fn run_under_store_lock(
                 &requested_packages,
             )?;
         if authorized_policy != ScriptPolicy::Allow {
-            return Err(LpmError::Registry(
+            return Err(LpmError::SecurityFloor(
                 "the security floor blocks explicit execution of untrusted scripts".to_string(),
             ));
         }
@@ -1054,7 +1054,7 @@ async fn run_under_store_lock(
     // symmetric.
     let sanitized_env = if scrub_env {
         sandbox_env::build_env_with_approved_names(&requested_capabilities.pass_env)
-            .map_err(LpmError::Registry)?
+            .map_err(LpmError::PackageJson)?
     } else {
         // L29: when sandbox is disabled, also emit via tracing::warn
         // so the security signal survives `--json` mode. Surfaces a
@@ -1094,11 +1094,10 @@ async fn run_under_store_lock(
         std::env::vars_os().collect::<sandbox_env::ChildEnvironment>()
     };
 
-    let lpm_root = lpm_common::paths::LpmRoot::from_env()
-        .map_err(|e| LpmError::Registry(format!("failed to locate LPM root: {e}")))?;
+    let lpm_root = lpm_common::paths::LpmRoot::from_env()?;
     let store_root = lpm_root.store_root();
     let home_dir = dirs::home_dir().ok_or_else(|| {
-        LpmError::Registry(
+        LpmError::Sandbox(
             "cannot determine $HOME — sandbox needs it for the writable-cache allow list"
                 .to_string(),
         )
@@ -1318,7 +1317,11 @@ async fn run_under_store_lock(
         .num_threads(MAX_CONCURRENT_LIFECYCLE_BUILDS)
         .thread_name(|index| format!("lpm-rebuild-{index}"))
         .build()
-        .map_err(|error| LpmError::Registry(format!("failed to start rebuild workers: {error}")))?;
+        .map_err(|error| {
+            LpmError::Io(std::io::Error::other(format!(
+                "failed to start rebuild workers: {error}"
+            )))
+        })?;
 
     let mut previous_layer_dirs: Vec<PathBuf> = Vec::new();
     for layer in &to_build_layers {
@@ -1798,7 +1801,7 @@ async fn run_under_store_lock(
     if !failures.is_empty() && json_output && emit_summary {
         Err(LpmError::ExitCode(1))
     } else if !failures.is_empty() {
-        Err(LpmError::Registry(format!(
+        Err(LpmError::Script(format!(
             "{} package(s) failed to build",
             failures.len()
         )))

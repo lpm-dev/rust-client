@@ -1787,6 +1787,11 @@ impl RegistryClient {
         // attempt so the rotated token is used on retry.
         let url_ref = url.as_str();
         let scoped_ref = scoped.as_str();
+        let parse_context = format!(
+            "get_package_metadata {scoped} @ {}",
+            super::config::safe_url_for_diagnostic(&self.base_url)
+        );
+        let parse_context = parse_context.as_str();
         let initial_timings = timings;
         let result = self
             .execute_with_package_access_recovery(|| {
@@ -1861,12 +1866,10 @@ impl RegistryClient {
                     let etag = Self::response_etag(&response);
                     let cache_directive = Self::metadata_cache_directive(response.headers());
 
-                    let (metadata, body_timings) =
-                        parse_capped_metadata_with_timing::<PackageMetadata>(
-                            response,
-                            &format!("get_package_metadata {url_ref}"),
-                        )
-                        .await?;
+                    let (metadata, body_timings) = parse_capped_metadata_with_timing::<
+                        PackageMetadata,
+                    >(response, parse_context)
+                    .await?;
                     let metadata = Self::validate_package_metadata_identity(
                         scoped_ref,
                         metadata,
@@ -4264,7 +4267,10 @@ impl RegistryClient {
             match super::release_time_stream::parse_streaming_release_time_metadata_with_timing(
                 response,
                 MAX_METADATA_BYTES,
-                &format!("get_npm_release_times_from_full {name} @ {base_url}"),
+                &format!(
+                    "get_npm_release_times_from_full {name} @ {}",
+                    super::config::safe_url_for_diagnostic(base_url)
+                ),
             )
             .await
             {
@@ -4821,7 +4827,10 @@ impl RegistryClient {
         let cache_directive = Self::metadata_cache_directive(response.headers());
         let metadata = match parse_capped_metadata::<PackageMetadata>(
             response,
-            &format!("get_npm_metadata_from_full {name} @ {base_url}"),
+            &format!(
+                "get_npm_metadata_from_full {name} @ {}",
+                super::config::safe_url_for_diagnostic(base_url)
+            ),
         )
         .await
         {

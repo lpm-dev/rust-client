@@ -79,7 +79,7 @@ pub(super) fn collect_source_pkg_deps(
         let (name, intent) = crate::save_spec::parse_save_intent(raw)
             .map_err(|error| error.into_error(LpmError::SourcePackage))?;
         if matches!(intent, crate::save_spec::UserSaveIntent::Workspace(_)) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::SourcePackage(format!(
                 "source-package dependencies must use registry specifications, not workspace: selectors: {}",
                 lpm_common::sanitize_terminal_inline(raw)
             )));
@@ -196,8 +196,8 @@ pub(super) fn preflight_no_manifest_with_deps(
 /// Author-controlled specs (`Exact` / `Range` / `Wildcard` / `Workspace`)
 /// short-circuit through [`crate::save_spec::decide_saved_dependency_spec`]
 /// without touching `resolved_latest`. Bare names and dist-tags require
-/// a resolved `Version` — missing entries fail fast with a remediation
-/// hint pointing at explicit-version pinning or `lpm login`.
+/// a resolved `Version`, which the caller fetched first; a missing one is
+/// an internal error, raised before anything is written.
 fn build_save_decisions(
     entries: &[(String, crate::save_spec::UserSaveIntent)],
     resolved_latest: &HashMap<String, lpm_semver::Version>,
@@ -215,12 +215,9 @@ fn build_save_decisions(
             crate::save_spec::UserSaveIntent::Bare
             | crate::save_spec::UserSaveIntent::DistTag(_) => {
                 resolved_latest.get(name).ok_or_else(|| {
-                    LpmError::Registry(format!(
-                        "could not resolve a version for source-package dependency '{name}'. \
-                         The package may not exist in the configured registry, or your auth \
-                         may not grant access. Pin an explicit version in the source package's \
-                         lpm.config.json#dependencies (e.g., \"{name}@^1.0\"), or run `lpm login` \
-                         if it's an @lpm.dev/* dep."
+                    LpmError::Internal(format!(
+                        "no resolved version for source-package dependency '{name}'; every bare \
+                         or dist-tag dependency is resolved before its saved specification is chosen"
                     ))
                 })?
             }
@@ -247,12 +244,15 @@ async fn fetch_npm_source_dependency_metadata(
         .get_npm_metadata_routed(name, route.clone())
         .await
         .map_err(|error| {
-            LpmError::Registry(format!(
-                "could not resolve '{name}' against the registry: {error}. The package \
-                 may not exist there or your authentication may not grant access. Pin an \
-                 explicit version (for example, \"{name}@^1.0\") in \
-                 lpm.config.json#dependencies."
-            ))
+            unresolved_source_dependency(
+                error,
+                name,
+                format_args!(
+                    "could not resolve '{name}' against the registry. The package may not exist \
+                     there or your authentication may not grant access. Pin an explicit version \
+                     (for example, \"{name}@^1.0\") in lpm.config.json#dependencies."
+                ),
+            )
         })?;
     crate::release_age_selection::hydrate_release_times_if_needed(
         client,
@@ -264,24 +264,17 @@ async fn fetch_npm_source_dependency_metadata(
     Ok(metadata)
 }
 
+/// The version a bare name (`tag` "latest") or a dist-tag selects under the
+/// project's release-age policy.
 fn resolve_source_dependency_version(
     metadata: &lpm_registry::PackageMetadata,
-    intent: &crate::save_spec::UserSaveIntent,
+    tag: &str,
     policy: &lpm_resolver::ResolverPolicy,
 ) -> Result<String, LpmError> {
-    match intent {
-        crate::save_spec::UserSaveIntent::Bare => {
-            crate::release_age_selection::latest_allowed_version_or_policy_error(metadata, policy)
-        }
-        crate::save_spec::UserSaveIntent::DistTag(tag) if tag == "latest" => {
-            crate::release_age_selection::latest_allowed_version_or_policy_error(metadata, policy)
-        }
-        crate::save_spec::UserSaveIntent::DistTag(tag) => {
-            crate::release_age_selection::resolve_version_spec_with_policy(metadata, tag, policy)
-        }
-        _ => Err(LpmError::Registry(
-            "source dependency version resolution requires a bare name or dist-tag".to_string(),
-        )),
+    if tag == "latest" {
+        crate::release_age_selection::latest_allowed_version_or_policy_error(metadata, policy)
+    } else {
+        crate::release_age_selection::resolve_version_spec_with_policy(metadata, tag, policy)
     }
 }
 
@@ -470,37 +463,44 @@ pub(super) async fn handle_dependencies(
                         crate::save_spec::UserSaveIntent::Bare => "latest",
                         _ => return None,
                     };
-                    Some((name.as_str(), intent, tag))
+                    Some((name.as_str(), tag))
                 }))
-                .map(|(name, intent, tag)| async move {
+                .map(|(name, tag)| async move {
                     let package_metadata = if name.starts_with("@lpm.dev/") {
-                        let package = PackageName::parse(name).map_err(|error| {
-                            LpmError::Registry(format!(
-                                "invalid @lpm.dev/* dependency name '{name}': {error}"
-                            ))
+                        let package = PackageName::parse(name).map_err(|error| match error {
+                            LpmError::InvalidPackageName(reason) => {
+                                LpmError::InvalidPackageName(format!(
+                                    "invalid @lpm.dev/* dependency name '{name}': {reason}"
+                                ))
+                            }
+                            other => other,
                         })?;
                         client.get_package_metadata(&package).await.map_err(|error| {
-                            LpmError::Registry(format!(
-                                "could not resolve '{name}' against lpm.dev: {error}. Pin an explicit version \
-                                 (for example, \"{name}@^1.0\") in lpm.config.json#dependencies, or run \
-                                 `lpm login` to authenticate."
-                            ))
+                            unresolved_source_dependency(
+                                error,
+                                name,
+                                format_args!(
+                                    "could not resolve '{name}' against lpm.dev. Pin an explicit version \
+                                     (for example, \"{name}@^1.0\") in lpm.config.json#dependencies, or run \
+                                     `lpm login` to authenticate."
+                                ),
+                            )
                         })?
                     } else {
                         let route = route_table.route_for_package(name);
                         fetch_npm_source_dependency_metadata(client, name, &route, resolver_policy)
                             .await?
                     };
-                    let resolved_version = resolve_source_dependency_version(
-                        &package_metadata,
-                        intent,
-                        resolver_policy,
-                    )
-                    .map_err(|error| {
-                        LpmError::Registry(format!(
-                            "resolving '{name}@{tag}' against registry: {error}"
-                        ))
-                    })?;
+                    let resolved_version =
+                        resolve_source_dependency_version(&package_metadata, tag, resolver_policy)
+                            .map_err(|error| {
+                                let (error, unreported) =
+                                    error.with_note(format_args!("resolving '{name}@{tag}'"));
+                                if let Some(note) = unreported {
+                                    output::warn(&note);
+                                }
+                                error
+                            })?;
                     let version = lpm_semver::Version::parse(&resolved_version).map_err(|error| {
                         LpmError::Registry(format!(
                             "registry returned non-semver version '{resolved_version}' for '{name}': {error}"
@@ -774,6 +774,21 @@ pub(super) fn pm_lockfile_paths(pm: PackageManager, project_dir: &Path) -> Vec<P
         }
     }
     paths
+}
+
+/// The registry's error for a source-package dependency it couldn't resolve,
+/// under its own code, with `advice` joined to it or warned when the error
+/// can't carry text.
+fn unresolved_source_dependency(
+    error: LpmError,
+    name: &str,
+    advice: std::fmt::Arguments<'_>,
+) -> LpmError {
+    let (error, unreported) = error.with_registry_subject(name).with_note(advice);
+    if let Some(note) = unreported {
+        output::warn(&note);
+    }
+    error
 }
 
 /// The error `lpm add` reports when its nested install fails: the install's
@@ -1214,12 +1229,7 @@ mod tests {
             let policy =
                 lpm_resolver::ResolverPolicy::new(86_400, lpm_resolver::TrustPolicyMode::Off);
 
-            let resolved = resolve_source_dependency_version(
-                &metadata,
-                &UserSaveIntent::DistTag("latest".to_string()),
-                &policy,
-            )
-            .unwrap();
+            let resolved = resolve_source_dependency_version(&metadata, "latest", &policy).unwrap();
 
             assert_eq!(resolved, "1.0.0");
         }
@@ -1335,11 +1345,11 @@ mod tests {
 
         #[test]
         fn build_save_decisions_fails_fast_when_bare_unresolved() {
-            // If the registry doesn't return a version for a bare entry
-            // — package missing, auth blocked, network down — we MUST
-            // fail before the caller mutates package.json. Otherwise
-            // the consumer ends up with a stranded entry the trailing
-            // install can't recover.
+            // Every bare entry is resolved, or the command failed with the
+            // registry's own error, before save decisions are built. A
+            // missing one must still fail before the caller mutates
+            // package.json, or the consumer ends up with a stranded entry
+            // the trailing install can't recover.
             let entries = vec![("nonexistent".to_string(), UserSaveIntent::Bare)];
             let resolved = HashMap::new();
 
@@ -1347,14 +1357,11 @@ mod tests {
                 build_save_decisions(&entries, &resolved, crate::save_spec::SaveConfig::default())
                     .expect_err("missing resolved version must error");
 
+            assert_eq!(err.error_code(), "internal");
             let msg = format!("{err}");
             assert!(
                 msg.contains("nonexistent"),
                 "error must name the unresolvable package: {msg}"
-            );
-            assert!(
-                msg.contains("Pin an explicit version") || msg.contains("@^1.0"),
-                "error must hint at the explicit-version workaround: {msg}"
             );
         }
 
@@ -1660,12 +1667,8 @@ mod tests {
             )
             .await
             .expect("should fetch and hydrate release times");
-            let selected = resolve_source_dependency_version(
-                &metadata,
-                &crate::save_spec::UserSaveIntent::Bare,
-                &policy,
-            )
-            .expect("should select cooldown-allowed 1.0.0 instead of failing closed");
+            let selected = resolve_source_dependency_version(&metadata, "latest", &policy)
+                .expect("should select cooldown-allowed 1.0.0 instead of failing closed");
             assert_eq!(selected, "1.0.0");
         }
     }

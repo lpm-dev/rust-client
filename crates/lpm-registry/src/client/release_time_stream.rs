@@ -1128,8 +1128,12 @@ impl ReleaseTimeStreamParser {
             quoted.push(b'"');
             quoted.extend_from_slice(&self.key_buf);
             quoted.push(b'"');
-            let s: String =
-                serde_json::from_slice(&quoted).map_err(|e| format!("invalid key string: {e}"))?;
+            let s: String = serde_json::from_slice(&quoted).map_err(|e| {
+                format!(
+                    "invalid key string: {}",
+                    super::body::json_error_without_values(&e)
+                )
+            })?;
             Ok(std::borrow::Cow::Owned(s))
         } else {
             let s = std::str::from_utf8(&self.key_buf)
@@ -1183,31 +1187,56 @@ impl ReleaseTimeStreamParser {
     fn commit_capture(&mut self, target: CaptureTarget) -> Result<(), String> {
         match target {
             CaptureTarget::TopName => {
-                self.name = serde_json::from_slice::<Option<String>>(&self.capture_buf)
-                    .map_err(|e| format!("invalid 'name' field: {e}"))?;
+                self.name =
+                    serde_json::from_slice::<Option<String>>(&self.capture_buf).map_err(|e| {
+                        format!(
+                            "invalid 'name' field: {}",
+                            super::body::json_error_without_values(&e)
+                        )
+                    })?;
             }
             CaptureTarget::TopTime => {
                 let parsed =
                     serde_json::from_slice::<Option<HashMap<String, String>>>(&self.capture_buf)
-                        .map_err(|e| format!("invalid 'time' field: {e}"))?;
+                        .map_err(|e| {
+                            format!(
+                                "invalid 'time' field: {}",
+                                super::body::json_error_without_values(&e)
+                            )
+                        })?;
                 self.time = parsed.unwrap_or_default();
             }
             CaptureTarget::VersionOs => {
                 self.cur_platform.os =
                     serde_json::from_slice::<PlatformFieldValue>(&self.capture_buf)
-                        .map_err(|e| format!("invalid 'os' field: {e}"))?
+                        .map_err(|e| {
+                            format!(
+                                "invalid 'os' field: {}",
+                                super::body::json_error_without_values(&e)
+                            )
+                        })?
                         .0;
             }
             CaptureTarget::VersionCpu => {
                 self.cur_platform.cpu =
                     serde_json::from_slice::<PlatformFieldValue>(&self.capture_buf)
-                        .map_err(|e| format!("invalid 'cpu' field: {e}"))?
+                        .map_err(|e| {
+                            format!(
+                                "invalid 'cpu' field: {}",
+                                super::body::json_error_without_values(&e)
+                            )
+                        })?
                         .0;
             }
             CaptureTarget::VersionLibc => {
                 self.cur_platform.libc =
                     serde_json::from_slice::<PlatformFieldValue>(&self.capture_buf)
-                        .map_err(|e| format!("invalid 'libc' field: {e}"))?
+                        .map_err(|e| {
+                            format!(
+                                "invalid 'libc' field: {}",
+                                super::body::json_error_without_values(&e)
+                            )
+                        })?
                         .0;
             }
         }
@@ -1226,8 +1255,12 @@ impl ReleaseTimeStreamParser {
                 .map_err(|e| format!("invalid UTF-8 version key: {e}"))?
                 .to_owned()
         } else {
-            serde_json::from_slice::<String>(&self.version_key_buf)
-                .map_err(|e| format!("invalid version key string: {e}"))?
+            serde_json::from_slice::<String>(&self.version_key_buf).map_err(|e| {
+                format!(
+                    "invalid version key string: {}",
+                    super::body::json_error_without_values(&e)
+                )
+            })?
         };
         if let Some(versions) = self.versions.as_mut() {
             versions.insert(version, std::mem::take(&mut self.cur_platform));

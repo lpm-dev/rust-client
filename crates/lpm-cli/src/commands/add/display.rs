@@ -20,7 +20,7 @@ pub(super) fn print_dry_run(
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
         serde_json::to_writer_pretty(&mut stdout, &root).map_err(|error| {
-            LpmError::Registry(format!("failed to serialize add dry-run output: {error}"))
+            crate::output::json_output_error(error, "failed to serialize add dry-run output")
         })?;
         stdout.write_all(b"\n")?;
     } else {

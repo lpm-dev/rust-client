@@ -60,6 +60,7 @@ struct LookupFailure {
     name: String,
     section: &'static str,
     reason: Arc<str>,
+    error_code: &'static str,
 }
 
 type LookupOutcome = Result<OutdatedResult, LookupFailure>;
@@ -284,12 +285,14 @@ pub async fn run(
                 Err(error) => {
                     let reason: Arc<str> =
                         truncate_lookup_failure_detail(&error.to_string()).into();
+                    let error_code = error.error_code();
                     for dependency_index in job.dependency_indices {
                         let dependency = &dependencies[dependency_index];
                         outcomes[dependency_index] = Some(Err(LookupFailure {
                             name: dependency.name.clone(),
                             section: dependency.section,
                             reason: Arc::clone(&reason),
+                            error_code,
                         }));
                     }
                     continue;
@@ -310,6 +313,7 @@ pub async fn run(
                         name: dependency.name.clone(),
                         section: dependency.section,
                         reason: truncate_lookup_failure_detail(&error.to_string()).into(),
+                        error_code: error.error_code(),
                     }),
                 );
             }
@@ -320,8 +324,8 @@ pub async fn run(
     let mut lookup_failures = Vec::new();
     for (dependency_index, outcome) in outcomes.into_iter().enumerate() {
         let outcome = outcome.ok_or_else(|| {
-            LpmError::Registry(format!(
-                "internal outdated planner error: no lookup outcome for {}",
+            LpmError::Internal(format!(
+                "outdated planner error: no lookup outcome for {}",
                 dependencies[dependency_index].name
             ))
         })?;
@@ -620,7 +624,48 @@ fn style_latest_version(latest: &str, wanted: &str) -> install_ui::TerminalFragm
 
 #[cfg(test)]
 mod tests {
-    use super::up_to_date_message;
+    use super::{LookupFailure, json, up_to_date_message};
+    use std::collections::BTreeSet;
+
+    fn failure(name: &str, error_code: &'static str) -> LookupFailure {
+        LookupFailure {
+            name: name.to_string(),
+            section: "dependencies",
+            reason: format!("{name} failed").into(),
+            error_code,
+        }
+    }
+
+    fn json_with(failures: &[LookupFailure]) -> serde_json::Value {
+        let mut bytes = Vec::new();
+        json::write(
+            &mut bytes,
+            &[],
+            failures,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn json_failures_report_the_code_they_share_instead_of_registry() {
+        let json = json_with(&[failure("a", "not_found"), failure("b", "not_found")]);
+
+        assert_eq!(json["error_code"], "not_found");
+        assert_eq!(json["unresolved"][0]["error_code"], "not_found");
+        assert_eq!(json["unresolved"][1]["error_code"], "not_found");
+    }
+
+    #[test]
+    fn json_failures_of_different_kinds_report_registry_and_each_their_own_code() {
+        let json = json_with(&[failure("a", "network"), failure("b", "resolution_failed")]);
+
+        assert_eq!(json["error_code"], "registry");
+        assert_eq!(json["unresolved"][0]["error_code"], "network");
+        assert_eq!(json["unresolved"][1]["error_code"], "resolution_failed");
+    }
 
     #[test]
     fn the_up_to_date_message_counts_the_entries_checked() {
