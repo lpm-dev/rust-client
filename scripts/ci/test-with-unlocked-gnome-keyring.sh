@@ -14,32 +14,46 @@ fail() {
 }
 
 # Every fake appends one line to $LPM_TEST_LOG.
-# - dbus-run-session records the runtime dir, its mode, the bus config's
-#   listen address and any service dirs or includes in it.
+# - dbus-daemon records its runtime dir (its config's dir), the dir's mode,
+#   the config's listen address and any service dirs or includes in it, then
+#   prints its address to fd 3 and runs until stopped. $LPM_TEST_BUS_EXIT makes
+#   it exit before it prints, $LPM_TEST_BUS_SILENT keeps it from printing.
 # - gnome-keyring-daemon records its arguments and environment, writes its pid
 #   once it has started (never, when $LPM_TEST_DAEMON_EXIT makes it exit at
-#   once), runs until stopped, and exits 4 on SIGUSR1. It takes a moment to
-#   stop, so a helper that doesn't wait for it misses its "stopped" line.
+#   once), runs until stopped, and exits 4 on SIGUSR1.
+# - Both take a moment to stop, so a helper that doesn't wait for them misses
+#   their "stopped" lines.
 # - dbus-send counts every registration poll, and separately those after the
 #   daemon started; it reports the Secret Service registered from that
 #   second count's $LPM_TEST_REGISTERED_FROM on, and the default collection's
 #   Locked property as $LPM_TEST_LOCKED.
-cat > "$fixture/bin/dbus-run-session" <<'EOF'
+cat > "$fixture/bin/dbus-daemon" <<'EOF'
 #!/bin/bash
 set -euo pipefail
-mode=$(stat -c %a "$XDG_RUNTIME_DIR" 2>/dev/null || stat -f %Lp "$XDG_RUNTIME_DIR")
-case "$1" in
-  --config-file=*) config=${1#--config-file=}; shift ;;
-  *) echo "fake dbus-run-session: expected --config-file=" >&2; exit 64 ;;
-esac
+trap '/bin/sleep 0.2; echo "dbus-daemon stopped" >> "$LPM_TEST_LOG"; exit 0' TERM
+config=''
+for arg; do
+  case $arg in
+    --nofork | --print-address=3) ;;
+    --config-file=*) config=${arg#--config-file=} ;;
+    *) echo "fake dbus-daemon: unexpected argument $arg" >&2; exit 64 ;;
+  esac
+done
+[ "$*" = "--nofork --config-file=$config --print-address=3" ] ||
+  { echo "fake dbus-daemon: unexpected arguments $*" >&2; exit 64; }
+runtime_dir=$(dirname "$config")
+mode=$(stat -c %a "$runtime_dir" 2>/dev/null || stat -f %Lp "$runtime_dir")
 servicedirs=$(grep -c -i servicedir "$config" || true)
 includes=$(grep -c -i '<include' "$config" || true)
-listen=$(sed -n 's|.*<listen>\(.*\)</listen>.*|\1|p' "$config")
-echo "dbus-run-session runtime_dir=$XDG_RUNTIME_DIR mode=$mode servicedirs=$servicedirs includes=$includes" >> "$LPM_TEST_LOG"
-echo "$listen" > "$LPM_TEST_LISTEN"
-[ "$1" = -- ] || { echo "fake dbus-run-session: expected --" >&2; exit 64; }
-shift
-DBUS_SESSION_BUS_ADDRESS=unix:path=/fake/bus exec "$@"
+sed -n 's|.*<listen>\(.*\)</listen>.*|\1|p' "$config" > "$LPM_TEST_LISTEN"
+echo "dbus-daemon runtime_dir=$runtime_dir mode=$mode servicedirs=$servicedirs includes=$includes" >> "$LPM_TEST_LOG"
+echo "fake bus diagnostics" >&2
+[ -z "${LPM_TEST_BUS_EXIT:-}" ] || exit "$LPM_TEST_BUS_EXIT"
+[ -n "${LPM_TEST_BUS_SILENT:-}" ] || echo "unix:path=/fake/bus,guid=0123" >&3
+while :; do
+  /bin/sleep 1 &
+  wait $! || true
+done
 EOF
 
 cat > "$fixture/bin/gnome-keyring-daemon" <<'EOF'
@@ -60,7 +74,7 @@ EOF
 cat > "$fixture/bin/dbus-send" <<'EOF'
 #!/bin/bash
 set -euo pipefail
-[ "$DBUS_SESSION_BUS_ADDRESS" = unix:path=/fake/bus ] || exit 1
+[ "$DBUS_SESSION_BUS_ADDRESS" = unix:path=/fake/bus,guid=0123 ] || exit 1
 case " $* " in
   *" string:Locked "*)
     echo "   variant       boolean ${LPM_TEST_LOCKED:-false}"
@@ -91,15 +105,17 @@ export LPM_TEST_POLLS="$fixture/polls"
 export LPM_TEST_STARTED_POLLS="$fixture/started-polls"
 export LPM_TEST_DAEMON_PID="$fixture/daemon.pid"
 export LPM_TEST_LISTEN="$fixture/listen"
+export LPM_TEST_COMMAND_PID="$fixture/command.pid"
 
 reset() {
-  rm -f "$LPM_TEST_LOG" "$LPM_TEST_POLLS" "$LPM_TEST_STARTED_POLLS" "$LPM_TEST_DAEMON_PID" "$LPM_TEST_LISTEN"
+  rm -f "$LPM_TEST_LOG" "$LPM_TEST_POLLS" "$LPM_TEST_STARTED_POLLS" "$LPM_TEST_DAEMON_PID" \
+    "$LPM_TEST_LISTEN" "$LPM_TEST_COMMAND_PID"
   : > "$LPM_TEST_LOG"
-  unset LPM_TEST_DAEMON_EXIT LPM_TEST_LOCKED
+  unset LPM_TEST_DAEMON_EXIT LPM_TEST_LOCKED LPM_TEST_BUS_EXIT LPM_TEST_BUS_SILENT
 }
 
 runtime_dir_from_log() {
-  sed -n 's/^dbus-run-session runtime_dir=\([^ ]*\) .*/\1/p' "$LPM_TEST_LOG"
+  sed -n 's/^dbus-daemon runtime_dir=\([^ ]*\) .*/\1/p' "$LPM_TEST_LOG"
 }
 
 # Whether a process still runs: an exited one nobody has reaped yet, as in a
@@ -110,21 +126,33 @@ process_running() {
   [[ -n $state && $state != Z* ]]
 }
 
-# Waits up to 2 s for the fake daemon's "stopped" line.
-daemon_stopped() {
+# The lines of the log that say a process stopped, in order.
+stopped_lines() {
+  grep -E '^(command|gnome-keyring-daemon|dbus-daemon) stopped$' "$LPM_TEST_LOG" || true
+}
+
+# Starts the helper in the background, in its own process group as a
+# terminal's foreground job would be, and waits up to 10 s for the command to
+# log "command started".
+start_helper() {
+  set -m
+  LPM_TEST_REGISTERED_FROM=1 "$helper" "$@" >"$fixture/output" 2>&1 &
+  helper_pid=$!
+  set +m
   local _
-  for _ in $(seq 1 40); do
-    grep -qx 'gnome-keyring-daemon stopped' "$LPM_TEST_LOG" && return 0
+  for _ in $(seq 1 200); do
+    grep -q 'command started' "$LPM_TEST_LOG" && return 0
     /bin/sleep 0.05
   done
-  return 1
+  fail "the command never started: $(cat "$fixture/output")"
 }
 
 # The command runs once the Secret Service is registered and its default
 # collection unlocked, in the private runtime dir and on a bus that can't start
 # a daemon on demand, and its exit status is the helper's. The daemon runs in
 # the foreground with its own data dir and no login session, and the helper
-# waits for it to stop. A failed command shows the daemon's state and log.
+# waits for it to stop, then for the bus. A failed command shows the daemon's
+# state and log.
 reset
 status=0
 # shellcheck disable=SC2016
@@ -137,10 +165,11 @@ case "$runtime_dir" in
   /run/user/*|'') fail "the keyring did not get a private runtime dir: '$runtime_dir'" ;;
 esac
 [ ! -e "$runtime_dir" ] || fail "the private runtime dir was left behind: $runtime_dir"
-expected="dbus-run-session runtime_dir=$runtime_dir mode=700 servicedirs=0 includes=0
+expected="dbus-daemon runtime_dir=$runtime_dir mode=700 servicedirs=0 includes=0
 gnome-keyring-daemon --foreground --unlock --components=secrets runtime_dir=$runtime_dir session=unset data_home=$runtime_dir/data password=lpm-ci
-command runtime_dir=$runtime_dir bus=unix:path=/fake/bus
-gnome-keyring-daemon stopped"
+command runtime_dir=$runtime_dir bus=unix:path=/fake/bus,guid=0123
+gnome-keyring-daemon stopped
+dbus-daemon stopped"
 [ "$(cat "$LPM_TEST_LOG")" = "$expected" ] ||
   fail "unexpected call sequence:
 $(cat "$LPM_TEST_LOG")"
@@ -154,7 +183,45 @@ output=$(LPM_TEST_REGISTERED_FROM=3 "$helper" true 2>&1) || fail "a passing comm
 [ -z "$output" ] || fail "a passing command printed: $output"
 [ "$(cat "$LPM_TEST_STARTED_POLLS")" -eq 3 ] ||
   fail "expected 3 registration polls once the daemon started, got $(cat "$LPM_TEST_STARTED_POLLS")"
-grep -qx 'gnome-keyring-daemon stopped' "$LPM_TEST_LOG" || fail "the daemon wasn't stopped after a passing command"
+[ "$(stopped_lines)" = $'gnome-keyring-daemon stopped\ndbus-daemon stopped' ] ||
+  fail "the daemon and then the bus weren't stopped after a passing command: $(cat "$LPM_TEST_LOG")"
+
+# The command reads the helper's stdin.
+reset
+# shellcheck disable=SC2016
+printf 'hello\n' | LPM_TEST_REGISTERED_FROM=1 "$helper" bash -c \
+  'read -r line; echo "command read $line" >> "$LPM_TEST_LOG"' >/dev/null 2>&1 ||
+  fail "a command reading stdin failed"
+grep -qx 'command read hello' "$LPM_TEST_LOG" || fail "the command didn't get the helper's stdin: $(cat "$LPM_TEST_LOG")"
+
+# When the bus exits before it prints its address, the helper says so with its
+# status and log, and starts nothing else.
+reset
+status=0
+# shellcheck disable=SC2016
+output=$(LPM_TEST_REGISTERED_FROM=1 LPM_TEST_BUS_EXIT=6 "$helper" \
+  bash -c 'echo "command ran" >> "$LPM_TEST_LOG"' 2>&1) || status=$?
+[ "$status" -eq 1 ] || fail "a bus that exited early made the helper exit $status, not 1"
+grep -q 'error: dbus-daemon exited with status 6 before it printed its address' <<<"$output" ||
+  fail "missing bus early-exit error, got: $output"
+grep -q 'fake bus diagnostics' <<<"$output" || fail "the bus's log was not shown, got: $output"
+! grep -q -e 'command ran' -e '^gnome-keyring-daemon' "$LPM_TEST_LOG" ||
+  fail "the helper went on without a bus: $(cat "$LPM_TEST_LOG")"
+runtime_dir=$(runtime_dir_from_log)
+[ -n "$runtime_dir" ] && [ ! -e "$runtime_dir" ] || fail "the runtime dir was left behind after a bus failure: '$runtime_dir'"
+
+# When the bus never prints its address, the helper stops it after the wait.
+reset
+status=0
+# shellcheck disable=SC2016
+output=$(LPM_TEST_REGISTERED_FROM=1 LPM_TEST_BUS_SILENT=1 LPM_CI_KEYRING_WAIT_SECONDS=1 "$helper" \
+  bash -c 'echo "command ran" >> "$LPM_TEST_LOG"' 2>&1) || status=$?
+[ "$status" -eq 1 ] || fail "a silent bus made the helper exit $status, not 1"
+grep -q 'error: dbus-daemon did not print its address within 1s' <<<"$output" ||
+  fail "missing bus timeout error, got: $output"
+grep -q 'fake bus diagnostics' <<<"$output" || fail "the bus's log was not shown after its timeout, got: $output"
+[ "$(stopped_lines)" = 'dbus-daemon stopped' ] || fail "the silent bus wasn't stopped: $(cat "$LPM_TEST_LOG")"
+! grep -q 'command ran' "$LPM_TEST_LOG" || fail "the command ran without a bus"
 
 # A runtime dir whose path needs escaping still makes a valid bus address.
 reset
@@ -180,7 +247,8 @@ grep -q 'did not register org.freedesktop.secrets on the session bus within 2s' 
   fail "missing registration error, got: $output"
 grep -q 'fake daemon diagnostics' <<<"$output" || fail "the timeout didn't show the daemon's log, got: $output"
 ! grep -q 'command ran' "$LPM_TEST_LOG" || fail "the command ran without a Secret Service"
-grep -qx 'gnome-keyring-daemon stopped' "$LPM_TEST_LOG" || fail "the daemon wasn't stopped after the timeout"
+[ "$(stopped_lines)" = $'gnome-keyring-daemon stopped\ndbus-daemon stopped' ] ||
+  fail "the daemon and the bus weren't stopped after the timeout: $(cat "$LPM_TEST_LOG")"
 [ "$(cat "$LPM_TEST_POLLS")" -eq 20 ] || fail "expected 20 polls in 2s, got $(cat "$LPM_TEST_POLLS")"
 runtime_dir=$(runtime_dir_from_log)
 [ -n "$runtime_dir" ] && [ ! -e "$runtime_dir" ] || fail "the private runtime dir was left behind after a failure: '$runtime_dir'"
@@ -194,7 +262,8 @@ output=$(LPM_TEST_REGISTERED_FROM=1 LPM_TEST_LOCKED=true "$helper" \
 [ "$status" -eq 1 ] || fail "a locked collection exited $status, not 1"
 grep -q 'its default collection is locked or missing' <<<"$output" || fail "missing locked-collection error, got: $output"
 ! grep -q 'command ran' "$LPM_TEST_LOG" || fail "the command ran against a locked collection"
-grep -qx 'gnome-keyring-daemon stopped' "$LPM_TEST_LOG" || fail "the daemon wasn't stopped after a locked collection"
+[ "$(stopped_lines)" = $'gnome-keyring-daemon stopped\ndbus-daemon stopped' ] ||
+  fail "the daemon and the bus weren't stopped after a locked collection: $(cat "$LPM_TEST_LOG")"
 
 # When the daemon exits before it registers, the helper says so with its exit
 # status and log, and never runs the command.
@@ -230,33 +299,59 @@ output=$(LPM_TEST_REGISTERED_FROM=1 "$helper" \
 grep -q 'warning: gnome-keyring-daemon exited with status 4 while the command ran' <<<"$output" ||
   fail "missing warning for a daemon exit under a passing command, got: $output"
 
-# A cancelled helper stops the whole session, command and daemon included,
-# and removes its runtime dir.
+# A helper sent TERM stops the command, then the daemon, then the bus, and
+# removes its runtime dir, well before the command would have finished.
 reset
+SECONDS=0
 # shellcheck disable=SC2016
-LPM_TEST_REGISTERED_FROM=1 "$helper" bash -c \
-  'echo $$ > "$LPM_TEST_LOG.command"; echo "command started" >> "$LPM_TEST_LOG"; exec /bin/sleep 30' \
-  >/dev/null 2>&1 &
-helper_pid=$!
-for _ in $(seq 1 200); do
-  grep -q 'command started' "$LPM_TEST_LOG" && break
-  /bin/sleep 0.05
-done
-grep -q 'command started' "$LPM_TEST_LOG" || fail "the command never started"
+start_helper bash -c 'trap '\''kill $sleeper; echo "command stopped" >> "$LPM_TEST_LOG"; exit 143'\'' TERM
+  echo "command started" >> "$LPM_TEST_LOG"; /bin/sleep 30 & sleeper=$!; wait $sleeper
+  echo "command finished" >> "$LPM_TEST_LOG"'
 kill -TERM "$helper_pid"
 status=0
 wait "$helper_pid" || status=$?
 [ "$status" -eq 143 ] || fail "a cancelled helper exited $status, not 143"
+[ "$SECONDS" -lt 10 ] || fail "a cancelled helper took ${SECONDS}s to stop"
+[ "$(stopped_lines)" = $'command stopped\ngnome-keyring-daemon stopped\ndbus-daemon stopped' ] ||
+  fail "a cancelled helper didn't stop the command, the daemon and the bus in order: $(cat "$LPM_TEST_LOG")"
+! grep -q 'command finished' "$LPM_TEST_LOG" || fail "a cancelled helper let the command finish"
 runtime_dir=$(runtime_dir_from_log)
 [ ! -e "$runtime_dir" ] || fail "a cancelled helper left its runtime dir: $runtime_dir"
-daemon_stopped || fail "a cancelled helper left the daemon running"
-command_pid=$(cat "$LPM_TEST_LOG.command")
-for _ in $(seq 1 40); do
-  process_running "$command_pid" || break
-  /bin/sleep 0.05
-done
-! process_running "$command_pid" || fail "a cancelled helper left the command running"
-rm -f "$LPM_TEST_LOG.command"
+
+# A command that ignores TERM is killed 5 s later, before the daemon stops.
+reset
+SECONDS=0
+# shellcheck disable=SC2016
+start_helper bash -c 'echo $$ > "$LPM_TEST_COMMAND_PID"; trap "" TERM
+  echo "command started" >> "$LPM_TEST_LOG"; exec /bin/sleep 30'
+kill -TERM "$helper_pid"
+status=0
+wait "$helper_pid" || status=$?
+[ "$status" -eq 143 ] || fail "a helper whose command ignores TERM exited $status, not 143"
+[ "$SECONDS" -ge 4 ] && [ "$SECONDS" -lt 10 ] ||
+  fail "a command that ignores TERM was stopped after ${SECONDS}s, not about 5"
+! process_running "$(cat "$LPM_TEST_COMMAND_PID")" || fail "a command that ignores TERM outlived the helper"
+[ "$(stopped_lines)" = $'gnome-keyring-daemon stopped\ndbus-daemon stopped' ] ||
+  fail "the daemons weren't stopped after a command that ignores TERM: $(cat "$LPM_TEST_LOG")"
+
+# Ctrl-C reaches the command itself, as it would without the helper, and the
+# helper then stops the daemon and the bus. bash before 5, like macOS's
+# /bin/bash 3.2, can't undo the INT a background command starts ignoring.
+if [ "$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}"')" -ge 5 ]; then
+  reset
+  # shellcheck disable=SC2016
+  start_helper bash -c 'trap '\''kill $sleeper; echo "command got INT" >> "$LPM_TEST_LOG"; exit 130'\'' INT
+    echo "command started" >> "$LPM_TEST_LOG"; /bin/sleep 30 & sleeper=$!; wait $sleeper'
+  kill -INT -- "-$helper_pid"
+  status=0
+  wait "$helper_pid" || status=$?
+  [ "$status" -eq 130 ] || fail "a helper interrupted with Ctrl-C exited $status, not 130"
+  grep -qx 'command got INT' "$LPM_TEST_LOG" || fail "Ctrl-C didn't reach the command: $(cat "$LPM_TEST_LOG")"
+  [ "$(stopped_lines)" = $'gnome-keyring-daemon stopped\ndbus-daemon stopped' ] ||
+    fail "Ctrl-C didn't stop the daemon and then the bus: $(cat "$LPM_TEST_LOG")"
+  runtime_dir=$(runtime_dir_from_log)
+  [ ! -e "$runtime_dir" ] || fail "Ctrl-C left the runtime dir: $runtime_dir"
+fi
 
 # With no command, it prints usage and starts nothing.
 reset
