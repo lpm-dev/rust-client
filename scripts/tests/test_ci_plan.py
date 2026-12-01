@@ -100,12 +100,16 @@ class StackTopTests(unittest.TestCase):
         self.assertIsNone(self.top(self.STACK, 99))
 
     def test_a_member_follows_the_highest_member_the_queue_is_building(self):
-        for state in ('QUEUED', 'UNMERGEABLE', 'LOCKED', None):
+        for state in ('QUEUED', 'UNMERGEABLE', None):
             entries = self.STACK[:2] + [entry(3, 12, 'top', 'middle', state=state)]
             with self.subTest(state=state):
                 self.assertEqual(self.top(entries, 10)['pullRequest']['number'], 11,
                                  'a top the queue is not building yet would not report in time')
                 self.assertIsNone(self.top(entries, 11), 'the highest member being built builds for itself')
+
+    def test_a_member_keeps_following_a_build_the_queue_has_locked_to_merge(self):
+        entries = self.STACK[:2] + [entry(3, 12, 'top', 'middle', state='LOCKED')]
+        self.assertEqual(self.top(entries, 10)['pullRequest']['number'], 12)
 
     def test_an_unrelated_entry_between_members_does_not_break_the_stack(self):
         entries = [entry(1, 10, 'bottom', 'main'), entry(2, 20, 'other', 'main'), entry(3, 11, 'top', 'bottom')]
@@ -226,7 +230,10 @@ class EvidenceTests(unittest.TestCase):
     def test_a_push_changing_the_lockfile_or_toolchain_refreshes_caches(self):
         self.assertTrue(ci_plan.changes_cache_inputs({'files': [{'filename': 'Cargo.lock'}]}))
         self.assertTrue(ci_plan.changes_cache_inputs({'files': [{'filename': 'rust-toolchain.toml'}]}))
+        self.assertTrue(ci_plan.changes_cache_inputs({'files': [{'filename': 'vendor/winx/Cargo.lock'}]}),
+                        'every lockfile feeds the cache key')
         self.assertFalse(ci_plan.changes_cache_inputs({'files': [{'filename': 'crates/lpm-cli/Cargo.lock.md'}]}))
+        self.assertFalse(ci_plan.changes_cache_inputs({'files': [{'filename': 'docs/rust-toolchain.toml'}]}))
         self.assertTrue(ci_plan.changes_cache_inputs({}), 'a comparison without files may hide a lockfile change')
         self.assertTrue(ci_plan.changes_cache_inputs({'files': [{'filename': f'f{i}'} for i in range(300)]}))
 
@@ -432,6 +439,18 @@ class PlanTests(unittest.TestCase):
         for before in ('0' * 40, ''):
             with self.subTest(before=before):
                 self.assertEqual(self.plan('push', self.push_api(self.BUILT), PUSH_BEFORE=before)['mode'], 'full')
+
+    def test_a_push_runs_everything_when_the_queue_cannot_be_asked(self):
+        def api(method, path, body=None):
+            raise SystemExit('GET runs failed: 503')
+        self.assertEqual(self.plan('push', api, PUSH_BEFORE='c' * 40)['mode'], 'full')
+
+    def test_a_queue_entry_builds_for_itself_when_the_queue_cannot_be_read(self):
+        def api(method, path, body=None):
+            raise SystemExit('POST graphql failed: 502')
+        outputs = self.plan('merge_group', api, MERGE_GROUP_HEAD_REF=f'gh-readonly-queue/main/pr-10-{SHA}',
+                            MERGE_GROUP_BASE_REF='refs/heads/main', MERGE_FREEZE='')
+        self.assertEqual(outputs['mode'], 'queue')
 
     def test_a_push_the_queue_never_tested_runs_everything(self):
         self.assertEqual(self.plan('push', lambda *a, **k: {'workflow_runs': []}, PUSH_BEFORE='c' * 40)['mode'], 'full')

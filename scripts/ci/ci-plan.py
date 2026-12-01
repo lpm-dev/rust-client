@@ -33,9 +33,11 @@ GATE = 'CI gate'
 # The follow job's name. A queue run in which it ran only waited for another
 # build, so it is no evidence that its own commit was tested.
 FOLLOW_JOB = "Wait for the stack's top in the merge queue"
-# Pushes that change these get every tier, so main's caches for the new
-# lockfile or compiler are saved at once instead of by the next daily run.
-CACHE_INPUTS = frozenset({'Cargo.lock', 'rust-toolchain.toml'})
+# Pushes that change any lockfile or the toolchain pin, which the cache keys
+# hash, get every tier, so main's caches for them are saved at once instead
+# of by the next daily run.
+def is_cache_input(filename):
+    return filename == 'rust-toolchain.toml' or filename == 'Cargo.lock' or filename.endswith('/Cargo.lock')
 
 TIER = frozenset({
     'release-check', 'lint', 'musl', 'experimental-http3', 'workspace-tests',
@@ -55,10 +57,10 @@ EXPECTED = {
     'frozen': frozenset(),
 }
 
-# Entries the queue is building. A member follows only a top in one of these:
-# a top still waiting for a build slot would not report before the member's
-# own wait ran out.
-BUILDING = frozenset({'AWAITING_CHECKS', 'MERGEABLE'})
+# Entries the queue is building, or has locked to merge once their build
+# passed. A member follows only one of these: a member still waiting for a
+# build slot would not report before the follower's own wait ran out.
+BUILDING = frozenset({'AWAITING_CHECKS', 'MERGEABLE', 'LOCKED'})
 
 QUEUE_REF = re.compile(r'(?:^|/)gh-readonly-queue/[^/]+/pr-(\d+)-[0-9a-f]{40}$')
 
@@ -185,7 +187,7 @@ def changes_cache_inputs(compare):
     files = compare.get('files')
     if files is None or len(files) >= 300:
         return True
-    return any(file.get('filename') in CACHE_INPUTS for file in files)
+    return any(is_cache_input(file.get('filename', '')) for file in files)
 
 
 class Transient(Exception):
@@ -280,17 +282,27 @@ def run_plan(arguments):
     if event in ('merge_group', 'push'):
         repository = os.environ['GITHUB_REPOSITORY']
         api = github(repository, os.environ['GITHUB_TOKEN'], os.environ.get('GITHUB_API_URL', 'https://api.github.com'))
+        # A lookup that fails after its retries costs this run its shortcut,
+        # never its verdict: the entry builds for itself, the push runs
+        # every tier.
         if event == 'merge_group' and not freeze:
             number = queue_pull_number(os.environ['MERGE_GROUP_HEAD_REF'])
             branch = os.environ['MERGE_GROUP_BASE_REF'].removeprefix('refs/heads/')
-            queue_top = stack_top(queue_entries(api, repository, branch), number, branch)
+            try:
+                queue_top = stack_top(queue_entries(api, repository, branch), number, branch)
+            except SystemExit as error:
+                print(f'::warning::Could not read the merge queue, so this entry builds for itself: {error}')
         if event == 'push':
             sha = os.environ['GITHUB_SHA']
-            passed = passed_in_queue(api, sha)
             before = os.environ.get('PUSH_BEFORE', '')
-            if passed:
-                changed = not re.fullmatch(r'[0-9a-f]{40}', before) or set(before) == {'0'} or changes_cache_inputs(
-                    api('GET', f'repos/{{repo}}/compare/{before}...{sha}'))
+            try:
+                passed = passed_in_queue(api, sha)
+                if passed:
+                    changed = not re.fullmatch(r'[0-9a-f]{40}', before) or set(before) == {'0'} or changes_cache_inputs(
+                        api('GET', f'repos/{{repo}}/compare/{before}...{sha}'))
+            except SystemExit as error:
+                print(f'::warning::Could not tell whether the merge queue passed this commit, so every tier runs: {error}')
+                passed = False
     mode = mode_for(event, freeze, queue_top, passed, changed)
     print(f'mode: {mode}')
     if queue_top is not None:
