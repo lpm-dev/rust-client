@@ -75,7 +75,6 @@ pub struct ManifestTransaction {
     invalidate: Vec<PathBuf>,
     rollback_dirs: Vec<PathBuf>,
     rollback_actions: Vec<Box<dyn FnOnce() + Send>>,
-    rollback_cleanup_actions: Vec<Box<dyn FnOnce() + Send>>,
     committed: bool,
 }
 
@@ -377,7 +376,6 @@ impl ManifestTransaction {
             invalidate,
             rollback_dirs: Vec::new(),
             rollback_actions: Vec::new(),
-            rollback_cleanup_actions: Vec::new(),
             committed: false,
         })
     }
@@ -403,7 +401,6 @@ impl ManifestTransaction {
             invalidate: invalidate.iter().map(|p| p.to_path_buf()).collect(),
             rollback_dirs: Vec::new(),
             rollback_actions: Vec::new(),
-            rollback_cleanup_actions: Vec::new(),
             committed: false,
         })
     }
@@ -570,10 +567,6 @@ impl ManifestTransaction {
         self.rollback_actions.push(Box::new(action));
     }
 
-    pub fn on_rollback_cleanup(&mut self, action: impl FnOnce() + Send + 'static) {
-        self.rollback_cleanup_actions.push(Box::new(action));
-    }
-
     /// Mark the transaction as successful. The `Drop` impl will not
     /// restore or invalidate anything after this is called. Consumes
     /// `self` so the guard is unambiguously released.
@@ -680,12 +673,6 @@ impl Drop for ManifestTransaction {
                         path.display()
                     );
                 }
-            }
-        }
-
-        for action in self.rollback_cleanup_actions.drain(..).rev() {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).is_err() {
-                tracing::error!("manifest transaction rollback cleanup action panicked");
             }
         }
     }

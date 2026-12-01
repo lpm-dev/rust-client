@@ -36,6 +36,22 @@ impl Record {
     fn accepts(&self, current: Option<Fingerprint>) -> bool {
         self.original == current || self.written.contains(&current)
     }
+
+    /// The directory holding the recorded file, or `None` when it's gone and
+    /// the file didn't exist before delivery, so there's nothing to restore.
+    fn open_parent(&self, root: &Dir) -> io::Result<Option<Dir>> {
+        match parent(root, &self.path) {
+            Ok(parent) => Ok(Some(parent)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.original.is_none() => {
+                Ok(None)
+            }
+            Err(_) if parent_replaced(root, &self.path) => Err(invalid(format!(
+                "Interrupted source delivery found a symlink or file in place of a directory on the path of {}. Your edits were preserved. Original files remain in the source recovery journal. Put the directory back, then retry.",
+                self.path.display()
+            ))),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -78,6 +94,39 @@ fn parent(root: &Dir, path: &Path) -> io::Result<Dir> {
         directory = directory.open_dir_nofollow(component.as_os_str())?;
     }
     Ok(directory)
+}
+
+/// Whether `path`, or a directory on the way to it, is no longer a plain
+/// directory, as when a symlink or a file took its place. Such a recorded
+/// directory isn't the one recovery created, so it's left alone, and nothing
+/// is removed through the link.
+fn replaced_by_non_directory(root: &Dir, path: &Path) -> bool {
+    let Ok(mut directory) = root.try_clone() else {
+        return false;
+    };
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        let name = component.as_os_str();
+        match directory.symlink_metadata(name) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => return true,
+            Err(_) => return false,
+        }
+        if components.peek().is_some() {
+            match directory.open_dir_nofollow(name) {
+                Ok(next) => directory = next,
+                Err(_) => return false,
+            }
+        }
+    }
+    false
+}
+
+/// Whether a directory on the way to the file at `path` is no longer a plain
+/// directory.
+fn parent_replaced(root: &Dir, path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|parent| replaced_by_non_directory(root, parent))
 }
 
 fn open_regular(directory: &Dir, name: &OsStr) -> io::Result<cap_std::fs::File> {
@@ -385,14 +434,8 @@ impl Sources {
 
     pub(super) fn validate(&self, root: &Dir, state: &Dir) -> io::Result<()> {
         for record in self.records.values() {
-            let parent = match parent(root, &record.path) {
-                Ok(parent) => parent,
-                Err(error)
-                    if error.kind() == io::ErrorKind::NotFound && record.original.is_none() =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
+            let Some(parent) = record.open_parent(root)? else {
+                continue;
             };
             if !record.accepts(current(
                 &parent,
@@ -421,14 +464,8 @@ impl Sources {
 
     pub(super) fn restore(&self, root: &Dir, state: &Dir) -> io::Result<()> {
         for record in self.records.values() {
-            let parent = match parent(root, &record.path) {
-                Ok(parent) => parent,
-                Err(error)
-                    if error.kind() == io::ErrorKind::NotFound && record.original.is_none() =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
+            let Some(parent) = record.open_parent(root)? else {
+                continue;
             };
             let name = record
                 .path
@@ -462,6 +499,11 @@ impl Sources {
         let mut directories: Vec<_> = self.directories.iter().collect();
         directories.sort_unstable_by_key(|path| std::cmp::Reverse(path.components().count()));
         for path in directories {
+            // Before removing: on Windows, removing a junction or directory
+            // symlink removes the link itself.
+            if replaced_by_non_directory(root, path) {
+                continue;
+            }
             match parent(root, path).and_then(|parent| {
                 parent.remove_dir(path.file_name().unwrap_or_default())?;
                 sync_directory(&parent)
@@ -472,6 +514,7 @@ impl Sources {
                         error.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
                     ) => {}
+                Err(_) if replaced_by_non_directory(root, path) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -642,15 +685,70 @@ mod tests {
         replace(&mut sources, &root, &state, "vendor/new.js", b"new");
         root.rename("vendor", &root, "saved-vendor").unwrap();
         std::os::unix::fs::symlink(outside.path(), temp.path().join("vendor")).unwrap();
-        assert!(
-            Sources::load(&state)
-                .unwrap()
-                .validate(&root, &state)
-                .is_err()
-        );
+        let error = Sources::load(&state)
+            .unwrap()
+            .validate(&root, &state)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("vendor/new.js"), "{error}");
+        assert!(error.contains("Your edits were preserved"), "{error}");
         assert_eq!(root.read("saved-vendor/new.js").unwrap(), b"new");
         assert!(!outside.path().join("new.js").exists());
     }
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_directory_a_symlink_took_the_place_of_is_left_alone() {
+        let (temp, root, state) = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("b")).unwrap();
+        let mut sources = Sources::default();
+        sources
+            .record_directories(
+                &state,
+                &[
+                    PathBuf::from("vendor"),
+                    PathBuf::from("a"),
+                    PathBuf::from("a/b"),
+                ],
+            )
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path(), temp.path().join("vendor")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), temp.path().join("a")).unwrap();
+
+        let loaded = Sources::load(&state).unwrap();
+        loaded.validate(&root, &state).unwrap();
+        loaded.restore(&root, &state).unwrap();
+
+        assert!(temp.path().join("vendor").symlink_metadata().is_ok());
+        assert!(temp.path().join("a").symlink_metadata().is_ok());
+        assert!(outside.path().join("b").is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_recorded_directory_a_junction_took_the_place_of_is_left_alone() {
+        let (temp, root, state) = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        let mut sources = Sources::default();
+        sources
+            .record_directories(&state, &[PathBuf::from("vendor")])
+            .unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(temp.path().join("vendor"))
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let loaded = Sources::load(&state).unwrap();
+        loaded.validate(&root, &state).unwrap();
+        loaded.restore(&root, &state).unwrap();
+
+        assert!(temp.path().join("vendor").symlink_metadata().is_ok());
+        assert!(outside.path().is_dir());
+    }
+
     #[test]
     fn oversized_directory_metadata_is_rejected_before_publication() {
         let (_temp, _root, state) = fixture();
