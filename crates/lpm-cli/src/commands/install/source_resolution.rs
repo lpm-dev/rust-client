@@ -2022,17 +2022,26 @@ impl TarballFirewalls<'_> {
         dependencies: &[TarballDependency<'_>],
         json_output: bool,
     ) -> Result<Option<super::socket_firewall::SocketPrecheck>, LpmError> {
-        if let Some(npm) = &self.npm {
-            super::firewall::precheck_npm_tarball_urls(npm, dependencies, json_output).await?;
-        }
-        super::socket_firewall::precheck_tarball_urls(
+        let lifted = match &self.npm {
+            Some(npm) => {
+                super::firewall::precheck_npm_tarball_urls(npm, dependencies, json_output).await?
+            }
+            None => Vec::new(),
+        };
+        let socket = super::socket_firewall::precheck_tarball_urls(
             self.socket,
             dependencies
                 .iter()
                 .map(|dependency| (dependency.name, dependency.url)),
             json_output,
         )
-        .await
+        .await?;
+        // What a rule let through downloads next, so it is recorded as
+        // reaching the download only once Socket.dev let it through too.
+        if let Some(npm) = &self.npm {
+            npm.release(&lifted)?;
+        }
+        Ok(socket)
     }
 }
 

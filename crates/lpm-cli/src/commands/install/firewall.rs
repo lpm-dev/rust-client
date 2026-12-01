@@ -752,7 +752,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
             }
             return Ok(NpmFirewallPreflightResult::empty(mode, lookup_mode));
         }
-        let chunk_size = chunk_size.max(1);
+        let chunk_size = chunk_size.clamp(1, MAX_FIREWALL_BATCH_PACKAGES);
         let mut stats = NpmFirewallPreflightStats::for_mode(mode, lookup_mode);
         stats.note_bypass_rules(&bypass);
         let mut decisions = Vec::new();
@@ -895,18 +895,24 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
             {
                 stopped.cancel();
             }
-            while chunk.verdict_packages.len() < chunk_size {
-                let Some(package) = seeds.next() else {
-                    break;
-                };
-                if let std::collections::hash_map::Entry::Vacant(slot) =
-                    seen_verdicts.entry(stream_verdict_key(&package))
-                {
-                    slot.insert(StreamVerdictState::Pending(Vec::new()));
-                    chunk.verdict_packages.push(package);
+            // A full chunk goes out at once, and every chunk once the
+            // resolver is done; a partial one waits for its first versions.
+            loop {
+                while chunk.verdict_packages.len() < chunk_size {
+                    let Some(package) = seeds.next() else {
+                        break;
+                    };
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        seen_verdicts.entry(stream_verdict_key(&package))
+                    {
+                        slot.insert(StreamVerdictState::Pending(Vec::new()));
+                        chunk.verdict_packages.push(package);
+                    }
                 }
-            }
-            if receiver_closed && !chunk.is_empty() && tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS {
+                let ready = chunk.len() >= chunk_size || (receiver_closed && !chunk.is_empty());
+                if !ready || tasks.len() >= MAX_FIREWALL_INFLIGHT_CHUNKS {
+                    break;
+                }
                 spawn_or_release_firewall_chunk(
                     &mut chunk,
                     &dispatch,
@@ -916,6 +922,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                     &mut held_uncovered_events,
                 )
                 .await;
+                idle_flush_deadline = None;
             }
             if receiver_closed && tasks.is_empty() && chunk.is_empty() && seeds.len() == 0 {
                 break;
@@ -3288,7 +3295,15 @@ pub(super) async fn run_npm_firewall_preflight(
     {
         super::settle_released_firewall_bypasses(released, &result.stats)?;
     }
-    finish_npm_firewall_preflight_into(result, json_output, firewall_bypass_report)
+    finish_npm_firewall_preflight_into(result, json_output, firewall_bypass_report).inspect_err(
+        |error| {
+            // What reached the download before this check, such as a tarball
+            // URL a rule let through, stays reported; a block lists it itself.
+            if let Some(released) = released_bypasses {
+                super::close_released_firewall_bypasses(released, error);
+            }
+        },
+    )
 }
 
 pub(super) struct NpmFirewallPreflightRequest<'a> {
@@ -3322,12 +3337,13 @@ pub(super) fn npm_firewall_packages(
     client: &RegistryClient,
     lookup_mode: NpmFirewallLookupMode,
 ) -> Vec<NpmFirewallBatchPackage> {
-    unique_verdict_packages(
+    let mut requests = Vec::with_capacity(packages.len());
+    requests.extend(
         packages
             .iter()
-            .filter_map(|package| npm_firewall_package(package, route_table, client, lookup_mode))
-            .collect(),
-    )
+            .filter_map(|package| npm_firewall_package(package, route_table, client, lookup_mode)),
+    );
+    unique_verdict_packages(requests)
 }
 
 pub(super) fn npm_firewall_has_packages(
@@ -3422,18 +3438,32 @@ pub(super) struct NpmFirewallPrecheck<'a> {
     pub(super) released_bypasses: &'a super::ReleasedFirewallBypasses,
 }
 
+impl NpmFirewallPrecheck<'_> {
+    /// Records `lifted`, the versions a rule let through this check, as
+    /// reaching the download, once every check before the download passed.
+    pub(super) fn release(&self, lifted: &[BypassedVerdict]) -> Result<(), LpmError> {
+        if lifted.is_empty() || self.released_bypasses.record_released(self.mode, lifted) {
+            Ok(())
+        } else {
+            Err(super::command_exiting_error())
+        }
+    }
+}
+
 /// In enforce mode, asks LPM Firewall about the npm versions that tarball
 /// URLs on the public registry among `dependencies` name, each a dependency
 /// name and its URL, before they download: a block, or a failed request, ends
-/// the install here. The install's own check asks about them again and
-/// reports them; monitor mode, which blocks nothing, leaves them to it.
+/// the install here. Returns what bypass rules let through, for the caller to
+/// record with [`NpmFirewallPrecheck::release`] once nothing else stops the
+/// download. The install's own check asks about them again and reports them;
+/// monitor mode, which blocks nothing, leaves them to it.
 pub(super) async fn precheck_npm_tarball_urls(
     settings: &NpmFirewallPrecheck<'_>,
     dependencies: &[super::source_resolution::TarballDependency<'_>],
     json_output: bool,
-) -> Result<(), LpmError> {
+) -> Result<Vec<BypassedVerdict>, LpmError> {
     if !matches!(settings.mode, NpmFirewallMode::Enforce) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let include_integrity = settings.lookup_mode.include_integrity();
     let mut verdict_packages = Vec::with_capacity(dependencies.len());
@@ -3456,7 +3486,7 @@ pub(super) async fn precheck_npm_tarball_urls(
     }
     let verdict_packages = unique_verdict_packages(verdict_packages);
     if verdict_packages.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let result = request_npm_firewall_preflight_with_bypass_and_live_cache(
         PreflightSettings {
@@ -3473,40 +3503,51 @@ pub(super) async fn precheck_npm_tarball_urls(
     )
     .await?;
     if npm_firewall_preflight_lets_through(&result) {
-        // What a rule let through downloads next, before the install's own
-        // check runs, so it is recorded as reaching the download now.
-        if !settings
-            .released_bypasses
-            .record_released(settings.mode, &result.stats.bypassed)
-        {
-            return Err(super::command_exiting_error());
-        }
-        return Ok(());
+        return Ok(result.stats.bypassed);
     }
-    finish_npm_firewall_preflight(result, json_output).map(drop)
+    finish_npm_firewall_preflight(result, json_output).map(|_| Vec::new())
 }
 
 /// `packages` without repeats: each verdict request once, by the name,
-/// version and integrity it asks about.
-fn unique_verdict_packages(packages: Vec<NpmFirewallBatchPackage>) -> Vec<NpmFirewallBatchPackage> {
-    let first: Vec<bool> = {
-        let mut seen = HashSet::with_capacity(packages.len());
-        packages
-            .iter()
-            .map(|package| {
-                seen.insert((
-                    package.name.as_str(),
-                    package.version.as_str(),
-                    package.integrity.as_deref(),
-                ))
-            })
-            .collect()
-    };
+/// version and integrity it asks about, keeping a publish time any of its
+/// rows gives, since the verdict can depend on it.
+fn unique_verdict_packages(
+    mut packages: Vec<NpmFirewallBatchPackage>,
+) -> Vec<NpmFirewallBatchPackage> {
+    let mut keep = vec![true; packages.len()];
+    let mut publish_times = Vec::new();
+    {
+        let mut first: HashMap<(&str, &str, Option<&str>), usize> =
+            HashMap::with_capacity(packages.len());
+        for (index, package) in packages.iter().enumerate() {
+            let key = (
+                package.name.as_str(),
+                package.version.as_str(),
+                package.integrity.as_deref(),
+            );
+            match first.entry(key) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(index);
+                }
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    keep[index] = false;
+                    if packages[*slot.get()].published_at.is_none()
+                        && package.published_at.is_some()
+                    {
+                        publish_times.push((*slot.get(), index));
+                    }
+                }
+            }
+        }
+    }
+    for (kept, repeat) in publish_times {
+        if packages[kept].published_at.is_none() {
+            packages[kept].published_at = packages[repeat].published_at.take();
+        }
+    }
+    let mut keep = keep.into_iter();
+    packages.retain(|_| keep.next().unwrap_or(false));
     packages
-        .into_iter()
-        .zip(first)
-        .filter_map(|(package, first)| first.then_some(package))
-        .collect()
 }
 
 /// Refuses a tarball URL on the public npm registry among `packages` that

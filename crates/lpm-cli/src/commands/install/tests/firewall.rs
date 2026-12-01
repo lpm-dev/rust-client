@@ -4172,7 +4172,7 @@ async fn versions_resolved_before_streaming_go_out_a_chunk_at_a_time() {
             "summary": { "total": 1, "allow": 1, "warn": 0, "block": 0, "unknown": 0, "matched": 0 },
             "decisions": []
         })))
-        .expect(3)
+        .expect(4)
         .mount(&server)
         .await;
     let client = Arc::new(lpm_registry::RegistryClient::new().with_base_url(server.uri()));
@@ -4196,14 +4196,47 @@ async fn versions_resolved_before_streaming_go_out_a_chunk_at_a_time() {
             ..chunked_config(NpmFirewallMode::Enforce)
         },
     );
+    selected_tx.send(selected_event("left-pad")).await.unwrap();
     drop(selected_tx);
-    let result = join.drain().await.expect("the preflight completes");
+    let collect = async {
+        let mut released = Vec::new();
+        while let Some(event) = fetch_rx.recv().await {
+            released.push(event.name);
+        }
+        released
+    };
+    let (result, released) = tokio::join!(join.drain(), collect);
+    let result = result.expect("the preflight completes");
 
-    assert_eq!(result.stats.checked_count, 3);
-    assert_eq!(result.stats.chunk_count, 3);
-    assert!(fetch_rx.recv().await.is_none());
+    assert_eq!(result.stats.checked_count, 4);
+    assert_eq!(result.stats.chunk_count, 4);
+    assert_eq!(released, ["left-pad"]);
     for request in server.received_requests().await.unwrap() {
         let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body["packages"].as_array().unwrap().len(), 1);
     }
+}
+
+#[test]
+fn a_version_asked_about_twice_keeps_the_publish_time_one_of_its_rows_gives() {
+    let mut tarball = package_with_source(
+        "alias",
+        "tarball+https://registry.npmjs.org/evil/-/evil-1.0.0.tgz",
+    );
+    tarball.registry_published_at = None;
+    let registry = package_with_source("evil", "registry+https://registry.npmjs.org");
+
+    let requested = npm_firewall_packages(
+        &[tarball, registry],
+        &RouteTable::from_mode_only(lpm_registry::RouteMode::Direct),
+        &firewall_client(),
+        NpmFirewallLookupMode::PackageOnly,
+    );
+
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0].name, "evil");
+    assert_eq!(
+        requested[0].published_at.as_deref(),
+        Some("2025-01-01T00:00:00.000Z")
+    );
 }

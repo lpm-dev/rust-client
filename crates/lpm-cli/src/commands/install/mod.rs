@@ -1353,6 +1353,17 @@ fn settle_released_firewall_bypasses(
     }
 }
 
+/// Closes `released` for an install ending with `error`: into the record of
+/// what blocked checks let through, which a block's own list leaves out, or
+/// else into what the process let through.
+fn close_released_firewall_bypasses(released: &ReleasedFirewallBypasses, error: &LpmError) {
+    released.close_into(if matches!(error, LpmError::NpmFirewallBlocked(_)) {
+        &BLOCKED_FIREWALL_DOWNLOADS
+    } else {
+        &PROCESS_FIREWALL_BYPASSES
+    });
+}
+
 /// Why an install stops before it downloads once its command has started
 /// exiting.
 fn command_exiting_error() -> LpmError {
@@ -2390,13 +2401,7 @@ async fn run_with_options_under_store_lock(
                 Err(error) => {
                     // What reached the downloader stays reported whichever
                     // error the command ends with; a block lists it itself.
-                    released_firewall_bypasses.close_into(
-                        if matches!(error, LpmError::NpmFirewallBlocked(_)) {
-                            &BLOCKED_FIREWALL_DOWNLOADS
-                        } else {
-                            &PROCESS_FIREWALL_BYPASSES
-                        },
-                    );
+                    close_released_firewall_bypasses(released_firewall_bypasses, &error);
                     return Err(error);
                 }
             }
