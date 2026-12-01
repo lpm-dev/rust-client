@@ -2172,6 +2172,53 @@ async fn tunnel_claim_rate_limit_reports_rate_limited_with_the_registrys_message
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tunnel_domain_refusal_never_shows_the_session_token_the_registry_echoed() {
+    for (method, status, reason, code, command) in [
+        ("POST", 429, "rate_limited", "rate_limited", "claim"),
+        ("POST", 409, "already_claimed", "tunnel_domain", "claim"),
+        ("DELETE", 429, "rate_limited", "rate_limited", "unclaim"),
+        ("DELETE", 409, "not_claimed", "tunnel_domain", "unclaim"),
+    ] {
+        for json in [true, false] {
+            let mut args = vec!["tunnel", command, "busy.lpm.llc"];
+            if json {
+                args.insert(0, "--json");
+            }
+            let output = tunnel_domain_refusal_waiting(
+                method,
+                status,
+                serde_json::json!({
+                    "error": "Session workflow-access-token can't change busy.lpm.llc now.",
+                    "reason": reason
+                }),
+                Some("60"),
+                &args,
+            )
+            .await;
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let case = format!("{method} {status} {reason} json={json}");
+            assert!(!output.status.success(), "{case}");
+            assert!(
+                !stdout.contains("workflow-access-token")
+                    && !stderr.contains("workflow-access-token"),
+                "{case} showed the session token:\n{stdout}\n{stderr}"
+            );
+            assert!(
+                stdout.contains("can't change busy.lpm.llc now")
+                    || stderr.contains("can't change busy.lpm.llc now"),
+                "{case} lost the Registry's message:\n{stdout}\n{stderr}"
+            );
+            if json {
+                let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(envelope["error_code"], code, "{case}: {envelope}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tunnel_claim_shows_the_registrys_refusal_instead_of_its_raw_answer() {
     let output = tunnel_domain_refusal(
         "POST",

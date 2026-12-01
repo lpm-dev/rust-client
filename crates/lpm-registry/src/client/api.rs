@@ -1,6 +1,6 @@
 use super::transport::{
     Answered, FailedResponse, MAX_RETRIES, backoff_delay, publish_refusal_is_version_exists,
-    retry_after_seconds, version_exists_error,
+    version_exists_error,
 };
 use super::*;
 
@@ -14,13 +14,18 @@ fn session_answer(response: reqwest::Response) -> Result<reqwest::Response, LpmE
 }
 
 /// The Registry's refusal of a tunnel domain claim or release: its own
-/// message and reason, or the status when its answer gives neither. A
-/// `rate_limited` refusal is the Registry's rate-limit answer, with its
-/// message and the wait `Retry-After` names, or none when it names none.
-async fn tunnel_domain_refusal(response: reqwest::Response) -> LpmError {
+/// message and reason, or the status when its answer gives neither, without
+/// the `credentials` the request carried. A `rate_limited` refusal is the
+/// Registry's rate-limit answer, with its message and the wait `Retry-After`
+/// names, or none when it names none.
+async fn tunnel_domain_refusal(
+    response: reqwest::Response,
+    credentials: &super::SentCredentials,
+) -> LpmError {
     let status = response.status().as_u16();
     let registry = response.url().origin().ascii_serialization();
-    let retry_after_secs = retry_after_seconds(&response);
+    let secrets = credentials.secrets();
+    let facts = super::error_body::AnswerFacts::from_headers(response.headers(), &secrets);
     let body = parse_capped_api_json::<serde_json::Value>(response, "tunnel domain refusal")
         .await
         .ok();
@@ -30,10 +35,13 @@ async fn tunnel_domain_refusal(response: reqwest::Response) -> LpmError {
             .and_then(serde_json::Value::as_str)
     };
     let reason = field("reason")
-        .filter(|reason| is_refusal_reason(reason))
+        .filter(|reason| {
+            is_refusal_reason(reason) && lpm_common::secret_spans(reason, &secrets).is_empty()
+        })
         .map(str::to_owned);
-    let registry_message =
-        field("error").map(|message| lpm_common::sanitize_terminal_inline(message).into_owned());
+    let registry_message = field("error")
+        .map(|message| super::error_body::registry_text_without_secrets(message, &secrets))
+        .filter(|message| !message.is_empty());
     if reason.as_deref() == Some("rate_limited") {
         let message_from_registry = registry_message.is_some();
         return LpmError::RegistryHttp(Box::new(lpm_common::RegistryHttpError {
@@ -46,9 +54,9 @@ async fn tunnel_domain_refusal(response: reqwest::Response) -> LpmError {
             code: None,
             message_from_registry,
             body_kind: lpm_common::RegistryBodyKind::Json,
-            request_id: None,
-            retry_after_secs,
-            notice: None,
+            request_id: facts.request_id,
+            retry_after_secs: facts.retry_after_secs,
+            notice: facts.notice,
             subject: None,
             note: None,
         }));
@@ -1086,17 +1094,20 @@ impl RegistryClient {
         }
         // A claim is sent once: a retry after a lost answer would find the
         // domain already claimed.
-        let response = self
+        let (response, credentials) = self
             .execute_with_recovery(AuthPosture::SessionRequired, || async {
                 let mut request = self.http.for_url(&url).await?.post(&url).json(&body);
                 if let Some(bearer) = self.current_bearer(AuthPosture::AuthRequired)? {
                     request = request.bearer_auth(bearer);
                 }
-                session_answer(self.send_once_preserving_status(request).await?)
+                let (response, credentials) = self
+                    .send_once_preserving_status_with_credentials(request)
+                    .await?;
+                Ok((session_answer(response)?, credentials))
             })
             .await?;
         if !response.status().is_success() {
-            return Err(tunnel_domain_refusal(response).await);
+            return Err(tunnel_domain_refusal(response, &credentials).await);
         }
         parse_capped_api_json(response, "tunnel claim response").await
     }
@@ -1128,17 +1139,20 @@ impl RegistryClient {
         };
         // A release is sent once: retrying one the Registry made but couldn't
         // confirm everywhere would report the domain as never claimed.
-        let response = self
+        let (response, credentials) = self
             .execute_with_recovery(AuthPosture::SessionRequired, || async {
                 let mut request = self.http.for_url(&url).await?.delete(&url);
                 if let Some(bearer) = self.current_bearer(AuthPosture::SessionRequired)? {
                     request = request.bearer_auth(bearer);
                 }
-                session_answer(self.send_once_preserving_status(request).await?)
+                let (response, credentials) = self
+                    .send_once_preserving_status_with_credentials(request)
+                    .await?;
+                Ok((session_answer(response)?, credentials))
             })
             .await?;
         if !response.status().is_success() {
-            return Err(tunnel_domain_refusal(response).await);
+            return Err(tunnel_domain_refusal(response, &credentials).await);
         }
         parse_capped_api_json(response, "tunnel unclaim response").await
     }
