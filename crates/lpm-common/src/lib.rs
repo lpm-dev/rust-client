@@ -24,6 +24,7 @@ pub mod macos_acl;
 #[cfg(unix)]
 pub mod mounts;
 pub mod names;
+pub mod node_builtins;
 pub mod npmrc;
 #[cfg(windows)]
 pub mod owner_only;

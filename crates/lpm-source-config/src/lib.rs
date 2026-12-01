@@ -14,7 +14,7 @@ pub use answers::{
     Answers, DeclaredDependency, DependencyKind, Selection, check_answers, check_template_answers,
     initial_answer, resolve_unattended, template_answer_rule, usable_saved_answers,
 };
-pub use check::{Problem, Severity, TemplateFile, check, template_files};
+pub use check::{Problem, Severity, TemplateFile, check, default_answers, template_files};
 pub use config::{
     ConditionValue, ConfigValue, DependencyMap, Ecosystem, Field, FieldKind, FileRule, Include,
     NEW_RULES_MINIMUM_CLI, PackageType, SelectOption, SourceConfig,

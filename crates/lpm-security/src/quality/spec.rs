@@ -1,5 +1,5 @@
 //! Every quality check, in the order reports list them: its category, its
-//! points, who decides it, and what earns it. Each ecosystem's checks total
+//! points, who decides it, and what earns it. Each rubric's checks total
 //! 100 points.
 
 use serde::Serialize;
@@ -181,6 +181,14 @@ const REPOSITORY: CheckSpec = archive(
     "Set \"repository\" in package.json to the source repository's URL, such as \"github:owner/repo\" or { \"type\": \"git\", \"url\": \"https://github.com/owner/repo\" }.",
 );
 
+const NO_INSTALL_SCRIPTS: CheckSpec = archive(
+    "no-install-scripts",
+    Health,
+    5,
+    "No install scripts",
+    "Remove preinstall, install and postinstall scripts, and a root binding.gyp (npm runs node-gyp for it at install). Ship prebuilt files instead.",
+);
+
 static JS_CHECKS: [CheckSpec; 23] = [
     README,
     archive(
@@ -264,13 +272,82 @@ static JS_CHECKS: [CheckSpec; 23] = [
         "Lean install",
         "Depend on fewer packages: dependencies, optional dependencies and required peers count. None earn 6 points; up to 2 earn 5, 5 earn 4, 10 earn 3, 20 earn 2, 40 earn 1.",
     ),
+    NO_INSTALL_SCRIPTS,
+];
+
+/// A JavaScript source package's checks: `lpm add` copies its files into a
+/// project, so the API checks read those files and `lpm.config.json`
+/// instead of entry points the package never serves.
+static JS_SOURCE_CHECKS: [CheckSpec; 21] = [
+    README,
     archive(
-        "no-install-scripts",
-        Health,
-        5,
-        "No install scripts",
-        "Remove preinstall, install and postinstall scripts, and a root binding.gyp (npm runs node-gyp for it at install). Ship prebuilt files instead.",
+        "readme-install",
+        Documentation,
+        3,
+        "Add command",
+        "Add a code block to the README with the command that copies this package's files into a project, such as `lpm add @lpm.dev/owner.name`.",
     ),
+    archive(
+        "readme-example",
+        Documentation,
+        5,
+        "Usage example",
+        "Add a ```js or ```ts code block to the README that imports one of the files lpm add copies, by its path, such as `import { cn } from \"@/lib/cn\"` (2 points). Import only names that file exports for all 5.",
+    ),
+    archive(
+        "api-docs",
+        Documentation,
+        10,
+        "API docs",
+        "Write a doc comment of at least 20 characters above each exported function, class, type and constant in the files lpm add copies, tests aside. 80% of exports earn 10 points, 50% earn 6, 20% earn 3.",
+    ),
+    CHANGELOG,
+    AGENT_SKILLS,
+    archive(
+        "source-config",
+        Api,
+        6,
+        "Valid lpm.config.json",
+        "Ship an lpm.config.json that `lpm publish --check` accepts: its questions, conditions, file rules and dependencies all agree with the files the package ships.",
+    ),
+    archive(
+        "typed-sources",
+        Api,
+        10,
+        "TypeScript sources",
+        "Write the files lpm add copies in TypeScript (.ts, .tsx, .mts or .cts), or ship a .d.ts next to each JavaScript file. Half of them earn 5 points, all earn 10.",
+    ),
+    archive(
+        "declared-imports",
+        Api,
+        6,
+        "Declared imports",
+        "Declare in lpm.config.json every package the copied files import, as dependencies or devDependencies of the rules that copy them or keyed to an answer. Node.js built-ins and imports of other copied files need nothing.",
+    ),
+    archive(
+        "delivered-tests",
+        Api,
+        4,
+        "Tests",
+        "Let lpm add copy tests with the code they test, such as a rule for `tests/*.test.ts` behind a question, with vitest in its devDependencies.",
+    ),
+    TRUSTED_PUBLISHING,
+    SIGNED_PROVENANCE,
+    REPOSITORY_VERIFIED,
+    VERIFIED_DOMAIN,
+    LICENSE,
+    LICENSE_FILE,
+    DESCRIPTION,
+    KEYWORDS,
+    REPOSITORY,
+    archive(
+        "lean-install",
+        Health,
+        6,
+        "Lean install",
+        "Bring fewer packages with the default answers: the dependencies `lpm add --yes` adds to a project count. None earn 6 points; up to 2 earn 5, 5 earn 4, 10 earn 3, 20 earn 2, 40 earn 1.",
+    ),
+    NO_INSTALL_SCRIPTS,
 ];
 
 const JS_CLEAN_ARCHIVE: CheckSpec = archive(
@@ -391,55 +468,112 @@ impl QualityEcosystem {
     }
 }
 
-/// An ecosystem's checks in report order.
-pub fn checks(ecosystem: QualityEcosystem) -> impl Iterator<Item = &'static CheckSpec> {
-    let (list, clean): (&'static [CheckSpec], &'static CheckSpec) = match ecosystem {
-        QualityEcosystem::Js => (&JS_CHECKS, &JS_CLEAN_ARCHIVE),
-        QualityEcosystem::Swift => (&SWIFT_CHECKS, &SWIFT_CLEAN_ARCHIVE),
+/// How a package reaches a project: installed, through its entry points,
+/// or copied as source by `lpm add`. A JavaScript source package has its
+/// own API checks; a Swift package has one rubric for both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Delivery {
+    Package,
+    Source,
+}
+
+impl Delivery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Package => "package",
+            Self::Source => "source",
+        }
+    }
+}
+
+/// A rubric's checks in report order.
+pub fn checks(
+    ecosystem: QualityEcosystem,
+    delivery: Delivery,
+) -> impl Iterator<Item = &'static CheckSpec> {
+    let (list, clean): (&'static [CheckSpec], &'static CheckSpec) = match (ecosystem, delivery) {
+        (QualityEcosystem::Js, Delivery::Package) => (&JS_CHECKS, &JS_CLEAN_ARCHIVE),
+        (QualityEcosystem::Js, Delivery::Source) => (&JS_SOURCE_CHECKS, &JS_CLEAN_ARCHIVE),
+        (QualityEcosystem::Swift, _) => (&SWIFT_CHECKS, &SWIFT_CLEAN_ARCHIVE),
     };
     list.iter().chain(std::iter::once(clean))
 }
 
-/// The check `id` of `ecosystem`.
-pub fn check(ecosystem: QualityEcosystem, id: &str) -> Option<&'static CheckSpec> {
-    checks(ecosystem).find(|spec| spec.id == id)
+/// The check `id` of a rubric.
+pub fn check(
+    ecosystem: QualityEcosystem,
+    delivery: Delivery,
+    id: &str,
+) -> Option<&'static CheckSpec> {
+    checks(ecosystem, delivery).find(|spec| spec.id == id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const RUBRICS: [(QualityEcosystem, Delivery); 4] = [
+        (QualityEcosystem::Js, Delivery::Package),
+        (QualityEcosystem::Js, Delivery::Source),
+        (QualityEcosystem::Swift, Delivery::Package),
+        (QualityEcosystem::Swift, Delivery::Source),
+    ];
+
     #[test]
-    fn each_ecosystem_totals_100_points_with_unique_ids() {
-        for ecosystem in [QualityEcosystem::Js, QualityEcosystem::Swift] {
-            let total: u32 = checks(ecosystem).map(|spec| spec.max_points).sum();
-            assert_eq!(total, 100, "{ecosystem:?}");
-            let mut ids: Vec<_> = checks(ecosystem).map(|spec| spec.id).collect();
+    fn each_rubric_totals_100_points_with_unique_ids() {
+        for (ecosystem, delivery) in RUBRICS {
+            let total: u32 = checks(ecosystem, delivery)
+                .map(|spec| spec.max_points)
+                .sum();
+            assert_eq!(total, 100, "{ecosystem:?} {delivery:?}");
+            let mut ids: Vec<_> = checks(ecosystem, delivery).map(|spec| spec.id).collect();
             let count = ids.len();
             ids.sort_unstable();
             ids.dedup();
-            assert_eq!(ids.len(), count, "{ecosystem:?} repeats an id");
+            assert_eq!(ids.len(), count, "{ecosystem:?} {delivery:?} repeats an id");
         }
     }
 
     #[test]
     fn category_totals_match_the_published_bars() {
-        let totals = |ecosystem| {
+        let totals = |ecosystem, delivery| {
             Category::ALL.map(|category| {
-                checks(ecosystem)
+                checks(ecosystem, delivery)
                     .filter(|spec| spec.category == category)
                     .map(|spec| spec.max_points)
                     .sum::<u32>()
             })
         };
-        assert_eq!(totals(QualityEcosystem::Js), [32, 26, 12, 30]);
-        assert_eq!(totals(QualityEcosystem::Swift), [32, 30, 12, 26]);
+        assert_eq!(
+            totals(QualityEcosystem::Js, Delivery::Package),
+            [32, 26, 12, 30]
+        );
+        assert_eq!(
+            totals(QualityEcosystem::Js, Delivery::Source),
+            [32, 26, 12, 30]
+        );
+        assert_eq!(
+            totals(QualityEcosystem::Swift, Delivery::Package),
+            [32, 30, 12, 26]
+        );
+    }
+
+    #[test]
+    fn a_source_package_earns_its_points_from_the_same_registry_checks() {
+        let registry = |delivery| {
+            checks(QualityEcosystem::Js, delivery)
+                .filter(|spec| spec.decider == Decider::Registry)
+                .map(|spec| (spec.id, spec.max_points))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(registry(Delivery::Source), registry(Delivery::Package));
     }
 
     #[test]
     fn every_check_has_a_tip() {
-        for ecosystem in [QualityEcosystem::Js, QualityEcosystem::Swift] {
-            for spec in checks(ecosystem) {
+        for (ecosystem, delivery) in RUBRICS {
+            for spec in checks(ecosystem, delivery) {
                 assert!(spec.tip.len() > 20, "{}", spec.id);
             }
         }

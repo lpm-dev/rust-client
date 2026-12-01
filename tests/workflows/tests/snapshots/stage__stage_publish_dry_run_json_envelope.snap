@@ -14,9 +14,10 @@ expression: envelope
   "files": 3,
   "tarball_size": 0,
   "quality": {
-    "schemaVersion": 1,
-    "rulesVersion": 1,
+    "schemaVersion": 2,
+    "rulesVersion": 2,
     "ecosystem": "js",
+    "delivery": "package",
     "preflightScore": 34,
     "archivePoints": 29,
     "archiveMaxPoints": 83,

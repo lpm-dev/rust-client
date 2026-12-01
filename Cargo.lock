@@ -4238,6 +4238,7 @@ dependencies = [
  "lpm-extractor",
  "lpm-lockfile",
  "lpm-semver",
+ "lpm-source-config",
  "lpm-workspace",
  "memchr",
  "oxc_allocator",

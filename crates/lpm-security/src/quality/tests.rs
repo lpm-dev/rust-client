@@ -131,19 +131,20 @@ fn a_well_made_javascript_package_earns_every_archive_point() {
             result.detail
         );
     }
-    let registry: u32 = spec::checks(QualityEcosystem::Js)
+    let registry: u32 = spec::checks(QualityEcosystem::Js, Delivery::Package)
         .filter(|spec| spec.decider == Decider::Registry)
         .map(|spec| spec.max_points)
         .sum();
     assert_eq!(report.archive_points(), (100 - registry, 100 - registry));
     assert_eq!(report.ecosystem, QualityEcosystem::Js);
+    assert_eq!(report.delivery, Delivery::Package);
     assert_eq!(report.rules_version, QUALITY_RULES_VERSION);
 }
 
 #[test]
 fn the_report_lists_only_archive_checks_in_spec_order() {
     let report = report_of(&good_package(&good_manifest()));
-    let expected: Vec<&str> = spec::checks(QualityEcosystem::Js)
+    let expected: Vec<&str> = spec::checks(QualityEcosystem::Js, Delivery::Package)
         .filter(|spec| spec.decider == Decider::Archive)
         .map(|spec| spec.id)
         .collect();
@@ -1659,5 +1660,214 @@ fn exports_null_reads_as_no_exports() {
         full(&null, "entry-points"),
         "{}",
         check(&null, "entry-points").detail
+    );
+}
+
+const SOURCE_PROSE: &str = "Utils copies small TypeScript helpers into your project with lpm add, so you own the code and can change it. Pick the helpers you want, and each arrives with the tests that cover it and the packages it needs, declared next to the file that imports them. Every helper is typed, documented and free of runtime dependencies.";
+
+fn good_source_package() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "package.json",
+            json!({
+                "name": "@lpm.dev/acme.utils",
+                "version": "1.0.0",
+                "description": "Small TypeScript helpers that lpm add copies into your project",
+                "keywords": ["utils"],
+                "license": "MIT",
+                "repository": "github:acme/utils",
+                "devDependencies": {"vitest": "^5.0.0"}
+            })
+            .to_string(),
+        ),
+        (
+            "README.md",
+            format!(
+                "# Utils\n\n{SOURCE_PROSE}\n\n```sh\nlpm add @lpm.dev/acme.utils --path src/lib\n```\n\n```ts\nimport {{ cn }} from \"@/lib/cn\";\n\ncn(\"a\", false);\n```\n"
+            ),
+        ),
+        (
+            "CHANGELOG.md",
+            "# Changelog\n\n## 1.0.0\n\n- First release.\n".to_string(),
+        ),
+        ("LICENSE", "MIT License".to_string()),
+        (
+            "lpm.config.json",
+            json!({
+                "importAlias": "@/",
+                "configSchema": {"tests": {"type": "boolean", "default": false}},
+                "files": [
+                    {"src": "cn.ts"},
+                    {"src": "tests/cn.test.ts", "dest": "__tests__/", "include": "when", "condition": {"tests": true}, "devDependencies": ["vitest@^5"]}
+                ]
+            })
+            .to_string(),
+        ),
+        (
+            "cn.ts",
+            "/** Joins the class names that are set, in order. */\nexport function cn(...names: Array<string | false>): string {\n  return names.filter(Boolean).join(\" \");\n}\n".to_string(),
+        ),
+        (
+            "tests/cn.test.ts",
+            "import { expect, it } from \"vitest\";\nimport { cn } from \"@/cn\";\n\nit(\"joins\", () => expect(cn(\"a\", false)).toBe(\"a\"));\n".to_string(),
+        ),
+    ]
+}
+
+#[test]
+fn a_well_made_source_package_earns_every_archive_point_of_its_rubric() {
+    let report = report_of(&good_source_package());
+
+    assert_eq!(report.delivery, Delivery::Source);
+    assert_eq!(report.schema_version, QUALITY_SCHEMA_VERSION);
+    for result in &report.checks {
+        assert_eq!(
+            result.status,
+            CheckStatus::Passed,
+            "{}: {}",
+            result.id,
+            result.detail
+        );
+    }
+    let expected: Vec<&str> = spec::checks(QualityEcosystem::Js, Delivery::Source)
+        .filter(|spec| spec.decider == Decider::Archive)
+        .map(|spec| spec.id)
+        .collect();
+    let ids: Vec<&str> = report.checks.iter().map(|check| check.id).collect();
+    assert_eq!(ids, expected);
+    assert_eq!(report.archive_points(), (83, 83));
+}
+
+#[test]
+fn a_source_package_that_says_it_is_a_package_keeps_the_entry_point_rubric() {
+    let mut files = good_package(&good_manifest());
+    files.push(("lpm.config.json", r#"{"type": "package"}"#.to_string()));
+
+    let report = report_of(&files);
+
+    assert_eq!(report.delivery, Delivery::Package);
+    assert_eq!(check(&report, "types").status, CheckStatus::Passed);
+}
+
+#[test]
+fn a_source_package_readme_shows_lpm_add_not_an_install() {
+    let mut files = good_source_package();
+    let readme = files
+        .iter()
+        .find(|(path, _)| *path == "README.md")
+        .unwrap()
+        .1
+        .replace(
+            "lpm add @lpm.dev/acme.utils",
+            "npm install @lpm.dev/acme.utils",
+        );
+    replace(&mut files, "README.md", readme);
+
+    let report = report_of(&files);
+
+    assert_eq!(points(&report, "readme-install"), 0);
+}
+
+#[test]
+fn an_import_of_an_undeclared_package_loses_the_declared_imports_points() {
+    let mut files = good_source_package();
+    replace(
+        &mut files,
+        "cn.ts",
+        "import { clsx } from \"clsx\";\nimport { join } from \"node:path\";\n/** Joins the class names that are set, in order. */\nexport function cn(...names: string[]): string {\n  return clsx(join(...names));\n}\n",
+    );
+
+    let report = report_of(&files);
+
+    let declared = check(&report, "declared-imports");
+    assert_eq!(declared.points, 0, "{}", declared.detail);
+    assert!(declared.detail.contains("clsx"), "{}", declared.detail);
+    assert!(
+        !declared.detail.contains("node:path"),
+        "{}",
+        declared.detail
+    );
+}
+
+#[test]
+fn lean_install_counts_what_lpm_add_yes_brings_at_runtime() {
+    let mut files = good_source_package();
+    replace(
+        &mut files,
+        "lpm.config.json",
+        json!({
+            "configSchema": {
+                "dates": {"type": "select", "options": ["dayjs", "date-fns"], "default": "dayjs"},
+                "tests": {"type": "boolean", "default": false}
+            },
+            "files": [
+                {"src": "cn.ts", "dependencies": ["clsx@^2", "tailwind-merge@^3"]},
+                {"src": "variants/dayjs.ts", "dest": "date.ts", "include": "when", "condition": {"dates": "dayjs"}, "dependencies": ["dayjs@^1"]},
+                {"src": "variants/date-fns.ts", "dest": "date.ts", "include": "when", "condition": {"dates": "date-fns"}, "dependencies": ["date-fns@^4"]},
+                {"src": "tests/cn.test.ts", "dest": "__tests__/", "include": "when", "condition": {"tests": true}, "devDependencies": ["vitest@^5"]}
+            ]
+        })
+        .to_string(),
+    );
+    files.push(("variants/dayjs.ts", "export {};\n".to_string()));
+    files.push(("variants/date-fns.ts", "export {};\n".to_string()));
+
+    let report = report_of(&files);
+
+    let lean = check(&report, "lean-install");
+    assert_eq!(lean.points, 4, "{}", lean.detail);
+    assert!(lean.detail.contains("adds 3 packages"), "{}", lean.detail);
+}
+
+#[test]
+fn copied_javascript_without_declarations_is_partly_typed() {
+    let mut files = good_source_package();
+    replace(
+        &mut files,
+        "lpm.config.json",
+        json!({
+            "files": [
+                {"src": "cn.ts"},
+                {"src": "slug.js"},
+                {"src": "case.js"},
+                {"src": "case.d.ts"},
+                {"src": "tests/cn.test.ts", "dest": "__tests__/"}
+            ]
+        })
+        .to_string(),
+    );
+    files.push(("slug.js", "export const slug = (s) => s;\n".to_string()));
+    files.push(("case.js", "export const lower = (s) => s;\n".to_string()));
+    files.push((
+        "case.d.ts",
+        "export declare const lower: (s: string) => string;\n".to_string(),
+    ));
+
+    let report = report_of(&files);
+
+    let typed = check(&report, "typed-sources");
+    assert_eq!(typed.points, 5, "{}", typed.detail);
+    assert!(typed.detail.starts_with("2 of 3"), "{}", typed.detail);
+}
+
+#[test]
+fn a_source_config_lpm_publish_refuses_loses_its_points() {
+    let mut files = good_source_package();
+    replace(
+        &mut files,
+        "lpm.config.json",
+        r#"{"files": [{"src": "missing.ts"}, {"src": "cn.ts"}]}"#,
+    );
+
+    let report = report_of(&files);
+
+    let config = check(&report, "source-config");
+    assert_eq!(config.points, 0);
+    assert!(
+        config
+            .detail
+            .contains("files[0].src 'missing.ts' names no file"),
+        "{}",
+        config.detail
     );
 }

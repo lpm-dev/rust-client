@@ -1,20 +1,22 @@
 //! The archive checks of a JavaScript package.
 
+mod source;
+
 use super::js_api::{self, ModuleFacts};
 use super::markdown;
 use super::npm::{self, Exports, Target};
 use super::{
-    CLEAN_ARCHIVE_MAX_BYTES, CheckResult, Context, QualityEcosystem, Results, changelog_check,
-    coverage_points, description_check, keywords_check, license_check, license_file_check,
-    readme_check, repository_check,
+    CLEAN_ARCHIVE_MAX_BYTES, CheckResult, Context, Delivery, QualityEcosystem, Results,
+    changelog_check, coverage_points, description_check, keywords_check, license_check,
+    license_file_check, readme_check, repository_check,
 };
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-pub(super) fn run(context: &Context<'_>) -> Vec<CheckResult> {
-    let mut results = Results::new(QualityEcosystem::Js);
+pub(super) fn run(context: &Context<'_>, delivery: Delivery) -> Vec<CheckResult> {
+    let mut results = Results::new(QualityEcosystem::Js, delivery);
     readme_check(context, &mut results);
     changelog_check(context, &mut results);
     license_check(context, &mut results);
@@ -24,35 +26,54 @@ pub(super) fn run(context: &Context<'_>) -> Vec<CheckResult> {
     repository_check(context, &mut results);
     clean_archive(context, &mut results);
     let Some(json) = context.manifest else {
-        for id in [
-            "readme-install",
-            "readme-example",
-            "api-docs",
-            "entry-points",
-            "types",
-            "esm",
-            "exports-map",
-            "side-effects",
-            "engines",
-            "no-install-scripts",
-            "lean-install",
-        ] {
+        let read_from_the_manifest: &[&'static str] = match delivery {
+            Delivery::Package => &[
+                "readme-install",
+                "readme-example",
+                "api-docs",
+                "entry-points",
+                "types",
+                "esm",
+                "exports-map",
+                "side-effects",
+                "engines",
+                "no-install-scripts",
+                "lean-install",
+            ],
+            Delivery::Source => &[
+                "readme-install",
+                "readme-example",
+                "api-docs",
+                "source-config",
+                "typed-sources",
+                "declared-imports",
+                "delivered-tests",
+                "no-install-scripts",
+                "lean-install",
+            ],
+        };
+        for id in read_from_the_manifest {
             results.fail(id, "No readable package.json at the package root");
         }
         return results.finish();
     };
     let package = Package::new(context, json);
-    readme_install(context, &mut results);
-    readme_example(context, &package, &mut results);
-    api_docs(&package, &mut results);
-    entry_points(&package, &mut results);
-    types(&package, &mut results);
-    esm(&package, &mut results);
-    exports_map(&package, &mut results);
-    side_effects(json, &mut results);
-    engines(json, &mut results);
+    readme_install(context, delivery, &mut results);
     install_scripts(context, json, &mut results);
-    lean_install(json, &mut results);
+    match delivery {
+        Delivery::Package => {
+            readme_example(context, &package, &mut results);
+            api_docs(&package, &mut results);
+            entry_points(&package, &mut results);
+            types(&package, &mut results);
+            esm(&package, &mut results);
+            exports_map(&package, &mut results);
+            side_effects(json, &mut results);
+            engines(json, &mut results);
+            lean_install(json, &mut results);
+        }
+        Delivery::Source => source::run(&package, &mut results),
+    }
     results.finish()
 }
 
@@ -602,7 +623,7 @@ impl<'a> Package<'a> {
 const JS_LANGUAGES: &[&str] = &["js", "javascript", "jsx", "mjs", "cjs"];
 const TS_LANGUAGES: &[&str] = &["ts", "typescript", "tsx", "mts", "cts"];
 
-fn readme_install(context: &Context<'_>, results: &mut Results) {
+fn readme_install(context: &Context<'_>, delivery: Delivery, results: &mut Results) {
     let Some(text) = context.readme_text() else {
         results.fail("readme-install", "No README");
         return;
@@ -612,12 +633,24 @@ fn readme_install(context: &Context<'_>, results: &mut Results) {
         return;
     };
     let readme = markdown::Readme::parse(text);
-    let installers = markdown::Installers {
-        javascript: true,
-        source_delivery: context.is_source_package(),
+    let installers = match delivery {
+        Delivery::Package => markdown::Installers {
+            javascript: true,
+            lpm_install: true,
+            lpm_add: context.is_source_package(),
+        },
+        Delivery::Source => markdown::Installers {
+            javascript: false,
+            lpm_install: false,
+            lpm_add: true,
+        },
     };
     match markdown::find_install_command(&readme.blocks, name, installers) {
         Some(line) => results.pass("readme-install", format!("README shows `{}`", line.trim())),
+        None if delivery == Delivery::Source => results.fail(
+            "readme-install",
+            format!("No README code block runs lpm add {name}"),
+        ),
         None => results.fail(
             "readme-install",
             format!("No README code block installs {name} with lpm, npm, pnpm, yarn or bun"),
@@ -735,8 +768,14 @@ fn api_docs(package: &Package<'_>, results: &mut Results) {
         );
         return;
     }
+    score_api_docs(package, &files, source, results);
+}
+
+/// Scores the doc comments of the declarations `files` export, which
+/// `source` names in the details.
+fn score_api_docs(package: &Package<'_>, files: &[String], source: &str, results: &mut Results) {
     let mut symbols: HashMap<Rc<(String, String)>, bool> = HashMap::new();
-    for file in &files {
+    for file in files {
         for symbol in package.export_set(file).names.values() {
             if let Some(key) = &symbol.key {
                 let documented = symbols.entry(Rc::clone(key)).or_insert(false);
@@ -762,7 +801,7 @@ fn api_docs(package: &Package<'_>, results: &mut Results) {
         return;
     }
     let documented = symbols.values().filter(|documented| **documented).count();
-    let unread = package.unread_by_export_walks(&files);
+    let unread = package.unread_by_export_walks(files);
     let unread_note = if unread > 0 {
         format!(
             "; {unread} file{} over the read limit unchecked",
@@ -1226,9 +1265,9 @@ fn direct_dependencies(json: &Value) -> usize {
     names.len()
 }
 
-fn lean_install(json: &Value, results: &mut Results) {
-    let count = direct_dependencies(json);
-    let points = match count {
+/// The lean-install points for a package that brings `count` packages.
+fn lean_install_points(count: usize) -> u32 {
+    match count {
         0 => 6,
         1..=2 => 5,
         3..=5 => 4,
@@ -1236,7 +1275,12 @@ fn lean_install(json: &Value, results: &mut Results) {
         11..=20 => 2,
         21..=40 => 1,
         _ => 0,
-    };
+    }
+}
+
+fn lean_install(json: &Value, results: &mut Results) {
+    let count = direct_dependencies(json);
+    let points = lean_install_points(count);
     results.score(
         "lean-install",
         points,

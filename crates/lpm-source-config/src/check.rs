@@ -642,7 +642,7 @@ fn leaves_its_folder(path: &str) -> bool {
 
 /// The answers `lpm add --yes` takes when nothing is saved: the defaults,
 /// and a required boolean's `false` or a required select's only option.
-fn default_answers(config: &SourceConfig) -> Answers {
+pub fn default_answers(config: &SourceConfig) -> Answers {
     let mut answers = Answers::new();
     for (key, field) in config.fields() {
         let value = config

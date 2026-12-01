@@ -15,7 +15,7 @@ mod npm;
 pub mod spec;
 mod swift;
 
-pub use spec::{Category, CheckSpec, Decider, QualityEcosystem};
+pub use spec::{Category, CheckSpec, Decider, Delivery, QualityEcosystem};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -24,18 +24,22 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 
 /// Version of the [`QualityReport`] document. Bump it when a field changes
-/// meaning or goes away.
-pub const QUALITY_SCHEMA_VERSION: u32 = 1;
+/// meaning or goes away, or one LPM.dev Registry must read is added.
+pub const QUALITY_SCHEMA_VERSION: u32 = 2;
 
 /// Version of the archive checks' rules. Bump it when a check's points or
 /// what earns them change, so LPM.dev Registry knows to score its releases
 /// again.
-pub const QUALITY_RULES_VERSION: u32 = 1;
+pub const QUALITY_RULES_VERSION: u32 = 2;
 
 /// Most README bytes `lpm publish` sends and LPM.dev Registry reads; a
 /// longer README is cut at a character boundary.
 pub const MAX_README_BYTES: usize = 1_000_000;
 const MAX_CHANGELOG_BYTES: u64 = 1024 * 1024;
+/// The largest root lpm.config.json the source checks read: well past the
+/// 128 KiB LPM.dev Registry accepts.
+const MAX_SOURCE_CONFIG_BYTES: u64 = 1024 * 1024;
+const SOURCE_CONFIG_PATH: &str = "lpm.config.json";
 /// All changelogs together, however many entries an archive repeats.
 const MAX_CHANGELOGS_BYTES: u64 = 4 * 1024 * 1024;
 /// Public Swift declaration names kept across files, for the README
@@ -88,6 +92,9 @@ pub struct QualityReport {
     pub schema_version: u32,
     pub rules_version: u32,
     pub ecosystem: QualityEcosystem,
+    /// Which rubric scored it: a JavaScript source package's API checks
+    /// read what `lpm add` copies.
+    pub delivery: Delivery,
     pub checks: Vec<CheckResult>,
     pub facts: QualityFacts,
 }
@@ -103,6 +110,16 @@ pub struct QualityFacts {
 }
 
 impl QualityReport {
+    /// Every check of the report's rubric, in report order.
+    pub fn specs(&self) -> impl Iterator<Item = &'static CheckSpec> {
+        spec::checks(self.ecosystem, self.delivery)
+    }
+
+    /// The check `id` of the report's rubric.
+    pub fn spec(&self, id: &str) -> Option<&'static CheckSpec> {
+        spec::check(self.ecosystem, self.delivery, id)
+    }
+
     /// Points the archive checks earned, of the points they're worth.
     pub fn archive_points(&self) -> (u32, u32) {
         self.checks.iter().fold((0, 0), |(earned, max), check| {
@@ -212,6 +229,13 @@ enum Readme {
     NotUtf8,
 }
 
+/// The root lpm.config.json as the source checks read it.
+pub(crate) enum SourceConfigFile {
+    Json(Value),
+    /// Why the checks couldn't read it.
+    Unreadable(String),
+}
+
 /// Collects what the checks read from an archive's entries, one at a time.
 pub struct QualityCollector {
     ecosystem: QualityEcosystem,
@@ -225,6 +249,7 @@ pub struct QualityCollector {
     /// The READMEs [`Self::note_file`] asked for, with the bytes the source
     /// checks read of one that is a module too (`README.js`).
     readme_reads: HashMap<String, Option<u64>>,
+    source_config: Option<SourceConfigFile>,
 }
 
 const RETAINED_EXTENSIONS: &[&str] = &[
@@ -279,6 +304,7 @@ impl QualityCollector {
             swift_names: 0,
             swift_unread: 0,
             readme_reads: HashMap::new(),
+            source_config: None,
         }
     }
 
@@ -311,6 +337,16 @@ impl QualityCollector {
         if is_changelog(path) {
             let remaining = MAX_CHANGELOGS_BYTES.saturating_sub(self.changelog_bytes);
             return (remaining > 0).then(|| size.min(MAX_CHANGELOG_BYTES).min(remaining));
+        }
+        if path == SOURCE_CONFIG_PATH {
+            if size > MAX_SOURCE_CONFIG_BYTES {
+                self.source_config = Some(SourceConfigFile::Unreadable(format!(
+                    "lpm.config.json is larger than the {} KiB the checks read",
+                    MAX_SOURCE_CONFIG_BYTES / 1024
+                )));
+                return None;
+            }
+            return Some(size);
         }
         if self.ecosystem == QualityEcosystem::Js && is_nested_manifest(path) {
             return (size <= MAX_SCOPE_MANIFEST_BYTES && self.archive.scopes.len() < MAX_SCOPES)
@@ -412,6 +448,15 @@ impl QualityCollector {
             }
             return;
         }
+        if path == SOURCE_CONFIG_PATH {
+            self.source_config = Some(match serde_json::from_slice(content) {
+                Ok(document) => SourceConfigFile::Json(document),
+                Err(error) => SourceConfigFile::Unreadable(format!(
+                    "lpm.config.json isn't valid JSON: {error}"
+                )),
+            });
+            return;
+        }
         if is_changelog(path) {
             self.changelog_bytes = self.changelog_bytes.saturating_add(content.len() as u64);
             let text = String::from_utf8_lossy(content).into_owned();
@@ -476,11 +521,14 @@ impl QualityCollector {
                 .as_ref()
                 .map(|(_, path, readme)| (path.as_str(), readme)),
             changelogs: &self.changelogs,
+            source_config: self.source_config.as_ref(),
         };
+        let delivery = context.delivery();
         let checks = match self.ecosystem {
-            QualityEcosystem::Js => js::run(&context),
+            QualityEcosystem::Js => js::run(&context, delivery),
             QualityEcosystem::Swift => run_swift(
                 &context,
+                delivery,
                 &self.swift_files,
                 self.swift_unread,
                 swift_manifest,
@@ -493,6 +541,7 @@ impl QualityCollector {
             schema_version: QUALITY_SCHEMA_VERSION,
             rules_version: QUALITY_RULES_VERSION,
             ecosystem: self.ecosystem,
+            delivery,
             checks,
             facts,
         }
@@ -522,6 +571,7 @@ pub(crate) struct Context<'a> {
     pub manifest: Option<&'a Value>,
     readme: Option<(&'a str, &'a Readme)>,
     changelogs: &'a [(String, String)],
+    pub source_config: Option<&'a SourceConfigFile>,
 }
 
 impl Context<'_> {
@@ -537,12 +587,27 @@ impl Context<'_> {
     /// has a root `lpm.config.json`, or its package.json the legacy
     /// `lpm.source`.
     pub fn is_source_package(&self) -> bool {
-        self.archive.files.contains_key("lpm.config.json")
+        self.archive.files.contains_key(SOURCE_CONFIG_PATH)
             || self
                 .manifest
                 .and_then(|json| json.get("lpm"))
                 .and_then(|lpm| lpm.get("source"))
                 .is_some_and(Value::is_string)
+    }
+
+    /// How the package reaches a project: a source package is copied by
+    /// `lpm add` unless its lpm.config.json says `"type": "package"`.
+    pub fn delivery(&self) -> Delivery {
+        let declares_package = matches!(
+            self.source_config,
+            Some(SourceConfigFile::Json(document))
+                if document.get("type").and_then(Value::as_str) == Some("package")
+        );
+        if self.is_source_package() && !declares_package {
+            Delivery::Source
+        } else {
+            Delivery::Package
+        }
     }
 
     pub fn readme_text(&self) -> Option<&str> {
@@ -556,20 +621,22 @@ impl Context<'_> {
 /// Builds results in spec order.
 pub(crate) struct Results {
     ecosystem: QualityEcosystem,
+    delivery: Delivery,
     checks: Vec<CheckResult>,
 }
 
 impl Results {
-    pub fn new(ecosystem: QualityEcosystem) -> Self {
+    pub fn new(ecosystem: QualityEcosystem, delivery: Delivery) -> Self {
         Self {
             ecosystem,
+            delivery,
             checks: Vec::with_capacity(32),
         }
     }
 
     fn spec(&self, id: &'static str) -> &'static CheckSpec {
-        spec::check(self.ecosystem, id)
-            .unwrap_or_else(|| panic!("no {id} check for {:?}", self.ecosystem))
+        spec::check(self.ecosystem, self.delivery, id)
+            .unwrap_or_else(|| panic!("no {id} check for {:?} {:?}", self.ecosystem, self.delivery))
     }
 
     /// `points` earned of the check's maximum, with why.
@@ -617,7 +684,7 @@ impl Results {
 
     /// The results in the ecosystem's report order.
     pub fn finish(mut self) -> Vec<CheckResult> {
-        let order: HashMap<&str, usize> = spec::checks(self.ecosystem)
+        let order: HashMap<&str, usize> = spec::checks(self.ecosystem, self.delivery)
             .enumerate()
             .map(|(index, spec)| (spec.id, index))
             .collect();
@@ -625,7 +692,7 @@ impl Results {
             .sort_by_key(|check| order.get(check.id).copied().unwrap_or(usize::MAX));
         debug_assert_eq!(
             self.checks.len(),
-            spec::checks(self.ecosystem)
+            spec::checks(self.ecosystem, self.delivery)
                 .filter(|spec| spec.decider == Decider::Archive)
                 .count(),
             "every archive check reports once"
@@ -976,11 +1043,12 @@ pub(crate) fn repository_check(context: &Context<'_>, results: &mut Results) {
 
 fn run_swift(
     context: &Context<'_>,
+    delivery: Delivery,
     files: &[(String, swift::SwiftFileFacts)],
     unread: usize,
     manifest_json: Option<&Value>,
 ) -> Vec<CheckResult> {
-    let mut results = Results::new(QualityEcosystem::Swift);
+    let mut results = Results::new(QualityEcosystem::Swift, delivery);
     readme_check(context, &mut results);
     changelog_check(context, &mut results);
     license_check(context, &mut results);
@@ -1240,7 +1308,8 @@ fn swift_readme_install(context: &Context<'_>, results: &mut Results) {
                 name,
                 markdown::Installers {
                     javascript: false,
-                    source_delivery: context.is_source_package(),
+                    lpm_install: true,
+                    lpm_add: context.is_source_package(),
                 },
             )
         })
