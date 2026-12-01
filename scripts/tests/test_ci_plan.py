@@ -1,0 +1,459 @@
+import contextlib
+import email.message
+import importlib.util
+import io
+import os
+from pathlib import Path
+import re
+import tempfile
+import unittest
+from unittest.mock import patch
+import urllib.error
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location('ci_plan', ROOT / 'scripts/ci/ci-plan.py')
+ci_plan = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ci_plan)
+
+SHA = 'a' * 40
+TOP_SHA = 'b' * 40
+
+
+def entry(position, number, head, base, sha=None, state='AWAITING_CHECKS', fork=False):
+    return {
+        'position': position,
+        'state': state,
+        'headCommit': {'oid': sha or f'{number:040d}'},
+        'pullRequest': {'number': number, 'headRefName': head, 'baseRefName': base, 'isCrossRepository': fork},
+    }
+
+
+def passed(*jobs):
+    return {job: {'result': 'success'} for job in ('plan', *jobs)}
+
+
+def everything_else_skipped(needs):
+    jobs = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE | ci_plan.FOLLOW
+    return {**{job: {'result': 'skipped'} for job in jobs}, **needs}
+
+
+def quietly(function, *arguments, **keywords):
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        return function(*arguments, **keywords)
+
+
+class InventoryTests(unittest.TestCase):
+    """The jobs each mode needs, written out independently of the planner, so a
+    job dropped from both the planner and the workflow still fails a test."""
+
+    def test_each_mode_needs_exactly_these_jobs(self):
+        tier = {'release-check', 'lint', 'musl', 'experimental-http3', 'workspace-tests', 'special-tests',
+                'macos-build-checks', 'wiping-allocator-miri', 'engine-compatibility',
+                'windows-platform-backends', 'windows-clippy'}
+        platform = {'windows-filesystem', 'macos-workspace-tests'}
+        self.assertEqual(ci_plan.EXPECTED, {
+            'pr': tier,
+            'queue': tier | platform,
+            'follow': {'follow'},
+            'mirror': {'audit-fixtures'},
+            'full': tier | platform | {'audit-fixtures'},
+            'frozen': set(),
+        })
+
+
+class QueueRefTests(unittest.TestCase):
+    def test_the_pull_request_number_comes_from_the_merge_group_ref(self):
+        self.assertEqual(ci_plan.queue_pull_number(f'refs/heads/gh-readonly-queue/main/pr-1432-{SHA}'), 1432)
+        self.assertEqual(ci_plan.queue_pull_number(f'gh-readonly-queue/main/pr-7-{SHA}'), 7)
+
+    def test_a_ref_outside_the_merge_queue_is_refused(self):
+        for ref in ('refs/heads/main', f'refs/heads/pr-7-{SHA}', 'refs/heads/gh-readonly-queue/main/pr-7-abc'):
+            with self.assertRaises(ValueError):
+                ci_plan.queue_pull_number(ref)
+
+
+class StackTopTests(unittest.TestCase):
+    STACK = [
+        entry(1, 10, 'bottom', 'main'),
+        entry(2, 11, 'middle', 'bottom'),
+        entry(3, 12, 'top', 'middle'),
+    ]
+
+    def top(self, entries, number):
+        return ci_plan.stack_top(entries, number, 'main')
+
+    def test_a_stack_member_follows_the_top_of_its_stack(self):
+        self.assertEqual(self.top(self.STACK, 10)['pullRequest']['number'], 12)
+        self.assertEqual(self.top(self.STACK, 11)['pullRequest']['number'], 12)
+
+    def test_the_top_of_a_stack_builds_for_itself(self):
+        self.assertIsNone(self.top(self.STACK, 12))
+
+    def test_an_unrelated_pull_request_behind_a_stack_is_not_its_top(self):
+        self.assertIsNone(self.top([entry(1, 10, 'bottom', 'main'), entry(2, 20, 'other', 'main')], 10))
+
+    def test_a_pull_request_queued_ahead_of_its_base_member_is_not_followed(self):
+        entries = [entry(1, 11, 'middle', 'bottom'), entry(2, 10, 'bottom', 'main')]
+        self.assertIsNone(self.top(entries, 10), 'the queue builds entries in order, so only later entries hold this one')
+
+    def test_an_entry_missing_from_the_queue_builds_for_itself(self):
+        self.assertIsNone(self.top(self.STACK, 99))
+
+    def test_a_member_follows_the_highest_member_the_queue_is_building(self):
+        for state in ('QUEUED', 'UNMERGEABLE', 'LOCKED', None):
+            entries = self.STACK[:2] + [entry(3, 12, 'top', 'middle', state=state)]
+            with self.subTest(state=state):
+                self.assertEqual(self.top(entries, 10)['pullRequest']['number'], 11,
+                                 'a top the queue is not building yet would not report in time')
+                self.assertIsNone(self.top(entries, 11), 'the highest member being built builds for itself')
+
+    def test_an_unrelated_entry_between_members_does_not_break_the_stack(self):
+        entries = [entry(1, 10, 'bottom', 'main'), entry(2, 20, 'other', 'main'), entry(3, 11, 'top', 'bottom')]
+        self.assertEqual(self.top(entries, 10)['pullRequest']['number'], 11)
+        self.assertIsNone(self.top(entries, 20))
+
+    def test_a_member_without_a_merge_group_commit_is_not_waited_for(self):
+        top = entry(3, 12, 'top', 'middle')
+        top['headCommit'] = None
+        self.assertEqual(self.top(self.STACK[:2] + [top], 10)['pullRequest']['number'], 11)
+        middle = entry(2, 11, 'middle', 'bottom')
+        middle['headCommit'] = None
+        self.assertIsNone(self.top([self.STACK[0], middle, top], 10))
+
+    def test_a_fork_entry_never_forms_a_stack(self):
+        fork_main = [entry(1, 10, 'main', 'main', fork=True), entry(2, 11, 'feature', 'main')]
+        self.assertIsNone(self.top(fork_main, 10), "a fork's branch named main is not this repository's main")
+        fork_above = [entry(1, 10, 'bottom', 'main'), entry(2, 11, 'bottom-next', 'bottom', fork=True)]
+        self.assertIsNone(self.top(fork_above, 10), "a fork's pull request based on our branch name is not our stack")
+
+    def test_a_cycle_of_bases_ends(self):
+        entries = [entry(1, 10, 'a', 'b'), entry(2, 11, 'b', 'a')]
+        self.assertEqual(self.top(entries, 10)['pullRequest']['number'], 11)
+
+
+class ModeTests(unittest.TestCase):
+    def test_each_event_gets_its_mode(self):
+        top = entry(3, 12, 'top', 'middle')
+        self.assertEqual(ci_plan.mode_for('pull_request'), 'pr')
+        self.assertEqual(ci_plan.mode_for('merge_group'), 'queue')
+        self.assertEqual(ci_plan.mode_for('merge_group', queue_top=top), 'follow')
+        self.assertEqual(ci_plan.mode_for('merge_group', freeze=True, queue_top=top), 'frozen')
+        self.assertEqual(ci_plan.mode_for('push', passed_in_queue=True), 'mirror')
+        self.assertEqual(ci_plan.mode_for('push', passed_in_queue=True, cache_inputs_changed=True), 'full')
+        self.assertEqual(ci_plan.mode_for('push'), 'full')
+        self.assertEqual(ci_plan.mode_for('schedule'), 'full')
+        self.assertEqual(ci_plan.mode_for('workflow_dispatch'), 'full')
+
+    def test_a_freeze_holds_only_the_merge_queue(self):
+        self.assertEqual(ci_plan.mode_for('pull_request', freeze=True), 'pr')
+        self.assertEqual(ci_plan.mode_for('push', freeze=True), 'full')
+
+    def test_switches_follow_the_mode(self):
+        self.assertEqual(ci_plan.switches('pr'), {'tier': True, 'platform': False, 'post_merge': False, 'follow': False})
+        self.assertEqual(ci_plan.switches('queue'), {'tier': True, 'platform': True, 'post_merge': False, 'follow': False})
+        self.assertEqual(ci_plan.switches('follow'), {'tier': False, 'platform': False, 'post_merge': False, 'follow': True})
+        self.assertEqual(ci_plan.switches('mirror'), {'tier': False, 'platform': False, 'post_merge': True, 'follow': False})
+        self.assertEqual(ci_plan.switches('full'), {'tier': True, 'platform': True, 'post_merge': True, 'follow': False})
+        self.assertEqual(ci_plan.switches('frozen'), {'tier': False, 'platform': False, 'post_merge': False, 'follow': False})
+
+
+class VerdictTests(unittest.TestCase):
+    def test_each_mode_passes_when_its_jobs_pass_and_the_rest_skip(self):
+        for mode, jobs in ci_plan.EXPECTED.items():
+            if mode == 'frozen':
+                continue
+            with self.subTest(mode=mode):
+                self.assertEqual(ci_plan.verdict(mode, everything_else_skipped(passed(*jobs))), [])
+
+    def test_a_job_the_mode_needs_must_succeed(self):
+        for mode, jobs in ci_plan.EXPECTED.items():
+            for job in jobs:
+                for result in ('failure', 'cancelled', 'skipped'):
+                    with self.subTest(mode=mode, job=job, result=result):
+                        needs = everything_else_skipped(passed(*jobs))
+                        needs[job] = {'result': result}
+                        self.assertIn(f'{job}: {result}', ci_plan.verdict(mode, needs))
+
+    def test_a_job_outside_the_mode_may_not_fail(self):
+        needs = everything_else_skipped(passed(*ci_plan.TIER))
+        needs['audit-fixtures'] = {'result': 'failure'}
+        self.assertIn('audit-fixtures: failure', ci_plan.verdict('pr', needs))
+
+    def test_the_gate_fails_when_the_plan_did_not_succeed(self):
+        for result in ('failure', 'cancelled', 'skipped'):
+            needs = everything_else_skipped(passed(*ci_plan.TIER))
+            needs['plan'] = {'result': result}
+            self.assertIn(f'plan: {result}', ci_plan.verdict('pr', needs))
+
+    def test_a_missing_or_unknown_mode_fails(self):
+        self.assertIn("unknown mode ''", ci_plan.verdict('', everything_else_skipped(passed())))
+
+    def test_a_job_the_mode_needs_must_be_among_the_gates_needs(self):
+        self.assertIn("lint: not among the gate's needs", ci_plan.verdict('pr', passed(*sorted(ci_plan.TIER - {'lint'}))))
+
+    def test_a_frozen_queue_entry_fails(self):
+        problems = ci_plan.verdict('frozen', everything_else_skipped(passed()))
+        self.assertTrue(any('MERGE_FREEZE' in problem for problem in problems))
+
+    def test_a_freeze_set_while_an_entry_builds_fails_it_at_the_gate(self):
+        needs = everything_else_skipped(passed(*ci_plan.EXPECTED['queue']))
+        self.assertTrue(any('MERGE_FREEZE' in p for p in ci_plan.verdict('queue', needs, 'merge_group', freeze=True)))
+        self.assertEqual(ci_plan.verdict('queue', needs, 'merge_group', freeze=False), [])
+        pr = everything_else_skipped(passed(*ci_plan.TIER))
+        self.assertEqual(ci_plan.verdict('pr', pr, 'pull_request', freeze=True), [], 'a freeze holds only the queue')
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_only_github_actions_gate_runs_count(self):
+        runs = [
+            {'id': 1, 'name': 'CI gate', 'status': 'completed', 'conclusion': 'failure', 'app': {'slug': 'github-actions'}},
+            {'id': 3, 'name': 'Lint', 'status': 'completed', 'conclusion': 'success', 'app': {'slug': 'github-actions'}},
+            {'id': 4, 'name': 'CI gate', 'status': 'completed', 'conclusion': 'success', 'app': {'slug': 'someone-else'}},
+            {'id': 2, 'name': 'CI gate', 'status': 'in_progress', 'conclusion': None, 'app': {'slug': 'github-actions'}},
+        ]
+        self.assertEqual(ci_plan.latest_gate(runs)['id'], 2)
+        self.assertIsNone(ci_plan.latest_gate([{'id': 1, 'name': 'Lint', 'app': {'slug': 'github-actions'}}]))
+
+    def test_a_queue_run_that_only_followed_is_no_evidence_for_its_commit(self):
+        built = [{'name': 'CI gate', 'conclusion': 'success'}, {'name': ci_plan.FOLLOW_JOB, 'conclusion': 'skipped'}]
+        followed = [{'name': 'CI gate', 'conclusion': 'success'}, {'name': ci_plan.FOLLOW_JOB, 'conclusion': 'success'}]
+        failed = [{'name': 'CI gate', 'conclusion': 'failure'}, {'name': ci_plan.FOLLOW_JOB, 'conclusion': 'skipped'}]
+        self.assertTrue(ci_plan.built_in_queue(built))
+        self.assertFalse(ci_plan.built_in_queue(followed))
+        self.assertFalse(ci_plan.built_in_queue(failed))
+        self.assertFalse(ci_plan.built_in_queue([]))
+
+    def test_a_push_changing_the_lockfile_or_toolchain_refreshes_caches(self):
+        self.assertTrue(ci_plan.changes_cache_inputs({'files': [{'filename': 'Cargo.lock'}]}))
+        self.assertTrue(ci_plan.changes_cache_inputs({'files': [{'filename': 'rust-toolchain.toml'}]}))
+        self.assertFalse(ci_plan.changes_cache_inputs({'files': [{'filename': 'crates/lpm-cli/Cargo.lock.md'}]}))
+        self.assertTrue(ci_plan.changes_cache_inputs({}), 'a comparison without files may hide a lockfile change')
+        self.assertTrue(ci_plan.changes_cache_inputs({'files': [{'filename': f'f{i}'} for i in range(300)]}))
+
+
+def http_error(code, body='', headers=None):
+    message = email.message.Message()
+    for key, value in (headers or {}).items():
+        message[key] = value
+    return urllib.error.HTTPError('https://api.github.com/x', code, 'error', message, io.BytesIO(body.encode()))
+
+
+class ResponseStub:
+    def __init__(self, body):
+        self.body = body
+
+    def __enter__(self):
+        return io.BytesIO(self.body.encode())
+
+    def __exit__(self, *arguments):
+        return False
+
+
+class RetryTests(unittest.TestCase):
+    def call(self, outcomes):
+        outcomes = iter(outcomes)
+        pauses = []
+
+        def urlopen(request, timeout):
+            outcome = next(outcomes)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return ResponseStub(outcome)
+
+        api = ci_plan.github('o/r', 't', 'https://api.github.com', pause=pauses.append)
+        with patch.object(ci_plan.urllib.request, 'urlopen', urlopen):
+            result = quietly(api, 'GET', 'repos/{repo}/x')
+        return result, pauses
+
+    def test_transient_failures_are_retried(self):
+        result, pauses = self.call([
+            http_error(502), urllib.error.URLError('reset'), http_error(429, headers={'Retry-After': '7'}),
+            http_error(403, 'API rate limit exceeded'), '{"ok": true}'])
+        self.assertEqual(result, {'ok': True})
+        self.assertEqual(pauses[2], 7.0, 'Retry-After must be honoured')
+        self.assertEqual(len(pauses), 4)
+
+    def test_a_permission_error_fails_at_once(self):
+        with self.assertRaises(SystemExit):
+            self.call([http_error(403, 'Resource not accessible by integration')])
+
+    def test_retries_run_out(self):
+        with self.assertRaises(SystemExit):
+            self.call([http_error(503)] * 6)
+
+
+class FollowTests(unittest.TestCase):
+    OWN_SHA = 'd' * 40
+    REF = f'refs/heads/gh-readonly-queue/main/pr-10-{SHA}'
+
+    def queue(self, own_sha=None, top_sha=TOP_SHA, top=True):
+        entries = [entry(1, 10, 'bottom', 'main', sha=own_sha or self.OWN_SHA)]
+        if top:
+            entries.append(entry(2, 12, 'top', 'bottom', sha=top_sha))
+        return entries
+
+    def follow(self, rounds, merged=False, deadline_minutes=60):
+        """Each round is (queue entries, CI gate check runs on the followed build)."""
+        rounds = iter(rounds)
+        current = {}
+        clock = iter(range(0, 10_000_000, 60))
+
+        def api(method, path, body=None):
+            if method == 'POST':
+                if 'mergeQueue' in body['query']:
+                    current['entries'], current['gates'] = next(rounds)
+                    return {'data': {'repository': {'mergeQueue': {'entries': {'nodes': current['entries']}}}}}
+                self.assertEqual(body['variables']['number'], 10)
+                return {'data': {'repository': {'pullRequest': {'merged': merged}}}}
+            followed = next(e for e in current['entries'] if e['pullRequest']['number'] == 12)['headCommit']['oid']
+            self.assertIn(f'commits/{followed}/check-runs?', path)
+            self.assertIn('check_name=CI+gate', path)
+            return {'check_runs': current['gates']}
+
+        arguments = ci_plan.argparse.Namespace(branch='main', interval=0, deadline_minutes=deadline_minutes)
+        environment = {'GITHUB_REPOSITORY': 'o/r', 'GITHUB_TOKEN': 't', 'GITHUB_SHA': self.OWN_SHA,
+                       'MERGE_GROUP_HEAD_REF': self.REF}
+        with patch.dict(os.environ, environment), patch.object(ci_plan, 'github', return_value=api):
+            return quietly(ci_plan.run_follow, arguments, clock=lambda: next(clock), pause=lambda seconds: None)
+
+    def gate(self, status, conclusion=None):
+        return [{'id': 1, 'name': 'CI gate', 'status': status, 'conclusion': conclusion, 'app': {'slug': 'github-actions'}}]
+
+    def test_a_member_passes_once_the_build_it_follows_passes(self):
+        self.assertEqual(self.follow([
+            (self.queue(), []),
+            (self.queue(), self.gate('in_progress')),
+            (self.queue(), self.gate('completed', 'success')),
+            (self.queue(), []),
+        ]), 0)
+
+    def test_a_member_follows_its_tops_new_build_when_the_queue_rebuilds_it(self):
+        self.assertEqual(self.follow([
+            (self.queue(), self.gate('in_progress')),
+            (self.queue(top_sha='c' * 40), self.gate('completed', 'success')),
+            (self.queue(top_sha='c' * 40), []),
+        ]), 0)
+
+    def test_a_passing_gate_counts_only_if_its_build_is_still_queued_after_it_is_read(self):
+        rebuilt_meanwhile = [
+            (self.queue(), self.gate('completed', 'success')),
+            (self.queue(top_sha='c' * 40), []),
+            (self.queue(top_sha='c' * 40), self.gate('completed', 'failure')),
+        ]
+        self.assertEqual(self.follow(rebuilt_meanwhile), 1, 'the old build passed, the rebuilt one failed')
+        removed_meanwhile = [(self.queue(), self.gate('completed', 'success')), (self.queue(top=False), [])]
+        self.assertEqual(self.follow(removed_meanwhile), 1)
+        merged_meanwhile = [(self.queue(), self.gate('completed', 'success')), ([], [])]
+        self.assertEqual(self.follow(merged_meanwhile, merged=True), 0, 'the group merged with this entry in it')
+
+    def test_a_member_fails_when_nothing_above_it_is_still_being_built(self):
+        self.assertEqual(self.follow([(self.queue(), []), (self.queue(top=False), [])]), 1)
+
+    def test_a_member_whose_own_group_was_rebuilt_stops_waiting(self):
+        self.assertEqual(self.follow([(self.queue(), []), (self.queue(own_sha='e' * 40), [])]), 1)
+
+    def test_a_member_that_already_merged_with_its_group_passes(self):
+        self.assertEqual(self.follow([(self.queue(), []), ([], [])], merged=True), 0)
+
+    def test_a_member_that_left_the_queue_unmerged_fails(self):
+        self.assertEqual(self.follow([(self.queue(), []), ([], [])], merged=False), 1)
+
+    def test_a_member_fails_when_the_build_it_follows_fails_or_is_cancelled(self):
+        for conclusion in ('failure', 'cancelled', 'timed_out'):
+            with self.subTest(conclusion=conclusion):
+                self.assertEqual(self.follow([(self.queue(), self.gate('completed', conclusion))]), 1)
+
+    def test_a_member_stops_waiting_before_the_queue_gives_up_on_it(self):
+        self.assertEqual(self.follow([(self.queue(), [])] * 100, deadline_minutes=3), 1)
+
+
+class PlanTests(unittest.TestCase):
+    def plan(self, event, api=None, **environment):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'output'
+            output.write_text('')
+            env = {'GITHUB_EVENT_NAME': event, 'GITHUB_REPOSITORY': 'o/r', 'GITHUB_TOKEN': 't', 'GITHUB_SHA': SHA, **environment}
+            fallback = lambda *a, **k: self.fail('no API call expected')  # noqa: E731
+            with patch.dict(os.environ, env, clear=False), patch.object(ci_plan, 'github', return_value=api or fallback):
+                quietly(ci_plan.run_plan, ci_plan.argparse.Namespace(github_output=str(output)))
+            return dict(line.split('=', 1) for line in output.read_text().splitlines())
+
+    def test_a_pull_request_needs_no_api(self):
+        self.assertEqual(self.plan('pull_request'), {
+            'mode': 'pr', 'tier': 'true', 'platform': 'false', 'post_merge': 'false', 'follow': 'false'})
+
+    def test_a_stack_member_in_the_queue_follows_the_top_build(self):
+        entries = [entry(1, 10, 'bottom', 'main'), entry(2, 11, 'top', 'bottom', sha=TOP_SHA)]
+
+        def api(method, path, body=None):
+            self.assertEqual(path, 'graphql')
+            self.assertEqual(body['variables'], {'owner': 'o', 'name': 'r', 'branch': 'main'})
+            return {'data': {'repository': {'mergeQueue': {'entries': {'nodes': entries}}}}}
+
+        outputs = self.plan('merge_group', api, MERGE_GROUP_HEAD_REF=f'refs/heads/gh-readonly-queue/main/pr-10-{SHA}',
+                            MERGE_GROUP_BASE_REF='refs/heads/main', MERGE_FREEZE='')
+        self.assertEqual((outputs['mode'], outputs['follow'], outputs['tier']), ('follow', 'true', 'false'))
+
+    def test_a_freeze_fails_the_queue_without_reading_it(self):
+        outputs = self.plan('merge_group', lambda *a, **k: self.fail('the queue must not be read'),
+                            MERGE_GROUP_HEAD_REF=f'gh-readonly-queue/main/pr-10-{SHA}',
+                            MERGE_GROUP_BASE_REF='refs/heads/main', MERGE_FREEZE='0.90.0 is being promoted')
+        self.assertEqual(outputs['mode'], 'frozen')
+
+    def push_api(self, jobs, files=None):
+        def api(method, path, body=None):
+            if '/actions/workflows/ci.yml/runs?' in path:
+                for expected in ('event=merge_group', f'head_sha={SHA}'):
+                    self.assertIn(expected, path)
+                self.assertNotIn('status=', path, 'the queue run may still be finishing when main is pushed')
+                return {'workflow_runs': [{'id': 77}]}
+            if '/actions/runs/77/jobs?' in path:
+                return {'jobs': jobs}
+            if '/compare/' in path:
+                self.assertIn(f'compare/{"c" * 40}...{SHA}', path)
+                return {'files': files or [{'filename': 'crates/lpm-cli/src/main.rs'}]}
+            self.fail(f'unexpected call {path}')
+        return api
+
+    BUILT = [{'name': 'CI gate', 'conclusion': 'success'}, {'name': ci_plan.FOLLOW_JOB, 'conclusion': 'skipped'}]
+
+    def test_a_push_the_queue_built_and_passed_only_mirrors_it(self):
+        self.assertEqual(self.plan('push', self.push_api(self.BUILT), PUSH_BEFORE='c' * 40)['mode'], 'mirror')
+
+    def test_a_push_whose_queue_run_only_followed_runs_everything(self):
+        followed = [{'name': 'CI gate', 'conclusion': 'success'}, {'name': ci_plan.FOLLOW_JOB, 'conclusion': 'success'}]
+        self.assertEqual(self.plan('push', self.push_api(followed), PUSH_BEFORE='c' * 40)['mode'], 'full')
+
+    def test_a_push_changing_the_lockfile_runs_everything(self):
+        api = self.push_api(self.BUILT, files=[{'filename': 'Cargo.lock'}])
+        self.assertEqual(self.plan('push', api, PUSH_BEFORE='c' * 40)['mode'], 'full')
+
+    def test_a_push_without_a_previous_commit_runs_everything(self):
+        for before in ('0' * 40, ''):
+            with self.subTest(before=before):
+                self.assertEqual(self.plan('push', self.push_api(self.BUILT), PUSH_BEFORE=before)['mode'], 'full')
+
+    def test_a_push_the_queue_never_tested_runs_everything(self):
+        self.assertEqual(self.plan('push', lambda *a, **k: {'workflow_runs': []}, PUSH_BEFORE='c' * 40)['mode'], 'full')
+
+
+class WorkflowAgreementTests(unittest.TestCase):
+    def test_the_gate_waits_for_every_job_the_modes_name(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        gate = re.search(r'^  gate:\n((?:    .*\n|\n)+)', workflow, re.M)
+        self.assertIsNotNone(gate, 'ci.yml has no gate job')
+        needs = re.search(r'^    needs: \[([^\]]+)\]$', gate.group(1), re.M).group(1)
+        jobs = {job.strip() for job in needs.split(',')}
+        named = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE | ci_plan.FOLLOW | {'plan'}
+        self.assertEqual(jobs, named)
+        for job in named:
+            self.assertRegex(workflow, rf'(?m)^  {re.escape(job)}:$', f'ci.yml has no {job} job')
+
+    def test_the_follow_job_has_the_name_mirror_mode_looks_for(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        follow = re.search(r'^  follow:\n((?:    .*\n|\n)+)', workflow, re.M).group(1)
+        self.assertIn(f'    name: {ci_plan.FOLLOW_JOB}\n', follow)
+
+
+if __name__ == '__main__':
+    unittest.main()

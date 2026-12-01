@@ -66,20 +66,17 @@ The **Windows clippy** CI job checks `x86_64-pc-windows-msvc`. Its lint results 
 
 List the exact commands and results in the pull request. The current [CI workflow](.github/workflows/ci.yml) is authoritative for additional platform, shell, npm, audit, and release checks.
 
-Every pull request runs the whole workspace test suite on Linux, split across two runners. The required **Fast tests** check passes when both halves and the special-environment tests (keyring, user namespaces, Swift, release-mode signing) pass.
+### CI and the merge queue
 
-### Full CI
+`main` takes changes only through GitHub's merge queue, and branch protection requires one check, **CI gate**. A plan job reads each run's event and picks what it tests ([`scripts/ci/ci-plan.py`](scripts/ci/ci-plan.py)):
 
-The Windows filesystem gate and the focused macOS workspace tests take most of a run's runner time. The focused macOS suite runs every crate's tests and the workflow tests whose source has macOS-specific code; Linux runs the other workflow tests. A pull request's CI leaves both to the [Full CI workflow](.github/workflows/full-ci.yml), which runs them once for a whole stack:
+- **Pull request:** the whole workspace test suite on Linux, split across two runners, plus lint, clippy on every platform, the special-environment tests (keyring, user namespaces, Swift, release-mode signing) and the release, musl, HTTP/3, Miri and engine checks.
+- **Merge queue:** the same on the commit that will land, which also holds the entries ahead of it, plus the platform tier: the Windows filesystem gate and the focused macOS workspace tests. The focused macOS suite runs every crate's tests and the workflow tests whose source has macOS-specific code; Linux runs the other workflow tests.
+- **Stacks:** `gh stack merge` queues every member, and the queue builds each on top of the ones ahead of it. The queue builds five entries at a time. A member waits for the highest member of its stack being built behind it, instead of building again, and fails with it, so a nine-member stack costs two builds and its batches land whole. A member with no higher member being built builds for itself. `gh stack merge` refuses while the members' pull request checks are still running.
+- **Push to `main`:** a commit the queue built and passed only runs the hoisted-mode audit, unless it changes `Cargo.lock` or `rust-toolchain.toml`. Anything else on `main`, and the daily scheduled run, runs every tier, which also keeps `main`'s caches current.
+- **Freeze:** while a release is being promoted, set the `MERGE_FREEZE` repository variable (`gh variable set MERGE_FREEZE --body "<reason>"`). Queue entries fail and leave the queue, including entries already building when it was set; enqueue them again once the variable is deleted. Before promoting, check that the queue is empty.
 
-- They run on the pull request no other branch builds on: a pull request on its own, or the top of a stack. That head holds every commit of the members below it.
-- When they pass, the workflow sets the `Full CI` status, which `main` requires, on that head and on each stack member the head contains. A member pushed on its own afterward loses the status until the top is rebased onto it and passes again.
-- A draft pull request doesn't run them, so a stack with a draft on top gets no status until the draft is marked ready.
-- To merge only the lower part of a stack, add the `full-ci` label to the highest pull request you are merging, so the tier runs on the tree that lands. `gh workflow run full-ci.yml --ref <branch>` does the same for any branch.
-
-Pushes to `main` still run both, with the rest of CI.
-
-Release verification, before every nightly and stable release is built, runs what pull requests leave out: the Windows gate on ARM64, the 100,000-file extractor stress tests on both Windows architectures, every macOS workspace test, and the Windows compat audit.
+Release verification, before every nightly and stable release is built, runs what the queue leaves out: the Windows gate on ARM64, the 100,000-file extractor stress tests on both Windows architectures, every macOS workspace test, and the Windows compat audit.
 
 ## Contracts and documentation
 

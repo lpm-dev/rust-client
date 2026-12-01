@@ -8,12 +8,12 @@ import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
-test("live OSV contracts run separately on scheduled and manual CI", () => {
+test("live OSV contracts run separately, on the weekly schedule and by hand", () => {
   const workflow = fs.readFileSync(path.join(repoRoot, ".github/workflows/ci.yml"), "utf8")
     .replaceAll("\r\n", "\n");
   const job = workflow.match(/^  osv-live:\n([\s\S]*?)(?=^  [a-z][\w-]*:)/m)?.[1];
   assert.ok(job, "missing separate live OSV job");
-  assert.match(job, /if: github\.event_name == 'workflow_dispatch' \|\| github\.event_name == 'schedule'/);
+  assert.match(job, /^    if: github\.event_name == 'workflow_dispatch' \|\| github\.event\.schedule == '0 9 \* \* 1'$/m);
   assert.match(job, /cargo build --locked -p lpm-cli --bin lpm-rs/);
   assert.match(job, /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-workflows --test osv_live --run-ignored only/);
   assert.doesNotMatch(job, /continue-on-error|LPM_OSV_URL/);
@@ -43,13 +43,8 @@ test("CI compiles experimental HTTP/3 with the required reqwest cfg", () => {
   const workflow = fs
     .readFileSync(path.join(repoRoot, ".github/workflows/ci.yml"), "utf8")
     .replaceAll("\r\n", "\n");
-  const start = workflow.indexOf("\n  experimental-http3:\n");
-  const end = workflow.indexOf("\n  test:\n", start + 1);
-
-  assert.notEqual(start, -1, "missing experimental-http3 CI job");
-  assert.notEqual(end, -1, "experimental-http3 job must run before the test job");
-
-  const job = workflow.slice(start, end);
+  const job = ciJob(workflow, "experimental-http3");
+  assert.ok(job, "missing experimental-http3 CI job");
   assert.match(job, /^\s+RUSTFLAGS: "--cfg reqwest_unstable"$/m);
   assert.match(job, /cargo check --locked -p lpm-registry --all-features/);
   assert.match(job, /cargo check --locked -p lpm-cli --features experimental-http3/);
@@ -79,61 +74,6 @@ function ciStep(job, name) {
 function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
-
-test("the required macOS check fails unless every macOS job passes", {
-  skip: process.platform === "win32" && "runs the gate script with bash and jq",
-}, () => {
-  const workflow = readCiWorkflow();
-  const gate = ciJob(workflow, "macos-workspace");
-  assert.ok(gate, "missing macos-workspace job");
-  assert.match(gate, /^    name: macOS workspace checks$/m);
-  assert.match(gate, /^    permissions: \{\}$/m, "the gate reads no repository content");
-  assert.match(
-    gate,
-    /^    if: \$\{\{ always\(\) && !github\.event\.pull_request\.draft \}\}$/m,
-    "a gate skipped by a failed job counts as passing",
-  );
-  const needs = gate.match(/^    needs: \[([^\]]+)\]$/m)?.[1].split(",").map((job) => job.trim());
-  assert.deepEqual(needs, ["macos-workspace-tests", "macos-build-checks"]);
-  assert.match(macosWorkspaceTests(), /^    runs-on: macos-latest$/m, "macos-workspace-tests must run on macOS");
-  assert.match(ciJob(workflow, "macos-build-checks") ?? "", /^    runs-on: macos-latest$/m, "macos-build-checks must run on macOS");
-
-  const step = ciStep(gate, "Require every macOS job to pass");
-  assert.ok(step, "missing macOS gate step");
-  assert.match(step, /^          NEEDS: \$\{\{ toJSON\(needs\) \}\}$/m);
-  assert.match(
-    step,
-    /^          DEFERRED: \$\{\{ github\.event_name == 'pull_request' && 'macos-workspace-tests' \|\| '' \}\}$/m,
-    "only a pull request leaves the workspace tests to Full CI",
-  );
-  const script = step
-    .match(/^        run: \|\n((?:          .*\n|\n)+)/m)?.[1]
-    .replace(/^ {10}/gm, "");
-  assert.ok(script, "missing macOS gate script");
-
-  const gateStatus = (results, deferred = "") => {
-    const reported = Object.fromEntries(needs.map((job, index) => [job, { result: results[index], outputs: {} }]));
-    return spawnSync("bash", ["-e", "-c", script], {
-      env: { ...process.env, NEEDS: JSON.stringify(reported), DEFERRED: deferred },
-      encoding: "utf8",
-    }).status;
-  };
-  assert.equal(gateStatus(["success", "success"]), 0);
-  for (const result of ["failure", "cancelled", "skipped"]) {
-    assert.notEqual(gateStatus([result, "success"]), 0, `gate passed with ${needs[0]} ${result}`);
-    assert.notEqual(gateStatus(["success", result]), 0, `gate passed with ${needs[1]} ${result}`);
-  }
-
-  const onPullRequest = (results) => gateStatus(results, "macos-workspace-tests");
-  assert.equal(onPullRequest(["skipped", "success"]), 0, "a pull request's gate must pass without the workspace tests");
-  assert.equal(onPullRequest(["success", "success"]), 0);
-  for (const result of ["failure", "cancelled"]) {
-    assert.notEqual(onPullRequest([result, "success"]), 0, `a pull request's gate passed with ${needs[0]} ${result}`);
-  }
-  for (const result of ["failure", "cancelled", "skipped"]) {
-    assert.notEqual(onPullRequest(["skipped", result]), 0, `a pull request's gate passed with ${needs[1]} ${result}`);
-  }
-});
 
 function macosWorkspaceTests() {
   const job = ciJob(readWorkflow("macos-workspace-tests.yml"), "verify");
@@ -230,7 +170,7 @@ test("the focused macOS suite runs the workflow tests with macOS-specific code, 
 test("macOS clippy, keychain and app bundle checks run beside the workspace tests", () => {
   const job = ciJob(readCiWorkflow(), "macos-build-checks");
   assert.ok(job, "missing macos-build-checks job");
-  assert.doesNotMatch(job, /^    needs:/m);
+  assert.match(job, /^    needs: plan$/m, "the build checks must not wait for the workspace tests");
   assert.match(job, /^          cargo check --locked -p lpm-keyring$/m);
   assert.match(job, /^          cargo check --locked -p lpm-auth$/m);
   assert.match(job, /^          cargo check --locked -p lpm-vault$/m);
@@ -272,8 +212,14 @@ test("Lint builds, tests and type-checks the skills dashboard and compares its c
 test("the CI workflow token can only read the repository", () => {
   const workflow = readCiWorkflow();
   assert.match(workflow, /^permissions:\n  contents: read\n/m);
-  for (const grant of workflow.matchAll(/^ +permissions:(.*)$/gm)) {
-    assert.equal(grant[1].trim(), "{}", `a job widens the workflow token: ${grant[0].trim()}`);
+  for (const [id, job] of workflowJobs(workflow)) {
+    const grant = job.match(/^    permissions:(.*)\n((?:      .*\n)*)/m);
+    if (!grant) continue;
+    if (grant[1].trim() === "{}") continue;
+    assert.equal(grant[1].trim(), "", `job ${id} grants an unexpected token: ${grant[0]}`);
+    for (const line of grant[2].trim().split("\n")) {
+      assert.match(line.trim(), /^[a-z-]+: read$/, `job ${id} widens the workflow token beyond reading: ${line.trim()}`);
+    }
   }
 });
 
@@ -288,7 +234,7 @@ test("draft pull requests run no CI jobs, and marking one ready runs them all", 
     .filter(([, workflow]) => /^  pull_request:$|^on:.*\bpull_request\b/m.test(workflowTriggers(workflow)));
   assert.ok(pullRequestWorkflows.some(([name]) => name === "ci.yml"), "CI no longer runs on pull requests");
 
-  for (const [name, workflow] of pullRequestWorkflows.filter(([name]) => name !== "full-ci.yml")) {
+  for (const [name, workflow] of pullRequestWorkflows) {
     // Branch protection counts a skipped check as passing, so a draft's skipped
     // checks must be replaced by a full run the moment the PR is marked ready.
     const trigger = workflow.match(/^  pull_request:\n((?:    .*\n)*)/m)?.[1] ?? "";
@@ -302,11 +248,16 @@ test("draft pull requests run no CI jobs, and marking one ready runs them all", 
     assert.ok(jobs.length > 0, `${name} has no jobs`);
     for (const [id, job] of jobs) {
       const condition = job.match(/^    if: (.*)$/m)?.[1];
+      const followsPlan = /^    needs: plan$/m.test(job) && /^needs\.plan\.outputs\.[a-z_]+ == 'true'$/.test(condition ?? "");
       assert.ok(
-        condition === DRAFT_GATE || condition === DRAFT_GATE_AFTER_ANY_RESULT || skipsPullRequests(condition),
-        `${name} job ${id} must skip draft PRs and nothing else (if: ${DRAFT_GATE}), ` +
+        condition === DRAFT_GATE || condition === DRAFT_GATE_AFTER_ANY_RESULT || skipsPullRequests(condition) || followsPlan,
+        `${name} job ${id} must skip draft PRs and nothing else (if: ${DRAFT_GATE}), wait for a plan that does, ` +
           `or not run on pull requests; found ${condition ?? "no condition"}`,
       );
+      if (followsPlan) {
+        const plan = workflowJobs(workflow).find(([planId]) => planId === "plan")?.[1] ?? "";
+        assert.match(plan, /^    if: \$\{\{ !github\.event\.pull_request\.draft \}\}$/m, `${name}'s plan must skip draft PRs`);
+      }
     }
   }
 });
@@ -328,78 +279,125 @@ function skipsPullRequests(condition) {
   if (condition === "github.event_name != 'pull_request'") return true;
   return condition
     .split(" || ")
-    .every((clause) => /^github\.event_name == '(?:push|schedule|workflow_dispatch)'$/.test(clause));
+    .every((clause) =>
+      /^github\.event_name == '(?:push|schedule|workflow_dispatch)'$/.test(clause) ||
+      /^github\.event\.schedule == '[^']+'$/.test(clause));
 }
-
-const FULL_TIER = ["windows-filesystem", "macos-workspace-tests"];
-const FULL_CI_EVENTS = "(github.event.action != 'labeled' || github.event.label.name == 'full-ci')";
 
 function reusableCall(job) {
   return job.match(/^    uses: .*\n(?:    with:\n(?:      .*\n)+)?/m)?.[0];
 }
 
-test("pull request CI leaves the Windows filesystem gate and the focused macOS workspace tests to Full CI", () => {
+function planScript() {
+  return fs.readFileSync(path.join(repoRoot, "scripts/ci/ci-plan.py"), "utf8");
+}
+
+function planJobs(group) {
+  const set = planScript().match(new RegExp(`^${group} = frozenset\\(\\{([^}]*)\\}\\)`, "m"))?.[1];
+  assert.ok(set, `ci-plan.py has no ${group} set`);
+  return [...set.matchAll(/'([a-z0-9-]+)'/g)].map(([, job]) => job);
+}
+
+test("the merge queue runs CI, and nothing else sets a status branch protection reads", () => {
   const ci = readCiWorkflow();
-  const fullCi = readWorkflow("full-ci.yml");
-  for (const id of FULL_TIER) {
-    const inCi = ciJob(ci, id);
-    const inFullCi = ciJob(fullCi, id);
-    assert.ok(inCi, `ci.yml is missing ${id}, which pushes to main run`);
-    assert.ok(inFullCi, `full-ci.yml is missing ${id}`);
-    assert.match(inCi, /^    if: github\.event_name != 'pull_request'$/m, `${id} must not run in pull request CI`);
-    assert.ok(reusableCall(inCi), `${id} must call a reusable workflow`);
-    assert.equal(reusableCall(inFullCi), reusableCall(inCi), `${id} must be the same job in both workflows`);
+  assert.match(workflowTriggers(ci), /^  merge_group:\n    types: \[checks_requested\]$/m);
+  assert.ok(!fs.existsSync(path.join(repoRoot, ".github/workflows/full-ci.yml")), "the merge queue replaces Full CI");
+  for (const [file, text] of workflowFiles()) {
+    assert.doesNotMatch(text, /statuses: write/, `${file} sets commit statuses; the CI gate check is the only verdict`);
   }
-  assert.doesNotMatch(ci + fullCi, /runner: windows-11-arm|stress-tests: true|suite: full/, "release verification runs these, not pull requests");
 });
 
-test("Full CI runs its tier where the plan says, and never for a draft or an unrelated label", () => {
-  const workflow = readWorkflow("full-ci.yml");
-  const trigger = workflow.match(/^  pull_request:\n((?:    .*\n)*)/m)?.[1] ?? "";
-  assert.match(trigger, /^    branches: \[main, "codex\/\*\*", "perf\/\*\*"\]$/m);
-  assert.match(
-    trigger,
-    /^    types: \[opened, synchronize, reopened, ready_for_review, labeled\]$/m,
-    "Full CI must run again when a draft is marked ready, and when its label is added",
-  );
-  assert.match(workflow, /^  workflow_dispatch:$/m);
-  assert.match(workflow, /^permissions:\n  contents: read\n/m);
+test("every gated job waits for the plan and runs only when its tier is switched on", () => {
+  const ci = readCiWorkflow();
+  const tiers = { tier: planJobs("TIER"), platform: planJobs("PLATFORM"), post_merge: planJobs("POST_MERGE"), follow: planJobs("FOLLOW") };
+  for (const [tier, jobs] of Object.entries(tiers)) {
+    assert.ok(jobs.length > 0, `the ${tier} tier has no jobs`);
+    for (const id of jobs) {
+      const job = ciJob(ci, id);
+      assert.ok(job, `ci.yml is missing ${id}`);
+      assert.match(job, /^    needs: plan$/m, `${id} must wait for the plan`);
+      assert.match(job, new RegExp(`^    if: needs\\.plan\\.outputs\\.${tier} == 'true'$`, "m"), `${id} must run only in the ${tier} tier`);
+    }
+  }
+  for (const id of tiers.platform) {
+    assert.ok(reusableCall(ciJob(ci, id)), `${id} must call a reusable workflow`);
+  }
+  assert.doesNotMatch(reusableCall(ciJob(ci, "windows-filesystem")), /runner: windows-11-arm|stress-tests: true/, "release verification runs these");
+  assert.doesNotMatch(reusableCall(ciJob(ci, "macos-workspace-tests")), /suite: full/, "release verification runs the full macOS suite");
+});
 
+test("the plan reads the merge group, the freeze switch and nothing it could change", () => {
+  const plan = ciJob(readCiWorkflow(), "plan");
+  assert.ok(plan, "missing plan job");
+  assert.match(plan, /^    if: \$\{\{ !github\.event\.pull_request\.draft \}\}$/m);
+  assert.match(plan, /^    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n/m);
+  for (const output of ["mode", "tier", "platform", "post_merge", "follow"]) {
+    assert.match(plan, new RegExp(`^      ${output}: \\$\\{\\{ steps\\.plan\\.outputs\\.${output} \\}\\}$`, "m"));
+  }
+  const step = ciStep(plan, "Choose what this run tests") ?? "";
+  assert.match(step, /^          MERGE_GROUP_HEAD_REF: \$\{\{ github\.event\.merge_group\.head_ref \}\}$/m);
+  assert.match(step, /^          MERGE_GROUP_BASE_REF: \$\{\{ github\.event\.merge_group\.base_ref \}\}$/m);
+  assert.match(step, /^          MERGE_FREEZE: \$\{\{ vars\.MERGE_FREEZE \}\}$/m);
+  assert.match(step, /^          PUSH_BEFORE: \$\{\{ github\.event\.before \}\}$/m, "a push that changes the lockfile must rebuild main's caches");
+  assert.match(step, /^        run: python3 scripts\/ci\/ci-plan\.py plan --github-output "\$GITHUB_OUTPUT"$/m);
+});
+
+test("a stack member in the merge queue waits for its top's verdict, and stops in time for its gate", () => {
+  const follow = ciJob(readCiWorkflow(), "follow");
+  assert.ok(follow, "missing follow job");
+  assert.match(follow, /^    permissions:\n      checks: read\n      contents: read\n      pull-requests: read\n/m);
+  const minutes = Number(follow.match(/^    timeout-minutes: (\d+)$/m)?.[1]);
+  const step = ciStep(follow, "Wait for the stack's top") ?? "";
+  const deadline = Number(step.match(/--deadline-minutes (\d+)$/m)?.[1]);
+  assert.ok(deadline >= 150, "a member must outwait its top's platform tier");
+  assert.ok(deadline < minutes && minutes < 180, "the wait must end before the job's timeout, and both before the queue's 180 minutes");
+  assert.match(step, /^          MERGE_GROUP_HEAD_REF: \$\{\{ github\.event\.merge_group\.head_ref \}\}$/m);
+  assert.match(step, /^          BASE_BRANCH: \$\{\{ github\.event\.merge_group\.base_ref \}\}$/m);
+  assert.match(
+    step,
+    /^        run: python3 scripts\/ci\/ci-plan\.py follow --branch "\$\{BASE_BRANCH#refs\/heads\/\}" --deadline-minutes \d+$/m,
+  );
+});
+
+test("no run on main replaces another's pending verification, and a rebuilt merge group replaces its dead run", () => {
+  const ci = readCiWorkflow();
   assert.ok(
-    workflow.includes(
-      "  group: full-ci-${{ github.event_name == 'pull_request' && " + FULL_CI_EVENTS +
-        " && format('pr-{0}', github.event.pull_request.number) || github.run_id }}\n  cancel-in-progress: true\n",
+    ci.includes(
+      "concurrency:\n  group: ci-${{ github.event_name == 'push' && github.sha || format('{0}-{1}', github.event_name, github.ref) }}\n" +
+        "  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}\n",
     ),
-    "an unrelated label must not cancel the pull request's run",
+    "each push to main needs its own group, so a release candidate's push run is never cancelled while pending",
   );
+});
 
-  const jobs = Object.fromEntries(workflowJobs(workflow));
-  assert.deepEqual(Object.keys(jobs), ["plan", ...FULL_TIER, "report"]);
-  assert.ok(
-    jobs.plan.includes(`    if: \${{ !github.event.pull_request.draft && ${FULL_CI_EVENTS} }}\n`),
-    "the plan must skip drafts and labels other than full-ci",
-  );
-  assert.match(jobs.plan, /^      run: \$\{\{ steps\.plan\.outputs\.run \}\}$/m);
-  assert.match(
-    jobs.plan,
-    /^          LABELED: \$\{\{ contains\(github\.event\.pull_request\.labels\.\*\.name, 'full-ci'\) && 'yes' \|\| '' \}\}$/m,
-  );
-  for (const id of FULL_TIER) {
-    assert.match(jobs[id], /^    needs: plan$/m, `${id} must wait for the plan`);
-    assert.match(jobs[id], /^    if: \$\{\{ needs\.plan\.outputs\.run == 'true' \}\}$/m, `${id} must follow the plan`);
+test("main runs every tier daily, and the real-world audits weekly", () => {
+  const triggers = workflowTriggers(readCiWorkflow());
+  const crons = [...triggers.matchAll(/^    - cron: "([^"]+)"$/gm)].map(([, cron]) => cron);
+  assert.deepEqual(crons, ["30 4 * * 0,2-6", "0 9 * * 1"], "one scheduled run each day, Mondays' also running the weekly audits");
+  for (const id of ["osv-live", "fuzz-smoke", "realworld-audit", "top-npm-audit"]) {
+    assert.match(
+      ciJob(readCiWorkflow(), id) ?? "",
+      /^    if: github\.event_name == 'workflow_dispatch' \|\| github\.event\.schedule == '0 9 \* \* 1'$/m,
+      `${id} runs weekly and by hand`,
+    );
   }
+  assert.match(planScript(), /^def mode_for\(event,[^\n]*\n(?:.*\n)*?    return 'full'$/m, "scheduled runs take every tier");
+});
 
-  assert.match(jobs.report, new RegExp(`^    needs: \\[plan, ${FULL_TIER.join(", ")}\\]$`, "m"));
-  assert.match(
-    jobs.report,
-    /^    if: \$\{\{ !cancelled\(\) && needs\.plan\.outputs\.run == 'true' \}\}$/m,
-    "the result must be reported when a tier job fails, and not when the run is replaced",
-  );
-  assert.match(jobs.report, /^    permissions:\n      contents: read\n      pull-requests: read\n      statuses: write\n/m);
-  assert.match(jobs.report, /^          NEEDS: \$\{\{ toJSON\(needs\) \}\}$/m);
-  for (const [id, job] of Object.entries(jobs)) {
-    if (id !== "report") assert.doesNotMatch(job, /^    permissions:/m, `${id} must not widen the workflow token`);
-  }
+test("the CI gate gives the verdict after every gated job, whatever their results", () => {
+  const ci = readCiWorkflow();
+  const gate = ciJob(ci, "gate");
+  assert.ok(gate, "missing CI gate");
+  assert.match(gate, /^    name: CI gate$/m, "branch protection requires the check by this name");
+  assert.match(gate, /^    if: \$\{\{ always\(\) && !github\.event\.pull_request\.draft \}\}$/m);
+  const needs = gate.match(/^    needs: \[([^\]]+)\]$/m)?.[1].split(",").map((job) => job.trim()).sort();
+  const gated = ["plan", ...planJobs("TIER"), ...planJobs("PLATFORM"), ...planJobs("POST_MERGE"), ...planJobs("FOLLOW")].sort();
+  assert.deepEqual(needs, gated);
+  const step = ciStep(gate, "Require every job this run needs") ?? "";
+  assert.match(step, /^          NEEDS: \$\{\{ toJSON\(needs\) \}\}$/m);
+  assert.match(step, /^          MODE: \$\{\{ needs\.plan\.outputs\.mode \}\}$/m);
+  assert.match(step, /^          MERGE_FREEZE: \$\{\{ vars\.MERGE_FREEZE \}\}$/m, "an entry already building must not land after a freeze");
+  assert.match(step, /^        run: python3 scripts\/ci\/ci-plan\.py verdict --mode "\$MODE"$/m);
 });
 
 function workflowFiles() {
@@ -592,35 +590,10 @@ test("every test run under the retrying profile annotates its retried tests", ()
   assert.doesNotMatch(gate, /python3 scripts\/ci\/nextest-run\.py/, "Windows runners call Python `python`");
 });
 
-test("Fast tests passes only when every Linux test job passes", {
-  skip: process.platform === "win32" && "runs the gate script with bash and jq",
-}, () => {
-  const gate = ciJob(readCiWorkflow(), "test");
-  assert.ok(gate, "missing Fast tests gate");
-  assert.match(gate, /^    name: Fast tests$/m, "branch protection requires the check by this name");
-  assert.match(gate, /^    permissions: \{\}$/m);
-  assert.match(gate, /^    if: \$\{\{ always\(\) && !github\.event\.pull_request\.draft \}\}$/m);
-  const needs = gate.match(/^    needs: \[([^\]]+)\]$/m)?.[1].split(",").map((job) => job.trim());
-  assert.deepEqual(needs, ["workspace-tests", "special-tests"]);
-  const script = ciStep(gate, "Require every Linux test job to pass")
-    ?.match(/^        run: \|\n((?:          .*\n|\n)+)/m)?.[1]
-    .replace(/^ {10}/gm, "");
-  assert.ok(script, "missing Fast tests gate script");
-  const gateStatus = (results) => spawnSync("bash", ["-e", "-c", script], {
-    env: { ...process.env, NEEDS: JSON.stringify(Object.fromEntries(needs.map((job, i) => [job, { result: results[i] }]))) },
-    encoding: "utf8",
-  }).status;
-  assert.equal(gateStatus(["success", "success"]), 0);
-  for (const result of ["failure", "cancelled", "skipped"]) {
-    assert.notEqual(gateStatus([result, "success"]), 0, `Fast tests passed with workspace-tests ${result}`);
-    assert.notEqual(gateStatus(["success", result]), 0, `Fast tests passed with special-tests ${result}`);
-  }
-});
-
 test("every pull request runs the whole workspace test suite on Linux", () => {
   const job = ciJob(readCiWorkflow(), "workspace-tests");
   assert.ok(job, "missing Linux workspace tests");
-  assert.match(job, /^    if: \$\{\{ !github\.event\.pull_request\.draft \}\}$/m);
+  assert.ok(planJobs("TIER").includes("workspace-tests"), "the workspace tests must run in the pull request tier");
   const partitions = job.match(/^        partition: \[([^\]]+)\]$/m)?.[1].split(",").map((n) => Number(n.trim()));
   assert.ok(partitions?.length > 0, "missing partition matrix");
   assert.deepEqual(partitions, partitions.map((_, i) => i + 1), "partitions must be numbered from 1");
@@ -694,4 +667,27 @@ test("each cargo build cache belongs to one job, so one job's first save can't f
     }
   }
   assert.ok(owners.size > 5, "build caches are no longer restored");
+});
+
+test("only ci.yml's gate can report the CI gate check", () => {
+  for (const [file, text] of workflowFiles()) {
+    const gates = [...text.matchAll(/^    name: CI gate$/gm)];
+    assert.equal(gates.length, file === ".github/workflows/ci.yml" ? 1 : 0, `${file} reports a check named CI gate`);
+    assert.doesNotMatch(text, /^\s+(?:checks|statuses): write$/m, `${file} can write checks or statuses that branch protection reads`);
+  }
+});
+
+test("every ci.yml job that can run in the merge queue feeds the gate", () => {
+  const ci = readCiWorkflow();
+  const gate = ciJob(ci, "gate");
+  const needs = new Set(gate.match(/^    needs: \[([^\]]+)\]$/m)[1].split(",").map((job) => job.trim()));
+  const outsideQueue = (condition) =>
+    condition !== undefined &&
+    condition.split(" || ").every((clause) =>
+      /^github\.event_name == '(?:push|schedule|workflow_dispatch)'$/.test(clause) ||
+      /^github\.event\.schedule == '[^']+'$/.test(clause));
+  for (const [id, job] of workflowJobs(ci)) {
+    if (id === "gate" || needs.has(id)) continue;
+    assert.ok(outsideQueue(job.match(/^    if: (.*)$/m)?.[1]), `${id} can run in the merge queue without the gate waiting for it`);
+  }
 });
