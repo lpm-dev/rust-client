@@ -90,10 +90,14 @@ mod unix {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn source_package_optional_select_preserves_unset_and_explicit_defaults() {
+    async fn source_package_optional_select_starts_at_its_saved_answer_its_default_or_none() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        for default in [None, Some("b")] {
+        for (default, saved, delivered) in [
+            (None, None, None),
+            (Some("b"), None, Some("b")),
+            (Some("b"), Some("a"), Some("a")),
+        ] {
             let server = MockServer::start().await;
             let project = TempDir::new().unwrap();
             let home = TempDir::new().unwrap();
@@ -110,6 +114,7 @@ mod unix {
             let config = serde_json::json!({
                 "configSchema":{"variant":field},
                 "files":[
+                    {"src":"always.txt"},
                     {"src":"a.txt","include":"when","condition":{"variant":"a"}},
                     {"src":"b.txt","include":"when","condition":{"variant":"b"}}
                 ]
@@ -124,6 +129,7 @@ mod unix {
                     br#"{"name":"optional-select-source","version":"1.0.0"}"#.to_vec(),
                 ),
                 ("lpm.config.json", serde_json::to_vec(&config).unwrap()),
+                ("always.txt", b"always".to_vec()),
                 ("a.txt", b"variant a".to_vec()),
                 ("b.txt", b"variant b".to_vec()),
             ] {
@@ -156,32 +162,48 @@ mod unix {
                 .respond_with(ResponseTemplate::new(200).set_body_bytes(tarball))
                 .mount(&server)
                 .await;
-            let command = common::lpm_command(
-                project.path(),
-                home.path(),
-                Some(&server.uri()),
-                &[
+            let add = |spec: &str, extra: &[&'static str]| {
+                let mut arguments = vec![
                     "add",
-                    "optional-select-source",
+                    spec,
                     "--path",
                     "vendor",
                     "--alias",
                     "@/vendor",
                     "--no-install-deps",
                     "--no-skills",
-                ],
+                ];
+                arguments.extend_from_slice(extra);
+                common::lpm_command(project.path(), home.path(), Some(&server.uri()), &arguments)
+            };
+            if let Some(saved) = saved {
+                let status = add(
+                    &format!("optional-select-source?variant={saved}"),
+                    &["--yes"],
+                )
+                .status()
+                .unwrap();
+                assert!(status.success());
+            }
+            let (status, output) = run_in_terminal(
+                add("optional-select-source", &[]),
+                &[("Select variant", b"\r")],
             );
-            let (status, output) = run_in_terminal(command, &[("Select variant", b"\r")]);
             assert!(status.success(), "{output}");
             assert!(
-                project.path().join("vendor/b.txt").exists(),
-                "Enter lost the unset or explicit default: {output}"
-            );
-            assert_eq!(
-                project.path().join("vendor/a.txt").exists(),
-                default.is_none(),
+                project.path().join("vendor/always.txt").exists(),
                 "{output}"
             );
+            for variant in ["a", "b"] {
+                assert_eq!(
+                    project
+                        .path()
+                        .join(format!("vendor/{variant}.txt"))
+                        .exists(),
+                    delivered == Some(variant),
+                    "Enter didn't keep the starting answer {delivered:?}: {output}"
+                );
+            }
         }
     }
 

@@ -303,6 +303,235 @@ async fn encoded_configuration_and_empty_selection_control_files_and_dependencie
     assert_eq!(project.read_file("package.json"), original_manifest);
 }
 
+/// The files and the number of dependencies `lpm add --dry-run --json`
+/// plans for `spec`.
+fn planned_delivery(project: &TempProject, registry: &str, spec: &str) -> (Vec<String>, u64) {
+    let output = lpm_with_registry(project, registry)
+        .args([
+            "add",
+            spec,
+            "--path",
+            "lib",
+            "--yes",
+            "--dry-run",
+            "--json",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let preview: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut files: Vec<String> = preview["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap().to_string())
+        .collect();
+    files.sort();
+    (files, preview["dependencies_count"].as_u64().unwrap())
+}
+
+#[tokio::test]
+async fn unanswered_questions_select_files_and_dependencies_alike() {
+    let mock = MockRegistry::start().await;
+    let package = "unanswered-questions-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({
+            "configSchema": {
+                "parts": {"type": "select", "multiSelect": true, "options": ["cn", "slug"]},
+                "dates": {"type": "select", "options": ["intl", "dayjs"]},
+                "tests": {"type": "boolean"}
+            },
+            "files": [
+                {"src": "base.ts"},
+                {"src": "cn.ts", "include": "when", "condition": {"parts": "cn"}},
+                {"src": "slug.ts", "include": "when", "condition": {"parts": "slug"}},
+                {"src": "intl.ts", "dest": "date.ts", "include": "when", "condition": {"dates": "intl"}},
+                {"src": "dayjs.ts", "dest": "date.ts", "include": "when", "condition": {"dates": "dayjs"}},
+                {"src": "with-tests.ts", "include": "when", "condition": {"tests": true}},
+                {"src": "without-tests.ts", "include": "when", "condition": {"tests": false}}
+            ],
+            "dependencies": {
+                "parts": {"cn": ["clsx@^2"], "slug": ["slugify@^1"]},
+                "dates": {"dayjs": ["dayjs@^1"]},
+                "tests": {"true": ["vitest@^5"]}
+            }
+        }),
+        &[
+            ("base.ts", b"base"),
+            ("cn.ts", b"cn"),
+            ("slug.ts", b"slug"),
+            ("intl.ts", b"intl"),
+            ("dayjs.ts", b"dayjs"),
+            ("with-tests.ts", b"tests"),
+            ("without-tests.ts", b"no tests"),
+        ],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    let (files, dependencies) = planned_delivery(&project, &mock.url(), package);
+
+    assert_eq!(files, ["base.ts", "cn.ts", "slug.ts", "without-tests.ts"]);
+    assert_eq!(
+        dependencies, 2,
+        "an unanswered multi-select brings every option's dependencies with its files"
+    );
+}
+
+#[tokio::test]
+async fn an_explicitly_empty_answer_selects_no_option_even_when_the_field_has_a_default() {
+    let mock = MockRegistry::start().await;
+    let package = "explicit-none-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({
+            "configSchema": {
+                "variant": {"type": "select", "options": ["a", "b"], "default": "a"},
+                "tests": {"type": "boolean", "default": true}
+            },
+            "files": [
+                {"src": "base.ts"},
+                {"src": "a.ts", "include": "when", "condition": {"variant": "a"}},
+                {"src": "b.ts", "include": "when", "condition": {"variant": "b"}},
+                {"src": "test.ts", "include": "when", "condition": {"tests": true}}
+            ],
+            "dependencies": {"variant": {"a": ["a-dependency@1.0.0"]}}
+        }),
+        &[
+            ("base.ts", b"base"),
+            ("a.ts", b"a"),
+            ("b.ts", b"b"),
+            ("test.ts", b"test"),
+        ],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    let (files, dependencies) =
+        planned_delivery(&project, &mock.url(), &format!("{package}?variant=&tests="));
+
+    assert_eq!(files, ["base.ts"]);
+    assert_eq!(dependencies, 0);
+}
+
+#[tokio::test]
+async fn a_rerun_without_answers_keeps_the_answers_the_last_add_saved() {
+    let mock = MockRegistry::start().await;
+    let package = "saved-answers-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({
+            "configSchema": {"variant": {"type": "select", "options": ["a", "b"], "default": "a"}},
+            "files": [
+                {"src": "a.txt", "include": "when", "condition": {"variant": "a"}},
+                {"src": "b.txt", "include": "when", "condition": {"variant": "b"}}
+            ]
+        }),
+        &[("a.txt", b"a"), ("b.txt", b"b")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    let add = |spec: &str| {
+        lpm_with_registry(&project, &mock.url())
+            .args(["add", spec, "--path", "vendor", "--yes", "--no-skills"])
+            .assert()
+            .success();
+    };
+
+    add(&format!("{package}?variant=b"));
+    let record: serde_json::Value =
+        serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
+    assert_eq!(record["schemaVersion"], 2);
+    assert_eq!(
+        record["packages"][package]["config"],
+        json!({"variant": "b"})
+    );
+
+    add(package);
+    assert!(project.file_exists("vendor/b.txt"));
+    assert!(!project.file_exists("vendor/a.txt"));
+
+    add(&format!("{package}?variant=a"));
+    assert!(project.file_exists("vendor/a.txt"));
+    assert!(!project.file_exists("vendor/b.txt"));
+}
+
+#[tokio::test]
+async fn a_saved_answer_the_new_version_rejects_falls_back_to_the_default_with_a_warning() {
+    let mock = MockRegistry::start().await;
+    let package = "rejected-saved-answer-source";
+    let config = |options: serde_json::Value| {
+        json!({
+            "configSchema": {"variant": {"type": "select", "options": options, "default": "a"}},
+            "files": [
+                {"src": "a.txt", "include": "when", "condition": {"variant": "a"}},
+                {"src": "b.txt", "include": "when", "condition": {"variant": "b"}},
+                {"src": "c.txt", "include": "when", "condition": {"variant": "c"}}
+            ]
+        })
+    };
+    let files: &[(&str, &[u8])] = &[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")];
+    let first = make_source_pkg_tarball(package, "1.0.0", config(json!(["a", "b"])), files);
+    let second = make_source_pkg_tarball(package, "2.0.0", config(json!(["a", "c"])), files);
+    mock.mount_full_package_metadata_routes(
+        package,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(first)),
+            ("2.0.0", json!({}), Some(second)),
+        ],
+    )
+    .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@1.0.0?variant=b"),
+            "--path",
+            "vendor",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@2.0.0"),
+            "--path",
+            "vendor",
+            "--yes",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("no longer accepts the answer saved for 'variant'"),
+        "{stderr}"
+    );
+    assert!(project.file_exists("vendor/a.txt"));
+    assert!(!project.file_exists("vendor/b.txt"));
+    let record: serde_json::Value =
+        serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
+    assert_eq!(
+        record["packages"][package]["config"],
+        json!({"variant": "a"})
+    );
+}
+
 #[tokio::test]
 async fn mapped_javascript_imports_run_as_native_esm() {
     let mock = MockRegistry::start().await;

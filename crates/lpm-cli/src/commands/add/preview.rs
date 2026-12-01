@@ -207,6 +207,7 @@ pub(super) fn plan_package(
     version: &str,
     no_install_deps: bool,
     dependencies: &[(String, crate::save_spec::UserSaveIntent)],
+    answers: &lpm_source_config::Answers,
     preview: &mut PreviewState,
 ) -> Result<(), LpmError> {
     let mut state = match preview.state.take() {
@@ -430,6 +431,7 @@ pub(super) fn plan_package(
         previous
             .as_ref()
             .and_then(|record| record.skill_package_short.as_deref()),
+        answers.clone(),
     );
     preview.state = Some(state);
     preview.packages.push(PackagePreview {

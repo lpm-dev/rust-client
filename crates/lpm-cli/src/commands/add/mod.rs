@@ -38,11 +38,7 @@ use project::{
 };
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
-use source::{
-    collect_source_with_fallback, filter_config_files, json_value_to_config_string,
-    read_lpm_config, resolve_noninteractive_required_config_after_validation,
-    validate_declared_config_values,
-};
+use source::{collect_source_with_fallback, filter_config_files, read_lpm_config};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use swift::{SwiftTraversal, handle_swift_lpm_deps};
@@ -88,7 +84,7 @@ struct AddJsonOutput<'a> {
     dependencies_installed: usize,
     external_imports: &'a [String],
     unresolved_imports: &'a [String],
-    config: &'a HashMap<String, String>,
+    config: &'a lpm_source_config::Answers,
     alias: &'a Option<String>,
     warnings: &'a [String],
     errors: &'a [String],
@@ -687,7 +683,7 @@ async fn run_locked(
         AddRequest::SwiftDependency { name, range } => (
             add_target_for_name(review(name)?)?,
             Some(range.to_string()),
-            HashMap::new(),
+            lpm_source_config::Answers::new(),
         ),
     };
 
@@ -936,161 +932,120 @@ async fn run_locked(
         ));
     }
 
-    if let Some(config) = &lpm_config {
-        validate_declared_config_values(config, &mut inline_config)?;
-    }
+    let saved_answers = match &lpm_config {
+        Some(config) => {
+            lpm_source_config::check_answers(config, &mut inline_config)?;
+            let saved =
+                crate::added_sources_state::saved_answers(project_dir, &target.json_name())?;
+            let (usable, rejected) = lpm_source_config::usable_saved_answers(config, &saved);
+            for key in rejected {
+                let warning = format!(
+                    "{}@{version} no longer accepts the answer saved for '{}', so it is answered again",
+                    target.display(),
+                    lpm_common::sanitize_terminal_inline(&key)
+                );
+                if !json_output {
+                    output::warn(&warning);
+                }
+                swift_traversal.push_warning(warning);
+            }
+            usable
+        }
+        None => lpm_source_config::Answers::new(),
+    };
 
     // Config schema interactive prompts.
     let mut prompted_config = false;
     if let Some(config) = &lpm_config
-        && let Some(schema) = config.get("configSchema").and_then(|s| s.as_object())
-        && !yes
-        && !json_output
-        && is_tty
+        && !is_non_interactive
     {
-        for (key, field) in schema {
+        for (key, field) in config.fields() {
             if inline_config.contains_key(key) {
                 continue;
             }
             prompted_config = true;
-
-            let field_type = field
-                .get("type")
-                .and_then(|t| t.as_str())
-                .unwrap_or("string");
-            let required = field
-                .get("required")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let label = field.get("label").and_then(|l| l.as_str()).unwrap_or(key);
-            let default_val = config
-                .get("defaultConfig")
-                .and_then(|dc| dc.get(key))
-                .and_then(json_value_to_config_string)
-                .or_else(|| field.get("default").and_then(json_value_to_config_string))
-                .unwrap_or_default();
-            let safe_label = crate::prompt::untrusted(label);
-
-            match field_type {
-                "boolean" => {
-                    if !required && default_val.is_empty() {
-                        let chosen: String = cliclack::select(safe_label)
-                            .item(String::new(), "Leave unset", "")
-                            .item("true".to_string(), "Yes", "")
-                            .item("false".to_string(), "No", "")
-                            .initial_value(String::new())
-                            .interact()
-                            .map_err(prompt_err)?;
-                        if !chosen.is_empty() {
-                            inline_config.insert(key.clone(), chosen);
-                        }
-                    } else {
-                        let result = cliclack::confirm(safe_label)
-                            .initial_value(default_val == "true")
-                            .interact()
-                            .map_err(prompt_err)?;
-                        inline_config.insert(key.clone(), result.to_string());
+            let initial = lpm_source_config::initial_answer(config, key, &saved_answers);
+            let label = crate::prompt::untrusted(field.label.as_deref().unwrap_or(key));
+            let answer = match field.kind {
+                lpm_source_config::FieldKind::Boolean => cliclack::confirm(label)
+                    .initial_value(initial.as_deref() == Some("true"))
+                    .interact()
+                    .map_err(prompt_err)?
+                    .to_string(),
+                lpm_source_config::FieldKind::Select if field.multi_select => {
+                    let mut prompt = cliclack::multiselect(label).required(field.required);
+                    for option in &field.options {
+                        prompt = prompt.item(
+                            option.value().to_string(),
+                            crate::prompt::untrusted(option.label()),
+                            "",
+                        );
                     }
-                }
-                "select" => {
-                    let multi = field
-                        .get("multiSelect")
-                        .and_then(|m| m.as_bool())
-                        .unwrap_or(false);
-                    let options: Vec<(String, String)> = field
-                        .get("options")
-                        .and_then(|o| o.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| {
-                                    if let Some(s) = v.as_str() {
-                                        Some((s.to_string(), s.to_string()))
-                                    } else {
-                                        let value = v.get("value").and_then(|vv| vv.as_str())?;
-                                        let label_str = v
-                                            .get("label")
-                                            .and_then(|l| l.as_str())
-                                            .unwrap_or(value);
-                                        Some((value.to_string(), label_str.to_string()))
-                                    }
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    if options.is_empty() {
-                        continue;
-                    }
-
-                    let values: Vec<String> = options.iter().map(|(v, _)| v.clone()).collect();
-
-                    if multi {
-                        let mut ms = cliclack::multiselect(safe_label).required(required);
-                        for (value, label_str) in &options {
-                            ms = ms.item(value.clone(), crate::prompt::untrusted(label_str), "");
-                        }
-                        let defaults = default_val
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                            .map(str::to_string)
-                            .collect();
-                        ms = ms.initial_values(defaults);
-                        let selected_values: Vec<String> = ms.interact().map_err(prompt_err)?;
-                        let selected: Vec<&str> =
-                            selected_values.iter().map(|s| s.as_str()).collect();
-                        inline_config.insert(key.clone(), selected.join(","));
-                    } else {
-                        let optional_unset = !required && default_val.is_empty();
-                        let default_idx = values
-                            .iter()
-                            .position(|v| *v == default_val.as_str())
-                            .unwrap_or(0);
-                        let mut sel = cliclack::select(safe_label);
-                        if optional_unset {
-                            sel = sel.item(String::new(), "Leave unset", "");
-                            sel = sel.initial_value(String::new());
-                        }
-                        for (i, (value, label_str)) in options.iter().enumerate() {
-                            sel = sel.item(value.clone(), crate::prompt::untrusted(label_str), "");
-                            if !optional_unset && i == default_idx {
-                                sel = sel.initial_value(value.clone());
-                            }
-                        }
-                        let chosen: String = sel.interact().map_err(prompt_err)?;
-                        if !chosen.is_empty() {
-                            inline_config.insert(key.clone(), chosen);
-                        }
-                    }
-                }
-                _ => {
-                    let value: String = cliclack::input(safe_label)
-                        .default_input(&crate::prompt::untrusted(&default_val))
-                        .required(required)
+                    let initial = initial
+                        .as_deref()
+                        .unwrap_or_default()
+                        .split(',')
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    prompt
+                        .initial_values(initial)
                         .interact()
-                        .map_err(prompt_err)?;
-                    if !value.is_empty() {
-                        inline_config.insert(key.clone(), value);
-                    }
+                        .map_err(prompt_err)?
+                        .join(",")
                 }
-            }
+                lpm_source_config::FieldKind::Select => {
+                    let mut prompt = cliclack::select(label);
+                    for option in &field.options {
+                        prompt = prompt.item(
+                            option.value().to_string(),
+                            crate::prompt::untrusted(option.label()),
+                            "",
+                        );
+                    }
+                    if !field.required {
+                        prompt = prompt.item(String::new(), "None", "");
+                    }
+                    let initial = match initial {
+                        Some(value) if field.has_option(&value) => value,
+                        _ if !field.required => String::new(),
+                        _ => field.option_values().next().unwrap_or_default().to_string(),
+                    };
+                    prompt
+                        .initial_value(initial)
+                        .interact()
+                        .map_err(prompt_err)?
+                }
+                lpm_source_config::FieldKind::String => cliclack::input(label)
+                    .default_input(&crate::prompt::untrusted(
+                        initial.as_deref().unwrap_or_default(),
+                    ))
+                    .required(field.required)
+                    .interact()
+                    .map_err(prompt_err)?,
+            };
+            inline_config.insert(key.to_string(), answer);
         }
     }
-    if !is_non_interactive
-        && prompted_config
-        && let Some(config) = &lpm_config
-    {
-        validate_declared_config_values(config, &mut inline_config)?;
+    if let Some(config) = &lpm_config {
+        if prompted_config {
+            lpm_source_config::check_answers(config, &mut inline_config)?;
+        }
+        lpm_source_config::resolve_unattended(config, &mut inline_config, &saved_answers)?;
     }
-    if is_non_interactive && let Some(config) = &lpm_config {
-        resolve_noninteractive_required_config_after_validation(config, &mut inline_config)?;
-    }
+    let selection = lpm_config
+        .as_ref()
+        .map(|config| lpm_source_config::Selection::new(config, &inline_config));
+    let delivered_answers = if lpm_config.is_some() {
+        inline_config.clone()
+    } else {
+        lpm_source_config::Answers::new()
+    };
 
     // Detect ecosystem and determine target.
     let ecosystem = lpm_config
         .as_ref()
-        .and_then(|c| c.get("ecosystem").and_then(|v| v.as_str()))
-        .unwrap_or("js");
+        .map_or("js", |config| config.ecosystem.as_str());
     let framework = if ecosystem == "swift" {
         "swift".to_string()
     } else {
@@ -1134,14 +1089,12 @@ async fn run_locked(
     let target_root_planned = planned_target_root(&target_dir)?;
 
     // Build file list (config-based, lpm.source fallback, or all files).
-    let files = if let Some(config) = &lpm_config {
-        if let Some(files_arr) = config.get("files").and_then(|f| f.as_array()) {
-            filter_config_files(temp_dir.path(), files_arr, &inline_config)?
-        } else {
-            collect_source_with_fallback(temp_dir.path())?
-        }
-    } else {
-        collect_source_with_fallback(temp_dir.path())?
+    let rules = lpm_config
+        .as_ref()
+        .and_then(|config| config.files.as_deref());
+    let files = match (rules, &selection) {
+        (Some(rules), Some(selection)) => filter_config_files(temp_dir.path(), rules, selection)?,
+        _ => collect_source_with_fallback(temp_dir.path())?,
     };
 
     if files.is_empty() {
@@ -1157,10 +1110,11 @@ async fn run_locked(
         &files,
         dry_run.then_some(&swift_traversal.preview),
     )?;
-    let planned_dependency_entries = if lpm_config.is_some() {
-        collect_source_pkg_deps(&lpm_config, &inline_config, temp_dir.path())?
-    } else {
-        Vec::new()
+    let planned_dependency_entries = match (&lpm_config, &selection) {
+        (Some(config), Some(selection)) => {
+            collect_source_pkg_deps(config, selection, temp_dir.path())?
+        }
+        _ => Vec::new(),
     };
 
     preflight_no_manifest_with_deps(
@@ -1172,8 +1126,7 @@ async fn run_locked(
     // Prepare import rewriting.
     let author_alias = lpm_config
         .as_ref()
-        .and_then(|c| c.get("importAlias"))
-        .and_then(|v| v.as_str())
+        .and_then(|config| config.import_alias.as_deref())
         .and_then(crate::lpm_config::import_alias_prefix);
 
     // Detect buyer alias from tsconfig/jsconfig, then prompt to confirm.
@@ -1256,6 +1209,7 @@ async fn run_locked(
             &version,
             no_install_deps,
             &planned_dependency_entries,
+            &delivered_answers,
             &mut swift_traversal.preview,
         )?;
         if ecosystem == "swift" {
@@ -1902,6 +1856,7 @@ async fn run_locked(
         created_directories,
         tracked_dependencies,
         tracked_skill_short,
+        delivered_answers,
     );
     crate::added_sources_state::write_state(project_dir, &added_sources_state)?;
     for path in &added_sources_state_paths {
