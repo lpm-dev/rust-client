@@ -3248,5 +3248,5 @@ where
     if let Some(report) = report_capture::take(&capture) {
         report_capture::emit_install_json(&report);
     }
-    completion.into_result()
+    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
 }

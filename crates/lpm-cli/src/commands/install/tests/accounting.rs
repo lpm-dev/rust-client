@@ -208,7 +208,10 @@ async fn completed_install_reports_resolved_edges_including_aliases_and_peers() 
         true,
     )
     .await;
-    attribution.completion.into_result().unwrap();
+    attribution
+        .completion
+        .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+        .unwrap();
     assert_eq!(attribution.warning, None);
     let requests = server.received_requests().await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();

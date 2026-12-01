@@ -3925,10 +3925,12 @@ async fn auto_install_if_stale(
     match nested_install_result {
         // The install finished; only its Pool attribution can still fail
         // the command, with its own error.
-        Ok(completion) => completion.into_result().map(|()| {
-            let elapsed = start.elapsed();
-            format!("installed in {}", format_duration(elapsed))
-        }),
+        Ok(completion) => completion
+            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+            .map(|()| {
+                let elapsed = start.elapsed();
+                format!("installed in {}", format_duration(elapsed))
+            }),
         Err(error) => Err(auto_install_failure(error)),
     }
 }

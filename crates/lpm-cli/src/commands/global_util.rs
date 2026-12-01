@@ -137,7 +137,7 @@ async fn install_into_global_root(
     // A rerun never installs a committed global package again, so it could
     // not confirm the attribution later: an unconfirmed one fails the
     // install, which the next global command rolls back.
-    .into_result()
+    .into_result(lpm_common::PoolAttributionRetry::SameCommand)
 }
 
 /// The global command picking a version, which decides what a missing

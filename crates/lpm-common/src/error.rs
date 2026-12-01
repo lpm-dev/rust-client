@@ -428,13 +428,11 @@ pub enum LpmError {
     PublicationUnavailable(String),
 
     #[error("packages were installed, but Pool attribution could not be confirmed: {reason}")]
-    #[diagnostic(
-        code(lpm::pool_attribution_unconfirmed),
-        help(
-            "Run the same `lpm install` command again. The cached packages will be reused and the attribution report will be retried safely."
-        )
-    )]
-    PoolAttributionUnconfirmed { reason: String },
+    #[diagnostic(code(lpm::pool_attribution_unconfirmed), help("{retry}"))]
+    PoolAttributionUnconfirmed {
+        reason: String,
+        retry: PoolAttributionRetry,
+    },
 
     #[error("{0}")]
     #[diagnostic(
@@ -1240,6 +1238,51 @@ pub enum LpmError {
     SecurityApprovalRequired(Box<SecurityApprovalRequiredErrorContext>),
 }
 
+/// What sends the Pool attribution report an install couldn't confirm again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolAttributionRetry {
+    /// The project kept what the install changed, so `lpm install` reuses
+    /// it and sends only the report, also where an install is frozen, as in
+    /// CI once `lpm.lock` exists.
+    ProjectInstall,
+    /// Nothing the install changed was kept, so the same command installs
+    /// again and sends the report.
+    SameCommand,
+}
+
+impl PoolAttributionRetry {
+    /// The retry as the terminal shows it, after `retry`.
+    #[inline]
+    pub const fn instruction(self) -> &'static str {
+        match self {
+            Self::ProjectInstall => "run `lpm install` again",
+            Self::SameCommand => "run the same command again",
+        }
+    }
+
+    /// The retry as JSON's `suggested_action`.
+    #[inline]
+    pub const fn suggested_action(self) -> &'static str {
+        match self {
+            Self::ProjectInstall => "Run `lpm install` again.",
+            Self::SameCommand => "Run the same command again.",
+        }
+    }
+}
+
+impl std::fmt::Display for PoolAttributionRetry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::ProjectInstall => {
+                "Run `lpm install` again. It reuses what the install kept and sends only the attribution report, which is safe to repeat."
+            }
+            Self::SameCommand => {
+                "Run the same command again. It reuses the cached packages and sends the attribution report, which is safe to repeat."
+            }
+        })
+    }
+}
+
 /// The kind of an argument mistake, in the argument parser's own words:
 /// [`UsageKind::as_str`] matches the `kind` of the parser's usage errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1916,7 +1959,10 @@ mod tests {
             LpmError::InvalidVersion("x".into()),
             LpmError::InvalidVersionRange("x".into()),
             LpmError::Registry("x".into()),
-            LpmError::PoolAttributionUnconfirmed { reason: "x".into() },
+            LpmError::PoolAttributionUnconfirmed {
+                reason: "x".into(),
+                retry: PoolAttributionRetry::SameCommand,
+            },
             LpmError::Resolution(Box::new(resolution_error_context())),
             LpmError::PeerDependency("x".into()),
             LpmError::Network("x".into()),
@@ -2315,7 +2361,11 @@ mod tests {
         );
         assert_eq!(LpmError::Network("x".into()).error_code(), "network");
         assert_eq!(
-            LpmError::PoolAttributionUnconfirmed { reason: "x".into() }.error_code(),
+            LpmError::PoolAttributionUnconfirmed {
+                reason: "x".into(),
+                retry: PoolAttributionRetry::ProjectInstall,
+            }
+            .error_code(),
             "pool_attribution_unconfirmed"
         );
         assert_eq!(

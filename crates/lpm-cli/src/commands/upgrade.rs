@@ -811,7 +811,7 @@ pub async fn run(
             false,
         )
     });
-    completion.into_result()?;
+    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
 
     if json_output {
         emit_upgrade_json(

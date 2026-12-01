@@ -104,7 +104,7 @@ pub async fn run(
     if wrote_after_install_seal {
         migration_backup.seal()?;
     }
-    completion.into_result()?;
+    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
 
     // Summary
     if json {

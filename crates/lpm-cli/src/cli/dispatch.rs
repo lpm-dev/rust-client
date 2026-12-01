@@ -1283,7 +1283,9 @@ async fn async_main(cli: Cli) -> Result<()> {
                             },
                         )
                         .await
-                        .and_then(commands::install::InstallCompletion::into_result)
+                        .and_then(|completion| {
+                    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+                })
                     } else {
                         let root_lifecycle =
                             commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
@@ -3172,7 +3174,9 @@ async fn async_main(cli: Cli) -> Result<()> {
                     },
                 )
                 .await
-                .and_then(commands::install::InstallCompletion::into_result)
+                .and_then(|completion| {
+                    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+                })
             } else {
                 let root_lifecycle = commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
                 root_lifecycle.run_dev_preinstall(&cwd, cli.json)?;

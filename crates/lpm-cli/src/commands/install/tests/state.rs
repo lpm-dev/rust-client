@@ -365,7 +365,7 @@ async fn an_up_to_date_install_that_sends_nothing_builds_no_client_and_warns_abo
 
     attribution
         .completion
-        .into_result()
+        .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
         .expect("an install without packages reports no attribution");
     assert_eq!(attribution.warning, None);
 

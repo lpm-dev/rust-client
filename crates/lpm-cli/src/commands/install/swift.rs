@@ -1132,7 +1132,10 @@ exit 0
         )
         .await
         .expect("xcode resolve should invalidate cached auth, re-login, and retry");
-        installed.completion.into_result().unwrap();
+        installed
+            .completion
+            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+            .unwrap();
 
         let logins = std::fs::read_to_string(&login_count_file)
             .unwrap()

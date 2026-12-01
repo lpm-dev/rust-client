@@ -537,14 +537,16 @@ pub async fn run(
             return Err(LpmError::Registry("source preview requires completed recovery; run lpm add without --dry-run or lpm remove to recover first".into()));
         }
         crate::release_plan::ensure_no_pending_release_transaction(root)?;
-        operation.await?.into_result()
+        operation
+            .await?
+            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
     } else {
         crate::commands::install::workspace_lockfile::scope_member_source_delivery(
             project_dir,
             operation,
         )
         .await?
-        .into_result()
+        .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
     }
 }
 
@@ -1170,7 +1172,7 @@ async fn run_locked(
                 swift_traversal,
             )
             .await?
-            .into_result()?;
+            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
         }
         if emit_output {
             swift_traversal.preview.ensure_unchanged()?;

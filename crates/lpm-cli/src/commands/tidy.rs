@@ -209,7 +209,7 @@ pub async fn run(
             false,
         )
     });
-    completion.into_result()?;
+    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
 
     let elapsed_ms = start.elapsed().as_millis();
     let remaining = analysis.unused.len() + analysis.phantoms.len();

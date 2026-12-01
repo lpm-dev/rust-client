@@ -1839,7 +1839,7 @@ pub async fn run_add_packages(
 
     workspace_lockfile::scope_member_project_mutation(project_dir, mutation)
         .await?
-        .into_result()
+        .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
 }
 
 /// workspace-aware install entry point.
@@ -2686,7 +2686,7 @@ pub async fn run_install_filtered_add(
         )
         .await?
     };
-    completion.into_result()
+    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -354,7 +354,7 @@ pub async fn run(
     output.verify()?;
     let dependency_ignore_files = tree.dependency_ignore_files;
     drop(deploy_progress);
-    completion.into_result()?;
+    completion.into_result(lpm_common::PoolAttributionRetry::SameCommand)?;
 
     let elapsed = start.elapsed();
 

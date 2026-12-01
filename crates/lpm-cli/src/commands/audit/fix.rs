@@ -408,7 +408,7 @@ async fn run_fix_inner(
         .await;
 
     let (firewall_bypassed, completion) = fix_result?;
-    completion.into_result()?;
+    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
 
     emit_audit_fix_report(
         &planned,

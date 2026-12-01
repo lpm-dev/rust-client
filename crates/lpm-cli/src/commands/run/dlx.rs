@@ -311,7 +311,7 @@ async fn install_dlx_target(
     // The cache entry is ready only once the attribution is confirmed too:
     // a rerun reuses a ready entry without installing, so it could never
     // send the report again.
-    installed?.into_result()
+    installed?.into_result(lpm_common::PoolAttributionRetry::SameCommand)
 }
 
 /// The cache entry's key: the target, and the receipt of the caller policy

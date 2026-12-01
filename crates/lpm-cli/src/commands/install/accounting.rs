@@ -121,9 +121,9 @@ impl InstallRequestClient for RegistryClient {
 /// A finished install: every step it runs on success ran, so what it
 /// changed is the caller's to commit. It still says whether LPM.dev confirmed
 /// the report crediting its Pool use; [`Self::into_result`] returns that
-/// failure, which a caller does once it has committed, so a rerun of the
-/// same command finds the install done and only sends the report again.
-#[must_use = "commit what the install changed, then return `into_result()`"]
+/// failure, which a caller does once it has committed, naming the rerun that
+/// finds the install done and only sends the report again.
+#[must_use = "commit what the install changed, then return `into_result(retry)`"]
 #[derive(Debug)]
 pub(crate) struct InstallCompletion {
     unconfirmed_attribution: Option<String>,
@@ -161,11 +161,19 @@ impl InstallCompletion {
     }
 
     /// The command's result once it has committed what the install changed:
-    /// [`LpmError::PoolAttributionUnconfirmed`] when the report failed.
-    pub(crate) fn into_result(self) -> Result<(), LpmError> {
+    /// [`LpmError::PoolAttributionUnconfirmed`] with `retry` when the report
+    /// failed. A project that kept the install's changes retries with
+    /// [`lpm_common::PoolAttributionRetry::ProjectInstall`], which works where a rerun
+    /// with package specs would be frozen; a command that kept nothing, or
+    /// installed outside the project, with
+    /// [`lpm_common::PoolAttributionRetry::SameCommand`].
+    pub(crate) fn into_result(
+        self,
+        retry: lpm_common::PoolAttributionRetry,
+    ) -> Result<(), LpmError> {
         match self.unconfirmed_attribution {
             None => Ok(()),
-            Some(reason) => Err(LpmError::PoolAttributionUnconfirmed { reason }),
+            Some(reason) => Err(LpmError::PoolAttributionUnconfirmed { reason, retry }),
         }
     }
 }
