@@ -46,6 +46,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_existing_spec_that_does_not_parse_is_named_without_its_url_secrets() {
+        for (spec, shown) in [
+            (
+                "github:https://example.invalid/x?sig=a'lpm-test-token",
+                "'github:https://example.invalid/x'",
+            ),
+            (
+                "jsr:https://example.invalid/x?token=abc lpm-test-token",
+                "'jsr:https://example.invalid/x'",
+            ),
+            ("lpm-test-user:lpm-test-secret@example.invalid/x.tgz", "'…'"),
+        ] {
+            let error = parse_manifest_spec("widget", spec).unwrap_err();
+            let message = error.to_string();
+            assert_eq!(error.error_code(), "package_json", "{message}");
+            assert!(
+                message.contains(&format!(
+                    "dep 'widget' in package.json has invalid spec {shown}"
+                )),
+                "{message}"
+            );
+            for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+                assert!(!message.contains(secret), "{message}");
+            }
+        }
+
+        let mut deps = HashMap::from([(
+            "path".to_owned(),
+            "jsr:https://example.invalid/x?token=abc lpm-test-token".to_owned(),
+        )]);
+        let message = normalize_jsr_manifest_deps(&mut deps)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("invalid spec 'jsr:https://example.invalid/x'"),
+            "{message}"
+        );
+        assert!(!message.contains("lpm-test-token"), "{message}");
+    }
+
+    #[test]
     fn optional_dependency_overrides_duplicate_regular_and_dev_dependencies() {
         let package: lpm_workspace::PackageJson = serde_json::from_value(serde_json::json!({
             "name": "manifest-merge",
@@ -72,7 +113,9 @@ pub(super) fn normalize_jsr_manifest_deps(
         if let Some(normalized) =
             lpm_resolver::normalize_jsr_dependency(name, spec).map_err(|err| {
                 LpmError::PackageJson(format!(
-                    "dep '{name}' in package.json has invalid spec '{spec}': {err}"
+                    "dep '{name}' in package.json has invalid spec '{}': {}",
+                    lpm_resolver::spec_without_url_secrets(spec),
+                    err.reason(),
                 ))
             })?
         {
@@ -379,7 +422,7 @@ pub(super) fn enforce_registry_integrity_policy(
             continue;
         }
         if strict_integrity {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::InstallPolicy(format!(
                 "--strict-integrity: registry package {}@{} has no dist.integrity or dist.shasum. \
                  Refusing to install an unverified registry tarball.",
                 package.name, package.version
@@ -444,7 +487,7 @@ pub(super) async fn enforce_registry_signature_policy(
                 ));
             }
         }
-        return Err(LpmError::Registry(registry_signature_failure_message(
+        return Err(LpmError::InstallPolicy(registry_signature_failure_message(
             &report,
         )));
     }
@@ -614,7 +657,7 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
     for entry in &staged.entries {
         if catalog_policy.can_rewrite_manifest() {
             let manifest_spec = doc[dep_key][&entry.name].as_str().ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "catalogMode: missing staged specification for `{}`",
                     entry.name
                 ))
@@ -630,7 +673,7 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
         if let Some(catalog_name) = catalog_policy.forced_catalog.as_deref() {
             let catalog_range = catalog_policy.catalog_entry(catalog_name, &entry.name)?;
             let resolved = resolved.ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "{}: resolver did not report a concrete version for `{}`",
                     forced_catalog_flag(catalog_name),
                     entry.name
@@ -659,7 +702,7 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
                 catalog_policy.optional_catalog_entry("default", &entry.name)
             {
                 let resolved = resolved.ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::Internal(format!(
                         "catalogMode: resolver did not report a concrete version for `{}`",
                         entry.name
                     ))
@@ -693,7 +736,7 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
                     lpm_workspace::CatalogMode::Manual => unreachable!("guarded above"),
                 }
             } else if matches!(catalog_policy.mode, lpm_workspace::CatalogMode::Strict) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Workspace(format!(
                     "catalogMode strict rejected {}: no default catalog entry exists for this package",
                     entry.name
                 )));
@@ -710,7 +753,7 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
             };
 
             let resolved = resolved.ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "finalize: resolver did not report a concrete version for `{}` \
                      (staged with provisional spec `{staged_spec}`). Refusing to leave the \
                      provisional spec in {}.",
@@ -749,7 +792,7 @@ pub(super) fn catalog_range_matches_resolved(
     resolved: &lpm_semver::Version,
 ) -> Result<bool, LpmError> {
     let range = lpm_semver::VersionReq::parse(catalog_range).map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::InvalidVersionRange(format!(
             "catalogMode: invalid default catalog range for `{package}` (`{catalog_range}`): {e}"
         ))
     })?;
@@ -787,7 +830,7 @@ pub(super) fn catalog_mode_mismatch_error(
     requested_spec: &str,
     catalog_range: &str,
 ) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Workspace(format!(
         "catalogMode strict rejected {package}@{requested_spec}: default catalog has catalog:{catalog_range}"
     ))
 }
@@ -798,7 +841,7 @@ pub(super) fn forced_catalog_mismatch_error(
     requested_spec: &str,
     catalog_range: &str,
 ) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Workspace(format!(
         "{} rejected {package}@{requested_spec}: catalog `{catalog_name}` has catalog:{catalog_range}",
         forced_catalog_flag(catalog_name)
     ))
@@ -817,17 +860,23 @@ pub(super) fn resolve_catalog_policy_manifest_spec(
     lpm_workspace::resolve_catalog_protocol(&mut deps, &catalog_policy.catalogs)
         .map_err(catalog_protocol_error_to_lpm)?;
     deps.remove(package).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "catalogMode: failed to resolve catalog protocol for `{package}`"
         ))
     })
 }
 
 fn parse_manifest_spec(package: &str, spec: &str) -> Result<lpm_resolver::Specifier, LpmError> {
-    let normalized = lpm_resolver::normalize_jsr_dependency(package, spec)
-        .map_err(|error| LpmError::PackageJson(error.to_string()))?;
-    lpm_resolver::Specifier::parse(normalized.as_deref().unwrap_or(spec))
-        .map_err(|error| LpmError::PackageJson(error.to_string()))
+    let invalid = |error: lpm_resolver::SpecifierParseError| {
+        LpmError::PackageJson(format!(
+            "dep '{}' in package.json has invalid spec '{}': {}",
+            lpm_common::sanitize_terminal_inline(package),
+            lpm_common::sanitize_terminal_inline(&lpm_resolver::spec_without_url_secrets(spec)),
+            error.reason(),
+        ))
+    };
+    let normalized = lpm_resolver::normalize_jsr_dependency(package, spec).map_err(invalid)?;
+    lpm_resolver::Specifier::parse(normalized.as_deref().unwrap_or(spec)).map_err(invalid)
 }
 
 fn manifest_spec_has_source(package: &str, spec: &str) -> Result<bool, LpmError> {
@@ -846,11 +895,11 @@ fn catalog_save_targets_registry(
         return Ok(true);
     }
     if let Some(catalog) = policy.forced_catalog.as_deref() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Workspace(format!(
             "{} cannot replace a source dependency: {}@{}",
             forced_catalog_flag(catalog),
             lpm_common::sanitize_terminal_inline(package),
-            lpm_common::sanitize_terminal_inline(spec),
+            lpm_common::sanitize_terminal_inline(&lpm_resolver::spec_without_url_secrets(spec)),
         )));
     }
     // A range policy cannot replace a local, aliased, or remote source identity.
@@ -868,8 +917,7 @@ pub(super) async fn resolve_catalog_policy_candidate_version(
         return Ok(version);
     }
     let resolved = if lpm_common::package_name::is_lpm_package(package) {
-        let pkg_name = lpm_common::PackageName::parse(package)
-            .map_err(|e| LpmError::Registry(e.to_string()))?;
+        let pkg_name = lpm_common::PackageName::parse(package)?;
         client.get_package_metadata(&pkg_name).await?
     } else {
         let route = route_table.route_for_package(package);
@@ -939,7 +987,7 @@ async fn preflight_catalog_policy_rejection_cached(
             .and_then(|deps| deps.get(&entry.name))
             .and_then(|value| value.as_str())
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "catalogMode: staged manifest is missing `{}` under {}",
                     entry.name, dep_key
                 ))
@@ -982,7 +1030,7 @@ async fn preflight_catalog_policy_rejection_cached(
 
         let Some(catalog_range) = catalog_policy.optional_catalog_entry("default", &entry.name)
         else {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Workspace(format!(
                 "catalogMode strict rejected {}: no default catalog entry exists for this package",
                 entry.name
             )));
@@ -1078,8 +1126,7 @@ async fn pin_staged_dist_tags_for_resolution_cached(
             cached.clone()
         } else {
             let resolved = if lpm_common::package_name::is_lpm_package(name) {
-                let pkg_name = lpm_common::PackageName::parse(name)
-                    .map_err(|e| LpmError::Registry(e.to_string()))?;
+                let pkg_name = lpm_common::PackageName::parse(name)?;
                 client.get_package_metadata(&pkg_name).await?
             } else {
                 let route = route_table.route_for_package(name);
@@ -1327,7 +1374,7 @@ fn validate_source_targets(
     expected: &[std::collections::HashSet<String>],
 ) -> Result<(), LpmError> {
     if preserved_source_targets(packages, manifests, save_dev, save_flags)? != expected {
-        return Err(LpmError::Registry(
+        return Err(LpmError::DependencySource(
             "dependency sources changed while preparing the install; retry the command".into(),
         ));
     }
@@ -1368,7 +1415,7 @@ async fn route_explicit_packages(
                 return Ok((index, RoutedExplicitPackage::JavaScript(spec)));
             }
             if source_count > 0 {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Swift(format!(
                     "{} is a source dependency in some selected manifests and a Swift registry package in others; install those targets separately",
                     lpm_common::sanitize_terminal_inline(&name),
                 )));
@@ -1486,6 +1533,7 @@ pub async fn run_add_packages(
 
     let mutation = async {
         validate_source_targets(&packages, &manifests, save_dev, save_flags, &source_targets)?;
+        let mut completion = InstallCompletion::confirmed();
         let mut swift_transaction = None;
         let swift_report = if swift_packages.is_empty() {
             None
@@ -1521,7 +1569,7 @@ pub async fn run_add_packages(
                     project_root.join("Packages"),
                 ]);
             } else {
-                return Err(LpmError::Registry(
+                return Err(LpmError::ProjectFile(
                     "No Package.swift or .xcodeproj found. Initialize a Swift project first."
                         .into(),
                 ));
@@ -1549,7 +1597,7 @@ pub async fn run_add_packages(
                     requirement: package.requirement.clone(),
                 })
                 .collect::<Vec<_>>();
-            let report = run_swift_install_batch(
+            let installed = run_swift_install_batch(
                 project_dir,
                 &requests,
                 SwiftInstallOptions {
@@ -1561,19 +1609,23 @@ pub async fn run_add_packages(
                 },
             )
             .await?;
+            completion.merge(installed.completion);
 
             swift_transaction = Some(transaction);
-            Some(report)
+            Some(installed.report)
         };
 
         if js_packages.is_empty() {
             if let Some(transaction) = swift_transaction.take() {
                 workspace_lockfile::commit_manifest_transaction(transaction);
             }
-            if json_output && let Some(report) = &swift_report {
+            if json_output
+                && completion.is_confirmed()
+                && let Some(report) = &swift_report
+            {
                 report_capture::emit_install_json(report);
             }
-            return Ok(());
+            return Ok(completion);
         }
 
         // ── stage → install → finalize, wrapped in a transaction
@@ -1666,7 +1718,7 @@ pub async fn run_add_packages(
                     finalized: &finalized_in_pipeline,
                 },
             );
-            run_with_options_with_lpm_root(
+            let installed = run_with_options_with_lpm_root(
                 client,
                 project_dir,
                 json_output,
@@ -1721,24 +1773,25 @@ pub async fn run_add_packages(
                 maybe_test_panic("after-finalize");
             }
 
-            // 6. All steps succeeded — commit the transaction so the manifest
-            // edits persist.
+            // 6. The install finished — commit the transaction so the
+            // manifest edits persist.
             tx.commit();
-            Ok::<Vec<String>, LpmError>(
+            Ok::<_, LpmError>((
                 staged
                     .entries
                     .iter()
                     .map(|entry| entry.name.clone())
-                    .collect(),
-            )
+                    .collect::<Vec<_>>(),
+                installed,
+            ))
         });
-        let javascript_result: Result<Vec<String>, LpmError> =
-            if let Some(capture) = javascript_capture.as_ref() {
-                report_capture::scope(Arc::clone(capture), javascript_install).await
-            } else {
-                javascript_install.await
-            };
-        let requested = javascript_result?;
+        let javascript_result = if let Some(capture) = javascript_capture.as_ref() {
+            report_capture::scope(Arc::clone(capture), javascript_install).await
+        } else {
+            javascript_install.await
+        };
+        let (requested, javascript_completion) = javascript_result?;
+        completion.merge(javascript_completion);
         let dependency_skills = reconciles_skills.then(|| {
             super::reconcile_dependency_skills(
                 project_dir,
@@ -1747,7 +1800,7 @@ pub async fn run_add_packages(
                 false,
             )
         });
-        if !json_output {
+        if !json_output && completion.is_confirmed() {
             if let Some(reconciled) = &dependency_skills {
                 crate::dependency_skills::print_report(reconciled);
             }
@@ -1762,7 +1815,7 @@ pub async fn run_add_packages(
             workspace_lockfile::commit_manifest_transaction(transaction);
         }
 
-        if json_output {
+        if json_output && completion.is_confirmed() {
             let mut javascript_report = javascript_capture.as_ref().and_then(report_capture::take);
             if let (Some(report), Some(reconciled)) =
                 (javascript_report.as_mut(), dependency_skills.as_ref())
@@ -1781,10 +1834,12 @@ pub async fn run_add_packages(
             };
             report_capture::emit_install_json(&report);
         }
-        Ok(())
+        Ok(completion)
     };
 
-    workspace_lockfile::scope_member_project_mutation(project_dir, mutation).await
+    workspace_lockfile::scope_member_project_mutation(project_dir, mutation)
+        .await?
+        .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
 }
 
 /// workspace-aware install entry point.
@@ -1955,7 +2010,7 @@ pub async fn run_install_filtered_add(
         )?;
         let swift_locations = selected_swift_install_locations(&targets.member_manifests)?;
         if !swift_packages.is_empty() && swift_locations.is_empty() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::ProjectFile(
             "the selected workspace targets do not contain a Package.swift or .xcodeproj for the requested Swift package"
                 .into(),
         ));
@@ -2060,12 +2115,13 @@ pub async fn run_install_filtered_add(
             audit_after_install,
             client,
         };
+        let mut completion = InstallCompletion::confirmed();
         let mut swift_reports = Vec::with_capacity(swift_locations.len());
         for location in &swift_locations {
-            let report = match location {
+            let installed = match location {
                 SwiftInstallLocation::Spm { manifest_path } => {
                     let manifest_dir = manifest_path.parent().ok_or_else(|| {
-                        LpmError::Registry(format!(
+                        LpmError::Internal(format!(
                             "selected Swift manifest has no parent directory: {}",
                             manifest_path.display()
                         ))
@@ -2077,14 +2133,15 @@ pub async fn run_install_filtered_add(
                     run_swift_install_xcode_batch(cwd, xcodeproj_path, &requests, options).await?
                 }
             };
-            swift_reports.push(report);
+            completion.merge(installed.completion);
+            swift_reports.push(installed.report);
         }
 
         if js_packages.is_empty() {
             if let Some(transaction) = swift_transaction.take() {
                 workspace_lockfile::commit_manifest_transaction(transaction);
             }
-            if json_output {
+            if json_output && completion.is_confirmed() {
                 let report = if swift_reports.len() == 1 {
                     swift_reports.remove(0)
                 } else {
@@ -2095,7 +2152,7 @@ pub async fn run_install_filtered_add(
                 };
                 report_capture::emit_install_json(&report);
             }
-            return Ok(());
+            return Ok(completion);
         }
         let packages = js_packages;
 
@@ -2214,6 +2271,7 @@ pub async fn run_install_filtered_add(
                 &optional_refs,
                 &invalidate_refs,
             )?;
+            let mut javascript_completion = InstallCompletion::confirmed();
 
             let mut staged_manifests: Vec<StagedManifest> =
                 Vec::with_capacity(targets.member_manifests.len());
@@ -2321,7 +2379,7 @@ pub async fn run_install_filtered_add(
                     crate::security_approval::current_or_new_managed_policy_cache();
                 let shared_node_versions =
                     crate::engine_check::capture_shared_node_versions().unwrap_or_default();
-                let mut in_flight = tokio::task::JoinSet::new();
+                let mut in_flight = super::workspace_resolution::ImporterTasks::new();
                 let mut outcomes = Vec::with_capacity(staged_manifests.len());
                 let mut next_idx = 0usize;
                 let mut first_err: Option<LpmError> = None;
@@ -2355,7 +2413,7 @@ pub async fn run_install_filtered_add(
                         let materialization_shared = Arc::clone(&materialization);
                         let resolution_shared = Arc::clone(&resolution);
 
-                        in_flight.spawn(async move {
+                        in_flight.spawn(idx, Some((Arc::clone(&resolution), idx)), async move {
                             let mut direct_versions: HashMap<String, lpm_semver::Version> =
                                 HashMap::new();
                             let capture = json_output.then(report_capture::new_capture);
@@ -2441,30 +2499,25 @@ pub async fn run_install_filtered_add(
                                     ),
                                 ),
                             );
-                            scoped.await?;
+                            let member_completion = scoped.await?;
                             let report = capture.as_ref().and_then(report_capture::take);
-                            Ok::<_, LpmError>((idx, report, direct_versions))
+                            Ok((report, direct_versions, member_completion))
                         });
                     }
 
-                    let Some(joined) = in_flight.join_next().await else {
+                    let Some((idx, joined)) = in_flight.join_next().await else {
                         break;
                     };
                     match joined {
-                        Ok(Ok(outcome)) => outcomes.push(outcome),
-                        Ok(Err(error)) => {
-                            if first_err.is_none() {
-                                first_err = Some(error);
-                                in_flight.abort_all();
-                            }
+                        Ok((report, direct_versions, member_completion)) => {
+                            javascript_completion.merge(member_completion);
+                            outcomes.push((idx, report, direct_versions));
                         }
-                        Err(join_error) => {
-                            if first_err.is_none() && !join_error.is_cancelled() {
-                                first_err = Some(LpmError::Registry(format!(
-                                    "workspace member install task failed: {join_error}"
-                                )));
+                        Err(error) => {
+                            if first_err.is_none() {
                                 in_flight.abort_all();
                             }
+                            resolution.keep_failure(&mut first_err, idx, error);
                         }
                     }
                 }
@@ -2543,9 +2596,12 @@ pub async fn run_install_filtered_add(
                         install.await
                     };
 
-                    if let Err(e) = result {
-                        last_err = Some(e);
-                        break;
+                    match result {
+                        Ok(member_completion) => javascript_completion.merge(member_completion),
+                        Err(e) => {
+                            last_err = Some(e);
+                            break;
+                        }
                     }
                     if let Some(report) = capture.as_ref().and_then(report_capture::take) {
                         javascript_reports.push(report);
@@ -2580,17 +2636,17 @@ pub async fn run_install_filtered_add(
                 }
             }
 
-            // All members succeeded — persist every staged + finalized manifest.
+            // Every member's install finished — persist every staged +
+            // finalized manifest.
             workspace_lockfile::commit_manifest_transaction(tx);
-            Ok(())
+            Ok(javascript_completion)
         })
         .await;
-        if js_result.is_ok()
-            && let Some(transaction) = swift_transaction.take()
-        {
+        completion.merge(js_result?);
+        if let Some(transaction) = swift_transaction.take() {
             workspace_lockfile::commit_manifest_transaction(transaction);
         }
-        let dependency_skills = (js_result.is_ok() && reconciles_skills).then(|| {
+        let dependency_skills = reconciles_skills.then(|| {
             super::reconcile_dependency_skills(
                 &workspace_root_for_config,
                 lpm_skills_preference,
@@ -2598,38 +2654,39 @@ pub async fn run_install_filtered_add(
                 false,
             )
         });
-        if js_result.is_ok() && json_output {
-            let mut report = serde_json::json!({
-                "success": true,
-                "swift": swift_reports,
-                "javascript": javascript_reports,
-            });
-            if let Some(reconciled) = &dependency_skills {
-                super::attach_dependency_skills(&mut report, reconciled);
+        if completion.is_confirmed() {
+            if json_output {
+                let mut report = serde_json::json!({
+                    "success": true,
+                    "swift": swift_reports,
+                    "javascript": javascript_reports,
+                });
+                if let Some(reconciled) = &dependency_skills {
+                    super::attach_dependency_skills(&mut report, reconciled);
+                }
+                report_capture::emit_install_json(&report);
+            } else if let Some(reconciled) = &dependency_skills {
+                crate::dependency_skills::print_report(reconciled);
             }
-            report_capture::emit_install_json(&report);
-        } else if let Some(reconciled) = &dependency_skills
-            && !json_output
-        {
-            crate::dependency_skills::print_report(reconciled);
         }
-        js_result
+        Ok(completion)
     };
-    if requires_workspace_lockfile {
+    let completion = if requires_workspace_lockfile {
         workspace_lockfile::scope_workspace_mutation(
             &workspace_root_for_config,
             &member_install_roots,
             mutation,
         )
-        .await
+        .await?
     } else {
         workspace_lockfile::scope_workspace_mutation_if_present(
             &workspace_root_for_config,
             &member_install_roots,
             mutation,
         )
-        .await
-    }
+        .await?
+    };
+    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2664,7 +2721,7 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
 
     let rediscovered_workspace = if catalogs_cleaned {
         crate::workspace_discovery_cache::discover_workspace(project_dir).map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::Workspace(format!(
                 "failed to rediscover workspace after finalizing package.json: {e}"
             ))
         })?
@@ -2694,13 +2751,13 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
         let root = root_resolutions
             .get(&resolution.package_name)
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "catalog snapshot: finalized dependency `{}` has no exact root resolution",
                     resolution.package_name
                 ))
             })?;
         let resolved_version = lpm_semver::Version::parse(&root.version).map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "catalog snapshot: resolved version `{}` for `{}` did not parse as semver: {e}",
                 root.version, resolution.package_name
             ))
@@ -2716,7 +2773,7 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
         if let Some(range) = version_range
             && !catalog_range_matches_resolved(&resolution.package_name, &range, &resolved_version)?
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Workspace(format!(
                 "catalog snapshot: resolved {}@{} does not satisfy finalized catalog range {}",
                 resolution.package_name, root.version, resolution.specifier
             )));
@@ -2771,7 +2828,7 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
         .unwrap_or(true);
     let workspace =
         crate::workspace_discovery_cache::discover_workspace(project_dir).map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::Workspace(format!(
                 "failed to rediscover workspace after finalizing package.json: {e}"
             ))
         })?;
@@ -2811,13 +2868,13 @@ fn reconcile_finalized_dependency_catalog_snapshots(
             .root_resolutions
             .get(&resolution.package_name)
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "catalog snapshot: finalized dependency `{}` has no exact root resolution",
                     resolution.package_name
                 ))
             })?;
         let resolved_version = lpm_semver::Version::parse(&root.version).map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "catalog snapshot: resolved version `{}` for `{}` did not parse as semver: {e}",
                 root.version, resolution.package_name
             ))
@@ -2834,7 +2891,7 @@ fn reconcile_finalized_dependency_catalog_snapshots(
         if let Some(range) = version_range
             && !catalog_range_matches_resolved(&resolution.package_name, &range, &resolved_version)?
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Workspace(format!(
                 "catalog snapshot: resolved {}@{} does not satisfy finalized catalog range {}",
                 resolution.package_name, root.version, resolution.specifier
             )));

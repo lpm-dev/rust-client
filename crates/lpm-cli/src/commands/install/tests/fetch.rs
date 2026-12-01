@@ -192,6 +192,10 @@ async fn buffered_tarball_reader_rejects_chunked_body_above_compressed_size_limi
         .expect_err("chunked tarball must stop at the compressed-size limit");
 
     assert!(error.to_string().contains("maximum compressed size"));
+    assert!(
+        matches!(&error, lpm_registry::TarballBodyError::Fatal(inner) if inner.error_code() == "archive"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -2807,5 +2811,86 @@ async fn registry_fetch_fails_after_three_interrupted_bodies() {
         let (result, served) = fetch_from_interrupted_server(lane, 3, false).await;
         let error = result.expect_err("a body that keeps failing must fail the fetch");
         assert_eq!(served, 3, "{lane:?}: {error}");
+    }
+}
+
+/// A download whose body the server cuts off, requested with a URL that
+/// carries a token.
+async fn cut_off_download() -> (reqwest::Response, tokio::task::JoinHandle<()>) {
+    let (base_url, _, server) = interrupted_tarball_server(build_test_tarball(), 1, false).await;
+    let response = reqwest::Client::new()
+        .get(format!("{base_url}/x.tgz?token=lpm-test-token"))
+        .send()
+        .await
+        .unwrap();
+    (response, server)
+}
+
+fn assert_body_failure_leaves_the_request_url_out(error: &reqwest::Error) {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    assert!(!message.contains("lpm-test-token"), "{message}");
+    assert!(!message.contains("x.tgz"), "{message}");
+}
+
+#[tokio::test]
+async fn a_streamed_download_body_that_is_cut_off_fails_without_the_request_url() {
+    let (response, server) = cut_off_download().await;
+
+    let error = futures::TryStreamExt::try_collect::<Vec<_>>(
+        super::super::fetch::body_stream_without_url(response),
+    )
+    .await
+    .expect_err("a body cut off partway must fail");
+    server.abort();
+
+    assert_body_failure_leaves_the_request_url_out(&error);
+}
+
+#[tokio::test]
+async fn a_download_body_read_in_chunks_that_is_cut_off_fails_without_the_request_url() {
+    let (mut response, server) = cut_off_download().await;
+
+    let error = loop {
+        match super::super::fetch::next_body_chunk(&mut response).await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("a body cut off partway must fail"),
+            Err(error) => break error,
+        }
+    };
+    server.abort();
+
+    assert_body_failure_leaves_the_request_url_out(&error);
+}
+
+#[test]
+fn a_tarball_stream_failure_leaves_the_request_url_out() {
+    let url = reqwest::Url::parse(
+        "https://lpm-test-user:lpm-test-secret@example.invalid/x.tgz?token=lpm-test-token",
+    )
+    .unwrap();
+    let error = reqwest::Client::new()
+        .get("http://[::1")
+        .build()
+        .unwrap_err()
+        .with_url(url);
+
+    let failure = super::super::fetch::tarball_stream_error(error);
+
+    assert!(failure.is_retryable(), "{failure}");
+    let message = failure.to_string();
+    assert!(message.contains("tarball stream failed"), "{message}");
+    for leaked in [
+        "example.invalid",
+        "lpm-test-user",
+        "lpm-test-secret",
+        "lpm-test-token",
+    ] {
+        assert!(!message.contains(leaked), "{message}");
     }
 }

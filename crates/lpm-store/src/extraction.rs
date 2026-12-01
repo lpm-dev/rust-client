@@ -420,7 +420,7 @@ impl PackageStore {
     /// `download_tarball_to_file` path uses. If `expected_integrity` is
     /// `Some`, the computed SRI string is compared post-extract:
     /// - Match → atomic rename into the visible store path.
-    /// - Mismatch → staging dir is removed, returns `LpmError::Registry`.
+    /// - Mismatch → staging dir is removed, returns `LpmError::IntegrityMismatch`.
     ///
     /// SHA-512 is always computed for canonical object identity. SHA-256 and
     /// SHA-1 are computed in the same pass so older registry declarations can
@@ -537,7 +537,7 @@ impl PackageStore {
         if magic != [0x1F, 0x8B] {
             let _ = std::fs::remove_dir_all(&tmp_dir);
             let _ = hashing_reader.finalize();
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Archive(format!(
                 "package body for {name}@{version} is not a gzip stream (first bytes: {:02x} {:02x}); refusing to extract",
                 magic[0], magic[1],
             )));
@@ -895,7 +895,7 @@ impl ArchiveDigests {
         } else if declared.starts_with("sha1-") {
             &self.sha1
         } else {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::InvalidIntegrity(format!(
                 "unsupported integrity algorithm for {label}: {declared} — \
                  expected sha512-… (preferred), sha256-…, or sha1-…"
             )));
@@ -903,9 +903,11 @@ impl ArchiveDigests {
         if self.contains(declared) {
             Ok(())
         } else {
-            Err(LpmError::Registry(format!(
-                "integrity mismatch for {label}: expected {declared}, got {computed}"
-            )))
+            Err(LpmError::IntegrityMismatch {
+                subject: Some(label.to_owned()),
+                expected: declared.to_owned(),
+                actual: computed.clone(),
+            })
         }
     }
 }
@@ -2342,6 +2344,58 @@ mod tests {
                 .contains("unsupported integrity algorithm"),
             "{unknown}"
         );
+        assert_eq!(unknown.error_code(), "invalid_integrity", "{unknown}");
+    }
+
+    #[test]
+    fn a_streamed_body_that_is_not_gzip_is_an_archive_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PackageStore::at(directory.path());
+
+        let error = store
+            .stream_and_store_package(
+                "plain",
+                "1.0.0",
+                std::io::Cursor::new(b"<html>not a tarball</html>".to_vec()),
+                None,
+                STREAM_LIMIT,
+            )
+            .unwrap_err();
+
+        assert_eq!(error.error_code(), "archive", "{error}");
+        assert!(error.to_string().contains("plain@1.0.0"), "{error}");
+    }
+
+    #[test]
+    fn a_streamed_archive_that_differs_from_its_declared_hash_is_an_integrity_mismatch_naming_the_package()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PackageStore::at(directory.path());
+        let archive = marked_archive(b"served");
+        let declared = compute_sri_hash(&marked_archive(b"published"));
+
+        let error = store
+            .stream_and_store_package(
+                "tampered",
+                "1.0.0",
+                std::io::Cursor::new(&archive),
+                Some(&declared),
+                STREAM_LIMIT,
+            )
+            .unwrap_err();
+
+        let LpmError::IntegrityMismatch {
+            subject,
+            expected,
+            actual,
+        } = &error
+        else {
+            panic!("expected an integrity mismatch, got {error:?}");
+        };
+        assert_eq!(subject.as_deref(), Some("tampered@1.0.0"));
+        assert_eq!(expected, &declared);
+        assert_eq!(actual, &compute_sri_hash(&archive));
+        assert!(!store.has_package("tampered", "1.0.0"));
     }
 
     #[test]

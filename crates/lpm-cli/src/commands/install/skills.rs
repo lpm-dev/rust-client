@@ -9,7 +9,7 @@ pub(super) fn selected_package_skills(
         .filter(|package| package.is_lpm && package.is_direct)
     {
         let version =
-            lpm_resolver::NpmVersion::parse(&package.version).map_err(LpmError::Registry)?;
+            lpm_resolver::NpmVersion::parse(&package.version).map_err(LpmError::Internal)?;
         let entry = selected
             .entry(package.name.as_str())
             .or_insert_with(|| (package.version.as_str(), version.clone()));

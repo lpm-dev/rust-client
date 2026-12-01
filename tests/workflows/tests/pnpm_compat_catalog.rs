@@ -206,6 +206,27 @@ async fn strict_catalog_mode_rejects_direct_range_outside_catalog() {
 }
 
 #[tokio::test]
+async fn json_strict_catalog_mode_rejects_a_direct_range_outside_the_catalog_as_a_workspace_error()
+{
+    let mock = MockRegistry::start().await;
+    mount_is_positive_versions(&mock).await;
+    let project = catalog_project_with_mode("strict", "^1.0.0");
+
+    let output = run_install_json(&project, &mock, &["is-positive@2.0.0"]);
+
+    assert_eq!(output.status.code(), Some(1), "{}", output_text(&output));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "workspace", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("catalogMode strict rejected is-positive@2.0.0"),
+        "{envelope}"
+    );
+}
+
+#[tokio::test]
 async fn install_catalog_flag_rejects_direct_range_outside_catalog() {
     let mock = MockRegistry::start().await;
     mount_is_positive_versions(&mock).await;

@@ -31,6 +31,7 @@
 //! The resolver disambiguates post-resolve when it has access to the
 //! filesystem.
 
+use std::borrow::Cow;
 use std::fmt;
 
 /// Classified dependency specifier from a manifest's `dependencies`,
@@ -101,15 +102,9 @@ pub enum SpecifierParseError {
     /// with the supported set + a close-match suggestion when one
     /// exists (Levenshtein ≤ 2).
     #[error(
-        "unknown package specifier protocol '{prefix}'. \
-         Supported: npm:, jsr:, workspace:, file:, link:, catalog:, \
-         git+http(s)://, git+ssh://, git+file://, git://, github:, \
-         gitlab:, bitbucket:, gist:, http(s)://, or bare semver/dist-tag.\
-         {}",
-         match suggestion {
-             Some(s) => format!(" Did you mean '{s}:'?"),
-             None => String::new(),
-         }
+        "unknown package specifier protocol '{prefix}'. {}{}",
+        SUPPORTED_PROTOCOLS,
+        protocol_suggestion(suggestion.as_deref())
     )]
     UnknownProtocol {
         prefix: String,
@@ -120,10 +115,49 @@ pub enum SpecifierParseError {
     /// dependencies via the `file:` prefix even on Windows; raw drive
     /// letters would otherwise hit the unknown-protocol path with
     /// `C` / `c` as the prefix, which masks the actual fix.
-    #[error(
-        "Windows drive-letter path '{0}' — declare path dependencies via the `file:` prefix (e.g. `file:./relative` or `file:C:/absolute`)"
-    )]
+    #[error("Windows drive-letter path '{0}' — {hint}", hint = WINDOWS_PATH_HINT)]
     WindowsDriveLetterPath(String),
+}
+
+const SUPPORTED_PROTOCOLS: &str = "Supported: npm:, jsr:, workspace:, file:, link:, catalog:, \
+     git+http(s)://, git+ssh://, git+file://, git://, github:, gitlab:, bitbucket:, gist:, \
+     http(s)://, or bare semver/dist-tag.";
+
+const WINDOWS_PATH_HINT: &str = "declare path dependencies via the `file:` prefix \
+     (e.g. `file:./relative` or `file:C:/absolute`)";
+
+fn protocol_suggestion(suggestion: Option<&str>) -> String {
+    suggestion.map_or_else(String::new, |prefix| format!(" Did you mean '{prefix}:'?"))
+}
+
+impl SpecifierParseError {
+    /// What is wrong with the specifier, without repeating any of it: a
+    /// specifier can hold a URL's credentials, so a message shows it beside
+    /// this through [`crate::spec_without_url_secrets`].
+    pub fn reason(&self) -> Cow<'static, str> {
+        match self {
+            Self::NpmAliasEmptyTarget(_) => Cow::Borrowed("npm: alias has empty target"),
+            Self::FileEmptyPath
+            | Self::LinkEmptyPath
+            | Self::GitEmptyUrl
+            | Self::JsrMissingScope => Cow::Owned(self.to_string()),
+            Self::HostShorthandEmptyBody(_) => Cow::Borrowed("host shorthand has empty body"),
+            Self::HostShorthandInvalidShape(_) => {
+                Cow::Borrowed("host shorthand is not user/repo shape")
+            }
+            Self::InvalidJsrPackageName { .. } => Cow::Borrowed("invalid JSR package name"),
+            Self::JsrMissingPackageName { .. } => {
+                Cow::Borrowed("JSR specifier is missing a package name")
+            }
+            Self::UnknownProtocol { suggestion, .. } => Cow::Owned(format!(
+                "unknown package specifier protocol. {SUPPORTED_PROTOCOLS}{}",
+                protocol_suggestion(suggestion.as_deref())
+            )),
+            Self::WindowsDriveLetterPath(_) => {
+                Cow::Owned(format!("Windows drive-letter path — {WINDOWS_PATH_HINT}"))
+            }
+        }
+    }
 }
 
 impl Specifier {

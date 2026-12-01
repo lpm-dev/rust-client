@@ -48,8 +48,16 @@ impl NpmRange {
                 exact_version: None,
             });
         }
-        let parsed = lpm_semver::parse_node_semver_range(trimmed)
-            .map_err(|error| format!("invalid range '{input}': {error}"))?;
+        let parsed = lpm_semver::parse_node_semver_range(trimmed).map_err(|error| {
+            match crate::spec_without_url_secrets(trimmed) {
+                std::borrow::Cow::Borrowed(_) => format!("invalid range '{input}': {error}"),
+                // The semver error repeats the input.
+                std::borrow::Cow::Owned(shown) => format!(
+                    "invalid range '{shown}': {}",
+                    error.to_string().replace(trimmed, &shown)
+                ),
+            }
+        })?;
         let exact_raw = trimmed.strip_prefix('=').map_or(trimmed, str::trim_start);
         let exact_version = NpmVersion::parse_exact_candidate(exact_raw);
         Ok(NpmRange {
@@ -294,6 +302,39 @@ mod tests {
 
     fn versions(strs: &[&str]) -> Vec<NpmVersion> {
         strs.iter().map(|s| v(s)).collect()
+    }
+
+    #[test]
+    fn an_invalid_range_is_named_without_its_url_secrets() {
+        for (input, shown) in [
+            (
+                "github:https://example.invalid/x?sig=a'lpm-test-token",
+                "invalid range 'github:https://example.invalid/x'",
+            ),
+            (
+                "https:lpm-test-user:lpm-test/secret@example.invalid/x.tgz",
+                "invalid range '…'",
+            ),
+            (
+                "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
+                "invalid range '…'",
+            ),
+        ] {
+            let error = NpmRange::parse(input).unwrap_err();
+            assert!(error.starts_with(shown), "{input}: {error}");
+            for secret in ["lpm-test-user", "secret", "lpm-test-token"] {
+                assert!(!error.contains(secret), "{input}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_invalid_range_without_url_secrets_is_named_as_written() {
+        let error = NpmRange::parse(" not a range! ").unwrap_err();
+        assert!(
+            error.starts_with("invalid range ' not a range! ': "),
+            "{error}"
+        );
     }
 
     #[test]

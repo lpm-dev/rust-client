@@ -97,12 +97,13 @@ pub(super) async fn handle_swift_lpm_deps(
     no_engine_strict: bool,
     pm: super::PackageManagerChoice,
     traversal: &mut SwiftTraversal,
-) -> Result<(), LpmError> {
+) -> Result<crate::commands::install::InstallCompletion, LpmError> {
+    let mut completion = crate::commands::install::InstallCompletion::confirmed();
     // Check versionMeta for swift manifest dependencies
     // These are in the version's metadata, not in lpm.config.json
     let deps = &ver_meta.dependencies;
     if deps.is_empty() {
-        return Ok(());
+        return Ok(completion);
     }
 
     // Filter to LPM deps only
@@ -112,7 +113,7 @@ pub(super) async fn handle_swift_lpm_deps(
         .collect();
 
     if lpm_deps.is_empty() {
-        return Ok(());
+        return Ok(completion);
     }
 
     if !json_output {
@@ -134,7 +135,7 @@ pub(super) async fn handle_swift_lpm_deps(
             ));
         }
         let dependency_spec = format!("{dep_name}@{dep_range}");
-        Box::pin(run_locked(
+        let installed = Box::pin(run_locked(
             client,
             project_dir,
             &dependency_spec,
@@ -153,7 +154,8 @@ pub(super) async fn handle_swift_lpm_deps(
             false,
         ))
         .await?;
+        completion.merge(installed);
     }
 
-    Ok(())
+    Ok(completion)
 }

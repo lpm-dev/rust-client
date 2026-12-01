@@ -713,11 +713,12 @@ impl ResolveState {
             // diagnosis to the maintainer.
             if is_workspace_specifier(&effective_range) {
                 return Err(ResolveError::Internal(format!(
-                    "root dep {name}: range '{effective_range}' uses the \
+                    "root dep {name}: range '{}' uses the \
                      `workspace:` protocol, which must be resolved by \
                      `lpm-workspace` before reaching the resolver. This is \
                      an internal bug — please file an issue at \
-                     https://github.com/lpm-dev/rust-client/issues"
+                     https://github.com/lpm-dev/rust-client/issues",
+                    crate::spec_without_url_secrets(&effective_range)
                 )));
             }
             let range = NpmRange::parse_registry_spec(&effective_range).map_err(|e| {

@@ -6,7 +6,7 @@ pub(crate) async fn revalidate_metadata(
     canonical: &CanonicalKey,
 ) -> Result<lpm_registry::PackageMetadata, lpm_common::LpmError> {
     match canonical {
-        CanonicalKey::Root => Err(lpm_common::LpmError::Registry(
+        CanonicalKey::Root => Err(lpm_common::LpmError::Internal(
             "cannot refresh project-root metadata".into(),
         )),
         CanonicalKey::Lpm { owner, name } => {
@@ -85,7 +85,7 @@ impl LpmDependencyProvider {
                 let metadata = self
                     .rt
                     .block_on(self.client.get_package_metadata(&pkg_name))
-                    .map_err(classify_registry_error)?;
+                    .map_err(|error| classify_registry_error(&key.to_string(), error))?;
                 let detail =
                     raw_start.map(|start| lpm_registry::timing::MetadataFetchDetailRecord {
                         package: key.to_string(),
@@ -199,7 +199,9 @@ impl LpmDependencyProvider {
                         return Ok(());
                     }
                     Err(error) => {
-                        return Err(ProviderError::Registry(format!("npm:{name}: {error}")));
+                        return Err(fetch_error(name, error, |error| {
+                            ProviderError::Registry(format!("npm:{name}: {error}"))
+                        }));
                     }
                 };
 
@@ -263,7 +265,11 @@ impl LpmDependencyProvider {
                 self.client
                     .get_npm_metadata_routed_full(name, route.clone()),
             )
-            .map_err(|e| ProviderError::Registry(format!("npm:{name}: {e}")))?;
+            .map_err(|e| {
+                fetch_error(name, e, |e| {
+                    ProviderError::Registry(format!("npm:{name}: {e}"))
+                })
+            })?;
         let info = parse_owned_full_metadata_to_cache_info(full);
         if !info.needs_supplemental_metadata(key, &self.policy) {
             return Ok(info);
@@ -278,7 +284,11 @@ impl LpmDependencyProvider {
         let direct_full = self
             .rt
             .block_on(self.client.refetch_npm_metadata_direct_full(name))
-            .map_err(|e| ProviderError::Registry(format!("npm:{name}: {e}")))?;
+            .map_err(|e| {
+                fetch_error(name, e, |e| {
+                    ProviderError::Registry(format!("npm:{name}: {e}"))
+                })
+            })?;
         Ok(parse_owned_full_metadata_to_cache_info(direct_full))
     }
 
@@ -312,7 +322,11 @@ impl LpmDependencyProvider {
                         suffix_hint,
                     ),
             )
-            .map_err(|e| ProviderError::Registry(format!("npm:{name}: {e}")))?;
+            .map_err(|e| {
+                fetch_error(name, e, |e| {
+                    ProviderError::Registry(format!("npm:{name}: {e}"))
+                })
+            })?;
         let mut timings = release_times.timings;
         let mut version_count = release_times.metadata.time.len() as u64;
         merge_release_times_into_cache_info(info, &release_times.metadata);
@@ -353,7 +367,11 @@ impl LpmDependencyProvider {
                         suffix_hint,
                     ),
             )
-            .map_err(|e| ProviderError::Registry(format!("npm:{name}: {e}")))?;
+            .map_err(|e| {
+                fetch_error(name, e, |e| {
+                    ProviderError::Registry(format!("npm:{name}: {e}"))
+                })
+            })?;
         timings = direct_release_times.timings;
         version_count = direct_release_times.metadata.time.len() as u64;
         merge_release_times_into_cache_info(info, &direct_release_times.metadata);
@@ -381,7 +399,11 @@ impl LpmDependencyProvider {
                     info.modified.as_deref(),
                 ),
             ))
-            .map_err(|error| ProviderError::Registry(format!("npm:{name}: {error}")))?;
+            .map_err(|error| {
+                fetch_error(name, error, |error| {
+                    ProviderError::Registry(format!("npm:{name}: {error}"))
+                })
+            })?;
         merge_release_times_into_cache_info(info, &platform_metadata);
         if !info.needs_platform_metadata() {
             return Ok(());
@@ -397,7 +419,11 @@ impl LpmDependencyProvider {
                         info.modified.as_deref(),
                     ),
                 ))
-                .map_err(|error| ProviderError::Registry(format!("npm:{name}: {error}")))?;
+                .map_err(|error| {
+                    fetch_error(name, error, |error| {
+                        ProviderError::Registry(format!("npm:{name}: {error}"))
+                    })
+                })?;
             merge_release_times_into_cache_info(info, &direct_platform_metadata);
         }
         if info.needs_platform_metadata() {

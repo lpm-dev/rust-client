@@ -37,14 +37,16 @@ struct GitHubCommitResponse {
 
 pub(super) fn canonicalize_github_repository(url: &str) -> Result<GitHubRepository, LpmError> {
     let raw_url = url.strip_prefix("git+").ok_or_else(|| {
-        LpmError::Registry("GitHub dependency URL must use the git+https scheme".to_string())
+        LpmError::DependencySource(
+            "GitHub dependency URL must use the git+https scheme".to_string(),
+        )
     })?;
     let parsed = Url::parse(raw_url).map_err(|_| {
-        LpmError::Registry("GitHub dependency URL is malformed or unsupported".to_string())
+        LpmError::DependencySource("GitHub dependency URL is malformed or unsupported".to_string())
     })?;
 
     if parsed.scheme() != "https" || parsed.host_str() != Some("github.com") {
-        return Err(LpmError::Registry(
+        return Err(LpmError::DependencySource(
             "only public git+https://github.com dependencies are supported".to_string(),
         ));
     }
@@ -54,13 +56,13 @@ pub(super) fn canonicalize_github_repository(url: &str) -> Result<GitHubReposito
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
-        return Err(LpmError::Registry(
+        return Err(LpmError::DependencySource(
             "GitHub dependency URLs cannot contain credentials, ports, query parameters, or fragments"
                 .to_string(),
         ));
     }
     if raw_url.contains('%') {
-        return Err(LpmError::Registry(
+        return Err(LpmError::DependencySource(
             "percent-encoded GitHub repository paths are not supported".to_string(),
         ));
     }
@@ -70,14 +72,14 @@ pub(super) fn canonicalize_github_repository(url: &str) -> Result<GitHubReposito
         .map(|segments| segments.collect::<Vec<_>>())
         .unwrap_or_default();
     if segments.len() != 2 {
-        return Err(LpmError::Registry(
+        return Err(LpmError::DependencySource(
             "GitHub dependency URL must identify exactly one owner/repository pair".to_string(),
         ));
     }
     let owner = segments[0];
     let repository = segments[1].strip_suffix(".git").unwrap_or(segments[1]);
     if !is_github_component(owner) || !is_github_component(repository) {
-        return Err(LpmError::Registry(
+        return Err(LpmError::DependencySource(
             "GitHub dependency owner or repository contains unsupported characters".to_string(),
         ));
     }
@@ -155,9 +157,9 @@ pub(crate) async fn download_github_archive_to_file(
 ) -> Result<lpm_registry::DownloadedTarball, LpmError> {
     let endpoints = GitHubEndpoints::from_env()?;
     let url = Url::parse(archive_url)
-        .map_err(|_| LpmError::Registry("locked GitHub archive URL is malformed".to_string()))?;
+        .map_err(|_| LpmError::Lockfile("locked GitHub archive URL is malformed".to_string()))?;
     if !endpoints.codeload_url_is_allowed(&url) {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Lockfile(
             "locked GitHub archive URL is outside the configured direct GitHub origin".to_string(),
         ));
     }
@@ -259,11 +261,14 @@ async fn spool_github_archive(
         .filter(|expected| expected.algorithm != HashAlgorithm::Sha512)
         .map(Integrity::hasher);
     let mut compressed_size = 0_u64;
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        TarballBodyError::Transport(LpmError::Network(format!(
-            "failed to read GitHub archive response: {error}"
-        )))
-    })? {
+    while let Some(chunk) = super::fetch::next_body_chunk(&mut response)
+        .await
+        .map_err(|error| {
+            TarballBodyError::Transport(LpmError::Network(format!(
+                "failed to read GitHub archive response: {error}"
+            )))
+        })?
+    {
         compressed_size = compressed_size
             .checked_add(chunk.len() as u64)
             .ok_or_else(|| response_size_error("GitHub archive", MAX_GITHUB_ARCHIVE_BYTES))?;
@@ -320,10 +325,10 @@ async fn resolve_github_commit(
     )
     .await?;
     let response: GitHubCommitResponse = serde_json::from_slice(&body).map_err(|_| {
-        LpmError::Registry("GitHub commit response was not valid metadata".to_string())
+        LpmError::DependencySource("GitHub commit response was not valid metadata".to_string())
     })?;
     if !is_full_commit(&response.sha) {
-        return Err(LpmError::Registry(
+        return Err(LpmError::DependencySource(
             "GitHub commit response did not contain a full commit SHA".to_string(),
         ));
     }
@@ -346,9 +351,12 @@ async fn read_response_body_limited(
         .and_then(|length| usize::try_from(length).ok())
         .unwrap_or(0);
     let mut body = Vec::with_capacity(initial_capacity);
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        LpmError::Network(format!("failed to read {operation} response: {error}"))
-    })? {
+    while let Some(chunk) = super::fetch::next_body_chunk(response)
+        .await
+        .map_err(|error| {
+            LpmError::Network(format!("failed to read {operation} response: {error}"))
+        })?
+    {
         let next_size = body
             .len()
             .checked_add(chunk.len())
@@ -363,7 +371,7 @@ async fn read_response_body_limited(
 }
 
 fn response_size_error(operation: &str, limit: u64) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::DependencySource(format!(
         "{operation} exceeds the {limit}-byte response size limit"
     ))
 }
@@ -419,14 +427,15 @@ fn ensure_success_status(status: StatusCode, operation: &str) -> Result<(), LpmE
         return Ok(());
     }
     if status.is_redirection() {
-        return Err(LpmError::Registry(format!(
-            "{operation} refused an unexpected redirect"
-        )));
+        return Err(LpmError::Http {
+            status: status.as_u16(),
+            message: format!("{operation} refused an unexpected redirect"),
+        });
     }
-    Err(LpmError::Registry(format!(
-        "{operation} failed with HTTP status {}",
-        status.as_u16()
-    )))
+    Err(LpmError::Http {
+        status: status.as_u16(),
+        message: format!("{operation} failed with HTTP status {}", status.as_u16()),
+    })
 }
 
 fn validate_git_reference(reference: Option<&str>) -> Result<Option<String>, LpmError> {
@@ -438,7 +447,7 @@ fn validate_git_reference(reference: Option<&str>) -> Result<Option<String>, Lpm
         || reference.chars().any(char::is_control)
         || reference.chars().any(char::is_whitespace)
     {
-        return Err(LpmError::Registry(
+        return Err(LpmError::DependencySource(
             "GitHub dependency ref is empty, too long, or contains whitespace/control characters"
                 .to_string(),
         ));
@@ -476,7 +485,7 @@ impl GitHubEndpoints {
         );
         self.api
             .join(&path)
-            .map_err(|_| LpmError::Registry("failed to construct GitHub commit URL".to_string()))
+            .map_err(|_| LpmError::Internal("failed to construct GitHub commit URL".to_string()))
     }
 
     fn archive_url(&self, repository: &GitHubRepository, commit: &str) -> Result<String, LpmError> {
@@ -487,7 +496,7 @@ impl GitHubEndpoints {
         self.codeload
             .join(&path)
             .map(|url| url.to_string())
-            .map_err(|_| LpmError::Registry("failed to construct GitHub archive URL".to_string()))
+            .map_err(|_| LpmError::Internal("failed to construct GitHub archive URL".to_string()))
     }
 
     fn codeload_url_is_allowed(&self, url: &Url) -> bool {
@@ -559,6 +568,7 @@ mod security_and_resolution_tests {
         .expect_err("credential-bearing Git URL must be rejected");
 
         assert!(!error.to_string().contains(secret));
+        assert_eq!(error.error_code(), "dependency_source", "{error}");
     }
 
     #[test]
@@ -568,6 +578,17 @@ mod security_and_resolution_tests {
                 .expect_err("non-GitHub origin must be rejected");
 
         assert!(error.to_string().contains("github.com"));
+    }
+
+    #[test]
+    fn a_github_refusal_keeps_its_http_status() {
+        for status in [StatusCode::NOT_FOUND, StatusCode::FOUND] {
+            let error = ensure_success_status(status, "GitHub archive").unwrap_err();
+
+            assert_eq!(error.http_status(), Some(status.as_u16()), "{error}");
+            assert_eq!(error.error_code(), "http", "{error}");
+            assert!(!error.is_not_found(), "{error}");
+        }
     }
 
     #[test]
@@ -588,6 +609,7 @@ mod security_and_resolution_tests {
 
     #[test]
     fn github_archive_url_reconstructs_direct_codeload_url() {
+        let _env = crate::test_env::ScopedEnv::update([("LPM_GITHUB_CODELOAD_BASE_URL", None)]);
         let url = github_archive_url(&format!(
             "git+https://github.com/rhashimoto/wa-sqlite.git#{COMMIT}"
         ))

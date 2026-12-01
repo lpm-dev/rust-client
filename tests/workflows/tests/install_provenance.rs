@@ -517,6 +517,12 @@ async fn install_drift_blocks_when_publisher_identity_changed() {
         .output()
         .expect("spawn lpm install");
     assert_drift_blocked(&out);
+    let json_out = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install"])
+        .output()
+        .expect("spawn lpm install --json");
+    let envelope: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "install_policy", "{envelope}");
 
     let combined = format!(
         "{}{}",

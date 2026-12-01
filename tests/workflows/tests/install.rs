@@ -5690,6 +5690,128 @@ async fn install_offline_firewall_enforce_fails_closed_before_linking() {
 }
 
 #[tokio::test]
+async fn json_install_offline_firewall_enforce_fails_closed_as_an_install_policy_error() {
+    let project = warm_public_npm_lockfile_project_for_offline_firewall("enforce").await;
+
+    let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+        .args([
+            "--json",
+            "install",
+            "--offline",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("failed to run offline install with firewall enforce");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = assertions::parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "install_policy", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("npm firewall verdict preflight requires network access"),
+        "{json}"
+    );
+    assert!(!project.path().join("node_modules").exists());
+}
+
+#[test]
+fn json_install_with_the_fallback_resolver_reports_an_unreachable_registry_as_a_network_error() {
+    let project = TempProject::empty(
+        r#"{"name":"fallback-resolver-offline","version":"1.0.0","dependencies":{"fallback-dep":"^1.0.0"}}"#,
+    );
+
+    let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+        .env("LPM_RESOLVER", "pubgrub")
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("failed to run the fallback resolver against an unreachable registry");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = assertions::parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "network", "{json}");
+    assert!(
+        json["error"].as_str().unwrap().contains("fallback-dep"),
+        "{json}"
+    );
+    assert!(!project.path().join("node_modules").exists());
+}
+
+#[tokio::test]
+async fn json_install_reports_a_failed_transitive_fetch_under_its_own_code_with_either_resolver() {
+    use support::request_gate::{Picked, RequestGate};
+
+    const TRANSITIVE_METADATA: [&str; 2] = ["/react-dom", "/api/registry/react-dom"];
+    for resolver in ["greedy", "pubgrub"] {
+        for (cut, code) in [(true, "network"), (false, "auth_required")] {
+            let mock = MockRegistry::start().await;
+            mock.with_manifest_package(
+                serde_json::json!({
+                    "name": "ui-kit",
+                    "version": "2.1.0",
+                    "dependencies": {"react-dom": "^18"}
+                }),
+                &[],
+            )
+            .await;
+            if !cut {
+                for metadata_path in TRANSITIVE_METADATA {
+                    Mock::given(method("GET"))
+                        .and(path(metadata_path))
+                        .respond_with(ResponseTemplate::new(401))
+                        .with_priority(1)
+                        .mount(mock.server())
+                        .await;
+                }
+            }
+            let gate = RequestGate::choosing(&mock.url(), move |request| {
+                (cut && TRANSITIVE_METADATA.contains(&request.uri.path())).then_some(Picked::Cut)
+            });
+            let project = TempProject::empty(
+                r#"{"name":"transitive-fetch-failure","version":"1.0.0","dependencies":{"ui-kit":"2.1.0"}}"#,
+            );
+
+            let output = lpm_with_registry(&project, gate.url())
+                .env("LPM_RESOLVER", resolver)
+                .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+                .args(["--json", "install", "--no-security-summary", "--no-skills"])
+                .output()
+                .expect("run an install whose transitive metadata fetch fails");
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{resolver} {code}: {stdout}\n{stderr}"
+            );
+            let json = assertions::parse_json_output(&output.stdout);
+            assert_eq!(json["error_code"], code, "{resolver}: {json}");
+            assert!(
+                json["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("react-dom@^18 (required by ui-kit@2.1.0)"),
+                "{resolver} {code}: {json}"
+            );
+            assert!(!project.path().join("node_modules/ui-kit").exists());
+        }
+    }
+}
+
+#[tokio::test]
 async fn install_firewall_enforce_reports_unreadable_saved_login_as_credential_storage_json() {
     let project = warm_public_npm_lockfile_project_for_offline_firewall("enforce").await;
     let mock = MockRegistry::start().await;
@@ -8524,6 +8646,287 @@ async fn install_file_local_dependency_links_into_node_modules() {
             .unwrap();
     assert_eq!(pkg_json["name"].as_str(), Some("local-pkg"));
     assert_eq!(pkg_json["version"].as_str(), Some("0.1.0"));
+}
+
+#[test]
+fn json_install_refuses_a_nested_tarball_url_in_a_local_dependency_without_its_credentials() {
+    let project = TempProject::empty(
+        r#"{"name":"file-dep-test","version":"1.0.0","dependencies":{"local-pkg":"file:./packages/local-pkg"}}"#,
+    );
+    project.write_file(
+        "packages/local-pkg/package.json",
+        r#"{"name":"local-pkg","version":"0.1.0","dependencies":{"nested":"https://lpm-test-user:lpm-test-secret@example.invalid/x.tgz?token=lpm-test-token"}}"#,
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    let json = assertions::parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "dependency_source", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.invalid/x.tgz"),
+        "{json}"
+    );
+    for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+        assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+        assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+    }
+}
+
+#[test]
+fn json_install_refuses_an_unparsed_nested_spec_in_a_local_dependency_as_one_value() {
+    for (nested, shown) in [
+        (
+            "htps://example.invalid/x.tgz?token=abc lpm-test-token",
+            "(\"htps://example.invalid/x.tgz\")",
+        ),
+        (
+            "github:https://example.invalid/x?sig=a'lpm-test-token",
+            "(\"github:https://example.invalid/x\")",
+        ),
+        (
+            "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
+            "(\"…\")",
+        ),
+        (
+            "htps://lpm-test-user:lpm-test-secret@example.invalid/x?sig=a@lpm-test-token",
+            "(\"htps://…\")",
+        ),
+        (
+            "lpm-test-user:lpm-test-secret@example.invalid/x.tgz?next=https://cdn.example.invalid/y",
+            "(\"…\")",
+        ),
+        (
+            "https://lpm-test-user:lpm-test-secret@example.invalid/x?sig=a@lpm-test-token",
+            "(\"https://…\", a tarball URL)",
+        ),
+        (
+            "https://lpm-test-user:abc/lpm-test-secret@example.invalid/x.tgz",
+            "(\"https://…\", a tarball URL)",
+        ),
+    ] {
+        let project = TempProject::empty(
+            r#"{"name":"file-dep-test","version":"1.0.0","dependencies":{"local-pkg":"file:./packages/local-pkg"}}"#,
+        );
+        project.write_file(
+            "packages/local-pkg/package.json",
+            &serde_json::json!({
+                "name": "local-pkg",
+                "version": "0.1.0",
+                "dependencies": {"nested": nested}
+            })
+            .to_string(),
+        );
+
+        let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+            .args(["--json", "install", "--no-security-summary", "--no-skills"])
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+        let json = assertions::parse_json_output(&output.stdout);
+        assert_eq!(json["error_code"], "dependency_source", "{json}");
+        assert!(
+            json["error"].as_str().unwrap().contains(shown),
+            "{nested}: {json}"
+        );
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+            assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+        }
+    }
+}
+
+#[test]
+fn json_install_shows_a_nested_local_path_holding_a_url_shape_as_written() {
+    let nested = "file:./vendor/releases://pkg@1.0.0.tgz";
+    let project = TempProject::empty(
+        r#"{"name":"file-dep-test","version":"1.0.0","dependencies":{"local-pkg":"file:./packages/local-pkg"}}"#,
+    );
+    project.write_file(
+        "packages/local-pkg/package.json",
+        &serde_json::json!({
+            "name": "local-pkg",
+            "version": "0.1.0",
+            "dependencies": {"nested": nested}
+        })
+        .to_string(),
+    );
+
+    let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = assertions::parse_json_output(&output.stdout);
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("(\"{nested}\")")),
+        "{json}"
+    );
+}
+
+#[tokio::test]
+async fn pubgrub_debug_log_names_a_transitive_range_without_its_url_secrets() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "ui-kit",
+            "version": "2.1.0",
+            "dependencies": {
+                "nested": "htps://lpm-test-user:lpm-test-secret@example.invalid/x.tgz?token=lpm-test-token"
+            }
+        }),
+        &[],
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{"name":"pubgrub-log-redaction","version":"1.0.0","dependencies":{"ui-kit":"2.1.0"}}"#,
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("LPM_RESOLVER", "pubgrub")
+        .env("RUST_LOG", "lpm_resolver=debug")
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run an install whose transitive range does not parse");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("provisionally skipping dep nested@htps://example.invalid/x.tgz"),
+        "{stderr}"
+    );
+    for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+        assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+        assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+    }
+}
+
+#[test]
+fn json_install_names_a_direct_dependency_range_that_does_not_parse_without_its_url_secrets() {
+    let project = TempProject::empty(
+        &serde_json::json!({
+            "name": "invalid-range-secret",
+            "version": "1.0.0",
+            "dependencies": {"widget": "https:lpm-test-user:lpm-test-secret@example.invalid/x.tgz"}
+        })
+        .to_string(),
+    );
+
+    let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    let json = assertions::parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "package_json", "{json}");
+    assert!(
+        json["error"].as_str().unwrap().contains(
+            "dep 'widget' in package.json has an invalid version range: invalid range '…'"
+        ),
+        "{json}"
+    );
+    for secret in ["lpm-test-user", "lpm-test-secret"] {
+        assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+        assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+    }
+}
+
+#[test]
+fn json_install_refuses_an_invalid_direct_dependency_spec_without_its_credentials() {
+    for (spec, shown) in [
+        (
+            "ssh://git:lpm-test-token@example.invalid/repo.git",
+            "ssh://example.invalid/repo.git",
+        ),
+        (
+            "htps://lpm-test-user:lpm-test-secret@example.invalid/x",
+            "htps://example.invalid/x",
+        ),
+        (
+            "htps://example.invalid/x.tgz?token=abc'lpm-test-token",
+            "htps://example.invalid/x.tgz",
+        ),
+        (
+            "htps://example.invalid/x.tgz?token=abc lpm-test-token",
+            "htps://example.invalid/x.tgz",
+        ),
+        (
+            "github:https://example.invalid/x?sig=a'lpm-test-token",
+            "github:https://example.invalid/x",
+        ),
+        (
+            "github:https://lpm-test-user:lpm-test-secret@example.invalid/x",
+            "github:https://example.invalid/x",
+        ),
+        ("github:", "github:"),
+        ("lpm-test-user:lpm-test-secret@example.invalid/x.tgz", "…"),
+        (
+            "htps://lpm-test-user:lpm-test-secret@example.invalid/x?sig=a@lpm-test-token",
+            "htps://…",
+        ),
+        (
+            "htps://lpm-test-user:abc/lpm-test-secret@example.invalid/x.tgz",
+            "htps://…",
+        ),
+        (
+            "lpm-test-user:lpm-test-secret@example.invalid/x.tgz?next=https://cdn.example.invalid/y",
+            "…",
+        ),
+    ] {
+        let project = TempProject::empty(
+            &serde_json::json!({
+                "name": "invalid-spec-secret",
+                "version": "1.0.0",
+                "dependencies": {"widget": spec}
+            })
+            .to_string(),
+        );
+
+        let output = lpm(&project)
+            .args(["--json", "install", "--no-security-summary", "--no-skills"])
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+        let json = assertions::parse_json_output(&output.stdout);
+        assert_eq!(json["error_code"], "package_json", "{json}");
+        assert!(
+            json["error"].as_str().unwrap().contains(&format!(
+                "dep 'widget' in package.json has invalid spec '{shown}'"
+            )),
+            "{json}"
+        );
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+            assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -17295,6 +17698,14 @@ async fn install_config_signatures_true_blocks_unsigned_registry_package() {
         combined.contains("unsigned-pkg@1.0.0") && combined.contains("missing dist.signatures"),
         "install failure must identify the unsigned package and reason; got:\n{combined}",
     );
+
+    let json_out = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("spawn lpm install --json");
+    assert_eq!(json_out.status.code(), Some(1));
+    let envelope = assertions::parse_json_output(&json_out.stdout);
+    assert_eq!(envelope["error_code"], "install_policy", "{envelope}");
 }
 
 #[tokio::test]
@@ -17812,6 +18223,20 @@ async fn install_strict_release_age_revalidates_fresh_lockfile_entry() {
         .expect("spawn strict lockfile replay");
 
     assert_cooldown_blocked(&replay);
+
+    let json_replay = lpm_with_registry(&project, &mock.url())
+        .args([
+            "--json",
+            "install",
+            "--frozen-lockfile",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn strict lockfile replay with --json");
+    assert_eq!(json_replay.status.code(), Some(1));
+    let envelope = assertions::parse_json_output(&json_replay.stdout);
+    assert_eq!(envelope["error_code"], "install_policy", "{envelope}");
 }
 
 #[tokio::test]
@@ -18972,6 +19397,245 @@ async fn install_over_the_pool_accounting_limit_succeeds_and_warns_that_its_pool
     assert_eq!(reports, 0, "a graph over the limit is never sent");
 }
 
+#[tokio::test]
+async fn json_install_of_a_package_keeps_its_manifest_edit_when_only_pool_attribution_fails() {
+    for workspace in [false, true] {
+        let mock = MockRegistry::start().await;
+        let name = "@lpm.dev/alice.pool-keep";
+        mock.with_package(name, "1.0.0", &make_tarball(name, "1.0.0"))
+            .await;
+        let report_status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(503));
+        mock.with_pool_install_report_status(std::sync::Arc::clone(&report_status))
+            .await;
+        let (project, member) = if workspace {
+            let project = TempProject::empty(
+                r#"{"name":"pool-keep-root","private":true,"workspaces":["packages/*"]}"#,
+            );
+            project.write_file(
+                "packages/app/package.json",
+                r#"{"name":"pool-keep-app","version":"1.0.0"}"#,
+            );
+            (project, "packages/app/")
+        } else {
+            (
+                TempProject::empty(r#"{"name":"pool-keep-consumer","version":"1.0.0"}"#),
+                "",
+            )
+        };
+        let manifest_path = format!("{member}package.json");
+        let install = || {
+            lpm_with_registry(&project, &mock.url())
+                .current_dir(project.path().join(member))
+                .env("LPM_TOKEN", "pool-keep-fixture")
+                .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+                .args([
+                    "--json",
+                    "install",
+                    name,
+                    "--no-skills",
+                    "--no-security-summary",
+                ])
+                .output()
+                .expect("install a package whose Pool report fails")
+        };
+
+        let output = install();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "workspace={workspace}: {stdout}\n{stderr}"
+        );
+        let envelope = assertions::parse_json_output(&output.stdout);
+        assert_eq!(
+            envelope["error_code"], "pool_attribution_unconfirmed",
+            "workspace={workspace}: {envelope}"
+        );
+        assert_eq!(envelope["installed"], true, "{envelope}");
+        let manifest = project.read_file(&manifest_path);
+        let manifest_json: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(
+            manifest_json["dependencies"][name], "^1.0.0",
+            "workspace={workspace}: the dependency stays in package.json: {manifest}"
+        );
+        let lockfile = project.read_file("lpm.lock");
+        assert!(lockfile.contains(name), "workspace={workspace}: {lockfile}");
+
+        report_status.store(200, std::sync::atomic::Ordering::SeqCst);
+        let output = install();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "workspace={workspace}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(project.read_file(&manifest_path), manifest, "{workspace}");
+        assert_eq!(project.read_file("lpm.lock"), lockfile, "{workspace}");
+        let tarball_requests = mock
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == MockRegistry::tarball_path(name, "1.0.0"))
+            .count();
+        assert_eq!(
+            tarball_requests, 1,
+            "workspace={workspace}: the rerun reuses the installed package"
+        );
+    }
+}
+
+#[tokio::test]
+async fn first_install_of_a_package_whose_pool_report_fails_is_up_to_date_on_the_rerun_that_reports_it()
+ {
+    let mock = MockRegistry::start().await;
+    let name = "@lpm.dev/alice.pool-first";
+    mock.with_package(name, "1.0.0", &make_tarball(name, "1.0.0"))
+        .await;
+    let report_status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(503));
+    mock.with_pool_install_report_status(std::sync::Arc::clone(&report_status))
+        .await;
+    let project = TempProject::empty(r#"{"name":"pool-first-consumer","version":"1.0.0"}"#);
+    let install = || {
+        lpm_with_registry(&project, &mock.url())
+            .env("LPM_TOKEN", "pool-first-fixture")
+            .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+            .args([
+                "--json",
+                "install",
+                name,
+                "--no-skills",
+                "--no-security-summary",
+            ])
+            .output()
+            .expect("install a package")
+    };
+
+    let output = install();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope = assertions::parse_json_output(&output.stdout);
+    assert_eq!(
+        envelope["error_code"], "pool_attribution_unconfirmed",
+        "{envelope}"
+    );
+    assert!(
+        project.file_exists(".lpm/install-hash"),
+        "the finished install records its install hash"
+    );
+    let reports_before = mock.pool_install_report_count().await;
+    assert!(reports_before >= 1, "the first install sends its report");
+
+    report_status.store(200, std::sync::atomic::Ordering::SeqCst);
+    let output = install();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = assertions::parse_json_output(&output.stdout);
+    assert_eq!(report["up_to_date"], true, "{report}");
+    assert_eq!(
+        mock.pool_install_report_count().await,
+        reports_before + 1,
+        "the up-to-date rerun sends the report once"
+    );
+}
+
+#[tokio::test]
+async fn json_install_of_a_missing_npm_package_restores_package_json_and_lpm_lock_byte_for_byte() {
+    let mock = MockRegistry::start().await;
+    let installed = "@lpm.dev/alice.pool-kept";
+    mock.with_package(installed, "1.0.0", &make_tarball(installed, "1.0.0"))
+        .await;
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"restore-consumer","version":"1.0.0","dependencies":{{"{installed}":"^1.0.0"}}}}"#
+    ));
+    project.write_file(".npmrc", &format!("registry={}/\n", mock.url()));
+    let install = |args: &[&str]| {
+        lpm_with_registry(&project, &mock.url())
+            .env("LPM_TOKEN", "restore-fixture")
+            .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+            .args(args)
+            .output()
+            .expect("run lpm install")
+    };
+    let output = install(&["install", "--no-skills", "--no-security-summary"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest = std::fs::read(project.path().join("package.json")).unwrap();
+    let lockfile = std::fs::read(project.path().join("lpm.lock")).unwrap();
+
+    let output = install(&[
+        "--json",
+        "install",
+        "restore-missing-npm-package",
+        "--no-skills",
+        "--no-security-summary",
+    ]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope = assertions::parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], "resolution_failed", "{envelope}");
+    assert_eq!(
+        std::fs::read(project.path().join("package.json")).unwrap(),
+        manifest
+    );
+    assert_eq!(
+        std::fs::read(project.path().join("lpm.lock")).unwrap(),
+        lockfile
+    );
+}
+
+#[tokio::test]
+async fn json_install_of_a_package_that_does_not_resolve_leaves_the_manifest_as_it_was() {
+    let mock = MockRegistry::start().await;
+    let manifest = r#"{"name":"pool-rollback-consumer","version":"1.0.0"}"#;
+    let project = TempProject::empty(manifest);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TOKEN", "pool-rollback-fixture")
+        .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+        .args([
+            "--json",
+            "install",
+            "@lpm.dev/alice.pool-missing",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("install a package the registry lacks");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope = assertions::parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
+    assert_eq!(project.read_file("package.json"), manifest);
+    assert!(!project.path().join("lpm.lock").exists());
+}
+
 #[test]
 fn install_rejects_malformed_runtime_configuration_instead_of_ignoring_it() {
     for config in [
@@ -20066,6 +20730,61 @@ async fn install_incremental_restores_missing_platform_optional_dependency_from_
         parent.dependency_targets.contains_key("host-native-bin"),
         "platform-parent lockfile edge to host-native-bin must be restored"
     );
+}
+
+#[tokio::test]
+async fn json_lockfile_install_reports_a_required_package_for_another_platform_as_a_resolution_failure()
+ {
+    let mock = MockRegistry::start().await;
+    mock.with_package(
+        "host-only-bin",
+        "1.0.0",
+        &make_tarball("host-only-bin", "1.0.0"),
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{"name":"lockfile-platform","version":"1.0.0","dependencies":{"host-only-bin":"1.0.0"}}"#,
+    );
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+
+    let lockfile_path = project.path().join("lpm.lock");
+    let mut lockfile =
+        lpm_lockfile::Lockfile::read_from_file(&lockfile_path).expect("read lockfile");
+    let locked = lockfile
+        .packages
+        .iter_mut()
+        .find(|package| package.name == "host-only-bin")
+        .expect("host-only-bin is locked");
+    locked.os = vec!["aix".to_string()];
+    lockfile
+        .write_to_file(&lockfile_path)
+        .expect("write a lockfile authored for another platform");
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "--json",
+            "install",
+            "--frozen-lockfile",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = assertions::parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "resolution_failed", "{json}");
+    assert_eq!(json["error"]["kind"], "platform_incompatible", "{json}");
+    assert_eq!(json["error"]["package"], "host-only-bin", "{json}");
 }
 
 #[tokio::test]

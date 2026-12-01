@@ -1026,33 +1026,77 @@ async fn swift_install_yes_json_reports_the_first_modified_target() {
 }
 
 #[tokio::test]
-async fn swift_install_with_multiple_targets_without_yes_requires_interactive_selection() {
+async fn swift_install_with_multiple_targets_without_yes_or_a_terminal_requires_confirmation() {
+    for json in [false, true] {
+        let mock = MockRegistry::start().await;
+        mount_swift_package(&mock).await;
+        let project = swift_project();
+        configure_existing_registry(&project, &mock.url());
+
+        let mut command = lpm_with_registry(&project, &mock.url());
+        configure_fake_swift(&mut command, &project, &["FirstTarget", "SecondTarget"], 0);
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args(["install", SWIFT_PACKAGE])
+            .output()
+            .expect("run Swift install without --yes");
+        let combined = combined_output(&output);
+
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "a non-TTY install without --yes must not silently choose a target:\n{combined}"
+        );
+        assert!(
+            !combined.contains("prompt failed"),
+            "the selector must not start where it can't ask:\n{combined}"
+        );
+        if json {
+            let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+                .unwrap_or_else(|error| panic!("{error}:\n{combined}"));
+            assert_eq!(
+                envelope["error_code"], "confirmation_required",
+                "{envelope}"
+            );
+        } else {
+            assert!(combined.contains("Confirmation required"), "{combined}");
+        }
+        assert!(
+            !project
+                .read_file("Package.swift")
+                .contains("lpmdev.acme_swift-logger"),
+            "the manifest must remain unchanged when target selection cannot complete"
+        );
+    }
+}
+
+#[tokio::test]
+async fn json_swift_install_with_no_eligible_targets_is_a_swift_error() {
     let mock = MockRegistry::start().await;
     mount_swift_package(&mock).await;
     let project = swift_project();
     configure_existing_registry(&project, &mock.url());
 
     let mut command = lpm_with_registry(&project, &mock.url());
-    configure_fake_swift(&mut command, &project, &["FirstTarget", "SecondTarget"], 0);
+    configure_fake_swift(&mut command, &project, &[], 0);
     let output = command
-        .args(["install", SWIFT_PACKAGE])
+        .args(["--json", "install", "--yes", SWIFT_PACKAGE])
         .output()
-        .expect("run Swift install without --yes");
+        .expect("run Swift install with no eligible targets");
     let combined = combined_output(&output);
 
+    assert_eq!(output.status.code(), Some(1), "{combined}");
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}:\n{combined}"));
+    assert_eq!(envelope["error_code"], "swift", "{envelope}");
     assert!(
-        !output.status.success(),
-        "non-TTY install without --yes must not silently choose a target"
-    );
-    assert!(
-        combined.contains("prompt failed"),
-        "multiple targets without --yes must reach the interactive selector:\n{combined}"
-    );
-    assert!(
-        !project
-            .read_file("Package.swift")
-            .contains("lpmdev.acme_swift-logger"),
-        "the manifest must remain unchanged when target selection cannot complete"
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("No non-test targets found in Package.swift"),
+        "{envelope}"
     );
 }
 
@@ -2201,6 +2245,47 @@ async fn swift_resolve_failure_points_to_inherited_output_and_optional_repair() 
     assert!(
         !combined.contains("Run `lpm swift-registry` to configure SPM first"),
         "failure guidance must not present manual setup as a normal prerequisite:\n{combined}"
+    );
+}
+
+#[tokio::test]
+async fn json_swift_install_whose_pool_report_fails_keeps_the_package_in_package_swift() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    mock.with_pool_install_report_status(std::sync::Arc::new(std::sync::atomic::AtomicU16::new(
+        503,
+    )))
+    .await;
+    let project = swift_project();
+    configure_existing_registry(&project, &mock.url());
+
+    let mut command = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut command, &project, &["FirstTarget"], 0);
+    let output = command
+        .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+        .env("LPM_TEST_SWIFT_GRAPH", swift_graph_with_lpm_dependencies(0))
+        .args(["--json", "install", "--yes", SWIFT_PACKAGE])
+        .output()
+        .expect("run a Swift install whose Pool report fails");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        combined_output(&output)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("one JSON document: {error}\n{}", combined_output(&output)));
+    assert_eq!(
+        envelope["error_code"], "pool_attribution_unconfirmed",
+        "{envelope}"
+    );
+    assert!(
+        project
+            .read_file("Package.swift")
+            .contains(&format!(".product(name: \"{SWIFT_PRODUCT}\"")),
+        "{}",
+        project.read_file("Package.swift")
     );
 }
 

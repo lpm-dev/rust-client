@@ -128,8 +128,10 @@ pub async fn run(
         }
         let parsed_specifier = Specifier::parse(&resolved_range).map_err(|error| {
             LpmError::PackageJson(format!(
-                "dependency `{}` uses invalid package specifier `{}`: {error}",
-                dependency.name, dependency.range
+                "dependency `{}` uses invalid package specifier `{}`: {}",
+                dependency.name,
+                lpm_resolver::spec_without_url_secrets(&dependency.range),
+                error.reason(),
             ))
         })?;
         let (lookup_name, version_range) = match parsed_specifier {

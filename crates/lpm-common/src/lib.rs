@@ -93,8 +93,9 @@ pub use command_name::{PortableCommandNameError, validate_portable_command_name}
 pub use error::{
     ArtifactUnavailableErrorContext, ArtifactUnavailableKind, EngineMismatchErrorContext, LpmError,
     NpmFirewallBlockSource, NpmFirewallBlockedErrorContext, NpmFirewallBlockedPackage,
-    NpmFirewallBypassedPackage, OTP_REQUIRED_HELP, ResolutionErrorContext, ResolutionFailureKind,
-    SecurityApprovalRequiredErrorContext, TyposquatErrorContext, TyposquatErrorFinding, UsageKind,
+    NpmFirewallBypassedPackage, OTP_REQUIRED_HELP, PoolAttributionRetry, ResolutionErrorContext,
+    ResolutionFailureKind, SecurityApprovalRequiredErrorContext, TyposquatErrorContext,
+    TyposquatErrorFinding, UsageKind,
 };
 pub use global_fs::{
     GlobalInstallDirectory, GlobalInstallsDirectory, GlobalStateDirectories, open_global_directory,

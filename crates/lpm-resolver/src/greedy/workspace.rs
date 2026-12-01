@@ -167,7 +167,8 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
             shared_fact_cache.as_ref().map(Arc::clone),
             shared_metadata_concurrency.clone(),
         )
-        .await?;
+        .await
+        .map_err(|error| naming_member_dependencies(error, &slots))?;
         let mut pass = project_union_result(
             &union,
             &slots,
@@ -322,7 +323,9 @@ fn union_root_dependencies(roots: &[RootDependencies]) -> Result<UnionRoots, Res
         for (slot_index, (local, raw)) in entries.into_iter().enumerate() {
             let (target, range, alias) = match Specifier::parse(raw).map_err(|error| {
                 ResolveError::Internal(format!(
-                    "failed to parse workspace root dependency {local:?}: {error}"
+                    "failed to parse workspace root dependency {local:?} ('{}'): {}",
+                    crate::spec_without_url_secrets(raw),
+                    error.reason(),
                 ))
             })? {
                 Specifier::SemverRange(range) => (local.clone(), range, false),
@@ -378,6 +381,26 @@ fn union_root_dependencies(roots: &[RootDependencies]) -> Result<UnionRoots, Res
         eligible_importer_count,
         root_specifier_isolated_count,
     })
+}
+
+/// `error` from a union resolution, naming the member's own dependency where
+/// it names the stand-in the union resolved it under.
+fn naming_member_dependencies(
+    error: ResolveError,
+    slots: &[Option<Vec<RootSlot>>],
+) -> ResolveError {
+    let ResolveError::Resolution(mut context) = error else {
+        return error;
+    };
+    if let Some(slot) = slots
+        .iter()
+        .flatten()
+        .flatten()
+        .find(|slot| slot.synthetic == context.dependency)
+    {
+        context.dependency.clone_from(&slot.local);
+    }
+    ResolveError::Resolution(context)
 }
 
 fn non_registry_specifier_kind(specifier: &Specifier) -> &'static str {
@@ -1395,6 +1418,52 @@ fn normalize_peer_bindings(
 mod tests {
     use super::*;
     use crate::provider::CachedDistInfo;
+
+    #[test]
+    fn a_union_resolution_error_names_the_members_own_dependency() {
+        let slots = vec![
+            None,
+            Some(vec![RootSlot {
+                synthetic: "lpm-workspace-root-1-0".to_string(),
+                local: "core-dep".to_string(),
+                target: "core-dep".to_string(),
+                optional: false,
+                alias: false,
+            }]),
+        ];
+        let error = ResolveError::Resolution(Box::new(lpm_common::ResolutionErrorContext {
+            package: "core-dep".to_string(),
+            requested: "1.0.0".to_string(),
+            dependency: "lpm-workspace-root-1-0".to_string(),
+            required_by: None,
+            kind: lpm_common::ResolutionFailureKind::FetchFailed,
+            reason: "was not found".to_string(),
+            available_versions: None,
+            newest_version: None,
+            derivation: None,
+        }));
+
+        let ResolveError::Resolution(context) = naming_member_dependencies(error, &slots) else {
+            panic!("the error keeps its kind");
+        };
+        assert_eq!(context.dependency, "core-dep");
+    }
+
+    #[test]
+    fn a_root_dependency_that_does_not_parse_is_named_without_its_url_secrets() {
+        let roots = [RootDependencies::required(HashMap::from([(
+            "widget".to_string(),
+            "github:lpm-test-user:lpm-test-secret@example.invalid/x".to_string(),
+        )]))];
+
+        let Err(ResolveError::Internal(message)) = union_root_dependencies(&roots) else {
+            panic!("an unparseable root dependency must fail");
+        };
+        assert!(message.contains("\"widget\" ('…')"), "{message}");
+        for secret in ["lpm-test-user", "lpm-test-secret"] {
+            assert!(!message.contains(secret), "{message}");
+        }
+    }
 
     type DependencyFixture<'a> = (&'a str, &'a str);
     type PackageFixture<'a> = (

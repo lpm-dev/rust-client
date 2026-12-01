@@ -331,6 +331,40 @@ fn upgrade_reports_an_unparseable_package_json_as_a_package_json_error() {
     );
 }
 
+#[test]
+fn json_upgrade_names_an_invalid_specifier_without_its_url_secrets() {
+    let project = TempProject::empty(
+        &serde_json::json!({
+            "name": "invalid-specifier-secret",
+            "version": "1.0.0",
+            "dependencies": {"widget": "github:lpm-test-user:lpm-test-secret@example.invalid/x"}
+        })
+        .to_string(),
+    );
+
+    let out = lpm(&project)
+        .args(["--json", "upgrade", "-y"])
+        .output()
+        .expect("spawn with an invalid dependency specifier");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON error");
+    assert_eq!(envelope["error_code"], "package_json", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("dependency `widget` uses invalid package specifier `…`"),
+        "{envelope}"
+    );
+    for secret in ["lpm-test-user", "lpm-test-secret"] {
+        assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+        assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+    }
+}
+
 // ─── Behavior contracts ─────────────────────────────────────────────────
 
 #[test]
@@ -1818,6 +1852,74 @@ async fn workspace_member_upgrade_preserves_the_sibling_root_lockfile_projection
     );
     assert!(!app_dir.join("lpm.lock").exists());
     assert!(!app_dir.join("lpm.lockb").exists());
+}
+
+#[tokio::test]
+async fn workspace_member_upgrade_whose_pool_report_fails_keeps_package_json_and_lpm_lock_in_agreement()
+ {
+    let pkg = "@lpm.dev/owner.pool-upgrade";
+    let project = TempProject::empty(
+        r#"{"name":"pool-upgrade-root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        &format!(
+            "{{\n  \"name\": \"pool-upgrade-app\",\n  \"version\": \"1.0.0\",\n  \
+             \"private\": true,\n  \"dependencies\": {{\n    \"{pkg}\": \"^1.0.0\"\n  }}\n}}\n"
+        ),
+    );
+    let mock = MockRegistry::start().await;
+    mount_lpm_pkg(&mock, pkg, "2.0.0").await;
+    mock.with_pool_install_report_status(std::sync::Arc::new(std::sync::atomic::AtomicU16::new(
+        503,
+    )))
+    .await;
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .env("LPM_TOKEN", "pool-upgrade-fixture")
+        .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+        .args(["--json", "upgrade", "-y", "--major"])
+        .output()
+        .expect("upgrade a workspace member dependency");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("one JSON document: {error}\n{stdout}"));
+    assert_eq!(
+        envelope["error_code"], "pool_attribution_unconfirmed",
+        "{envelope}"
+    );
+    let app_manifest: serde_json::Value =
+        serde_json::from_str(&project.read_file("packages/app/package.json")).unwrap();
+    assert_eq!(
+        app_manifest["dependencies"][pkg], "^2.0.0",
+        "{app_manifest}"
+    );
+    let root_lockfile =
+        lpm_lockfile::Lockfile::read_fast(&project.path().join("lpm.lock")).unwrap();
+    assert_eq!(
+        root_lockfile
+            .project_importer("packages/app")
+            .unwrap()
+            .find_package(pkg)
+            .map(|package| package.version.as_str()),
+        Some("2.0.0")
+    );
+    assert_eq!(
+        root_lockfile
+            .importers
+            .get("packages/app")
+            .and_then(|importer| importer.dependencies.get(pkg))
+            .map(String::as_str),
+        Some("^2.0.0")
+    );
 }
 
 /// Minified `package.json` input (`"name":"value"` with no space after

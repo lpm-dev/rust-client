@@ -380,30 +380,35 @@ async fn run_fix_inner(
                 if !json_output {
                     install.firewall_bypassed.print();
                 }
-                if let Err(error) = install.result {
-                    if !json_output {
-                        // The quiet install showed nothing of a block; its
-                        // error explains the rest.
-                        if let LpmError::NpmFirewallBlocked(blocked) = &error {
-                            for line in crate::cli::npm_firewall_block_package_lines(blocked) {
-                                install_ui::detail_line(line);
+                let completion = match install.result {
+                    Ok(completion) => completion,
+                    Err(error) => {
+                        if !json_output {
+                            // The quiet install showed nothing of a block; its
+                            // error explains the rest.
+                            if let LpmError::NpmFirewallBlocked(blocked) = &error {
+                                for line in crate::cli::npm_firewall_block_package_lines(blocked)
+                                {
+                                    install_ui::detail_line(line);
+                                }
                             }
+                            install_ui::warn("install failed — restored original package.json");
                         }
-                        install_ui::warn("install failed — restored original package.json");
+                        return Err(error);
                     }
-                    return Err(error);
-                }
+                };
                 let firewall_bypassed = install.firewall_bypassed;
                 verify_audit_fixes(client, project_dir, &planned).await?;
                 crate::commands::install::workspace_lockfile::commit_manifest_transaction(
                     transaction,
                 );
-                Ok(firewall_bypassed)
+                Ok((firewall_bypassed, completion))
             },
         )
         .await;
 
-    let firewall_bypassed = fix_result?;
+    let (firewall_bypassed, completion) = fix_result?;
+    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
 
     emit_audit_fix_report(
         &planned,

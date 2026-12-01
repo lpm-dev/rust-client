@@ -201,15 +201,18 @@ async fn completed_install_reports_resolved_edges_including_aliases_and_peers() 
         .insert("alias".into(), "@lpm.dev/bob.b".into());
     let child = accounting_package("@lpm.dev/bob.b", "2.0.0", false, true, &[]);
     let peer = accounting_package("@lpm.dev/carol.peer", "3.0.0", false, true, &[]);
-    let warning = report_pool_install_attribution(
+    let attribution = report_pool_install_attribution(
         &client,
         &[root, middle, child, peer],
         ManagedInstallAccounting,
         true,
     )
-    .await
-    .unwrap();
-    assert_eq!(warning, None);
+    .await;
+    attribution
+        .completion
+        .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+        .unwrap();
+    assert_eq!(attribution.warning, None);
     let requests = server.received_requests().await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
     let graph = &body["graph"];

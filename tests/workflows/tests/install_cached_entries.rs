@@ -64,16 +64,22 @@ async fn v1_install_rejects_another_archive_at_the_coordinate(
     }
     let entry = store.store_package("same", "1.0.0", &original).unwrap();
 
-    let output = lpm_v1_with_registry(&project, &mock.url())
+    let offline = extra_args.contains(&"--offline");
+    let mut command = lpm_v1_with_registry(&project, &mock.url());
+    command
         .envs(env.iter().copied())
         .args(INSTALL)
-        .args(extra_args)
-        .output()
-        .unwrap();
+        .args(extra_args);
+    if offline {
+        command.arg("--json");
+    }
+    let output = command.output().unwrap();
 
     // An offline install has no archive to compare, so it reports the entry
     // as absent under the pinned integrity.
-    let expected_error = if extra_args.contains(&"--offline") {
+    let expected_error = if offline {
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], "not_found", "{envelope}");
         "not in the global store under the integrity"
     } else {
         "conflict"
@@ -244,15 +250,18 @@ async fn v1_install_extracts_again_over_a_weaker_record(env: &[(&str, &str)]) {
 
     let offline = lpm_v1_with_registry(&project, &mock.url())
         .args(INSTALL)
-        .arg("--offline")
+        .args(["--offline", "--json"])
         .output()
         .unwrap();
-    assert!(!offline.status.success());
+    assert_eq!(offline.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&offline.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
     assert!(
-        String::from_utf8_lossy(&offline.stderr)
+        envelope["error"]
+            .as_str()
+            .unwrap()
             .contains("not in the global store under the integrity"),
-        "{}",
-        String::from_utf8_lossy(&offline.stderr)
+        "{envelope}"
     );
     assert!(entry.join("left-behind.txt").exists());
 

@@ -208,6 +208,13 @@ async fn registry_lockfile_tarball_hint_mismatch_is_rejected_before_fetch() {
         !output.status.success(),
         "tampered registry tarball hint must fail closed; stderr:\n{stderr}"
     );
+    let json = lpm_with_registry(&project, &registry.url())
+        .arg("--json")
+        .args(bare_install_args())
+        .output()
+        .expect("run install --json against tampered lockfile");
+    let envelope: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "lockfile", "{envelope}");
     assert!(
         stderr.contains("registry lockfile tarball")
             && stderr.contains("does not match registry metadata"),
@@ -448,6 +455,87 @@ async fn explicit_tarball_install_without_declared_integrity_is_anonymous() {
         requests[0].headers.get("Authorization").is_none(),
         "trust-on-first-use tarball request disclosed an Authorization header"
     );
+}
+
+#[tokio::test]
+async fn json_install_reports_a_dot_dot_tarball_entry_as_an_archive_error() {
+    let tgz = tarball_with_extra_entries("dot-dot-json", "1.0.0", |builder| {
+        let content = b"pwned";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_path("package/safe.txt").unwrap();
+        let raw = header.as_mut_bytes();
+        raw[..100].fill(0);
+        let evil = b"package/../escape.txt";
+        raw[..evil.len()].copy_from_slice(evil);
+        header.set_cksum();
+        builder.append(&header, &content[..]).unwrap();
+    });
+    let mock = MockRegistry::start().await;
+    mock.with_package("dot-dot-json", "1.0.0", &tgz).await;
+    let project = TempProject::empty(r#"{"name":"sec-test","version":"1.0.0"}"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .arg("--json")
+        .args(install_args("dot-dot-json@1.0.0"))
+        .output()
+        .expect("run install");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "archive", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("path traversal"),
+        "{envelope}"
+    );
+}
+
+#[tokio::test]
+async fn json_install_of_a_tampered_tarball_names_the_package_in_its_integrity_mismatch() {
+    let package = serde_json::json!({"name": "tampered-json", "version": "1.0.0"});
+    let published = make_tarball_from_pkg_json(package.clone(), &[]);
+    let served = make_tarball_from_pkg_json(
+        package,
+        &[("index.js", b"module.exports = 'tampered';\n".as_slice())],
+    );
+    let mock = MockRegistry::start().await;
+    let metadata = mock.package_metadata("tampered-json", "1.0.0", &published);
+    mock.with_package_metadata("tampered-json", "1.0.0", &served, metadata)
+        .await;
+    let project = TempProject::empty(r#"{"name":"sec-test","version":"1.0.0"}"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .arg("--json")
+        .args(install_args("tampered-json@1.0.0"))
+        .output()
+        .expect("run install");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "integrity_mismatch", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("integrity mismatch for tampered-json@1.0.0"),
+        "{envelope}"
+    );
+    assert!(!project.path().join("node_modules/tampered-json").exists());
 }
 
 /// **Path traversal entries must be rejected.**

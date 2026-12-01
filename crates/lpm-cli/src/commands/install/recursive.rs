@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::task::JoinSet;
 
 const ENV_WORKSPACE_CONCURRENCY: &str = "LPM_WORKSPACE_CONCURRENCY";
 const WORKSPACE_INSTALL_DEFAULT_CONCURRENCY: usize = 1;
@@ -114,6 +113,7 @@ struct WorkspaceInstallOutcome {
 
 struct TargetTaskResult {
     report: Option<serde_json::Value>,
+    completion: InstallCompletion,
     // Present when the target ran a `pnpm:devPreinstall` script and
     // reloaded its manifest: later-scheduled targets build on this view.
     refreshed_workspace: Option<Arc<lpm_workspace::Workspace>>,
@@ -145,7 +145,7 @@ pub(crate) async fn run_recursive_workspace_install(
     test_pattern: &[String],
     fail_if_no_match: bool,
     options: RecursiveInstallOptions,
-) -> Result<(), LpmError> {
+) -> Result<InstallCompletion, LpmError> {
     let command_started = Instant::now();
     let shared_node_versions = Arc::new(crate::engine_check::path_node_versions());
     let shared_managed_policy = crate::security_approval::new_managed_policy_cache();
@@ -224,7 +224,7 @@ pub(crate) async fn run_recursive_workspace_install(
                     duration_ms(command_started.elapsed()),
                 );
             }
-            return Ok(());
+            return Ok(InstallCompletion::confirmed());
         }
 
         let validation_started = Instant::now();
@@ -514,14 +514,17 @@ pub(crate) async fn run_recursive_workspace_install(
             let mut started_at = vec![None::<Instant>; target_count];
             let mut outcomes: Vec<Option<WorkspaceInstallOutcome>> =
                 (0..target_count).map(|_| None).collect();
-            let mut in_flight: JoinSet<(usize, Result<TargetTaskResult, LpmError>)> =
-                JoinSet::new();
+            let mut in_flight =
+                workspace_resolution::ImporterTasks::<TargetTaskResult>::new();
             let mut deferred_root_after_install: Option<(
                 usize,
                 PathBuf,
                 crate::commands::root_lifecycle::RootProjectLifecycle,
             )> = None;
             let mut first_error: Option<LpmError> = None;
+            // A member whose Pool attribution is unconfirmed finished: the
+            // workspace commits it with the rest and reports it after.
+            let mut completion = InstallCompletion::confirmed();
 
             loop {
                 if first_error.is_none() {
@@ -596,8 +599,9 @@ pub(crate) async fn run_recursive_workspace_install(
                     break;
                 };
                 match joined {
-                    Ok((index, Ok(result))) => {
+                    (index, Ok(result)) => {
                         done[index] = true;
+                        completion.merge(result.completion);
                         if let Some(refreshed) = result.refreshed_workspace {
                             active_workspace = refreshed;
                         }
@@ -612,20 +616,21 @@ pub(crate) async fn run_recursive_workspace_install(
                             .unwrap_or_default();
                         outcome.report = result.report;
                     }
-                    Ok((index, Err(error))) => {
-                        if first_error.is_none() {
-                            first_error = Some(error);
+                    (index, Err(error)) => {
+                        match resolution_coordinator
+                            .as_deref()
+                            .zip(resolution_task_indices[index])
+                        {
+                            Some((coordinator, task_index)) => {
+                                coordinator.keep_failure(&mut first_error, task_index, error);
+                            }
+                            None => {
+                                first_error.get_or_insert(error);
+                            }
                         }
                         outcomes[index] = None;
                         if resolution_coordinator.is_some() {
                             in_flight.abort_all();
-                        }
-                    }
-                    Err(join_error) => {
-                        if first_error.is_none() && !join_error.is_cancelled() {
-                            first_error = Some(LpmError::Internal(format!(
-                                "workspace install worker failed: {join_error}"
-                            )));
                         }
                     }
                 }
@@ -669,10 +674,11 @@ pub(crate) async fn run_recursive_workspace_install(
                     active_workspace,
                     outcomes.into_iter().flatten().collect::<Vec<_>>(),
                     frozen_commit_validated,
+                    completion,
                 )),
             }
         };
-        let (active_workspace, outcomes, frozen_commit_validated) = match scheduler.await {
+        let (active_workspace, outcomes, frozen_commit_validated, completion) = match scheduler.await {
             Ok(result) => result,
             Err(error) => {
                 return Err(rollback_workspace_project_state(
@@ -742,26 +748,28 @@ pub(crate) async fn run_recursive_workspace_install(
                 options.offline,
             )
         };
-        if options.emit_summary {
-            emit_workspace_install_report(
-                &workspace_root,
-                &outcomes,
-                &dependency_skills,
-                options.json_output,
-                options.timing,
-                timing_detail_mode,
-                setup_timing,
-                duration_ms(command_started.elapsed()),
-            );
-        } else if !options.json_output {
-            crate::dependency_skills::print_report(&dependency_skills);
+        if completion.is_confirmed() {
+            if options.emit_summary {
+                emit_workspace_install_report(
+                    &workspace_root,
+                    &outcomes,
+                    &dependency_skills,
+                    options.json_output,
+                    options.timing,
+                    timing_detail_mode,
+                    setup_timing,
+                    duration_ms(command_started.elapsed()),
+                );
+            } else if !options.json_output {
+                crate::dependency_skills::print_report(&dependency_skills);
+            }
         }
         let _ = tokio::time::timeout(
             std::time::Duration::from_millis(250),
             client.flush_pending_cache_writes(),
         )
         .await;
-        Ok(())
+        Ok(completion)
                 },
             ),
         ),
@@ -878,7 +886,7 @@ fn should_refresh_workspace_target(
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_workspace_target_install(
-    in_flight: &mut JoinSet<(usize, Result<TargetTaskResult, LpmError>)>,
+    in_flight: &mut workspace_resolution::ImporterTasks<TargetTaskResult>,
     index: usize,
     plan: WorkspaceInstallTarget,
     defer_after_install: bool,
@@ -917,49 +925,66 @@ fn spawn_workspace_target_install(
     });
     let client = client.clone_with_config();
     let lpm_root = lpm_root.clone();
-    in_flight.spawn(assert_send(async move {
-        let is_root = plan.kind == "root";
-        let importer = Arc::<str>::from(plan.importer.as_str());
-        let install = run_workspace_target_install(
-            plan,
-            defer_after_install,
-            client,
-            lpm_root,
-            base_workspace,
-            options,
-            locked_integrities,
-            workspace_freshness_cache,
-            root_provider_fingerprint,
-            root_manifest_stamp,
-            any_script_ran,
-        );
-        let install = crate::engine_check::scope_shared_node_versions(
-            shared_node_versions,
-            crate::security_approval::scope_managed_policy_cache(shared_managed_policy, install),
-        );
-        let install = async {
-            match root_provider_coordinator {
-                Some(coordinator) => {
-                    workspace_resolution::root_provider_scope(coordinator, is_root, install).await
+    // Members stage their trust snapshots in the workspace's scope, which
+    // writes them only once the workspace commits.
+    let trust_snapshot_scope = crate::trust_snapshot::capture_spawned_scope();
+    let recorded_resolution = resolution_task
+        .as_ref()
+        .map(|(coordinator, task_index)| (Arc::clone(coordinator), *task_index));
+    in_flight.spawn(
+        index,
+        recorded_resolution,
+        assert_send(async move {
+            let is_root = plan.kind == "root";
+            let importer = Arc::<str>::from(plan.importer.as_str());
+            let install = run_workspace_target_install(
+                plan,
+                defer_after_install,
+                client,
+                lpm_root,
+                base_workspace,
+                options,
+                locked_integrities,
+                workspace_freshness_cache,
+                root_provider_fingerprint,
+                root_manifest_stamp,
+                any_script_ran,
+            );
+            let install = crate::trust_snapshot::with_spawned_scope(
+                trust_snapshot_scope,
+                crate::engine_check::scope_shared_node_versions(
+                    shared_node_versions,
+                    crate::security_approval::scope_managed_policy_cache(
+                        shared_managed_policy,
+                        install,
+                    ),
+                ),
+            );
+            let install = async {
+                match root_provider_coordinator {
+                    Some(coordinator) => {
+                        workspace_resolution::root_provider_scope(coordinator, is_root, install)
+                            .await
+                    }
+                    None => install.await,
+                }
+            };
+            let install = workspace_materialization::scope(materialization_coordinator, install);
+            let install =
+                workspace_lockfile::scope(workspace_lockfile_coordinator, importer, install);
+            let install = workspace_project_state::scope(
+                workspace_project_state_coordinator,
+                index,
+                Box::pin(install),
+            );
+            match resolution_task {
+                Some((coordinator, task_index)) => {
+                    workspace_resolution::scope(coordinator, task_index, install).await
                 }
                 None => install.await,
             }
-        };
-        let install = workspace_materialization::scope(materialization_coordinator, install);
-        let install = workspace_lockfile::scope(workspace_lockfile_coordinator, importer, install);
-        let install = workspace_project_state::scope(
-            workspace_project_state_coordinator,
-            index,
-            Box::pin(install),
-        );
-        let result = match resolution_task {
-            Some((coordinator, task_index)) => {
-                workspace_resolution::scope(coordinator, task_index, install).await
-            }
-            None => install.await,
-        };
-        (index, result)
-    }));
+        }),
+    );
 }
 
 fn assert_send<F>(future: F) -> F
@@ -1073,7 +1098,7 @@ async fn run_workspace_target_install(
             lpm_root,
         ),
     ));
-    match &capture {
+    let completion = match &capture {
         Some(capture) => {
             crate::workspace_discovery_cache::scope(
                 Arc::clone(&scoped_workspace),
@@ -1081,7 +1106,7 @@ async fn run_workspace_target_install(
                 Arc::clone(&workspace_freshness_cache),
                 report_capture::scope(Arc::clone(capture), install),
             )
-            .await?;
+            .await?
         }
         None => {
             crate::workspace_discovery_cache::scope(
@@ -1090,9 +1115,9 @@ async fn run_workspace_target_install(
                 Arc::clone(&workspace_freshness_cache),
                 install,
             )
-            .await?;
+            .await?
         }
-    }
+    };
 
     let refreshed_workspace = plan
         .lifecycle
@@ -1115,6 +1140,7 @@ async fn run_workspace_target_install(
 
     Ok(TargetTaskResult {
         report: capture.as_ref().and_then(report_capture::take),
+        completion,
         refreshed_workspace,
         deferred_after_install,
     })

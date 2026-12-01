@@ -2074,6 +2074,7 @@ fn registry_fetch_error_for(
     if let Some(failure) = crate::RegistryFetchFailure::from_lpm_error(&error) {
         return ResolveError::Registry {
             package: canonical.to_string(),
+            edge: None,
             failure,
         };
     }
@@ -2204,9 +2205,29 @@ pub(super) fn propagate_fetch_error(
         return Ok(());
     }
     // A registry's refusal isn't about the dependency's range: it keeps its
-    // kind, so the user is told to sign in, wait, or what the registry said.
-    if let ResolveError::Registry { .. } = err {
-        return Err(err.clone());
+    // kind, so the user is told to sign in, wait, or what the registry said,
+    // and names the edge that needed the fetch. A network failure keeps
+    // `network`, which a CI job retries on.
+    if let ResolveError::Registry {
+        package, failure, ..
+    } = err
+    {
+        let context = state.edge_resolution_context(
+            edge,
+            ResolutionFailureKind::FetchFailed,
+            String::new(),
+            None,
+            None,
+        );
+        return Err(ResolveError::dependency_metadata_failure(
+            package.clone(),
+            crate::resolve::dependency_edge_name(
+                &context.package,
+                &context.requested,
+                context.required_by.as_deref(),
+            ),
+            failure.clone(),
+        ));
     }
     let detail = match err {
         ResolveError::DependencyFetch { detail, .. }
@@ -2247,14 +2268,15 @@ mod tests {
     fn a_firewall_block_on_a_metadata_fetch_keeps_its_typed_error() {
         let canonical = CanonicalKey::from_dep_name("foldrun");
 
-        let ResolveError::Registry { package, failure } =
-            metadata_fetch_error(&canonical, firewall_block())
+        let ResolveError::Registry {
+            package, failure, ..
+        } = metadata_fetch_error(&canonical, firewall_block())
         else {
             panic!("a firewall block must stay a registry refusal");
         };
 
         assert!(matches!(
-            failure.into_lpm_error(&package),
+            failure.into_lpm_error(&package, None),
             lpm_common::LpmError::NpmFirewallBlocked(blocked)
                 if blocked.packages[0].coordinate() == "foldrun@32.8.2"
         ));
@@ -2275,9 +2297,106 @@ mod tests {
             registry_fetch_error_for(
                 &canonical,
                 "32.8.2",
-                lpm_common::LpmError::Registry("connection reset".into())
+                lpm_common::LpmError::Registry("packument has no versions".into())
             ),
             ResolveError::DependencyFetch { version, .. } if version == "32.8.2"
         ));
+    }
+
+    #[test]
+    fn a_required_transitive_fetch_failure_names_its_edge_under_its_own_code() {
+        let mut state = ResolveState::new(HashMap::new(), OverrideSet::empty());
+        for (canonical, version) in [
+            (CanonicalKey::Root, "0.0.0"),
+            (CanonicalKey::npm("ui-kit"), "2.1.0"),
+        ] {
+            state.nodes.push(super::super::state::ResolvedNodeBuilder {
+                canonical,
+                version: NpmVersion::parse(version).unwrap(),
+                optional: false,
+                self_platform_compatible: true,
+                host_materializable: true,
+                deferred_selected_event: None,
+                children: Vec::new(),
+            });
+        }
+        let edge = Edge {
+            parent: 1,
+            local_name: "react-dom".to_string(),
+            canonical: CanonicalKey::npm("react-dom"),
+            range: NpmRange::parse("^18").unwrap(),
+            behavior: super::super::types::DepBehavior {
+                required: true,
+                peer: false,
+                optional: false,
+            },
+        };
+        let unauthorized =
+            lpm_common::LpmError::RegistryHttp(Box::new(lpm_common::RegistryHttpError {
+                status: 401,
+                registry: "https://registry.npmjs.org".into(),
+                registry_kind: lpm_common::RegistryKind::Npm,
+                code: None,
+                message: "registry.npmjs.org answered HTTP 401 Unauthorized without saying why."
+                    .into(),
+                message_from_registry: false,
+                body_kind: lpm_common::RegistryBodyKind::Empty,
+                request_id: None,
+                retry_after_secs: None,
+                notice: None,
+                subject: None,
+                note: None,
+            }));
+        for (cause, code, shown) in [
+            (
+                lpm_common::LpmError::Network("connection reset".into()),
+                "network",
+                "network error: react-dom@^18 (required by ui-kit@2.1.0): connection reset",
+            ),
+            (
+                unauthorized,
+                "auth_required",
+                "react-dom: registry.npmjs.org answered HTTP 401 Unauthorized without saying \
+                 why.; needed for react-dom@^18 (required by ui-kit@2.1.0)",
+            ),
+        ] {
+            let fetch_error = metadata_fetch_error(&CanonicalKey::npm("react-dom"), cause);
+
+            let ResolveError::Registry {
+                package,
+                edge: needed_for,
+                failure,
+            } = propagate_fetch_error(&edge, &fetch_error, &mut state).unwrap_err()
+            else {
+                panic!("a fetch failure stays a registry fetch failure");
+            };
+
+            assert_eq!(package, "react-dom");
+            let error = failure.into_lpm_error(&package, needed_for.as_deref());
+            assert_eq!(error.error_code(), code, "{error}");
+            assert_eq!(error.to_string(), shown);
+        }
+    }
+
+    #[test]
+    fn a_network_failure_on_a_metadata_fetch_stays_a_network_error_naming_the_package() {
+        let canonical = CanonicalKey::from_dep_name("foldrun");
+
+        let ResolveError::Registry {
+            package,
+            edge: None,
+            failure,
+        } = metadata_fetch_error(
+            &canonical,
+            lpm_common::LpmError::Network("connection reset".into()),
+        )
+        else {
+            panic!("a network failure must not become a dependency fetch failure");
+        };
+
+        let error = failure.into_lpm_error(&package, None);
+        assert_eq!(error.error_code(), "network", "{error}");
+        assert!(error.to_string().contains("foldrun"), "{error}");
+        assert!(error.to_string().contains("connection reset"), "{error}");
     }
 }

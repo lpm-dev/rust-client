@@ -8,6 +8,18 @@ pub(super) fn map_pubgrub_error(e: pubgrub::PubGrubError<LpmDependencyProvider>)
             no_solution_error(DefaultStringReporter::report(&dt))
         }
         pubgrub::PubGrubError::ErrorRetrievingDependencies {
+            source: crate::provider::ProviderError::Fetch { package, failure },
+            ..
+        }
+        | pubgrub::PubGrubError::ErrorChoosingVersion {
+            source: crate::provider::ProviderError::Fetch { package, failure },
+            ..
+        } => ResolveError::Registry {
+            package,
+            edge: None,
+            failure,
+        },
+        pubgrub::PubGrubError::ErrorRetrievingDependencies {
             package,
             version,
             source,
@@ -127,11 +139,12 @@ pub(super) fn extract_conflicts_fallback(report: &str) -> HashSet<String> {
         .collect()
 }
 
-/// A registry refusing a metadata fetch for a reason that isn't the
-/// package's absence: the credential, a rate limit, LPM Firewall, or the
-/// registry's own refusal. It keeps its kind so the user is told to sign in,
-/// wait, review the firewall report, or what the registry said, rather than
-/// to change a version range.
+/// A metadata fetch that failed for a reason that isn't the package's
+/// absence or an answer LPM can't use: the credential, a rate limit, LPM
+/// Firewall, the registry's own refusal, or the network. It keeps its kind
+/// so the user is told to sign in, wait, review the firewall report, check
+/// the connection, or what the registry said, rather than to change a
+/// version range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryFetchFailure {
     Http(Box<lpm_common::RegistryHttpError>),
@@ -140,11 +153,12 @@ pub enum RegistryFetchFailure {
     SessionExpired,
     EnvTokenRejected,
     RateLimited { retry_after_secs: u64 },
+    Network(String),
 }
 
 impl RegistryFetchFailure {
-    /// The failure a registry error is, or None for one that isn't a
-    /// registry's refusal (a network error, an absent package).
+    /// The failure a registry error is, or None for an absent package or an
+    /// answer LPM can't use.
     pub fn from_lpm_error(error: &lpm_common::LpmError) -> Option<Self> {
         use lpm_common::LpmError;
         match error {
@@ -158,22 +172,36 @@ impl RegistryFetchFailure {
             LpmError::RateLimited { retry_after_secs } => Some(Self::RateLimited {
                 retry_after_secs: *retry_after_secs,
             }),
+            LpmError::Network(message) => Some(Self::Network(message.clone())),
             _ => None,
         }
     }
 
-    /// The error the CLI reports, naming the package the fetch was for.
-    pub fn into_lpm_error(self, package: &str) -> lpm_common::LpmError {
+    /// The error the CLI reports, naming the package the fetch was for and,
+    /// where the error has room for it, `edge`, the dependency that needed
+    /// the fetch.
+    pub fn into_lpm_error(self, package: &str, edge: Option<&str>) -> lpm_common::LpmError {
         use lpm_common::LpmError;
         match self {
             Self::Http(answer) => {
-                LpmError::RegistryHttp(Box::new(answer.with_subject(package.to_owned())))
+                let mut answer = answer.with_subject(package.to_owned());
+                if let Some(edge) = edge {
+                    let needed = format!("needed for {edge}");
+                    answer.note = Some(match answer.note.take() {
+                        Some(note) => format!("{note}; {needed}"),
+                        None => needed,
+                    });
+                }
+                LpmError::RegistryHttp(Box::new(answer))
             }
             Self::FirewallBlocked(blocked) => LpmError::NpmFirewallBlocked(blocked),
             Self::AuthRequired => LpmError::AuthRequired,
             Self::SessionExpired => LpmError::SessionExpired,
             Self::EnvTokenRejected => LpmError::EnvTokenRejected,
             Self::RateLimited { retry_after_secs } => LpmError::RateLimited { retry_after_secs },
+            Self::Network(message) => {
+                LpmError::Network(format!("{}: {message}", edge.unwrap_or(package)))
+            }
         }
     }
 }
@@ -189,8 +217,59 @@ impl std::fmt::Display for RegistryFetchFailure {
             Self::RateLimited { retry_after_secs } => {
                 write!(f, "rate limited; retry after {retry_after_secs}s")
             }
+            Self::Network(message) => write!(f, "network error: {message}"),
         }
     }
+}
+
+/// A dependency as an edge of the graph, for an error about it:
+/// `react-dom@^18 (required by ui-kit@2.1.0)`. An empty or `*` request is
+/// left out, as is a parent no one knows; a request holding a URL is shown
+/// without its secrets.
+pub(crate) fn dependency_edge_name(
+    package: &str,
+    requested: &str,
+    required_by: Option<&str>,
+) -> String {
+    let requested = crate::spec_without_url_secrets(requested);
+    let mut name = String::with_capacity(
+        package.len() + requested.len() + required_by.map_or(0, |parent| parent.len() + 15),
+    );
+    name.push_str(package);
+    if !requested.is_empty() && requested != "*" {
+        name.push('@');
+        name.push_str(&requested);
+    }
+    if let Some(required_by) = required_by {
+        name.push_str(" (required by ");
+        name.push_str(required_by);
+        name.push(')');
+    }
+    name
+}
+
+impl ResolveError {
+    /// A required dependency whose metadata for `package` couldn't be
+    /// fetched, under the failure's own code, with `edge`: the dependency
+    /// that needed the fetch and its parent, such as
+    /// `react-dom@^18 (required by ui-kit@2.1.0)`.
+    pub(crate) fn dependency_metadata_failure(
+        package: String,
+        edge: String,
+        failure: RegistryFetchFailure,
+    ) -> Self {
+        Self::Registry {
+            package,
+            edge: Some(edge),
+            failure,
+        }
+    }
+}
+
+/// What a failed fetch names: the dependency edge that needed it, when
+/// known, or else the package.
+fn fetch_subject<'a>(package: &'a str, edge: &'a Option<String>) -> &'a str {
+    edge.as_deref().unwrap_or(package)
 }
 
 /// Errors from the resolution process.
@@ -199,9 +278,13 @@ pub enum ResolveError {
     #[error("{0}")]
     Resolution(Box<ResolutionErrorContext>),
 
-    #[error("{package}: {failure}")]
+    #[error("{}: {failure}", fetch_subject(.package, .edge))]
     Registry {
         package: String,
+        /// The dependency edge that needed the fetch, such as
+        /// `react-dom@^18 (required by ui-kit@2.1.0)`, when the fetch was
+        /// for a dependency of a selected package.
+        edge: Option<String>,
         failure: RegistryFetchFailure,
     },
 

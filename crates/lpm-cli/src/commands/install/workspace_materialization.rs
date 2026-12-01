@@ -65,48 +65,144 @@ where
     }
 }
 
+/// A materialization failure as every importer that shares the work
+/// reports it: with the original error's code and message.
 #[derive(Clone, Debug)]
 enum SharedMaterializationError {
-    Store(Arc<str>),
-    Registry(Arc<str>),
-    InvalidIntegrity(Arc<str>),
+    /// An error whose variant carries only its message.
+    Message {
+        variant: fn(String) -> LpmError,
+        message: Arc<str>,
+    },
+    Io {
+        kind: std::io::ErrorKind,
+        message: Arc<str>,
+    },
+    Json(Arc<str>),
     IntegrityMismatch {
         subject: Option<Arc<str>>,
         expected: Arc<str>,
         actual: Arc<str>,
     },
+    ExitCode(i32),
 }
 
-impl From<LpmError> for SharedMaterializationError {
-    fn from(error: LpmError) -> Self {
-        match error {
-            LpmError::Store(message) => Self::Store(Arc::from(message)),
-            LpmError::Registry(message) => Self::Registry(Arc::from(message)),
-            LpmError::InvalidIntegrity(message) => Self::InvalidIntegrity(Arc::from(message)),
+macro_rules! shared_materialization_error {
+    ($error:expr, [$($variant:ident),* $(,)?]) => {
+        match $error {
+            $(LpmError::$variant(message) => SharedMaterializationError::Message {
+                variant: LpmError::$variant,
+                message: Arc::from(message),
+            },)*
+            LpmError::Io(error) => SharedMaterializationError::Io {
+                kind: error.kind(),
+                message: Arc::from(error.to_string()),
+            },
+            LpmError::Json(error) => SharedMaterializationError::Json(Arc::from(error.to_string())),
             LpmError::IntegrityMismatch {
                 subject,
                 expected,
                 actual,
-            } => Self::IntegrityMismatch {
+            } => SharedMaterializationError::IntegrityMismatch {
                 subject: subject.map(Arc::from),
                 expected: Arc::from(expected),
                 actual: Arc::from(actual),
             },
-            error => Self::Store(Arc::from(error.to_string())),
+            LpmError::ExitCode(code) => SharedMaterializationError::ExitCode(code),
+            // Materialization raises none of the structured errors; one that
+            // gets here is a variant this mirror is missing.
+            error => SharedMaterializationError::Message {
+                variant: LpmError::Internal,
+                message: Arc::from(format!(
+                    "shared materialization failed with an error it can't share ({}): {error}",
+                    error.error_code()
+                )),
+            },
         }
+    };
+}
+
+impl From<LpmError> for SharedMaterializationError {
+    fn from(error: LpmError) -> Self {
+        shared_materialization_error!(
+            error,
+            [
+                InvalidPackageName,
+                InvalidIntegrity,
+                InvalidVersion,
+                InvalidVersionRange,
+                Registry,
+                PublicationUnavailable,
+                PeerDependency,
+                Network,
+                CredentialStorage,
+                CredentialStorageLocked,
+                Forbidden,
+                NotFound,
+                Script,
+                Cert,
+                LpmHome,
+                Sandbox,
+                Tunnel,
+                Proxy,
+                Store,
+                ProjectFile,
+                ProjectLayout,
+                Task,
+                Plugin,
+                Engine,
+                Workspace,
+                Global,
+                Patch,
+                Dev,
+                Release,
+                Migrate,
+                Deploy,
+                Runtime,
+                Audit,
+                Exec,
+                Lockfile,
+                PackageJson,
+                Config,
+                Hosts,
+                Ports,
+                Query,
+                Ambiguous,
+                ReviewRequired,
+                Internal,
+                Archive,
+                DependencySource,
+                SourcePackage,
+                InstallPolicy,
+                Skills,
+                Swift,
+                Mcp,
+                Publish,
+                VersionExists,
+                ProvenanceSigning,
+                Oidc,
+                NativeApproval,
+                BrowserAuth,
+                Tidy,
+                CredentialRequired,
+                ConfirmationDeclined,
+            ]
+        )
     }
 }
 
 impl From<SharedMaterializationError> for LpmError {
     fn from(error: SharedMaterializationError) -> Self {
         match error {
-            SharedMaterializationError::Store(message) => LpmError::Store(message.to_string()),
-            SharedMaterializationError::Registry(message) => {
-                LpmError::Registry(message.to_string())
+            SharedMaterializationError::Message { variant, message } => {
+                variant(message.to_string())
             }
-            SharedMaterializationError::InvalidIntegrity(message) => {
-                LpmError::InvalidIntegrity(message.to_string())
+            SharedMaterializationError::Io { kind, message } => {
+                LpmError::Io(std::io::Error::new(kind, message.to_string()))
             }
+            SharedMaterializationError::Json(message) => LpmError::Json(
+                <serde_json::Error as serde::de::Error>::custom(message.to_string()),
+            ),
             SharedMaterializationError::IntegrityMismatch {
                 subject,
                 expected,
@@ -116,6 +212,7 @@ impl From<SharedMaterializationError> for LpmError {
                 expected: expected.to_string(),
                 actual: actual.to_string(),
             },
+            SharedMaterializationError::ExitCode(code) => LpmError::ExitCode(code),
         }
     }
 }
@@ -419,7 +516,7 @@ impl WorkspaceMaterializationCoordinator {
             })
             .await
             .map_err(|error| {
-                LpmError::Registry(format!("virtual-store local-source task panicked: {error}"))
+                LpmError::Internal(format!("virtual-store local-source task panicked: {error}"))
             })??;
             self.object_validation_results.remove(&validation_sri);
             return Ok(Coordinated {
@@ -445,7 +542,7 @@ impl WorkspaceMaterializationCoordinator {
                 })
                 .await
                 .map_err(|error| {
-                    SharedMaterializationError::Registry(Arc::from(format!(
+                    SharedMaterializationError::from(LpmError::Internal(format!(
                         "virtual-store local-source task panicked: {error}"
                     )))
                 })?
@@ -533,7 +630,7 @@ impl WorkspaceMaterializationCoordinator {
                     const INLINE_SLOW_CHECK_THRESHOLD_MS: u128 = 10;
                     max_concurrency = max_concurrency.max(1);
                     let permit = self.object_validation_permits.acquire().await.map_err(|_| {
-                        LpmError::Registry(
+                        LpmError::Internal(
                             "virtual-store object validation semaphore closed".into(),
                         )
                     });
@@ -565,7 +662,7 @@ impl WorkspaceMaterializationCoordinator {
                             })
                             .await
                             .map_err(|error| {
-                                LpmError::Registry(format!(
+                                LpmError::Internal(format!(
                                     "virtual-store cache check task panicked: {error}"
                                 ))
                             })
@@ -602,7 +699,7 @@ impl WorkspaceMaterializationCoordinator {
                         let validation_batch = validation_batch.clone();
                         async move {
                             let _permit = permits.acquire_owned().await.map_err(|_| {
-                                LpmError::Registry(
+                                LpmError::Internal(
                                     "virtual-store object validation semaphore closed".into(),
                                 )
                             })?;
@@ -618,7 +715,7 @@ impl WorkspaceMaterializationCoordinator {
                             })
                             .await
                             .map_err(|error| {
-                                LpmError::Registry(format!(
+                                LpmError::Internal(format!(
                                     "virtual-store cache check task panicked: {error}"
                                 ))
                             })?
@@ -743,8 +840,8 @@ impl WorkspaceMaterializationCoordinator {
                 let result = async {
                     tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
                     let _permit = semaphore.acquire_owned().await.map_err(|_| {
-                        SharedMaterializationError::Registry(Arc::from(
-                            "virtual-store link semaphore closed",
+                        SharedMaterializationError::from(LpmError::Internal(
+                            "virtual-store link semaphore closed".to_string(),
                         ))
                     })?;
                     tracing::event!(name: "admission_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
@@ -766,7 +863,7 @@ impl WorkspaceMaterializationCoordinator {
                     })
                     .await
                     .map_err(|error| {
-                        SharedMaterializationError::Registry(Arc::from(format!(
+                        SharedMaterializationError::from(LpmError::Internal(format!(
                             "virtual-store link task panicked: {error}"
                         )))
                     })?
@@ -816,6 +913,85 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    fn shared(error: LpmError) -> [LpmError; 2] {
+        let shared = SharedMaterializationError::from(error);
+        [LpmError::from(shared.clone()), LpmError::from(shared)]
+    }
+
+    #[test]
+    fn a_shared_message_error_reaches_every_importer_with_its_own_code() {
+        for (error, code) in [
+            (LpmError::Archive("path traversal".into()), "archive"),
+            (
+                LpmError::DependencySource("local source changed".into()),
+                "dependency_source",
+            ),
+            (LpmError::Internal("task panicked".into()), "internal"),
+            (LpmError::Lockfile("stale pin".into()), "lockfile"),
+            (
+                LpmError::ProjectFile("linked parent".into()),
+                "project_file",
+            ),
+            (LpmError::Store("corrupt object".into()), "store"),
+            (LpmError::Registry("bad payload".into()), "registry"),
+        ] {
+            let message = error.to_string();
+            for importer in shared(error) {
+                assert_eq!(importer.error_code(), code, "{importer}");
+                assert_eq!(importer.to_string(), message);
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_io_error_keeps_its_kind_and_message() {
+        let error = LpmError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "cannot write object",
+        ));
+
+        for importer in shared(error) {
+            let LpmError::Io(inner) = &importer else {
+                panic!("expected an io error, got {importer:?}");
+            };
+            assert_eq!(inner.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(importer.to_string(), "IO error: cannot write object");
+        }
+    }
+
+    #[test]
+    fn a_shared_integrity_mismatch_keeps_its_package_and_both_hashes() {
+        let error = LpmError::IntegrityMismatch {
+            subject: Some("lodash@4.17.21".into()),
+            expected: "sha512-expected".into(),
+            actual: "sha512-actual".into(),
+        };
+
+        for importer in shared(error) {
+            assert!(
+                matches!(
+                    &importer,
+                    LpmError::IntegrityMismatch { subject: Some(subject), expected, actual }
+                        if subject == "lodash@4.17.21"
+                            && expected == "sha512-expected"
+                            && actual == "sha512-actual"
+                ),
+                "{importer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_json_error_and_a_cancelled_prompt_keep_their_codes() {
+        let json = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        for importer in shared(LpmError::Json(json)) {
+            assert_eq!(importer.error_code(), "json", "{importer}");
+        }
+        for importer in shared(LpmError::ExitCode(130)) {
+            assert!(matches!(importer, LpmError::ExitCode(130)), "{importer:?}");
+        }
+    }
 
     #[test]
     fn workspace_materialization_coordinator_reuses_resource_pools() {

@@ -410,7 +410,7 @@ impl LpmDependencyProvider {
                     &self.route_table,
                     &key,
                 ))
-                .map_err(classify_registry_error)?;
+                .map_err(|error| classify_registry_error(&key.to_string(), error))?;
             self.cache.insert(
                 key.clone(),
                 Arc::new(parse_owned_metadata_to_cache_info(metadata)),

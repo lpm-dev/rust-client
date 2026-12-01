@@ -185,7 +185,7 @@ fn validate_exact_edge_merge(
                 dependency_targets.insert((package_id, local_name.as_str()), target)
                 && previous != target
             {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Internal(format!(
                     "resolved package graph has conflicting exact dependency targets for {}@{} instance {package_id}, local name {local_name:?}: {previous} and {target}",
                     package.name, package.version,
                 )));
@@ -196,7 +196,7 @@ fn validate_exact_edge_merge(
             if let Some(previous) = peer_targets.insert((package_id, local_name.as_str()), target)
                 && previous != target
             {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Internal(format!(
                     "resolved package graph has conflicting exact peer targets for {}@{} instance {package_id}, local name {local_name:?}: {previous} and {target}",
                     package.name, package.version,
                 )));
@@ -583,10 +583,12 @@ impl InstallPackage {
 
     /// typed-error variant of
     /// [`Self::store_path_source_aware`]. Returns a clear
-    /// `LpmError::Registry` when a `Source::Tarball` package
+    /// `LpmError::Internal` when a `Source::Tarball` package
     /// reaches a call site without an SRI in either the override
-    /// or the recorded `integrity` field. Never fall back to a
-    /// registry-keyed path for a tarball source.
+    /// or the recorded `integrity` field, and
+    /// `LpmError::DependencySource` when a directory or link
+    /// source's directory is missing or unreadable. Never fall back
+    /// to a registry-keyed path for a tarball source.
     ///
     /// Use this at every site that knows it has an SRI by
     /// construction (post-fetch with computed_sri, post-store-hit
@@ -602,26 +604,22 @@ impl InstallPackage {
         sri_override: Option<&str>,
     ) -> Result<PathBuf, LpmError> {
         self.store_path_source_aware(store, project_dir, sri_override)
-            .ok_or_else(|| {
-                // : error message disambiguates the
-                // tarball-source SRI case from the directory-source
-                // missing-path case so users get an actionable hint.
-                let kind_note = match self.source_kind() {
-                    Ok(lpm_lockfile::Source::Directory { path })
-                    | Ok(lpm_lockfile::Source::Link { path }) => format!(
-                        "directory/link source path {path:?} (resolved against {}) \
+            .ok_or_else(|| match self.source_kind() {
+                // A missing or unreadable directory is the dependency's own
+                // source at fault, not LPM.
+                Ok(lpm_lockfile::Source::Directory { path })
+                | Ok(lpm_lockfile::Source::Link { path }) => LpmError::DependencySource(format!(
+                    "directory/link source path {path:?} (resolved against {}) \
                          could not be canonicalized — missing or unreadable",
-                        project_dir.display(),
-                    ),
-                    _ => format!(
-                        "tarball-source package {}@{} reached \
-                         a path-resolution site without an SRI (override + \
-                         recorded integrity both absent). This is a programmer \
-                         error in the install pipeline — please report.",
-                        self.name, self.version,
-                    ),
-                };
-                LpmError::Registry(format!("install-source invariant: {kind_note}"))
+                    project_dir.display(),
+                )),
+                _ => LpmError::Internal(format!(
+                    "install-source invariant: tarball-source package {}@{} reached \
+                     a path-resolution site without an SRI (override + \
+                     recorded integrity both absent). This is a programmer \
+                     error in the install pipeline — please report.",
+                    self.name, self.version,
+                )),
             })
     }
 

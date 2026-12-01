@@ -9,6 +9,8 @@ fn main() {
     let mut log_path = None;
     let mut count_path = None;
     let mut forced_exit = None;
+    let mut stderr_line = None;
+    let mut stderr_tail = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -21,6 +23,8 @@ fn main() {
             "--log" => log_path = Some(next_arg(&mut args, "--log")),
             "--count" => count_path = Some(next_arg(&mut args, "--count")),
             "--exit" => forced_exit = Some(next_arg(&mut args, "--exit")),
+            "--stderr" => stderr_line = Some(next_arg(&mut args, "--stderr")),
+            "--stderr-tail" => stderr_tail = Some(next_arg(&mut args, "--stderr-tail")),
             other => panic!("unknown fixture arg {other}"),
         }
     }
@@ -42,9 +46,17 @@ fn main() {
             .expect("write policy extension invocation count");
     }
 
+    if let Some(line) = stderr_line {
+        eprintln!("{line}");
+    }
     if let Some(exit) = forced_exit {
         let code = exit.parse::<i32>().unwrap_or(1);
         eprintln!("fixture forced exit {code}");
+        // Written last and without a line break, as by an extension that
+        // exits mid-line.
+        if let Some(tail) = stderr_tail {
+            eprint!("{tail}");
+        }
         std::process::exit(code);
     }
 

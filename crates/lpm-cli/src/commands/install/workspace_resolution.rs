@@ -158,6 +158,9 @@ pub(super) struct WorkspaceResolutionCoordinator {
     root_index: Option<usize>,
     root_provider_state: RootProviderState,
     union: Option<WorkspaceUnionState>,
+    /// The importer that failed first, recorded before the others waiting on
+    /// it are woken.
+    first_failure: OnceLock<usize>,
 }
 
 impl WorkspaceResolutionCoordinator {
@@ -192,6 +195,7 @@ impl WorkspaceResolutionCoordinator {
             root_index: None,
             root_provider_state: RootProviderState::new(),
             union: None,
+            first_failure: OnceLock::new(),
         }
     }
 
@@ -281,6 +285,27 @@ impl WorkspaceResolutionCoordinator {
         self.root_provider_state.publish(snapshot);
     }
 
+    /// Keeps `error`, from the importer at `index`, as the failure the
+    /// workspace install reports: the first to arrive, unless this importer
+    /// is the one that failed first. A sibling that only stopped because of
+    /// it can finish sooner, and its error must not hide the cause.
+    pub(super) fn keep_failure(&self, kept: &mut Option<LpmError>, index: usize, error: LpmError) {
+        if kept.is_none() || self.first_failure.get() == Some(&index) {
+            *kept = Some(error);
+        }
+    }
+
+    /// Records that the importer at `index` failed, as the first failure
+    /// unless another came before it, and wakes every importer waiting on
+    /// the union or the root's peer providers it will never deliver.
+    fn importer_failed(&self, index: usize) {
+        let _ = self.first_failure.set(index);
+        self.fail_union();
+        if self.root_index == Some(index) && !self.root_provider_state.has_snapshot() {
+            self.root_provider_state.fail();
+        }
+    }
+
     fn fail_union(&self) {
         let Some(union) = self.union.as_ref() else {
             return;
@@ -291,12 +316,7 @@ impl WorkspaceResolutionCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for result in results.iter_mut() {
             if result.is_none() {
-                *result = Some(WorkspaceUnionResult::Failed(
-                    lpm_resolver::ResolveError::Cancelled(
-                        "another workspace importer failed before union resolution completed"
-                            .to_string(),
-                    ),
-                ));
+                *result = Some(WorkspaceUnionResult::AnotherImporterFailed);
             }
         }
         union.ready.notify_waiters();
@@ -365,6 +385,7 @@ enum WorkspaceUnionResult {
     Projected(Box<lpm_resolver::ResolveResult>),
     Isolated(Option<lpm_resolver::WorkspaceUnionStageTiming>),
     Failed(lpm_resolver::ResolveError),
+    AnotherImporterFailed,
 }
 
 pub(super) enum WorkspaceUnionResolution {
@@ -402,7 +423,7 @@ impl RootProviderState {
                 .root_provider_failed
                 .load(std::sync::atomic::Ordering::Acquire)
             {
-                return Err(LpmError::Registry(
+                return Err(LpmError::Internal(
                     "workspace root resolution failed before peer providers were available"
                         .to_string(),
                 ));
@@ -569,14 +590,91 @@ where
         // An importer that was already up to date returns without entering
         // commit, and the importer ordered after it waits for that commit.
         task.enter_commit();
+        if task.is_root() && !task.coordinator.root_provider_state.has_snapshot() {
+            task.coordinator.root_provider_state.fail();
+        }
     } else {
         task.finish_resolution();
-        task.coordinator.fail_union();
-    }
-    if task.is_root() && !task.coordinator.root_provider_state.has_snapshot() {
-        task.coordinator.root_provider_state.fail();
+        task.coordinator.importer_failed(task.index);
     }
     result
+}
+
+/// The importers of one workspace install that run at once, each task known
+/// by its importer, so a task that panicked is reported as its importer's
+/// failure: recorded with its resolution coordinator as that importer's own
+/// error would be, which wakes the importers waiting on it, and returned
+/// like one, so the scheduler keeps it by the same rule as any failure.
+pub(super) struct ImporterTasks<T> {
+    tasks: tokio::task::JoinSet<(usize, Result<T, LpmError>)>,
+    importers: HashMap<tokio::task::Id, SpawnedImporter>,
+}
+
+struct SpawnedImporter {
+    index: usize,
+    resolution: Option<(Arc<WorkspaceResolutionCoordinator>, usize)>,
+}
+
+impl<T: Send + 'static> ImporterTasks<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            tasks: tokio::task::JoinSet::new(),
+            importers: HashMap::new(),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.tasks.len()
+    }
+
+    pub(super) fn abort_all(&mut self) {
+        self.tasks.abort_all();
+    }
+
+    /// Runs `install` for the importer at `index`. `resolution` is the
+    /// coordinator its install runs under and its index there, if any.
+    pub(super) fn spawn<F>(
+        &mut self,
+        index: usize,
+        resolution: Option<(Arc<WorkspaceResolutionCoordinator>, usize)>,
+        install: F,
+    ) where
+        F: Future<Output = Result<T, LpmError>> + Send + 'static,
+    {
+        let task = self.tasks.spawn(async move { (index, install.await) });
+        self.importers
+            .insert(task.id(), SpawnedImporter { index, resolution });
+    }
+
+    /// The next importer to finish and its result, or `None` once none is
+    /// left. Aborted tasks are skipped.
+    pub(super) async fn join_next(&mut self) -> Option<(usize, Result<T, LpmError>)> {
+        loop {
+            match self.tasks.join_next_with_id().await? {
+                Ok((id, finished)) => {
+                    self.importers.remove(&id);
+                    return Some(finished);
+                }
+                Err(join_error) => {
+                    let importer = self.importers.remove(&join_error.id());
+                    if join_error.is_cancelled() {
+                        continue;
+                    }
+                    let importer =
+                        importer.expect("every importer task is recorded when it is spawned");
+                    if let Some((coordinator, task_index)) = &importer.resolution {
+                        coordinator.importer_failed(*task_index);
+                    }
+                    return Some((
+                        importer.index,
+                        Err(LpmError::Internal(format!(
+                            "workspace install worker failed: {join_error}"
+                        ))),
+                    ));
+                }
+            }
+        }
+    }
 }
 
 pub(super) async fn root_provider_scope<F, T, E>(
@@ -768,7 +866,7 @@ pub(super) async fn resolve_workspace_union(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if requests[task.index].replace(request).is_some() {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Internal(
                 "workspace importer submitted resolver input more than once".to_string(),
             ));
         }
@@ -802,7 +900,7 @@ pub(super) async fn resolve_workspace_union(
         .unwrap_or_else(std::sync::PoisonError::into_inner)[task.index]
         .take()
         .ok_or_else(|| {
-            LpmError::Registry("workspace union resolver completed without a result".to_string())
+            LpmError::Internal("workspace union resolver completed without a result".to_string())
         })?;
     match result {
         WorkspaceUnionResult::Projected(result) => Ok(WorkspaceUnionResolution::Projected(result)),
@@ -810,6 +908,9 @@ pub(super) async fn resolve_workspace_union(
         WorkspaceUnionResult::Failed(error) => {
             Err(crate::resolver_error::resolver_error_to_lpm(error))
         }
+        WorkspaceUnionResult::AnotherImporterFailed => Err(LpmError::Internal(
+            "another workspace importer failed before union resolution completed".to_string(),
+        )),
     }
 }
 
@@ -1100,7 +1201,7 @@ pub(super) fn reconcile_ambient_peer_roots(
         targets.sort_unstable();
         targets.dedup();
         let [target] = targets.as_slice() else {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Internal(format!(
                 "ambient peer {ambient:?} does not have one exact root provider"
             )));
         };
@@ -1108,7 +1209,7 @@ pub(super) fn reconcile_ambient_peer_roots(
             .iter_mut()
             .find(|package| package.instance_id == Some(*target))
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Internal(format!(
                     "ambient peer {ambient:?} references a missing exact root provider"
                 ))
             })?;
@@ -2841,6 +2942,115 @@ mod tests {
         assert_eq!(failed.unwrap(), Err("pre-submit failure"));
         let error = waiter.unwrap().unwrap_err().to_string();
         assert!(error.contains("another workspace importer failed"));
+    }
+
+    /// Runs two union importers where the first fails before submitting,
+    /// and returns the coordinator with that failure and its sibling's.
+    async fn union_failure_and_its_follow_on()
+    -> (Arc<WorkspaceResolutionCoordinator>, LpmError, LpmError) {
+        let coordinator = Arc::new(WorkspaceResolutionCoordinator::new_union_at_unix(
+            2,
+            None,
+            current_unix_timestamp(),
+        ));
+        let local = tokio::task::LocalSet::new();
+        let (failed, waiter) = local
+            .run_until(async {
+                tokio::join!(
+                    {
+                        let coordinator = Arc::clone(&coordinator);
+                        tokio::task::spawn_local(async move {
+                            scope(coordinator, 0, async {
+                                Err::<(), _>(LpmError::NotFound("primary-pkg".into()))
+                            })
+                            .await
+                        })
+                    },
+                    {
+                        let coordinator = Arc::clone(&coordinator);
+                        tokio::task::spawn_local(async move {
+                            scope(coordinator, 1, async {
+                                resolve_workspace_union(workspace_union_request())
+                                    .await
+                                    .map(|_| ())
+                            })
+                            .await
+                        })
+                    },
+                )
+            })
+            .await;
+        (
+            coordinator,
+            failed.unwrap().unwrap_err(),
+            waiter.unwrap().unwrap_err(),
+        )
+    }
+
+    async fn panics_before_submitting() -> Result<(), LpmError> {
+        panic!("importer panicked before submitting to the union")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_importer_that_panics_before_submitting_is_the_failure_and_wakes_its_siblings() {
+        let coordinator = Arc::new(WorkspaceResolutionCoordinator::new_union_at_unix(
+            2,
+            None,
+            current_unix_timestamp(),
+        ));
+        let mut importers = ImporterTasks::new();
+        importers.spawn(
+            0,
+            Some((Arc::clone(&coordinator), 0)),
+            scope(Arc::clone(&coordinator), 0, panics_before_submitting()),
+        );
+        importers.spawn(
+            1,
+            Some((Arc::clone(&coordinator), 1)),
+            scope(Arc::clone(&coordinator), 1, async {
+                resolve_workspace_union(workspace_union_request())
+                    .await
+                    .map(|_| ())
+            }),
+        );
+
+        let mut kept = None;
+        let mut failed = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while let Some((index, result)) = importers.join_next().await {
+                if let Err(error) = result {
+                    failed.push(index);
+                    coordinator.keep_failure(&mut kept, index, error);
+                }
+            }
+        })
+        .await
+        .expect("the importer waiting on the union is woken and finishes");
+
+        failed.sort_unstable();
+        assert_eq!(failed, [0, 1]);
+        let kept = kept.expect("the panic is reported");
+        assert_eq!(kept.error_code(), "internal", "{kept}");
+        assert!(
+            kept.to_string().contains("workspace install worker failed"),
+            "the sibling's follow-on must not replace the panic: {kept}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_importer_that_failed_first_is_reported_whichever_error_arrives_first() {
+        let (coordinator, primary, follow_on) = union_failure_and_its_follow_on().await;
+        assert_eq!(follow_on.error_code(), "internal", "{follow_on}");
+        let mut kept = None;
+        coordinator.keep_failure(&mut kept, 1, follow_on);
+        coordinator.keep_failure(&mut kept, 0, primary);
+        assert_eq!(kept.unwrap().error_code(), "not_found");
+
+        let (coordinator, primary, follow_on) = union_failure_and_its_follow_on().await;
+        let mut kept = None;
+        coordinator.keep_failure(&mut kept, 0, primary);
+        coordinator.keep_failure(&mut kept, 1, follow_on);
+        assert_eq!(kept.unwrap().error_code(), "not_found");
     }
 
     #[tokio::test(flavor = "current_thread")]

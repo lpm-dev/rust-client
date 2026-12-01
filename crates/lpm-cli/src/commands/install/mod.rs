@@ -66,6 +66,7 @@ pub(crate) mod workspace_materialization;
 mod workspace_project_state;
 mod workspace_resolution;
 
+pub(crate) use accounting::InstallCompletion;
 use accounting::*;
 use catalog::*;
 use concurrency::*;
@@ -296,7 +297,7 @@ pub async fn run_with_options(
     audit_after_install: bool,
     timing: bool,
     compatibility_bin_names: &[String],
-) -> Result<(), LpmError> {
+) -> Result<InstallCompletion, LpmError> {
     let lpm_root = lpm_common::LpmRoot::from_env()?;
     run_with_options_with_lpm_root(
         client,
@@ -339,12 +340,12 @@ pub async fn run_with_options(
 
 /// An install's outcome, with what LPM Firewall bypass rules let through,
 /// which the command that ran it reports whether or not the install finished.
-pub(crate) struct InstallOutcome {
-    pub(crate) result: Result<(), LpmError>,
+pub(crate) struct InstallOutcome<T = InstallCompletion> {
+    pub(crate) result: Result<T, LpmError>,
     pub(crate) firewall_bypassed: FirewallBypassRecord,
 }
 
-impl InstallOutcome {
+impl InstallOutcome<()> {
     /// The record of a finished install, for a command that reports nothing
     /// of a failed one beyond its error.
     pub(crate) fn into_result(self) -> Result<FirewallBypassRecord, LpmError> {
@@ -892,7 +893,7 @@ pub(crate) async fn run_with_options_with_lpm_root(
     reserve_stdout: bool,
     caller_context: Option<InstallCallerContext<'_>>,
     lpm_root: lpm_common::LpmRoot,
-) -> Result<(), LpmError> {
+) -> Result<InstallCompletion, LpmError> {
     if dependency_skills_deferred() {
         return Box::pin(run_install_pipeline(
             client,
@@ -974,16 +975,18 @@ pub(crate) async fn run_with_options_with_lpm_root(
     )
     .await;
     let report = report_capture::take(&capture);
-    if result.is_ok() {
+    if let Ok(completion) = &result {
         let reconciled =
             reconcile_dependency_skills(project_dir, lpm_skills_preference, omit_policy, offline);
-        match report {
-            Some(mut report) => {
-                attach_dependency_skills(&mut report, &reconciled);
-                report_capture::emit_install_json(&report);
+        if completion.is_confirmed() {
+            match report {
+                Some(mut report) => {
+                    attach_dependency_skills(&mut report, &reconciled);
+                    report_capture::emit_install_json(&report);
+                }
+                None if !json_output => crate::dependency_skills::print_report(&reconciled),
+                None => {}
             }
-            None if !json_output => crate::dependency_skills::print_report(&reconciled),
-            None => {}
         }
     } else if let Some(report) = report {
         report_capture::emit_install_json(&report);
@@ -1101,7 +1104,7 @@ async fn run_install_pipeline(
     reserve_stdout: bool,
     caller_context: Option<InstallCallerContext<'_>>,
     lpm_root: lpm_common::LpmRoot,
-) -> Result<(), LpmError> {
+) -> Result<InstallCompletion, LpmError> {
     let policy_project_dir = caller_context
         .as_ref()
         .and_then(|context| context.policy_project_dir)
@@ -1421,7 +1424,7 @@ async fn run_with_options_under_store_lock(
     preloaded_route_table: Option<RouteTable>,
     manifest_finalizer: Option<manifest::AddManifestFinalizer<'_>>,
     lpm_root: &lpm_common::LpmRoot,
-) -> Result<(), LpmError> {
+) -> Result<InstallCompletion, LpmError> {
     let start = Instant::now();
     let install_accounting = ManagedInstallAccounting;
     let InstallSetupContext {
@@ -1515,7 +1518,7 @@ async fn run_with_options_under_store_lock(
     let InstallFreshnessResult {
         setup_install_state_ms: wf_setup_install_state_ms,
         cleanup_catalogs_in_pipeline,
-        completed: freshness_completed,
+        completed: freshness_completion,
     } = run_install_freshness_phase(InstallFreshnessInput {
         client,
         lpm_root,
@@ -1554,8 +1557,8 @@ async fn run_with_options_under_store_lock(
         start,
     })
     .await?;
-    if freshness_completed {
-        return Ok(());
+    if let Some(completion) = freshness_completion {
+        return Ok(completion);
     }
     workspace_project_state::enter(project_dir).map_err(|error| {
         LpmError::Io(std::io::Error::other(format!(
@@ -1766,7 +1769,7 @@ async fn run_with_options_under_store_lock(
             warnings: &warnings,
         })
         .await?;
-        return Ok(());
+        return Ok(InstallCompletion::confirmed());
     }
 
     let LockfileDriftState {
@@ -1908,7 +1911,9 @@ async fn run_with_options_under_store_lock(
             current_importer_snapshot: &current_importer_snapshot,
             firewall_bypass_report: expectations.firewall_bypass_report.as_deref(),
         })
-        .await;
+        .await
+        // An offline install sends no Pool report.
+        .map(|()| InstallCompletion::confirmed());
     }
 
     let lockfile_result = select_lockfile_install_plan(LockfileSelectionInput {
@@ -3059,17 +3064,19 @@ async fn run_with_options_under_store_lock(
             None
         };
 
-    install_warnings.extend(
-        report_pool_install_attribution(
-            arc_client.as_ref(),
-            &packages,
-            install_accounting,
-            json_output && emit_install_report,
-        )
-        .await?,
-    );
+    let attribution = report_pool_install_attribution(
+        arc_client.as_ref(),
+        &packages,
+        install_accounting,
+        json_output && emit_install_report,
+    )
+    .await;
+    install_warnings.extend(attribution.warning);
+    let completion = attribution.completion;
 
-    if emit_install_report {
+    // An unconfirmed attribution is the command's error, so the install
+    // reports nothing of its own: `--json` prints only that error.
+    if emit_install_report && completion.is_confirmed() {
         emit_online_install_report(OnlineInstallReportInput {
             project_dir,
             lockfile_path: &lockfile_path,
@@ -3224,18 +3231,22 @@ async fn run_with_options_under_store_lock(
         .await;
     }
 
-    Ok(())
+    Ok(completion)
 }
 
-/// Keep one install report across the install pipeline and its root lifecycle.
+/// Keep one install report across the install pipeline and its root
+/// lifecycle, and write the trust snapshots the install staged only once
+/// both finish.
 pub(crate) async fn with_deferred_report<F>(future: F) -> Result<(), LpmError>
 where
-    F: std::future::Future<Output = Result<(), LpmError>>,
+    F: std::future::Future<Output = Result<InstallCompletion, LpmError>>,
 {
     let capture = report_capture::new_capture();
-    report_capture::scope(capture.clone(), future).await?;
+    let completion =
+        crate::trust_snapshot::scope_install(report_capture::scope(capture.clone(), future))
+            .await?;
     if let Some(report) = report_capture::take(&capture) {
         report_capture::emit_install_json(&report);
     }
-    Ok(())
+    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
 }

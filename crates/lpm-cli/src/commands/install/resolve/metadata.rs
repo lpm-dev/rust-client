@@ -891,7 +891,7 @@ async fn metadata_for_full_package(
         let _permit = metadata_queue
             .acquire()
             .await
-            .map_err(|_| LpmError::Registry("experimental resolver queue closed".into()))?;
+            .map_err(|_| LpmError::Internal("experimental resolver queue closed".into()))?;
         metadata_stats_for_init.record_queue_wait(queue_start.elapsed().as_millis());
         let fetch_start = Instant::now();
         let canonical = lpm_resolver::CanonicalKey::from_dep_name(&name);
@@ -956,7 +956,7 @@ async fn metadata_for_exact_version(
         let permit = metadata_queue
             .acquire()
             .await
-            .map_err(|_| LpmError::Registry("experimental resolver queue closed".into()))?;
+            .map_err(|_| LpmError::Internal("experimental resolver queue closed".into()))?;
         metadata_stats_for_init.record_queue_wait(queue_start.elapsed().as_millis());
         let fetch_start = Instant::now();
         let canonical = lpm_resolver::CanonicalKey::from_dep_name(&name);

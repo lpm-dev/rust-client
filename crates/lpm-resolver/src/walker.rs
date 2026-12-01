@@ -111,9 +111,7 @@ async fn fetch_walker_metadata_with_trace(
             let result = if name.starts_with("@lpm.dev/") {
                 match lpm_common::PackageName::parse(&name) {
                     Ok(pkg_name) => client.get_package_metadata(&pkg_name).await,
-                    Err(e) => Err(lpm_common::LpmError::Registry(format!(
-                        "invalid lpm name {name}: {e}"
-                    ))),
+                    Err(e) => Err(e),
                 }
             } else {
                 client.get_npm_package_metadata(&name).await
@@ -168,9 +166,7 @@ async fn fetch_walker_metadata(
             if name.starts_with("@lpm.dev/") {
                 match lpm_common::PackageName::parse(name) {
                     Ok(pkg_name) => client.get_package_metadata(&pkg_name).await,
-                    Err(e) => Err(lpm_common::LpmError::Registry(format!(
-                        "invalid lpm name {name}: {e}"
-                    ))),
+                    Err(e) => Err(e),
                 }
             } else {
                 client.get_npm_package_metadata(name).await
@@ -820,13 +816,12 @@ impl BfsWalker {
                             Ok(p) => p,
                             Err(_) => {
                                 // Semaphore closed (shouldn't happen —
-                                // we hold an Arc); surface as a registry
-                                // error so the result handler logs and
-                                // moves on.
+                                // we hold an Arc); the result handler
+                                // logs the error and moves on.
                                 return (
                                     name_owned,
                                     depth,
-                                    Err(lpm_common::LpmError::Registry(
+                                    Err(lpm_common::LpmError::Internal(
                                         "walker semaphore closed".to_string(),
                                     )),
                                 );

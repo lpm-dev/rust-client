@@ -129,22 +129,23 @@ pub(super) fn read_local_manifest_semantics(
     let pkg_json_str =
         lpm_common::read_text_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
             .map_err(|error| {
-            LpmError::Registry(format!(
-                "failed to read package.json from {source_label}: {error}"
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to read package.json from {source_label}: {error}"),
             ))
         })?;
     let pkg_json: serde_json::Value =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&pkg_json_str)).map_err(|error| {
-            LpmError::Registry(format!("invalid package.json in {source_label}: {error}"))
+            LpmError::DependencySource(format!("invalid package.json in {source_label}: {error}"))
         })?;
     let manifest: lpm_workspace::PackageJson =
         serde_json::from_value(pkg_json.clone()).map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::DependencySource(format!(
                 "invalid package.json fields in {source_label}: {error}"
             ))
         })?;
     let name = manifest.name.clone().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::DependencySource(format!(
             "{source_label} has no `name` field in package.json"
         ))
     })?;
@@ -154,7 +155,7 @@ pub(super) fn read_local_manifest_semantics(
         .unwrap_or_else(|| "0.0.0".to_string());
     lpm_lockfile::Lockfile::validate_package_name_and_version(&name, &version).map_err(
         |error| {
-            LpmError::Registry(format!(
+            LpmError::DependencySource(format!(
                 "{source_label} has invalid package identity: {error}"
             ))
         },
@@ -838,7 +839,10 @@ pub(super) fn apply_virtual_store_migration(
         ));
     }
     migrate_v1_to_virtual_store(project_dir).map_err(|error| {
-        LpmError::Registry(format!("v1→{store_version} migration failed: {error}"))
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("v1→{store_version} migration failed: {error}"),
+        ))
     })
 }
 
@@ -949,17 +953,31 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             Err(
                 err @ (lpm_resolver::SpecifierParseError::UnknownProtocol { .. }
                 | lpm_resolver::SpecifierParseError::WindowsDriveLetterPath(_)
+                | lpm_resolver::SpecifierParseError::HostShorthandEmptyBody(_)
+                | lpm_resolver::SpecifierParseError::HostShorthandInvalidShape(_)
                 | lpm_resolver::SpecifierParseError::JsrMissingScope
                 | lpm_resolver::SpecifierParseError::InvalidJsrPackageName { .. }
                 | lpm_resolver::SpecifierParseError::JsrMissingPackageName { .. }),
             ) => {
                 return Err(LpmError::PackageJson(format!(
-                    "dep '{local_name}' in package.json has invalid spec '{raw}': {err}"
+                    "dep '{local_name}' in package.json has invalid spec '{}': {}",
+                    lpm_resolver::spec_without_url_secrets(raw),
+                    err.reason(),
                 )));
             }
+            // A range the resolver can't read is the manifest's error, not a
+            // resolution's.
+            Ok(
+                lpm_resolver::Specifier::SemverRange(range)
+                | lpm_resolver::Specifier::NpmAlias { range, .. },
+            ) => {
+                if let Err(detail) = lpm_resolver::ranges::NpmRange::parse_registry_spec(&range) {
+                    return Err(LpmError::PackageJson(format!(
+                        "dep '{local_name}' in package.json has an invalid version range: {detail}"
+                    )));
+                }
+            }
             Err(_)
-            | Ok(lpm_resolver::Specifier::SemverRange(_))
-            | Ok(lpm_resolver::Specifier::NpmAlias { .. })
             | Ok(lpm_resolver::Specifier::Workspace(_))
             | Ok(lpm_resolver::Specifier::Tarball { .. }) => {}
             Ok(lpm_resolver::Specifier::Git { .. }) => {}
@@ -999,7 +1017,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                             unavailable_optional_sources.push(local_name.clone());
                             continue;
                         }
-                        return Err(LpmError::Registry(format!(
+                        return Err(LpmError::PackageJson(format!(
                             "dep '{local_name}' uses file: specifier '{path}' but the \
                              resolved path ({}) is unreadable: {e}",
                             abs_path.display()
@@ -1052,7 +1070,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                             unavailable_optional_sources.push(local_name.clone());
                             continue;
                         }
-                        return Err(LpmError::Registry(format!(
+                        return Err(LpmError::PackageJson(format!(
                             "dep '{local_name}' uses link: specifier '{path}' but the \
                              resolved path ({}) is unreadable: {e}",
                             abs_path.display()
@@ -1225,7 +1243,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                             })
                             .await
                             .map_err(|error| {
-                                LpmError::Registry(format!("GitHub extract task panicked: {error}"))
+                                LpmError::Internal(format!("GitHub extract task panicked: {error}"))
                             })??;
                         Ok((locked_source, Ok(extracted)))
                     }
@@ -1348,10 +1366,11 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
 
         struct UniqueTarballRequest {
             key: (String, Option<String>),
-            first_local_name: String,
-            display_url: String,
             declared_integrity: Option<String>,
             has_required_consumer: bool,
+            /// What an integrity mismatch names: the first dependency that
+            /// declared the tarball, and its URL's origin.
+            subject: String,
         }
 
         let mut prepared_tarballs = Vec::with_capacity(tarball_url_specs.len());
@@ -1363,7 +1382,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             let display_url = install_ui::safe_url_origin(&url);
             let is_optional = inherited_optional_registry_roots.contains(&local_name);
             if strict_integrity && declared_integrity.is_none() {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::InstallPolicy(format!(
                     "--strict-integrity: dep '{local_name}' uses tarball URL {display_url} without a \
                      declared SRI. Add `#sha512-...` (or `#sha256-...`) to the URL in your \
                      manifest, or remove --strict-integrity to allow trust-on-first-use."
@@ -1391,10 +1410,9 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                 tarball_idx_by_key.insert(key.clone(), unique_tarballs.len());
                 unique_tarballs.push(UniqueTarballRequest {
                     key,
-                    first_local_name: local_name.clone(),
-                    display_url: display_url.clone(),
                     declared_integrity: declared_integrity.clone(),
                     has_required_consumer: !is_optional,
+                    subject: format!("{local_name}@{display_url}"),
                 });
             }
             prepared_tarballs.push(PreparedTarballSpec {
@@ -1410,10 +1428,9 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             stream::iter(unique_tarballs.into_iter().map(
                 |UniqueTarballRequest {
                      key,
-                     first_local_name,
-                     display_url,
                      declared_integrity,
                      has_required_consumer,
+                     subject,
                  }| {
                     let client = Arc::clone(client);
                     let store = store.clone();
@@ -1430,11 +1447,9 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                             downloaded.file.path(),
                                             expected,
                                         )
-                                        .map_err(|error| {
-                                            LpmError::Registry(format!(
-                                                "integrity verification failed for optional tarball dep '{first_local_name}' at {display_url}: {error}"
-                                            ))
-                                        })?;
+                                        .map_err(
+                                            |error| error.with_integrity_subject(subject.as_str()),
+                                        )?;
                                     }
                                     downloaded
                                 }
@@ -1450,13 +1465,14 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                             }
                         } else {
                             match declared_integrity.as_deref() {
-                                Some(expected) => {
-                                    client
-                                        .download_tarball_to_file_with_auth_and_integrity(
-                                            url, None, expected,
-                                        )
-                                        .await?
-                                }
+                                Some(expected) => client
+                                    .download_tarball_to_file_with_auth_and_integrity(
+                                        url, None, expected,
+                                    )
+                                    .await
+                                    .map_err(|error| {
+                                        error.with_integrity_subject(subject.as_str())
+                                    })?,
                                 None => {
                                     client.download_tarball_to_file_with_auth(url, None).await?
                                 }
@@ -1485,7 +1501,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                             })
                             .await
                             .map_err(|error| {
-                                LpmError::Registry(format!(
+                                LpmError::Internal(format!(
                                     "tarball extract task panicked: {error}"
                                 ))
                             })?;
@@ -1641,7 +1657,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                             store_v2.as_ref(),
                         )
                         .map_err(|error| match error {
-                            LpmError::Io(io_err) => LpmError::Registry(format!(
+                            LpmError::Io(io_err) => LpmError::PackageJson(format!(
                                 "dep '{local_name}' file: tarball at {} is unreadable: {io_err}",
                                 abs_path.display()
                             )),
@@ -1650,7 +1666,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                         })
                         .await
                         .map_err(|error| {
-                            LpmError::Registry(format!(
+                            LpmError::Internal(format!(
                                 "local tarball extract task panicked: {error}"
                             ))
                         })??;
@@ -1744,7 +1760,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
     for (local_name, raw_path) in directory_specs {
         let abs_path = project_dir.join(&raw_path);
         let realpath = abs_path.canonicalize().map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::PackageJson(format!(
                 "dep '{local_name}' file: directory at {} could not be canonicalized: {e}",
                 abs_path.display()
             ))
@@ -1836,7 +1852,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
     for (local_name, raw_path) in link_specs {
         let abs_path = project_dir.join(&raw_path);
         let realpath = abs_path.canonicalize().map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::PackageJson(format!(
                 "dep '{local_name}' link: dep at {} could not be canonicalized: {e}",
                 abs_path.display()
             ))
@@ -2238,7 +2254,7 @@ fn parse_archive_pkg_json_name_version(
         .get("name")
         .and_then(|v| v.as_str())
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::DependencySource(format!(
                 "{source_label} has no `name` field in package.json"
             ))
         })?
@@ -2247,7 +2263,7 @@ fn parse_archive_pkg_json_name_version(
         .get("version")
         .and_then(|value| value.as_str())
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::DependencySource(format!(
                 "{source_label} has no `version` field in package.json"
             ))
         })?
@@ -2258,17 +2274,17 @@ fn parse_archive_pkg_json_name_version(
                 field: "name",
                 reason,
                 ..
-            } => LpmError::Registry(format!(
+            } => LpmError::DependencySource(format!(
                 "{source_label} has invalid package name {name:?}: {reason}"
             )),
             lpm_lockfile::LockfileError::InvalidPackageField {
                 field: "version",
                 reason,
                 ..
-            } => LpmError::Registry(format!(
+            } => LpmError::DependencySource(format!(
                 "{source_label} has invalid package version {version:?}: {reason}"
             )),
-            error => LpmError::Registry(format!(
+            error => LpmError::DependencySource(format!(
                 "{source_label} has invalid package identity: {error}"
             )),
         },
@@ -2316,12 +2332,14 @@ fn read_pkg_json(cas_path: &Path, source_label: &str) -> Result<serde_json::Valu
     let pkg_json_str =
         lpm_common::read_text_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
             .map_err(|e| {
-            LpmError::Registry(format!(
-                "failed to read package.json from {source_label}: {e}"
+            LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to read package.json from {source_label}: {e}"),
             ))
         })?;
-    serde_json::from_str(lpm_common::strip_utf8_bom_str(&pkg_json_str))
-        .map_err(|e| LpmError::Registry(format!("invalid package.json in {source_label}: {e}")))
+    serde_json::from_str(lpm_common::strip_utf8_bom_str(&pkg_json_str)).map_err(|e| {
+        LpmError::DependencySource(format!("invalid package.json in {source_label}: {e}"))
+    })
 }
 
 fn package_json_node_engine(pkg_json: &serde_json::Value) -> Option<String> {
@@ -2365,7 +2383,7 @@ fn project_relative_source_path_with_root(
 /// - `DepKind::Git` for Git sources promoted into the non-registry
 ///   source pipeline by the v2 workspace graph.
 ///
-/// Rejected shapes (typed [`LpmError::Registry`] error from
+/// Rejected shapes (typed [`LpmError::DependencySource`] error from
 /// [`classify_source_dep`]):
 /// - `https://` Tarball — would crash the resolver.
 /// - `file:` whose target is a regular file (tarball) — same.
@@ -2383,14 +2401,17 @@ pub(super) fn read_source_dep_specs(source_dir: &Path) -> Result<Vec<SourceDep>,
     let pkg_json_str =
         lpm_common::read_text_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
             .map_err(|e| {
-            LpmError::Registry(format!(
-                "failed to read package.json from local source at {}: {e}",
-                source_dir.display()
+            LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "failed to read package.json from local source at {}: {e}",
+                    source_dir.display()
+                ),
             ))
         })?;
     let pkg_json: serde_json::Value =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&pkg_json_str)).map_err(|e| {
-            LpmError::Registry(format!(
+            LpmError::DependencySource(format!(
                 "invalid package.json in local source at {}: {e}",
                 source_dir.display()
             ))
@@ -2431,7 +2452,7 @@ fn source_dep_specs_from_value_with_bundled(
             .map(serde_json::from_value)
             .transpose()
             .map_err(|error| {
-                LpmError::Registry(format!(
+                LpmError::DependencySource(format!(
                     "invalid catalogs in local source at {}: {error}",
                     source_dir.display()
                 ))
@@ -2507,9 +2528,11 @@ fn source_dep_specs_from_value_with_bundled(
                 .map_or(original_raw, String::as_str);
             let normalized_spec = lpm_resolver::normalize_jsr_dependency(local_name, raw_str)
                 .map_err(|e| {
-                    LpmError::Registry(format!(
-                        "invalid transitive dep spec for `{local_name}` (\"{raw_str}\") declared in {}: {e}",
+                    LpmError::DependencySource(format!(
+                        "invalid transitive dep spec for `{local_name}` (\"{}\") declared in {}: {}",
+                        lpm_resolver::spec_without_url_secrets(raw_str),
                         source_dir.display(),
+                        e.reason(),
                     ))
                 })?;
             let effective_raw = normalized_spec.as_deref().unwrap_or(raw_str);
@@ -2646,9 +2669,11 @@ fn collect_archive_source_dependencies_from_value(
             }
             DepKind::Registry => {}
             DepKind::Workspace | DepKind::FileDir | DepKind::Link | DepKind::Git => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::DependencySource(format!(
                     "Archive dependency {:?} declares unsupported nested non-registry dependency {:?} ({:?}); publish or vendor that nested source",
-                    parent_source, spec.local_name, spec.raw_spec
+                    lpm_resolver::source_without_url_secrets(parent_source),
+                    spec.local_name,
+                    lpm_resolver::spec_without_url_secrets(&spec.raw_spec)
                 )));
             }
         }
@@ -2701,7 +2726,8 @@ pub(super) fn classify_source_dep(
     }
 
     let unsupported_transitive = |kind: &str| -> LpmError {
-        LpmError::Registry(format!(
+        let raw = lpm_resolver::spec_without_url_secrets(raw);
+        LpmError::DependencySource(format!(
             "transitive non-registry dep `{dep_name}` (\"{raw}\", a {kind}) declared in \
              {} is not supported in a local-source dependency graph. Remote and file: \
              tarballs cannot be represented as resolver ranges; publish or vendor the \
@@ -2731,18 +2757,24 @@ pub(super) fn classify_source_dep(
                 Ok(_) => Err(unsupported_transitive(
                     "file: target of an unsupported file type (not a directory or regular file)",
                 )),
-                Err(e) => Err(LpmError::Registry(format!(
-                    "transitive `file:` dep `{dep_name}` (\"{raw}\") declared in {} \
-                     cannot be stat'd: {e}",
-                    base_dir.display(),
+                Err(e) => Err(LpmError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "transitive `file:` dep `{dep_name}` (\"{}\") declared in {} \
+                         cannot be stat'd: {e}",
+                        lpm_resolver::spec_without_url_secrets(raw),
+                        base_dir.display(),
+                    ),
                 ))),
             }
         }
         Ok(lpm_resolver::Specifier::Tarball { .. }) => Err(unsupported_transitive("tarball URL")),
         Ok(lpm_resolver::Specifier::Git { .. }) => Ok(DepKind::Git),
-        Err(e) => Err(LpmError::Registry(format!(
-            "invalid transitive dep spec for `{dep_name}` (\"{raw}\") declared in {}: {e}",
+        Err(e) => Err(LpmError::DependencySource(format!(
+            "invalid transitive dep spec for `{dep_name}` (\"{}\") declared in {}: {}",
+            lpm_resolver::spec_without_url_secrets(raw),
             base_dir.display(),
+            e.reason(),
         ))),
     }
 }
@@ -3040,7 +3072,7 @@ fn recurse_local_source_deps_with_index(
                     workspace_transitives,
                     WorkspaceTransitiveMode::RootSymlinkOnly
                 ) {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::DependencySource(format!(
                         "Git dependency {:?} declared in {} requires the virtual-store source graph",
                         spec.local_name,
                         source_dir.display()
@@ -3325,7 +3357,7 @@ fn local_source_peer_range_error(
     spec: &SourceDep,
     error: &str,
 ) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::InvalidVersionRange(format!(
         "local source {}@{} declares invalid peer range {:?} for {:?}: {error}",
         consumer.name, consumer.version, spec.raw_spec, spec.local_name
     ))
@@ -3338,7 +3370,7 @@ fn peer_version_satisfies_range(
     range: &lpm_resolver::NpmRange,
 ) -> Result<bool, LpmError> {
     let version = lpm_resolver::NpmVersion::parse(version).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "local source {}@{} peer {:?} resolved to invalid provider version {:?}: {error}",
             consumer.name, consumer.version, spec.local_name, version
         ))
@@ -3367,11 +3399,11 @@ fn select_registry_peer_version(
     match matching.as_slice() {
         [version] => Ok(Some((*version).to_string())),
         [] if spec.optional || candidates.is_empty() && !spec.auto_install => Ok(None),
-        [] => Err(LpmError::Registry(format!(
+        [] => Err(LpmError::DependencySource(format!(
             "local source {}@{} requires peer {:?} targeting {target_name:?} at {:?}, but resolved provider versions {:?} are incompatible",
             consumer.name, consumer.version, spec.local_name, spec.raw_spec, candidates
         ))),
-        _ => Err(LpmError::Registry(format!(
+        _ => Err(LpmError::DependencySource(format!(
             "local source {}@{} peer {:?} targeting {target_name:?} at {:?} matches multiple resolved provider versions {:?}; exact provider selection is ambiguous",
             consumer.name, consumer.version, spec.local_name, spec.raw_spec, matching
         ))),
@@ -3396,7 +3428,7 @@ fn source_peer_version_is_compatible(
     if spec.optional {
         return Ok(false);
     }
-    Err(LpmError::Registry(format!(
+    Err(LpmError::DependencySource(format!(
         "local source {}@{} requires peer {:?} targeting {target_name:?} at {:?}, but resolved provider version {target_version:?} is incompatible",
         consumer.name, consumer.version, spec.local_name, spec.raw_spec
     )))
@@ -3615,7 +3647,7 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
                                         if spec.optional {
                                             continue;
                                         }
-                                        return Err(LpmError::Registry(format!(
+                                        return Err(LpmError::DependencySource(format!(
                                             "archive {}@{} requires {}@{}, but resolved {}",
                                             p.name,
                                             p.version,
@@ -3735,7 +3767,7 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
                         deps_out.push((spec.local_name.clone(), locked_target.clone()));
                         let instance_id = source_instance_by_wrapper.get(locked_target).ok_or_else(
                             || {
-                                LpmError::Registry(format!(
+                                LpmError::Internal(format!(
                                     "local source {}@{} dependency slot {:?} references missing source wrapper {:?}",
                                     p.name, p.version, spec.local_name, locked_target
                                 ))
@@ -3794,7 +3826,7 @@ fn select_local_source_registry_root(
     match matching.as_slice() {
         [] => Ok(None),
         [selection] => Ok(Some(selection.clone())),
-        _ => Err(LpmError::Registry(format!(
+        _ => Err(LpmError::DependencySource(format!(
             "local source {consumer_name}@{consumer_version} dependency slot {local_name:?} has multiple exact root selections for {target_name:?}"
         ))),
     }
@@ -3814,10 +3846,10 @@ fn unique_registry_instance(
         .map_or(&[][..], Vec::as_slice);
     match instances {
         [instance_id] => Ok(*instance_id),
-        [] => Err(LpmError::Registry(format!(
+        [] => Err(LpmError::Internal(format!(
             "local source {consumer_name}@{consumer_version} dependency slot {local_name:?} references missing registry target {name}@{version}"
         ))),
-        _ => Err(LpmError::Registry(format!(
+        _ => Err(LpmError::DependencySource(format!(
             "local source {consumer_name}@{consumer_version} dependency slot {local_name:?} matches {} instances of {name}@{version}; exact target identity is required",
             instances.len()
         ))),
@@ -3845,7 +3877,7 @@ fn select_local_source_peer_root(
     match matching.as_slice() {
         [] => Ok(None),
         [selection] => Ok(Some(selection.clone())),
-        _ => Err(LpmError::Registry(format!(
+        _ => Err(LpmError::DependencySource(format!(
             "local source {consumer_name}@{consumer_version} peer slot {local_name:?} has multiple exact root selections for {target_name}@{target_version}"
         ))),
     }
@@ -3865,10 +3897,10 @@ fn unique_source_peer_provider(
         .map_or(&[][..], Vec::as_slice);
     match providers {
         [provider] => Ok(provider.clone()),
-        [] => Err(LpmError::Registry(format!(
+        [] => Err(LpmError::Internal(format!(
             "local source {consumer_name}@{consumer_version} peer slot {local_name:?} references missing target {name}@{version}"
         ))),
-        _ => Err(LpmError::Registry(format!(
+        _ => Err(LpmError::DependencySource(format!(
             "local source {consumer_name}@{consumer_version} peer slot {local_name:?} matches {} instances of {name}@{version}; exact target identity is required",
             providers.len()
         ))),

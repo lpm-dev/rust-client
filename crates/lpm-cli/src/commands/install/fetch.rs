@@ -253,7 +253,7 @@ async fn acquire_fetch_extract_permits(
         Some(limiter) => {
             let permits = requested.min(limiter.permits).max(1);
             let permits = u32::try_from(permits).map_err(|_| {
-                LpmError::Registry("fetch extract permit weight exceeds u32".into())
+                LpmError::Internal("fetch extract permit weight exceeds u32".into())
             })?;
             Ok(Some(
                 limiter
@@ -262,7 +262,7 @@ async fn acquire_fetch_extract_permits(
                     .acquire_many_owned(permits)
                     .await
                     .map_err(|_| {
-                        LpmError::Registry("fetch extract limiter closed unexpectedly".into())
+                        LpmError::Internal("fetch extract limiter closed unexpectedly".into())
                     })?,
             ))
         }
@@ -306,7 +306,7 @@ async fn acquire_v2_streaming_extract_admission(
         .clone()
         .acquire_owned()
         .await
-        .map_err(|_| LpmError::Registry("fetch extract limiter closed unexpectedly".into()))?;
+        .map_err(|_| LpmError::Internal("fetch extract limiter closed unexpectedly".into()))?;
     let wait_ms = wait_start.elapsed().as_millis();
     let lease_started_at = std::time::Instant::now();
     let supplemental_requested = requested_weight.min(limiter.permits).saturating_sub(1);
@@ -314,7 +314,7 @@ async fn acquire_v2_streaming_extract_admission(
         None
     } else {
         let requested = u32::try_from(supplemental_requested)
-            .map_err(|_| LpmError::Registry("fetch extract permit weight exceeds u32".into()))?;
+            .map_err(|_| LpmError::Internal("fetch extract permit weight exceeds u32".into()))?;
         let permit = limiter
             .semaphore
             .clone()
@@ -862,7 +862,7 @@ pub(super) async fn run_online_fetch_phase(
             let Some(path) = url.strip_prefix("file:") else {
                 continue;
             };
-            validate_local_tarball_raw_path(path).map_err(LpmError::Registry)?;
+            validate_local_tarball_raw_path(path).map_err(LpmError::Lockfile)?;
             let sri = package
                 .integrity
                 .as_deref()
@@ -920,7 +920,7 @@ pub(super) async fn run_online_fetch_phase(
                             )?;
                         } else {
                             let content_hash = sri_to_sha256_hex(&sri).ok_or_else(|| {
-                                LpmError::Registry(
+                                LpmError::Lockfile(
                                     "local archive requires SHA-256 integrity".to_string(),
                                 )
                             })?;
@@ -938,7 +938,7 @@ pub(super) async fn run_online_fetch_phase(
                     })
                     .await
                     .map_err(|error| {
-                        LpmError::Registry(format!("local archive verify task panicked: {error}"))
+                        LpmError::Internal(format!("local archive verify task panicked: {error}"))
                     })?
                 }
             }))
@@ -1787,7 +1787,7 @@ pub(super) async fn run_online_fetch_phase(
                     "\"lpm\": { \"minimumReleaseAge\": 0 }".dimmed(),
                 );
             }
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::InstallPolicy(format!(
                 "{} package(s) published too recently (minimumReleaseAge={}s). Use --min-release-age-exclude <pkg>, --allow-new, or --min-release-age=<dur> to override.",
                 too_new.len(),
                 cooldown_policy.minimum_release_age_secs,
@@ -1890,14 +1890,7 @@ pub(super) async fn run_online_fetch_phase(
                     LpmError::Network(format!("failed to build provenance HTTP client: {error}"))
                 })?;
 
-            // (name, version, verdict, approved_version, approved_snapshot)
-            let mut drifted: Vec<(
-                String,
-                String,
-                lpm_security::provenance::DriftVerdict,
-                String,
-                Option<lpm_workspace::ProvenanceSnapshot>,
-            )> = Vec::new();
+            let mut drifted: Vec<DriftedPackage> = Vec::new();
             let prior_verified_names = if trust_no_downgrade {
                 locked_provenance_names(lockfile_provenance)
             } else {
@@ -2322,7 +2315,7 @@ pub(super) async fn run_online_fetch_phase(
                         }
                         FreshProvenanceOutcome::OtherError(slot) => {
                             return Err(slot.take().unwrap_or_else(|| {
-                                LpmError::Registry(format!(
+                                LpmError::Internal(format!(
                                     "provenance fetch failed for {}@{}",
                                     p.name, p.version
                                 ))
@@ -2362,87 +2355,7 @@ pub(super) async fn run_online_fetch_phase(
             }
 
             if !drifted.is_empty() {
-                if !json_output {
-                    output::warn(&format!(
-                        "{} package(s) blocked by provenance drift:",
-                        drifted.len(),
-                    ));
-                    for (name, version, verdict, approved_version, approved_snap) in &drifted {
-                        let kind = match verdict {
-                            lpm_security::provenance::DriftVerdict::ProvenanceDropped => {
-                                "provenance dropped"
-                            }
-                            lpm_security::provenance::DriftVerdict::IdentityChanged => {
-                                "publisher identity changed"
-                            }
-                            lpm_security::provenance::DriftVerdict::NoDrift => {
-                                unreachable!("NoDrift is filtered out above")
-                            }
-                        };
-                        // Registry- and lockfile-supplied identifiers
-                        // pass through `sanitize_for_terminal` before
-                        // hitting the TTY so a crafted name like
-                        // `\x1b]8;;file:///etc/passwd\x07evil\x1b]8;;\x07`
-                        // can't render as a clickable hyperlink or
-                        // mutate the clipboard via OSC 52.
-                        let name_safe = lpm_common::sanitize_for_terminal(name);
-                        let version_safe = lpm_common::sanitize_for_terminal(version);
-                        let approved_version_safe =
-                            lpm_common::sanitize_for_terminal(approved_version);
-                        eprintln!("    {}@{} — {}", name_safe, version_safe, kind);
-                        let identity = approved_snap.as_ref().and_then(|s| {
-                            match (s.publisher.as_deref(), s.workflow_path.as_deref()) {
-                                (Some(pub_), Some(path)) => Some(format!(
-                                    "{} / {}",
-                                    lpm_common::sanitize_for_terminal(pub_),
-                                    lpm_common::sanitize_for_terminal(path),
-                                )),
-                                (Some(pub_), None) => Some(lpm_common::sanitize_for_terminal(pub_)),
-                                _ => None,
-                            }
-                        });
-                        let ref_hint = approved_snap
-                            .as_ref()
-                            .and_then(|s| s.workflow_ref.as_deref())
-                            .map(|r| format!(" (ref: {})", lpm_common::sanitize_for_terminal(r)))
-                            .unwrap_or_default();
-                        match identity {
-                            Some(ident) => eprintln!(
-                                "      last approved: v{approved_version_safe} via {ident}{ref_hint}",
-                            ),
-                            None => eprintln!(
-                                "      last approved: v{approved_version_safe} with attestation{ref_hint}",
-                            ),
-                        }
-                        if matches!(
-                            verdict,
-                            lpm_security::provenance::DriftVerdict::ProvenanceDropped
-                        ) {
-                            eprintln!("      this version: (no provenance attestation)");
-                        }
-                    }
-                    eprintln!();
-                    eprintln!(
-                        "  This pattern was seen in the axios 1.14.1 compromise (March 2026).",
-                    );
-                    // narrowest-to-broadest
-                    // recovery paths. Prefer re-approval (captures
-                    // the new identity and tightens the subsequent
-                    // gate). Per-package override for single-case
-                    // acknowledged migrations. Blanket override for
-                    // users consciously suspending the entire check
-                    // — listed last on purpose.
-                    eprintln!(
-                        "  Recovery: re-approve via {}; or opt out with {} / {}.",
-                        "lpm approve-scripts".bold(),
-                        "--ignore-provenance-drift <pkg>".bold(),
-                        "--ignore-provenance-drift-all".bold(),
-                    );
-                }
-                return Err(LpmError::Registry(format!(
-                    "{} package(s) blocked by provenance drift. Review the identity change and re-approve via `lpm approve-scripts`, or opt out per-package via `--ignore-provenance-drift <pkg>` / blanket via `--ignore-provenance-drift-all`.",
-                    drifted.len(),
-                )));
+                return Err(provenance_drift_refusal(&drifted, json_output));
             }
         }
     }
@@ -2634,7 +2547,7 @@ pub(super) async fn run_online_fetch_phase(
                         })
                         .await
                         .map_err(|e| {
-                            LpmError::Registry(format!(
+                            LpmError::Internal(format!(
                                 "virtual-store cache check task panicked: {e}"
                             ))
                         })??;
@@ -2741,7 +2654,7 @@ pub(super) async fn run_online_fetch_phase(
                         .clone()
                         .acquire_owned()
                         .await
-                        .map_err(|_| LpmError::Registry("download semaphore closed".into()))?;
+                        .map_err(|_| LpmError::Internal("download semaphore closed".into()))?;
                     let queue_wait_ms = queue_start.elapsed().as_millis();
 
                     overall.set_message(
@@ -2759,8 +2672,7 @@ pub(super) async fn run_online_fetch_phase(
                             | Ok(lpm_lockfile::Source::Git { .. })
                     );
                     let store_v2_arg = store_v2_ref.as_deref();
-                    let (computed_sri, task_timings, final_url, fresh_object) = if is_tarball_source
-                    {
+                    let fetched = if is_tarball_source {
                         fetch_and_store_tarball_url(
                             &client,
                             &store_ref,
@@ -2770,7 +2682,7 @@ pub(super) async fn run_online_fetch_phase(
                             permit,
                             &fetch_extract_limiter_c,
                         )
-                        .await?
+                        .await
                     } else if streaming_fetch {
                         fetch_and_store_streaming(
                             &client,
@@ -2793,7 +2705,7 @@ pub(super) async fn run_online_fetch_phase(
                             },
                             key_guard.take(),
                         )
-                        .await?
+                        .await
                     } else {
                         fetch_and_store_legacy(
                             &client,
@@ -2808,8 +2720,10 @@ pub(super) async fn run_online_fetch_phase(
                             &fetch_extract_limiter_c,
                             install_accounting,
                         )
-                        .await?
+                        .await
                     };
+                    let (computed_sri, task_timings, final_url, fresh_object) =
+                        fetched.map_err(|error| package_fetch_error(error, &p))?;
                     // Spawn per-pkg link immediately; the package is
                     // now materialized. Runs on the blocking pool in parallel
                     // with sibling fetch tasks still downloading.
@@ -2872,7 +2786,7 @@ pub(super) async fn run_online_fetch_phase(
         for handle in handles {
             let (pkg_key, package_display, sri, timings, link_h, v2_link_h, final_url) = handle
                 .await
-                .map_err(|e| LpmError::Registry(format!("download task panicked: {e}")))??;
+                .map_err(|e| LpmError::Internal(format!("download task panicked: {e}")))??;
             integrity_map.insert(pkg_key.clone(), sri);
             fetch_breakdown.record(timings);
             if let Some(package_display) = package_display.as_deref() {
@@ -3039,7 +2953,7 @@ fn verify_local_packages_match_resolution(
             Ok(_) | Err(_) => continue,
         };
         let expected = package.manifest_fingerprint.as_deref().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Lockfile(format!(
                 "local package {}@{} has no resolution-time manifest fingerprint",
                 package.name, package.version
             ))
@@ -3048,9 +2962,12 @@ fn verify_local_packages_match_resolution(
             .join(source_path)
             .canonicalize()
             .map_err(|error| {
-                LpmError::Registry(format!(
-                    "local source for {}@{} could not be resolved before materialization: {error}",
-                    package.name, package.version
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "local source for {}@{} could not be resolved before materialization: {error}",
+                        package.name, package.version
+                    ),
                 ))
             })?;
         let current = read_local_manifest_semantics(&canonical)?;
@@ -3058,7 +2975,7 @@ fn verify_local_packages_match_resolution(
             || current.version != package.version
             || current.fingerprint != expected
         {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::DependencySource(format!(
                 "local source for {}@{} changed before materialization; rerun `lpm install`",
                 package.name, package.version
             )));
@@ -3070,6 +2987,41 @@ fn verify_local_packages_match_resolution(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_provenance_drift_block_is_an_install_policy_refusal() {
+        let drifted = [
+            (
+                "axios".to_owned(),
+                "1.14.1".to_owned(),
+                lpm_security::provenance::DriftVerdict::IdentityChanged,
+                "1.14.0".to_owned(),
+                Some(lpm_workspace::ProvenanceSnapshot {
+                    present: true,
+                    publisher: Some("github".into()),
+                    workflow_path: Some(".github/workflows/release.yml".into()),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "left-pad".to_owned(),
+                "2.0.0".to_owned(),
+                lpm_security::provenance::DriftVerdict::ProvenanceDropped,
+                "1.3.0".to_owned(),
+                None,
+            ),
+        ];
+
+        let error = provenance_drift_refusal(&drifted, true);
+
+        assert_eq!(error.error_code(), "install_policy", "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("2 package(s) blocked by provenance drift"),
+            "{error}"
+        );
+    }
 
     #[tokio::test]
     async fn workspace_importers_share_ready_file_capacity_after_a_waiter_is_cancelled() {
@@ -3261,6 +3213,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("tarball extract task panicked"));
+        assert_eq!(error.error_code(), "internal", "{error}");
         assert_eq!(capacity.available_permits(), 1);
     }
 
@@ -4677,7 +4630,7 @@ pub(super) async fn speculative_download_and_store(
                 ));
             }
             Err(tokio::sync::TryAcquireError::Closed) => {
-                return Err(LpmError::Registry(
+                return Err(LpmError::Internal(
                     "speculation limiter semaphore closed".into(),
                 ));
             }
@@ -4697,7 +4650,7 @@ pub(super) async fn speculative_download_and_store(
             ));
         }
         Err(tokio::sync::TryAcquireError::Closed) => {
-            return Err(LpmError::Registry("spec semaphore closed".into()));
+            return Err(LpmError::Internal("spec semaphore closed".into()));
         }
     };
 
@@ -4793,7 +4746,8 @@ pub(super) async fn speculative_download_and_store(
 
     let cancellation = tokio_util::sync::CancellationToken::new();
     let cancellation_guard = cancellation.clone().drop_guard();
-    let (byte_stream, _) = cancellable_tarball_stream(response.bytes_stream(), cancellation);
+    let (byte_stream, _) =
+        cancellable_tarball_stream(body_stream_without_url(response), cancellation);
     let async_reader = StreamReader::new(Box::pin(byte_stream));
     let download_elapsed_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let download_elapsed_for_reader = Arc::clone(&download_elapsed_ms);
@@ -4892,7 +4846,7 @@ where
     })
     .await;
     tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = result.is_ok());
-    result.map_err(|error| LpmError::Registry(format!("{panic_context}: {error}")))?
+    result.map_err(|error| LpmError::Internal(format!("{panic_context}: {error}")))?
 }
 
 pub(crate) struct ResolvedRegistryTarballUrl {
@@ -4987,8 +4941,7 @@ pub(crate) async fn metadata_tarball_url_for_package(
     is_lpm: bool,
 ) -> Result<(String, lpm_registry::PackageMetadata), LpmError> {
     let metadata = if is_lpm {
-        let pkg =
-            lpm_common::PackageName::parse(name).map_err(|e| LpmError::Registry(e.to_string()))?;
+        let pkg = lpm_common::PackageName::parse(name)?;
         client.get_package_metadata(&pkg).await?
     } else {
         let route = route_table.route_for_package(name);
@@ -5040,7 +4993,7 @@ pub(crate) async fn resolve_tarball_url(
         )
         .await?;
         if url != metadata_url {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Lockfile(format!(
                 "registry lockfile tarball for {name}@{version} does not match registry metadata \
                  dist.tarball; refusing lockfile hint (refresh lpm.lock with `lpm install`)"
             )));
@@ -5123,6 +5076,12 @@ fn tarball_fetch_error(error: LpmError, package: &InstallPackage) -> LpmError {
     error.with_registry_subject(format!("{}@{}", package.name, package.version))
 }
 
+/// A failed fetch of `package`, naming it in an integrity mismatch: the
+/// two hashes alone don't say which of an install's packages they were for.
+pub(super) fn package_fetch_error(error: LpmError, package: &InstallPackage) -> LpmError {
+    error.with_integrity_subject(format!("{}@{}", package.name, package.version))
+}
+
 pub(super) fn artifact_unavailable_error(
     client: &Arc<RegistryClient>,
     route_table: &RouteTable,
@@ -5196,13 +5155,11 @@ async fn store_downloaded_registry_tarball(
 
             let integrity_start = std::time::Instant::now();
             if let Some(ref integrity) = integrity {
-                if computed_sri != *integrity
-                    && let Err(error) =
-                        lpm_extractor::verify_integrity_file(downloaded.file.path(), integrity)
-                {
-                    return Err(LpmError::Registry(format!(
-                        "integrity verification failed for {name}@{version}: {error}"
-                    )));
+                if computed_sri != *integrity {
+                    lpm_extractor::verify_integrity_file(downloaded.file.path(), integrity)
+                        .map_err(|error| {
+                            error.with_integrity_subject(format!("{name}@{version}"))
+                        })?;
                 }
             } else {
                 tracing::warn!("no integrity hash for {name}@{version} — skipping verification");
@@ -5567,7 +5524,7 @@ pub(super) async fn fetch_and_store_tarball_url(
     // resolver's InstallPackage construction, not a runtime input
     // bug.
     let url = p.tarball_url.as_deref().ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "install-source internal error: Source::Tarball install package {:?}@{} has no tarball_url",
             p.name, p.version,
         ))
@@ -5776,7 +5733,7 @@ async fn extract_v2_registry_response(
     let cancellation_guard = cancellation.clone().drop_guard();
     let cancel_decoder_input = cancellation.clone();
     let (cancellable_stream, body_interrupted) =
-        cancellable_tarball_stream(response.bytes_stream(), cancellation);
+        cancellable_tarball_stream(body_stream_without_url(response), cancellation);
     let async_reader = StreamReader::new(Box::pin(cancellable_stream));
     let store_v2 = store_v2.clone();
     let expected_integrity = expected_integrity.map(str::to_owned);
@@ -5814,7 +5771,7 @@ async fn extract_v2_registry_response(
     let final_acquired_weight = acquired_weight.saturating_add(upgraded_supplemental);
     tracing::event!(name: "await_resume", target: "lpm_install_timeline", tracing::Level::TRACE, success = joined.is_ok());
     let joined = joined.map_err(|error| {
-        fatal(LpmError::Registry(format!(
+        fatal(LpmError::Internal(format!(
             "streaming object extract task panicked: {error}"
         )))
     });
@@ -6174,6 +6131,128 @@ pub(super) async fn fetch_and_store_streaming(
     Ok((computed_sri, timings, final_url, None))
 }
 
+/// A package the provenance-drift gate blocked: its name and version, the
+/// verdict, the version last approved and the provenance captured then.
+type DriftedPackage = (
+    String,
+    String,
+    lpm_security::provenance::DriftVerdict,
+    String,
+    Option<lpm_workspace::ProvenanceSnapshot>,
+);
+
+/// The refusal for the packages the provenance-drift gate blocked, after
+/// describing each identity change on stderr unless `--json` is on.
+fn provenance_drift_refusal(drifted: &[DriftedPackage], json_output: bool) -> LpmError {
+    if !json_output {
+        output::warn(&format!(
+            "{} package(s) blocked by provenance drift:",
+            drifted.len(),
+        ));
+        for (name, version, verdict, approved_version, approved_snap) in drifted {
+            let kind = match verdict {
+                lpm_security::provenance::DriftVerdict::ProvenanceDropped => "provenance dropped",
+                lpm_security::provenance::DriftVerdict::IdentityChanged => {
+                    "publisher identity changed"
+                }
+                lpm_security::provenance::DriftVerdict::NoDrift => {
+                    unreachable!("the gate blocks only packages that drifted")
+                }
+            };
+            // Registry- and lockfile-supplied identifiers
+            // pass through `sanitize_for_terminal` before
+            // hitting the TTY so a crafted name like
+            // `\x1b]8;;file:///etc/passwd\x07evil\x1b]8;;\x07`
+            // can't render as a clickable hyperlink or
+            // mutate the clipboard via OSC 52.
+            let name_safe = lpm_common::sanitize_for_terminal(name);
+            let version_safe = lpm_common::sanitize_for_terminal(version);
+            let approved_version_safe = lpm_common::sanitize_for_terminal(approved_version);
+            eprintln!("    {}@{} — {}", name_safe, version_safe, kind);
+            let identity = approved_snap.as_ref().and_then(|s| {
+                match (s.publisher.as_deref(), s.workflow_path.as_deref()) {
+                    (Some(pub_), Some(path)) => Some(format!(
+                        "{} / {}",
+                        lpm_common::sanitize_for_terminal(pub_),
+                        lpm_common::sanitize_for_terminal(path),
+                    )),
+                    (Some(pub_), None) => Some(lpm_common::sanitize_for_terminal(pub_)),
+                    _ => None,
+                }
+            });
+            let ref_hint = approved_snap
+                .as_ref()
+                .and_then(|s| s.workflow_ref.as_deref())
+                .map(|r| format!(" (ref: {})", lpm_common::sanitize_for_terminal(r)))
+                .unwrap_or_default();
+            match identity {
+                Some(ident) => {
+                    eprintln!("      last approved: v{approved_version_safe} via {ident}{ref_hint}",)
+                }
+                None => eprintln!(
+                    "      last approved: v{approved_version_safe} with attestation{ref_hint}",
+                ),
+            }
+            if matches!(
+                verdict,
+                lpm_security::provenance::DriftVerdict::ProvenanceDropped
+            ) {
+                eprintln!("      this version: (no provenance attestation)");
+            }
+        }
+        eprintln!();
+        eprintln!("  This pattern was seen in the axios 1.14.1 compromise (March 2026).",);
+        // narrowest-to-broadest
+        // recovery paths. Prefer re-approval (captures
+        // the new identity and tightens the subsequent
+        // gate). Per-package override for single-case
+        // acknowledged migrations. Blanket override for
+        // users consciously suspending the entire check
+        // — listed last on purpose.
+        eprintln!(
+            "  Recovery: re-approve via {}; or opt out with {} / {}.",
+            "lpm approve-scripts".bold(),
+            "--ignore-provenance-drift <pkg>".bold(),
+            "--ignore-provenance-drift-all".bold(),
+        );
+    }
+    LpmError::InstallPolicy(format!(
+        "{} package(s) blocked by provenance drift. Review the identity change and re-approve via `lpm approve-scripts`, or opt out per-package via `--ignore-provenance-drift <pkg>` / blanket via `--ignore-provenance-drift-all`.",
+        drifted.len(),
+    ))
+}
+
+/// `error` from reading a download's body, without the request URL its text
+/// can show: a tarball or archive URL can carry a signed download's token.
+fn without_request_url(error: reqwest::Error) -> reqwest::Error {
+    error.without_url()
+}
+
+/// `response`'s body as a stream whose errors leave the request URL out.
+pub(super) fn body_stream_without_url(
+    response: reqwest::Response,
+) -> impl futures::Stream<Item = Result<tokio_util::bytes::Bytes, reqwest::Error>> {
+    futures::TryStreamExt::map_err(response.bytes_stream(), without_request_url)
+}
+
+/// The next piece of `response`'s body, `None` once it has all arrived. An
+/// error leaves the request URL out.
+pub(super) async fn next_body_chunk(
+    response: &mut reqwest::Response,
+) -> Result<Option<tokio_util::bytes::Bytes>, reqwest::Error> {
+    response.chunk().await.map_err(without_request_url)
+}
+
+/// A dropped connection while a tarball streamed in, which a new request can
+/// get past. The tarball URL stays out: it can carry a signed download's
+/// token.
+pub(super) fn tarball_stream_error(error: reqwest::Error) -> TarballBodyError {
+    TarballBodyError::Transport(LpmError::Network(format!(
+        "tarball stream failed: {}",
+        without_request_url(error)
+    )))
+}
+
 pub(super) async fn read_buffered_tarball_body(
     response: reqwest::Response,
     max_compressed_size: u64,
@@ -6183,7 +6262,7 @@ pub(super) async fn read_buffered_tarball_body(
     if let Some(content_length) = response.content_length()
         && content_length > max_compressed_size
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Archive(format!(
             "tarball Content-Length exceeds maximum compressed size ({content_length} bytes > {max_compressed_size} bytes limit)"
         ))
         .into());
@@ -6200,16 +6279,12 @@ pub(super) async fn read_buffered_tarball_body(
     let mut body = Vec::with_capacity(initial_capacity);
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| {
-            TarballBodyError::Transport(LpmError::Network(format!(
-                "tarball stream failed: {error}"
-            )))
-        })?;
+        let chunk = chunk.map_err(tarball_stream_error)?;
         let new_len = body.len().checked_add(chunk.len()).ok_or_else(|| {
-            LpmError::Registry("tarball compressed size overflowed platform limits".to_string())
+            LpmError::Archive("tarball compressed size overflowed platform limits".to_string())
         })?;
         if u64::try_from(new_len).unwrap_or(u64::MAX) > max_compressed_size {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Archive(format!(
                 "tarball exceeds maximum compressed size of {max_compressed_size} bytes"
             ))
             .into());

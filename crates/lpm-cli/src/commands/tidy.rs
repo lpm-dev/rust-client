@@ -182,9 +182,10 @@ pub async fn run(
     let mut analysis = analyze_project(project_dir, &manifest, &config)?;
     let mut removed = Vec::new();
     let mut firewall_bypassed = crate::commands::install::FirewallBypassRecord::default();
+    let mut completion = crate::commands::install::InstallCompletion::confirmed();
 
     if fix {
-        (removed, firewall_bypassed) = apply_fix(
+        (removed, firewall_bypassed, completion) = apply_fix(
             client,
             project_dir,
             &manifest_path,
@@ -208,6 +209,7 @@ pub async fn run(
             false,
         )
     });
+    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
 
     let elapsed_ms = start.elapsed().as_millis();
     let remaining = analysis.unused.len() + analysis.phantoms.len();
@@ -1358,6 +1360,7 @@ async fn apply_fix(
     (
         Vec<RemovedDependency>,
         crate::commands::install::FirewallBypassRecord,
+        crate::commands::install::InstallCompletion,
     ),
     LpmError,
 > {
@@ -1370,6 +1373,7 @@ async fn apply_fix(
         return Ok((
             Vec::new(),
             crate::commands::install::FirewallBypassRecord::default(),
+            crate::commands::install::InstallCompletion::confirmed(),
         ));
     }
 
@@ -1399,7 +1403,8 @@ async fn apply_fix(
                 .map_err(|error| LpmError::PackageJson(error.to_string()))?;
             write_file_atomic(manifest_path, format!("{updated}\n")).map_err(LpmError::Io)?;
 
-            let firewall_bypassed = reconcile_install(client, project_dir, json_output).await?;
+            let (firewall_bypassed, completion) =
+                reconcile_install(client, project_dir, json_output).await?;
             let removed_names = removed
                 .iter()
                 .map(|entry| entry.name.clone())
@@ -1410,7 +1415,7 @@ async fn apply_fix(
                 &HashMap::new(),
             )?;
             crate::commands::install::workspace_lockfile::commit_manifest_transaction(transaction);
-            Ok((removed, firewall_bypassed))
+            Ok((removed, firewall_bypassed, completion))
         },
     )
     .await
@@ -1475,15 +1480,21 @@ fn remove_empty_dependency_sections(manifest: &mut Value) {
 }
 
 /// Reinstalls after `--fix`, returning what LPM Firewall bypass rules let
-/// through for the report.
+/// through for the report, and the finished install.
 async fn reconcile_install(
     client: &RegistryClient,
     project_dir: &Path,
     json_output: bool,
-) -> Result<crate::commands::install::FirewallBypassRecord, LpmError> {
+) -> Result<
+    (
+        crate::commands::install::FirewallBypassRecord,
+        crate::commands::install::InstallCompletion,
+    ),
+    LpmError,
+> {
     let firewall_bypass_report =
         std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default());
-    crate::commands::install::run_with_options_with_lpm_root(
+    let completion = crate::commands::install::run_with_options_with_lpm_root(
         client,
         project_dir,
         json_output,
@@ -1524,7 +1535,7 @@ async fn reconcile_install(
         lpm_common::LpmRoot::from_env()?,
     )
     .await?;
-    Ok(firewall_bypass_report.take())
+    Ok((firewall_bypass_report.take(), completion))
 }
 
 impl TidyConfig {

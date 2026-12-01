@@ -24,9 +24,12 @@ pub(super) fn check(project_dir: &Path, package: &PackageJson) -> Result<(), Lpm
     // before any freshness or offline return.
     let imports =
         crate::intelligence::scan_source_imports_checked(project_dir).map_err(|error| {
-            LpmError::Registry(format!(
-                "lpm.strictDeps could not finish checking {}: {error}",
-                project_dir.display()
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "lpm.strictDeps could not finish checking {}: {error}",
+                    project_dir.display()
+                ),
             ))
         })?;
     let declared: HashSet<&str> = package
@@ -69,5 +72,5 @@ pub(super) fn check(project_dir: &Path, package: &PackageJson) -> Result<(), Lpm
         let _ = write!(message, "\n  ... and {} more", missing.len() - 10);
     }
     message.push_str("\nDeclare these dependencies in package.json or correct the imports.");
-    Err(LpmError::Registry(message))
+    Err(LpmError::InstallPolicy(message))
 }

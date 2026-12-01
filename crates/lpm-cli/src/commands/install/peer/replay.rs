@@ -100,8 +100,14 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
                 .is_some_and(|entry| entry.optional);
             let source_spec = source_specs.get(&local_name);
             let spec = source_spec.map_or(raw_spec.as_str(), |spec| spec.raw_spec.as_str());
-            let normalized = lpm_resolver::normalize_jsr_dependency(&local_name, spec)
-                .map_err(|error| invalid(error.to_string()))?;
+            let normalized =
+                lpm_resolver::normalize_jsr_dependency(&local_name, spec).map_err(|error| {
+                    invalid(format!(
+                        "peer `{local_name}` has invalid spec '{}': {}",
+                        lpm_resolver::spec_without_url_secrets(spec),
+                        error.reason(),
+                    ))
+                })?;
             let spec = normalized.as_deref().unwrap_or(spec);
             let alias = lpm_resolver::ranges::parse_npm_alias(spec);
             let (target_name, range_text) =
@@ -228,8 +234,13 @@ fn source_peer_matches(
 ) -> Result<bool, LpmError> {
     use lpm_lockfile::Source;
     use lpm_resolver::Specifier;
-    let requested =
-        Specifier::parse(spec).map_err(|error| LpmError::PeerDependency(error.to_string()))?;
+    let requested = Specifier::parse(spec).map_err(|error| {
+        LpmError::PeerDependency(format!(
+            "peer `{peer_name}` has invalid spec '{}': {}",
+            lpm_resolver::spec_without_url_secrets(spec),
+            error.reason(),
+        ))
+    })?;
     let provider = Source::parse(provider_source)
         .map_err(|error| LpmError::PeerDependency(error.to_string()))?;
     match (requested, provider) {
@@ -276,6 +287,27 @@ fn source_peer_matches(
 mod tests {
     use super::source_peer_matches;
     use std::path::Path;
+
+    #[test]
+    fn an_invalid_peer_spec_is_named_without_its_url_secrets() {
+        let error = source_peer_matches(
+            "github:lpm-test-user:lpm-test-secret@example.invalid/x",
+            "provider",
+            Path::new("."),
+            "git+https://github.com/example/provider.git",
+            Path::new("."),
+        )
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            message.contains("peer `provider` has invalid spec '…'"),
+            "{message}"
+        );
+        for secret in ["lpm-test-user", "lpm-test-secret"] {
+            assert!(!message.contains(secret), "{message}");
+        }
+    }
 
     #[test]
     fn git_peer_replay_preserves_repository_and_pinned_commit_identity() {

@@ -389,8 +389,9 @@ pub(super) fn reject_remote_tarball_url_deps_with_policy_extensions(
     }
 
     if let Some((name, url)) = remote_tarball_deps.into_iter().next() {
-        return Err(LpmError::Registry(format!(
-            "policy extensions do not support remote tarball URL dependency `{name}` ({url}) because package identity requires downloading the tarball before policy evaluation"
+        let origin = lpm_common::safe_url_origin(&url);
+        return Err(LpmError::InstallPolicy(format!(
+            "policy extensions do not support remote tarball URL dependency `{name}` ({origin}) because package identity requires downloading the tarball before policy evaluation"
         )));
     }
 
@@ -412,7 +413,8 @@ pub(super) async fn run_policy_extensions(
     if policy_packages.is_empty() {
         return Ok(stats);
     }
-    validate_policy_extension_candidate_identities(&policy_packages).map_err(LpmError::Registry)?;
+    validate_policy_extension_candidate_identities(&policy_packages)
+        .map_err(LpmError::InstallPolicy)?;
     stats.candidate_count = policy_packages.len() as u64;
     let request = serde_json::to_vec(&PolicyExtensionRequest {
         schema_version: POLICY_EXTENSION_SCHEMA_VERSION,
@@ -420,7 +422,7 @@ pub(super) async fn run_policy_extensions(
         packages: &policy_packages,
     })
     .map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "failed to encode policy extension request: {error}"
         ))
     })?;
@@ -463,7 +465,7 @@ pub(super) async fn run_policy_extensions(
                             lpm_common::sanitize_for_terminal(&config.name)
                         ));
                     }
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::InstallPolicy(format!(
                         "policy extension `{}` failed closed: {safe_error}",
                         config.name
                     )));
@@ -480,7 +482,7 @@ pub(super) async fn run_policy_extensions(
 
     stats.duration_ms = started.elapsed().as_millis();
     if blocking_decisions > 0 {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::InstallPolicy(format!(
             "{blocking_decisions} package decision(s) blocked by LPM policy extensions"
         )));
     }
@@ -511,7 +513,7 @@ pub(crate) async fn run_policy_extension_test(
         packages: &packages,
     })
     .map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "failed to encode policy extension test request: {error}"
         ))
     })?;
@@ -519,7 +521,7 @@ pub(crate) async fn run_policy_extension_test(
     let run = run_policy_extension(config, project_dir, &request, &known_packages)
         .await
         .map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::InstallPolicy(format!(
                 "policy extension `{}` test failed: {error}",
                 config.name
             ))
@@ -1025,13 +1027,31 @@ where
     Ok(LimitedOutput { bytes, truncated })
 }
 
+/// The extension's stderr as its failure reports it: one line, without URL
+/// secrets, cut to the preview length.
+///
+/// The order matters. A last line without a newline is left out, whether
+/// the capture limit cut it or the extension exited mid-line, since it can
+/// end inside a URL before the `@` or `?` that marks its secrets. The rest
+/// is prepared for redaction as any untrusted text is, so no control or
+/// escape sequence splits a URL or a secret, redacted, flattened to one
+/// sanitized row, and cut only once nothing secret is left in it.
 fn stderr_preview(stderr: &LimitedOutput) -> String {
-    if stderr.bytes.is_empty() {
+    let complete = stderr
+        .bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    let left_out = stderr.truncated || complete < stderr.bytes.len();
+    let captured = &stderr.bytes[..complete];
+    if captured.is_empty() && !left_out {
         return String::new();
     }
-    let lossy = String::from_utf8_lossy(&stderr.bytes);
-    let mut preview = bounded_sanitized(&lossy, 512);
-    if stderr.truncated {
+    let text = String::from_utf8_lossy(captured);
+    let prepared = lpm_common::untrusted_text_for_redaction(&text);
+    let redacted = lpm_http::redact_urls_in_text(&prepared);
+    let mut preview = lpm_common::sanitize_server_text(&redacted, 512);
+    if left_out {
         preview.push_str("...");
     }
     format!(": {preview}")
@@ -1181,14 +1201,14 @@ fn print_policy_decisions(decisions: &[&PolicyExtensionDecision]) {
 }
 
 fn bounded_sanitized(value: &str, max_chars: usize) -> String {
-    let sanitized = lpm_common::sanitize_for_terminal(value);
-    if sanitized.chars().count() <= max_chars {
-        return sanitized;
+    bounded(lpm_common::sanitize_for_terminal(value), max_chars)
+}
+
+fn bounded(value: String, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value;
     }
-    let mut out: String = sanitized
-        .chars()
-        .take(max_chars.saturating_sub(3))
-        .collect();
+    let mut out: String = value.chars().take(max_chars.saturating_sub(3)).collect();
     out.push_str("...");
     out
 }
@@ -1368,6 +1388,95 @@ command = ["./policy-extension"]
             err.to_string()
                 .contains("do not support remote tarball URL dependency `tarball-pkg`")
         );
+    }
+
+    #[tokio::test]
+    async fn stderr_preview_leaves_out_a_url_the_capture_limit_cut_before_its_userinfo_ends() {
+        let mut stderr = b"feed unavailable\n".to_vec();
+        let cut_at = b"https://lpm-test-user:lpm-test";
+        let padding = MAX_POLICY_EXTENSION_STDERR_BYTES - stderr.len() - cut_at.len();
+        stderr.extend_from_slice("\u{1b}[0m".repeat(padding / 4).as_bytes());
+        stderr.resize(MAX_POLICY_EXTENSION_STDERR_BYTES - cut_at.len(), b' ');
+        stderr.extend_from_slice(cut_at);
+        stderr.extend_from_slice(b"-secret@example.invalid/feed?token=lpm-test-token\n");
+
+        let captured = read_limited(stderr.as_slice(), MAX_POLICY_EXTENSION_STDERR_BYTES)
+            .await
+            .unwrap();
+        assert!(captured.truncated);
+        assert!(captured.bytes.ends_with(cut_at));
+
+        assert_eq!(stderr_preview(&captured), ": feed unavailable...");
+    }
+
+    #[test]
+    fn stderr_preview_leaves_out_a_last_line_the_extension_did_not_finish() {
+        let preview = stderr_preview(&LimitedOutput {
+            bytes: b"feed unavailable\nfeed https://lpm-test-user:lpm-test-secret".to_vec(),
+            truncated: false,
+        });
+
+        assert_eq!(preview, ": feed unavailable...");
+    }
+
+    #[test]
+    fn stderr_preview_reads_a_control_before_a_query_as_part_of_the_url() {
+        for control in ["\u{7}", "\u{8}"] {
+            let preview = stderr_preview(&LimitedOutput {
+                bytes: format!(
+                    "feed https://example.invalid/feed{control}?token=lpm-test-token unavailable\n"
+                )
+                .into_bytes(),
+                truncated: false,
+            });
+
+            assert_eq!(preview, ": feed https://example.invalid/feed unavailable");
+        }
+    }
+
+    #[test]
+    fn stderr_preview_keeps_the_line_after_a_url_that_ends_a_line() {
+        let preview = stderr_preview(&LimitedOutput {
+            bytes: b"feed https://lpm-test-user:lpm-test-secret@example.invalid/feed\r\nretrying\tlater\n"
+                .to_vec(),
+            truncated: false,
+        });
+
+        assert_eq!(
+            preview,
+            ": feed https://example.invalid/feed retrying later"
+        );
+    }
+
+    #[test]
+    fn stderr_preview_redacts_a_secret_an_escape_sequence_split() {
+        let preview = stderr_preview(&LimitedOutput {
+            bytes: b"feed https://example.invalid/feed?sig=lpm-\x1b[0mtest-token unavailable\n"
+                .to_vec(),
+            truncated: false,
+        });
+
+        assert_eq!(preview, ": feed https://example.invalid/feed unavailable");
+    }
+
+    #[test]
+    fn reject_remote_tarball_url_deps_with_policy_extensions_leaves_out_url_credentials() {
+        let configs = [policy_config_fixture()];
+        let deps = HashMap::from([(
+            "tarball-pkg".to_string(),
+            "https://lpm-test-user:lpm-test-secret@example.invalid/x.tgz?token=lpm-test-token"
+                .to_string(),
+        )]);
+
+        let err =
+            reject_remote_tarball_url_deps_with_policy_extensions(&configs, &deps).unwrap_err();
+
+        let message = err.to_string();
+        assert_eq!(err.error_code(), "install_policy", "{message}");
+        assert!(message.contains("https://example.invalid"), "{message}");
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(!message.contains(secret), "{message}");
+        }
     }
 
     #[test]

@@ -7,7 +7,20 @@ use lpm_common::{LpmError, TyposquatErrorContext, TyposquatErrorFinding};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 
 const ENV_TYPOSQUAT_GUARD: &str = "LPM_TYPOSQUAT_GUARD";
-const SINGLE_FINDING_DEFAULT_CHOICE: &str = "cancel";
+const SINGLE_FINDING_DEFAULT_CHOICE: TyposquatChoice = TyposquatChoice::Cancel;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TyposquatChoice {
+    InstallSuggestion,
+    Allow,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AllowAllChoice {
+    Allow,
+    Cancel,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TyposquatSource<'a> {
@@ -308,64 +321,65 @@ fn prompt_explicit_findings(
         let package_idx = package_names
             .iter()
             .position(|name| name == &finding.package)
-            .ok_or_else(|| LpmError::Registry("internal typosquat prompt mismatch".to_string()))?;
+            .ok_or_else(|| LpmError::Internal("internal typosquat prompt mismatch".to_string()))?;
         let rewritten =
             rewrite_spec_name(&specs[package_idx], &finding.package, &finding.similar_to);
         let allow_label =
             crate::prompt::untrusted(format!("Allow {} in project policy", finding.package));
-        let choice: &str = cliclack::select(crate::prompt::untrusted(format!(
+        let choice = cliclack::select(crate::prompt::untrusted(format!(
             "{} looks like {}",
             finding.package, finding.similar_to
         )))
         .item(
-            "install_suggestion",
+            TyposquatChoice::InstallSuggestion,
             crate::prompt::untrusted(format!("Install {rewritten} instead")),
             "",
         )
-        .item("allow", allow_label, "Writes policy.typosquat to lpm.toml")
-        .item("cancel", "Cancel", "")
+        .item(
+            TyposquatChoice::Allow,
+            allow_label,
+            "Writes policy.typosquat to lpm.toml",
+        )
+        .item(TyposquatChoice::Cancel, "Cancel", "")
         .initial_value(SINGLE_FINDING_DEFAULT_CHOICE)
         .interact()
         .map_err(crate::prompt::prompt_err)?;
 
         return match choice {
-            "install_suggestion" => {
+            TyposquatChoice::InstallSuggestion => {
                 let mut updated = specs.to_vec();
                 updated[package_idx] = rewritten;
                 Ok(GuardedPackageSpecs { specs: updated })
             }
-            "allow" => {
+            TyposquatChoice::Allow => {
                 let reason = prompt_allow_reason(&finding.package, &finding.similar_to)?;
                 append_allow_entry(project_dir, &finding.package, &finding.similar_to, &reason)?;
                 Ok(GuardedPackageSpecs {
                     specs: specs.to_vec(),
                 })
             }
-            "cancel" => Err(error_context(
+            TyposquatChoice::Cancel => Err(error_context(
                 project_dir,
                 findings.to_vec(),
                 suggested_command(specs, package_names, findings),
                 true,
             )),
-            _ => Err(LpmError::Registry(
-                "unknown typosquat prompt choice".to_string(),
-            )),
         };
     }
 
-    let choice: &str = cliclack::select(format!("{} suspicious package names", findings.len()))
+    let choice = cliclack::select(format!("{} suspicious package names", findings.len()))
         .item(
-            "allow",
+            AllowAllChoice::Allow,
             "Allow all in project policy",
             "Writes policy.typosquat to lpm.toml",
         )
-        .item("cancel", "Cancel", "")
-        .initial_value("cancel")
+        .item(AllowAllChoice::Cancel, "Cancel", "")
+        .initial_value(AllowAllChoice::Cancel)
         .interact()
         .map_err(crate::prompt::prompt_err)?;
 
     match choice {
-        "allow" => {
+        AllowAllChoice::Allow => {
             for finding in findings {
                 let reason = prompt_allow_reason(&finding.package, &finding.similar_to)?;
                 append_allow_entry(project_dir, &finding.package, &finding.similar_to, &reason)?;
@@ -374,10 +388,7 @@ fn prompt_explicit_findings(
                 specs: specs.to_vec(),
             })
         }
-        "cancel" => Err(error_context(project_dir, findings.to_vec(), None, true)),
-        _ => Err(LpmError::Registry(
-            "unknown typosquat prompt choice".to_string(),
-        )),
+        AllowAllChoice::Cancel => Err(error_context(project_dir, findings.to_vec(), None, true)),
     }
 }
 
@@ -385,36 +396,33 @@ fn prompt_allow_manifest_findings(
     project_dir: &Path,
     findings: &[GuardFinding],
 ) -> Result<(), LpmError> {
-    let choice: &str = cliclack::select(format!(
+    let choice = cliclack::select(format!(
         "{} suspicious direct dependencies in package.json",
         findings.len()
     ))
     .item(
-        "allow",
+        AllowAllChoice::Allow,
         "Allow in project policy",
         "Writes policy.typosquat to lpm.toml",
     )
     .item(
-        "cancel",
+        AllowAllChoice::Cancel,
         "Cancel",
         "Edit package.json or retry with the intended package",
     )
-    .initial_value("cancel")
+    .initial_value(AllowAllChoice::Cancel)
     .interact()
     .map_err(crate::prompt::prompt_err)?;
 
     match choice {
-        "allow" => {
+        AllowAllChoice::Allow => {
             for finding in findings {
                 let reason = prompt_allow_reason(&finding.package, &finding.similar_to)?;
                 append_allow_entry(project_dir, &finding.package, &finding.similar_to, &reason)?;
             }
             Ok(())
         }
-        "cancel" => Err(error_context(project_dir, findings.to_vec(), None, true)),
-        _ => Err(LpmError::Registry(
-            "unknown typosquat prompt choice".to_string(),
-        )),
+        AllowAllChoice::Cancel => Err(error_context(project_dir, findings.to_vec(), None, true)),
     }
 }
 
@@ -427,7 +435,7 @@ fn prompt_allow_reason(package: &str, similar_to: &str) -> Result<String, LpmErr
     .map_err(crate::prompt::prompt_err)?;
     let trimmed = reason.trim();
     if trimmed.is_empty() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::ConfirmationDeclined(
             "typosquat allow-list entries require a reason".to_string(),
         ));
     }
@@ -952,7 +960,7 @@ mod tests {
 
     #[test]
     fn explicit_typosquat_prompt_defaults_to_cancel() {
-        assert_eq!(SINGLE_FINDING_DEFAULT_CHOICE, "cancel");
+        assert_eq!(SINGLE_FINDING_DEFAULT_CHOICE, TyposquatChoice::Cancel);
     }
 
     #[test]

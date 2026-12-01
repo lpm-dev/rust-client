@@ -2854,6 +2854,127 @@ async fn add_json_with_declared_dependency_emits_one_document() {
 }
 
 #[tokio::test]
+async fn json_add_whose_pool_report_fails_keeps_files_package_json_and_source_record_together() {
+    let mock = MockRegistry::start().await;
+    let package = "pool-report-source";
+    let dependency = "@lpm.dev/alice.pool-source-dep";
+    let source_tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": {"enabled": {"type": "boolean", "required": true, "default": true}},
+            "dependencies": {"enabled": {"true": [format!("{dependency}@1.0.0")] }},
+            "files": [{"src": "Source.ts"}]
+        }),
+        &[("Source.ts", b"export const source = true;\n")],
+    );
+    mock.with_package(package, "1.0.0", &source_tarball).await;
+    let dep_tarball =
+        make_tarball_from_pkg_json(json!({"name": dependency, "version": "1.0.0"}), &[]);
+    let dep_metadata = mock.package_metadata(dependency, "1.0.0", &dep_tarball);
+    mock.with_package(dependency, "1.0.0", &dep_tarball).await;
+    mock.with_batch_metadata(vec![dep_metadata]).await;
+    let report_status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(503));
+    mock.with_pool_install_report_status(std::sync::Arc::clone(&report_status))
+        .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0","dependencies":{}}"#);
+    let add = || {
+        lpm_with_registry(&project, &mock.url())
+            .env("LPM_TOKEN", "pool-source-fixture")
+            .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+            .args(["add", package, "--yes", "--json", "--no-skills"])
+            .output()
+            .expect("run lpm add")
+    };
+
+    let output = add();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("one JSON document: {error}\n{stdout}"));
+    assert_eq!(
+        envelope["error_code"], "pool_attribution_unconfirmed",
+        "{envelope}"
+    );
+    assert!(project.file_exists("components/Source.ts"));
+    let manifest: serde_json::Value =
+        serde_json::from_str(&project.read_file("package.json")).unwrap();
+    assert_eq!(manifest["dependencies"][dependency], "1.0.0", "{manifest}");
+    let record = project.read_file("lpm-sources.json");
+    assert!(
+        record.contains(package) && record.contains(dependency) && record.contains("Source.ts"),
+        "{record}"
+    );
+    assert!(project.file_exists(".lpm/install-hash"));
+    assert!(project.file_exists("lpm.lock"));
+    let reports_before = mock.pool_install_report_count().await;
+
+    report_status.store(200, std::sync::atomic::Ordering::SeqCst);
+    let output = add();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(mock.pool_install_report_count().await, reports_before + 1);
+}
+
+#[tokio::test]
+async fn json_add_reports_a_source_package_catalog_dependency_as_a_source_package_error() {
+    let mock = MockRegistry::start().await;
+    let package = "catalog-dependency-source";
+    let lpm_config = serde_json::to_vec_pretty(&json!({
+        "ecosystem": "js",
+        "files": [{"src": "Source.ts"}]
+    }))
+    .unwrap();
+    let tarball = make_tarball_from_pkg_json(
+        json!({
+            "name": package,
+            "version": "1.0.0",
+            "dependencies": {"helper": "catalog:ui"}
+        }),
+        &[
+            ("lpm.config.json", lpm_config.as_slice()),
+            ("Source.ts", b"export const source = true;\n"),
+        ],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let manifest = r#"{"name":"host","version":"1.0.0","dependencies":{}}"#;
+    let project = TempProject::empty(manifest);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "add", package, "--yes", "--no-skills"])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "source_package", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("catalog references are not accepted"),
+        "{envelope}"
+    );
+    assert_eq!(project.read_file("package.json"), manifest);
+}
+
+#[tokio::test]
 async fn add_noninteractive_required_config_without_default_fails() {
     let mock = MockRegistry::start().await;
     let package = "missing-required-config-source";

@@ -279,7 +279,7 @@ pub fn write_snapshot(project_dir: &Path, snap: &TrustSnapshot) -> Result<(), Lp
     lpm_common::ensure_project_state_dir(project_dir)?;
 
     let body = serde_json::to_string_pretty(snap)
-        .map_err(|e| LpmError::Registry(format!("failed to serialize trust-snapshot: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("failed to serialize trust-snapshot: {e}")))?;
 
     lpm_common::write_file_atomic_with_options(
         &path,
@@ -620,7 +620,7 @@ mod tests {
                 !snapshot_path(&member_dir).exists(),
                 "spawned worker must defer trust-snapshot.json until outer install succeeds"
             );
-            Err(LpmError::Registry("sibling member failed".into()))
+            Err(LpmError::Workspace("sibling member failed".into()))
         })
         .await;
 

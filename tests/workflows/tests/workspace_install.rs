@@ -2336,6 +2336,214 @@ async fn cold_recursive_install_runs_one_union_resolution_for_compatible_importe
     );
 }
 
+#[tokio::test]
+async fn json_union_workspace_install_reports_the_member_dependency_the_registry_lacks() {
+    let mock = MockRegistry::start().await;
+    mount_registry_packages(&mock, &[("web-dep", "1.0.0")]).await;
+    let project =
+        TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"core","version":"1.0.0","dependencies":{"missing-core-dep":"1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","dependencies":{"web-dep":"1.0.0"}}"#,
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install", "--recursive"])
+        .args(INSTALL_FLAGS)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .expect("run a cold union workspace install with a missing dependency");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("one JSON envelope: {error}\n{stdout}\n{stderr}"));
+    assert_eq!(json["error_code"], "resolution_failed", "{json}");
+    assert_eq!(json["error"]["package"], "missing-core-dep", "{json}");
+    assert_eq!(json["error"]["dependency"], "missing-core-dep", "{json}");
+    assert!(
+        json["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("was not found"),
+        "{json}"
+    );
+    assert!(!project.path().join("lpm.lock").exists());
+}
+
+#[test]
+fn json_member_install_names_a_sibling_members_invalid_jsr_spec_without_its_url_secrets() {
+    for (section, spec, shown) in [
+        (
+            "dependencies",
+            "jsr:https://lpm-test-user:lpm-test-secret@example.invalid/x?token=lpm-test-token",
+            "`jsr:https://example.invalid/x`",
+        ),
+        (
+            "peerDependencies",
+            "jsr:https://example.invalid/y?token=lpm-test-token",
+            "`jsr:https://example.invalid/y`",
+        ),
+    ] {
+        let project =
+            TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+        project.write_file(
+            "packages/core/package.json",
+            &serde_json::json!({
+                "name": "core",
+                "version": "1.0.0",
+                section: {"x": spec}
+            })
+            .to_string(),
+        );
+        project.write_file(
+            "packages/web/package.json",
+            r#"{"name":"web","version":"1.0.0","dependencies":{"web-dep":"1.0.0"}}"#,
+        );
+
+        let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+            .current_dir(project.path().join("packages/web"))
+            .args(["--json", "install"])
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("install a member whose sibling has an invalid spec");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{section}: {stdout}\n{stderr}"
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("one JSON envelope: {error}\n{stdout}"));
+        assert_eq!(json["error_code"], "workspace", "{section}: {json}");
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("has invalid spec {shown}")),
+            "{section}: {json}"
+        );
+        for secret in ["lpm-test-secret@", "lpm-test-token"] {
+            assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+            assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn json_workspace_install_whose_pool_reports_fail_installs_every_member_and_commits_lpm_lock()
+{
+    let core_dep = "@lpm.dev/alice.core-pool";
+    let web_dep = "@lpm.dev/alice.web-pool";
+    let mock = MockRegistry::start().await;
+    mount_registry_packages(&mock, &[(core_dep, "1.0.0"), (web_dep, "1.0.0")]).await;
+    mock.with_pool_install_report_status(std::sync::Arc::new(std::sync::atomic::AtomicU16::new(
+        503,
+    )))
+    .await;
+    let project =
+        TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/core/package.json",
+        &format!(r#"{{"name":"core","version":"1.0.0","dependencies":{{"{core_dep}":"1.0.0"}}}}"#),
+    );
+    project.write_file(
+        "packages/web/package.json",
+        &format!(r#"{{"name":"web","version":"1.0.0","dependencies":{{"{web_dep}":"1.0.0"}}}}"#),
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TOKEN", "pool-workspace-fixture")
+        .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
+        .args(["--json", "install", "--recursive"])
+        .args(INSTALL_FLAGS)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .expect("run a workspace install whose Pool reports fail");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("one JSON envelope: {error}\n{stdout}\n{stderr}"));
+    assert_eq!(json["error_code"], "pool_attribution_unconfirmed", "{json}");
+    for (member, dependency) in [("core", core_dep), ("web", web_dep)] {
+        assert!(
+            project
+                .path()
+                .join("packages")
+                .join(member)
+                .join("node_modules")
+                .join(dependency)
+                .join("package.json")
+                .is_file(),
+            "{member} is installed: {stderr}"
+        );
+    }
+    let lockfile = lpm_lockfile::Lockfile::read_fast(&project.path().join("lpm.lock")).unwrap();
+    for (member, dependency) in [("packages/core", core_dep), ("packages/web", web_dep)] {
+        assert!(
+            lockfile
+                .project_importer(member)
+                .unwrap()
+                .find_package(dependency)
+                .is_some(),
+            "{member} is committed to lpm.lock"
+        );
+    }
+}
+
+#[tokio::test]
+async fn json_union_workspace_install_reports_a_member_that_fails_before_submitting_and_completes()
+{
+    let mock = MockRegistry::start().await;
+    mount_registry_packages(&mock, &[("web-dep", "1.0.0")]).await;
+    let project =
+        TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"core","version":"1.0.0","dependencies":{"core-dep":"^^1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","dependencies":{"web-dep":"1.0.0"}}"#,
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm=debug")
+        .args(["--json", "install", "--recursive"])
+        .args(INSTALL_FLAGS)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .expect("run a union workspace install whose member manifest is invalid");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("workspace_union_enabled=true"),
+        "both importers join the union: {stderr}"
+    );
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("one JSON envelope: {error}\n{stdout}\n{stderr}"));
+    assert_eq!(json["error_code"], "package_json", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("dep 'core-dep' in package.json has an invalid version range"),
+        "{json}"
+    );
+    assert!(!project.path().join("lpm.lock").exists());
+}
+
 #[derive(Clone, Copy)]
 enum WorkspaceUnionFixtureMode {
     DefaultUnion,

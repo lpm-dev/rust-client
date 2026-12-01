@@ -19,6 +19,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use error::ProviderError;
 pub(crate) use manifest_core::ManifestProjection;
 pub use manifest_core::{
     CachedDistInfo, CachedPackageInfo, ManifestDependency, ManifestDependencyIter,
@@ -45,17 +46,15 @@ pub(crate) use policy::{
     version_allowed_by_policy,
 };
 pub(crate) use pubgrub_impl::unusable_versions_of;
-pub(crate) use types::SkippedDependency;
-#[cfg(test)]
-pub(crate) use types::SkippedDependencyReason;
 pub(crate) use types::{LpmDependencyProvider, PubGrubSolution, UnusableVersions};
 pub use types::{NotifyMap, SharedCache, StreamingBfsMetrics, WalkerDone};
+pub(crate) use types::{SkippedDependency, SkippedDependencyReason};
 
 mod prelude {
     #[allow(unused_imports)]
     pub(super) use super::cache::activate_workspace_fallback;
     #[allow(unused_imports)]
-    pub(super) use super::error::{ProviderError, classify_registry_error};
+    pub(super) use super::error::{ProviderError, classify_registry_error, fetch_error};
     #[allow(unused_imports)]
     pub(super) use super::manifest_core::{CachedDistInfo, CachedPackageInfo, PlatformMeta};
     #[allow(unused_imports)]

@@ -4,6 +4,7 @@ use super::{
     PackageIdentity, ResolveRequest, metadata_for_package,
 };
 use futures::stream::FuturesUnordered;
+use lpm_common::ResolutionFailureKind;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::pin::Pin;
@@ -234,7 +235,7 @@ pub(super) fn reusable_existing_version(
         return Ok(None);
     }
     let range = lpm_resolver::NpmRange::parse(&request.range).map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::InvalidVersionRange(format!(
             "experimental resolver: invalid range {}@{}: {e}",
             request.target_name, request.range
         ))
@@ -275,7 +276,7 @@ fn select_version_from_info(
     resolver_policy: &lpm_resolver::ResolverPolicy,
 ) -> Result<Option<SelectedVersion>, LpmError> {
     let range = lpm_resolver::NpmRange::parse(&request.range).map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::InvalidVersionRange(format!(
             "experimental resolver: invalid range {}@{}: {e}",
             request.target_name, request.range
         ))
@@ -305,10 +306,14 @@ fn select_version_from_info(
             if request.optional {
                 Ok(None)
             } else {
-                Err(LpmError::Registry(format!(
-                    "experimental resolver: no version of {} satisfies {}",
-                    request.target_name, request.range
-                )))
+                Err(request_resolution_error(
+                    request,
+                    ResolutionFailureKind::NoMatchingVersion,
+                    format!(
+                        "experimental resolver: no version of {} satisfies {}",
+                        request.target_name, request.range
+                    ),
+                ))
             }
         }
         lpm_resolver::ExperimentalVersionSelection::BlockedByReleaseAge {
@@ -319,23 +324,52 @@ fn select_version_from_info(
             if request.optional {
                 Ok(None)
             } else {
-                Err(LpmError::Registry(format!(
-                    "experimental resolver: {}@{} published too recently for minimumReleaseAge; {}s remaining (minimumReleaseAge={}s)",
-                    request.target_name, version, remaining_secs, minimum_secs
-                )))
+                Err(request_resolution_error(
+                    request,
+                    ResolutionFailureKind::PolicyBlocked,
+                    format!(
+                        "experimental resolver: {}@{} published too recently for minimumReleaseAge; {}s remaining (minimumReleaseAge={}s)",
+                        request.target_name, version, remaining_secs, minimum_secs
+                    ),
+                ))
             }
         }
         lpm_resolver::ExperimentalVersionSelection::BlockedByTrustPolicy { version, reason } => {
             if request.optional {
                 Ok(None)
             } else {
-                Err(LpmError::Registry(format!(
-                    "experimental resolver: {}@{} blocked by trust-policy no-downgrade: {}",
-                    request.target_name, version, reason
-                )))
+                Err(request_resolution_error(
+                    request,
+                    ResolutionFailureKind::PolicyBlocked,
+                    format!(
+                        "experimental resolver: {}@{} blocked by trust-policy no-downgrade: {}",
+                        request.target_name, version, reason
+                    ),
+                ))
             }
         }
     }
+}
+
+fn request_resolution_error(
+    request: &ResolveRequest,
+    kind: ResolutionFailureKind,
+    reason: String,
+) -> LpmError {
+    LpmError::Resolution(Box::new(lpm_common::ResolutionErrorContext {
+        package: request.target_name.clone(),
+        requested: request.range.clone(),
+        dependency: request.local_name.clone(),
+        required_by: request
+            .parent
+            .as_ref()
+            .map(|(name, version)| format!("{name}@{version}")),
+        kind,
+        reason,
+        available_versions: None,
+        newest_version: None,
+        derivation: None,
+    }))
 }
 
 pub(super) fn merge_node_into_packages(
@@ -445,7 +479,7 @@ pub(super) fn attach_dependency_edge(
     node: &ResolvedNode,
 ) -> Result<(), LpmError> {
     let parent = packages.get_mut(parent).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "experimental resolver: parent package {}@{} was not recorded",
             parent.0, parent.1
         ))
@@ -549,7 +583,7 @@ pub(super) fn attach_reused_dependency_edge(
     let identity = (request.target_name.clone(), version.to_string());
     let became_required = {
         let draft = packages.get_mut(&identity).ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "experimental resolver could not reuse missing package {}@{}",
                 identity.0, identity.1
             ))
@@ -579,7 +613,7 @@ pub(super) fn inline_reuse_can_preserve_optional_state(
 ) -> Result<bool, LpmError> {
     let identity = (request.target_name.clone(), version.to_string());
     let draft = packages.get(&identity).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "experimental resolver could not inspect reusable package {}@{}",
             identity.0, identity.1
         ))
@@ -594,7 +628,7 @@ fn attach_dependency_edge_from_request(
     version: &str,
 ) -> Result<(), LpmError> {
     let parent = packages.get_mut(parent).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "experimental resolver: parent package {}@{} was not recorded",
             parent.0, parent.1
         ))
@@ -629,10 +663,10 @@ pub(super) fn ensure_package_can_materialize(package: &InstallPackage) -> Result
     if package_platform_compatible(package) {
         return Ok(());
     }
-    Err(LpmError::Registry(format!(
-        "{}@{} is incompatible with this platform",
-        package.name, package.version
-    )))
+    Err(super::super::lockfile::platform_incompatible_error(
+        &package.name,
+        &package.version,
+    ))
 }
 
 pub(super) fn normalize_draft_optional_reachability(

@@ -563,7 +563,7 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "bypass_unavailable_reason": blocked.bypass_unavailable_reason,
             }
         }),
-        lpm_common::LpmError::PoolAttributionUnconfirmed { reason } => serde_json::json!({
+        lpm_common::LpmError::PoolAttributionUnconfirmed { reason, retry } => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
             "installed": true,
@@ -574,7 +574,7 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "message": error.to_string(),
                 "reason": reason,
                 "retry_safe": true,
-                "suggested_action": "Run the same lpm install command again.",
+                "suggested_action": retry.suggested_action(),
             }
         }),
         lpm_common::LpmError::SudoNotSupported => serde_json::json!({
@@ -884,16 +884,12 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::PublicationUnavailable(reason) => {
             diagnostic_lines("Publication unavailable", Some(reason), error)
         }
-        lpm_common::LpmError::PoolAttributionUnconfirmed { reason } => {
+        lpm_common::LpmError::PoolAttributionUnconfirmed { reason, retry } => {
             let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
                 "Installed, but Pool attribution is unconfirmed",
             ))];
             push_untrusted_detail(&mut lines, "reason", reason);
-            push_detail(
-                &mut lines,
-                "retry",
-                install_ui::yellow("run the same lpm install command again"),
-            );
+            push_detail(&mut lines, "retry", install_ui::yellow(retry.instruction()));
             lines
         }
         lpm_common::LpmError::Resolution(context) => resolution_error_lines(context, error),
@@ -2930,6 +2926,7 @@ mod tests {
     fn pool_attribution_failure_json_is_truthful_about_installed_state() {
         let error = lpm_common::LpmError::PoolAttributionUnconfirmed {
             reason: "HTTP 503: temporary outage".into(),
+            retry: lpm_common::PoolAttributionRetry::ProjectInstall,
         };
 
         let envelope = json_error_value(&error);
@@ -2957,29 +2954,49 @@ mod tests {
             "message": "packages were installed, but Pool attribution could not be confirmed: HTTP 503: temporary outage",
             "reason": "HTTP 503: temporary outage",
             "retry_safe": true,
-            "suggested_action": "Run the same lpm install command again."
+            "suggested_action": "Run `lpm install` again."
           }
         }
         "###);
+        let uncommitted = lpm_common::LpmError::PoolAttributionUnconfirmed {
+            reason: "HTTP 503: temporary outage".into(),
+            retry: lpm_common::PoolAttributionRetry::SameCommand,
+        };
+        assert_eq!(
+            json_error_value(&uncommitted)["error"]["suggested_action"],
+            serde_json::json!("Run the same command again.")
+        );
     }
 
     #[test]
     fn pool_attribution_failure_human_output_reports_partial_success() {
-        let error = lpm_common::LpmError::PoolAttributionUnconfirmed {
-            reason: "HTTP 503: temporary outage".into(),
-        };
+        for (retry, shown) in [
+            (
+                lpm_common::PoolAttributionRetry::ProjectInstall,
+                "  retry run `lpm install` again",
+            ),
+            (
+                lpm_common::PoolAttributionRetry::SameCommand,
+                "  retry run the same command again",
+            ),
+        ] {
+            let error = lpm_common::LpmError::PoolAttributionUnconfirmed {
+                reason: "HTTP 503: temporary outage".into(),
+                retry,
+            };
 
-        let lines = slim_error_lines(&error);
-        let plain: Vec<_> = lines.iter().map(plain_slim_line).collect();
+            let lines = slim_error_lines(&error);
+            let plain: Vec<_> = lines.iter().map(plain_slim_line).collect();
 
-        assert_eq!(
-            plain,
-            vec![
-                "Installed, but Pool attribution is unconfirmed",
-                "  reason HTTP 503: temporary outage",
-                "  retry run the same lpm install command again",
-            ]
-        );
+            assert_eq!(
+                plain,
+                vec![
+                    "Installed, but Pool attribution is unconfirmed",
+                    "  reason HTTP 503: temporary outage",
+                    shown,
+                ]
+            );
+        }
     }
 
     fn lpm_refusal_with_note() -> lpm_common::LpmError {

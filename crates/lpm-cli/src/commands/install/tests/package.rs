@@ -547,7 +547,7 @@ fn store_path_source_aware_registry_unaffected_by_override() {
 #[test]
 fn store_path_or_err_returns_typed_error_for_tarball_without_sri() {
     // The typed-error variant: a Source::Tarball pkg with neither
-    // an override nor a recorded integrity yields an LpmError::Registry
+    // an override nor a recorded integrity yields an LpmError::Internal
     // naming the package, not a panic. Replaces the four `.expect()`
     // call sites in the install pipeline with `?` propagation.
     let dir = tempfile::tempdir().unwrap();
@@ -560,6 +560,7 @@ fn store_path_or_err_returns_typed_error_for_tarball_without_sri() {
     let err = pkg
         .store_path_or_err(&store, dir.path(), None)
         .expect_err("missing-SRI tarball source must produce a typed error");
+    assert_eq!(err.error_code(), "internal", "{err}");
     let msg = err.to_string();
     assert!(
         msg.contains("foo") && msg.contains("1.0.0"),
@@ -569,6 +570,28 @@ fn store_path_or_err_returns_typed_error_for_tarball_without_sri() {
         msg.contains("install-source"),
         "error should cite the invariant context, got: {msg}"
     );
+}
+
+#[test]
+fn store_path_or_err_reports_a_vanished_directory_source_as_a_dependency_source_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = PackageStore::at(dir.path());
+    for source in ["directory+../vanished", "link+../vanished"] {
+        let mut pkg = install_package_for_tarball("ignored", None);
+        pkg.source = source.to_string();
+        pkg.name = "local-lib".to_string();
+        pkg.version = "1.0.0".to_string();
+        pkg.tarball_url = None;
+
+        let err = pkg
+            .store_path_or_err(&store, dir.path(), None)
+            .expect_err("a missing source directory can't be linked");
+
+        assert_eq!(err.error_code(), "dependency_source", "{source}: {err}");
+        let msg = err.to_string();
+        assert!(msg.contains("../vanished"), "{source}: {msg}");
+        assert!(!msg.contains("invariant"), "{source}: {msg}");
+    }
 }
 
 #[test]

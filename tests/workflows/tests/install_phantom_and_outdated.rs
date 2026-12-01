@@ -592,6 +592,7 @@ fn strict_deps_rejects_undeclared_imports_in_empty_and_offline_installs() {
             let diagnostic = if json {
                 let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
                 assert_eq!(envelope["success"], false);
+                assert_eq!(envelope["error_code"], "install_policy", "{envelope}");
                 envelope["error"].as_str().unwrap().to_owned()
             } else {
                 String::from_utf8_lossy(&output.stderr).into_owned()

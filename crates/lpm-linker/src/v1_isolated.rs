@@ -829,7 +829,7 @@ pub fn link_workspace_member(
     // Mirrors the existing `is_valid_self_ref_name` check used by the
     // self-reference symlink creation in `link_packages`.
     if !is_valid_self_ref_name(package_name) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Workspace(format!(
             "refusing to link workspace member with unsafe name: {package_name:?}"
         )));
     }

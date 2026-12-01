@@ -241,12 +241,20 @@ async fn exhausted_reporting_returns_truthful_json_and_human_partial_success_wit
         "the partial-success envelope must only be emitted after linking completed"
     );
 
+    assert_eq!(
+        envelope["error"]["suggested_action"],
+        serde_json::json!("Run `lpm install` again.")
+    );
+
+    // The install kept lpm.lock, which makes an install in CI frozen, so the
+    // retry the error names must not repeat the package spec.
+    let ci_env = [TOKEN_ENV[0], ("CI", "true")];
     let (human_status, human_stdout, human_stderr) = common::run_lpm_with_env(
         project.path(),
         lpm_home.path(),
         Some(&server.uri()),
-        TOKEN_ENV,
-        &["install", "@lpm.dev/alice.alpha@1.0.0"],
+        &ci_env,
+        &["install"],
     );
     assert_eq!(
         human_status.code(),
@@ -254,8 +262,11 @@ async fn exhausted_reporting_returns_truthful_json_and_human_partial_success_wit
         "human partial success must exit 1. stdout={human_stdout} stderr={human_stderr}"
     );
     let human = common::strip_ansi(&format!("{human_stdout}\n{human_stderr}"));
-    assert!(human.contains("Installed, but Pool attribution is unconfirmed"));
-    assert!(human.contains("run the same lpm install command again"));
+    assert!(
+        human.contains("Installed, but Pool attribution is unconfirmed"),
+        "{human}"
+    );
+    assert!(human.contains("run `lpm install` again"), "{human}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

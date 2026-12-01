@@ -561,7 +561,7 @@ async fn pre_resolve_strict_integrity_rejects_undeclared_sri() {
     )
     .await;
     match result {
-        Err(LpmError::Registry(msg)) => {
+        Err(LpmError::InstallPolicy(msg)) => {
             assert!(
                 msg.contains("strict-integrity"),
                 "error must mention --strict-integrity: {msg}"
@@ -575,7 +575,7 @@ async fn pre_resolve_strict_integrity_rejects_undeclared_sri() {
                 "error must point at the fix (declare an SRI): {msg}"
             );
         }
-        other => panic!("expected Registry error, got {other:?}"),
+        other => panic!("expected an install policy error, got {other:?}"),
     }
     // Dep was REMOVED from `deps` before strict-integrity fired
     // (Specifier::parse classified it). The error short-circuits
@@ -1136,6 +1136,228 @@ fn classify_source_dep_rejects_unsupported_transitive_specs() {
             msg.contains("child"),
             "raw {raw:?}: error must include dep_name; got: {msg}",
         );
+    }
+}
+
+#[test]
+fn classify_source_dep_refusal_leaves_out_url_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let error = classify_source_dep(
+        dir.path(),
+        "https://lpm-test-user:lpm-test-secret@example.invalid/x.tgz?token=lpm-test-token",
+        "child",
+    )
+    .expect_err("a nested tarball URL must be refused");
+
+    let message = error.to_string();
+    assert_eq!(error.error_code(), "dependency_source", "{message}");
+    assert!(
+        message.contains("https://example.invalid/x.tgz"),
+        "{message}"
+    );
+    for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+        assert!(!message.contains(secret), "{message}");
+    }
+}
+
+#[test]
+fn classify_source_dep_parser_error_leaves_out_url_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let error = classify_source_dep(
+        dir.path(),
+        "github:https://lpm-test-user:lpm-test-secret@example.invalid/x?token=lpm-test-token",
+        "child",
+    )
+    .expect_err("a shorthand that is not user/repo must be refused");
+
+    let message = error.to_string();
+    assert_eq!(error.error_code(), "dependency_source", "{message}");
+    assert!(message.contains("https://example.invalid/x"), "{message}");
+    for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+        assert!(!message.contains(secret), "{message}");
+    }
+}
+
+#[test]
+fn classify_source_dep_refuses_an_unparsed_spec_as_one_value_without_its_url_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+
+    for (raw, shown) in [
+        (
+            "htps://example.invalid/x.tgz?token=abc'lpm-test-token",
+            "(\"htps://example.invalid/x.tgz\")",
+        ),
+        (
+            "htps://example.invalid/x.tgz?token=abc lpm-test-token",
+            "(\"htps://example.invalid/x.tgz\")",
+        ),
+        (
+            "github:https://example.invalid/x?sig=a'lpm-test-token",
+            "(\"github:https://example.invalid/x\")",
+        ),
+        (
+            "lpm-test-user:lpm-test-secret@example.invalid/x.tgz",
+            "(\"…\")",
+        ),
+    ] {
+        let error = classify_source_dep(dir.path(), raw, "child")
+            .expect_err("a spec that doesn't parse must be refused");
+
+        let message = error.to_string();
+        assert_eq!(error.error_code(), "dependency_source", "{message}");
+        assert!(message.contains(shown), "{raw}: {message}");
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(!message.contains(secret), "{raw}: {message}");
+        }
+    }
+}
+
+#[test]
+fn a_nested_jsr_spec_is_refused_without_its_url_secrets() {
+    let package = tempfile::tempdir().unwrap();
+    std::fs::write(
+        package.path().join("package.json"),
+        br#"{
+          "name": "archive-package",
+          "version": "1.0.0",
+          "dependencies": {
+            "nested": "jsr:https://example.invalid/x?token=abc lpm-test-token"
+          }
+        }"#,
+    )
+    .unwrap();
+
+    let error = collect_archive_source_dependencies(
+        package.path(),
+        "tarball+https://example.invalid/archive.tgz",
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+        false,
+    )
+    .expect_err("a JSR spec without a scope must be refused");
+
+    let message = error.to_string();
+    assert_eq!(error.error_code(), "dependency_source", "{message}");
+    assert!(
+        message.contains("(\"jsr:https://example.invalid/x\")"),
+        "{message}"
+    );
+    assert!(!message.contains("lpm-test-token"), "{message}");
+}
+
+#[test]
+fn archive_nested_source_refusal_shows_local_archives_and_git_refs_as_written() {
+    for (parent_source, nested, shown_parent, shown_nested) in [
+        (
+            "tarball+file:@scope/pkg.tgz",
+            "github:owner/repo#v1.2.3",
+            "\"tarball+file:@scope/pkg.tgz\"",
+            "(\"github:owner/repo#v1.2.3\")",
+        ),
+        (
+            "tarball+file:pkg@1.0.0.tgz",
+            "owner/repo#semver:^1",
+            "\"tarball+file:pkg@1.0.0.tgz\"",
+            "(\"owner/repo#semver:^1\")",
+        ),
+        (
+            "tarball+file:./vendor/pkg?v=1#latest.tgz",
+            "git+https://lpm-test-user:lpm-test-secret@example.invalid/nested.git#v1",
+            "\"tarball+file:./vendor/pkg?v=1#latest.tgz\"",
+            "(\"git+https://example.invalid/nested.git#v1\")",
+        ),
+        (
+            "git+https://lpm-test-user:lpm-test-secret@example.invalid/parent.git#0123abc",
+            "github:owner/repo#main",
+            "\"git+https://example.invalid/parent.git#0123abc\"",
+            "(\"github:owner/repo#main\")",
+        ),
+    ] {
+        let package = tempfile::tempdir().unwrap();
+        std::fs::write(
+            package.path().join("package.json"),
+            serde_json::json!({
+                "name": "archive-package",
+                "version": "1.0.0",
+                "dependencies": {"nested": nested}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let error = collect_archive_source_dependencies(
+            package.path(),
+            parent_source,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            false,
+        )
+        .expect_err("a nested Git source in an archive must be refused");
+
+        let message = error.to_string();
+        assert!(message.contains(shown_parent), "{message}");
+        assert!(message.contains(shown_nested), "{message}");
+        for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+            assert!(!message.contains(secret), "{message}");
+        }
+    }
+}
+
+#[test]
+fn classify_source_dep_tarball_refusal_leaves_out_a_query_holding_a_quote() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let error = classify_source_dep(
+        dir.path(),
+        "https://example.invalid/x.tgz?sig=a'lpm-test-token",
+        "child",
+    )
+    .expect_err("a nested tarball URL must be refused");
+
+    let message = error.to_string();
+    assert!(
+        message.contains("https://example.invalid/x.tgz"),
+        "{message}"
+    );
+    assert!(!message.contains("lpm-test-token"), "{message}");
+}
+
+#[test]
+fn archive_nested_source_refusal_leaves_out_url_credentials() {
+    let package = tempfile::tempdir().unwrap();
+    std::fs::write(
+        package.path().join("package.json"),
+        br#"{
+          "name": "archive-package",
+          "version": "1.0.0",
+          "dependencies": {
+            "nested": "git+https://lpm-test-user:lpm-test-secret@example.invalid/nested.git?token=lpm-test-token"
+          }
+        }"#,
+    )
+    .unwrap();
+    let mut resolver_dependencies = HashMap::new();
+    let mut source_dependencies = HashMap::new();
+
+    let error = collect_archive_source_dependencies(
+        package.path(),
+        "tarball+https://lpm-test-user:lpm-test-secret@example.invalid/x.tgz?token=lpm-test-token",
+        &mut resolver_dependencies,
+        &mut source_dependencies,
+        false,
+    )
+    .expect_err("a nested Git source in an archive must be refused");
+
+    let message = error.to_string();
+    assert_eq!(error.error_code(), "dependency_source", "{message}");
+    assert!(
+        message.contains("tarball+https://example.invalid/x.tgz"),
+        "{message}"
+    );
+    for secret in ["lpm-test-user", "lpm-test-secret", "lpm-test-token"] {
+        assert!(!message.contains(secret), "{message}");
     }
 }
 

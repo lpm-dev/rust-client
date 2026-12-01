@@ -1804,6 +1804,26 @@ fn workspace_member_link_rejects_symlinked_node_modules_root() {
     );
 }
 
+#[test]
+fn workspace_member_link_refuses_a_name_that_escapes_node_modules_as_a_workspace_error() {
+    let root = tempfile::tempdir().unwrap();
+    let node_modules = root.path().join("project").join("node_modules");
+    let member_source = root.path().join("packages").join("foo");
+    std::fs::create_dir_all(&member_source).unwrap();
+
+    let err = link_workspace_member(&node_modules, "../escape", &member_source).unwrap_err();
+
+    assert_eq!(err.error_code(), "workspace", "{err}");
+    assert!(
+        root.path()
+            .join("project")
+            .join("escape")
+            .symlink_metadata()
+            .is_err(),
+        "an unsafe member name must not create a link",
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn hoisted_mode_rejects_symlinked_node_modules_before_force_cleanup() {

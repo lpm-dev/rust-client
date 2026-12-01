@@ -332,7 +332,7 @@ impl OutputTree {
                 if let Some(existing_dir) = self.directory_identities.get(&identity)
                     && existing_dir != &prefix
                 {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Archive(format!(
                         "directory path collision in tarball: {} aliases {}",
                         prefix.display(),
                         existing_dir.display()
@@ -545,7 +545,7 @@ impl NewFile {
         let base = self.directory.as_raw_fd();
         let metadata = stat_at(base, &self.name)?;
         if metadata.st_mode & libc::S_IFMT != libc::S_IFREG {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Archive(format!(
                 "non-file path blocks duplicate tarball entry: {}",
                 self.path.display()
             )));
@@ -654,7 +654,7 @@ impl PendingFile {
         if current.st_mode & libc::S_IFMT != libc::S_IFREG
             || Identity::from_metadata(&written) != Identity::from_stat(&current)
         {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Archive(
                 "tarball output file changed before inspection".into(),
             ));
         }
@@ -713,7 +713,7 @@ impl CompletedFile {
         if current.st_mode & libc::S_IFMT != libc::S_IFREG
             || self.identity != Identity::from_stat(&current)
         {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Archive(
                 "tarball output file changed before acceptance".into(),
             ));
         }
@@ -738,20 +738,20 @@ impl CompletedFile {
 mod completed_tests;
 
 fn changed_directory(path: &Path) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Archive(format!(
         "tarball extraction directory changed: {}",
         path.display()
     ))
 }
 fn changed_file(path: &Path) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Archive(format!(
         "tarball output file changed after inspection: {}",
         path.display()
     ))
 }
 fn path_error(error: io::Error, path: &Path) -> LpmError {
     if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
-        LpmError::Registry(format!(
+        LpmError::Archive(format!(
             "path traversal detected or non-directory in tarball target: {}",
             path.display()
         ))

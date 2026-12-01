@@ -588,7 +588,7 @@ impl WorkspaceLockfileCoordinator {
         }
         for importer in staged.keys() {
             if !self.valid_importers.contains(importer) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Workspace(format!(
                     "workspace importer {importer:?} is no longer a member; no lockfile changes were committed"
                 )));
             }
@@ -600,7 +600,7 @@ impl WorkspaceLockfileCoordinator {
                         && existing.as_lockfile().importers.contains_key(importer)
                 });
             if !has_projection && !non_persisting_importers.contains(importer) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Internal(format!(
                     "workspace importer {importer:?} completed without producing a lockfile projection"
                 )));
             }
@@ -832,10 +832,15 @@ where
         )?;
     let lock_directory =
         lpm_common::ProjectLockDirectory::open_or_create(&project_directory, &canonical_root)?;
-    let transaction = ACTIVE_PROJECT_INSTALL_ROOT.scope(canonical_root.clone(), async {
-        crate::release_plan::ensure_no_pending_release_transaction(&canonical_root)?;
-        crate::install_recovery::scope(&canonical_root, project_directory, future).await
-    });
+    // The trust snapshots an install stages are written only once everything
+    // the locked transaction holds, such as a workspace's lockfile, commits.
+    let transaction = crate::trust_snapshot::scope_install(ACTIVE_PROJECT_INSTALL_ROOT.scope(
+        canonical_root.clone(),
+        async {
+            crate::release_plan::ensure_no_pending_release_transaction(&canonical_root)?;
+            crate::install_recovery::scope(&canonical_root, project_directory, future).await
+        },
+    ));
     lpm_common::with_project_exclusive_lock_async(
         lock_directory,
         lpm_common::ProjectLockKind::Install,
@@ -1706,6 +1711,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_installs_trust_snapshot_is_written_only_once_its_workspace_transaction_succeeds() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let member = root.join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let snapshot = member.join(".lpm").join("trust-snapshot.json");
+        let install = || {
+            crate::trust_snapshot::scope_install(async {
+                crate::trust_snapshot::stage_install_snapshot(
+                    &member,
+                    crate::trust_snapshot::TrustSnapshot::capture_current(
+                        &lpm_workspace::TrustedDependencies::default(),
+                    ),
+                )
+            })
+        };
+
+        let failed =
+            scope_workspace_mutation_if_present(&root, std::slice::from_ref(&member), async {
+                install().await?;
+                Err::<(), _>(LpmError::Workspace("a later step failed".into()))
+            })
+            .await;
+        assert!(failed.is_err());
+        assert!(!snapshot.exists(), "a failed transaction writes nothing");
+
+        scope_workspace_mutation_if_present(&root, std::slice::from_ref(&member), install())
+            .await
+            .unwrap();
+        assert!(snapshot.exists());
+    }
+
+    #[tokio::test]
     async fn lockfile_snapshot_uses_staged_workspace_projection_and_root_path() {
         let (directory, coordinator) = coordinator_with_existing_projection();
         let mut staged = lpm_lockfile::Lockfile::new();
@@ -2007,6 +2055,7 @@ mod tests {
                 .to_string()
                 .contains("without producing a lockfile projection")
         );
+        assert_eq!(error.error_code(), "internal", "{error}");
     }
 
     #[test]

@@ -91,7 +91,7 @@ fn open_read_pin_nofollow(
         || lpm_common::is_symlink_or_junction(&meta)
         || Identity::from_std_file(&file)? != expected_identity
     {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Archive(
             "tarball output file changed before acceptance".into(),
         ));
     }
@@ -326,7 +326,7 @@ impl OutputTree {
                 if let Some(existing_dir) = self.directory_identities.get(&identity)
                     && existing_dir != &prefix
                 {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Archive(format!(
                         "directory path collision in tarball: {} aliases {}",
                         prefix.display(),
                         existing_dir.display()
@@ -559,7 +559,7 @@ impl NewFile {
     fn replace(self) -> Result<PendingFile, LpmError> {
         let metadata = self.directory.symlink_metadata(&self.name)?;
         if !metadata.is_file() {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Archive(format!(
                 "non-file path blocks duplicate tarball entry: {}",
                 self.path.display()
             )));
@@ -613,7 +613,7 @@ impl PendingFile {
     pub(crate) fn validate(&self) -> Result<(), LpmError> {
         let written = Identity::from_std_file(&self.file)?;
         if Identity::from_regular_entry(&self.directory, &self.name)? != Some(written) {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Archive(
                 "tarball output file changed before inspection".into(),
             ));
         }
@@ -716,7 +716,7 @@ impl CompletedFile {
         #[cfg(windows)]
         {
             if Identity::from_regular_entry(&self.directory, &self.name)? != Some(self.identity) {
-                return Err(LpmError::Registry(
+                return Err(LpmError::Archive(
                     "tarball output file changed before acceptance".into(),
                 ));
             }
@@ -729,7 +729,7 @@ impl CompletedFile {
                 .directory
                 .symlink_metadata(&self.pending.name)?;
             if !current.is_file() || self.identity != Identity::from_cap(&current) {
-                return Err(LpmError::Registry(
+                return Err(LpmError::Archive(
                     "tarball output file changed before acceptance".into(),
                 ));
             }
@@ -782,14 +782,14 @@ impl Drop for CompletedFile {
 mod completed_tests;
 
 fn changed_directory(path: &Path) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Archive(format!(
         "tarball extraction directory changed: {}",
         path.display()
     ))
 }
 
 fn changed_file(path: &Path) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Archive(format!(
         "tarball output file changed after inspection: {}",
         path.display()
     ))
@@ -800,7 +800,7 @@ fn path_error(error: io::Error, path: &Path) -> LpmError {
         error.kind(),
         io::ErrorKind::NotADirectory | io::ErrorKind::InvalidInput
     ) {
-        LpmError::Registry(format!(
+        LpmError::Archive(format!(
             "path traversal detected or non-directory in tarball target: {}",
             path.display()
         ))

@@ -216,6 +216,30 @@ fn remove_json_cleans_source_package_paths_and_editor_links() {
 }
 
 #[test]
+fn json_remove_refuses_a_source_record_from_a_newer_lpm_as_a_source_package_error() {
+    let project = TempProject::empty(r#"{"name":"remove-test","version":"1.0.0"}"#);
+    let record = r#"{"schemaVersion":99,"packages":{}}"#;
+    project.write_file("lpm-sources.json", record);
+
+    let output = lpm(&project)
+        .args(["remove", "owner.widget", "--json"])
+        .output()
+        .expect("failed to run lpm remove --json");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "source_package", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("uses schema version 99"),
+        "{envelope}"
+    );
+    assert_eq!(project.read_file("lpm-sources.json"), record);
+}
+
+#[test]
 fn remove_human_output_uses_slim_done_line_and_stderr_only_paths() {
     let project = TempProject::empty(r#"{"name":"remove-test","version":"1.0.0"}"#);
     write_materialized_package_skill(&project, "owner.widget", "build", "# Widget skill\n");

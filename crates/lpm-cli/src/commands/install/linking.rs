@@ -47,7 +47,7 @@ pub(super) fn link_dependencies_for_package(
             continue;
         }
         if looks_like_source_dependency_key(value) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Internal(format!(
                 "source dependency edge {local}@{value} of {}@{} has no matching package identity",
                 package.name, package.version
             )));
@@ -165,7 +165,7 @@ pub(super) fn build_v2_targets(
     link_targets: &[LinkTarget],
 ) -> Result<Vec<lpm_linker::v2::V2Target>, LpmError> {
     if packages.len() != link_targets.len() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Internal(format!(
             "virtual-store install: package/link-target cardinality mismatch ({} != {})",
             packages.len(),
             link_targets.len(),
@@ -175,13 +175,13 @@ pub(super) fn build_v2_targets(
     let mut v2_targets: Vec<lpm_linker::v2::V2Target> = Vec::with_capacity(link_targets.len());
     for (package, target) in packages.iter().zip(link_targets) {
         if package.name != target.name || package.version != target.version {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Internal(format!(
                 "virtual-store install: package/link-target order mismatch for {}@{} and {}@{}",
                 package.name, package.version, target.name, target.version,
             )));
         }
         let instance_id = package.instance_id.ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "virtual-store install: missing exact instance ID for {}@{}",
                 package.name, package.version
             ))
@@ -193,7 +193,7 @@ pub(super) fn build_v2_targets(
             }
         }
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "virtual-store install: missing source SRI for {}@{}",
                 target.name, target.version
             ))
@@ -498,7 +498,7 @@ pub(super) async fn run_online_link_phase(
         for handle in event_link_handles.drain(..) {
             let (materialized, result) = handle
                 .await
-                .map_err(|e| LpmError::Registry(format!("link task panicked: {e}")))??;
+                .map_err(|e| LpmError::Internal(format!("link task panicked: {e}")))??;
             materialized_all.push(materialized);
             if result.linked {
                 linked_count += 1;

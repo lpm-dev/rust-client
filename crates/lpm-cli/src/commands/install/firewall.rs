@@ -642,10 +642,10 @@ pub(super) struct NpmFirewallPreflightJoin {
 impl NpmFirewallPreflightJoin {
     pub(super) async fn drain(mut self) -> Result<NpmFirewallPreflightResult, LpmError> {
         let handle = self.handle.as_mut().ok_or_else(|| {
-            LpmError::Registry("npm firewall preflight task was already drained".into())
+            LpmError::Internal("npm firewall preflight task was already drained".into())
         })?;
         handle.await.map_err(|error| {
-            LpmError::Registry(format!("npm firewall preflight task panicked: {error}"))
+            LpmError::Internal(format!("npm firewall preflight task panicked: {error}"))
         })?
     }
 }
@@ -742,7 +742,9 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
 
         if offline {
             if matches!(mode, NpmFirewallMode::Enforce) {
-                return Err(LpmError::Registry(NPM_FIREWALL_OFFLINE_HINT.to_string()));
+                return Err(LpmError::InstallPolicy(
+                    NPM_FIREWALL_OFFLINE_HINT.to_string(),
+                ));
             }
             stats.offline_skipped = true;
             while let Some(event) = selected_rx.recv().await {
@@ -906,7 +908,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                                         .await;
                                         if delivered.first().copied() == Some(false) {
                                             failure.get_or_insert_with(|| {
-                                                LpmError::Registry(
+                                                LpmError::Internal(
                                                     "npm firewall preflight couldn't hand a version a bypass rule let through to the download, which has stopped".into(),
                                                 )
                                             });
@@ -971,8 +973,8 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                 }
                 joined = tasks.join_next(), if !tasks.is_empty() => {
                     let mut chunk_result = match joined
-                        .ok_or_else(|| LpmError::Registry("npm firewall chunk task ended unexpectedly".into()))?
-                        .map_err(|error| LpmError::Registry(format!("npm firewall chunk task panicked: {error}")))?
+                        .ok_or_else(|| LpmError::Internal("npm firewall chunk task ended unexpectedly".into()))?
+                        .map_err(|error| LpmError::Internal(format!("npm firewall chunk task panicked: {error}")))?
                     {
                         Ok(chunk_result) => chunk_result,
                         Err(error) => {
@@ -1054,7 +1056,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                     }
                     if applied.lifted_version_not_handed_off {
                         failure.get_or_insert_with(|| {
-                            LpmError::Registry(
+                            LpmError::Internal(
                                 "npm firewall preflight couldn't hand a version a bypass rule let through to the download, which has stopped".into(),
                             )
                         });
@@ -1333,7 +1335,16 @@ fn npm_firewall_preflight_enforce_error(error: LpmError) -> LpmError {
         | LpmError::SessionExpired
         | LpmError::NpmFirewallEntitlementRequired { .. }) => error,
         error if error.is_credential_storage_failure() => error,
-        error => LpmError::Registry(format!("npm firewall verdict preflight failed: {error}")),
+        error @ (LpmError::RateLimited { .. } | LpmError::Internal(_)) => error,
+        error @ LpmError::RegistryHttp(_) => {
+            let (error, unreported) = error.with_note("npm firewall verdict preflight failed");
+            debug_assert!(unreported.is_none(), "a registry answer carries a note");
+            error
+        }
+        LpmError::Network(message) => {
+            LpmError::Network(format!("npm firewall verdict preflight failed: {message}"))
+        }
+        error => LpmError::InstallPolicy(format!("npm firewall verdict preflight failed: {error}")),
     }
 }
 
@@ -1365,6 +1376,92 @@ mod error_tests {
 
             assert_eq!(error.error_code(), code, "{error}");
         }
+    }
+
+    #[test]
+    fn enforced_preflight_keeps_network_rate_limit_and_registry_answer_codes() {
+        let unavailable = LpmError::RegistryHttp(Box::new(lpm_common::RegistryHttpError {
+            status: 503,
+            registry: "https://lpm.dev".into(),
+            registry_kind: lpm_common::RegistryKind::Lpm,
+            code: None,
+            message: "service unavailable".into(),
+            message_from_registry: true,
+            body_kind: lpm_common::RegistryBodyKind::Json,
+            request_id: None,
+            retry_after_secs: None,
+            notice: None,
+            subject: None,
+            note: None,
+        }));
+        for (error, code) in [
+            (LpmError::Network("connection reset".into()), "network"),
+            (
+                LpmError::RateLimited {
+                    retry_after_secs: 30,
+                },
+                "rate_limited",
+            ),
+            (unavailable, "http"),
+        ] {
+            let error = npm_firewall_preflight_enforce_error(error);
+
+            assert_eq!(error.error_code(), code, "{error}");
+        }
+    }
+
+    #[test]
+    fn enforced_preflight_names_itself_in_a_registry_answer_it_keeps() {
+        let answer = LpmError::RegistryHttp(Box::new(lpm_common::RegistryHttpError {
+            status: 400,
+            registry: "https://lpm.dev".into(),
+            registry_kind: lpm_common::RegistryKind::Lpm,
+            code: None,
+            message: "packages must be an array".into(),
+            message_from_registry: true,
+            body_kind: lpm_common::RegistryBodyKind::Json,
+            request_id: None,
+            retry_after_secs: None,
+            notice: None,
+            subject: None,
+            note: None,
+        }));
+
+        let error = npm_firewall_preflight_enforce_error(answer);
+
+        assert_eq!(error.http_status(), Some(400), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("packages must be an array"), "{message}");
+        assert!(
+            message.contains("npm firewall verdict preflight failed"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn enforced_preflight_names_itself_in_a_network_failure() {
+        let error =
+            npm_firewall_preflight_enforce_error(LpmError::Network("connection reset".into()));
+
+        assert_eq!(
+            error.to_string(),
+            "network error: npm firewall verdict preflight failed: connection reset"
+        );
+    }
+
+    #[test]
+    fn enforced_preflight_fails_closed_on_an_unusable_verdict_answer_as_an_install_policy() {
+        let error = npm_firewall_preflight_enforce_error(LpmError::Registry(
+            "npm firewall batch verdict response is not JSON".into(),
+        ));
+
+        assert_eq!(error.error_code(), "install_policy", "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("npm firewall verdict preflight failed"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2560,7 +2657,7 @@ pub(super) async fn request_npm_firewall_preflight_with_bypass_and_live_cache(
                 )),
             });
         }
-        return Err(LpmError::Registry(message));
+        return Err(LpmError::InstallPolicy(message));
     }
 
     let client = NpmFirewallPreflightClient::new(client);

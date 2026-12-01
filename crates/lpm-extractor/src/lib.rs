@@ -216,7 +216,7 @@ where
             if is_metadata {
                 metadata_entries_seen = metadata_entries_seen.saturating_add(1);
                 if metadata_entries_seen > limits.max_metadata_entries {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Archive(format!(
                         "tar archive exceeds the {}-metadata-entry limit",
                         limits.max_metadata_entries
                     )));
@@ -224,7 +224,7 @@ where
             } else {
                 entries_seen = entries_seen.saturating_add(1);
                 if entries_seen > limits.max_entries {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Archive(format!(
                         "tar archive exceeds the {}-entry limit (too many files)",
                         limits.max_entries
                     )));
@@ -278,16 +278,16 @@ where
             let header_size = entry.header().size().map_err(LpmError::Io)?;
             let effective_size = local_metadata.size.unwrap_or(header_size);
             if effective_size > limits.max_entry_bytes {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Archive(format!(
                     "file too large in tar archive: {effective_size} bytes exceeds per-entry cap of {} bytes",
                     limits.max_entry_bytes
                 )));
             }
             total_entry_bytes = total_entry_bytes
                 .checked_add(effective_size)
-                .ok_or_else(|| LpmError::Registry("tar archive entry size overflow".into()))?;
+                .ok_or_else(|| LpmError::Archive("tar archive entry size overflow".into()))?;
             if total_entry_bytes > limits.max_total_entry_bytes {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Archive(format!(
                     "tar archive exceeds aggregate payload cap of {} bytes",
                     limits.max_total_entry_bytes
                 )));
@@ -362,7 +362,7 @@ fn read_tar_metadata<R: Read>(
 ) -> Result<Vec<u8>, LpmError> {
     let size = entry.header().size().map_err(LpmError::Io)?;
     if size > limits.max_metadata_bytes as u64 {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Archive(format!(
             "tar metadata exceeds the {}-byte limit",
             limits.max_metadata_bytes
         )));
@@ -438,7 +438,7 @@ fn tar_metadata_path(mut bytes: Vec<u8>, limits: TarArchiveLimits) -> Result<Pat
         bytes.pop();
     }
     if bytes.len() > limits.max_path_bytes {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Archive(format!(
             "tar entry path exceeds the {}-byte limit",
             limits.max_path_bytes
         )));
@@ -470,14 +470,14 @@ fn bytes_to_path(bytes: Vec<u8>) -> Result<PathBuf, LpmError> {
 fn validate_tar_path(path: &Path, limits: TarArchiveLimits) -> Result<(), LpmError> {
     let depth = path.components().count();
     if depth > limits.max_path_depth {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Archive(format!(
             "tar entry exceeds the {}-component nesting limit: {}",
             limits.max_path_depth,
             path.display()
         )));
     }
     if path.as_os_str().len() > limits.max_path_bytes {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Archive(format!(
             "tar entry path exceeds the {}-byte limit",
             limits.max_path_bytes
         )));
@@ -486,7 +486,7 @@ fn validate_tar_path(path: &Path, limits: TarArchiveLimits) -> Result<(), LpmErr
 }
 
 fn invalid_tar_metadata(message: &str) -> LpmError {
-    LpmError::Registry(format!("invalid tar metadata: {message}"))
+    LpmError::Archive(format!("invalid tar metadata: {message}"))
 }
 
 /// Verify a tarball's integrity against an expected SRI hash.
@@ -670,7 +670,7 @@ impl AsRef<[u8]> for BufferedGzipOutput<'_> {
 fn decompress_gzip_libdeflate(compressed: &[u8]) -> Result<Vec<u8>, LpmError> {
     match decompress_gzip_libdeflate_with_limits(compressed, DEFAULT_EXTRACTION_LIMITS)? {
         BufferedGzipDecode::Decoded(decompressed) => Ok(decompressed.into_vec()),
-        BufferedGzipDecode::NeedsStreaming => Err(LpmError::Registry(format!(
+        BufferedGzipDecode::NeedsStreaming => Err(LpmError::Archive(format!(
             "gzip decompressed output exceeds {}-byte buffered-decode limit",
             DEFAULT_EXTRACTION_LIMITS.max_buffered_decompressed_size
         ))),
@@ -690,14 +690,14 @@ fn decompress_gzip_libdeflate_with_limits_and_budget<'a>(
     extract_budget: &'a AllocBudget,
 ) -> Result<BufferedGzipDecode<'a>, LpmError> {
     if compressed.len() < 18 {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Archive(
             "gzip stream too short (need ≥18 bytes for header + footer)".to_string(),
         ));
     }
     // Validate gzip magic (0x1f, 0x8b) — libdeflate would error anyway, but
     // a precise message helps when a non-gzip blob slips through.
     if compressed[0] != 0x1f || compressed[1] != 0x8b {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Archive(
             "not a gzip stream (missing 0x1f 0x8b magic)".to_string(),
         ));
     }
@@ -762,7 +762,7 @@ fn decompress_gzip_libdeflate_with_limits_and_budget<'a>(
                 budget = grown_budget;
             }
             Err(e) => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Archive(format!(
                     "gzip decompression failed: {e:?}"
                 )));
             }
@@ -1028,7 +1028,7 @@ impl ExtractionRecord for ExtractedFileDigest {
         source_stamp: Option<ExtractedFileStamp>,
     ) -> Result<Self, LpmError> {
         let blake3_digest = blake3_digest.ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "digest-enabled extraction omitted a digest for {}",
                 relative_path.display()
             ))
@@ -1850,14 +1850,14 @@ where
     let visitor = |mut entry: BoundedTarEntry<'_, R>| {
         let size = entry.size();
         if size > limits.max_file_size {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Archive(format!(
                 "file too large in tarball: {} bytes (max {})",
                 size, limits.max_file_size
             )));
         }
         total_size = total_size.saturating_add(size);
         if total_size > limits.max_extraction_size {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Archive(format!(
                 "tarball extraction size limit exceeded ({} bytes)",
                 limits.max_extraction_size
             )));
@@ -2012,7 +2012,7 @@ where
                         .get_mut(record_index)
                         .zip(accepted_identities.get_mut(record_index))
                     else {
-                        return Err(LpmError::Registry(
+                        return Err(LpmError::Internal(
                             "invalid duplicate archive path ledger index".into(),
                         ));
                     };
@@ -2276,7 +2276,7 @@ pub fn sanitize_entry_path(path: &Path) -> Result<Option<PathBuf>, LpmError> {
             Component::Normal(name)
                 if lpm_common::names::is_windows_device_name(&name.to_string_lossy()) =>
             {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Archive(format!(
                     "reserved Windows device name in tarball entry: {}",
                     path.display()
                 )));
@@ -2285,7 +2285,7 @@ pub fn sanitize_entry_path(path: &Path) -> Result<Option<PathBuf>, LpmError> {
             Component::Normal(name)
                 if lpm_common::names::has_character_windows_forbids(&name.to_string_lossy()) =>
             {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Archive(format!(
                     "invalid Windows filename characters in tarball entry: {}",
                     path.display()
                 )));
@@ -2321,7 +2321,7 @@ pub fn package_relative_entry_path(path: &Path) -> Result<Option<PathBuf>, LpmEr
 }
 
 fn path_traversal_error(path: &Path) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Archive(format!(
         "path traversal detected in tarball: {}",
         path.display()
     ))
@@ -2345,10 +2345,10 @@ impl PathLedgerBudget {
             .retained_bytes
             .checked_add(path.as_os_str().len())
             .ok_or_else(|| {
-                LpmError::Registry("tarball retained-path byte count overflowed".into())
+                LpmError::Archive("tarball retained-path byte count overflowed".into())
             })?;
         if next > self.max_bytes {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Archive(format!(
                 "tarball retained paths exceed the {}-byte aggregate limit",
                 self.max_bytes
             )));
@@ -2470,13 +2470,13 @@ fn classify_with_hash_and_pending<E: ExtractionRecord>(
             .get(record_index)
             .map(ExtractionRecord::relative_path)
             .or_else(|| pending?.path(record_index.checked_sub(records.len())?))
-            .ok_or_else(|| LpmError::Registry("invalid archive path ledger index".into()))?;
+            .ok_or_else(|| LpmError::Internal("invalid archive path ledger index".into()))?;
         if existing_path == relative_path {
             return Ok(ArchivePathMatch::ExactDuplicate { record_index });
         }
         case_fold_path_key_into(existing_path, existing_scratch);
         if existing_scratch == folded_path {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Archive(format!(
                 "case-fold path collision in tarball: {} conflicts with {}",
                 relative_path.display(),
                 existing_path.display()

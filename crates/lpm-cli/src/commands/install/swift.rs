@@ -1,5 +1,4 @@
 use super::*;
-use crate::prompt::PromptResultExt as _;
 
 #[derive(Clone, Copy)]
 pub(super) struct SwiftInstallOptions<'a> {
@@ -8,6 +7,14 @@ pub(super) struct SwiftInstallOptions<'a> {
     pub(super) json_output: bool,
     pub(super) audit_after_install: bool,
     pub(super) client: &'a RegistryClient,
+}
+
+/// A finished Swift install: its JSON report, which the command prints only
+/// when the install's Pool attribution is confirmed.
+#[must_use = "commit the Swift manifest edits, then return the completion's result"]
+pub(super) struct SwiftInstalled {
+    pub(super) report: serde_json::Value,
+    pub(super) completion: InstallCompletion,
 }
 
 pub(super) struct SwiftInstallRequest<'a> {
@@ -37,12 +44,12 @@ async fn resolve_swift_tools_version(
     tokio::task::spawn_blocking(move || {
         let tools = swift_tools_version(false)?;
         if xcode && tools != swift_tools_version(true)? {
-            return Err(LpmError::Registry("SwiftPM and Xcode use different tools versions. Select the same Swift toolchain before installing this package.".into()));
+            return Err(LpmError::Swift("SwiftPM and Xcode use different tools versions. Select the same Swift toolchain before installing this package.".into()));
         }
         Ok(tools)
     })
     .await
-    .map_err(|error| LpmError::Registry(format!("Swift tools version check failed: {error}")))?
+    .map_err(|error| LpmError::Internal(format!("Swift tools version check failed: {error}")))?
 }
 
 async fn prepare_swift_installs<'a>(
@@ -74,14 +81,14 @@ async fn prepare_swift_installs<'a>(
                 .as_ref()
                 .and_then(|manifest| manifest.library_product())
                 .ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::Swift(format!(
                         "{}@{} does not publish a Swift library product",
                         request.name.scoped(),
                         request.version
                     ))
                 })?;
             if product.targets.is_empty() {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Swift(format!(
                     "Swift library product '{}' for {}@{} does not declare an importable module",
                     product.name,
                     request.name.scoped(),
@@ -127,16 +134,19 @@ fn swift_tools_version(xcode: bool) -> Result<lpm_registry::SwiftToolsVersion, L
     {
         return Ok(version);
     }
-    Err(LpmError::Registry("Cannot determine the SwiftPM tools version. Check that the selected Swift toolchain is installed.".into()))
+    Err(LpmError::Swift("Cannot determine the SwiftPM tools version. Check that the selected Swift toolchain is installed.".into()))
 }
 
 pub(super) async fn run_swift_install_batch(
     project_dir: &Path,
     requests: &[SwiftInstallRequest<'_>],
     options: SwiftInstallOptions<'_>,
-) -> Result<serde_json::Value, LpmError> {
+) -> Result<SwiftInstalled, LpmError> {
     if requests.is_empty() {
-        return Ok(serde_json::json!({"packages": []}));
+        return Ok(SwiftInstalled {
+            report: serde_json::json!({"packages": []}),
+            completion: InstallCompletion::confirmed(),
+        });
     }
     let manifest_path = crate::swift_manifest::find_package_swift(project_dir);
     let xcodeproj_path = crate::xcode_project::find_xcodeproj(project_dir)?;
@@ -147,7 +157,7 @@ pub(super) async fn run_swift_install_batch(
         (None, Some(xcodeproj)) => {
             run_swift_install_xcode_batch(project_dir, &xcodeproj, requests, options).await
         }
-        (None, None) => Err(LpmError::Registry(
+        (None, None) => Err(LpmError::ProjectFile(
             "No Package.swift or .xcodeproj found. Initialize a Swift project first.".into(),
         )),
     }
@@ -158,7 +168,7 @@ pub(super) async fn run_swift_install_spm_batch(
     manifest_path: &Path,
     requests: &[SwiftInstallRequest<'_>],
     options: SwiftInstallOptions<'_>,
-) -> Result<serde_json::Value, LpmError> {
+) -> Result<SwiftInstalled, LpmError> {
     let manifest_dir = manifest_path.parent().unwrap_or(project_dir);
     {
         let base_url = options.client.base_url().to_owned();
@@ -167,7 +177,7 @@ pub(super) async fn run_swift_install_spm_batch(
             crate::commands::swift_registry::preflight_configuration(&base_url, &dir)
         })
         .await
-        .map_err(|error| LpmError::Registry(format!("Swift preflight task failed: {error}")))??;
+        .map_err(|error| LpmError::Internal(format!("Swift preflight task failed: {error}")))??;
     }
     let prepared = prepare_swift_installs(requests, false).await?;
     let targets = {
@@ -175,10 +185,10 @@ pub(super) async fn run_swift_install_spm_batch(
         tokio::task::spawn_blocking(move || crate::swift_manifest::get_spm_targets(&dir))
             .await
             .map_err(|error| {
-                LpmError::Registry(format!("Swift target discovery failed: {error}"))
+                LpmError::Internal(format!("Swift target discovery failed: {error}"))
             })?
     }?;
-    let target_name = select_spm_target(&targets, options.yes)?;
+    let target_name = select_spm_target(&targets, options.yes, options.json_output)?;
     let dependencies = prepared
         .iter()
         .map(|package| crate::swift_manifest::RegistryDependency {
@@ -196,13 +206,28 @@ pub(super) async fn run_swift_install_spm_batch(
     finish_swift_batch(manifest_dir, &prepared, &edits, &target_name, None, options).await
 }
 
-fn select_spm_target(targets: &[String], yes: bool) -> Result<String, LpmError> {
+fn select_spm_target(targets: &[String], yes: bool, json_output: bool) -> Result<String, LpmError> {
+    use std::io::IsTerminal;
+
     match targets {
-        [] => Err(LpmError::Registry(
+        [] => Err(LpmError::Swift(
             "No non-test targets found in Package.swift (binary and system targets cannot consume package products).".into(),
         )),
         [target] => Ok(target.clone()),
         [first, ..] if yes => Ok(first.clone()),
+        [first, ..]
+            if json_output || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() =>
+        {
+            Err(LpmError::ConfirmationRequired {
+                command: "lpm install",
+                change: format!(
+                    "add the package to `{}`, the first of {} targets in Package.swift",
+                    lpm_common::sanitize_terminal_inline(first),
+                    targets.len(),
+                ),
+                help: "Package.swift has more than one target that can use the package. Run it in an interactive terminal to choose one, or pass `--yes` to use the first.",
+            })
+        }
         _ => {
             let mut selection = cliclack::select("Which target should use this dependency?");
             for (index, target) in targets.iter().enumerate() {
@@ -215,9 +240,7 @@ fn select_spm_target(targets: &[String], yes: bool) -> Result<String, LpmError> 
                     selection = selection.initial_value(target.clone());
                 }
             }
-            selection
-                .interact()
-                .map_prompt_err(|error| LpmError::Registry(format!("prompt failed: {error}")))
+            selection.interact().map_err(crate::prompt::prompt_err)
         }
     }
 }
@@ -227,7 +250,7 @@ pub(super) async fn run_swift_install_xcode_batch(
     xcodeproj_path: &Path,
     requests: &[SwiftInstallRequest<'_>],
     options: SwiftInstallOptions<'_>,
-) -> Result<serde_json::Value, LpmError> {
+) -> Result<SwiftInstalled, LpmError> {
     let project_root = xcodeproj_path.parent().unwrap_or(project_dir);
     let (containers, wrapper) = run_xcode_preflight_and_wrapper_blocking(
         project_dir,
@@ -323,7 +346,7 @@ pub(super) async fn run_swift_install_xcode_batch(
         crate::swift_manifest::LPM_DEPS_REL_PATH,
     )?;
     let wrapper_dir = wrapper.manifest_path.parent().unwrap_or(project_root);
-    let report = finish_swift_batch(
+    let installed = finish_swift_batch(
         wrapper_dir,
         &prepared,
         &edits,
@@ -340,7 +363,7 @@ pub(super) async fn run_swift_install_xcode_batch(
     if link_result.package_ref_added && !options.json_output {
         output::warn("If Xcode is open, close and reopen the project to pick up changes.");
     }
-    Ok(report)
+    Ok(installed)
 }
 
 struct FinishOnDrop(std::sync::Arc<crate::swift_manifest::ProcessCancellation>);
@@ -393,12 +416,12 @@ where
     let result = tokio::task::spawn_blocking(move || {
         let _finish = finish;
         if !cancel.try_start() {
-            return Err(LpmError::Registry(format!("{label} was cancelled")));
+            return Err(LpmError::Internal(format!("{label} was cancelled")));
         }
         work(&cancel)
     })
     .await
-    .map_err(|error| LpmError::Registry(format!("{task_label} task failed: {error}")))?;
+    .map_err(|error| LpmError::Internal(format!("{task_label} task failed: {error}")))?;
     cancel_guard.armed = false;
     result
 }
@@ -423,7 +446,7 @@ async fn run_xcode_preflight_and_wrapper_blocking(
     run_cancelable_blocking("Xcode preflight", move |cancel| {
         let containers = crate::xcode_project::native::containers(&project_dir, &xcodeproj_path)?;
         if cancel.is_cancelled() {
-            return Err(LpmError::Registry("Xcode preflight was cancelled".into()));
+            return Err(LpmError::Internal("Xcode preflight was cancelled".into()));
         }
         crate::commands::swift_registry::preflight_xcode_configuration(
             &base_url,
@@ -431,7 +454,7 @@ async fn run_xcode_preflight_and_wrapper_blocking(
             &containers,
         )?;
         if cancel.is_cancelled() {
-            return Err(LpmError::Registry("Xcode preflight was cancelled".into()));
+            return Err(LpmError::Internal("Xcode preflight was cancelled".into()));
         }
         let wrapper = crate::swift_manifest::ensure_wrapper_package_with_hook(
             &project_root,
@@ -485,7 +508,7 @@ async fn finish_swift_batch(
     target_name: &str,
     xcode: Option<XcodeInstallContext<'_>>,
     options: SwiftInstallOptions<'_>,
-) -> Result<serde_json::Value, LpmError> {
+) -> Result<SwiftInstalled, LpmError> {
     let coordinates = packages
         .iter()
         .map(|package| {
@@ -592,7 +615,7 @@ async fn finish_swift_batch(
         })
         .await
         .map_err(|error| {
-            LpmError::Registry(format!("Swift dependency graph validation failed: {error}"))
+            LpmError::Internal(format!("Swift dependency graph validation failed: {error}"))
         })??
     };
     let coordinates = resolved
@@ -610,17 +633,19 @@ async fn finish_swift_batch(
         }
     }
 
-    if !coordinates.is_empty() {
-        let report = options
-            .client
-            .report_managed_pool_install(&resolved, lpm_registry::ManagedInstallAccounting)
-            .await
-            .map_err(super::accounting::pool_attribution_unconfirmed)?;
-        report_warnings.extend(super::accounting::pool_limit_warning(
-            report,
+    let completion = if coordinates.is_empty() {
+        InstallCompletion::confirmed()
+    } else {
+        let attribution = super::accounting::PoolAttribution::from_report(
+            options
+                .client
+                .report_managed_pool_install(&resolved, lpm_registry::ManagedInstallAccounting)
+                .await,
             options.json_output,
-        ));
-    }
+        );
+        report_warnings.extend(attribution.warning);
+        attribution.completion
+    };
 
     let package_reports = packages
         .iter()
@@ -651,7 +676,7 @@ async fn finish_swift_batch(
         })
         .collect::<Vec<_>>();
 
-    if !options.json_output {
+    if !options.json_output && completion.is_confirmed() {
         for (package, edit) in packages.iter().zip(edits) {
             if edit.already_exists {
                 output::info_line(crate::install_ui::terminal_line!(
@@ -707,7 +732,7 @@ async fn finish_swift_batch(
         report["wrapper_package"] = serde_json::json!("Packages/LPMDependencies");
         report["xcode_target"] = serde_json::json!(link.target_name);
     }
-    Ok(report)
+    Ok(SwiftInstalled { report, completion })
 }
 
 // the legacy `parse_package_spec` was deleted. Its replacement
@@ -834,6 +859,28 @@ mod tests {
     use super::*;
     use crate::save_spec::{SaveFlags, SavePrefix, UserSaveIntent};
     use crate::swift_manifest::SwiftRequirement;
+
+    #[test]
+    fn a_package_swift_without_a_consuming_target_is_a_swift_error() {
+        let error = select_spm_target(&[], true, false).unwrap_err();
+
+        assert_eq!(error.error_code(), "swift", "{error}");
+        assert!(error.to_string().contains("No non-test targets"), "{error}");
+    }
+
+    #[test]
+    fn json_target_selection_asks_for_yes_instead_of_prompting() {
+        let targets = ["FirstTarget".to_string(), "SecondTarget".to_string()];
+
+        let error = select_spm_target(&targets, false, true).unwrap_err();
+
+        assert_eq!(error.error_code(), "confirmation_required", "{error}");
+        assert!(error.to_string().contains("FirstTarget"), "{error}");
+        assert_eq!(
+            select_spm_target(&targets, true, true).unwrap(),
+            "FirstTarget"
+        );
+    }
 
     #[test]
     fn explicit_swift_version_uses_an_exact_requirement() {
@@ -1070,7 +1117,7 @@ exit 0
             client: &client,
         };
 
-        finish_swift_batch(
+        let installed = finish_swift_batch(
             &wrapper_dir,
             &[],
             &[],
@@ -1085,6 +1132,10 @@ exit 0
         )
         .await
         .expect("xcode resolve should invalidate cached auth, re-login, and retry");
+        installed
+            .completion
+            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+            .unwrap();
 
         let logins = std::fs::read_to_string(&login_count_file)
             .unwrap()
