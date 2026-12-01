@@ -80,6 +80,32 @@ fn parent(root: &Dir, path: &Path) -> io::Result<Dir> {
     Ok(directory)
 }
 
+/// Whether `path`, or a directory on the way to it, is no longer a plain
+/// directory, as when a symlink or a file took its place. Such a recorded
+/// directory isn't the one recovery created, so it's left alone, and nothing
+/// is removed through the link.
+fn replaced_by_non_directory(root: &Dir, path: &Path) -> bool {
+    let Ok(mut directory) = root.try_clone() else {
+        return false;
+    };
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        let name = component.as_os_str();
+        match directory.symlink_metadata(name) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => return true,
+            Err(_) => return false,
+        }
+        if components.peek().is_some() {
+            match directory.open_dir_nofollow(name) {
+                Ok(next) => directory = next,
+                Err(_) => return false,
+            }
+        }
+    }
+    false
+}
+
 fn open_regular(directory: &Dir, name: &OsStr) -> io::Result<cap_std::fs::File> {
     let mut options = cap_std::fs::OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No).nonblock(true);
@@ -472,6 +498,7 @@ impl Sources {
                         error.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
                     ) => {}
+                Err(_) if replaced_by_non_directory(root, path) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -651,6 +678,35 @@ mod tests {
         assert_eq!(root.read("saved-vendor/new.js").unwrap(), b"new");
         assert!(!outside.path().join("new.js").exists());
     }
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_directory_a_symlink_took_the_place_of_is_left_alone() {
+        let (temp, root, state) = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("b")).unwrap();
+        let mut sources = Sources::default();
+        sources
+            .record_directories(
+                &state,
+                &[
+                    PathBuf::from("vendor"),
+                    PathBuf::from("a"),
+                    PathBuf::from("a/b"),
+                ],
+            )
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path(), temp.path().join("vendor")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), temp.path().join("a")).unwrap();
+
+        let loaded = Sources::load(&state).unwrap();
+        loaded.validate(&root, &state).unwrap();
+        loaded.restore(&root, &state).unwrap();
+
+        assert!(temp.path().join("vendor").symlink_metadata().is_ok());
+        assert!(temp.path().join("a").symlink_metadata().is_ok());
+        assert!(outside.path().join("b").is_dir());
+    }
+
     #[test]
     fn oversized_directory_metadata_is_rejected_before_publication() {
         let (_temp, _root, state) = fixture();
