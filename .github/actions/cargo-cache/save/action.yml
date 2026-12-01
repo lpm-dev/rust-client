@@ -51,7 +51,8 @@ runs:
 
     # Many jobs share the registry cache, and whichever saves first wins. A
     # small job downloads a few crates, so the saver fetches every crate the
-    # lockfile names before saving.
+    # lockfile names before saving. A job on another toolchain, such as Miri's
+    # nightly, leaves the save to a job that has the pinned one installed.
     - name: Fetch every locked crate
       id: fetch
       if: >-
@@ -59,7 +60,15 @@ runs:
         env.LPM_CARGO_CACHE_HIT != 'true' && env.LPM_CARGO_CACHE_TARGET != 'true'
       continue-on-error: true
       shell: bash
-      run: cargo fetch --locked
+      run: |
+        set -euo pipefail
+        pinned=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+        installed=$(rustup toolchain list)
+        if ! grep -qF -- "$pinned-" <<<"$installed"; then
+          echo "::notice::The pinned toolchain $pinned isn't installed here; another job saves the registry cache."
+          exit 1
+        fi
+        cargo "+$pinned" fetch --locked
 
     - name: Save
       if: >-
