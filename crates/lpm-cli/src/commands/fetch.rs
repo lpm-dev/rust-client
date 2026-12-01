@@ -946,18 +946,15 @@ fn npm_firewall_packages_for_fetch_targets(
             FetchSource::RemoteTarball { url } => {
                 crate::npm_public_source::public_npm_tarball(url).into_release()
             }
-            // A registry row downloads its own name and version: a kept URL is
-            // used only when it is that version's tarball.
-            FetchSource::Registry {
-                registry_url,
-                tarball_url,
-            } if registry_source_is_public_npm_package(
-                &target.name,
-                registry_url,
-                tarball_url.as_deref(),
-                client,
-                route_table,
-            ) =>
+            // A registry row downloads its own name and version, from the
+            // registry its name routes to now, whatever registry the lockfile
+            // recorded: a kept URL is used only when that registry serves it.
+            FetchSource::Registry { .. }
+                if registry_materialization_route_is_public_npm(
+                    route_table,
+                    client,
+                    &target.name,
+                ) =>
             {
                 Some((target.name.clone(), target.version.clone()))
             }
@@ -995,26 +992,6 @@ fn refuse_unrecognized_npm_tarball_urls(targets: &[FetchTarget]) -> Result<(), L
         }
     }
     Ok(())
-}
-
-fn registry_source_is_public_npm_package(
-    name: &str,
-    registry_url: &str,
-    tarball_url: Option<&str>,
-    client: &RegistryClient,
-    route_table: &RouteTable,
-) -> bool {
-    if lpm_common::package_name::is_lpm_package(name) {
-        return false;
-    }
-    // A row from before lockfiles recorded sources is fetched from its kept
-    // URL, or, when there is none or it isn't used, from the registry its
-    // name routes to.
-    crate::npm_public_source::is_public_npm_origin(registry_url)
-        || crate::npm_public_source::is_lpm_registry_origin(registry_url, client)
-        || (registry_url == "legacy"
-            && (tarball_url.is_some_and(crate::npm_public_source::is_public_npm_origin)
-                || registry_materialization_route_is_public_npm(route_table, client, name)))
 }
 
 fn result_for(target: &FetchTarget, status: FetchPackageStatus) -> FetchPackageResult {
@@ -1379,6 +1356,44 @@ mod tests {
         let packages = npm_firewall_packages_for_fetch_targets(&targets, &client, &routes);
 
         assert_eq!(packages.len(), 1);
+    }
+
+    #[test]
+    fn a_registry_row_goes_to_the_firewall_by_the_registry_it_downloads_from_now() {
+        let private_row = fetch_target(
+            "corp-utils",
+            FetchSource::Registry {
+                registry_url: "https://npm.corp.example".to_string(),
+                tarball_url: None,
+            },
+        );
+        let npm_row = fetch_target(
+            "left-pad",
+            FetchSource::Registry {
+                registry_url: "https://registry.npmjs.org".to_string(),
+                tarball_url: Some(
+                    "https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz".to_string(),
+                ),
+            },
+        );
+        let targets = [private_row, npm_row];
+        let client = RegistryClient::new();
+        let direct = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let private = RouteTable::new(
+            lpm_registry::RouteMode::Direct,
+            lpm_registry::NpmrcConfig::parse(
+                "registry=https://npm.corp.example/\n",
+                "test",
+                &|_| None,
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            npm_firewall_packages_for_fetch_targets(&targets, &client, &direct).len(),
+            2
+        );
+        assert!(npm_firewall_packages_for_fetch_targets(&targets, &client, &private).is_empty());
     }
 
     #[test]

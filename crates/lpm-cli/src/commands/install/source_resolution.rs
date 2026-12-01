@@ -1434,7 +1434,11 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             .precheck(
                 &prepared_tarballs
                     .iter()
-                    .map(|spec| (spec.local_name.as_str(), spec.url.as_str()))
+                    .map(|spec| TarballDependency {
+                        name: &spec.local_name,
+                        url: &spec.url,
+                        integrity: spec.declared_integrity.as_deref(),
+                    })
                     .collect::<Vec<_>>(),
                 json_output,
             )
@@ -1989,6 +1993,14 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
     })
 }
 
+/// A tarball URL dependency as the firewalls check it: its name, its URL,
+/// and the integrity it declares, if any.
+pub(super) struct TarballDependency<'a> {
+    pub(super) name: &'a str,
+    pub(super) url: &'a str,
+    pub(super) integrity: Option<&'a str>,
+}
+
 /// The firewalls that check the npm versions tarball URL dependencies name,
 /// before pre-resolution downloads them.
 pub(super) struct TarballFirewalls<'a> {
@@ -2003,11 +2015,11 @@ impl TarballFirewalls<'_> {
         socket: &super::socket_firewall::SocketFirewall::Off,
     };
 
-    /// Checks `dependencies`, each a dependency name and its tarball URL,
-    /// LPM Firewall first, so its block is the one reported when both block.
+    /// Checks `dependencies`, LPM Firewall first, so its block is the one
+    /// reported when both block.
     async fn precheck(
         &self,
-        dependencies: &[(&str, &str)],
+        dependencies: &[TarballDependency<'_>],
         json_output: bool,
     ) -> Result<Option<super::socket_firewall::SocketPrecheck>, LpmError> {
         if let Some(npm) = &self.npm {
@@ -2015,7 +2027,9 @@ impl TarballFirewalls<'_> {
         }
         super::socket_firewall::precheck_tarball_urls(
             self.socket,
-            dependencies.iter().copied(),
+            dependencies
+                .iter()
+                .map(|dependency| (dependency.name, dependency.url)),
             json_output,
         )
         .await

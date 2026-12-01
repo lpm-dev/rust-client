@@ -539,7 +539,7 @@ async fn an_npm_registry_tarball_url_is_counted_in_the_install_report() {
 }
 
 #[tokio::test]
-async fn a_lockfile_install_checks_its_npm_registry_tarball_urls() {
+async fn a_reinstall_with_a_lockfile_still_checks_its_npm_registry_tarball_urls() {
     let registry = MockRegistry::start().await;
     let url = registry
         .with_npm_registry_tarball("evil", "1.0.0", &make_tarball("evil", "1.0.0"))
@@ -876,4 +876,45 @@ async fn an_install_whose_resolution_fails_asks_socket_dev_nothing() {
 
     assert!(!output.status.success(), "{}", combined(&output));
     assert!(socket_lookups(&socket).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_offline_replay_of_a_locked_npm_registry_tarball_url_applies_the_answer_held() {
+    let registry = MockRegistry::start().await;
+    let url = registry
+        .with_npm_registry_tarball("evil", "1.0.0", &make_tarball("evil", "1.0.0"))
+        .await;
+    let socket = socket_answering(&[socket_row("evil", "1.0.0", &[("malware", "error")])]).await;
+    let project = project_depending_on("evil", &url);
+    let unchecked = run(
+        &project,
+        &registry,
+        &socket,
+        Some(SOCKET_TOKEN),
+        &["install", "--no-skills"],
+    );
+    assert!(unchecked.status.success(), "{}", combined(&unchecked));
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    turn_socket_firewall_on(&project);
+    let online = run(
+        &project,
+        &registry,
+        &socket,
+        Some(SOCKET_TOKEN),
+        &["--json", "install", "--no-skills"],
+    );
+    assert_eq!(json(&online)["error_code"], "socket_firewall_blocked");
+
+    let offline = run(
+        &project,
+        &registry,
+        &socket,
+        Some(SOCKET_TOKEN),
+        &["--json", "install", "--offline", "--no-skills"],
+    );
+
+    assert!(!offline.status.success(), "{}", combined(&offline));
+    assert_eq!(json(&offline)["error_code"], "socket_firewall_blocked");
+    assert_eq!(socket_lookups(&socket).await.len(), 1);
+    assert!(!project.path().join("node_modules/evil").exists());
 }

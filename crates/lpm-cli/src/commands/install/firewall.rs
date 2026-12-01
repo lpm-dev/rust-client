@@ -853,6 +853,10 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                 (HashMap::new(), false, 0)
             };
 
+        let pre_resolved_releases: HashSet<(String, String)> = pre_resolved
+            .iter()
+            .map(|package| (package.name.clone(), package.version.clone()))
+            .collect();
         let dispatch = FirewallChunkDispatch {
             fetch_tx: &fetch_tx,
             client: &preflight_client,
@@ -860,6 +864,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
             policy_profile,
             bypass: &bypass,
             released_bypasses: &released_bypasses,
+            pre_resolved: &pre_resolved_releases,
         };
         let hold_for_verdict = mode.disables_tarball_prefetch();
         let mut chunk = FirewallSelectedChunk::with_capacity(chunk_size);
@@ -880,17 +885,9 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
         // still awaiting Enforce verdicts; released only once in-flight chunks
         // settle clean and discarded on any block or preflight failure.
         let mut held_uncovered_events: Vec<lpm_resolver::SelectedPackageEvent> = Vec::new();
-        for package in pre_resolved {
-            if let std::collections::hash_map::Entry::Vacant(slot) =
-                seen_verdicts.entry(stream_verdict_key(&package))
-            {
-                slot.insert(StreamVerdictState::Pending(Vec::new()));
-                chunk.verdict_packages.push(package);
-            }
-        }
-        if !chunk.is_empty() {
-            idle_flush_deadline = Some(tokio::time::Instant::now() + STREAM_CHUNK_IDLE_FLUSH);
-        }
+        // Versions resolved before streaming started go out with the
+        // resolver's first versions, a chunk at a time.
+        let mut seeds = pre_resolved.into_iter();
 
         loop {
             if (blocked || failure.is_some())
@@ -898,7 +895,29 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
             {
                 stopped.cancel();
             }
-            if receiver_closed && tasks.is_empty() && chunk.is_empty() {
+            while chunk.verdict_packages.len() < chunk_size {
+                let Some(package) = seeds.next() else {
+                    break;
+                };
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    seen_verdicts.entry(stream_verdict_key(&package))
+                {
+                    slot.insert(StreamVerdictState::Pending(Vec::new()));
+                    chunk.verdict_packages.push(package);
+                }
+            }
+            if receiver_closed && !chunk.is_empty() && tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS {
+                spawn_or_release_firewall_chunk(
+                    &mut chunk,
+                    &dispatch,
+                    blocked || failure.is_some(),
+                    &mut stats,
+                    &mut tasks,
+                    &mut held_uncovered_events,
+                )
+                .await;
+            }
+            if receiver_closed && tasks.is_empty() && chunk.is_empty() && seeds.len() == 0 {
                 break;
             }
             let can_recv = !receiver_closed
@@ -914,7 +933,6 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                 event = selected_rx.recv(), if can_recv => {
                     match event {
                         Some(event) => {
-                            let was_empty = chunk.is_empty();
                             let outcome = record_firewall_stream_event(
                                 &mut chunk,
                                 &mut seen_verdicts,
@@ -954,7 +972,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                                 }
                                 StreamEventAction::BufferedOrHeld => {}
                             }
-                            if was_empty && !chunk.is_empty() {
+                            if idle_flush_deadline.is_none() && !chunk.is_empty() {
                                 idle_flush_deadline =
                                     Some(tokio::time::Instant::now() + STREAM_CHUNK_IDLE_FLUSH);
                             }
@@ -1120,7 +1138,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                     }
                 }
                 else => {
-                    if receiver_closed && tasks.is_empty() && chunk.is_empty() {
+                    if receiver_closed && tasks.is_empty() && chunk.is_empty() && seeds.len() == 0 {
                         break;
                     }
                 }
@@ -1279,6 +1297,9 @@ struct FirewallChunkDispatch<'a> {
     policy_profile: NpmFirewallPolicyProfile,
     bypass: &'a FirewallBypassRules,
     released_bypasses: &'a super::ReleasedFirewallBypasses,
+    /// Versions that downloaded before streaming started, which no event
+    /// carries: one a rule lifts has already reached the download.
+    pre_resolved: &'a HashSet<(String, String)>,
 }
 
 async fn spawn_or_release_firewall_chunk(
@@ -1296,6 +1317,7 @@ async fn spawn_or_release_firewall_chunk(
         policy_profile,
         bypass: _,
         released_bypasses: _,
+        pre_resolved: _,
     } = *dispatch;
     if chunk.is_empty() {
         return;
@@ -1623,7 +1645,11 @@ async fn apply_firewall_chunk_result(
         // through by nothing, so it stays with the held ones.
         let lifted = std::mem::take(&mut classified.bypassed);
         for (verdict, delivered) in lifted.into_iter().zip(delivered) {
-            if delivered {
+            let pre_resolved = dispatch.pre_resolved.contains(&(
+                verdict.decision.name.clone(),
+                verdict.decision.version.clone(),
+            ));
+            if delivered || pre_resolved {
                 classified.bypassed.push(verdict);
             } else {
                 lifted_version_not_handed_off = true;
@@ -3296,28 +3322,12 @@ pub(super) fn npm_firewall_packages(
     client: &RegistryClient,
     lookup_mode: NpmFirewallLookupMode,
 ) -> Vec<NpmFirewallBatchPackage> {
-    let mut verdict_packages = Vec::with_capacity(packages.len());
-    let mut requested = HashSet::with_capacity(packages.len());
-    for package in packages {
-        let key = (
-            package.name.as_str(),
-            package.version.as_str(),
-            lookup_mode
-                .include_integrity()
-                .then_some(package.integrity.as_deref())
-                .flatten(),
-        );
-        if requested.contains(&key) {
-            continue;
-        }
-        if let Some(verdict_package) =
-            npm_firewall_package(package, route_table, client, lookup_mode)
-        {
-            requested.insert(key);
-            verdict_packages.push(verdict_package);
-        }
-    }
-    verdict_packages
+    unique_verdict_packages(
+        packages
+            .iter()
+            .filter_map(|package| npm_firewall_package(package, route_table, client, lookup_mode))
+            .collect(),
+    )
 }
 
 pub(super) fn npm_firewall_has_packages(
@@ -3408,6 +3418,8 @@ pub(super) struct NpmFirewallPrecheck<'a> {
     pub(super) bypass: &'a FirewallBypassRules,
     pub(super) client: &'a Arc<RegistryClient>,
     pub(super) force: bool,
+    /// The install's record of what bypass rules let through to a download.
+    pub(super) released_bypasses: &'a super::ReleasedFirewallBypasses,
 }
 
 /// In enforce mode, asks LPM Firewall about the npm versions that tarball
@@ -3417,34 +3429,36 @@ pub(super) struct NpmFirewallPrecheck<'a> {
 /// reports them; monitor mode, which blocks nothing, leaves them to it.
 pub(super) async fn precheck_npm_tarball_urls(
     settings: &NpmFirewallPrecheck<'_>,
-    dependencies: &[(&str, &str)],
+    dependencies: &[super::source_resolution::TarballDependency<'_>],
     json_output: bool,
 ) -> Result<(), LpmError> {
     if !matches!(settings.mode, NpmFirewallMode::Enforce) {
         return Ok(());
     }
-    let mut seen = HashSet::with_capacity(dependencies.len());
+    let include_integrity = settings.lookup_mode.include_integrity();
     let mut verdict_packages = Vec::with_capacity(dependencies.len());
-    for &(dependency, url) in dependencies {
-        let Some((name, version)) = crate::npm_public_source::tarball_url_release(dependency, url)?
+    for dependency in dependencies {
+        let Some((name, version)) =
+            crate::npm_public_source::tarball_url_release(dependency.name, dependency.url)?
         else {
             continue;
         };
-        if !lpm_common::package_name::is_lpm_package(&name)
-            && seen.insert((name.clone(), version.clone()))
-        {
+        if !lpm_common::package_name::is_lpm_package(&name) {
             verdict_packages.push(NpmFirewallBatchPackage {
                 name,
                 version,
-                integrity: None,
+                integrity: include_integrity
+                    .then(|| dependency.integrity.map(str::to_string))
+                    .flatten(),
                 published_at: None,
             });
         }
     }
+    let verdict_packages = unique_verdict_packages(verdict_packages);
     if verdict_packages.is_empty() {
         return Ok(());
     }
-    let result = request_npm_firewall_preflight_with_bypass(
+    let result = request_npm_firewall_preflight_with_bypass_and_live_cache(
         PreflightSettings {
             mode: settings.mode,
             lookup_mode: settings.lookup_mode,
@@ -3455,12 +3469,57 @@ pub(super) async fn precheck_npm_tarball_urls(
         },
         Arc::clone(settings.client),
         verdict_packages,
+        super::workspace_resolution::firewall_live_verdicts(),
     )
     .await?;
     if npm_firewall_preflight_lets_through(&result) {
+        // What a rule let through downloads next, before the install's own
+        // check runs, so it is recorded as reaching the download now.
+        if !settings
+            .released_bypasses
+            .record_released(settings.mode, &result.stats.bypassed)
+        {
+            return Err(super::command_exiting_error());
+        }
         return Ok(());
     }
     finish_npm_firewall_preflight(result, json_output).map(drop)
+}
+
+/// `packages` without repeats: each verdict request once, by the name,
+/// version and integrity it asks about.
+fn unique_verdict_packages(packages: Vec<NpmFirewallBatchPackage>) -> Vec<NpmFirewallBatchPackage> {
+    let first: Vec<bool> = {
+        let mut seen = HashSet::with_capacity(packages.len());
+        packages
+            .iter()
+            .map(|package| {
+                seen.insert((
+                    package.name.as_str(),
+                    package.version.as_str(),
+                    package.integrity.as_deref(),
+                ))
+            })
+            .collect()
+    };
+    packages
+        .into_iter()
+        .zip(first)
+        .filter_map(|(package, first)| first.then_some(package))
+        .collect()
+}
+
+/// Refuses a tarball URL on the public npm registry among `packages` that
+/// names no package version, which LPM Firewall couldn't check.
+pub(super) fn refuse_unrecognized_npm_tarballs(
+    packages: &[InstallPackage],
+) -> Result<(), LpmError> {
+    for package in packages {
+        if let Ok(lpm_lockfile::Source::Tarball { url }) = package.source_kind() {
+            crate::npm_public_source::tarball_url_release(&package.name, &url)?;
+        }
+    }
+    Ok(())
 }
 
 fn route_is_public_npm(route_table: &RouteTable, client: &RegistryClient, name: &str) -> bool {
@@ -4271,6 +4330,7 @@ mod tests {
             policy_profile: NpmFirewallPolicyProfile::default(),
             bypass: &bypass,
             released_bypasses: &released_bypasses,
+            pre_resolved: &HashSet::new(),
         };
 
         let uncovered = lpm_resolver::SelectedPackageEvent {

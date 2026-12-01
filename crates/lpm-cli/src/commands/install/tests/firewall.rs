@@ -4132,3 +4132,78 @@ async fn enforce_stream_holds_uncovered_packages_until_chunk_verdict_resolves() 
         "enforce mode must not release uncovered packages in a chunk that blocks: {released:?}"
     );
 }
+
+#[test]
+fn a_tarball_url_and_a_registry_package_of_the_same_manifest_name_are_each_asked_about() {
+    let registry = package_with_source("nice", "registry+https://registry.npmjs.org");
+    let mut tarball = package_with_source(
+        "nice",
+        "tarball+https://registry.npmjs.org/evil/-/evil-1.0.0.tgz",
+    );
+    tarball.registry_published_at = None;
+
+    let requested = npm_firewall_packages(
+        &[registry.clone(), tarball, registry],
+        &RouteTable::from_mode_only(lpm_registry::RouteMode::Direct),
+        &firewall_client(),
+        NpmFirewallLookupMode::PackageOnly,
+    );
+
+    let names: Vec<(&str, &str)> = requested
+        .iter()
+        .map(|package| (package.name.as_str(), package.version.as_str()))
+        .collect();
+    assert_eq!(names, [("nice", "1.0.0"), ("evil", "1.0.0")]);
+}
+
+#[tokio::test]
+async fn versions_resolved_before_streaming_go_out_a_chunk_at_a_time() {
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "requestId": "req-seeds",
+            "policyMode": "product_default",
+            "summary": { "total": 1, "allow": 1, "warn": 0, "block": 0, "unknown": 0, "matched": 0 },
+            "decisions": []
+        })))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let client = Arc::new(lpm_registry::RegistryClient::new().with_base_url(server.uri()));
+    let (selected_tx, selected_rx) = mpsc::channel(1);
+    let (fetch_tx, mut fetch_rx) = mpsc::channel(1);
+    let pre_resolved = ["one", "two", "three"]
+        .map(|name| lpm_registry::client::NpmFirewallBatchPackage {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            integrity: None,
+            published_at: None,
+        })
+        .to_vec();
+
+    let join = spawn_chunked_npm_firewall_preflight(
+        selected_rx,
+        fetch_tx,
+        client,
+        NpmFirewallChunkedPreflightConfig {
+            pre_resolved,
+            ..chunked_config(NpmFirewallMode::Enforce)
+        },
+    );
+    drop(selected_tx);
+    let result = join.drain().await.expect("the preflight completes");
+
+    assert_eq!(result.stats.checked_count, 3);
+    assert_eq!(result.stats.chunk_count, 3);
+    assert!(fetch_rx.recv().await.is_none());
+    for request in server.received_requests().await.unwrap() {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["packages"].as_array().unwrap().len(), 1);
+    }
+}

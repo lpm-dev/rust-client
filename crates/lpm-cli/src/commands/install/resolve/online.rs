@@ -212,6 +212,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                     bypass: &npm_firewall_bypass,
                     client: &arc_client,
                     force,
+                    released_bypasses: &npm_firewall_released_bypasses,
                 }),
                 socket: &socket_firewall,
             },
