@@ -70,6 +70,50 @@ pub fn select_sources(selector: &str, paths: &BTreeSet<String>) -> Vec<String> {
         .collect()
 }
 
+/// Whether `lpm add` copies the file at `path`, `/`-separated from the
+/// package root, from a package with no `files` rules and no `lpm.source`:
+/// every file but the package's manifests at any depth, its tests, its
+/// authored skills, its LPM records, and `node_modules`, LPM state and git
+/// folders. Names compare as the disk folds them.
+pub fn fallback_copies(path: &str) -> bool {
+    let listed_in = |name: &str, listed: &[&str]| {
+        let folded = lpm_common::names::fold_name(name);
+        listed
+            .iter()
+            .any(|candidate| folded.eq_ignore_ascii_case(candidate))
+    };
+    let state = ["node_modules", lpm_common::PROJECT_STATE_DIR];
+    let segments: Vec<&str> = path.split('/').collect();
+    let Some((file, folders)) = segments.split_last() else {
+        return false;
+    };
+    if segments
+        .iter()
+        .any(|segment| listed_in(segment, &state) || lpm_common::names::is_git_dir_name(segment))
+    {
+        return false;
+    }
+    if folders
+        .iter()
+        .any(|folder| ["__tests__", "test", "tests"].contains(folder))
+    {
+        return false;
+    }
+    let is_record = |name: &str| {
+        listed_in(name, lpm_common::project_state::PROJECT_RECORD_FILES)
+            || listed_in(name, lpm_common::project_state::PROJECT_RECORD_DIRS)
+    };
+    match folders.first() {
+        Some(root) if listed_in(root, &[AUTHORED_SKILLS_DIR]) || is_record(root) => false,
+        Some(_) => !listed_in(file, &["package.json", "lpm.config.json"]),
+        None => !listed_in(file, &["package.json", "lpm.config.json"]) && !is_record(file),
+    }
+}
+
+/// The folder `lpm add` installs a package's own skills from, rather than
+/// copying it as source.
+const AUTHORED_SKILLS_DIR: &str = "lpm-skills";
+
 /// Where `lpm add` puts a file a rule's `src` selected, relative to the
 /// install directory: under `dest` without the pattern's folder for a
 /// pattern, inside `dest` for one ending in `/`, at `dest` otherwise, and

@@ -348,7 +348,7 @@ pub(super) fn alias_from_prompt(answer: &str, detected: Option<&str>) -> Option<
     if detected == Some(answer) {
         return Some(answer.to_owned());
     }
-    crate::lpm_config::import_alias_prefix(answer)
+    lpm_source_config::import_alias_prefix(answer)
 }
 
 fn normalize_relative_mapping(base_url: &str, mapped_prefix: &str) -> Option<PathBuf> {

@@ -2835,6 +2835,54 @@ fn publish_check_lists_registry_checks_as_checked_after_publish() {
 }
 
 #[test]
+fn publish_check_scores_a_source_package_on_what_lpm_add_copies() {
+    let project = TempProject::empty(
+        r#"{"name":"@lpm.dev/testuser.source-quality","version":"1.0.0","license":"MIT","description":"Helpers lpm add copies into a project"}"#,
+    );
+    project.write_file(
+        "cn.ts",
+        "/** Joins the class names that are set. */\nexport function cn(...names: string[]): string {\n  return names.join(\" \");\n}\n",
+    );
+    project.write_file("lpm.config.json", r#"{"files": [{"src": "cn.ts"}]}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--check"])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = parse_json_output(&output.stdout);
+    let quality = &report["quality"];
+    assert_eq!(quality["delivery"], "source");
+    assert_eq!(quality["archiveMaxPoints"], 83);
+    let check = |id: &str| {
+        quality["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["id"] == id)
+            .unwrap_or_else(|| panic!("no {id} in {quality:#}"))
+            .clone()
+    };
+    assert_eq!(check("source-config")["points"], 6);
+    assert_eq!(check("typed-sources")["points"], 10);
+    assert_eq!(check("api-docs")["points"], 10);
+    assert_eq!(check("delivered-tests")["points"], 0);
+    assert!(
+        quality["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|check| check["id"] != "exports-map"),
+        "{quality:#}"
+    );
+}
+
+#[test]
 fn publish_check_json_reports_every_quality_check() {
     let project = quality_check_fixture();
 

@@ -96,8 +96,9 @@ fn prints_the_release_signals_as_one_json_document() {
     assert_eq!(document["tagFiles"]["childProcess"]["testsOnly"], true);
     assert_eq!(document["evalCalls"], 1);
     assert_eq!(document["coverage"]["complete"], true);
-    assert_eq!(document["quality"]["schemaVersion"], 1);
+    assert_eq!(document["quality"]["schemaVersion"], 2);
     assert_eq!(document["quality"]["ecosystem"], "js");
+    assert_eq!(document["quality"]["delivery"], "package");
     let license = document["quality"]["checks"]
         .as_array()
         .unwrap()

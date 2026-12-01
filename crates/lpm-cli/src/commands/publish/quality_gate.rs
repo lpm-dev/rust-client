@@ -7,7 +7,7 @@ use super::types::PublishQualityGateInput;
 use crate::install_ui;
 use lpm_common::LpmError;
 use lpm_security::quality::{
-    Category, CheckResult, CheckSpec, CheckStatus, Decider, QualityEcosystem, QualityReport, spec,
+    Category, CheckResult, CheckSpec, CheckStatus, Decider, QualityReport,
 };
 
 pub(crate) fn run_publish_quality_gate(
@@ -39,8 +39,9 @@ pub(crate) fn preflight_score(report: &QualityReport) -> u32 {
     earned.saturating_mul(100) / max
 }
 
-fn registry_points(ecosystem: QualityEcosystem) -> u32 {
-    spec::checks(ecosystem)
+fn registry_points(report: &QualityReport) -> u32 {
+    report
+        .specs()
         .filter(|spec| spec.decider == Decider::Registry)
         .map(|spec| spec.max_points)
         .sum()
@@ -52,7 +53,7 @@ fn enforce_minimum_score(report: &QualityReport, minimum: u32) -> Result<(), Lpm
         let (earned, max) = report.archive_points();
         return Err(LpmError::Publish(format!(
             "local preflight quality score {score} is below minimum {minimum} ({earned} of {max} archive points; LPM.dev Registry checks {} more after publish; use --min-score to adjust)",
-            registry_points(report.ecosystem)
+            registry_points(report)
         )));
     }
     Ok(())
@@ -62,7 +63,7 @@ fn headline(report: &QualityReport) -> String {
     let (earned, max) = report.archive_points();
     format!(
         "Quality score: {earned}/{max} archive points; LPM.dev Registry checks {} more after publish",
-        registry_points(report.ecosystem)
+        registry_points(report)
     )
 }
 
@@ -74,7 +75,7 @@ pub(crate) fn print_quality_summary(report: &QualityReport) {
         .iter()
         .filter(|check| check.status != CheckStatus::Passed)
     {
-        let label = spec::check(report.ecosystem, check.id).map_or(check.id, |spec| spec.label);
+        let label = report.spec(check.id).map_or(check.id, |spec| spec.label);
         install_ui::warn_line(crate::install_ui::terminal_line!(
             "{}  {}",
             label,
@@ -90,12 +91,14 @@ pub(crate) fn print_quality_summary(report: &QualityReport) {
 /// points, and the registry's checks with what earns them.
 pub(crate) fn print_quality_checks(report: &QualityReport) {
     install_ui::done_untrusted(&headline(report));
-    let label_width = spec::checks(report.ecosystem)
+    let label_width = report
+        .specs()
         .map(|spec| spec.label.chars().count())
         .max()
         .unwrap_or(0);
     for category in Category::ALL {
-        let specs: Vec<&CheckSpec> = spec::checks(report.ecosystem)
+        let specs: Vec<&CheckSpec> = report
+            .specs()
             .filter(|spec| spec.category == category)
             .collect();
         let earned: u32 = report
@@ -178,7 +181,8 @@ fn print_tip(tip: &str) {
 /// `after_publish`, with the tip of each that lost points.
 pub(crate) fn quality_json(report: &QualityReport) -> serde_json::Value {
     let (earned, max) = report.archive_points();
-    let checks: Vec<serde_json::Value> = spec::checks(report.ecosystem)
+    let checks: Vec<serde_json::Value> = report
+        .specs()
         .map(|spec| match report.checks.iter().find(|check| check.id == spec.id) {
             Some(check) => {
                 let mut value = serde_json::json!({
@@ -210,10 +214,11 @@ pub(crate) fn quality_json(report: &QualityReport) -> serde_json::Value {
         "schemaVersion": report.schema_version,
         "rulesVersion": report.rules_version,
         "ecosystem": report.ecosystem,
+        "delivery": report.delivery,
         "preflightScore": preflight_score(report),
         "archivePoints": earned,
         "archiveMaxPoints": max,
-        "registryMaxPoints": registry_points(report.ecosystem),
+        "registryMaxPoints": registry_points(report),
         "checks": checks,
     })
 }
@@ -228,9 +233,10 @@ mod tests {
 
     fn report_of(points: u32, max_points: u32) -> QualityReport {
         QualityReport {
-            schema_version: 1,
-            rules_version: 1,
-            ecosystem: QualityEcosystem::Js,
+            schema_version: lpm_security::quality::QUALITY_SCHEMA_VERSION,
+            rules_version: lpm_security::quality::QUALITY_RULES_VERSION,
+            ecosystem: lpm_security::quality::QualityEcosystem::Js,
+            delivery: lpm_security::quality::Delivery::Package,
             facts: lpm_security::quality::QualityFacts::default(),
             checks: vec![CheckResult {
                 id: "readme",
@@ -270,7 +276,7 @@ mod tests {
     fn json_lists_every_check_with_registry_checks_after_publish() {
         let value = quality_json(&report(50));
         let checks = value["checks"].as_array().unwrap();
-        assert_eq!(checks.len(), spec::checks(QualityEcosystem::Js).count());
+        assert_eq!(checks.len(), report(50).specs().count());
         let skills = checks
             .iter()
             .find(|check| check["id"] == "agent-skills")

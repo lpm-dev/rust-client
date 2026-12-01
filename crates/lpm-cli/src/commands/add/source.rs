@@ -739,6 +739,55 @@ mod tests {
         assert_eq!(paths, ["index.ts", "src/lpm-skills/kept.ts"]);
     }
 
+    /// The quality checks judge what a package without rules copies through
+    /// `lpm_source_config::fallback_copies`, which must pick what this walk
+    /// does.
+    #[test]
+    fn the_shared_fallback_rule_picks_the_files_lpm_add_copies() {
+        let extract = tempfile::tempdir().unwrap();
+        let paths = [
+            "index.ts",
+            "README.md",
+            "package.json",
+            "lpm.config.json",
+            "lpm.lock",
+            "LPM-SOURCES.json",
+            "lpm-changes/1.md",
+            "lpm-skills/usage.md",
+            "Node_Modules/x/index.js",
+            ".lpm/state",
+            ".git/config",
+            "src/index.ts",
+            "src/package.json",
+            "src/lpm.config.json",
+            "src/lpm.lock",
+            "src/lpm-skills/kept.ts",
+            "src/tests/a.test.ts",
+            "src/__tests__/b.ts",
+            "src/test/c.ts",
+            "src/test.ts",
+        ];
+        for path in paths {
+            let path = extract.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "content").unwrap();
+        }
+
+        let walked: Vec<String> = collect_all_source_files(extract.path())
+            .unwrap()
+            .into_iter()
+            .map(|(source, _)| source)
+            .collect();
+        let mut predicted: Vec<String> = paths
+            .iter()
+            .filter(|path| lpm_source_config::fallback_copies(path))
+            .map(|path| path.to_string())
+            .collect();
+        predicted.sort_unstable();
+
+        assert_eq!(walked, predicted);
+    }
+
     #[test]
     fn legacy_source_rejects_a_non_string_selector_instead_of_falling_back() {
         let extract = tempfile::tempdir().unwrap();

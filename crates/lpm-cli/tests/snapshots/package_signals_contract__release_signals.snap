@@ -112,9 +112,10 @@ expression: document
     "complete": true
   },
   "quality": {
-    "schemaVersion": 1,
-    "rulesVersion": 1,
+    "schemaVersion": 2,
+    "rulesVersion": 2,
     "ecosystem": "js",
+    "delivery": "package",
     "checks": [
       {
         "id": "readme",

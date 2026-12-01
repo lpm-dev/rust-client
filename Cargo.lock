@@ -4238,6 +4238,7 @@ dependencies = [
  "lpm-extractor",
  "lpm-lockfile",
  "lpm-semver",
+ "lpm-source-config",
  "lpm-workspace",
  "memchr",
  "oxc_allocator",
@@ -4305,6 +4306,7 @@ version = "0.89.0"
 dependencies = [
  "heck",
  "indexmap",
+ "jsonschema",
  "lpm-common",
  "serde",
  "serde_json",

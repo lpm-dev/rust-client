@@ -452,9 +452,11 @@ fn next_paren_or_newline(bytes: &[u8]) -> Vec<usize> {
 pub(crate) struct Installers {
     /// npm, pnpm, yarn and bun, which install JavaScript packages.
     pub javascript: bool,
+    /// `lpm install`, which installs the package as a dependency.
+    pub lpm_install: bool,
     /// `lpm add`, which copies a source package's files into a project
     /// rather than installing it as a dependency.
-    pub source_delivery: bool,
+    pub lpm_add: bool,
 }
 
 /// The JavaScript package managers whose commands install a package, each
@@ -494,7 +496,8 @@ fn installs(command: &str, package: &str, installers: Installers) -> bool {
         return false;
     };
     let installing = if manager == "lpm" {
-        matches!(subcommand, "install" | "i") || (installers.source_delivery && subcommand == "add")
+        (installers.lpm_install && matches!(subcommand, "install" | "i"))
+            || (installers.lpm_add && subcommand == "add")
     } else {
         installers.javascript
             && JAVASCRIPT_INSTALLERS
@@ -506,8 +509,9 @@ fn installs(command: &str, package: &str, installers: Installers) -> bool {
 
 fn names_package(word: &str, package: &str) -> bool {
     let word = word.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    // `@<version>`, or `?<answers>` for the questions `lpm add` asks.
     word.strip_prefix(package)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('@'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['@', '?']))
 }
 
 /// The first line of a code block that declares the Swift registry
@@ -537,7 +541,8 @@ mod tests {
 
     const JAVASCRIPT: Installers = Installers {
         javascript: true,
-        source_delivery: false,
+        lpm_install: true,
+        lpm_add: false,
     };
 
     #[test]
@@ -757,10 +762,30 @@ mod tests {
             None
         );
         let source = Installers {
-            source_delivery: true,
+            lpm_add: true,
             ..JAVASCRIPT
         };
         assert!(find_install_command(&readme.blocks, "@lpm.dev/a.b", source).is_some());
+    }
+
+    #[test]
+    fn only_lpm_add_delivers_a_source_package() {
+        let delivered_by_add = Installers {
+            javascript: false,
+            lpm_install: false,
+            lpm_add: true,
+        };
+        for command in ["lpm install @lpm.dev/a.b", "npm install @lpm.dev/a.b"] {
+            let text = format!("```sh\n{command}\n```\n");
+            let readme = Readme::parse(&text);
+            assert_eq!(
+                find_install_command(&readme.blocks, "@lpm.dev/a.b", delivered_by_add),
+                None,
+                "{command}"
+            );
+        }
+        let readme = Readme::parse("```sh\nlpm add @lpm.dev/a.b --path src/lib\n```\n");
+        assert!(find_install_command(&readme.blocks, "@lpm.dev/a.b", delivered_by_add).is_some());
     }
 
     #[test]
@@ -768,7 +793,8 @@ mod tests {
         let readme = Readme::parse("```sh\nnpm install @lpm.dev/a.b\n```\n");
         let swift = Installers {
             javascript: false,
-            source_delivery: false,
+            lpm_install: true,
+            lpm_add: false,
         };
         assert_eq!(
             find_install_command(&readme.blocks, "@lpm.dev/a.b", swift),

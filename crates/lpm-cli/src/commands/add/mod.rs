@@ -109,13 +109,10 @@ struct AddJsonOutput<'a> {
 /// `@/lib/utils` or `/abs/file.js`, each sorted and without duplicates. Node
 /// built-ins, URLs and other `scheme:` imports are in neither list.
 fn classify_external_imports(specifiers: &HashSet<String>) -> (Vec<String>, Vec<String>) {
-    let builtins = crate::intelligence::node_builtin_package_names();
     let mut packages = BTreeSet::new();
     let mut unresolved = BTreeSet::new();
     for specifier in specifiers {
-        if specifier.is_empty()
-            || crate::intelligence::is_node_builtin_specifier(specifier, builtins)
-        {
+        if specifier.is_empty() || lpm_common::node_builtins::is_node_builtin(specifier) {
             continue;
         }
         if let Some(name) = crate::intelligence::extract_package_name(specifier) {
@@ -1298,7 +1295,7 @@ async fn run_locked(
     let author_alias = lpm_config
         .as_ref()
         .and_then(|config| config.import_alias.as_deref())
-        .and_then(crate::lpm_config::import_alias_prefix);
+        .and_then(lpm_source_config::import_alias_prefix);
 
     // Detect buyer alias from tsconfig/jsconfig, then prompt to confirm.
     // --alias flag overrides all detection and prompting.
@@ -1307,7 +1304,7 @@ async fn run_locked(
         None
     } else if let Some(explicit) = alias_override {
         // --alias flag takes precedence
-        crate::lpm_config::import_alias_prefix(explicit)
+        lpm_source_config::import_alias_prefix(explicit)
     } else {
         let detected = detect_buyer_alias(project_dir, &target_dir);
 

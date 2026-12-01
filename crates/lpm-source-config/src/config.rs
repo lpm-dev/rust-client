@@ -274,6 +274,35 @@ impl SourceConfig {
     }
 }
 
+/// The prefix an `importAlias` value claims. Trailing slashes count as one.
+/// A value that ends in a character a package name can continue with (an
+/// ASCII letter or digit, `@`, `.`, `_` or `-`) gets a trailing `/`, so `@`
+/// claims `@/lib/cn` but never the scoped package `@radix-ui/react-slot`. Any
+/// other value, such as `#`, `~` or `/`, stays as written, since no package
+/// name starts with it and `#lib/cn` is a valid subpath import. An empty value
+/// is no alias, as it would claim every specifier.
+pub fn import_alias_prefix(alias: &str) -> Option<String> {
+    if alias.is_empty() {
+        return None;
+    }
+    let stem = alias.trim_end_matches('/');
+    let Some(last) = stem.chars().next_back() else {
+        return Some("/".to_owned());
+    };
+    let had_slash = stem.len() < alias.len();
+    if had_slash || continues_a_package_name(last) {
+        Some(format!("{stem}/"))
+    } else {
+        Some(stem.to_owned())
+    }
+}
+
+/// Whether a package name can continue after `c`, so a prefix ending in it
+/// needs a `/` before a path.
+fn continues_a_package_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '-')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +382,35 @@ mod tests {
         let error = SourceConfig::from_validated(json!({"futureKey": true})).unwrap_err();
 
         assert_eq!(error.error_code(), "internal");
+    }
+
+    #[test]
+    fn import_alias_prefix_adds_a_slash_only_after_an_ascii_package_name_character() {
+        assert_eq!(import_alias_prefix("@").as_deref(), Some("@/"));
+        assert_eq!(
+            import_alias_prefix("@/components").as_deref(),
+            Some("@/components/")
+        );
+        assert_eq!(import_alias_prefix("lib.v2").as_deref(), Some("lib.v2/"));
+        assert_eq!(import_alias_prefix("ui-").as_deref(), Some("ui-/"));
+        assert_eq!(import_alias_prefix("ui_").as_deref(), Some("ui_/"));
+        assert_eq!(import_alias_prefix("#").as_deref(), Some("#"));
+        assert_eq!(import_alias_prefix("~").as_deref(), Some("~"));
+        assert_eq!(import_alias_prefix("café").as_deref(), Some("café"));
+    }
+
+    #[test]
+    fn import_alias_prefix_collapses_trailing_slashes_to_one() {
+        assert_eq!(import_alias_prefix("@/").as_deref(), Some("@/"));
+        assert_eq!(import_alias_prefix("@//").as_deref(), Some("@/"));
+        assert_eq!(import_alias_prefix("lib//").as_deref(), Some("lib/"));
+        assert_eq!(import_alias_prefix("#/").as_deref(), Some("#/"));
+        assert_eq!(import_alias_prefix("/").as_deref(), Some("/"));
+        assert_eq!(import_alias_prefix("//").as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn import_alias_prefix_treats_an_empty_value_as_no_alias() {
+        assert_eq!(import_alias_prefix(""), None);
     }
 }

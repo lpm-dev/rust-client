@@ -3,9 +3,10 @@ source: tests/workflows/tests/publish.rs
 expression: quality
 ---
 {
-  "schemaVersion": 1,
-  "rulesVersion": 1,
+  "schemaVersion": 2,
+  "rulesVersion": 2,
   "ecosystem": "js",
+  "delivery": "package",
   "preflightScore": 72,
   "archivePoints": 60,
   "archiveMaxPoints": 83,

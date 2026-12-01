@@ -13,6 +13,7 @@ lpm-common = { workspace = true }
 lpm-extractor = { workspace = true }
 lpm-lockfile = { workspace = true }
 lpm-semver = { workspace = true }
+lpm-source-config = { workspace = true }
 lpm-workspace = { path = "../lpm-workspace" }
 cap-fs-ext = { workspace = true }
 cap-std = "4.0.2"

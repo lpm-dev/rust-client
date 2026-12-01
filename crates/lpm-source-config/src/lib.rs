@@ -8,18 +8,22 @@ mod answers;
 mod check;
 mod config;
 mod files;
+mod schema;
 mod template;
 
 pub use answers::{
     Answers, DeclaredDependency, DependencyKind, Selection, check_answers, check_template_answers,
     initial_answer, resolve_unattended, template_answer_rule, usable_saved_answers,
 };
-pub use check::{Problem, Severity, TemplateFile, check, template_files};
+pub use check::{
+    Problem, Severity, TemplateFile, check, default_answers, rule_sources, template_files,
+};
 pub use config::{
     ConditionValue, ConfigValue, DependencyMap, Ecosystem, Field, FieldKind, FileRule, Include,
-    NEW_RULES_MINIMUM_CLI, PackageType, SelectOption, SourceConfig,
+    NEW_RULES_MINIMUM_CLI, PackageType, SelectOption, SourceConfig, import_alias_prefix,
 };
-pub use files::{destination, select_sources};
+pub use files::{destination, fallback_copies, select_sources};
+pub use schema::{SCHEMA_TEXT, SchemaError, validate};
 pub use template::{
     Case, MAX_TEMPLATE_FILE_BYTES, MAX_TEMPLATE_VALUE, Token, Tokens, is_template_value, tokens,
 };
