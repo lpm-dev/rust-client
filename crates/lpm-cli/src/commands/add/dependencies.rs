@@ -14,6 +14,23 @@ pub(super) struct DependencyRequirement {
     pub inserted: bool,
 }
 
+/// Whether an add wrote a new package.json entry or changed one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DependencyChange {
+    Added,
+    /// A new range, or a move to another section.
+    Updated,
+}
+
+/// A package.json entry an add wrote, as it now stands.
+#[derive(Debug, Clone)]
+pub(super) struct WrittenDependency {
+    pub name: String,
+    pub spec: String,
+    pub section: &'static str,
+    pub change: DependencyChange,
+}
+
 /// A dependency `lpm add` plans to install, and whether the package needs
 /// it to run or only to develop.
 #[derive(Debug, Clone)]
@@ -38,12 +55,16 @@ pub(super) struct DependencyOwnership<'a> {
 
 pub(super) struct DependencyOutcome {
     pub requirements: Vec<DependencyRequirement>,
-    pub inserted: Vec<(String, String)>,
+    /// The entries the add wrote to package.json.
+    pub written: Vec<WrittenDependency>,
     /// The install that delivered the dependencies, when one ran.
     pub completion: crate::commands::install::InstallCompletion,
     /// Entries other source packages' records list that now read
     /// differently: every record that lists one follows it.
     pub moved: Vec<MovedDependency>,
+    /// Entries this package owned that it removed, as the project has its
+    /// own entry for the package in the section it now wants.
+    pub yielded: Vec<super::plan::RemovedDependency>,
 }
 
 /// A package.json entry other source packages rely on, as an add left it.
@@ -345,9 +366,10 @@ pub(super) async fn handle_dependencies(
     if entries.is_empty() {
         return Ok(DependencyOutcome {
             requirements: Vec::new(),
-            inserted: Vec::new(),
+            written: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
+            yielded: Vec::new(),
         });
     }
 
@@ -367,9 +389,10 @@ pub(super) async fn handle_dependencies(
             );
             return Ok(DependencyOutcome {
                 requirements: Vec::new(),
-                inserted: Vec::new(),
+                written: Vec::new(),
                 completion: crate::commands::install::InstallCompletion::confirmed(),
                 moved: Vec::new(),
+                yielded: Vec::new(),
             });
         }
         Err(e) => {
@@ -407,6 +430,7 @@ pub(super) async fn handle_dependencies(
         YieldToProject {
             name: String,
             section: String,
+            spec: String,
             kept_section: &'static str,
             kept_spec: String,
             shared: bool,
@@ -471,6 +495,7 @@ pub(super) async fn handle_dependencies(
                     planned.push(PlannedEntry::YieldToProject {
                         name: name.clone(),
                         section: section.to_string(),
+                        spec,
                         kept_section: desired_section,
                         kept_spec,
                         shared,
@@ -614,8 +639,9 @@ pub(super) async fn handle_dependencies(
     // LPM lockfiles, the selected PM's lockfile, every Step-8 dest
     // file) and invalidating `.lpm/install-hash`.
     let mut requirements = Vec::with_capacity(planned.len());
-    let mut inserted = Vec::with_capacity(entries_needing_spec.len());
+    let mut written = Vec::with_capacity(entries_needing_spec.len());
     let mut moved = Vec::new();
+    let mut yielded = Vec::new();
     {
         let object = doc.as_object_mut().ok_or_else(|| {
             LpmError::PackageJson("package.json root must be a JSON object".to_string())
@@ -661,7 +687,12 @@ pub(super) async fn handle_dependencies(
                             serde_json::Value::String(desired_spec.clone()),
                         );
                         doc_mutated = true;
-                        inserted.push((name.clone(), desired_spec.clone()));
+                        written.push(WrittenDependency {
+                            name: name.clone(),
+                            spec: desired_spec.clone(),
+                            section: desired_section,
+                            change: DependencyChange::Updated,
+                        });
                     } else if previous_spec != *desired_spec {
                         object
                             .get_mut(&section)
@@ -672,7 +703,12 @@ pub(super) async fn handle_dependencies(
                                 serde_json::Value::String(desired_spec.clone()),
                             );
                         doc_mutated = true;
-                        inserted.push((name.clone(), desired_spec.clone()));
+                        written.push(WrittenDependency {
+                            name: name.clone(),
+                            spec: desired_spec.clone(),
+                            section: desired_section,
+                            change: DependencyChange::Updated,
+                        });
                     }
                     requirements.push(DependencyRequirement {
                         name: name.clone(),
@@ -695,7 +731,12 @@ pub(super) async fn handle_dependencies(
                         spec: spec.clone(),
                         section: "dependencies",
                     });
-                    inserted.push((name.clone(), spec.clone()));
+                    written.push(WrittenDependency {
+                        name: name.clone(),
+                        spec: spec.clone(),
+                        section: "dependencies",
+                        change: DependencyChange::Updated,
+                    });
                     requirements.push(DependencyRequirement {
                         name,
                         spec,
@@ -706,6 +747,7 @@ pub(super) async fn handle_dependencies(
                 PlannedEntry::YieldToProject {
                     name,
                     section,
+                    spec,
                     kept_section,
                     kept_spec,
                     shared,
@@ -723,6 +765,11 @@ pub(super) async fn handle_dependencies(
                         .expect("the owned entry was found in its section")
                         .remove(&name);
                     doc_mutated = true;
+                    yielded.push(super::plan::RemovedDependency {
+                        name: name.clone(),
+                        section,
+                        spec,
+                    });
                     requirements.push(DependencyRequirement {
                         name,
                         spec: kept_spec,
@@ -740,7 +787,12 @@ pub(super) async fn handle_dependencies(
                         serde_json::Value::String(desired_spec.clone()),
                     );
                     doc_mutated = true;
-                    inserted.push((name.clone(), desired_spec.clone()));
+                    written.push(WrittenDependency {
+                        name: name.clone(),
+                        spec: desired_spec.clone(),
+                        section,
+                        change: DependencyChange::Added,
+                    });
                     requirements.push(DependencyRequirement {
                         name: name.clone(),
                         spec: desired_spec.clone(),
@@ -790,9 +842,10 @@ pub(super) async fn handle_dependencies(
 
     Ok(DependencyOutcome {
         requirements,
-        inserted,
+        written,
         completion,
         moved,
+        yielded,
     })
 }
 

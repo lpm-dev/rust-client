@@ -24,7 +24,7 @@ use dependencies::{
     DependencyOutcome, DependencyOwnership, collect_source_pkg_deps, handle_dependencies,
     pm_lockfile_paths, preflight_no_manifest_with_deps, refresh_dependency_install,
 };
-use display::{dependencies_word, files_word, print_add_file, print_add_project_structure};
+use display::{files_word, print_add_file, print_add_project_structure};
 use lpm_common::LpmError;
 use lpm_registry::{RegistryClient, RouteTable};
 use paths::{
@@ -96,6 +96,12 @@ struct AddJsonOutput<'a> {
     security: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dependency_skills: Option<serde_json::Value>,
+    /// What the add did with files an earlier delivery wrote and this one
+    /// doesn't, as `--dry-run` reports it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stale_files: Vec<preview::FileAction>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dependencies_removed: Vec<plan::RemovedDependency>,
 }
 
 /// Splits the bare specifiers a plain copy uses into the package names they
@@ -390,6 +396,15 @@ fn validate_previous_file_provenance(
     }
 }
 
+/// A file an earlier delivery of the package wrote that this one doesn't,
+/// with what the add did about it.
+struct StaleChange {
+    path: PathBuf,
+    action: plan::StaleFileAction,
+    /// Kept because the project changed the file since it was delivered.
+    changed_in_project: bool,
+}
+
 fn reconcile_stale_source_files(
     project_dir: &Path,
     package: &str,
@@ -398,7 +413,7 @@ fn reconcile_stale_source_files(
     declared: &HashSet<PathBuf>,
     transaction: &mut crate::manifest_tx::ManifestTransaction,
     tracked_files: &mut Vec<(PathBuf, crate::added_sources_state::AddedSourceFile)>,
-) -> Result<Vec<PathBuf>, LpmError> {
+) -> Result<Vec<StaleChange>, LpmError> {
     let Some(previous) = previous else {
         return Ok(Vec::new());
     };
@@ -410,12 +425,18 @@ fn reconcile_stale_source_files(
         .collect::<HashSet<_>>();
 
     let mut reconciled = Vec::new();
+    let kept = |path: &Path, changed_in_project: bool| StaleChange {
+        path: path.to_path_buf(),
+        action: plan::StaleFileAction::Preserve,
+        changed_in_project,
+    };
     for (manifest_path, file) in &previous.files {
         if declared.contains(manifest_path) {
             continue;
         }
         if owned_by_other.contains(manifest_path) {
             tracked_files.push((manifest_path.clone(), file.clone()));
+            reconciled.push(kept(manifest_path, false));
             continue;
         }
 
@@ -423,6 +444,7 @@ fn reconcile_stale_source_files(
             crate::added_sources_state::resolve_tracked_manifest_path(project_dir, manifest_path)?;
         if file.installed_digest.is_none() {
             tracked_files.push((manifest_path.clone(), file.clone()));
+            reconciled.push(kept(manifest_path, false));
             continue;
         }
         let current_digest = match std::fs::symlink_metadata(&destination) {
@@ -430,7 +452,8 @@ fn reconcile_stale_source_files(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(LpmError::Io(error)),
         };
-        match plan::stale_file_action(false, file, current_digest.as_deref()) {
+        let action = plan::stale_file_action(false, file, current_digest.as_deref());
+        match action {
             plan::StaleFileAction::Remove => {
                 transaction
                     .snapshot_optional_path(&destination)
@@ -439,10 +462,18 @@ fn reconcile_stale_source_files(
                 transaction
                     .restore_only_if_current(&destination)
                     .map_err(LpmError::Io)?;
-                reconciled.push(manifest_path.clone());
+                reconciled.push(StaleChange {
+                    path: manifest_path.clone(),
+                    action,
+                    changed_in_project: false,
+                });
             }
             plan::StaleFileAction::Forget => {
-                reconciled.push(manifest_path.clone());
+                reconciled.push(StaleChange {
+                    path: manifest_path.clone(),
+                    action,
+                    changed_in_project: false,
+                });
             }
             plan::StaleFileAction::Restore => {
                 let recorded_backup = file.backup_path.as_deref().ok_or_else(|| {
@@ -479,10 +510,15 @@ fn reconcile_stale_source_files(
                 transaction
                     .restore_only_if_current(&backup)
                     .map_err(LpmError::Io)?;
-                reconciled.push(manifest_path.clone());
+                reconciled.push(StaleChange {
+                    path: manifest_path.clone(),
+                    action,
+                    changed_in_project: false,
+                });
             }
             plan::StaleFileAction::Preserve => {
-                tracked_files.push((manifest_path.clone(), file.clone()))
+                tracked_files.push((manifest_path.clone(), file.clone()));
+                reconciled.push(kept(manifest_path, true));
             }
         }
     }
@@ -495,10 +531,10 @@ fn reconcile_stale_dependencies(
     previous: Option<&crate::added_sources_state::AddedSourceRecord>,
     desired: &HashSet<&str>,
     transaction: &mut crate::manifest_tx::ManifestTransaction,
-) -> Result<bool, LpmError> {
+) -> Result<Vec<plan::RemovedDependency>, LpmError> {
     let stale = plan::stale_dependency_candidates(state, previous, desired);
     if stale.is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
 
     let manifest_path = project_dir.join("package.json");
@@ -511,8 +547,8 @@ fn reconcile_stale_dependencies(
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&content)).map_err(|error| {
             LpmError::PackageJson(format!("failed to parse package.json: {error}"))
         })?;
-    let changed = !plan::remove_unchanged_dependencies(&mut manifest, &stale)?.is_empty();
-    if changed {
+    let removed = plan::remove_unchanged_dependencies(&mut manifest, &stale)?;
+    if !removed.is_empty() {
         let mut body = serde_json::to_vec_pretty(&manifest).map_err(|error| {
             LpmError::PackageJson(format!("failed to serialize package.json: {error}"))
         })?;
@@ -523,7 +559,7 @@ fn reconcile_stale_dependencies(
             .restore_only_if_current(&manifest_path)
             .map_err(LpmError::Io)?;
     }
-    Ok(changed)
+    Ok(removed)
 }
 
 fn exclusively_owned_dependencies(
@@ -550,6 +586,68 @@ fn exclusively_owned_dependencies(
         })
         .map(|(name, dependency)| (name.clone(), dependency.clone()))
         .collect()
+}
+
+/// Prints what the add did to files: `+` for one it created, `~` for one it
+/// replaced or restored, `-` for one it removed, and a note for a file it
+/// kept because the project changed it.
+fn print_file_changes(
+    project_dir: &Path,
+    target_dir: &Path,
+    file_actions: &[(&str, &str, &'static str)],
+    stale_changes: &[StaleChange],
+    unchanged: usize,
+) {
+    let written = file_actions
+        .iter()
+        .filter(|(_, _, action)| *action != "skip")
+        .count();
+    let reconciled = stale_changes
+        .iter()
+        .filter(|change| change.action != plan::StaleFileAction::Preserve)
+        .count();
+    if written > 0 {
+        install_ui::done("Files copied");
+    } else if reconciled > 0 {
+        install_ui::done("Files updated");
+    }
+    for (_, destination, action) in file_actions {
+        match *action {
+            "create" => print_add_file(destination),
+            "overwrite" => display::print_replaced_file(destination, None),
+            _ => {}
+        }
+    }
+    // Paths in the record are the project's; show them from the install
+    // directory, as the copied files are.
+    let install_dir = target_dir.strip_prefix(project_dir).unwrap_or(target_dir);
+    let shown = |path: &Path| {
+        crate::added_sources_state::display_manifest_path(
+            path.strip_prefix(install_dir).unwrap_or(path),
+        )
+    };
+    for change in stale_changes {
+        match change.action {
+            plan::StaleFileAction::Remove => display::print_removed_file(&shown(&change.path)),
+            plan::StaleFileAction::Restore => {
+                display::print_replaced_file(&shown(&change.path), Some("your original restored"))
+            }
+            plan::StaleFileAction::Preserve if change.changed_in_project => {
+                install_ui::skipped_untrusted(&format!(
+                    "kept {}: it changed since lpm add delivered it",
+                    shown(&change.path)
+                ));
+            }
+            _ => {}
+        }
+    }
+    if unchanged > 0 {
+        install_ui::skipped_untrusted(&format!(
+            "{} {} unchanged",
+            unchanged,
+            files_word(unchanged)
+        ));
+    }
 }
 
 /// What `lpm add` adds: the argument typed on the command line, or a
@@ -1640,23 +1738,7 @@ async fn run_locked(
         ));
     }
 
-    if !json_output {
-        install_ui::done("Files copied");
-        for (_, dest_rel, action) in &file_actions {
-            if *action != "skip" {
-                print_add_file(dest_rel);
-            }
-        }
-        if skipped > 0 {
-            install_ui::skipped_untrusted(&format!(
-                "{} {} unchanged",
-                skipped,
-                files_word(skipped)
-            ));
-        }
-    }
-
-    let reconciled_stale_files = reconcile_stale_source_files(
+    let stale_changes = reconcile_stale_source_files(
         project_dir,
         &package_state_key,
         &added_sources_state,
@@ -1665,6 +1747,15 @@ async fn run_locked(
         &mut tx,
         &mut tracked_files,
     )?;
+    if !json_output {
+        print_file_changes(
+            project_dir,
+            &target_dir,
+            &file_actions,
+            &stale_changes,
+            skipped,
+        );
+    }
 
     let desired_dependency_names: HashSet<&str> = planned_dependency_entries
         .iter()
@@ -1672,8 +1763,8 @@ async fn run_locked(
         .collect();
     let exclusively_owned_dependencies =
         exclusively_owned_dependencies(&added_sources_state, previous_package_record.as_ref());
-    let removed_stale_dependencies = if no_install_deps {
-        false
+    let mut removed_stale_dependencies = if no_install_deps {
+        Vec::new()
     } else {
         reconcile_stale_dependencies(
             project_dir,
@@ -1734,9 +1825,10 @@ async fn run_locked(
         // below surfaces what the user should add themselves.
         DependencyOutcome {
             requirements: Vec::new(),
-            inserted: Vec::new(),
+            written: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
+            yielded: Vec::new(),
         }
     } else {
         let count = planned_dependency_entries.len();
@@ -1747,9 +1839,10 @@ async fn run_locked(
         }
         DependencyOutcome {
             requirements: Vec::new(),
-            inserted: Vec::new(),
+            written: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
+            yielded: Vec::new(),
         }
     };
     // Every other record that lists an entry this add rewrote follows it,
@@ -1764,9 +1857,9 @@ async fn run_locked(
         }
     }
     let installed_with_lpm = effective_pm == PackageManager::Lpm
-        && (removed_stale_dependencies || !dependency_outcome.requirements.is_empty());
+        && (!removed_stale_dependencies.is_empty() || !dependency_outcome.requirements.is_empty());
     let mut completion = dependency_outcome.completion;
-    if removed_stale_dependencies && dependency_outcome.requirements.is_empty() {
+    if !removed_stale_dependencies.is_empty() && dependency_outcome.requirements.is_empty() {
         completion.merge(
             refresh_dependency_install(
                 client,
@@ -1780,11 +1873,23 @@ async fn run_locked(
             .await?,
         );
     }
-    let installed_deps = &dependency_outcome.inserted;
-    let dep_count = installed_deps.len();
+    removed_stale_dependencies.extend(dependency_outcome.yielded);
+    let written_dependencies = &dependency_outcome.written;
     if !json_output {
-        for (name, spec) in installed_deps {
-            install_ui::plus(name, spec, None);
+        let dev = |section: &str| (section == "devDependencies").then_some("(dev)");
+        for dependency in written_dependencies {
+            let section = dev(dependency.section);
+            match dependency.change {
+                dependencies::DependencyChange::Added => {
+                    install_ui::plus(&dependency.name, &dependency.spec, section);
+                }
+                dependencies::DependencyChange::Updated => {
+                    install_ui::tilde(&dependency.name, &dependency.spec, section);
+                }
+            }
+        }
+        for dependency in &removed_stale_dependencies {
+            install_ui::minus(&dependency.name, None, dev(&dependency.section));
         }
     }
 
@@ -1866,7 +1971,10 @@ async fn run_locked(
         tracked_files.iter().map(|(path, _)| path.as_path()),
     );
     let reconciled_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
-        reconciled_stale_files.iter().map(PathBuf::as_path),
+        stale_changes
+            .iter()
+            .filter(|change| change.action != plan::StaleFileAction::Preserve)
+            .map(|change| change.path.as_path()),
     );
     let mut stale_owned_directories = Vec::new();
     if let Some(previous) = previous_package_record.as_ref() {
@@ -2053,7 +2161,7 @@ async fn run_locked(
                 .to_string(),
             files_copied: copied,
             files_skipped: skipped,
-            dependencies_installed: dep_count,
+            dependencies_installed: written_dependencies.len(),
             external_imports: &external_imports,
             unresolved_imports: &unresolved_imports,
             config: &inline_config,
@@ -2066,6 +2174,14 @@ async fn run_locked(
                 .as_ref()
                 .filter(|reconciled| !reconciled.is_quiet() || reconciled.unchanged > 0)
                 .map(crate::dependency_skills::report_json),
+            stale_files: stale_changes
+                .iter()
+                .map(|change| preview::FileAction {
+                    path: change.path.to_string_lossy().replace('\\', "/"),
+                    action: change.action.as_str(),
+                })
+                .collect(),
+            dependencies_removed: removed_stale_dependencies,
         };
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
@@ -2081,13 +2197,37 @@ async fn run_locked(
         if ver_meta.has_security_issues() {
             print_security_warnings(&target.display(), &version, &ver_meta);
         }
+        let counts = display::ChangeCounts {
+            files_added: file_actions
+                .iter()
+                .filter(|(_, _, action)| *action == "create")
+                .count(),
+            files_updated: file_actions
+                .iter()
+                .filter(|(_, _, action)| *action == "overwrite")
+                .count()
+                + stale_changes
+                    .iter()
+                    .filter(|change| change.action == plan::StaleFileAction::Restore)
+                    .count(),
+            files_removed: stale_changes
+                .iter()
+                .filter(|change| change.action == plan::StaleFileAction::Remove)
+                .count(),
+            dependencies_added: written_dependencies
+                .iter()
+                .filter(|dependency| dependency.change == dependencies::DependencyChange::Added)
+                .count(),
+            dependencies_updated: written_dependencies
+                .iter()
+                .filter(|dependency| dependency.change == dependencies::DependencyChange::Updated)
+                .count(),
+            dependencies_removed: removed_stale_dependencies.len(),
+        };
         let elapsed = install_ui::green(&install_ui::format_duration(add_started.elapsed()));
         install_ui::done_line(crate::install_ui::terminal_line!(
-            "Done · added {} {} and {} {} in {}",
-            copied,
-            files_word(copied),
-            dep_count,
-            dependencies_word(dep_count),
+            "Done · {} in {}",
+            counts.describe(),
             elapsed
         ));
     }

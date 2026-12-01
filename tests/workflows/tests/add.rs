@@ -466,6 +466,70 @@ async fn a_rerun_without_answers_keeps_the_answers_the_last_add_saved() {
 }
 
 #[tokio::test]
+async fn a_rerun_lists_the_files_it_replaced_and_removed() {
+    let mock = MockRegistry::start().await;
+    let package = "rerun-output-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({
+            "configSchema": {
+                "parts": {"type": "select", "multiSelect": true, "options": ["a", "b"]},
+                "dates": {"type": "select", "options": ["intl", "dayjs"], "required": true, "default": "intl"}
+            },
+            "files": [
+                {"src": "a.ts", "include": "when", "condition": {"parts": "a"}},
+                {"src": "b.ts", "include": "when", "condition": {"parts": "b"}},
+                {"src": "intl.ts", "dest": "date.ts", "include": "when", "condition": {"dates": "intl"}},
+                {"src": "dayjs.ts", "dest": "date.ts", "include": "when", "condition": {"dates": "dayjs"}}
+            ]
+        }),
+        &[
+            ("a.ts", b"a"),
+            ("b.ts", b"b"),
+            ("intl.ts", b"intl"),
+            ("dayjs.ts", b"dayjs"),
+        ],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    let add = |spec: &str, json: bool| {
+        let mut command = lpm_with_registry(&project, &mock.url());
+        command.args(["add", spec, "--path", "vendor", "--yes", "--no-skills"]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    add(&format!("{package}?parts=a,b&dates=intl"), false);
+
+    let output = add(&format!("{package}?parts=a&dates=dayjs"), false);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("~ date.ts"), "{stderr}");
+    assert!(stderr.contains("- b.ts"), "{stderr}");
+    assert!(stderr.contains("1 file unchanged"), "{stderr}");
+    assert!(
+        stderr.contains("Done · updated 1 file, removed 1 file in"),
+        "{stderr}"
+    );
+
+    let output = add(&format!("{package}?parts=&dates=dayjs"), true);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["stale_files"],
+        json!([{"path": "vendor/a.ts", "action": "remove"}])
+    );
+    assert!(report.get("dependencies_removed").is_none(), "{report:#}");
+}
+
+#[tokio::test]
 async fn a_saved_answer_the_new_version_rejects_falls_back_to_the_default_with_a_warning() {
     let mock = MockRegistry::start().await;
     let package = "rejected-saved-answer-source";
@@ -2230,6 +2294,89 @@ async fn lpm_add_json_envelope_with_simple_source_pkg_matches_snapshot() {
         ],
     }, {
         insta::assert_json_snapshot!("add_json_envelope_simple_source_pkg", envelope);
+    });
+}
+
+/// A re-run's envelope also lists what it took out of the project:
+/// `stale_files` and `dependencies_removed`, each present only when it
+/// isn't empty.
+#[tokio::test]
+async fn lpm_add_json_envelope_of_a_rerun_that_removes_a_file_and_a_dependency_matches_snapshot() {
+    let mock = MockRegistry::start().await;
+    let package = "rerun-snap-source";
+    let leaf = "rerun-snap-leaf";
+    let source = |version: &str, config: serde_json::Value| {
+        make_source_pkg_tarball(package, version, config, &[("a.ts", b"a"), ("b.ts", b"b")])
+    };
+    let first = source(
+        "1.0.0",
+        json!({"files": [{"src": "a.ts"}, {"src": "b.ts", "dependencies": [format!("{leaf}@1.0.0")]}]}),
+    );
+    let second = source("2.0.0", json!({"files": [{"src": "a.ts"}]}));
+    let source_metadata = json!({
+        "name": package,
+        "dist-tags": {"latest": "2.0.0"},
+        "versions": {
+            "1.0.0": {"name": package, "version": "1.0.0", "dist": {"tarball": mock.tarball_url(package, "1.0.0"), "integrity": compute_integrity(&first)}},
+            "2.0.0": {"name": package, "version": "2.0.0", "dist": {"tarball": mock.tarball_url(package, "2.0.0"), "integrity": compute_integrity(&second)}}
+        }
+    });
+    mock.with_package_metadata_and_tarballs(
+        package,
+        source_metadata.clone(),
+        &[("1.0.0", first), ("2.0.0", second)],
+    )
+    .await;
+    let leaf_tarball = make_tarball_from_pkg_json(json!({"name": leaf, "version": "1.0.0"}), &[]);
+    let leaf_metadata = mock
+        .mount_full_package_metadata_routes(
+            leaf,
+            "1.0.0",
+            &[("1.0.0", json!({}), Some(leaf_tarball))],
+        )
+        .await;
+    mock.with_batch_metadata(vec![source_metadata, leaf_metadata])
+        .await;
+    let project = TempProject::empty(r#"{"name":"rerun-snap","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@1.0.0"),
+            "--path",
+            "vendor",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@2.0.0"),
+            "--path",
+            "vendor",
+            "--yes",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["stale_files"][0]["action"], "remove");
+    assert_eq!(envelope["stale_files"][0]["path"], "vendor/b.ts");
+    assert_eq!(envelope["dependencies_removed"][0]["name"], leaf);
+    assert_eq!(envelope["dependencies_installed"], 0);
+    insta::with_settings!({
+        filters => vec![(r"http://127\.0\.0\.1:\d+", "[REGISTRY]")],
+    }, {
+        insta::assert_json_snapshot!("add_json_envelope_rerun_removals", envelope);
     });
 }
 
@@ -4705,13 +4852,27 @@ async fn add_new_version_removes_unchanged_dependency_dropped_by_the_package() {
         .await;
     let project = TempProject::empty(r#"{"name":"host","version":"1.0.0","dependencies":{}}"#);
 
-    for spec in [format!("{package}@1.0.0"), format!("{package}@2.0.0")] {
-        lpm_with_registry(&project, &mock.url())
-            .args(["add", &spec, "--yes", "--no-skills"])
-            .assert()
-            .success();
-    }
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@1.0.0"), "--yes", "--no-skills"])
+        .assert()
+        .success();
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@2.0.0"),
+            "--yes",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
 
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["dependencies_removed"],
+        json!([{"name": dependency, "section": "dependencies", "spec": "1.0.0"}])
+    );
     let manifest: serde_json::Value =
         serde_json::from_str(&project.read_file("package.json")).unwrap();
     assert!(manifest["dependencies"].get(dependency).is_none());
@@ -5013,7 +5174,12 @@ async fn mount_sources_sharing_a_leaf_with_specs(
     mock.with_batch_metadata(batch).await;
 }
 
-fn add_source_version(project: &TempProject, registry: &str, package: &str, version: &str) {
+fn add_source_version(
+    project: &TempProject,
+    registry: &str,
+    package: &str,
+    version: &str,
+) -> std::process::Output {
     lpm_with_registry(project, registry)
         .args([
             "add",
@@ -5022,7 +5188,9 @@ fn add_source_version(project: &TempProject, registry: &str, package: &str, vers
             "--no-skills",
         ])
         .assert()
-        .success();
+        .success()
+        .get_output()
+        .clone()
 }
 
 fn manifest_and_record(project: &TempProject) -> (serde_json::Value, serde_json::Value) {
@@ -5083,8 +5251,14 @@ async fn a_runtime_need_moves_another_source_package_s_dev_entry_to_dependencies
     let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
 
     add_source_version(&project, &mock.url(), "promoting-dev", "1.0.0");
-    add_source_version(&project, &mock.url(), "promoting-runtime", "1.0.0");
+    let output = add_source_version(&project, &mock.url(), "promoting-runtime", "1.0.0");
 
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&format!("~ {leaf}@1.0.0\n")), "{stderr}");
+    assert!(
+        stderr.contains("Done · added 1 file, updated 1 dependency in"),
+        "{stderr}"
+    );
     let (manifest, record) = manifest_and_record(&project);
     assert_eq!(manifest["dependencies"][leaf], "1.0.0", "{manifest:#}");
     assert!(
@@ -5156,8 +5330,15 @@ async fn an_owned_dev_entry_yields_to_the_project_s_own_runtime_entry() {
         &serde_json::to_string_pretty(&manifest).unwrap(),
     );
 
-    add_source_version(&project, &mock.url(), "yield-up-source", "2.0.0");
+    let output = add_source_version(&project, &mock.url(), "yield-up-source", "2.0.0");
 
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&format!("- {leaf} (dev)")), "{stderr}");
+    assert!(!stderr.contains(&format!("~ {leaf}")), "{stderr}");
+    assert!(
+        stderr.contains("Done · removed 1 dependency in"),
+        "{stderr}"
+    );
     let (manifest, record) = manifest_and_record(&project);
     assert_eq!(manifest["dependencies"][leaf], "^1.0.0", "{manifest:#}");
     assert!(
@@ -5243,6 +5424,36 @@ async fn a_new_range_on_a_shared_entry_keeps_the_other_record_able_to_take_it_ov
     assert_eq!(manifest["dependencies"][leaf], "^1.0.0", "{manifest:#}");
     let other = &record["packages"]["shared-range-other"]["dependencies"][leaf];
     assert_eq!(other["inserted"], true);
+}
+
+#[tokio::test]
+async fn an_owned_entry_that_moves_section_is_shown_as_an_updated_dependency() {
+    let mock = MockRegistry::start().await;
+    let leaf = "moving-section-leaf";
+    mount_sources_sharing_a_leaf(
+        &mock,
+        leaf,
+        &[(
+            "moving-section-source",
+            &[("1.0.0", "dependencies"), ("2.0.0", "devDependencies")],
+        )],
+    )
+    .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    add_source_version(&project, &mock.url(), "moving-section-source", "1.0.0");
+
+    let output = add_source_version(&project, &mock.url(), "moving-section-source", "2.0.0");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("~ {leaf}@1.0.0 (dev)")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(&format!("+ {leaf}")), "{stderr}");
+    assert!(
+        stderr.contains("Done · updated 1 dependency in"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]
