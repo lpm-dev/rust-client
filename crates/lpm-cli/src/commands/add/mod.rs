@@ -292,17 +292,18 @@ fn validate_destination_plan(
     Ok(destinations)
 }
 
-/// The directories under `project_dir` that `path` needs and that don't exist
-/// yet, deepest first, under the real path of their nearest existing ancestor.
-/// The add creates them there when an in-project symlink is on the way, so
-/// the recovery journal records the directories it will have to remove.
-fn missing_path_directories(project_dir: &Path, path: &Path) -> Vec<PathBuf> {
+/// The directories under `root_canonical`, the project's real path, that `path`
+/// needs and that don't exist yet, deepest first, under the real path of their
+/// nearest existing ancestor. The add creates them there when an in-project
+/// symlink is on the way, so the recovery journal records the directories it
+/// will have to remove.
+fn missing_path_directories(root_canonical: &Path, path: &Path) -> Vec<PathBuf> {
     let mut missing = Vec::new();
     let Some(mut directory) = path.parent() else {
         return missing;
     };
-    while directory.starts_with(project_dir)
-        && directory != project_dir
+    while directory.starts_with(root_canonical)
+        && directory != root_canonical
         && directory.symlink_metadata().is_err()
     {
         missing.push(directory.to_path_buf());
@@ -316,11 +317,10 @@ fn missing_path_directories(project_dir: &Path, path: &Path) -> Vec<PathBuf> {
     }
     // An ancestor that doesn't resolve inside the project, such as a dangling
     // symlink, is one the add can't create directories through either.
-    let (Ok(mut resolved), Ok(root)) = (directory.canonicalize(), project_dir.canonicalize())
-    else {
+    let Ok(mut resolved) = directory.canonicalize() else {
         return Vec::new();
     };
-    if !resolved.starts_with(&root) {
+    if !resolved.starts_with(root_canonical) {
         return Vec::new();
     }
     let names: Vec<_> = missing
@@ -1546,12 +1546,11 @@ async fn run_locked(
                     &package_state_key,
                     &manifest_path,
                 );
-                let absolute_backup = project_dir.join(&backup_path);
-                crate::install_recovery::record_source_directories(&missing_path_directories(
-                    project_dir,
-                    &absolute_backup,
-                ))?;
-                tx.remove_dirs_on_rollback(missing_path_directories(project_dir, &absolute_backup));
+                let absolute_backup = project_root_canonical.join(&backup_path);
+                let backup_directories =
+                    missing_path_directories(&project_root_canonical, &absolute_backup);
+                crate::install_recovery::record_source_directories(&backup_directories)?;
+                tx.remove_dirs_on_rollback(backup_directories);
                 tx.snapshot_optional_path(&absolute_backup)
                     .map_err(|error| {
                         LpmError::Io(std::io::Error::new(
