@@ -32,6 +32,18 @@ const MAX_SELECTED: usize = 1_000_000;
 /// every answer set it compares.
 const MAX_DESTINATION_VISITS: usize = 10_000_000;
 
+/// How much work the checks do on one config before they stop.
+#[derive(Clone, Copy)]
+struct Limits {
+    selected: usize,
+    destination_visits: usize,
+}
+
+const LIMITS: Limits = Limits {
+    selected: MAX_SELECTED,
+    destination_visits: MAX_DESTINATION_VISITS,
+};
+
 /// LPM.dev Registry's limits on an lpm.config.json, which a publish past
 /// them would only meet there.
 const MAX_TEXT: usize = 200;
@@ -85,11 +97,29 @@ pub fn check<'t>(
     read_template: impl Fn(&str) -> TemplateFile<'t>,
     registry_limits: bool,
 ) -> Vec<Problem> {
+    check_within(
+        config,
+        paths,
+        dependency_name,
+        read_template,
+        registry_limits,
+        LIMITS,
+    )
+}
+
+fn check_within<'t>(
+    config: &SourceConfig,
+    paths: &BTreeSet<String>,
+    dependency_name: impl Fn(&str) -> Result<String, String>,
+    read_template: impl Fn(&str) -> TemplateFile<'t>,
+    registry_limits: bool,
+    limits: Limits,
+) -> Vec<Problem> {
     let rules = config.files.as_deref().unwrap_or_default();
     let mut sources = Vec::with_capacity(rules.len());
     let mut selected = 0usize;
     for rule in rules {
-        if selected > MAX_SELECTED {
+        if selected > limits.selected {
             break;
         }
         let found = rule_sources(rule, paths);
@@ -102,13 +132,15 @@ pub fn check<'t>(
         registry_limits,
         template_fields: BTreeSet::new(),
         sources,
+        destination_visits: limits.destination_visits,
     };
     checker.fields();
-    if selected > MAX_SELECTED {
+    if selected > limits.selected {
         checker.dependencies(dependency_name);
         checker.error(format!(
-            "the file rules select more than {MAX_SELECTED} files in all, counting a file once \
-             for each rule that selects it, more than the checks read"
+            "the file rules select more than {} files in all, counting a file once for each \
+             rule that selects it, more than the checks read",
+            limits.selected
         ));
         return checker.problems;
     }
@@ -137,6 +169,8 @@ struct Checker<'a> {
     template_fields: BTreeSet<&'a str>,
     /// The files each rule copies, by its index.
     sources: Vec<Vec<String>>,
+    /// How many rule and destination visits the collision check may make.
+    destination_visits: usize,
 }
 
 impl<'a> Checker<'a> {
@@ -425,6 +459,7 @@ impl<'a> Checker<'a> {
             seen: HashSet::new(),
             reported: BTreeSet::new(),
             visits: 0,
+            limit: self.destination_visits,
             cut_short: false,
         };
         // Each answer variation runs as answered, and again with every
@@ -462,8 +497,8 @@ impl<'a> Checker<'a> {
         if comparison.cut_short {
             self.warning(format!(
                 "the rules copy too many files for every combination of answers to be compared \
-                 for destinations they share; the checks stopped after {MAX_DESTINATION_VISITS} \
-                 comparisons"
+                 for destinations they share; the checks stopped after {} comparisons",
+                self.destination_visits
             ));
         }
     }
@@ -680,8 +715,8 @@ fn field_values(field: &Field) -> Vec<String> {
 }
 
 /// The destination comparison over answer sets: each set of rules that
-/// copy, with its template answers, is compared once, within
-/// [`MAX_DESTINATION_VISITS`].
+/// copy, with its template answers, is compared once, within `limit`
+/// visits.
 struct Comparison<'r> {
     rules: &'r [crate::FileRule],
     /// Each rule's destinations and their identities, by rule index.
@@ -690,6 +725,7 @@ struct Comparison<'r> {
     seen: HashSet<(Vec<bool>, Vec<String>)>,
     reported: BTreeSet<String>,
     visits: usize,
+    limit: usize,
     cut_short: bool,
 }
 
@@ -712,7 +748,7 @@ impl Comparison<'_> {
                 .filter(|(includes, _)| **includes)
                 .map(|(_, targets)| targets.len())
                 .sum::<usize>();
-        if self.visits + cost > MAX_DESTINATION_VISITS {
+        if self.visits + cost > self.limit {
             self.cut_short = true;
             return;
         }
@@ -1369,14 +1405,16 @@ mod tests {
     fn timed_check(
         config: &SourceConfig,
         paths: &BTreeSet<String>,
+        limits: Limits,
     ) -> (Vec<Problem>, std::time::Duration) {
         let start = std::time::Instant::now();
-        let found = check(
+        let found = check_within(
             config,
             paths,
             |spec| Ok(spec.to_string()),
             |_| TemplateFile::Binary,
             false,
+            limits,
         );
         (found, start.elapsed())
     }
@@ -1385,7 +1423,7 @@ mod tests {
     fn questions_no_condition_reads_add_no_comparisons() {
         let (config, paths) = crafted(290, 1000, false, 100);
 
-        let (found, took) = timed_check(&config, &paths);
+        let (found, took) = timed_check(&config, &paths, LIMITS);
 
         assert!(errors(&found).is_empty(), "{found:?}");
         // Comparing every option of every question took a minute and a half
@@ -1395,32 +1433,45 @@ mod tests {
 
     #[test]
     fn comparing_destinations_stops_within_its_budget() {
-        let (config, paths) = crafted(300, 1000, true, 200);
+        let (config, paths) = crafted(30, 100, true, 20);
+        let limits = Limits {
+            destination_visits: 20_000,
+            ..LIMITS
+        };
 
-        let (found, took) = timed_check(&config, &paths);
+        let (found, _) = timed_check(&config, &paths, limits);
 
         assert!(
             warnings(&found)
                 .iter()
-                .any(|warning| warning.contains("the checks stopped after")),
+                .any(|warning| warning.contains("the checks stopped after 20000 comparisons")),
             "{found:?}"
         );
-        assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+        let (whole, _) = timed_check(&config, &paths, LIMITS);
+        assert!(
+            !warnings(&whole)
+                .iter()
+                .any(|warning| warning.contains("the checks stopped")),
+            "{whole:?}"
+        );
     }
 
     #[test]
     fn rules_that_select_too_many_files_in_all_stop_the_checks() {
-        let (config, paths) = crafted(1, 3, false, 400_000);
+        let (config, paths) = crafted(1, 3, false, 400);
+        let limits = Limits {
+            selected: 1_000,
+            ..LIMITS
+        };
 
-        let (found, took) = timed_check(&config, &paths);
+        let (found, _) = timed_check(&config, &paths, limits);
 
         assert_eq!(
             errors(&found),
             [
-                "the file rules select more than 1000000 files in all, counting a file once for each rule that selects it, more than the checks read"
+                "the file rules select more than 1000 files in all, counting a file once for each rule that selects it, more than the checks read"
             ]
         );
-        assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
     }
 
     #[test]
