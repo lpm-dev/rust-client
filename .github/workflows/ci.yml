@@ -386,6 +386,7 @@ jobs:
       - name: Credential store compatibility with keyring 3
         run: |
           bash scripts/ci/install-apt-packages.sh --no-install-recommends gnome-keyring dbus-daemon
+          cargo test --locked -p lpm-keyring --test keyring3_compatibility --no-run
           bash scripts/ci/with-unlocked-gnome-keyring.sh cargo test --locked -p lpm-keyring --test keyring3_compatibility -- --ignored
 
       - name: Install nextest
