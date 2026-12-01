@@ -428,6 +428,7 @@ test("the cargo cache keeps only third-party build output", () => {
   assert.match(stepCondition(steps[store]) ?? "", /steps\.fetch\.outcome != 'failure'/);
   assert.match(stepCondition(steps[store]) ?? "", /steps\.fetch\.outputs\.skip != 'true'/, "a job without the pinned toolchain leaves the save to another");
   assert.match(steps[fetch], /tr -d '\\r' < rust-toolchain\.toml/, "Windows checks rust-toolchain.toml out with CRLF line endings");
+  assert.match(steps[fetch], /2>\/dev\/null \|\| true\)/, "a missing pin must reach the skip, not end the step first");
   assert.match(steps[fetch], /if \[ -z "\$pinned" \] \|\|/, "an unreadable pin must skip the save, not match every toolchain");
 
   assert.match(steps[prune], /^        rm -rf target\/nextest$/m, "a saved cache must not carry one run's test reports into another");

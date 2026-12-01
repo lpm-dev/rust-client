@@ -63,7 +63,7 @@ runs:
       run: |
         set -euo pipefail
         # Windows checks the pin out with CRLF line endings.
-        pinned=$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\(.*\)"$/\1/p')
+        pinned=$({ tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\(.*\)"$/\1/p'; } 2>/dev/null || true)
         installed=$(rustup toolchain list)
         if [ -z "$pinned" ] || ! grep -qF -- "$pinned-" <<<"$installed"; then
           echo "::notice::The pinned toolchain ${pinned:-(unreadable)} isn't installed here; another job saves the registry cache."
