@@ -390,10 +390,6 @@ impl CreatedDirectoryRollback {
         })
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.directories.is_empty()
-    }
-
     pub(super) fn rollback_best_effort(&mut self) {
         let cleanup = self.cleanup();
         if !cleanup.is_empty() {

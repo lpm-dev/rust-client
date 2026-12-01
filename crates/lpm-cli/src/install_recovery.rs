@@ -701,21 +701,8 @@ pub(crate) fn enable_source_recovery() {
     });
 }
 
-/// Whether the active recovery journals source files, and with them the
-/// directories created for them, which it removes once it has restored the
-/// files.
-pub(crate) fn sources_are_journaled() -> bool {
-    ACTIVE
-        .try_with(|recovery| {
-            recovery
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .sources
-                .is_some()
-        })
-        .unwrap_or(false)
-}
-
+/// Records the directories `lpm add` is about to create for source files,
+/// under their real paths, so a rollback removes the ones still empty.
 pub(crate) fn record_source_directories(paths: &[PathBuf]) -> io::Result<()> {
     ACTIVE
         .try_with(|recovery| {

@@ -1537,26 +1537,24 @@ fn project_files(root: &std::path::Path) -> std::collections::BTreeSet<std::path
     files
 }
 
-#[tokio::test]
-async fn a_source_add_whose_dependency_does_not_resolve_leaves_the_project_as_it_was() {
-    let mock = MockRegistry::start().await;
-    mount_source_package_with_dependencies(&mock, "unknown-dep-source", &["unknown-source-dep"])
-        .await;
-    let project =
-        TempProject::empty(r#"{"name":"add-unknown-dep","version":"1.0.0","dependencies":{}}"#);
+/// Runs a failing source add of `package` with `extra` arguments and checks
+/// what every failed add must leave: the project's files as they were, no
+/// pending install recovery, no reported rollback failure, and the
+/// dependency's own error rather than a recovery error. Returns stderr.
+fn assert_failed_add_leaves_the_project(
+    project: &TempProject,
+    registry: &str,
+    package: &str,
+    extra: &[&str],
+) -> String {
     let before = project_files(project.path());
-
-    let output = lpm_with_registry(&project, &mock.url())
-        .args([
-            "add",
-            "unknown-dep-source?withDependencies=true",
-            "--yes",
-            "--no-skills",
-        ])
+    let output = lpm_with_registry(project, registry)
+        .env("RUST_LOG", "lpm=warn")
+        .args(["add", package, "--yes", "--no-skills"])
+        .args(extra)
         .output()
         .expect("run lpm add");
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(output.status.code(), Some(1), "stderr:\n{stderr}");
     assert_eq!(
         project_files(project.path()),
@@ -1564,15 +1562,57 @@ async fn a_source_add_whose_dependency_does_not_resolve_leaves_the_project_as_it
         "the failed add left files behind; stderr:\n{stderr}"
     );
     assert!(
+        !project.path().join(".lpm/install-recovery").exists(),
+        "the failed add left install recovery pending; stderr:\n{stderr}"
+    );
+    assert!(
         !stderr.contains("rollback was incomplete"),
         "the rollback reported leftovers:\n{stderr}"
     );
+    assert!(
+        !stderr.contains("Recovery files"),
+        "a recovery error replaced the add's own error:\n{stderr}"
+    );
+    stderr
+}
+
+#[tokio::test]
+async fn a_failed_source_add_restores_the_project_without_reporting_a_failed_rollback() {
+    let mock = MockRegistry::start().await;
+    mount_source_package_with_dependencies(&mock, "unknown-dep-source", &["unknown-source-dep"])
+        .await;
+    let project =
+        TempProject::empty(r#"{"name":"add-unknown-dep","version":"1.0.0","dependencies":{}}"#);
+
+    let stderr = assert_failed_add_leaves_the_project(
+        &project,
+        &mock.url(),
+        "unknown-dep-source?withDependencies=true",
+        &[],
+    );
+    assert!(stderr.contains("unknown-source-dep"), "{stderr}");
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_source_add_removes_the_directories_it_created_behind_an_in_project_symlink() {
     let mock = MockRegistry::start().await;
+    mount_nested_source_package(&mock).await;
+    let project =
+        TempProject::empty(r#"{"name":"add-symlinked","version":"1.0.0","dependencies":{}}"#);
+    std::fs::create_dir(project.path().join("ui")).unwrap();
+    std::os::unix::fs::symlink("ui", project.path().join("components")).unwrap();
+
+    let stderr = assert_failed_add_leaves_the_project(
+        &project,
+        &mock.url(),
+        "nested-source?withDependencies=true",
+        &[],
+    );
+    assert!(stderr.contains("unknown-source-dep"), "{stderr}");
+}
+
+async fn mount_nested_source_package(mock: &MockRegistry) {
     let tarball = make_source_pkg_tarball(
         "nested-source",
         "1.0.0",
@@ -1585,32 +1625,61 @@ async fn a_failed_source_add_removes_the_directories_it_created_behind_an_in_pro
         &[("nested/Source.jsx", b"export const Source = () => null;\n")],
     );
     mock.with_package("nested-source", "1.0.0", &tarball).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_source_add_through_a_symlinked_path_leaves_later_installs_working() {
+    let mock = MockRegistry::start().await;
+    mount_nested_source_package(&mock).await;
     let project =
-        TempProject::empty(r#"{"name":"add-symlinked","version":"1.0.0","dependencies":{}}"#);
-    std::fs::create_dir(project.path().join("ui")).unwrap();
-    std::os::unix::fs::symlink("ui", project.path().join("components")).unwrap();
-    let before = project_files(project.path());
+        TempProject::empty(r#"{"name":"add-linked-path","version":"1.0.0","dependencies":{}}"#);
+    std::fs::create_dir(project.path().join("real")).unwrap();
+    std::os::unix::fs::symlink("real", project.path().join("link")).unwrap();
 
-    let output = lpm_with_registry(&project, &mock.url())
-        .args([
-            "add",
-            "nested-source?withDependencies=true",
-            "--yes",
-            "--no-skills",
-        ])
-        .output()
-        .expect("run lpm add");
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "stderr:\n{stderr}");
-    assert_eq!(
-        project_files(project.path()),
-        before,
-        "the failed add left files behind; stderr:\n{stderr}"
+    let stderr = assert_failed_add_leaves_the_project(
+        &project,
+        &mock.url(),
+        "nested-source?withDependencies=true",
+        &["--path", "link/ui"],
     );
+    assert!(stderr.contains("unknown-source-dep"), "{stderr}");
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills"])
+        .output()
+        .expect("run lpm install");
     assert!(
-        !stderr.contains("rollback was incomplete"),
-        "the rollback reported leftovers:\n{stderr}"
+        install.status.success(),
+        "a later install failed:\n{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_source_add_through_a_dangling_symlink_fails_without_leaving_recovery_pending() {
+    let mock = MockRegistry::start().await;
+    mount_nested_source_package(&mock).await;
+    let project =
+        TempProject::empty(r#"{"name":"add-dangling-path","version":"1.0.0","dependencies":{}}"#);
+    std::os::unix::fs::symlink("missing", project.path().join("dangling")).unwrap();
+
+    assert_failed_add_leaves_the_project(
+        &project,
+        &mock.url(),
+        "nested-source?withDependencies=true",
+        &["--path", "dangling/ui"],
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills"])
+        .output()
+        .expect("run lpm install");
+    assert!(
+        install.status.success(),
+        "a later install failed:\n{}",
+        String::from_utf8_lossy(&install.stderr)
     );
 }
 

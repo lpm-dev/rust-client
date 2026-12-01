@@ -301,19 +301,27 @@ fn missing_path_directories(project_dir: &Path, path: &Path) -> Vec<PathBuf> {
     let Some(mut directory) = path.parent() else {
         return missing;
     };
-    while directory.starts_with(project_dir) && directory != project_dir && !directory.exists() {
+    while directory.starts_with(project_dir)
+        && directory != project_dir
+        && directory.symlink_metadata().is_err()
+    {
         missing.push(directory.to_path_buf());
         let Some(parent) = directory.parent() else {
             break;
         };
         directory = parent;
     }
+    if missing.is_empty() {
+        return missing;
+    }
+    // An ancestor that doesn't resolve inside the project, such as a dangling
+    // symlink, is one the add can't create directories through either.
     let (Ok(mut resolved), Ok(root)) = (directory.canonicalize(), project_dir.canonicalize())
     else {
-        return missing;
+        return Vec::new();
     };
-    if missing.is_empty() || !resolved.starts_with(&root) {
-        return missing;
+    if !resolved.starts_with(&root) {
+        return Vec::new();
     }
     let names: Vec<_> = missing
         .iter()
@@ -1430,12 +1438,6 @@ async fn run_locked(
             return Err(error);
         }
     };
-    // A recovery journal restores the delivered files only after the
-    // transaction rolls back, so this cleanup would find the directories it
-    // created still holding them and report a rollback the journal finishes.
-    if !created_directory_rollback.is_empty() && !crate::install_recovery::sources_are_journaled() {
-        tx.on_rollback_cleanup(move || created_directory_rollback.rollback_best_effort());
-    }
 
     let mut final_identities = HashSet::with_capacity(final_dest_paths.len());
     for destination in &final_dest_paths {
