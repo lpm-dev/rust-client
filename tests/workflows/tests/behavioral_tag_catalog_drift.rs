@@ -29,7 +29,7 @@
 //!    note**. Standalone CI without the docs repo just sees the test
 //!    pass.
 
-use lpm_security::query::{BehavioralTagInfo, TagGroup, behavioral_tag_catalog};
+use lpm_security::query::{BehavioralTagInfo, PseudoClass, TagGroup, behavioral_tag_catalog};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -263,40 +263,46 @@ fn query_mdx_mirrors_catalog() {
     let all_tokens: HashSet<&str> = catalog.iter().map(|t| t.token).collect();
     assert_doc_covers_catalog("query.mdx", &mdx_path, &catalog, &all_tokens);
 
-    // Reverse-direction stray-tag check.
-    // Without it, an extra `:bogus-tag` row added to query.mdx would
-    // pass CI as long as none of the real catalog rows go missing.
+    // Reverse direction: without it, an extra `:bogus-tag` row added to
+    // query.mdx would pass as long as none of the real catalog rows go missing.
     let mdx = std::fs::read_to_string(&mdx_path).unwrap();
-    let rows = parse_tag_rows(&mdx);
-    let mut stray = Vec::new();
-    for token in rows.keys() {
-        if all_tokens.contains(token.as_str()) {
-            continue;
-        }
-        const NON_BEHAVIORAL: &[&str] = &[
-            ":scripts",
-            ":built",
-            ":vulnerable",
-            ":deprecated",
-            ":lpm",
-            ":npm",
-            ":critical",
-            ":high",
-            ":medium",
-            ":info",
-            ":root",
-            ":workspace-root",
-        ];
-        if NON_BEHAVIORAL.contains(&token.as_str()) {
-            continue;
-        }
-        stray.push(token.clone());
-    }
+    let stray = rows_naming_no_selector(&parse_tag_rows(&mdx));
     assert!(
         stray.is_empty(),
-        "query.mdx has tag rows that aren't in the catalog: {stray:?}\n\
-         Either add them to lpm_security::query::PseudoClass + \
-         behavioral_tag_catalog() or remove them from the doc."
+        "query.mdx has tag rows that name no selector lpm query knows: {stray:?}\n\
+         Either add them to lpm_security::query::PseudoClass or remove them from the doc."
+    );
+}
+
+/// The row tokens no [`PseudoClass`] parses, sorted. State, severity and
+/// special selectors such as `:skills` need no behavioral catalog entry, only
+/// a selector the code knows.
+fn rows_naming_no_selector(rows: &HashMap<String, String>) -> Vec<String> {
+    let mut stray: Vec<String> = rows
+        .keys()
+        .filter(|token| {
+            token
+                .strip_prefix(':')
+                .and_then(PseudoClass::from_name)
+                .is_none()
+        })
+        .cloned()
+        .collect();
+    stray.sort_unstable();
+    stray
+}
+
+#[test]
+fn a_query_doc_row_counts_as_stray_only_when_no_selector_parses_it() {
+    let mdx = "| Selector | Matches |\n\
+               | --- | --- |\n\
+               | `:skills` | Packages that ship an Agent Skill. |\n\
+               | `:workspace-root` | The workspace root. |\n\
+               | `:eval` | Uses eval. |\n\
+               | `:bogus-tag` | Nothing. |\n";
+    assert_eq!(
+        rows_naming_no_selector(&parse_tag_rows(mdx)),
+        [":bogus-tag"]
     );
 }
 
