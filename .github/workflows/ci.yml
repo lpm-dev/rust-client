@@ -401,13 +401,13 @@ jobs:
         run: npx --yes --package typescript@5.9.3 -- node scripts/check-env-codegen-types.mjs target/debug/lpm-rs
 
       - name: Local package archive installs
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test install_local_tarball --no-fail-fast --status-level slow --final-status-level fail
+        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test install_local_tarball --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Optional tarball download overlap
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test install_speculation --no-fail-fast --status-level slow --final-status-level fail
+        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test install_speculation --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Install and publish interruption recovery
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test install_concurrency --test publish -E 'test(interrupted_install) | test(publish_duplicate_version_explains) | test(install_with_metadata_404)' --no-fail-fast --status-level slow --final-status-level fail
+        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test install_concurrency --test publish -E 'test(interrupted_install) | test(publish_duplicate_version_explains) | test(install_with_metadata_404)' --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Secret overlay fails closed without user namespaces
         run: |
@@ -417,35 +417,35 @@ jobs:
           cargo test --locked -p lpm-sandbox --test secret_overlay_bind_mount unavailable_secret_overlay_setup_prevents_command_execution -- --nocapture
 
       - name: Lifecycle sandbox permission and cancellation workflows
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test lifecycle_containment --no-fail-fast --status-level slow --final-status-level fail
+        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test lifecycle_containment --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Native build cache workflow (Linux sandbox)
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test native_build_cache --no-fail-fast --status-level slow --final-status-level fail
+        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test native_build_cache --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Generated npm provenance workflow
-        run: scripts/ci/with-hermetic-workflow-cli.sh scripts/ci/nextest-run.sh --locked -p lpm-workflows --test publish -E 'test(publish_npm_generated_provenance_attaches_sigstore_bundle_to_registry_put)' --no-fail-fast --status-level slow --final-status-level fail
+        run: scripts/ci/with-hermetic-workflow-cli.sh python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test publish -E 'test(publish_npm_generated_provenance_attaches_sigstore_bundle_to_registry_put)' --no-fail-fast --status-level slow --final-status-level fail
 
       - name: LPM registry publish limits and preflight workflows
-        run: scripts/ci/with-hermetic-workflow-cli.sh scripts/ci/nextest-run.sh --locked -p lpm-workflows --test publish --test release -E 'test(/lpm_dev/)' --no-fail-fast --status-level slow --final-status-level fail
+        run: scripts/ci/with-hermetic-workflow-cli.sh python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test publish --test release -E 'test(/lpm_dev/)' --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Whoami workflow
-        run: scripts/ci/with-hermetic-workflow-cli.sh scripts/ci/nextest-run.sh --locked -p lpm-workflows --test whoami --no-fail-fast --status-level slow --final-status-level fail
+        run: scripts/ci/with-hermetic-workflow-cli.sh python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test whoami --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Native Swift publication workflow
         run: |
           swift --version
-          scripts/ci/with-hermetic-workflow-cli.sh scripts/ci/nextest-run.sh --locked -p lpm-workflows --features swift-tests --test publish -E 'test(/native_swift/)' --no-fail-fast --status-level slow --final-status-level fail
+          scripts/ci/with-hermetic-workflow-cli.sh python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --features swift-tests --test publish -E 'test(/native_swift/)' --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Registry credential isolation workflows
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test registry_credentials --test health --no-fail-fast --status-level slow --final-status-level fail
+        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test registry_credentials --test health --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Unit and integration tests (non-workflow, non-CLI)
-        run: scripts/ci/nextest-run.sh --locked --workspace --exclude lpm-workflows --exclude lpm-cli --no-fail-fast --status-level slow --final-status-level fail
+        run: python3 scripts/ci/nextest-run.py --locked --workspace --exclude lpm-workflows --exclude lpm-cli --no-fail-fast --status-level slow --final-status-level fail
 
       # nextest runs each test in a process of its own, so the unit tests that
       # set environment variables run in parallel without seeing each other's.
       - name: CLI unit and binary-surface tests
-        run: scripts/ci/nextest-run.sh --locked -p lpm-cli --no-fail-fast --status-level slow --final-status-level fail
+        run: python3 scripts/ci/nextest-run.py --locked -p lpm-cli --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Release signature verification boundaries
         env:
@@ -565,7 +565,7 @@ jobs:
         uses: ./.github/actions/prepare-verdaccio
 
       - name: Full workspace nextest
-        run: scripts/ci/with-hermetic-workflow-cli.sh scripts/ci/nextest-run.sh --locked --workspace --ignore-default-filter --no-fail-fast --status-level slow --final-status-level fail
+        run: scripts/ci/with-hermetic-workflow-cli.sh python3 scripts/ci/nextest-run.py --locked --workspace --ignore-default-filter --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Upload test timings
         if: ${{ !cancelled() }}
@@ -611,7 +611,7 @@ jobs:
         run: cargo build --locked -p lpm-cli --bin lpm-rs
 
       - name: Verify production OSV batch queries and advisory hydration
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test osv_live --run-ignored only --no-fail-fast --status-level slow --final-status-level fail
+        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test osv_live --run-ignored only --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Save cargo cache
         uses: ./.github/actions/cargo-cache/save

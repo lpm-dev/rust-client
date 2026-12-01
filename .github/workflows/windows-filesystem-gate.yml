@@ -63,13 +63,11 @@ jobs:
         run: target/debug/lpm-rs.exe doctor sandbox-setup --project . --tool-dir (Split-Path (Get-Command node).Source) --apply --yes --json
 
       - name: Windows sandbox setup CLI contracts
-        shell: bash
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test doctor_sandbox_setup --no-fail-fast
+        run: python scripts/ci/nextest-run.py --locked -p lpm-workflows --test doctor_sandbox_setup --no-fail-fast
 
       - name: Windows filesystem crate tests
-        shell: bash
         run: >-
-          scripts/ci/nextest-run.sh --locked
+          python scripts/ci/nextest-run.py --locked
           -p lpm-cert -p lpm-common -p lpm-extractor -p lpm-linker
           -p lpm-store -p lpm-global -p lpm-sandbox -p lpm-security
           -p lpm-env -p lpm-env-source -p lpm-env-ffi
@@ -88,27 +86,23 @@ jobs:
           cargo test --locked --manifest-path vendor/winx/Cargo.toml
           --target-dir target/vendor-winx --lib read_link_tests
       - name: Windows script runner and proxy crate tests
-        shell: bash
         run: >-
-          scripts/ci/nextest-run.sh --locked -p lpm-runner -p lpm-proxy
+          python scripts/ci/nextest-run.py --locked -p lpm-runner -p lpm-proxy
           --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows migration backup tests
-        shell: bash
         run: >-
-          scripts/ci/nextest-run.sh --locked -p lpm-migrate -E 'test(/^backup::/)'
+          python scripts/ci/nextest-run.py --locked -p lpm-migrate -E 'test(/^backup::/)'
           --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows task cache tests
-        shell: bash
         run: >-
-          scripts/ci/nextest-run.sh --locked -p lpm-task -E 'test(/^cache::/)'
+          python scripts/ci/nextest-run.py --locked -p lpm-task -E 'test(/^cache::/)'
           --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows extractor file-count stress tests
-        shell: bash
         run: >-
-          scripts/ci/nextest-run.sh --locked -p lpm-extractor --run-ignored only
+          python scripts/ci/nextest-run.py --locked -p lpm-extractor --run-ignored only
           -E 'test(extract_accepts_exact_max_file_count) |
           test(extract_rejects_more_than_max_file_count)'
           --test-threads=1
@@ -117,65 +111,53 @@ jobs:
       # nextest runs each test in a process of its own, so the tests that set
       # environment variables run in parallel without seeing each other's.
       - name: Windows CLI unit tests
-        shell: bash
-        run: scripts/ci/nextest-run.sh --locked -p lpm-cli --bin lpm-rs --no-fail-fast --status-level slow --final-status-level fail
+        run: python scripts/ci/nextest-run.py --locked -p lpm-cli --bin lpm-rs --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows certificate contracts
-        shell: bash
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test cert --no-fail-fast --status-level slow --final-status-level fail
+        run: python scripts/ci/nextest-run.py --locked -p lpm-workflows --test cert --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows uninstall cleanup contracts
-        shell: bash
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test uninstall_contract --no-fail-fast --status-level slow --final-status-level fail
+        run: python scripts/ci/nextest-run.py --locked -p lpm-workflows --test uninstall_contract --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows package initialization contracts
-        shell: bash
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test init --no-fail-fast --status-level slow --final-status-level fail
+        run: python scripts/ci/nextest-run.py --locked -p lpm-workflows --test init --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows local package builder shim contract
-        shell: bash
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test pack --no-fail-fast --status-level slow --final-status-level fail
+        run: python scripts/ci/nextest-run.py --locked -p lpm-workflows --test pack --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows TypeScript compiler shim contract
-        shell: bash
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test check_typescript -E 'test(check_prefers_windows_cmd_shims_and_captures_their_exit_code)' --no-fail-fast --status-level slow --final-status-level fail
+        run: python scripts/ci/nextest-run.py --locked -p lpm-workflows --test check_typescript -E 'test(check_prefers_windows_cmd_shims_and_captures_their_exit_code)' --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows version transactions and Git recovery
         shell: bash
         run: |
           cargo build --locked -p lpm-cli --features internal-test-sigstore-mock
-          scripts/ci/nextest-run.sh --locked -p lpm-workflows --test version --no-fail-fast --status-level slow --final-status-level fail
+          python scripts/ci/nextest-run.py --locked -p lpm-workflows --test version --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows workspace release contracts
-        shell: bash
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test release --no-fail-fast --status-level slow --final-status-level fail
+        run: python scripts/ci/nextest-run.py --locked -p lpm-workflows --test release --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows cache pruning and registry retention
-        shell: bash
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test cache_prune --no-fail-fast --status-level slow --final-status-level fail
+        run: python scripts/ci/nextest-run.py --locked -p lpm-workflows --test cache_prune --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows global-link ownership and recovery
-        shell: bash
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test global --no-fail-fast --status-level slow --final-status-level fail
+        run: python scripts/ci/nextest-run.py --locked -p lpm-workflows --test global --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows standalone self-update JSON
-        shell: bash
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test self_update -E 'test(self_update_up_to_date_reports_the_sandbox_helper_beside_a_standalone_lpm)' --no-fail-fast --status-level slow --final-status-level fail
+        run: python scripts/ci/nextest-run.py --locked -p lpm-workflows --test self_update -E 'test(self_update_up_to_date_reports_the_sandbox_helper_beside_a_standalone_lpm)' --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows source removal and recursive-add recovery
         shell: bash
         run: |
-          scripts/ci/nextest-run.sh --locked -p lpm-workflows --test remove --no-fail-fast --status-level slow --final-status-level fail
-          scripts/ci/nextest-run.sh --locked -p lpm-workflows --test add -E 'test(failed_recursive_add_restores_a_directory) | test(interrupted_recursive_add_recovers_reused_directories_and_resumes_rollback) | test(source_checkpoint_without_its_move)' --no-fail-fast --status-level slow --final-status-level fail
+          python scripts/ci/nextest-run.py --locked -p lpm-workflows --test remove --no-fail-fast --status-level slow --final-status-level fail
+          python scripts/ci/nextest-run.py --locked -p lpm-workflows --test add -E 'test(failed_recursive_add_restores_a_directory) | test(interrupted_recursive_add_recovers_reused_directories_and_resumes_rollback) | test(source_checkpoint_without_its_move)' --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows install interruption recovery
-        shell: bash
-        run: scripts/ci/nextest-run.sh --locked -p lpm-workflows --test install_concurrency -E 'test(interrupted_install)' --no-fail-fast --status-level slow --final-status-level fail
+        run: python scripts/ci/nextest-run.py --locked -p lpm-workflows --test install_concurrency -E 'test(interrupted_install)' --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Windows install and bin-shim workflows
-        shell: bash
         run: >-
-          scripts/ci/nextest-run.sh --locked -p lpm-workflows
+          python scripts/ci/nextest-run.py --locked -p lpm-workflows
           --test install --test dlx --test uninstall --test tarball_security
           -E 'test(install_single_package_via_mock_registry) |
           test(install_creates_bin_symlink_for_binary_package) |
@@ -189,9 +171,8 @@ jobs:
 
       - name: Windows source, publish, metadata refresh, and global workflows
         timeout-minutes: 10
-        shell: bash
         run: >-
-          scripts/ci/nextest-run.sh --locked -p lpm-workflows
+          python scripts/ci/nextest-run.py --locked -p lpm-workflows
           --test add --test install --test install_concurrency --test publish
           -E 'test(source_add_and_remove_use_in_project_paths_on_native_platforms) |
           test(install_refreshes_custom_metadata_when_requested_version_was_published_after_cache) |

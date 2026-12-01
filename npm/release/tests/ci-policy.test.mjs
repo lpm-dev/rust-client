@@ -14,7 +14,7 @@ test("live OSV contracts run separately on scheduled and manual CI", () => {
   assert.ok(job, "missing separate live OSV job");
   assert.match(job, /if: github\.event_name == 'workflow_dispatch' \|\| github\.event_name == 'schedule'/);
   assert.match(job, /cargo build --locked -p lpm-cli --bin lpm-rs/);
-  assert.match(job, /scripts\/ci\/nextest-run\.sh --locked -p lpm-workflows --test osv_live --run-ignored only/);
+  assert.match(job, /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-workflows --test osv_live --run-ignored only/);
   assert.doesNotMatch(job, /continue-on-error|LPM_OSV_URL/);
 });
 
@@ -150,7 +150,7 @@ test("macOS workspace tests compile lpm-rs once, with the hermetic test feature"
   );
   assert.match(
     ciStep(job, "Workspace tests") ?? "",
-    new RegExp(`^        run: scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt scripts/ci/nextest-run\\.sh ${selection} `, "m"),
+    new RegExp(`^        run: scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt python3 scripts/ci/nextest-run\\.py ${selection} `, "m"),
   );
 });
 
@@ -447,7 +447,7 @@ test("Windows gate steps build only the workflow test binaries they run", () => 
   for (const [, name, body] of job.matchAll(/^      - name: (.*)\n([\s\S]*?)(?=^      - |(?![\s\S]))/gm)) {
     const script = body.match(/^        run: (?:[>|]-?\n)?([\s\S]*)$/m)?.[1] ?? "";
     for (const command of script.replace(/\n {10}(?=-)/g, " ").split("\n")) {
-      if (!/(?:cargo nextest run|scripts\/ci\/nextest-run\.sh)\b/.test(command) || !/-p lpm-workflows\b/.test(command)) continue;
+      if (!/(?:cargo nextest run|scripts\/ci\/nextest-run\.py)\b/.test(command) || !/-p lpm-workflows\b/.test(command)) continue;
       workflowSteps += 1;
       assert.match(command, /--test \w+/, `"${name}" compiles every workflow test binary to run a few`);
     }
@@ -459,7 +459,7 @@ test("lpm-rs unit tests run in parallel processes, never serially in one", () =>
   const gate = workflowJobs(readWorkflow("windows-filesystem-gate.yml")).find(([id]) => id === "verify")?.[1] ?? "";
   assert.match(
     ciStep(gate, "Windows CLI unit tests") ?? "",
-    /^        run: scripts\/ci\/nextest-run\.sh --locked -p lpm-cli --bin lpm-rs /m,
+    /^        run: python scripts\/ci\/nextest-run\.py --locked -p lpm-cli --bin lpm-rs /m,
     "the Windows gate must run every lpm-rs unit test",
   );
   for (const [file, text] of workflowFiles()) {
@@ -504,20 +504,20 @@ test("the compat audit builds one binary without LTO per platform", () => {
 });
 
 test("every test run under the retrying profile annotates its retried tests", () => {
-  const wrapper = fs.readFileSync(path.join(repoRoot, "scripts/ci/nextest-run.sh"), "utf8");
-  assert.match(wrapper, /^rm -f "\$report"$/m, "a run that fails before writing its report must not reuse the last one");
-  assert.match(wrapper, /^cargo nextest run "\$@"\nstatus=\$\?$/m);
-  assert.match(wrapper, /report-flaky-tests\.py" "\$report" \|\| true\nexit "\$status"$/m, "the wrapper must keep nextest's status");
+  const wrapper = fs.readFileSync(path.join(repoRoot, "scripts/ci/nextest-run.py"), "utf8");
+  assert.match(wrapper, /report\.unlink\(missing_ok=True\)\n    status = run\(\['cargo', 'nextest', 'run', \*arguments\]\)/,
+    "a run that fails before writing its report must not reuse the last one");
+  assert.match(wrapper, /run\(\[sys\.executable, str\(reporter\), str\(report\)\]\)\n    return status$/m, "the wrapper must keep nextest's status");
   for (const [file, text] of workflowFiles()) {
     if (!/^  NEXTEST_PROFILE: ci$/m.test(text)) continue;
     for (const line of text.split("\n").filter((line) => /cargo nextest run\b/.test(line))) {
-      assert.match(line, /--no-run\b| -P audit /, `${file} runs tests outside scripts/ci/nextest-run.sh: ${line.trim()}`);
+      assert.match(line, /--no-run\b| -P audit /, `${file} runs tests outside scripts/ci/nextest-run.py: ${line.trim()}`);
     }
   }
+  // Under Git Bash, Windows sandbox tests whose helper starts scripts as
+  // another identity failed; the tests keep the shells they ran under before.
   const gate = workflowJobs(readWorkflow("windows-filesystem-gate.yml")).find(([id]) => id === "verify")?.[1] ?? "";
-  for (const [, name, body] of gate.matchAll(/^      - name: (.*)\n([\s\S]*?)(?=^      - |(?![\s\S]))/gm)) {
-    if (body.includes("scripts/ci/nextest-run.sh")) {
-      assert.match(body, /^        shell: bash$/m, `"${name}" runs a bash script from Windows' default shell`);
-    }
-  }
+  const bash = [...gate.matchAll(/^      - name: (.*)\n((?:        (?!run:).*\n)*)        shell: bash$/gm)].map(([, name]) => name);
+  assert.deepEqual(bash.sort(), ["Windows source removal and recursive-add recovery", "Windows version transactions and Git recovery"]);
+  assert.doesNotMatch(gate, /python3 scripts\/ci\/nextest-run\.py/, "Windows runners call Python `python`");
 });

@@ -407,7 +407,7 @@ jobs:
         run: cargo build --workspace --locked
 
       - name: Full workspace nextest
-        run: scripts/ci/with-hermetic-workflow-cli.sh scripts/ci/nextest-run.sh --locked --workspace --ignore-default-filter --no-fail-fast --status-level slow --final-status-level fail
+        run: scripts/ci/with-hermetic-workflow-cli.sh python3 scripts/ci/nextest-run.py --locked --workspace --ignore-default-filter --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Audit-scale workflow fixtures
         run: cargo nextest run --locked -P audit -p lpm-workflows --test install_realworld --run-ignored only --no-fail-fast --status-level slow --final-status-level fail
