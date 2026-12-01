@@ -53,7 +53,7 @@ async fn socket_api(response: ResponseTemplate) -> MockServer {
         .await;
     Mock::given(method("POST"))
         .and(path("/v0/orgs/acme/purl"))
-        .and(query_param("actions", "error,warn"))
+        .and(query_param("notFoundAlerts", "true"))
         .and(header("authorization", bearer.as_str()))
         .respond_with(response)
         .mount(&server)
@@ -123,6 +123,14 @@ fn combined(output: &std::process::Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+/// Snapshot settings that name the mock Socket.dev API, whose port varies,
+/// as `[SOCKET_API]`.
+fn socket_api_redacted() -> insta::Settings {
+    let mut settings = insta::Settings::clone_current();
+    settings.add_filter(r"http://127\.0\.0\.1:\d+", "[SOCKET_API]");
+    settings
 }
 
 fn json(output: &std::process::Output) -> serde_json::Value {
@@ -247,10 +255,12 @@ async fn a_version_the_policy_warns_about_installs_with_the_warning() {
         &["--json", "install", "--force", "--no-skills"],
     );
     assert!(report.status.success(), "{}", combined(&report));
-    insta::assert_json_snapshot!(
-        "socket_firewall_warned_security_section",
-        json(&report)["security"]["socket_firewall"]
-    );
+    socket_api_redacted().bind(|| {
+        insta::assert_json_snapshot!(
+            "socket_firewall_warned_security_section",
+            json(&report)["security"]["socket_firewall"]
+        );
+    });
 }
 
 #[tokio::test]
@@ -779,14 +789,16 @@ async fn download_and_fetch_report_what_socket_dev_warned_about() {
     );
     assert!(downloaded.status.success(), "{}", combined(&downloaded));
 
-    insta::assert_json_snapshot!(
-        "socket_firewall_fetch_section",
-        json(&fetched)["socket_firewall"]
-    );
-    insta::assert_json_snapshot!(
-        "socket_firewall_download_section",
-        json(&downloaded)["socket_firewall"]
-    );
+    socket_api_redacted().bind(|| {
+        insta::assert_json_snapshot!(
+            "socket_firewall_fetch_section",
+            json(&fetched)["socket_firewall"]
+        );
+        insta::assert_json_snapshot!(
+            "socket_firewall_download_section",
+            json(&downloaded)["socket_firewall"]
+        );
+    });
 }
 
 #[tokio::test]

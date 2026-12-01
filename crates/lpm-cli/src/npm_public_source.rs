@@ -261,6 +261,27 @@ fn public_npm_url(url: &str) -> Option<reqwest::Url> {
         .then_some(parsed)
 }
 
+/// A tarball URL on a host that serves the public npm registry's tarballs:
+/// npm's own, over HTTPS or plain HTTP, or Yarn's mirror of it, with or
+/// without the DNS root's trailing dot.
+fn npm_registry_tarball_url(url: &str) -> Option<reqwest::Url> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let default_port = match parsed.scheme() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    if parsed.port_or_known_default() != Some(default_port) {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    matches!(
+        host.strip_suffix('.').unwrap_or(&host),
+        "registry.npmjs.org" | "registry.npmjs.com" | "registry.yarnpkg.com"
+    )
+    .then_some(parsed)
+}
+
 /// What a tarball URL downloads, as far as the public npm registry goes.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PublicNpmTarball {
@@ -279,7 +300,7 @@ pub(crate) enum PublicNpmTarball {
 /// name may be percent-encoded as one segment. The query string is ignored,
 /// as the registry ignores it.
 pub(crate) fn public_npm_tarball(url: &str) -> PublicNpmTarball {
-    let Some(parsed) = public_npm_url(url) else {
+    let Some(parsed) = npm_registry_tarball_url(url) else {
         return PublicNpmTarball::Elsewhere;
     };
     public_npm_tarball_path(parsed.path())
@@ -412,6 +433,14 @@ mod tests {
             public_npm_tarball("https://registry.npmjs.org/a/./b/../../evil/-/evil-1.0.0.tgz"),
             release("evil", "1.0.0")
         );
+        for url in [
+            "https://registry.yarnpkg.com/evil/-/evil-1.0.0.tgz",
+            "https://registry.npmjs.org./evil/-/evil-1.0.0.tgz",
+            "https://REGISTRY.NPMJS.ORG/evil/-/evil-1.0.0.tgz",
+            "http://registry.npmjs.org/evil/-/evil-1.0.0.tgz",
+        ] {
+            assert_eq!(public_npm_tarball(url), release("evil", "1.0.0"), "{url}");
+        }
     }
 
     #[test]
@@ -445,9 +474,11 @@ mod tests {
     fn a_tarball_url_off_the_public_npm_registry_is_elsewhere() {
         for url in [
             "https://example.com/evil/-/evil-1.0.0.tgz",
-            "http://registry.npmjs.org/evil/-/evil-1.0.0.tgz",
             "https://registry.npmjs.org:8443/evil/-/evil-1.0.0.tgz",
+            "http://registry.npmjs.org:443/evil/-/evil-1.0.0.tgz",
             "https://registry.npmjs.org.example.com/evil/-/evil-1.0.0.tgz",
+            "https://registry.npmjs.org../evil/-/evil-1.0.0.tgz",
+            "ftp://registry.npmjs.org/evil/-/evil-1.0.0.tgz",
             "file:./evil-1.0.0.tgz",
         ] {
             assert_eq!(

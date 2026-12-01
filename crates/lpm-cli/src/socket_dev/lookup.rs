@@ -7,31 +7,12 @@ use super::{
 };
 use std::collections::HashMap;
 
-/// What a lookup asks Socket.dev to include.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Query {
-    /// Every alert, a synthetic `notFound` alert for each version Socket.dev
-    /// has no record of (which needs `purlErrors`), and a `pendingScan`
-    /// alert for each it hasn't finished: the dependency-skills check reads
-    /// alert types, whatever the organization's policy says of them.
-    AllAlerts,
-    /// Only the alerts the organization's security policy acts on with
-    /// `error` or `warn`: the firewall reads nothing else.
-    PolicyActions,
-}
-
-impl Query {
-    fn parameters(self) -> &'static str {
-        match self {
-            Self::AllAlerts => {
-                "alerts=true&compact=true&purlErrors=true&notFoundAlerts=true&poll=false"
-            }
-            Self::PolicyActions => {
-                "alerts=true&compact=true&purlErrors=true&actions=error,warn&poll=false"
-            }
-        }
-    }
-}
+/// Every alert with the action the organization's policy takes on it, a
+/// synthetic `notFound` alert for each version Socket.dev has no record of,
+/// and a `pendingScan` alert for each it hasn't finished. Asking for only the
+/// alerts the policy acts on would drop those two, and a version still being
+/// scanned would read as clean; the quota is spent per request either way.
+const QUERY: &str = "alerts=true&compact=true&purlErrors=true&notFoundAlerts=true&poll=false";
 
 /// What the organization's security policy does about an alert.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -96,13 +77,14 @@ pub(crate) struct Lookup {
 }
 
 /// Asks Socket.dev about `packages`, npm names and versions, `batch_size`
-/// at a time, until `deadline`.
+/// at a time, until `deadline`, with `client`, which must belong to the
+/// runtime the lookup runs on, as its pooled connections do.
 pub(crate) async fn lookup_in_batches(
+    client: &reqwest::Client,
     endpoint: &Endpoint,
     packages: &[(String, String)],
     batch_size: usize,
     deadline: tokio::time::Instant,
-    query: Query,
 ) -> Result<Lookup, String> {
     let mut lookup = Lookup {
         answers: HashMap::with_capacity(packages.len()),
@@ -112,8 +94,7 @@ pub(crate) async fn lookup_in_batches(
     if packages.is_empty() {
         return Ok(lookup);
     }
-    let client = super::client()?;
-    let organization = match organization::slug(&client, endpoint, deadline).await {
+    let organization = match organization::slug(client, endpoint, deadline).await {
         Ok(organization) => organization,
         Err(failure) => {
             lookup.failure = Some(failure);
@@ -121,10 +102,9 @@ pub(crate) async fn lookup_in_batches(
         }
     };
     let url = format!(
-        "{}/orgs/{}/purl?{}",
+        "{}/orgs/{}/purl?{QUERY}",
         endpoint.base,
         urlencoding::encode(&organization),
-        query.parameters()
     );
     for batch in packages.chunks(batch_size.max(1)) {
         let purls = purls(batch);
@@ -149,7 +129,7 @@ pub(crate) async fn lookup_in_batches(
                                 | reqwest::StatusCode::FORBIDDEN
                                 | reqwest::StatusCode::NOT_FOUND
                         ) {
-                            organization::forget(endpoint);
+                            organization::forget(endpoint).await;
                         }
                         body
                     }
@@ -480,18 +460,14 @@ mod tests {
     }
 
     #[test]
-    fn the_firewall_asks_only_for_alerts_its_policy_acts_on() {
-        assert!(
-            Query::PolicyActions
-                .parameters()
-                .contains("actions=error,warn")
-        );
-        assert!(!Query::AllAlerts.parameters().contains("actions="));
-        assert!(
-            Query::AllAlerts
-                .parameters()
-                .contains("notFoundAlerts=true")
-        );
+    fn every_lookup_asks_for_every_alert_so_unscanned_versions_show() {
+        assert!(!QUERY.contains("actions="));
+        assert!(QUERY.contains("notFoundAlerts=true"));
+        assert!(QUERY.contains("poll=false"));
+    }
+
+    fn client() -> reqwest::Client {
+        super::super::client().unwrap()
     }
 
     async fn socket_with_batches(statuses: &[u16]) -> wiremock::MockServer {
@@ -532,11 +508,11 @@ mod tests {
         let packages = batch(&[("bad", "1.0.0"), ("later", "1.0.0")]);
 
         let lookup = lookup_in_batches(
+            &client(),
             &endpoint,
             &packages,
             1,
             tokio::time::Instant::now(),
-            Query::AllAlerts,
         )
         .await
         .unwrap();
@@ -552,7 +528,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let endpoint = Endpoint::for_test(format!("{}/v0", server.uri()), "token");
 
-        let lookup = lookup_in_batches(&endpoint, &[], 64, deadline(), Query::PolicyActions)
+        let lookup = lookup_in_batches(&client(), &endpoint, &[], 64, deadline())
             .await
             .unwrap();
 
@@ -567,7 +543,7 @@ mod tests {
         let endpoint = Endpoint::for_test(format!("{}/v0", server.uri()), "token");
         let packages = batch(&[("bad", "1.0.0"), ("later", "1.0.0")]);
 
-        let lookup = lookup_in_batches(&endpoint, &packages, 1, deadline(), Query::PolicyActions)
+        let lookup = lookup_in_batches(&client(), &endpoint, &packages, 1, deadline())
             .await
             .unwrap();
 
@@ -610,10 +586,9 @@ mod tests {
         let packages = batch(&[("tool", "1.0.0")]);
 
         for _ in 0..2 {
-            let lookup =
-                lookup_in_batches(&endpoint, &packages, 64, deadline(), Query::PolicyActions)
-                    .await
-                    .unwrap();
+            let lookup = lookup_in_batches(&client(), &endpoint, &packages, 64, deadline())
+                .await
+                .unwrap();
             assert!(lookup.failure.is_some());
         }
     }
@@ -634,7 +609,7 @@ mod tests {
         let packages = batch(&[("bad", "1.0.0"), ("later", "1.0.0")]);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
 
-        let lookup = lookup_in_batches(&endpoint, &packages, 1, deadline, Query::AllAlerts)
+        let lookup = lookup_in_batches(&client(), &endpoint, &packages, 1, deadline)
             .await
             .unwrap();
 

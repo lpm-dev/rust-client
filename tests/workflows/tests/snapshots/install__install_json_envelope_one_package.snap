@@ -41,6 +41,7 @@ expression: envelope
     "socket_firewall": {
       "enabled": false,
       "token_set": false,
+      "api_override": null,
       "checked_count": 0,
       "cache_hit_count": 0,
       "request_count": 0,

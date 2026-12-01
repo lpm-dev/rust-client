@@ -153,7 +153,7 @@ pub(super) fn authorize(
         project_dir,
         options.reserve_stdout,
     )?;
-    crate::commands::install::socket_firewall::SocketFirewall::authorize(
+    let socket_firewall = crate::commands::install::socket_firewall::SocketFirewall::resolve(
         &global,
         project_dir,
         options.reserve_stdout,
@@ -226,6 +226,7 @@ pub(super) fn authorize(
                 "release_age": release.minimum_release_age_secs,
                 "release_policy": release.minimum_release_age_policy.as_str(),
                 "exclusions": release.minimum_release_age_exclude,
+                "socket_firewall": socket_firewall.receipt_identity(),
             });
             if !environment_bytes.is_empty() {
                 inputs["environment_bytes"] = serde_json::json!(environment_bytes);

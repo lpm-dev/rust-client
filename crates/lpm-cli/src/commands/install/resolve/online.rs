@@ -517,6 +517,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                     // LPM Firewall's chunks stream during resolution;
                                     // the Socket.dev gate sits behind them, so its wait
                                     // for one request never delays LPM Firewall's.
+                                    let lpm_firewall_stopped =
+                                        tokio_util::sync::CancellationToken::new();
                                     let fetch_tx = if socket_active {
                                         let (gated_tx, gated_rx) =
                                             selected_package_channel(&fetch_semaphore);
@@ -525,9 +527,14 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                                 socket_firewall.clone(),
                                                 gated_rx,
                                                 fetch_tx,
-                                                route_table.clone(),
-                                                arc_client.clone(),
-                                                offline,
+                                                super::super::socket_firewall::GateContext {
+                                                    route_table: route_table.clone(),
+                                                    client: arc_client.clone(),
+                                                    offline,
+                                                    upstream_blocked: Some(
+                                                        lpm_firewall_stopped.clone(),
+                                                    ),
+                                                },
                                                 socket_precheck.as_ref(),
                                             ));
                                         gated_tx
@@ -549,6 +556,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                                 chunk_size: npm_firewall_chunk_size,
                                                 released_bypasses: npm_firewall_released_bypasses
                                                     .clone(),
+                                                stopped: Some(lpm_firewall_stopped),
                                             },
                                         ));
                                     Some(selected_tx)
@@ -593,9 +601,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                                 socket_firewall.clone(),
                                                 rx,
                                                 gated_tx,
-                                                route_table.clone(),
-                                                arc_client.clone(),
-                                                offline,
+                                                super::super::socket_firewall::GateContext {
+                                                    route_table: route_table.clone(),
+                                                    client: arc_client.clone(),
+                                                    offline,
+                                                    upstream_blocked: None,
+                                                },
                                                 socket_precheck.as_ref(),
                                             ));
                                         gated_rx

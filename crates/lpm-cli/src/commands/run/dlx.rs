@@ -466,9 +466,12 @@ pub async fn dlx(
     options: DlxOptions<'_>,
 ) -> Result<(), LpmError> {
     let root = LpmRoot::from_env()?;
-    lpm_common::with_shared_lock_async(
-        root.store_lock(),
-        dlx_under_store_lock(client, project_dir, package_spec, options, &root),
+    crate::commands::install::socket_firewall::SharedSocketEndpoint::scope(
+        crate::commands::install::socket_firewall::SharedSocketEndpoint::new(),
+        lpm_common::with_shared_lock_async(
+            root.store_lock(),
+            dlx_under_store_lock(client, project_dir, package_spec, options, &root),
+        ),
     )
     .await
 }

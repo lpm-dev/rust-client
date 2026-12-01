@@ -5,6 +5,7 @@ expression: "json(&report)[\"security\"][\"socket_firewall\"]"
 {
   "enabled": true,
   "token_set": true,
+  "api_override": "[SOCKET_API]",
   "checked_count": 1,
   "cache_hit_count": 1,
   "request_count": 0,

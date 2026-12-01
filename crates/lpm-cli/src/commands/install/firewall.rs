@@ -710,6 +710,9 @@ pub(super) struct NpmFirewallChunkedPreflightConfig {
     /// download, so the install can report it if it fails before this check
     /// reports.
     pub(super) released_bypasses: Arc<super::ReleasedFirewallBypasses>,
+    /// Cancelled once a block or a failed request means nothing more
+    /// downloads, before the check stops passing versions on.
+    pub(super) stopped: Option<tokio_util::sync::CancellationToken>,
 }
 
 pub(super) fn spawn_chunked_npm_firewall_preflight(
@@ -728,6 +731,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
             chunk_size,
             bypass,
             released_bypasses,
+            stopped,
         } = config;
 
         if !mode.is_enabled() {
@@ -866,6 +870,11 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
         let mut held_uncovered_events: Vec<lpm_resolver::SelectedPackageEvent> = Vec::new();
 
         loop {
+            if (blocked || failure.is_some())
+                && let Some(stopped) = &stopped
+            {
+                stopped.cancel();
+            }
             if receiver_closed && tasks.is_empty() && chunk.is_empty() {
                 break;
             }
@@ -1096,6 +1105,9 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
         }
 
         if blocked || failure.is_some() {
+            if let Some(stopped) = &stopped {
+                stopped.cancel();
+            }
             held_uncovered_events.clear();
         } else if !held_uncovered_events.is_empty() {
             release_firewall_events(&fetch_tx, held_uncovered_events.drain(..)).await;

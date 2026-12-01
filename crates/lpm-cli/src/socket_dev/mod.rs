@@ -8,7 +8,7 @@ mod organization;
 
 #[cfg(test)]
 pub(crate) use lookup::Alert;
-pub(crate) use lookup::{AlertAction, Answer, Query, Row, lookup_in_batches};
+pub(crate) use lookup::{AlertAction, Answer, Row, lookup_in_batches};
 #[cfg(test)]
 pub(crate) use lookup::{parse_answer, purls};
 
@@ -220,20 +220,27 @@ pub(crate) fn credentials_changed() {
     organization::forget_all();
 }
 
-/// The client every Socket.dev request in this process shares, so they
-/// reuse its connections.
+/// The client the Socket.dev requests made on the command's own runtime
+/// share, so they reuse its connections. Code that runs a runtime of its
+/// own builds a client with [`new_client`] instead, since a pooled
+/// connection lives on the runtime that opened it.
 pub(crate) fn client() -> Result<reqwest::Client, String> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
     }
-    let client = lpm_http::client_builder()
+    let client = new_client()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
+}
+
+/// A Socket.dev client of its own.
+pub(crate) fn new_client() -> Result<reqwest::Client, String> {
+    lpm_http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()
-        .map_err(|error| format!("the Socket.dev client could not be built: {error}"))?;
-    Ok(CLIENT.get_or_init(|| client).clone())
+        .map_err(|error| format!("the Socket.dev client could not be built: {error}"))
 }
 
 /// The slug of the organization `token` belongs to, for `lpm login

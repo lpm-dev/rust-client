@@ -16,7 +16,7 @@ use super::InstallPackage;
 use crate::commands::config::GlobalConfig;
 use crate::install_ui;
 use crate::output;
-use crate::socket_dev::{AlertAction, Answer, Endpoint, Query, Row};
+use crate::socket_dev::{AlertAction, Answer, Endpoint, Row};
 use lpm_common::LpmError;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -45,6 +45,11 @@ const CACHE_VERSION: u8 = 2;
 const MAX_LISTED_WARNINGS: usize = 20;
 const MISSING_TOKEN_WARNING: &str = "Socket.dev Firewall is on, but no Socket.dev token is set; packages aren't checked (run `lpm login --socket`)";
 const NO_VERDICT_YET: &str = "Socket.dev has no verdict for them yet";
+const UNREADABLE_ANSWER: &str =
+    "the system clock moved back while Socket.dev answered, so its answers couldn't be used";
+/// The alerts that say Socket.dev has no verdict for a version yet: it is
+/// still being scanned, or Socket.dev has no record of it.
+const PENDING_ALERTS: [&str; 2] = ["pendingScan", "notFound"];
 
 /// Whether a command checks packages with Socket.dev, and the API and token
 /// it asks with, resolved once for the command.
@@ -72,10 +77,10 @@ impl SocketFirewall {
         if !Self::authorize(global, project_dir, json_output)? {
             return Ok(Self::Off);
         }
-        Ok(match Endpoint::resolve_if_token() {
+        Ok(match SharedSocketEndpoint::resolve() {
             None => Self::MissingToken,
-            Some(Ok(endpoint)) => Self::Active(Arc::new(endpoint)),
-            Some(Err(failure)) => Self::Unusable(failure.reason.into()),
+            Some(Ok(endpoint)) => Self::Active(endpoint),
+            Some(Err(reason)) => Self::Unusable(reason),
         })
     }
 
@@ -92,6 +97,18 @@ impl SocketFirewall {
             json_output,
             crate::socket_config::firewall_request(global)?,
         )
+    }
+
+    /// What an install cached under this firewall depends on: whether it
+    /// asked Socket.dev, and with which API and token, by a digest that names
+    /// neither.
+    pub(crate) fn receipt_identity(&self) -> String {
+        match self {
+            Self::Off => "off".to_string(),
+            Self::MissingToken => "missing-token".to_string(),
+            Self::Unusable(_) => "unusable".to_string(),
+            Self::Active(endpoint) => format!("active:{}", endpoint.fingerprint("receipt-v1")),
+        }
     }
 
     /// Whether the firewall asks Socket.dev about the command's packages.
@@ -128,6 +145,44 @@ impl SocketFirewall {
                 }
             }
         }
+    }
+}
+
+/// The Socket.dev API and token a command resolves once and shares with every
+/// install it runs, such as a recursive workspace install's members, so the
+/// token is read from the credential store once.
+#[derive(Default)]
+pub(crate) struct SharedSocketEndpoint(OnceLock<ResolvedEndpoint>);
+
+type ResolvedEndpoint = Option<Result<Arc<Endpoint>, Arc<str>>>;
+
+tokio::task_local! {
+    static SHARED_SOCKET_ENDPOINT: Arc<SharedSocketEndpoint>;
+}
+
+impl SharedSocketEndpoint {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    /// Runs `future` with `shared` as the endpoint every install in it uses.
+    pub(crate) async fn scope<F: std::future::Future>(shared: Arc<Self>, future: F) -> F::Output {
+        SHARED_SOCKET_ENDPOINT.scope(shared, future).await
+    }
+
+    /// The endpoint for the current command: the shared one when a scope set
+    /// one, resolved now otherwise.
+    fn resolve() -> ResolvedEndpoint {
+        let resolve = || {
+            Endpoint::resolve_if_token().map(|endpoint| {
+                endpoint
+                    .map(Arc::new)
+                    .map_err(|failure| failure.reason.into())
+            })
+        };
+        SHARED_SOCKET_ENDPOINT
+            .try_with(|shared| shared.0.get_or_init(resolve).clone())
+            .unwrap_or_else(|_| resolve())
     }
 }
 
@@ -351,6 +406,9 @@ impl Flagged {
 pub(crate) struct SocketVerdicts {
     on: bool,
     token_set: bool,
+    /// The API asked instead of Socket.dev's, when `LPM_SOCKET_API_URL`
+    /// names one.
+    api_override: Option<String>,
     checked_count: usize,
     cache_hit_count: usize,
     request_count: usize,
@@ -369,6 +427,10 @@ impl SocketVerdicts {
                 firewall,
                 SocketFirewall::Active(_) | SocketFirewall::Unusable(_)
             ),
+            api_override: match firewall {
+                SocketFirewall::Active(endpoint) => endpoint.override_origin(),
+                _ => None,
+            },
             checked_count: 0,
             cache_hit_count: 0,
             request_count: 0,
@@ -383,6 +445,15 @@ impl SocketVerdicts {
     /// What a command that checks nothing reports.
     pub(crate) fn skipped(firewall: &SocketFirewall) -> Self {
         Self::new(firewall)
+    }
+
+    /// [`Self::apply`] for an answer the check didn't ask for, held from the
+    /// cache or another check's request.
+    fn apply_held(&mut self, name: &str, version: &str, verdict: &CachedVerdict) {
+        if !verdict.no_verdict {
+            self.cache_hit_count += 1;
+        }
+        self.apply(name, version, verdict);
     }
 
     fn apply(&mut self, name: &str, version: &str, verdict: &CachedVerdict) {
@@ -487,6 +558,7 @@ impl SocketVerdicts {
         serde_json::json!({
             "enabled": self.on,
             "token_set": self.token_set,
+            "api_override": self.api_override,
             "checked_count": self.checked_count,
             "cache_hit_count": self.cache_hit_count,
             "request_count": self.request_count,
@@ -569,10 +641,30 @@ pub(crate) async fn check(
     let ledger = Ledger::for_endpoint(&endpoint).await;
     ledger
         .settle(&endpoint, &packages, offline, &mut verdicts)
+        .await
+        .finish()
         .await;
     verdicts.elapsed_ms = elapsed_ms(started);
     verdicts
 }
+
+/// The cache writes a check started. The check waits for them before it
+/// reports, so what Socket.dev answered is kept even when the command then
+/// fails, but only after it has let the answered versions go on to download.
+#[must_use]
+#[derive(Default)]
+struct CacheWrites(Vec<tokio::task::JoinHandle<()>>);
+
+impl CacheWrites {
+    async fn finish(self) {
+        for write in self.0 {
+            let _ = write.await;
+        }
+    }
+}
+
+/// The ledger for one API and token, loaded once.
+type LedgerCell = Arc<tokio::sync::OnceCell<Arc<Ledger>>>;
 
 /// What this process holds from Socket.dev for one API and token, shared by
 /// every check the command runs.
@@ -596,14 +688,20 @@ struct LedgerState {
 }
 
 impl Ledger {
-    /// The ledger for `endpoint`, loading what the cache holds the first time.
+    /// The ledger for `endpoint`, loading what the cache holds the first
+    /// time; checks that start together wait for that one load.
     async fn for_endpoint(endpoint: &Endpoint) -> Arc<Self> {
-        static LEDGERS: OnceLock<Mutex<HashMap<String, Arc<Ledger>>>> = OnceLock::new();
+        static LEDGERS: OnceLock<Mutex<HashMap<String, LedgerCell>>> = OnceLock::new();
         let key = endpoint.fingerprint("verdicts-v2");
-        let ledgers = LEDGERS.get_or_init(Mutex::default);
-        if let Some(ledger) = lock(ledgers).get(&key) {
-            return Arc::clone(ledger);
-        }
+        let cell = Arc::clone(
+            lock(LEDGERS.get_or_init(Mutex::default))
+                .entry(key.clone())
+                .or_default(),
+        );
+        Arc::clone(cell.get_or_init(|| Self::load(key)).await)
+    }
+
+    async fn load(key: String) -> Arc<Self> {
         let cache = VerdictCache::open(&key);
         let loaded = match cache.clone() {
             Some(cache) => tokio::task::spawn_blocking(move || cache.read(now_ms()))
@@ -611,7 +709,7 @@ impl Ledger {
                 .unwrap_or_default(),
             None => CacheFile::default(),
         };
-        let fresh = Arc::new(Self {
+        Arc::new(Self {
             state: Mutex::new(LedgerState {
                 verdicts: loaded.entries,
                 quota_wait_until_ms: loaded.quota_wait_until_ms,
@@ -619,81 +717,90 @@ impl Ledger {
             }),
             asking: tokio::sync::Mutex::new(()),
             cache,
-        });
-        Arc::clone(lock(ledgers).entry(key).or_insert(fresh))
+        })
     }
 
-    /// What the ledger already says about `key`, counted into `verdicts`.
-    fn known(state: &LedgerState, key: &str, now: u64) -> Option<Known> {
+    /// What the ledger already says about `key`.
+    fn known<'a>(state: &'a LedgerState, key: &str, now: u64) -> Option<Known<'a>> {
         if let Some(verdict) = state.verdicts.get(key).filter(|verdict| verdict.fresh(now)) {
-            return Some(Known::Verdict(verdict.clone()));
+            return Some(Known::Verdict(verdict));
         }
         state
             .unanswered
             .get(key)
             .filter(|(_, at_ms)| *at_ms <= now && now - at_ms < UNANSWERED_TTL_MS)
-            .map(|(reason, _)| Known::Unanswered(Arc::clone(reason)))
+            .map(|(reason, _)| Known::Unanswered(reason))
     }
 
     /// Settles `packages` into `verdicts`: from the ledger when it holds an
     /// answer, else from a request, which carries every version any check
-    /// has queued by then.
+    /// has queued by then. The cache writes it started are returned for the
+    /// caller to wait for.
     async fn settle(
         &self,
         endpoint: &Endpoint,
         packages: &[(String, String)],
         offline: bool,
         verdicts: &mut SocketVerdicts,
-    ) {
+    ) -> CacheWrites {
+        let mut writes = CacheWrites::default();
         let mut waiting: Vec<(String, &str, &str)> = Vec::with_capacity(packages.len());
         {
             let mut state = lock(&self.state);
             let now = now_ms();
+            let quota_wait = state.quota_wait_ms(now);
             for (name, version) in packages {
                 verdicts.checked_count += 1;
                 let key = entry_key(name, version);
                 match Self::known(&state, &key, now) {
-                    Some(Known::Verdict(verdict)) => {
-                        verdicts.cache_hit_count += 1;
-                        verdicts.apply(name, version, &verdict);
-                    }
-                    Some(Known::Unanswered(reason)) => verdicts.leave_unchecked(1, &reason),
+                    Some(Known::Verdict(verdict)) => verdicts.apply_held(name, version, verdict),
+                    Some(Known::Unanswered(reason)) => verdicts.leave_unchecked(1, reason),
                     None if offline => verdicts.leave_unchecked(1, "LPM is offline"),
-                    None => {
-                        if state.queued.insert(key.clone()) {
-                            state.pending.push((name.clone(), version.clone()));
+                    None => match quota_wait {
+                        Some(wait_ms) => {
+                            verdicts.leave_unchecked(1, &quota_wait_reason(wait_ms));
                         }
-                        waiting.push((key, name, version));
-                    }
+                        None => {
+                            if state.queued.insert(key.clone()) {
+                                state.pending.push((name.clone(), version.clone()));
+                            }
+                            waiting.push((key, name, version));
+                        }
+                    },
                 }
             }
         }
+        let mut asked = false;
         while !waiting.is_empty() {
-            if let Some(wait_ms) = lock(&self.state).quota_wait_ms(now_ms()) {
-                verdicts.leave_unchecked(waiting.len(), &quota_wait_reason(wait_ms));
-                return;
-            }
             let _asking = self.asking.lock().await;
             let batch = {
                 let mut state = lock(&self.state);
                 let now = now_ms();
                 waiting.retain(|(key, name, version)| match Self::known(&state, key, now) {
+                    Some(Known::Verdict(verdict)) if asked => {
+                        verdicts.apply(name, version, verdict);
+                        false
+                    }
                     Some(Known::Verdict(verdict)) => {
-                        verdicts.apply(name, version, &verdict);
+                        verdicts.apply_held(name, version, verdict);
                         false
                     }
                     Some(Known::Unanswered(reason)) => {
-                        verdicts.leave_unchecked(1, &reason);
+                        verdicts.leave_unchecked(1, reason);
+                        false
+                    }
+                    None if asked => {
+                        verdicts.leave_unchecked(1, UNREADABLE_ANSWER);
                         false
                     }
                     None => true,
                 });
                 if waiting.is_empty() {
-                    return;
+                    break;
                 }
                 if let Some(wait_ms) = state.quota_wait_ms(now) {
                     verdicts.leave_unchecked(waiting.len(), &quota_wait_reason(wait_ms));
-                    return;
+                    break;
                 }
                 let mut batch = std::mem::take(&mut state.pending);
                 batch.retain(|(name, version)| {
@@ -707,23 +814,36 @@ impl Ledger {
                 state.queued.clear();
                 batch
             };
-            verdicts.request_count += self.ask(endpoint, batch).await;
+            asked = true;
+            let (requests, write) = self.ask(endpoint, batch).await;
+            verdicts.request_count += requests;
+            writes.0.extend(write);
         }
+        writes
     }
 
     /// Asks Socket.dev about `batch`, records every answer and every version
-    /// it left unanswered, and saves what is worth keeping. The number of
-    /// requests that reached Socket.dev.
-    async fn ask(&self, endpoint: &Endpoint, batch: Vec<(String, String)>) -> usize {
+    /// it left unanswered, and starts saving what is worth keeping. The
+    /// number of requests that reached Socket.dev, and the cache write.
+    async fn ask(
+        &self,
+        endpoint: &Endpoint,
+        batch: Vec<(String, String)>,
+    ) -> (usize, Option<tokio::task::JoinHandle<()>>) {
         let deadline = tokio::time::Instant::now() + ROUND_DEADLINE;
-        let lookup = crate::socket_dev::lookup_in_batches(
-            endpoint,
-            &batch,
-            crate::socket_dev::MAX_PURLS_PER_REQUEST,
-            deadline,
-            Query::PolicyActions,
-        )
-        .await;
+        let lookup = match crate::socket_dev::client() {
+            Ok(client) => {
+                crate::socket_dev::lookup_in_batches(
+                    &client,
+                    endpoint,
+                    &batch,
+                    crate::socket_dev::MAX_PURLS_PER_REQUEST,
+                    deadline,
+                )
+                .await
+            }
+            Err(reason) => Err(reason),
+        };
         let now = now_ms();
         let mut fresh = Vec::with_capacity(batch.len());
         let requests;
@@ -761,44 +881,59 @@ impl Ledger {
                         let answer = lookup.answers.get(&(name, version));
                         match (answer, &failure) {
                             (Some(answer), _) => {
-                                let verdict = CachedVerdict::of(answer, now);
-                                state.verdicts.insert(key.clone(), verdict.clone());
-                                fresh.push((key, verdict));
+                                state.record(key, CachedVerdict::of(answer, now), now, &mut fresh);
                             }
                             (None, Some(failure)) => {
                                 state.unanswered.insert(key, (Arc::clone(failure), now));
                             }
                             (None, None) => {
-                                let verdict = CachedVerdict::no_verdict(now);
-                                state.verdicts.insert(key.clone(), verdict.clone());
-                                fresh.push((key, verdict));
+                                state.record(key, CachedVerdict::no_verdict(now), now, &mut fresh);
                             }
                         }
                     }
                 }
             }
         }
-        if (!fresh.is_empty() || quota_wait_until_ms.is_some())
-            && let Some(cache) = self.cache.clone()
-        {
-            let _ = tokio::task::spawn_blocking(move || {
-                cache.merge(fresh, quota_wait_until_ms, now);
-            })
-            .await;
-        }
-        requests
+        let write = (!fresh.is_empty() || quota_wait_until_ms.is_some())
+            .then(|| self.cache.clone())
+            .flatten()
+            .map(|cache| {
+                tokio::task::spawn_blocking(move || cache.merge(fresh, quota_wait_until_ms, now))
+            });
+        (requests, write)
     }
 }
 
-enum Known {
-    Verdict(CachedVerdict),
-    Unanswered(Arc<str>),
+enum Known<'a> {
+    Verdict(&'a CachedVerdict),
+    Unanswered(&'a Arc<str>),
 }
 
 impl LedgerState {
     /// How long the quota stays used up, when it does.
     fn quota_wait_ms(&self, now: u64) -> Option<u64> {
         quota_wait_ms(self.quota_wait_until_ms, now)
+    }
+
+    /// Keeps `verdict` for `key`, and adds it to what is saved, unless it is
+    /// no verdict and the ledger holds a fresh one.
+    fn record(
+        &mut self,
+        key: String,
+        verdict: CachedVerdict,
+        now: u64,
+        fresh: &mut Vec<(String, CachedVerdict)>,
+    ) {
+        if verdict.no_verdict
+            && self
+                .verdicts
+                .get(&key)
+                .is_some_and(|held| held.supersedes(&verdict, now))
+        {
+            return;
+        }
+        self.verdicts.insert(key.clone(), verdict.clone());
+        fresh.push((key, verdict));
     }
 }
 
@@ -852,9 +987,12 @@ struct CachedVerdict {
 impl CachedVerdict {
     /// The verdict in `answer`: the alerts of every artifact row, by the
     /// action the policy takes on each, with an alert of no known type still
-    /// counted; no verdict when no artifact row answered.
+    /// counted. No verdict when no artifact row answered, or when one says
+    /// the version is still being scanned or unknown and the policy blocks
+    /// nothing.
     fn of(answer: &Answer, at_ms: u64) -> Self {
         let mut answered = false;
+        let mut pending = false;
         let mut block = Vec::new();
         let mut warn = Vec::new();
         for row in &answer.rows {
@@ -863,6 +1001,10 @@ impl CachedVerdict {
             };
             answered = true;
             for alert in alerts.iter().flatten() {
+                pending |= alert
+                    .kind
+                    .as_deref()
+                    .is_some_and(|kind| PENDING_ALERTS.contains(&kind));
                 let target = match alert.action {
                     Some(AlertAction::Error) => &mut block,
                     Some(AlertAction::Warn) => &mut warn,
@@ -876,7 +1018,7 @@ impl CachedVerdict {
                 );
             }
         }
-        if !answered {
+        if !answered || (pending && block.is_empty()) {
             return Self::no_verdict(at_ms);
         }
         for alerts in [&mut block, &mut warn] {
@@ -906,6 +1048,17 @@ impl CachedVerdict {
             VERDICT_TTL_MS
         };
         self.at_ms <= now && now - self.at_ms < ttl
+    }
+
+    /// Whether this answer stands over `other` for the same version: a fresh
+    /// verdict over no verdict, which a lookup that failed for the moment can
+    /// give, and otherwise the newer answer.
+    fn supersedes(&self, other: &Self, now: u64) -> bool {
+        match (self.no_verdict, other.no_verdict) {
+            (false, true) => self.fresh(now),
+            (true, false) => !other.fresh(now) && self.at_ms > other.at_ms,
+            _ => self.at_ms > other.at_ms,
+        }
     }
 }
 
@@ -998,27 +1151,30 @@ impl VerdictCache {
         quota_wait_until_ms: Option<u64>,
         now: u64,
     ) {
-        let Some(opened) =
-            crate::private_cache_dir::open_nofollow(&self.cache_root, CACHE_SUBDIR, true)
-        else {
-            return;
-        };
+        // The lock sits beside the directory, not in it: opening the directory
+        // can purge it of untrusted files, lock files included, so that runs
+        // under the lock too.
         let lock_path = self
             .cache_root
-            .join(CACHE_SUBDIR)
-            .join(format!("{}.lock", self.filename));
+            .join(format!("{CACHE_SUBDIR}-{}.lock", self.filename));
         let _ = lpm_common::with_exclusive_lock(lock_path, || {
+            let Some(opened) =
+                crate::private_cache_dir::open_nofollow(&self.cache_root, CACHE_SUBDIR, true)
+            else {
+                return Ok(());
+            };
             let mut file = if opened.was_previously_untrusted {
                 CacheFile::default()
             } else {
                 self.read_from(&opened.dir, now)
             };
             for (key, verdict) in fresh {
-                match file.entries.get(&key) {
-                    Some(held) if held.at_ms > verdict.at_ms => {}
-                    _ => {
-                        file.entries.insert(key, verdict);
-                    }
+                if !file
+                    .entries
+                    .get(&key)
+                    .is_some_and(|held| held.supersedes(&verdict, now))
+                {
+                    file.entries.insert(key, verdict);
                 }
             }
             file.quota_wait_until_ms = match (file.quota_wait_until_ms, quota_wait_until_ms) {
@@ -1047,6 +1203,7 @@ pub(super) struct SocketGate {
     firewall: SocketFirewall,
     handle: Option<tokio_util::task::AbortOnDropHandle<(SocketVerdicts, HashSet<String>)>>,
     precheck: Option<SocketPrecheck>,
+    upstream_blocked: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl SocketGate {
@@ -1065,6 +1222,7 @@ impl SocketGate {
             firewall: firewall.clone(),
             handle: None,
             precheck: None,
+            upstream_blocked: None,
         });
         gate.precheck = Some(precheck);
         Some(gate)
@@ -1079,6 +1237,7 @@ impl SocketGate {
         let package_count = packages.len();
         let gate = self.handle.take();
         let precheck = self.precheck.take();
+        let upstream_blocked = self.upstream_blocked.take();
         let task_firewall = firewall.clone();
         let handle = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             let (mut verdicts, mut covered) = match gate {
@@ -1091,7 +1250,11 @@ impl SocketGate {
                 verdicts.absorb(precheck.verdicts);
                 covered.extend(precheck.covered);
             }
-            if !verdicts.blocked.is_empty() {
+            if !verdicts.blocked.is_empty()
+                || upstream_blocked
+                    .as_ref()
+                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            {
                 return verdicts;
             }
             let unseen: Vec<_> = packages
@@ -1118,38 +1281,36 @@ pub(super) fn spawn_gate(
     firewall: SocketFirewall,
     selected_rx: tokio::sync::mpsc::Receiver<lpm_resolver::SelectedPackageEvent>,
     fetch_tx: tokio::sync::mpsc::Sender<lpm_resolver::SelectedPackageEvent>,
-    route_table: lpm_registry::RouteTable,
-    client: Arc<lpm_registry::RegistryClient>,
-    offline: bool,
+    context: GateContext,
     precheck: Option<&SocketPrecheck>,
 ) -> SocketGate {
+    let upstream_blocked = context.upstream_blocked.clone();
+    let counted = precheck
+        .map(|precheck| precheck.covered.clone())
+        .unwrap_or_default();
     let handle = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run_gate(
         firewall.clone(),
         selected_rx,
         fetch_tx,
-        GateContext {
-            route_table,
-            client,
-            offline,
-            counted: precheck
-                .map(|precheck| precheck.covered.clone())
-                .unwrap_or_default(),
-        },
+        context,
+        counted,
     )));
     SocketGate {
         firewall,
         handle: Some(handle),
         precheck: None,
+        upstream_blocked,
     }
 }
 
-/// What the gate needs besides its channels: where packages come from,
-/// whether LPM is offline, and the versions a precheck already counted.
-struct GateContext {
-    route_table: lpm_registry::RouteTable,
-    client: Arc<lpm_registry::RegistryClient>,
-    offline: bool,
-    counted: HashSet<String>,
+/// What the gate needs besides its channels.
+pub(super) struct GateContext {
+    pub(super) route_table: lpm_registry::RouteTable,
+    pub(super) client: Arc<lpm_registry::RegistryClient>,
+    pub(super) offline: bool,
+    /// Cancelled when a check in front of the gate, LPM Firewall's, blocks:
+    /// the install then fails, so the gate asks Socket.dev nothing more.
+    pub(super) upstream_blocked: Option<tokio_util::sync::CancellationToken>,
 }
 
 /// Where the gate sends versions on: the downloader, until a block stops the
@@ -1172,12 +1333,13 @@ async fn run_gate(
     mut selected_rx: tokio::sync::mpsc::Receiver<lpm_resolver::SelectedPackageEvent>,
     fetch_tx: tokio::sync::mpsc::Sender<lpm_resolver::SelectedPackageEvent>,
     context: GateContext,
+    mut covered: HashSet<String>,
 ) -> (SocketVerdicts, HashSet<String>) {
     let GateContext {
         route_table,
         client,
         offline,
-        counted: mut covered,
+        upstream_blocked,
     } = context;
     let mut verdicts = SocketVerdicts::new(&firewall);
     let mut downstream = Downstream {
@@ -1204,47 +1366,62 @@ async fn run_gate(
             continue;
         };
         let key = entry_key(&release.name, &release.version);
-        let first = covered.insert(key.clone());
-        let known = Ledger::known(&lock(&ledger.state), &key, now_ms());
-        match known {
-            Some(Known::Verdict(verdict)) => {
-                if first {
-                    verdicts.checked_count += 1;
-                    verdicts.cache_hit_count += 1;
-                    verdicts.apply(&release.name, &release.version, &verdict);
-                }
-                if verdict.block.is_empty() && verdicts.blocked.is_empty() {
-                    downstream.send(event).await;
-                } else {
-                    downstream.open = false;
-                }
-            }
-            known => {
-                if first {
-                    match known {
-                        Some(Known::Unanswered(reason)) => {
-                            verdicts.checked_count += 1;
-                            verdicts.leave_unchecked(1, &reason);
-                        }
-                        _ => uncached.push((release.name, release.version)),
+        let first = !covered.contains(&key);
+        let passes = {
+            let state = lock(&ledger.state);
+            match Ledger::known(&state, &key, now_ms()) {
+                Some(Known::Verdict(verdict)) => {
+                    if first {
+                        verdicts.checked_count += 1;
+                        verdicts.apply_held(&release.name, &release.version, verdict);
                     }
+                    Some(verdict.block.is_empty())
                 }
-                held.push((key, event));
+                Some(Known::Unanswered(reason)) => {
+                    if first {
+                        verdicts.checked_count += 1;
+                        verdicts.leave_unchecked(1, reason);
+                    }
+                    Some(true)
+                }
+                None => None,
+            }
+        };
+        match passes {
+            Some(true) if verdicts.blocked.is_empty() => downstream.send(event).await,
+            Some(_) => downstream.open = false,
+            None => {
+                if first {
+                    uncached.push((release.name, release.version));
+                }
+                held.push(event);
             }
         }
+        if first {
+            covered.insert(key);
+        }
     }
+    if upstream_blocked
+        .as_ref()
+        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+    {
+        return (verdicts, covered);
+    }
+    let mut writes = CacheWrites::default();
     if !uncached.is_empty() && verdicts.blocked.is_empty() {
         let asked = Instant::now();
-        ledger
+        writes = ledger
             .settle(&endpoint, &uncached, offline, &mut verdicts)
             .await;
         verdicts.elapsed_ms = elapsed_ms(asked);
     }
     if verdicts.blocked.is_empty() {
-        for (_, event) in held {
+        for event in held {
             downstream.send(event).await;
         }
     }
+    drop(downstream);
+    writes.finish().await;
     (verdicts, covered)
 }
 
@@ -1318,7 +1495,7 @@ mod tests {
         organizations(&server).await;
         Mock::given(method("POST"))
             .and(path("/v0/orgs/acme/purl"))
-            .and(query_param("actions", "error,warn"))
+            .and(query_param("notFoundAlerts", "true"))
             .respond_with(ResponseTemplate::new(200).set_body_string(rows.join("\n")))
             .expect(expected_lookups)
             .mount(&server)
@@ -1423,50 +1600,79 @@ mod tests {
         assert_eq!(second.request_count, 0);
     }
 
-    #[tokio::test]
-    async fn concurrent_checks_queue_their_versions_into_the_next_request() {
-        let (_home, _env) = isolated_home();
-        let server = MockServer::start().await;
-        organizations(&server).await;
-        Mock::given(method("POST"))
-            .and(path("/v0/orgs/acme/purl"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(CLEAN_ROW)
-                    .set_delay(Duration::from_millis(400)),
-            )
-            .expect(2)
-            .mount(&server)
-            .await;
-        let firewall = active(&server);
-        Ledger::for_endpoint(match &firewall {
+    fn endpoint_of(firewall: &SocketFirewall) -> &Endpoint {
+        match firewall {
             SocketFirewall::Active(endpoint) => endpoint,
-            _ => unreachable!(),
-        })
-        .await;
+            _ => unreachable!("tests ask with an active firewall"),
+        }
+    }
 
-        let (a, b, c) = tokio::join!(
-            check(firewall.clone(), releases(&[("a", "1.0.0")]), false),
-            async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                check(firewall.clone(), releases(&[("b", "1.0.0")]), false).await
-            },
-            async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                check(firewall.clone(), releases(&[("c", "1.0.0")]), false).await
-            },
-        );
+    /// Waits until `condition` holds, for what a test can only observe by
+    /// looking, such as a check having queued its versions.
+    async fn eventually(mut condition: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the condition never held"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 
-        assert_eq!(a.request_count + b.request_count + c.request_count, 2);
-        let lookups: Vec<serde_json::Value> = server
+    /// The PURLs every lookup `server` received asked about, in order.
+    async fn asked_purls(server: &MockServer) -> Vec<String> {
+        server
             .received_requests()
             .await
             .unwrap()
             .iter()
             .filter(|request| request.method.as_str() == "POST")
-            .map(|request| serde_json::from_slice(&request.body).unwrap())
-            .collect();
-        assert_eq!(lookups[1]["components"].as_array().unwrap().len(), 2);
+            .flat_map(|request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                body["components"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|component| component["purl"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    const A_ROW: &str = r#"{"type":"npm","name":"a","version":"1.0.0"}"#;
+    const B_ROW: &str = r#"{"type":"npm","name":"b","version":"1.0.0"}"#;
+    const C_ROW: &str = r#"{"type":"npm","name":"c","version":"1.0.0"}"#;
+
+    #[tokio::test]
+    async fn checks_waiting_on_a_request_go_out_together_and_count_the_answers_they_share() {
+        let (_home, _env) = isolated_home();
+        let server = socket_api(&[A_ROW, B_ROW, C_ROW], 1).await;
+        let firewall = active(&server);
+        let ledger = Ledger::for_endpoint(endpoint_of(&firewall)).await;
+        let asking = ledger.asking.lock().await;
+
+        let checks = ["a", "b", "c"]
+            .map(|name| tokio::spawn(check(firewall.clone(), releases(&[(name, "1.0.0")]), false)));
+        eventually(|| lock(&ledger.state).pending.len() == 3).await;
+        drop(asking);
+        let mut verdicts = Vec::new();
+        for check in checks {
+            verdicts.push(check.await.unwrap());
+        }
+
+        let mut asked = asked_purls(&server).await;
+        asked.sort();
+        assert_eq!(
+            asked,
+            ["pkg:npm/a@1.0.0", "pkg:npm/b@1.0.0", "pkg:npm/c@1.0.0"]
+        );
+        assert_eq!(verdicts.iter().map(|v| v.request_count).sum::<usize>(), 1);
+        assert_eq!(verdicts.iter().map(|v| v.cache_hit_count).sum::<usize>(), 2);
+        for verdict in &verdicts {
+            assert_eq!(verdict.checked_count, 1);
+            assert_eq!(verdict.unchecked_count, 0);
+        }
     }
 
     #[tokio::test]
@@ -1478,49 +1684,107 @@ mod tests {
             .and(path("/v0/orgs/acme/purl"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_string(CLEAN_ROW)
-                    .set_delay(Duration::from_millis(400)),
+                    .set_body_string([CLEAN_ROW, A_ROW, B_ROW].join("\n"))
+                    .set_delay(Duration::from_secs(2)),
             )
             .expect(2)
             .mount(&server)
             .await;
         let firewall = active(&server);
+        let ledger = Ledger::for_endpoint(endpoint_of(&firewall)).await;
 
-        let (first, second) = tokio::join!(
-            check(
-                firewall.clone(),
-                releases(&[("fine", "3.0.0"), ("a", "1.0.0")]),
-                false
-            ),
-            async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                check(
-                    firewall.clone(),
-                    releases(&[("fine", "3.0.0"), ("b", "1.0.0")]),
-                    false,
-                )
-                .await
-            },
+        let first = tokio::spawn(check(
+            firewall.clone(),
+            releases(&[("fine", "3.0.0"), ("a", "1.0.0")]),
+            false,
+        ));
+        let mut requests = 0;
+        while requests == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            requests = server.received_requests().await.unwrap().len();
+        }
+        let second = tokio::spawn(check(
+            firewall.clone(),
+            releases(&[("fine", "3.0.0"), ("b", "1.0.0")]),
+            false,
+        ));
+        eventually(|| lock(&ledger.state).queued.contains("b@1.0.0")).await;
+        let (first, second) = (first.await.unwrap(), second.await.unwrap());
+
+        assert_eq!(
+            asked_purls(&server).await,
+            ["pkg:npm/fine@3.0.0", "pkg:npm/a@1.0.0", "pkg:npm/b@1.0.0"]
+        );
+        assert_eq!(first.request_count + second.request_count, 2);
+        assert_eq!(second.cache_hit_count, 1);
+    }
+
+    #[tokio::test]
+    async fn a_block_answered_before_the_quota_ran_out_still_blocks() {
+        let (_home, _env) = isolated_home();
+        let server = MockServer::start().await;
+        organizations(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/v0/orgs/acme/purl"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(MALWARE_ROW))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v0/orgs/acme/purl"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "600"))
+            .mount(&server)
+            .await;
+        let mut packages = releases(&[("evil", "1.0.0")]);
+        packages.extend(
+            (0..crate::socket_dev::MAX_PURLS_PER_REQUEST)
+                .map(|index| (format!("filler-{index}"), "1.0.0".to_string())),
         );
 
-        assert_eq!(first.request_count + second.request_count, 2);
-        let asked: Vec<serde_json::Value> = server
+        let firewall = active(&server);
+        let verdicts = check(firewall.clone(), packages, false).await;
+
+        assert_eq!(
+            packages_asked(&server).await,
+            crate::socket_dev::MAX_PURLS_PER_REQUEST + 1
+        );
+        assert_eq!(verdicts.blocked.len(), 1);
+        assert_eq!(verdicts.blocked[0].coordinate(), "evil@1.0.0");
+        assert_eq!(
+            verdicts.unchecked_count,
+            crate::socket_dev::MAX_PURLS_PER_REQUEST
+        );
+        let ledger = Ledger::for_endpoint(endpoint_of(&firewall)).await;
+        assert!(lock(&ledger.state).quota_wait_until_ms.is_some());
+    }
+
+    async fn packages_asked(server: &MockServer) -> usize {
+        server
             .received_requests()
             .await
             .unwrap()
             .iter()
             .filter(|request| request.method.as_str() == "POST")
-            .map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).unwrap())
-            .flat_map(|body| body["components"].as_array().unwrap().clone())
-            .collect();
-        assert_eq!(
-            asked,
-            [
-                serde_json::json!({ "purl": "pkg:npm/fine@3.0.0" }),
-                serde_json::json!({ "purl": "pkg:npm/a@1.0.0" }),
-                serde_json::json!({ "purl": "pkg:npm/b@1.0.0" }),
-            ]
-        );
+            .map(|request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                body["components"].as_array().unwrap().len()
+            })
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn a_quota_already_used_up_queues_nothing_for_the_next_request() {
+        let (_home, _env) = isolated_home();
+        let server = socket_api(&[], 0).await;
+        let firewall = active(&server);
+        let ledger = Ledger::for_endpoint(endpoint_of(&firewall)).await;
+        lock(&ledger.state).quota_wait_until_ms = Some(now_ms() + 10 * 60 * 1000);
+
+        let verdicts = check(firewall, releases(&[("a", "1.0.0")]), false).await;
+
+        assert_eq!(verdicts.unchecked_count, 1);
+        assert!(lock(&ledger.state).pending.is_empty());
     }
 
     #[tokio::test]
@@ -1680,6 +1944,177 @@ mod tests {
     }
 
     #[test]
+    fn a_version_still_being_scanned_or_unknown_has_no_verdict_unless_the_policy_blocks_it() {
+        let of = |alerts: Vec<Alert>| {
+            CachedVerdict::of(
+                &Answer {
+                    rows: vec![Row::Artifact {
+                        alerts: Some(alerts),
+                    }],
+                },
+                1,
+            )
+        };
+
+        assert!(of(vec![alert(Some("pendingScan"), Some(AlertAction::Ignore))]).no_verdict);
+        assert!(of(vec![alert(Some("notFound"), Some(AlertAction::Ignore))]).no_verdict);
+        assert!(
+            of(vec![
+                alert(Some("pendingScan"), Some(AlertAction::Monitor)),
+                alert(Some("criticalCVE"), Some(AlertAction::Warn)),
+            ])
+            .no_verdict
+        );
+        let blocked = of(vec![
+            alert(Some("pendingScan"), Some(AlertAction::Ignore)),
+            alert(Some("malware"), Some(AlertAction::Error)),
+        ]);
+        assert!(!blocked.no_verdict);
+        assert_eq!(blocked.block, ["malware"]);
+        assert_eq!(
+            of(vec![alert(Some("pendingScan"), Some(AlertAction::Error))]).block,
+            ["pendingScan"]
+        );
+        let warned = of(vec![alert(Some("criticalCVE"), Some(AlertAction::Warn))]);
+        assert!(!warned.no_verdict);
+        assert_eq!(warned.warn, ["criticalCVE"]);
+    }
+
+    #[test]
+    fn no_verdict_never_replaces_a_fresh_verdict() {
+        let (home, _env) = isolated_home();
+        let cache = VerdictCache::open("no-verdict-test").unwrap();
+        let now = 10 * VERDICT_TTL_MS;
+        let blocked = |at_ms| CachedVerdict {
+            at_ms,
+            block: vec!["malware".to_string()],
+            ..CachedVerdict::default()
+        };
+
+        cache.merge(vec![("evil@1".into(), blocked(now - 10))], None, now);
+        cache.merge(
+            vec![("evil@1".into(), CachedVerdict::no_verdict(now - 5))],
+            None,
+            now,
+        );
+        assert_eq!(cache.read(now).entries["evil@1"].block, ["malware"]);
+
+        let mut state = LedgerState::default();
+        let mut saved = Vec::new();
+        state.record("evil@1".into(), blocked(now - 10), now, &mut saved);
+        state.record(
+            "evil@1".into(),
+            CachedVerdict::no_verdict(now),
+            now,
+            &mut saved,
+        );
+        assert_eq!(state.verdicts["evil@1"].block, ["malware"]);
+        assert_eq!(saved.len(), 1);
+        state.record(
+            "old@1".into(),
+            blocked(now - VERDICT_TTL_MS),
+            now,
+            &mut saved,
+        );
+        state.record(
+            "old@1".into(),
+            CachedVerdict::no_verdict(now),
+            now,
+            &mut saved,
+        );
+        assert!(state.verdicts["old@1"].no_verdict);
+        drop(home);
+    }
+
+    #[tokio::test]
+    async fn the_gate_asks_nothing_once_the_check_in_front_of_it_blocked() {
+        let (_home, _env) = isolated_home();
+        let server = socket_api(&[], 0).await;
+        let stopped = tokio_util::sync::CancellationToken::new();
+        let (gate, selected_tx, mut fetch_rx) =
+            gate_for_seeded(active(&server), None, Some(stopped.clone()));
+
+        selected_tx.send(selected("fresh")).await.unwrap();
+        stopped.cancel();
+        drop(selected_tx);
+        let verdicts = gate
+            .finish(releases(&[("unseen", "1.0.0")]), false)
+            .settle()
+            .await;
+
+        assert!(fetch_rx.recv().await.is_none());
+        assert_eq!(verdicts.request_count, 0);
+        assert!(asked_purls(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn installs_in_one_scope_share_the_socket_dev_endpoint_they_resolve() {
+        let _env = crate::test_env::ScopedEnv::set([
+            ("SOCKET_CLI_API_TOKEN", "scope-token".into()),
+            ("LPM_SOCKET_API_URL", "".into()),
+        ]);
+
+        let (first, second) = SharedSocketEndpoint::scope(SharedSocketEndpoint::new(), async {
+            (
+                SharedSocketEndpoint::resolve(),
+                SharedSocketEndpoint::resolve(),
+            )
+        })
+        .await;
+        let outside = SharedSocketEndpoint::resolve();
+
+        let (Some(Ok(first)), Some(Ok(second)), Some(Ok(outside))) = (first, second, outside)
+        else {
+            panic!("a token in the environment resolves an endpoint");
+        };
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &outside));
+    }
+
+    #[test]
+    fn a_cached_install_names_the_socket_dev_state_it_was_made_under_without_the_token() {
+        let with_token = |token: &str| {
+            SocketFirewall::Active(Arc::new(Endpoint::for_test(
+                "https://api.socket.dev/v0".to_string(),
+                token,
+            )))
+        };
+        let identities = [
+            SocketFirewall::Off,
+            SocketFirewall::MissingToken,
+            SocketFirewall::Unusable("unusable".into()),
+            with_token("first-secret"),
+            with_token("second-secret"),
+        ]
+        .map(|firewall| firewall.receipt_identity());
+
+        let distinct: HashSet<_> = identities.iter().collect();
+        assert_eq!(distinct.len(), identities.len(), "{identities:?}");
+        assert!(
+            identities
+                .iter()
+                .all(|identity| !identity.contains("secret"))
+        );
+    }
+
+    #[test]
+    fn the_report_names_the_api_asked_instead_of_socket_dev() {
+        let overridden = SocketFirewall::Active(Arc::new(Endpoint::for_test(
+            "http://127.0.0.1:9/v0".to_string(),
+            "token",
+        )));
+
+        assert_eq!(
+            SocketVerdicts::new(&overridden).to_json()["api_override"],
+            "http://127.0.0.1:9"
+        );
+        assert_eq!(
+            SocketVerdicts::new(&SocketFirewall::MissingToken).to_json()["api_override"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
     fn concurrent_merges_keep_every_answer_the_newer_of_two_and_the_later_wait() {
         let (home, _env) = isolated_home();
         let cache = VerdictCache::open("merge-test").unwrap();
@@ -1774,12 +2209,13 @@ mod tests {
         tokio::sync::mpsc::Sender<lpm_resolver::SelectedPackageEvent>,
         tokio::sync::mpsc::Receiver<lpm_resolver::SelectedPackageEvent>,
     ) {
-        gate_for_seeded(firewall, None)
+        gate_for_seeded(firewall, None, None)
     }
 
     fn gate_for_seeded(
         firewall: SocketFirewall,
         precheck: Option<&SocketPrecheck>,
+        upstream_blocked: Option<tokio_util::sync::CancellationToken>,
     ) -> (
         SocketGate,
         tokio::sync::mpsc::Sender<lpm_resolver::SelectedPackageEvent>,
@@ -1792,9 +2228,14 @@ mod tests {
             firewall,
             selected_rx,
             fetch_tx,
-            lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct),
-            client,
-            false,
+            GateContext {
+                route_table: lpm_registry::RouteTable::from_mode_only(
+                    lpm_registry::RouteMode::Direct,
+                ),
+                client,
+                offline: false,
+                upstream_blocked,
+            },
             precheck,
         );
         (gate, selected_tx, fetch_rx)
@@ -1995,7 +2436,7 @@ mod tests {
             .await
             .unwrap();
         let (gate, selected_tx, mut fetch_rx) =
-            gate_for_seeded(firewall.clone(), precheck.as_ref());
+            gate_for_seeded(firewall.clone(), precheck.as_ref(), None);
 
         selected_tx
             .send(lpm_resolver::SelectedPackageEvent {

@@ -31,6 +31,10 @@ impl Memory {
         })
     }
 
+    fn path(&self) -> PathBuf {
+        self.cache_root.join(SUBDIR).join(&self.filename)
+    }
+
     fn recall(&self, now_ms: u64) -> Option<String> {
         let opened = crate::private_cache_dir::open_nofollow(&self.cache_root, SUBDIR, false)?;
         let bytes = crate::private_cache_dir::read_trusted_file(
@@ -65,21 +69,43 @@ impl Memory {
     }
 }
 
-/// The organization slug for `endpoint`'s token: remembered when LPM asked
-/// within the day, asked of Socket.dev otherwise.
+/// The slugs this process already knows, by the file that remembers each,
+/// so a command reads a remembered slug at most once.
+fn known() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, String>> {
+    static KNOWN: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, String>>,
+    > = std::sync::OnceLock::new();
+    KNOWN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The organization slug for `endpoint`'s token: known to this process, or
+/// remembered when LPM asked within the day, or asked of Socket.dev.
 pub(super) async fn slug(
     client: &reqwest::Client,
     endpoint: &Endpoint,
     deadline: tokio::time::Instant,
 ) -> Result<String, Failure> {
     let memory = Memory::for_endpoint(endpoint).map(std::sync::Arc::new);
+    let key = memory.as_deref().map(Memory::path);
+    if let Some(slug) = key.as_ref().and_then(|key| known().get(key).cloned()) {
+        return Ok(slug);
+    }
     let now_ms = now_ms();
     if let Some(memory) = memory.clone()
         && let Ok(Some(slug)) = tokio::task::spawn_blocking(move || memory.recall(now_ms)).await
     {
+        if let Some(key) = key {
+            known().insert(key, slug.clone());
+        }
         return Ok(slug);
     }
     let slug = fetch(client, endpoint, deadline).await?;
+    if let Some(key) = key {
+        known().insert(key, slug.clone());
+    }
     if let Some(memory) = memory {
         let remembered = slug.clone();
         let _ = tokio::task::spawn_blocking(move || memory.remember(&remembered, now_ms)).await;
@@ -89,14 +115,16 @@ pub(super) async fn slug(
 
 /// Forgets the slug remembered for `endpoint`'s token, after Socket.dev
 /// refused a lookup made with it.
-pub(super) fn forget(endpoint: &Endpoint) {
+pub(super) async fn forget(endpoint: &Endpoint) {
     if let Some(memory) = Memory::for_endpoint(endpoint) {
-        memory.forget();
+        known().remove(&memory.path());
+        let _ = tokio::task::spawn_blocking(move || memory.forget()).await;
     }
 }
 
 /// Forgets every remembered slug.
 pub(super) fn forget_all() {
+    known().clear();
     let Some(cache_root) = lpm_common::LpmRoot::from_env()
         .ok()
         .map(|root| root.cache_root())
@@ -224,7 +252,7 @@ mod tests {
 
         assert_eq!(slug(&client, &endpoint, deadline()).await.unwrap(), "acme");
         assert_eq!(slug(&client, &endpoint, deadline()).await.unwrap(), "acme");
-        forget(&endpoint);
+        forget(&endpoint).await;
         assert_eq!(slug(&client, &endpoint, deadline()).await.unwrap(), "acme");
     }
 
@@ -288,6 +316,7 @@ mod tests {
         slug(&client, &endpoint, deadline()).await.unwrap();
         let directory = home.path().join("cache").join(SUBDIR);
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o777)).unwrap();
+        known().clear();
 
         assert_eq!(slug(&client, &endpoint, deadline()).await.unwrap(), "acme");
     }

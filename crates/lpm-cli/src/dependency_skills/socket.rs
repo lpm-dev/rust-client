@@ -5,7 +5,7 @@
 
 pub(crate) use crate::socket_dev::{Endpoint, Failure, cache_scope};
 
-use crate::socket_dev::{Answer, Query, Row};
+use crate::socket_dev::{Answer, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -120,11 +120,11 @@ pub(crate) fn lookup(endpoint: &Endpoint, packages: &[(String, String)]) -> Answ
     block_on(async {
         let deadline = tokio::time::Instant::now() + ROUND_DEADLINE;
         crate::socket_dev::lookup_in_batches(
+            &crate::socket_dev::new_client()?,
             endpoint,
             packages,
             crate::socket_dev::MAX_PURLS_PER_REQUEST,
             deadline,
-            Query::AllAlerts,
         )
         .await
     })

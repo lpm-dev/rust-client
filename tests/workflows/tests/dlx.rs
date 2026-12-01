@@ -1790,3 +1790,69 @@ fn lpx_symlink_prints_version_for_bare_version_flags() {
         );
     }
 }
+
+#[tokio::test]
+async fn dlx_installs_again_when_a_socket_dev_token_is_set_after_an_unchecked_cached_install() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let project = TempProject::empty(r#"{"name":"dlx-socket","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    mount_published_dlx_tool(
+        &mock,
+        "dlx-socket-tool",
+        "1.0.0",
+        &iso8601_n_secs_ago(172_800),
+    )
+    .await;
+    let lpm_dir = project.home().join(".lpm");
+    std::fs::create_dir_all(&lpm_dir).unwrap();
+    std::fs::write(lpm_dir.join("config.toml"), "[socket]\nfirewall = true\n").unwrap();
+    let socket = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v0/organizations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "organizations": { "org-1": { "slug": "acme" } }
+        })))
+        .mount(&socket)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v0/orgs/acme/purl"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(
+                serde_json::json!({
+                    "type": "npm",
+                    "name": "dlx-socket-tool",
+                    "version": "1.0.0",
+                    "alerts": [{ "type": "malware", "action": "error", "severity": "critical" }],
+                })
+                .to_string(),
+            ),
+        )
+        .mount(&socket)
+        .await;
+    let dlx = |token: Option<&str>| {
+        let mut command = lpm_with_registry(&project, &mock.url());
+        command
+            .args(["--json", "dlx", "dlx-socket-tool@1.0.0"])
+            .env("LPM_SOCKET_API_URL", format!("{}/v0", socket.uri()))
+            .env_remove("SOCKET_CLI_API_TOKEN")
+            .env_remove("SOCKET_SECURITY_API_TOKEN");
+        if let Some(token) = token {
+            command.env("SOCKET_CLI_API_TOKEN", token);
+        }
+        command.output().unwrap()
+    };
+
+    let unchecked = dlx(None);
+    assert!(
+        unchecked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unchecked.stderr)
+    );
+    let checked = dlx(Some("socket-token"));
+
+    assert!(!checked.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "socket_firewall_blocked");
+}
