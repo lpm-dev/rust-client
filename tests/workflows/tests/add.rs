@@ -466,6 +466,70 @@ async fn a_rerun_without_answers_keeps_the_answers_the_last_add_saved() {
 }
 
 #[tokio::test]
+async fn a_rerun_lists_the_files_it_replaced_and_removed() {
+    let mock = MockRegistry::start().await;
+    let package = "rerun-output-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({
+            "configSchema": {
+                "parts": {"type": "select", "multiSelect": true, "options": ["a", "b"]},
+                "dates": {"type": "select", "options": ["intl", "dayjs"], "required": true, "default": "intl"}
+            },
+            "files": [
+                {"src": "a.ts", "include": "when", "condition": {"parts": "a"}},
+                {"src": "b.ts", "include": "when", "condition": {"parts": "b"}},
+                {"src": "intl.ts", "dest": "date.ts", "include": "when", "condition": {"dates": "intl"}},
+                {"src": "dayjs.ts", "dest": "date.ts", "include": "when", "condition": {"dates": "dayjs"}}
+            ]
+        }),
+        &[
+            ("a.ts", b"a"),
+            ("b.ts", b"b"),
+            ("intl.ts", b"intl"),
+            ("dayjs.ts", b"dayjs"),
+        ],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    let add = |spec: &str, json: bool| {
+        let mut command = lpm_with_registry(&project, &mock.url());
+        command.args(["add", spec, "--path", "vendor", "--yes", "--no-skills"]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    add(&format!("{package}?parts=a,b&dates=intl"), false);
+
+    let output = add(&format!("{package}?parts=a&dates=dayjs"), false);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("~ date.ts"), "{stderr}");
+    assert!(stderr.contains("- b.ts"), "{stderr}");
+    assert!(stderr.contains("1 file unchanged"), "{stderr}");
+    assert!(
+        stderr.contains("Done · updated 1 file, removed 1 file in"),
+        "{stderr}"
+    );
+
+    let output = add(&format!("{package}?parts=&dates=dayjs"), true);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["stale_files"],
+        json!([{"path": "vendor/a.ts", "action": "remove"}])
+    );
+    assert!(report.get("dependencies_removed").is_none(), "{report:#}");
+}
+
+#[tokio::test]
 async fn a_saved_answer_the_new_version_rejects_falls_back_to_the_default_with_a_warning() {
     let mock = MockRegistry::start().await;
     let package = "rejected-saved-answer-source";
@@ -4705,13 +4769,27 @@ async fn add_new_version_removes_unchanged_dependency_dropped_by_the_package() {
         .await;
     let project = TempProject::empty(r#"{"name":"host","version":"1.0.0","dependencies":{}}"#);
 
-    for spec in [format!("{package}@1.0.0"), format!("{package}@2.0.0")] {
-        lpm_with_registry(&project, &mock.url())
-            .args(["add", &spec, "--yes", "--no-skills"])
-            .assert()
-            .success();
-    }
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@1.0.0"), "--yes", "--no-skills"])
+        .assert()
+        .success();
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@2.0.0"),
+            "--yes",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
 
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["dependencies_removed"],
+        json!([{"name": dependency, "section": "dependencies", "spec": "1.0.0"}])
+    );
     let manifest: serde_json::Value =
         serde_json::from_str(&project.read_file("package.json")).unwrap();
     assert!(manifest["dependencies"].get(dependency).is_none());

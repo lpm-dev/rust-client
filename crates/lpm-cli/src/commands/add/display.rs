@@ -116,6 +116,76 @@ pub(super) fn print_add_file(path: &str) {
     ));
 }
 
+/// A file the add replaced: an earlier delivery, another variant, or the
+/// project's original it restored.
+pub(super) fn print_replaced_file(path: &str, note: Option<&str>) {
+    let path = match note {
+        Some(note) => format!("{path} ({note})"),
+        None => path.to_string(),
+    };
+    install_ui::detail_line(crate::install_ui::terminal_line!(
+        "{} {}",
+        install_ui::yellow("~"),
+        install_ui::dim(&path)
+    ));
+}
+
+pub(super) fn print_removed_file(path: &str) {
+    install_ui::detail_line(crate::install_ui::terminal_line!(
+        "{} {}",
+        install_ui::red("-"),
+        install_ui::dim(path)
+    ));
+}
+
+/// What one `lpm add` changed in the project, counted for its last line.
+#[derive(Default)]
+pub(super) struct ChangeCounts {
+    pub files_added: usize,
+    pub files_updated: usize,
+    pub files_removed: usize,
+    pub dependencies_added: usize,
+    pub dependencies_removed: usize,
+}
+
+impl ChangeCounts {
+    /// What changed, such as "added 1 file and 2 dependencies, removed 1
+    /// file", leaving out what didn't.
+    pub(super) fn describe(&self) -> String {
+        let counted = |files: usize, dependencies: usize| {
+            let mut parts = Vec::with_capacity(2);
+            if files > 0 {
+                parts.push(format!("{files} {}", files_word(files)));
+            }
+            if dependencies > 0 {
+                parts.push(format!(
+                    "{dependencies} {}",
+                    dependencies_word(dependencies)
+                ));
+            }
+            parts.join(" and ")
+        };
+        let groups = [
+            ("added", counted(self.files_added, self.dependencies_added)),
+            ("updated", counted(self.files_updated, 0)),
+            (
+                "removed",
+                counted(self.files_removed, self.dependencies_removed),
+            ),
+        ];
+        let described: Vec<String> = groups
+            .into_iter()
+            .filter(|(_, counted)| !counted.is_empty())
+            .map(|(verb, counted)| format!("{verb} {counted}"))
+            .collect();
+        if described.is_empty() {
+            "nothing changed".to_string()
+        } else {
+            described.join(", ")
+        }
+    }
+}
+
 pub(super) fn files_word(count: usize) -> &'static str {
     if count == 1 { "file" } else { "files" }
 }
@@ -125,5 +195,36 @@ pub(super) fn dependencies_word(count: usize) -> &'static str {
         "dependency"
     } else {
         "dependencies"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_summary_names_only_what_changed() {
+        let counts = |files_added,
+                      files_updated,
+                      files_removed,
+                      dependencies_added,
+                      dependencies_removed| {
+            ChangeCounts {
+                files_added,
+                files_updated,
+                files_removed,
+                dependencies_added,
+                dependencies_removed,
+            }
+            .describe()
+        };
+
+        assert_eq!(counts(1, 0, 0, 2, 0), "added 1 file and 2 dependencies");
+        assert_eq!(counts(2, 0, 0, 0, 0), "added 2 files");
+        assert_eq!(
+            counts(0, 1, 2, 0, 1),
+            "updated 1 file, removed 2 files and 1 dependency"
+        );
+        assert_eq!(counts(0, 0, 0, 0, 0), "nothing changed");
     }
 }

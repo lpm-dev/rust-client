@@ -38,7 +38,9 @@ pub(super) struct DependencyOwnership<'a> {
 
 pub(super) struct DependencyOutcome {
     pub requirements: Vec<DependencyRequirement>,
-    pub inserted: Vec<(String, String)>,
+    /// The entries the add wrote to package.json, with the section each
+    /// went to.
+    pub inserted: Vec<DependencyRequirement>,
     /// The install that delivered the dependencies, when one ran.
     pub completion: crate::commands::install::InstallCompletion,
     /// Entries other source packages' records list that now read
@@ -661,7 +663,12 @@ pub(super) async fn handle_dependencies(
                             serde_json::Value::String(desired_spec.clone()),
                         );
                         doc_mutated = true;
-                        inserted.push((name.clone(), desired_spec.clone()));
+                        inserted.push(DependencyRequirement {
+                            name: name.clone(),
+                            spec: desired_spec.clone(),
+                            section: desired_section.to_string(),
+                            inserted: true,
+                        });
                     } else if previous_spec != *desired_spec {
                         object
                             .get_mut(&section)
@@ -672,7 +679,12 @@ pub(super) async fn handle_dependencies(
                                 serde_json::Value::String(desired_spec.clone()),
                             );
                         doc_mutated = true;
-                        inserted.push((name.clone(), desired_spec.clone()));
+                        inserted.push(DependencyRequirement {
+                            name: name.clone(),
+                            spec: desired_spec.clone(),
+                            section: desired_section.to_string(),
+                            inserted: true,
+                        });
                     }
                     requirements.push(DependencyRequirement {
                         name: name.clone(),
@@ -740,7 +752,12 @@ pub(super) async fn handle_dependencies(
                         serde_json::Value::String(desired_spec.clone()),
                     );
                     doc_mutated = true;
-                    inserted.push((name.clone(), desired_spec.clone()));
+                    inserted.push(DependencyRequirement {
+                        name: name.clone(),
+                        spec: desired_spec.clone(),
+                        section: section.to_string(),
+                        inserted: true,
+                    });
                     requirements.push(DependencyRequirement {
                         name: name.clone(),
                         spec: desired_spec.clone(),
