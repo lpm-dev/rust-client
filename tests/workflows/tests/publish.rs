@@ -92,6 +92,72 @@ fn publish_check_rejects_malformed_swift_manifest() {
 }
 
 #[test]
+fn publish_check_lists_every_source_config_problem_lpm_add_would_trip_on() {
+    let project = TempProject::empty(
+        r#"{"name":"@lpm.dev/testuser.source-problems","version":"1.0.0","license":"MIT"}"#,
+    );
+    project.write_file("cn.ts", "export const cn = 1;\n");
+    project.write_file(
+        "lpm.config.json",
+        r#"{
+            "configSchema": {"dates": {"type": "select", "options": ["intl"], "default": "intl"}},
+            "files": [
+                {"src": "cn.ts", "condition": {"dates": "intl"}},
+                {"src": "missing.ts"},
+                {"src": "cn.ts", "dest": "other.ts", "include": "when", "condition": {"dates": "moment"}}
+            ]
+        }"#,
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--check"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], "source_package", "{envelope:#}");
+    let error = envelope["error"].as_str().unwrap();
+    for problem in [
+        "files[0] has a condition, but lpm add only reads it with \"include\": \"when\"",
+        "files[1].src 'missing.ts' names no file in the package",
+        "files[2].condition expects 'dates' to be 'moment', which it can never be",
+    ] {
+        assert!(error.contains(problem), "{error}");
+    }
+}
+
+#[test]
+fn publish_check_reports_source_config_warnings_and_goes_on() {
+    let project = TempProject::empty(
+        r#"{"name":"@lpm.dev/testuser.source-warnings","version":"1.0.0","license":"MIT"}"#,
+    );
+    project.write_file("a.ts", "export const a = 1;\n");
+    project.write_file(
+        "lpm.config.json",
+        r#"{"configSchema": {"tests": {"type": "boolean"}}, "files": [{"src": "a.ts", "include": "when", "condition": {"tests": false}}]}"#,
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--check"])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = parse_json_output(&output.stdout);
+    assert_eq!(
+        report["warnings"],
+        serde_json::json!([
+            "'tests' has no default, and older lpm versions read an unanswered 'tests' differently; a default makes every version deliver the same files"
+        ])
+    );
+}
+
+#[test]
 fn publish_check_rejects_unsupported_swift_tools_version() {
     let project = native_swift_publish_project();
     project.write_file("Package.swift", "// swift-tools-version: 99.0\nimport PackageDescription\nlet package = Package(name: \"Unsupported\")\n");

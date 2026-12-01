@@ -206,7 +206,7 @@ pub(super) fn plan_package(
     package: &AddTarget,
     version: &str,
     no_install_deps: bool,
-    dependencies: &[(String, crate::save_spec::UserSaveIntent)],
+    dependencies: &[super::dependencies::PlannedDependency],
     answers: &lpm_source_config::Answers,
     preview: &mut PreviewState,
 ) -> Result<(), LpmError> {
@@ -396,7 +396,7 @@ pub(super) fn plan_package(
     }
     let desired = dependencies
         .iter()
-        .map(|(name, _)| name.as_str())
+        .map(|dependency| dependency.name.as_str())
         .collect::<HashSet<_>>();
     let mut candidates = if no_install_deps {
         Vec::new()

@@ -4796,6 +4796,140 @@ async fn add_new_version_updates_an_unchanged_dependency_owned_by_the_package() 
 }
 
 #[tokio::test]
+async fn a_rule_brings_its_dependencies_only_when_it_delivers_files() {
+    let mock = MockRegistry::start().await;
+    let package = "rule-dependencies-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({
+            "configSchema": {
+                "dates": {"type": "select", "options": ["intl", "date-fns"], "default": "intl"},
+                "tests": {"type": "boolean", "default": false}
+            },
+            "files": [
+                {"src": "cn.ts", "dependencies": ["clsx@^2"]},
+                {"src": "intl.ts", "dest": "date.ts", "include": "when", "condition": {"dates": "intl"}},
+                {"src": "date-fns.ts", "dest": "date.ts", "include": "when", "condition": {"dates": "date-fns"}, "dependencies": ["date-fns@^4"]},
+                {"src": "tests/**", "include": "when", "condition": {"tests": true, "dates": ["intl", "date-fns"]}, "devDependencies": ["vitest@^5"]},
+                {"src": "missing/**", "dependencies": ["never-delivered@1.0.0"]}
+            ]
+        }),
+        &[
+            ("cn.ts", b"cn"),
+            ("intl.ts", b"intl"),
+            ("date-fns.ts", b"date-fns"),
+            ("tests/cn.test.ts", b"test"),
+        ],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    for (spec, dependencies) in [
+        (package.to_string(), 1),
+        (format!("{package}?tests=true"), 2),
+        (format!("{package}?dates=date-fns&tests=true"), 3),
+    ] {
+        let (_, planned) = planned_delivery(&project, &mock.url(), &spec);
+        assert_eq!(planned, dependencies, "{spec}");
+    }
+}
+
+#[tokio::test]
+async fn development_dependencies_land_in_dev_dependencies_and_an_owned_entry_follows_its_role() {
+    let mock = MockRegistry::start().await;
+    let package = "dev-dependency-source";
+    let leaf = "dev-dependency-leaf";
+    let source = |version: &str, rule: serde_json::Value| {
+        make_source_pkg_tarball(
+            package,
+            version,
+            json!({"files": [rule]}),
+            &[("Source.ts", b"export const source = true;\n")],
+        )
+    };
+    let runtime = source(
+        "1.0.0",
+        json!({"src": "Source.ts", "dependencies": [format!("{leaf}@1.0.0")]}),
+    );
+    let development = source(
+        "2.0.0",
+        json!({"src": "Source.ts", "devDependencies": [format!("{leaf}@1.0.0")]}),
+    );
+    let source_metadata = json!({
+        "name": package,
+        "dist-tags": {"latest": "2.0.0"},
+        "versions": {
+            "1.0.0": {"name": package, "version": "1.0.0", "dist": {"tarball": mock.tarball_url(package, "1.0.0"), "integrity": compute_integrity(&runtime)}},
+            "2.0.0": {"name": package, "version": "2.0.0", "dist": {"tarball": mock.tarball_url(package, "2.0.0"), "integrity": compute_integrity(&development)}}
+        }
+    });
+    mock.with_package_metadata_and_tarballs(
+        package,
+        source_metadata.clone(),
+        &[("1.0.0", runtime), ("2.0.0", development)],
+    )
+    .await;
+    let leaf_tarball = make_tarball_from_pkg_json(json!({"name": leaf, "version": "1.0.0"}), &[]);
+    let leaf_metadata = mock
+        .mount_full_package_metadata_routes(
+            leaf,
+            "1.0.0",
+            &[("1.0.0", json!({}), Some(leaf_tarball))],
+        )
+        .await;
+    mock.with_batch_metadata(vec![source_metadata, leaf_metadata])
+        .await;
+    let add = |project: &TempProject, version: &str| {
+        lpm_with_registry(project, &mock.url())
+            .args([
+                "add",
+                &format!("{package}@{version}"),
+                "--yes",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let manifest: serde_json::Value =
+            serde_json::from_str(&project.read_file("package.json")).unwrap();
+        let record: serde_json::Value =
+            serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
+        (
+            manifest,
+            record["packages"][package]["dependencies"][leaf].clone(),
+        )
+    };
+
+    let fresh = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    let (manifest, owned) = add(&fresh, "2.0.0");
+    assert_eq!(manifest["devDependencies"][leaf], "1.0.0");
+    assert!(
+        manifest
+            .get("dependencies")
+            .is_none_or(|section| section.get(leaf).is_none())
+    );
+    assert_eq!(owned["section"], "devDependencies");
+
+    let moved = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    let (manifest, _) = add(&moved, "1.0.0");
+    assert_eq!(manifest["dependencies"][leaf], "1.0.0");
+    let (manifest, owned) = add(&moved, "2.0.0");
+    assert_eq!(manifest["devDependencies"][leaf], "1.0.0");
+    assert!(manifest["dependencies"].get(leaf).is_none(), "{manifest}");
+    assert_eq!(owned["section"], "devDependencies");
+    assert_eq!(owned["inserted"], true);
+
+    let kept = TempProject::empty(
+        r#"{"name":"host","version":"1.0.0","dependencies":{"dev-dependency-leaf":"^1.0.0"}}"#,
+    );
+    let (manifest, owned) = add(&kept, "2.0.0");
+    assert_eq!(manifest["dependencies"][leaf], "^1.0.0");
+    assert!(manifest.get("devDependencies").is_none(), "{manifest}");
+    assert_eq!(owned["section"], "dependencies");
+    assert_eq!(owned["inserted"], false);
+}
+
+#[tokio::test]
 async fn add_transfers_dependency_cleanup_ownership_until_the_last_source_drops_it() {
     let mock = MockRegistry::start().await;
     let first_package = "first-shared-dependency-source";

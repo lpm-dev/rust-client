@@ -7,6 +7,7 @@ mod provenance;
 mod quality_gate;
 pub(crate) mod secret_scan;
 mod skills;
+mod source_config;
 mod swift;
 mod target;
 mod types;

@@ -1247,6 +1247,14 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         &validated_skills,
         !allow_secrets,
     )?;
+    if let Some(document) = &lpm_config {
+        for warning in super::source_config::check_source_config(document, &tarball_files)? {
+            if !json_output {
+                install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(&warning));
+            }
+            skill_notices.push(warning);
+        }
+    }
     let publish_config_ref = publish_config.as_ref();
 
     let npm_config = publish_config_ref.and_then(|p| p.npm.as_ref());
@@ -1663,6 +1671,7 @@ async fn execute_prepared_inner(
                 &targets,
                 &target_names,
                 &tarball_files,
+                &skill_notices,
             );
             println!("{}", serde_json::to_string_pretty(&json).unwrap());
         } else if emit_summary {

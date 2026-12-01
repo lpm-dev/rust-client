@@ -3,7 +3,7 @@ use crate::{install_ui, output};
 use futures::{StreamExt, TryStreamExt};
 use lpm_common::{LpmError, PackageName};
 use lpm_registry::{RegistryClient, RouteTable};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -12,6 +12,15 @@ pub(super) struct DependencyRequirement {
     pub spec: String,
     pub section: String,
     pub inserted: bool,
+}
+
+/// A dependency `lpm add` plans to install, and whether the package needs
+/// it to run or only to develop.
+#[derive(Debug, Clone)]
+pub(super) struct PlannedDependency {
+    pub name: String,
+    pub intent: crate::save_spec::UserSaveIntent,
+    pub kind: lpm_source_config::DependencyKind,
 }
 
 pub(super) struct DependencyOutcome {
@@ -27,13 +36,13 @@ pub(super) struct DependencyOutcome {
 ///
 /// Mirrors the install path in [`handle_dependencies`]:
 ///
-/// 1. Walk `lpm.config.json#dependencies` (config-conditional map),
-///    selecting deps for each `inline_config` value. Comma-separated
-///    multi-select values fan out across all selections.
-/// 2. If step 1 produced nothing, fall back to the package's own
-///    `package.json#dependencies + peerDependencies`. This is the
-///    legacy path for source packages that ship a plain `package.json`
-///    rather than a config-driven manifest.
+/// 1. Take what `lpm.config.json` declares for the answers: its
+///    `dependencies` and `devDependencies` maps, then the lists of each
+///    file rule that `delivering_rules` says copies at least one file.
+/// 2. When `lpm.config.json` declares no dependencies anywhere, fall back
+///    to the package's own `package.json#dependencies + peerDependencies`.
+///    This is the legacy path for source packages that ship a plain
+///    `package.json` rather than a config-driven manifest.
 ///
 /// `@lpm.dev/*` entries flow through unchanged: source-package deps
 /// install identically regardless of whether they resolve through npm,
@@ -50,29 +59,16 @@ pub(super) struct DependencyOutcome {
 pub(super) fn collect_source_pkg_deps(
     config: &lpm_source_config::SourceConfig,
     selection: &lpm_source_config::Selection<'_>,
+    delivering_rules: &[bool],
     extract_dir: &Path,
-) -> Result<Vec<(String, crate::save_spec::UserSaveIntent)>, LpmError> {
-    // Authoring contract: declaring `dependencies` in `lpm.config.json` —
-    // even with conditional branches that produce zero matches for a
-    // given consumer config — opts out of the legacy `package.json`
-    // fallback. Mirrors how `files[]` works: declared = source of truth.
-    // Without this rule, a consumer who picks a config that doesn't
-    // match any conditional branch would silently pull every entry
-    // from the package's own `package.json#dependencies`, which the
-    // author almost certainly didn't intend.
-    let dep_config_present = config.dependencies.is_some();
-
-    // Each entry is parsed once into `(name, intent)`. Dedup is by parsed
-    // `name`, not the raw entry string — so `["react", "react@^18"]` in
-    // the same conditional collapses to a single entry (first-wins, per
-    // the "explicit user input wins" rule, which here means the
-    // first declaration the author wrote).
-    let mut deps: Vec<(String, crate::save_spec::UserSaveIntent)> = Vec::new();
-    let mut seen = HashSet::new();
-    let push_if_new = |deps: &mut Vec<(String, crate::save_spec::UserSaveIntent)>,
-                       seen: &mut HashSet<String>,
-                       raw: &str|
-     -> Result<(), LpmError> {
+) -> Result<Vec<PlannedDependency>, LpmError> {
+    // Each entry is parsed once. Dedup is by parsed name, not the raw entry
+    // string, so `["react", "react@^18"]` collapses to one entry: the first
+    // declaration sets the range, and a package any declaration needs at
+    // runtime goes to `dependencies`.
+    let mut deps: Vec<PlannedDependency> = Vec::new();
+    let mut index_by_name: HashMap<String, usize> = HashMap::new();
+    let mut push = |raw: &str, kind: lpm_source_config::DependencyKind| -> Result<(), LpmError> {
         let (name, intent) = crate::save_spec::parse_save_intent(raw)
             .map_err(|error| error.into_error(LpmError::SourcePackage))?;
         if matches!(intent, crate::save_spec::UserSaveIntent::Workspace(_)) {
@@ -81,30 +77,39 @@ pub(super) fn collect_source_pkg_deps(
                 lpm_common::sanitize_terminal_inline(raw)
             )));
         }
-        if seen.insert(name.clone()) {
-            deps.push((name, intent));
+        match index_by_name.get(&name) {
+            Some(&index) => {
+                if kind == lpm_source_config::DependencyKind::Runtime {
+                    deps[index].kind = kind;
+                }
+            }
+            None => {
+                index_by_name.insert(name.clone(), deps.len());
+                deps.push(PlannedDependency { name, intent, kind });
+            }
         }
         Ok(())
     };
 
-    // 1. Conditional deps from `lpm.config.json#dependencies`.
-    if let Some(map) = &config.dependencies {
-        for raw in selection.map_dependencies(map) {
-            push_if_new(&mut deps, &mut seen, raw)?;
-        }
+    // 1. What lpm.config.json declares: its maps, and the rules that
+    //    deliver files.
+    for declared in
+        selection.dependencies(|index| delivering_rules.get(index).copied().unwrap_or(false))
+    {
+        push(declared.spec, declared.kind)?;
     }
 
     // 2. Legacy fallback: package's own `package.json` deps + peerDeps.
-    //    Fires only when `lpm.config.json#dependencies` is absent
-    //    entirely. A declared-but-unmatched `dependencies` block is a
-    //    deliberate "no deps for this configuration" signal from the
-    //    author, not a request to fall back.
+    //    Fires only when lpm.config.json declares no dependencies anywhere.
+    //    A declared-but-unmatched declaration is a deliberate "no deps for
+    //    this configuration" signal from the author, not a request to fall
+    //    back.
     //
     //    The package's `package.json` already carries explicit version
     //    ranges per the npm spec (`{"react": "^18"}`). Reconstruct each
     //    entry as `name@range` and push it through the same parser so
     //    the downstream save-spec logic preserves it verbatim.
-    if !dep_config_present {
+    if !config.declares_dependencies() {
         let pkg_json_path = extract_dir.join("package.json");
         if let Ok(content) = lpm_common::read_text_file_capped(
             &pkg_json_path,
@@ -118,7 +123,7 @@ pub(super) fn collect_source_pkg_deps(
                             Some(v) if !v.is_empty() => format!("{name}@{v}"),
                             _ => name.clone(),
                         };
-                        push_if_new(&mut deps, &mut seen, &raw)?;
+                        push(&raw, lpm_source_config::DependencyKind::Runtime)?;
                     }
                 }
             }
@@ -136,9 +141,10 @@ pub(super) fn collect_source_pkg_deps(
 fn count_dependencies(
     config: &lpm_source_config::SourceConfig,
     selection: &lpm_source_config::Selection<'_>,
+    delivering_rules: &[bool],
     extract_dir: &Path,
 ) -> Result<usize, LpmError> {
-    Ok(collect_source_pkg_deps(config, selection, extract_dir)?.len())
+    Ok(collect_source_pkg_deps(config, selection, delivering_rules, extract_dir)?.len())
 }
 
 /// Reject dependency installation when the project has no package manifest.
@@ -301,7 +307,7 @@ pub(super) async fn handle_dependencies(
     client: &RegistryClient,
     route_table: &RouteTable,
     project_dir: &Path,
-    entries: &[(String, crate::save_spec::UserSaveIntent)],
+    entries: &[PlannedDependency],
     exclusively_owned: &HashMap<String, crate::added_sources_state::AddedSourceDependency>,
     _ecosystem: &str,
     _yes: bool,
@@ -359,9 +365,11 @@ pub(super) async fn handle_dependencies(
             decision_index: usize,
             section: String,
             previous_spec: String,
+            desired_section: &'static str,
         },
         InsertNew {
             decision_index: usize,
+            section: &'static str,
         },
     }
 
@@ -371,7 +379,7 @@ pub(super) async fn handle_dependencies(
         let object = doc.as_object().ok_or_else(|| {
             LpmError::PackageJson("package.json root must be a JSON object".to_string())
         })?;
-        for (name, intent) in entries {
+        for PlannedDependency { name, intent, kind } in entries {
             let existing = [
                 "dependencies",
                 "devDependencies",
@@ -398,6 +406,7 @@ pub(super) async fn handle_dependencies(
                             decision_index,
                             section,
                             previous_spec: spec,
+                            desired_section: kind.section(),
                         });
                     } else {
                         planned.push(PlannedEntry::RetainExisting {
@@ -410,7 +419,10 @@ pub(super) async fn handle_dependencies(
                 None => {
                     let decision_index = entries_needing_spec.len();
                     entries_needing_spec.push((name.clone(), intent.clone()));
-                    planned.push(PlannedEntry::InsertNew { decision_index });
+                    planned.push(PlannedEntry::InsertNew {
+                        decision_index,
+                        section: kind.section(),
+                    });
                 }
             }
         }
@@ -536,9 +548,22 @@ pub(super) async fn handle_dependencies(
                     decision_index,
                     section,
                     previous_spec,
+                    desired_section,
                 } => {
                     let (name, desired_spec) = &decisions[decision_index];
-                    if previous_spec != *desired_spec {
+                    if section != desired_section {
+                        object
+                            .get_mut(&section)
+                            .and_then(serde_json::Value::as_object_mut)
+                            .expect("existing dependency section was validated above")
+                            .remove(name);
+                        dependency_section(object, desired_section)?.insert(
+                            name.clone(),
+                            serde_json::Value::String(desired_spec.clone()),
+                        );
+                        doc_mutated = true;
+                        inserted.push((name.clone(), desired_spec.clone()));
+                    } else if previous_spec != *desired_spec {
                         object
                             .get_mut(&section)
                             .and_then(serde_json::Value::as_object_mut)
@@ -553,31 +578,25 @@ pub(super) async fn handle_dependencies(
                     requirements.push(DependencyRequirement {
                         name: name.clone(),
                         spec: desired_spec.clone(),
-                        section,
+                        section: desired_section.to_string(),
                         inserted: true,
                     });
                 }
-                PlannedEntry::InsertNew { decision_index } => {
+                PlannedEntry::InsertNew {
+                    decision_index,
+                    section,
+                } => {
                     let (name, desired_spec) = &decisions[decision_index];
-                    object
-                        .entry("dependencies")
-                        .or_insert_with(|| serde_json::json!({}))
-                        .as_object_mut()
-                        .ok_or_else(|| {
-                            LpmError::PackageJson(
-                                "package.json dependencies must be an object".to_string(),
-                            )
-                        })?
-                        .insert(
-                            name.clone(),
-                            serde_json::Value::String(desired_spec.clone()),
-                        );
+                    dependency_section(object, section)?.insert(
+                        name.clone(),
+                        serde_json::Value::String(desired_spec.clone()),
+                    );
                     doc_mutated = true;
                     inserted.push((name.clone(), desired_spec.clone()));
                     requirements.push(DependencyRequirement {
                         name: name.clone(),
                         spec: desired_spec.clone(),
-                        section: "dependencies".to_string(),
+                        section: section.to_string(),
                         inserted: true,
                     });
                 }
@@ -626,6 +645,18 @@ pub(super) async fn handle_dependencies(
         inserted,
         completion,
     })
+}
+
+/// The `section` object of a package.json, created when it's missing.
+fn dependency_section<'m>(
+    manifest: &'m mut serde_json::Map<String, serde_json::Value>,
+    section: &str,
+) -> Result<&'m mut serde_json::Map<String, serde_json::Value>, LpmError> {
+    manifest
+        .entry(section)
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or_else(|| LpmError::PackageJson(format!("package.json {section} must be an object")))
 }
 
 /// `firewall_bypass_report` collects what LPM Firewall bypass rules let
@@ -846,11 +877,16 @@ mod tests {
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect();
-            collect_source_pkg_deps(
+            let delivering_rules = vec![true; config.files.as_ref().map_or(0, Vec::len)];
+            Ok(collect_source_pkg_deps(
                 &config,
                 &lpm_source_config::Selection::new(&config, &answers),
+                &delivering_rules,
                 extract_dir,
-            )
+            )?
+            .into_iter()
+            .map(|dependency| (dependency.name, dependency.intent))
+            .collect())
         }
 
         fn count(
@@ -866,6 +902,7 @@ mod tests {
             count_dependencies(
                 &config,
                 &lpm_source_config::Selection::new(&config, &answers),
+                &[],
                 extract_dir,
             )
         }

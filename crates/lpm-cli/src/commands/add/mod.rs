@@ -1119,9 +1119,12 @@ async fn run_locked(
     let rules = lpm_config
         .as_ref()
         .and_then(|config| config.files.as_deref());
-    let files = match (rules, &selection) {
-        (Some(rules), Some(selection)) => filter_config_files(temp_dir.path(), rules, selection)?,
-        _ => collect_source_with_fallback(temp_dir.path())?,
+    let (files, delivering_rules) = match (rules, &selection) {
+        (Some(rules), Some(selection)) => {
+            let configured = filter_config_files(temp_dir.path(), rules, selection)?;
+            (configured.files, configured.delivering_rules)
+        }
+        _ => (collect_source_with_fallback(temp_dir.path())?, Vec::new()),
     };
 
     if files.is_empty() {
@@ -1139,7 +1142,7 @@ async fn run_locked(
     )?;
     let planned_dependency_entries = match (&lpm_config, &selection) {
         (Some(config), Some(selection)) => {
-            collect_source_pkg_deps(config, selection, temp_dir.path())?
+            collect_source_pkg_deps(config, selection, &delivering_rules, temp_dir.path())?
         }
         _ => Vec::new(),
     };
@@ -1665,7 +1668,7 @@ async fn run_locked(
 
     let desired_dependency_names: HashSet<&str> = planned_dependency_entries
         .iter()
-        .map(|(name, _)| name.as_str())
+        .map(|dependency| dependency.name.as_str())
         .collect();
     let exclusively_owned_dependencies =
         exclusively_owned_dependencies(&added_sources_state, previous_package_record.as_ref());
