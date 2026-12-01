@@ -503,6 +503,14 @@ pub enum PseudoClass {
 }
 
 impl PseudoClass {
+    /// Whether only a security verdict decides this selector. `lpm query`
+    /// fetches none and refuses such selectors; skills policies get a verdict
+    /// from the configured security provider.
+    #[inline]
+    pub fn needs_security_verdict(self) -> bool {
+        matches!(self, Self::Malware)
+    }
+
     /// Parse a pseudo-class name (without the leading colon).
     pub fn from_name(name: &str) -> Option<Self> {
         match name {

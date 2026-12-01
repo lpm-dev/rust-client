@@ -101,7 +101,7 @@ fn candidate_dirs_under(root: &Path) -> Vec<PathBuf> {
 /// - first column is `` `:token` `` (single-backtick code span)
 /// - second column is the description (we strip surrounding whitespace)
 /// - separator rows (`| --- | --- |`) and header rows are ignored
-fn parse_tag_rows(mdx: &str) -> HashMap<String, String> {
+fn parse_tag_rows(mdx: &str) -> HashMap<String, Vec<String>> {
     let mut rows = HashMap::new();
     for line in mdx.lines() {
         let trimmed = line.trim();
@@ -138,12 +138,14 @@ fn parse_tag_rows(mdx: &str) -> HashMap<String, String> {
         let is_simple_token = !body.is_empty()
             && body
                 .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         if !is_simple_token {
             continue;
         }
         let description = cells[1..].join(" | ");
-        rows.insert(token.to_string(), description);
+        rows.entry(token.to_string())
+            .or_insert_with(Vec::new)
+            .push(description);
     }
     rows
 }
@@ -171,12 +173,14 @@ fn assert_doc_covers_catalog(
         }
         match rows.get(tag.token) {
             None => missing.push(tag.token),
-            Some(doc_desc) => {
-                if doc_desc != tag.description {
-                    mismatched.push(format!(
-                        "  {} {}\n    catalog: {}\n    doc:     {}",
-                        tag.token, page_label, tag.description, doc_desc
-                    ));
+            Some(doc_descriptions) => {
+                for doc_desc in doc_descriptions {
+                    if doc_desc != tag.description {
+                        mismatched.push(format!(
+                            "  {} {}\n    catalog: {}\n    doc:     {}",
+                            tag.token, page_label, tag.description, doc_desc
+                        ));
+                    }
                 }
             }
         }
@@ -239,10 +243,10 @@ fn security_audit_links_to_the_complete_tag_reference() {
 }
 
 /// query.mdx splits the catalog into a "Behavioral tags" table (the
-/// 10 source + 7 supply-chain) and a "Dependency state" table that
-/// includes the 6 manifest tags plus state tokens (`:scripts`,
-/// `:built`, etc.). Every behavioral tag MUST appear somewhere on the
-/// page.
+/// source and supply-chain tags) and a dependency-state table with the
+/// manifest tags and the state selectors (`:scripts`, `:built`, …). Every
+/// behavioral tag MUST appear somewhere on the page, and every row naming
+/// one MUST carry its catalog description.
 #[test]
 fn query_mdx_mirrors_catalog() {
     let dir = match locate_docs_dir() {
@@ -269,22 +273,24 @@ fn query_mdx_mirrors_catalog() {
     let stray = rows_naming_no_selector(&parse_tag_rows(&mdx));
     assert!(
         stray.is_empty(),
-        "query.mdx has tag rows that name no selector lpm query knows: {stray:?}\n\
-         Either add them to lpm_security::query::PseudoClass or remove them from the doc."
+        "query.mdx has tag rows that name no selector lpm query evaluates: {stray:?}\n\
+         Either add them to lpm_security::query::PseudoClass and its from_name, \
+         or remove them from the doc."
     );
 }
 
-/// The row tokens no [`PseudoClass`] parses, sorted. State, severity and
-/// special selectors such as `:skills` need no behavioral catalog entry, only
-/// a selector the code knows.
-fn rows_naming_no_selector(rows: &HashMap<String, String>) -> Vec<String> {
+/// The row tokens that name no selector `lpm query` evaluates, sorted: none
+/// that [`PseudoClass`] parses, or one only a security verdict decides, which
+/// `lpm query` refuses. State, severity and special selectors such as
+/// `:skills` need no behavioral catalog entry, only a selector the code knows.
+fn rows_naming_no_selector(rows: &HashMap<String, Vec<String>>) -> Vec<String> {
     let mut stray: Vec<String> = rows
         .keys()
         .filter(|token| {
             token
                 .strip_prefix(':')
                 .and_then(PseudoClass::from_name)
-                .is_none()
+                .is_none_or(PseudoClass::needs_security_verdict)
         })
         .cloned()
         .collect();
@@ -293,16 +299,21 @@ fn rows_naming_no_selector(rows: &HashMap<String, String>) -> Vec<String> {
 }
 
 #[test]
-fn a_query_doc_row_counts_as_stray_only_when_no_selector_parses_it() {
+fn a_query_doc_row_is_stray_unless_it_names_a_selector_lpm_query_evaluates() {
     let mdx = "| Selector | Matches |\n\
                | --- | --- |\n\
                | `:skills` | Packages that ship an Agent Skill. |\n\
+               | `:skill(name, ...)` | Packages that ship the named skills. |\n\
+               | `:not(:a)` | Packages `:a` doesn't match. |\n\
                | `:workspace-root` | The workspace root. |\n\
                | `:eval` | Uses eval. |\n\
-               | `:bogus-tag` | Nothing. |\n";
+               | `:malware` | A verdict calls it malicious. |\n\
+               | `:bogus-tag` | Nothing. |\n\
+               | `:bogus_tag` | Nothing. |\n\
+               | `:Bogus` | Nothing. |\n";
     assert_eq!(
         rows_naming_no_selector(&parse_tag_rows(mdx)),
-        [":bogus-tag"]
+        [":Bogus", ":bogus-tag", ":bogus_tag", ":malware"]
     );
 }
 
