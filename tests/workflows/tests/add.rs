@@ -1569,6 +1569,51 @@ async fn a_source_add_whose_dependency_does_not_resolve_leaves_the_project_as_it
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_source_add_removes_the_directories_it_created_behind_an_in_project_symlink() {
+    let mock = MockRegistry::start().await;
+    let tarball = make_source_pkg_tarball(
+        "nested-source",
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": { "withDependencies": { "type": "boolean" } },
+            "dependencies": { "withDependencies": { "true": ["unknown-source-dep"] } },
+            "files": [{ "src": "nested/Source.jsx" }]
+        }),
+        &[("nested/Source.jsx", b"export const Source = () => null;\n")],
+    );
+    mock.with_package("nested-source", "1.0.0", &tarball).await;
+    let project =
+        TempProject::empty(r#"{"name":"add-symlinked","version":"1.0.0","dependencies":{}}"#);
+    std::fs::create_dir(project.path().join("ui")).unwrap();
+    std::os::unix::fs::symlink("ui", project.path().join("components")).unwrap();
+    let before = project_files(project.path());
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            "nested-source?withDependencies=true",
+            "--yes",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run lpm add");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr:\n{stderr}");
+    assert_eq!(
+        project_files(project.path()),
+        before,
+        "the failed add left files behind; stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("rollback was incomplete"),
+        "the rollback reported leftovers:\n{stderr}"
+    );
+}
+
 #[tokio::test]
 async fn lpm_add_firewall_enforce_blocks_source_package_before_tarball_fetch() {
     let mock = MockRegistry::start().await;

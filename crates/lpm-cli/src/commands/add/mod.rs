@@ -292,6 +292,10 @@ fn validate_destination_plan(
     Ok(destinations)
 }
 
+/// The directories under `project_dir` that `path` needs and that don't exist
+/// yet, deepest first, under the real path of their nearest existing ancestor.
+/// The add creates them there when an in-project symlink is on the way, so
+/// the recovery journal records the directories it will have to remove.
 fn missing_path_directories(project_dir: &Path, path: &Path) -> Vec<PathBuf> {
     let mut missing = Vec::new();
     let Some(mut directory) = path.parent() else {
@@ -304,6 +308,24 @@ fn missing_path_directories(project_dir: &Path, path: &Path) -> Vec<PathBuf> {
         };
         directory = parent;
     }
+    let (Ok(mut resolved), Ok(root)) = (directory.canonicalize(), project_dir.canonicalize())
+    else {
+        return missing;
+    };
+    if missing.is_empty() || !resolved.starts_with(&root) {
+        return missing;
+    }
+    let names: Vec<_> = missing
+        .iter()
+        .rev()
+        .filter_map(|directory| directory.file_name().map(ToOwned::to_owned))
+        .collect();
+    missing.clear();
+    for name in names {
+        resolved.push(name);
+        missing.push(resolved.clone());
+    }
+    missing.reverse();
     missing
 }
 
