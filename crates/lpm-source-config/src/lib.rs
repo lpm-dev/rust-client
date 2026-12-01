@@ -8,10 +8,11 @@ mod answers;
 mod check;
 mod config;
 mod files;
+mod template;
 
 pub use answers::{
-    Answers, DeclaredDependency, DependencyKind, Selection, check_answers, initial_answer,
-    resolve_unattended, usable_saved_answers,
+    Answers, DeclaredDependency, DependencyKind, Selection, check_answers, check_template_answers,
+    initial_answer, resolve_unattended, template_answer_rule, usable_saved_answers,
 };
 pub use check::{Problem, Severity, check};
 pub use config::{
@@ -19,3 +20,4 @@ pub use config::{
     NEW_RULES_MINIMUM_CLI, PackageType, SelectOption, SourceConfig,
 };
 pub use files::{destination, select_sources};
+pub use template::{Case, MAX_TEMPLATE_VALUE, Token, is_template_value, tokens};

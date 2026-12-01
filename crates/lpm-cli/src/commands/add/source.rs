@@ -1,5 +1,5 @@
 use lpm_common::LpmError;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const RUNTIME_SOURCE_TEXT_SIZE_CAP_BYTES: u64 = 64 * 1024 * 1024;
@@ -55,6 +55,64 @@ pub(super) struct ConfiguredFiles {
     pub files: Vec<(String, String)>,
     /// Whether each rule delivers at least one file, by its index.
     pub delivering_rules: Vec<bool>,
+    /// The sources of delivered files whose text `lpm add` fills.
+    pub template_sources: HashSet<String>,
+}
+
+/// The string questions a package's template rules fill, read before any
+/// question is asked, and the text of their files.
+#[derive(Default)]
+pub(super) struct TemplateScan<'c> {
+    /// The questions each rule's paths and files name, by its index.
+    pub fields_by_rule: Vec<BTreeSet<&'c str>>,
+    pub fields: BTreeSet<&'c str>,
+    /// The UTF-8 text of each template rule's file, by its source path.
+    pub texts: HashMap<String, String>,
+}
+
+/// Reads every template rule's paths and files for the questions they
+/// fill. It doesn't depend on the answers, so prompts can hold the answers
+/// to a template's rules.
+pub(super) fn scan_templates<'c>(
+    extract_dir: &Path,
+    config: &'c lpm_source_config::SourceConfig,
+) -> Result<TemplateScan<'c>, LpmError> {
+    let rules = config.files.as_deref().unwrap_or_default();
+    let mut scan = TemplateScan {
+        fields_by_rule: vec![BTreeSet::new(); rules.len()],
+        ..TemplateScan::default()
+    };
+    let mut dir_cache = ScopedSourceIndex::new(extract_dir);
+    for (index, rule) in rules.iter().enumerate() {
+        if !rule.template || rule.include == lpm_source_config::Include::Never {
+            continue;
+        }
+        validate_source_selector(&rule.src)?;
+        let pattern = normalize_logical_path(&rule.src);
+        for (path, source) in dir_cache.expand_pattern(&pattern)? {
+            let destination =
+                lpm_source_config::destination(&pattern, rule.dest.as_deref(), &source);
+            let fields = &mut scan.fields_by_rule[index];
+            fields.extend(config.template_fields(&destination));
+            if let Some(text) = read_template_text(&path)? {
+                fields.extend(config.template_fields(&text));
+                scan.texts.insert(source, text);
+            }
+        }
+        scan.fields
+            .extend(scan.fields_by_rule[index].iter().copied());
+    }
+    Ok(scan)
+}
+
+/// A template file's text, or `None` for a binary one, which `lpm add`
+/// copies as it is.
+pub(super) fn read_template_text(path: &Path) -> Result<Option<String>, LpmError> {
+    match lpm_common::read_text_file_capped(path, RUNTIME_SOURCE_TEXT_SIZE_CAP_BYTES) {
+        Ok(content) => Ok(Some(content)),
+        Err(lpm_common::BoundedReadError::InvalidUtf8 { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The files the rules `selection` includes deliver.
@@ -65,6 +123,7 @@ pub(super) fn filter_config_files(
 ) -> Result<ConfiguredFiles, LpmError> {
     let mut files = Vec::new();
     let mut delivering_rules = vec![false; files_rules.len()];
+    let mut template_sources = HashSet::new();
     let mut dir_cache = ScopedSourceIndex::new(extract_dir);
 
     for (index, rule) in files_rules.iter().enumerate() {
@@ -76,8 +135,12 @@ pub(super) fn filter_config_files(
         let expanded = dir_cache.expand_pattern(&src_pattern)?;
         delivering_rules[index] = !expanded.is_empty();
         for (_, src_rel) in expanded {
-            let dest_rel =
+            let mut dest_rel =
                 lpm_source_config::destination(&src_pattern, rule.dest.as_deref(), &src_rel);
+            if rule.template {
+                dest_rel = selection.fill(&dest_rel).into_owned();
+                template_sources.insert(src_rel.clone());
+            }
             files.push((src_rel, dest_rel));
         }
     }
@@ -85,6 +148,7 @@ pub(super) fn filter_config_files(
     Ok(ConfiguredFiles {
         files,
         delivering_rules,
+        template_sources,
     })
 }
 

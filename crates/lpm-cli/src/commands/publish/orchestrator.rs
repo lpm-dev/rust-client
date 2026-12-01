@@ -1251,9 +1251,12 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         !allow_secrets,
     )?;
     let source_config_warnings = match &lpm_config {
-        Some(document) => {
-            super::source_config::check_source_config(document, &tarball_files, targets_lpm)?
-        }
+        Some(document) => super::source_config::check_source_config(
+            document,
+            &tarball_files,
+            &source_dir,
+            targets_lpm,
+        )?,
         None => Vec::new(),
     };
     if !json_output {

@@ -441,6 +441,61 @@ mod unix {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_template_question_refuses_an_answer_that_is_not_a_name() {
+        let server = wiremock::MockServer::start().await;
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"host","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        serve_source_package(
+            &server,
+            "template-prompt-source",
+            &serde_json::json!({
+                "configSchema": {"name": {"type": "string", "label": "Feature name", "required": true}},
+                "files": [{"src": "templates/**", "dest": "features", "template": true}]
+            }),
+            &[(
+                "templates/__lpm_name_pascal__.ts",
+                b"export const __lpm_name_camel__ = 1;\n",
+            )],
+        )
+        .await;
+        let command = common::lpm_command(
+            project.path(),
+            home.path(),
+            Some(&server.uri()),
+            &[
+                "add",
+                "template-prompt-source",
+                "--path",
+                "vendor",
+                "--alias",
+                "@/vendor",
+                "--no-install-deps",
+                "--no-skills",
+            ],
+        );
+
+        let (status, output) = run_in_terminal(
+            command,
+            &[
+                ("Feature name", b"../x\r"),
+                ("Start with a letter", b"\x7f\x7f\x7f\x7finvoice-item\r"),
+            ],
+        );
+
+        assert!(status.success(), "{output}");
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("vendor/features/InvoiceItem.ts")).unwrap(),
+            "export const invoiceItem = 1;\n",
+            "{output}"
+        );
+    }
+
     #[test]
     fn focused_json_config_requires_set_even_with_terminal_input() {
         let project = TempDir::new().unwrap();

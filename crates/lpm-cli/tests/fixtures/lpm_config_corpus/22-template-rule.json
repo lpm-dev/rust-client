@@ -1,0 +1,17 @@
+{
+  "$schema": "https://cli.lpm.dev/schemas/lpm.config.json",
+  "configSchema": {
+    "name": {
+      "type": "string",
+      "label": "Feature name",
+      "required": true
+    }
+  },
+  "files": [
+    {
+      "src": "templates/**",
+      "dest": "features",
+      "template": true
+    }
+  ]
+}

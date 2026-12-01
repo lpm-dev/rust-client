@@ -177,6 +177,10 @@ pub struct FileRule {
     /// runner for delivered tests.
     #[serde(rename = "devDependencies", default)]
     pub dev_dependencies: Option<Vec<String>>,
+    /// Whether `lpm add` fills template tokens in the rule's destinations
+    /// and in its files' text.
+    #[serde(default)]
+    pub template: bool,
 }
 
 /// What a condition expects of one field: a value, or a list of values any

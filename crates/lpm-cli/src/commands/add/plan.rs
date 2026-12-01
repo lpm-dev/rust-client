@@ -13,6 +13,10 @@ pub(super) struct SourceContent<'a> {
     pub buyer_alias: Option<&'a str>,
     pub src_to_dest: &'a HashMap<&'a str, &'a str>,
     pub dest_files: &'a HashSet<&'a str>,
+    /// Sources whose text the answers fill, read once already.
+    pub templates: &'a HashSet<String>,
+    pub template_texts: &'a HashMap<String, String>,
+    pub selection: Option<&'a lpm_source_config::Selection<'a>>,
 }
 
 impl SourceContent<'_> {
@@ -23,6 +27,11 @@ impl SourceContent<'_> {
         destination_relative: &str,
         external_imports: &mut HashSet<String>,
     ) -> Result<Option<String>, LpmError> {
+        if let Some(selection) = self.selection
+            && self.templates.contains(source_relative)
+        {
+            return self.fill_template(source, source_relative, destination_relative, selection);
+        }
         let content = super::source::read_runtime_source_text(source)?;
         let rewritten = content.as_deref().and_then(|text| {
             if self.configured {
@@ -49,6 +58,44 @@ impl SourceContent<'_> {
             }
         });
         Ok(rewritten.or(content))
+    }
+
+    /// A template file's text: its imports rewritten on the tokens' form,
+    /// which the package's paths share, then its tokens filled. A binary
+    /// file has no tokens and is copied as it is.
+    fn fill_template(
+        &self,
+        source: &Path,
+        source_relative: &str,
+        destination_relative: &str,
+        selection: &lpm_source_config::Selection<'_>,
+    ) -> Result<Option<String>, LpmError> {
+        let read;
+        let text = match self.template_texts.get(source_relative) {
+            Some(text) => text.as_str(),
+            None => match super::source::read_template_text(source)? {
+                Some(text) => {
+                    read = text;
+                    read.as_str()
+                }
+                None => return Ok(None),
+            },
+        };
+        let rewritten = super::source::is_runtime_source_text_file(source)
+            .then(|| {
+                crate::import_rewriter::rewrite_imports_indexed(
+                    text,
+                    source_relative,
+                    destination_relative,
+                    self.author_alias,
+                    self.buyer_alias,
+                    self.src_to_dest,
+                    self.dest_files,
+                )
+            })
+            .flatten();
+        let text = rewritten.as_deref().unwrap_or(text);
+        Ok(Some(selection.fill(text).into_owned()))
     }
 }
 

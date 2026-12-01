@@ -3,7 +3,8 @@ use crate::config::{
 };
 use indexmap::IndexMap;
 use lpm_common::LpmError;
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Answers by field, spelled as in `?field=value`: a boolean is `true` or
 /// `false`, a multi-select's options are joined by commas, and an empty
@@ -74,11 +75,43 @@ pub(crate) fn canonical_answer(key: &str, field: &Field, value: &str) -> Result<
     }
 }
 
+/// Checks that every answer to a question a template fills is a name a
+/// token takes (see [`crate::is_template_value`]). An empty answer passes:
+/// whether a delivery needs one depends on the rules it selects. Errors
+/// don't quote the answer.
+pub fn check_template_answers(
+    template_fields: &BTreeSet<&str>,
+    answers: &Answers,
+) -> Result<(), LpmError> {
+    for key in template_fields {
+        if answers
+            .get(*key)
+            .is_some_and(|value| !value.is_empty() && !crate::is_template_value(value))
+        {
+            return Err(LpmError::SourcePackage(template_answer_rule(key)));
+        }
+    }
+    Ok(())
+}
+
+/// What an answer that fills a template must look like.
+pub fn template_answer_rule(key: &str) -> String {
+    format!(
+        "configuration '{key}' names files and code lpm add writes, so it takes a letter \
+         followed by up to {} letters, digits, '_' or '-'",
+        crate::MAX_TEMPLATE_VALUE - 1
+    )
+}
+
 /// The saved answers this version of the package still accepts, and the
 /// fields whose saved answer it no longer does. A field the package dropped
 /// is left out of both, and so is every answer of a package without a
 /// `configSchema`, which `lpm add` never saves.
-pub fn usable_saved_answers(config: &SourceConfig, saved: &Answers) -> (Answers, Vec<String>) {
+pub fn usable_saved_answers(
+    config: &SourceConfig,
+    saved: &Answers,
+    template_fields: &BTreeSet<&str>,
+) -> (Answers, Vec<String>) {
     let Some(fields) = config.fields.as_ref() else {
         return (Answers::new(), Vec::new());
     };
@@ -89,10 +122,14 @@ pub fn usable_saved_answers(config: &SourceConfig, saved: &Answers) -> (Answers,
             continue;
         };
         match canonical_answer(key, field, value) {
-            Ok(value) => {
+            Ok(value)
+                if value.is_empty()
+                    || !template_fields.contains(key.as_str())
+                    || crate::is_template_value(&value) =>
+            {
                 usable.insert(key.clone(), value);
             }
-            Err(_) => rejected.push(key.clone()),
+            _ => rejected.push(key.clone()),
         }
     }
     (usable, rejected)
@@ -184,6 +221,11 @@ pub struct Selection<'a> {
 impl<'a> Selection<'a> {
     pub fn new(config: &'a SourceConfig, answers: &'a Answers) -> Self {
         Self { config, answers }
+    }
+
+    /// `text` with its template tokens filled from the answers.
+    pub fn fill<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        self.config.fill_template(text, self.answers)
     }
 
     /// Whether `lpm add` copies what a file rule names.
@@ -491,10 +533,34 @@ mod tests {
         let config = sample();
         let saved = answers(&[("dates", "moment"), ("parts", "cn"), ("removed", "x")]);
 
-        let (usable, rejected) = usable_saved_answers(&config, &saved);
+        let (usable, rejected) = usable_saved_answers(&config, &saved, &BTreeSet::new());
 
         assert_eq!(usable, answers(&[("parts", "cn")]));
         assert_eq!(rejected, ["dates"]);
+    }
+
+    #[test]
+    fn a_saved_answer_that_cannot_fill_its_template_is_rejected() {
+        let config = sample();
+        let saved = answers(&[("name", "../escape")]);
+
+        let (usable, rejected) = usable_saved_answers(&config, &saved, &BTreeSet::from(["name"]));
+
+        assert!(usable.is_empty());
+        assert_eq!(rejected, ["name"]);
+    }
+
+    #[test]
+    fn template_answers_must_be_names_without_echoing_them() {
+        let fields = BTreeSet::from(["name"]);
+
+        assert!(check_template_answers(&fields, &answers(&[("name", "invoice-item")])).is_ok());
+        assert!(check_template_answers(&fields, &answers(&[("name", "")])).is_ok());
+        let error = check_template_answers(&fields, &answers(&[("name", "x\";alert(1)//")]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("'name' names files and code"), "{error}");
+        assert!(!error.contains("alert"), "{error}");
     }
 
     #[test]
@@ -618,8 +684,11 @@ mod tests {
 
     #[test]
     fn a_package_without_a_config_schema_uses_no_saved_answers() {
-        let (usable, rejected) =
-            usable_saved_answers(&config(json!({})), &answers(&[("token", "secret")]));
+        let (usable, rejected) = usable_saved_answers(
+            &config(json!({})),
+            &answers(&[("token", "secret")]),
+            &BTreeSet::new(),
+        );
 
         assert!(usable.is_empty());
         assert!(rejected.is_empty());

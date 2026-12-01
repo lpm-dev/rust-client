@@ -4303,6 +4303,7 @@ dependencies = [
 name = "lpm-source-config"
 version = "0.89.0"
 dependencies = [
+ "heck",
  "indexmap",
  "lpm-common",
  "serde",

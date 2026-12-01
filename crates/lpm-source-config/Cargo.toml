@@ -8,6 +8,7 @@ repository.workspace = true
 description = "The lpm.config.json a source package ships, and how answers select what lpm add delivers"
 
 [dependencies]
+heck = "0.5"
 indexmap = { version = "2", features = ["serde"] }
 lpm-common = { workspace = true }
 serde = { workspace = true }

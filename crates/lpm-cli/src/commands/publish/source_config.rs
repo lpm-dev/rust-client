@@ -7,14 +7,17 @@ use std::collections::BTreeSet;
 
 /// The largest lpm.config.json LPM.dev Registry accepts, as compact JSON.
 const MAX_CONFIG_BYTES: usize = 128 * 1024;
+/// The largest template file read for its tokens, as `lpm add` reads one.
+const MAX_TEMPLATE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Checks a package's lpm.config.json against the files it ships. Returns
-/// the warnings, or an error that lists every problem `lpm add` would stop
-/// on, and with `registry_limits`, every limit LPM.dev Registry would
-/// refuse.
+/// Checks a package's lpm.config.json against the files it ships, reading
+/// its template rules' files from `source_dir`. Returns the warnings, or an
+/// error that lists every problem `lpm add` would stop on, and with
+/// `registry_limits`, every limit LPM.dev Registry would refuse.
 pub(crate) fn check_source_config(
     document: &serde_json::Value,
     files: &[TarballFile],
+    source_dir: &cap_std::fs::Dir,
     registry_limits: bool,
 ) -> Result<Vec<String>, LpmError> {
     let config = lpm_source_config::SourceConfig::from_validated(document.clone())?;
@@ -28,7 +31,15 @@ pub(crate) fn check_source_config(
             MAX_CONFIG_BYTES / 1024
         ));
     }
-    for problem in lpm_source_config::check(&config, &paths, dependency_name, registry_limits) {
+    let read_text = |path: &str| {
+        let path = std::path::Path::new(path);
+        super::prepare::read_optional_publish_text(source_dir, path, path, MAX_TEMPLATE_BYTES)
+            .ok()
+            .flatten()
+    };
+    for problem in
+        lpm_source_config::check(&config, &paths, dependency_name, read_text, registry_limits)
+    {
         match problem.severity {
             lpm_source_config::Severity::Error => errors.push(problem.message),
             lpm_source_config::Severity::Warning => warnings.push(problem.message),
@@ -67,6 +78,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn empty_dir() -> (tempfile::TempDir, cap_std::fs::Dir) {
+        let dir = tempfile::tempdir().unwrap();
+        let opened =
+            cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
+        (dir, opened)
+    }
+
     fn files(paths: &[&str]) -> Vec<TarballFile> {
         paths
             .iter()
@@ -88,6 +106,7 @@ mod tests {
                 ]
             }),
             &files(&["a.ts"]),
+            &empty_dir().1,
             true,
         )
         .unwrap_err()
@@ -120,6 +139,7 @@ mod tests {
                 "dependencies": {"note": {"x": ["clsx@^2"]}}
             }),
             &files(&["a.ts"]),
+            &empty_dir().1,
             true,
         )
         .unwrap();

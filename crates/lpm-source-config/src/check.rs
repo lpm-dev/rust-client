@@ -5,6 +5,7 @@
 use crate::answers::{Answers, Selection, canonical_answer};
 use crate::config::{ConfigValue, DependencyMap, Field, FieldKind, Include, SourceConfig};
 use crate::files::{destination, select_sources};
+use crate::template::{is_template_value, tokens};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,22 +33,27 @@ const MAX_SPECS: usize = 200;
 /// Checks `config` against `paths`, the package's files as `/`-separated
 /// paths from its root. `dependency_name` reads a dependency specification
 /// as `lpm add` does: the package it names, or why `lpm add` refuses it.
-/// `registry_limits` adds LPM.dev's size limits, for a publish to LPM.dev.
+/// `read_text` reads a package file as UTF-8 text, or `None` for a binary
+/// one; only template rules' files are read. `registry_limits` adds
+/// LPM.dev's size limits, for a publish to LPM.dev.
 pub fn check(
     config: &SourceConfig,
     paths: &BTreeSet<String>,
     dependency_name: impl Fn(&str) -> Result<String, String>,
+    read_text: impl Fn(&str) -> Option<String>,
     registry_limits: bool,
 ) -> Vec<Problem> {
     let mut checker = Checker {
         config,
         problems: Vec::new(),
         registry_limits,
+        template_fields: BTreeSet::new(),
     };
     checker.fields();
     checker.rules(paths);
     checker.dependencies(dependency_name);
     checker.destinations(paths);
+    checker.templates(paths, read_text);
     checker.unused_and_undefaulted();
     checker.problems
 }
@@ -56,6 +62,8 @@ struct Checker<'a> {
     config: &'a SourceConfig,
     problems: Vec<Problem>,
     registry_limits: bool,
+    /// The string questions template tokens name.
+    template_fields: BTreeSet<&'a str>,
 }
 
 impl<'a> Checker<'a> {
@@ -365,6 +373,84 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn templates(&mut self, paths: &BTreeSet<String>, read_text: impl Fn(&str) -> Option<String>) {
+        let config = self.config;
+        let Some(rules) = &config.files else {
+            return;
+        };
+        let mut reported = BTreeSet::new();
+        for (index, rule) in rules.iter().enumerate() {
+            if rule.include == Include::Never || leaves_its_folder(&rule.src) {
+                continue;
+            }
+            if !rule.template {
+                if rule
+                    .dest
+                    .as_deref()
+                    .is_some_and(|dest| !tokens(dest).is_empty())
+                {
+                    self.warning(format!(
+                        "files[{index}].dest holds a template token, but lpm add only fills it \
+                         with \"template\": true"
+                    ));
+                }
+                continue;
+            }
+            let mut found = false;
+            for source in select_sources(&rule.src, paths) {
+                let target = destination(&rule.src, rule.dest.as_deref(), &source);
+                let text = read_text(&normal_path(&source)).unwrap_or_default();
+                for token in tokens(&target).into_iter().chain(tokens(&text)) {
+                    found = true;
+                    let body = token.body;
+                    match config.token_field(body) {
+                        Some((key, _))
+                            if config
+                                .field(key)
+                                .is_some_and(|field| field.kind == FieldKind::String) =>
+                        {
+                            self.template_fields.insert(key);
+                        }
+                        Some((key, _)) => {
+                            if reported.insert((index, body.to_string())) {
+                                self.error(format!(
+                                    "files[{index}] has the token '__lpm_{body}__', but '{key}' \
+                                     isn't a string question, and only a string answer fills a template"
+                                ));
+                            }
+                        }
+                        None => {
+                            if reported.insert((index, body.to_string())) {
+                                self.error(format!(
+                                    "files[{index}] has the token '__lpm_{body}__', which names no \
+                                     question in configSchema"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if !found {
+                self.warning(format!(
+                    "files[{index}] is a template, but neither its paths nor its files hold a token"
+                ));
+            }
+        }
+        let fields: Vec<&str> = self.template_fields.iter().copied().collect();
+        for key in fields {
+            if config
+                .default_answer(key)
+                .is_some_and(|value| !value.is_empty() && !is_template_value(&value))
+            {
+                self.error(format!(
+                    "the default of '{key}' can't fill a template: an answer that does takes a \
+                     letter followed by up to {} letters, digits, '_' or '-'",
+                    crate::MAX_TEMPLATE_VALUE - 1
+                ));
+            }
+        }
+    }
+
     fn unused_and_undefaulted(&mut self) {
         let config = self.config;
         let mut used = BTreeSet::new();
@@ -397,9 +483,12 @@ impl<'a> Checker<'a> {
                      differently; a default makes every version deliver the same files"
                 ));
             }
-            if field.kind == FieldKind::String && !used.contains(key) {
+            if field.kind == FieldKind::String
+                && !used.contains(key)
+                && !self.template_fields.contains(key)
+            {
                 self.warning(format!(
-                    "'{key}' asks for text, but no condition or dependency uses the answer"
+                    "'{key}' asks for text, but no condition, dependency or template uses the answer"
                 ));
             }
         }
@@ -426,6 +515,14 @@ fn path_identity(path: &str) -> String {
         identity.extend(name.chars().flat_map(char::to_lowercase));
     }
     identity
+}
+
+/// A path as the package's file list spells it, without `.` segments.
+fn normal_path(path: &str) -> String {
+    path.split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Whether a path is absolute or climbs out of the folder it's read from.
@@ -507,8 +604,21 @@ mod tests {
     use serde_json::json;
 
     fn problems(document: serde_json::Value, files: &[&str]) -> Vec<Problem> {
+        problems_with_text(document, files, &[])
+    }
+
+    fn problems_with_text(
+        document: serde_json::Value,
+        files: &[&str],
+        texts: &[(&str, &str)],
+    ) -> Vec<Problem> {
         let config = SourceConfig::from_validated(document).unwrap();
         let paths = files.iter().map(|path| path.to_string()).collect();
+        let texts: HashMap<String, String> = texts
+            .iter()
+            .map(|(path, text)| (path.to_string(), text.to_string()))
+            .collect();
+        let read_text = move |path: &str| texts.get(path).cloned();
         check(
             &config,
             &paths,
@@ -522,6 +632,7 @@ mod tests {
                     .map_or(spec, |at| &spec[..at + 1])
                     .to_string())
             },
+            read_text,
             true,
         )
     }
@@ -736,7 +847,7 @@ mod tests {
             warnings(&found),
             [
                 "'tests' has no default, and older lpm versions read an unanswered 'tests' differently; a default makes every version deliver the same files",
-                "'name' asks for text, but no condition or dependency uses the answer",
+                "'name' asks for text, but no condition, dependency or template uses the answer",
             ]
         );
     }
@@ -823,6 +934,7 @@ mod tests {
             &config,
             &BTreeSet::new(),
             |spec| Ok(spec.to_string()),
+            |_| None,
             false,
         );
 
@@ -847,6 +959,44 @@ mod tests {
                 "importAlias is longer than the 200 characters LPM.dev accepts",
                 "configSchema.many lists more than the 64 options LPM.dev accepts",
                 "files[0].dest is longer than the 512 characters LPM.dev accepts",
+            ]
+        );
+    }
+
+    #[test]
+    fn template_tokens_must_name_string_questions_whose_defaults_can_fill_them() {
+        let found = problems_with_text(
+            json!({
+                "configSchema": {
+                    "name": {"type": "string", "default": "not a name"},
+                    "flag": {"type": "boolean", "default": false}
+                },
+                "files": [
+                    {"src": "templates/**", "dest": "features", "template": true},
+                    {"src": "empty.ts", "template": true},
+                    {"src": "plain.ts", "dest": "__lpm_name__.ts"}
+                ]
+            }),
+            &["templates/__lpm_name__/index.ts", "empty.ts", "plain.ts"],
+            &[(
+                "templates/__lpm_name__/index.ts",
+                "export const __lpm_name_camel__ = __lpm_flag__ + __lpm_typo__ + __lpm_typo__;",
+            )],
+        );
+
+        assert_eq!(
+            errors(&found),
+            [
+                "files[0] has the token '__lpm_flag__', but 'flag' isn't a string question, and only a string answer fills a template",
+                "files[0] has the token '__lpm_typo__', which names no question in configSchema",
+                "the default of 'name' can't fill a template: an answer that does takes a letter followed by up to 63 letters, digits, '_' or '-'",
+            ]
+        );
+        assert_eq!(
+            warnings(&found),
+            [
+                "files[1] is a template, but neither its paths nor its files hold a token",
+                "files[2].dest holds a template token, but lpm add only fills it with \"template\": true",
             ]
         );
     }

@@ -101,7 +101,7 @@
             "select"
           ],
           "default": "string",
-          "description": "Field input type. `string` prompts for a free-form value, `boolean` for a confirm, `select` for a single-choice or multi-select list."
+          "description": "Field input type. `string` prompts for a free-form value, which conditions and dependencies match exactly and template rules (`files[].template`) write into the files they deliver; `boolean` for a confirm, `select` for a single-choice or multi-select list."
         },
         "label": {
           "type": "string",
@@ -231,6 +231,11 @@
           "items": {
             "$ref": "#/$defs/dependencySpec"
           }
+        },
+        "template": {
+          "type": "boolean",
+          "default": false,
+          "description": "When `true`, `lpm add` fills template tokens in this rule's destination paths and in the text of its files with answers to string questions. A token is `__lpm_<field>__` for the answer as given, or `__lpm_<field>_pascal__`, `_camel__`, `_kebab__`, `_snake__` or `_constant__` for it in that case (`invoice-item` becomes `InvoiceItem`, `invoiceItem`, `invoice-item`, `invoice_item`, `INVOICE_ITEM`). A token is a valid identifier and file name, so the package's own sources still build and test. An answer that fills one must start with a letter and hold only letters, digits, `_` and `-`, 64 characters at most, so it can't break out of a string, a comment or a folder; `lpm add` refuses any other. A delivered template whose question has no answer stops `lpm add` before it writes anything. Imports are rewritten on the tokens' form, so a template file can import another by its token-named path. Binary files are copied as they are."
         }
       },
       "allOf": [
