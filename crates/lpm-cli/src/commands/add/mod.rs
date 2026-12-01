@@ -954,14 +954,16 @@ async fn run_locked(
     }
 
     let firewall_bypass_report = swift_traversal.firewall_bypass_report();
-    let (firewall_verdict, socket_firewall_json) = tokio::try_join!(
+    let (firewall_verdict, socket_verdicts) = tokio::join!(
         begin_prepared_npm_firewall_materialization_preflight(
             client,
             firewall_preflight,
             json_output,
         ),
-        socket_firewall.check(json_output),
-    )?;
+        socket_firewall.verdicts(),
+    );
+    let firewall_verdict = firewall_verdict?;
+    let socket_firewall_json = socket_verdicts.report(json_output)?;
 
     // File-spool tarball download.
     // Uses `download_tarball_routed` so:

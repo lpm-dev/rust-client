@@ -187,8 +187,12 @@ pub async fn run(
         &firewall_packages,
         json_output,
     )?;
-    let socket_firewall =
+    let mut socket_firewall =
         SocketMaterialization::prepare(project_dir, &firewall_packages, json_output)?;
+    socket_firewall.add_tarball_urls(targets.iter().filter_map(|target| match &target.source {
+        FetchSource::RemoteTarball { url } => Some((target.name.as_str(), url.as_str())),
+        FetchSource::Registry { .. } | FetchSource::GitHub { .. } => None,
+    }))?;
 
     if !json_output {
         let fetch_message = install_ui::TerminalLine::new("Fetching ")
@@ -208,14 +212,16 @@ pub async fn run(
         ));
     }
 
-    let (firewall_verdict, socket_firewall_json) = tokio::try_join!(
+    let (firewall_verdict, socket_verdicts) = tokio::join!(
         begin_prepared_npm_firewall_materialization_preflight(
             client,
             firewall_preflight,
             json_output,
         ),
-        socket_firewall.check(json_output),
-    )?;
+        socket_firewall.verdicts(),
+    );
+    let firewall_verdict = firewall_verdict?;
+    let socket_firewall_json = socket_verdicts.report(json_output)?;
 
     let work = coalesce_fetch_targets(targets);
     let concurrency = max_concurrent_downloads();

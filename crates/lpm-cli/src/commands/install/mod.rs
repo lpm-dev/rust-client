@@ -1893,7 +1893,7 @@ async fn run_with_options_under_store_lock(
             npm_firewall_mode,
             npm_firewall_lookup_mode,
             npm_firewall_policy_profile,
-            socket_firewall,
+            socket_firewall: socket_firewall.clone(),
             npm_firewall_bypass: &npm_firewall_bypass,
             policy_extension_configs: &policy_extension_configs,
             workspace_member_deps: &mut workspace_member_deps,
@@ -2055,7 +2055,7 @@ async fn run_with_options_under_store_lock(
                 strict_integrity,
                 force_security_floor,
                 npm_firewall_enabled: npm_firewall_mode.is_enabled(),
-                socket_firewall_enabled: socket_firewall != socket_firewall::SocketFirewall::Off,
+                socket_firewall_enabled: socket_firewall.is_on(),
                 policy_extensions_enabled: !policy_extension_configs.is_empty(),
                 auto_build,
                 script_policy_override,
@@ -2095,6 +2095,7 @@ async fn run_with_options_under_store_lock(
             optional_registry_roots,
             resolved_git_sources,
             fresh_non_registry_materialized: _,
+            socket_precheck: _,
         } = pre_resolve_non_registry_deps_with_optional_registry_roots(
             &arc_client,
             &store,
@@ -2108,6 +2109,7 @@ async fn run_with_options_under_store_lock(
             &v2_workspace_root_pre_resolve.promoted_git_root_names,
             auto_install_peers,
             None,
+            &socket_firewall,
         )
         .await?;
 
@@ -2230,7 +2232,7 @@ async fn run_with_options_under_store_lock(
         npm_firewall_bypass: npm_firewall_bypass.clone(),
         npm_firewall_chunk_size,
         npm_firewall_released_bypasses: Arc::clone(released_firewall_bypasses),
-        socket_firewall,
+        socket_firewall: socket_firewall.clone(),
         locked_integrities: expectations.locked_integrities.as_deref(),
         tarball_prefetch_held: expectations.hold_tarball_prefetch(&policy_extension_configs),
         force,
@@ -2321,7 +2323,7 @@ async fn run_with_options_under_store_lock(
     }
 
     let socket_releases = if socket_firewall.is_active() {
-        socket_firewall::socket_packages(&packages, &route_table, arc_client.as_ref())
+        socket_firewall::socket_packages(&packages, &route_table, arc_client.as_ref())?
     } else {
         Vec::new()
     };

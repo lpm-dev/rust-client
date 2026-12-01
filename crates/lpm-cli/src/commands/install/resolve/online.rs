@@ -177,6 +177,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         optional_registry_roots,
         resolved_git_sources,
         fresh_non_registry_materialized,
+        socket_precheck,
     } = if lockfile_result.is_some() {
         NonRegistryPreResolveResult {
             install_pkgs: Vec::new(),
@@ -187,6 +188,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                 .clone(),
             resolved_git_sources: HashMap::new(),
             fresh_non_registry_materialized: HashSet::new(),
+            socket_precheck: None,
         }
     } else {
         pre_resolve_non_registry_deps_with_optional_registry_roots(
@@ -202,6 +204,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
             &v2_workspace_root_pre_resolve.promoted_git_root_names,
             auto_install_peers,
             locked_integrities,
+            &socket_firewall,
         )
         .await?
     };
@@ -511,21 +514,25 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                         streaming_fetch.then(|| v2_streaming_lane.clone()),
                                         1,
                                     ));
-                                    let selected_rx = if socket_active {
+                                    // LPM Firewall's chunks stream during resolution;
+                                    // the Socket.dev gate sits behind them, so its wait
+                                    // for one request never delays LPM Firewall's.
+                                    let fetch_tx = if socket_active {
                                         let (gated_tx, gated_rx) =
                                             selected_package_channel(&fetch_semaphore);
                                         socket_firewall_gate =
                                             Some(super::super::socket_firewall::spawn_gate(
-                                                socket_firewall,
-                                                selected_rx,
-                                                gated_tx,
+                                                socket_firewall.clone(),
+                                                gated_rx,
+                                                fetch_tx,
                                                 route_table.clone(),
                                                 arc_client.clone(),
                                                 offline,
+                                                socket_precheck.as_ref(),
                                             ));
-                                        gated_rx
+                                        gated_tx
                                     } else {
-                                        selected_rx
+                                        fetch_tx
                                     };
                                     npm_firewall_preflight_join =
                                         Some(spawn_chunked_npm_firewall_preflight(
@@ -546,10 +553,9 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                         ));
                                     Some(selected_tx)
                                 } else if socket_active
-                                    && workspace_resolution::fetch_overlap_hub_for_route(
+                                    && workspace_resolution::fetch_overlap_hub_available(
                                         &route_table,
                                     )
-                                    .is_some()
                                 {
                                     None
                                 } else if let Some(hub) =
@@ -584,12 +590,13 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                             selected_package_channel(&fetch_semaphore);
                                         socket_firewall_gate =
                                             Some(super::super::socket_firewall::spawn_gate(
-                                                socket_firewall,
+                                                socket_firewall.clone(),
                                                 rx,
                                                 gated_tx,
                                                 route_table.clone(),
                                                 arc_client.clone(),
                                                 offline,
+                                                socket_precheck.as_ref(),
                                             ));
                                         gated_rx
                                     } else {
@@ -1008,14 +1015,20 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     }
     if !json_output {
         let reported_install_count = requested_add_count.unwrap_or(packages.len());
-        let checks_npm_packages = (npm_firewall_mode.is_enabled()
-            || socket_firewall != super::super::socket_firewall::SocketFirewall::Off)
+        let lpm_checks = npm_firewall_mode.is_enabled()
             && npm_firewall_has_packages(
                 &packages,
                 &route_table,
                 arc_client.as_ref(),
                 npm_firewall_lookup_mode,
             );
+        let socket_checks = socket_firewall.is_on()
+            && (lpm_checks
+                || super::super::socket_firewall::checks_any(
+                    &packages,
+                    &route_table,
+                    arc_client.as_ref(),
+                ));
         let install_message = install_ui::TerminalLine::new("Installing ")
             .bold(&reported_install_count.to_string())
             .text(" ")
@@ -1023,12 +1036,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         install_ui::phase_line(install_ui::with_firewall_badge(
             install_message,
             install_ui::ActiveFirewalls {
-                lpm: checks_npm_packages && npm_firewall_mode.is_enabled(),
-                socket: checks_npm_packages && socket_firewall.is_active(),
+                lpm: lpm_checks,
+                socket: socket_checks && socket_firewall.is_active(),
             },
         ));
-        if checks_npm_packages {
-            socket_firewall.warn_when_unchecked(json_output);
+        if socket_checks {
+            socket_firewall.announce(json_output);
         }
         for report in &peer_conflicts {
             let unsatisfied_str = report
@@ -1080,7 +1093,11 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         speculation_join,
         fetch_overlap_join,
         npm_firewall_preflight_join,
-        socket_firewall_gate,
+        socket_firewall_gate: super::super::socket_firewall::SocketGate::with_precheck(
+            socket_firewall_gate,
+            &socket_firewall,
+            socket_precheck,
+        ),
         post_firewall_fetch_overlap_allowed,
         resolved_with,
         streaming_metrics,

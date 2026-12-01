@@ -291,6 +291,9 @@ pub(super) struct NonRegistryPreResolveResult {
     /// freshly downloaded, verified, and extracted during pre-resolve so the
     /// fetch phase does not download them a second time under `--force`.
     pub(super) fresh_non_registry_materialized: HashSet<String>,
+    /// What the Socket.dev firewall found about the npm versions remote
+    /// tarball URLs name, checked before they downloaded.
+    pub(super) socket_precheck: Option<super::socket_firewall::SocketPrecheck>,
 }
 
 #[derive(Debug, Default)]
@@ -907,6 +910,7 @@ pub(super) async fn pre_resolve_non_registry_deps(
         &HashSet::new(),
         true,
         None,
+        &super::socket_firewall::SocketFirewall::Off,
     )
     .await
 }
@@ -925,6 +929,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
     promoted_git_root_names: &HashSet<String>,
     auto_install_peers: bool,
     locked_integrities: Option<&super::LockedIntegrities>,
+    socket_firewall: &super::socket_firewall::SocketFirewall,
 ) -> Result<NonRegistryPreResolveResult, LpmError> {
     // Gate the manifest boundary for non-registry specifiers.
     //
@@ -1108,6 +1113,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             optional_registry_roots: inherited_optional_registry_roots.clone(),
             resolved_git_sources: HashMap::new(),
             fresh_non_registry_materialized: HashSet::new(),
+            socket_precheck: None,
         });
     }
 
@@ -1342,6 +1348,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
     }
 
     // ── Arm 1: — remote tarball URLs ──────────────────────
+    let mut socket_precheck = None;
     if !tarball_url_specs.is_empty() {
         use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 
@@ -1423,6 +1430,14 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                 is_optional,
             });
         }
+        socket_precheck = super::socket_firewall::precheck_tarball_urls(
+            socket_firewall,
+            prepared_tarballs
+                .iter()
+                .map(|spec| (spec.local_name.as_str(), spec.url.as_str())),
+            json_output,
+        )
+        .await?;
 
         let materialized_tarballs: HashMap<(String, Option<String>), TarballMaterializeOutcome> =
             stream::iter(unique_tarballs.into_iter().map(
@@ -1969,6 +1984,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         optional_registry_roots,
         resolved_git_sources,
         fresh_non_registry_materialized,
+        socket_precheck,
     })
 }
 

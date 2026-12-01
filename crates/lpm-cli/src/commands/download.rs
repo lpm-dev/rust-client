@@ -103,14 +103,16 @@ pub async fn run(
         ));
     }
 
-    let (firewall_verdict, socket_firewall_json) = tokio::try_join!(
+    let (firewall_verdict, socket_verdicts) = tokio::join!(
         begin_prepared_npm_firewall_materialization_preflight(
             &context.client,
             firewall_preflight,
             json_output,
         ),
-        socket_firewall.check(json_output),
-    )?;
+        socket_firewall.verdicts(),
+    );
+    let firewall_verdict = firewall_verdict?;
+    let socket_firewall_json = socket_verdicts.report(json_output)?;
 
     let downloaded = match integrity_str.as_ref() {
         Some(sri) => {

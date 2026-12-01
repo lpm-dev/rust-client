@@ -73,17 +73,37 @@ pub(crate) struct Endpoint {
     token: SecretString,
 }
 
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("base", &self.base)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Endpoint {
     /// Socket.dev's API with the user's Socket.dev token. An
     /// `LPM_SOCKET_API_URL` override gets only a token from the environment:
     /// the token LPM stores goes to Socket.dev's own API and nowhere else.
     pub(crate) fn resolve() -> Result<Self, Failure> {
-        let base = api_override().map_err(Failure::local)?;
-        let Some(credential) = lpm_auth::resolve_socket_credential() else {
-            return Err(Failure::local(
+        Self::resolve_if_token().unwrap_or_else(|| {
+            Err(Failure::local(
                 "no Socket.dev API token; run `lpm login --socket` or set SOCKET_CLI_API_TOKEN",
-            ));
-        };
+            ))
+        })
+    }
+
+    /// [`Self::resolve`], or `None` when no Socket.dev token is set at all,
+    /// as opposed to one LPM can't use.
+    pub(crate) fn resolve_if_token() -> Option<Result<Self, Failure>> {
+        let credential = lpm_auth::resolve_socket_credential()?;
+        Some(Self::with_credential(credential))
+    }
+
+    fn with_credential(
+        credential: lpm_auth::ResolvedThirdPartyCredential,
+    ) -> Result<Self, Failure> {
+        let base = api_override().map_err(Failure::local)?;
         if base.is_some()
             && matches!(
                 credential.source(),
@@ -130,6 +150,17 @@ impl Endpoint {
         self.token.expose_secret()
     }
 
+    /// The origin of the API an `LPM_SOCKET_API_URL` override points at, or
+    /// `None` for Socket.dev's own.
+    pub(crate) fn override_origin(&self) -> Option<String> {
+        (self.base != DEFAULT_API).then(|| {
+            reqwest::Url::parse(&self.base).map_or_else(
+                |_| "another API".to_string(),
+                |url| url.origin().ascii_serialization(),
+            )
+        })
+    }
+
     /// A name for what LPM keeps about this API and token: a digest of both
     /// under `purpose`, so neither is written down and a new token or API
     /// starts afresh.
@@ -144,12 +175,6 @@ impl Endpoint {
         hasher.update(self.token().as_bytes());
         hex::encode(&hasher.finalize()[..16])
     }
-}
-
-/// Whether a Socket.dev token is set, in the environment or stored by
-/// `lpm login --socket`; LPM asks Socket.dev nothing without one.
-pub(crate) fn token_is_set() -> bool {
-    lpm_auth::resolve_socket_credential().is_some()
 }
 
 /// The `LPM_SOCKET_API_URL` override without its trailing slash, `None`
@@ -195,13 +220,20 @@ pub(crate) fn credentials_changed() {
     organization::forget_all();
 }
 
+/// The client every Socket.dev request in this process shares, so they
+/// reuse its connections.
 pub(crate) fn client() -> Result<reqwest::Client, String> {
-    lpm_http::client_builder()
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = lpm_http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()
-        .map_err(|error| format!("the Socket.dev client could not be built: {error}"))
+        .map_err(|error| format!("the Socket.dev client could not be built: {error}"))?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 /// The slug of the organization `token` belongs to, for `lpm login

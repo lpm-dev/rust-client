@@ -8,11 +8,61 @@ use std::path::PathBuf;
 
 const REMEMBER_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_REMEMBERED_BYTES: u64 = 4 * 1024;
+const SUBDIR: &str = "socket-dev-organizations";
 
 #[derive(Serialize, Deserialize)]
 struct Remembered {
     slug: String,
     at_ms: u64,
+}
+
+/// Where a token's slug is remembered: a file in LPM's private cache named
+/// by a digest of the API and token, so neither is written down.
+struct Memory {
+    cache_root: PathBuf,
+    filename: String,
+}
+
+impl Memory {
+    fn for_endpoint(endpoint: &Endpoint) -> Option<Self> {
+        Some(Self {
+            cache_root: lpm_common::LpmRoot::from_env().ok()?.cache_root(),
+            filename: format!("{}.json", endpoint.fingerprint("organization-v1")),
+        })
+    }
+
+    fn recall(&self, now_ms: u64) -> Option<String> {
+        let opened = crate::private_cache_dir::open_nofollow(&self.cache_root, SUBDIR, false)?;
+        let bytes = crate::private_cache_dir::read_trusted_file(
+            &opened.dir,
+            &self.filename,
+            MAX_REMEMBERED_BYTES,
+        )?;
+        recalled(&bytes, now_ms)
+    }
+
+    fn remember(&self, slug: &str, now_ms: u64) {
+        let Ok(content) = serde_json::to_vec(&Remembered {
+            slug: slug.to_string(),
+            at_ms: now_ms,
+        }) else {
+            return;
+        };
+        if let Some(opened) =
+            crate::private_cache_dir::open_nofollow(&self.cache_root, SUBDIR, true)
+        {
+            let _ =
+                crate::private_cache_dir::write_owner_only(&opened.dir, &self.filename, &content);
+        }
+    }
+
+    fn forget(&self) {
+        if let Some(opened) =
+            crate::private_cache_dir::open_nofollow(&self.cache_root, SUBDIR, false)
+        {
+            let _ = opened.dir.remove_file(&self.filename);
+        }
+    }
 }
 
 /// The organization slug for `endpoint`'s token: remembered when LPM asked
@@ -22,14 +72,17 @@ pub(super) async fn slug(
     endpoint: &Endpoint,
     deadline: tokio::time::Instant,
 ) -> Result<String, Failure> {
-    let path = remembered_path(endpoint);
+    let memory = Memory::for_endpoint(endpoint).map(std::sync::Arc::new);
     let now_ms = now_ms();
-    if let Some(slug) = path.as_ref().and_then(|path| recall(path, now_ms)) {
+    if let Some(memory) = memory.clone()
+        && let Ok(Some(slug)) = tokio::task::spawn_blocking(move || memory.recall(now_ms)).await
+    {
         return Ok(slug);
     }
     let slug = fetch(client, endpoint, deadline).await?;
-    if let Some(path) = &path {
-        remember(path, &slug, now_ms);
+    if let Some(memory) = memory {
+        let remembered = slug.clone();
+        let _ = tokio::task::spawn_blocking(move || memory.remember(&remembered, now_ms)).await;
     }
     Ok(slug)
 }
@@ -37,15 +90,25 @@ pub(super) async fn slug(
 /// Forgets the slug remembered for `endpoint`'s token, after Socket.dev
 /// refused a lookup made with it.
 pub(super) fn forget(endpoint: &Endpoint) {
-    if let Some(path) = remembered_path(endpoint) {
-        let _ = std::fs::remove_file(path);
+    if let Some(memory) = Memory::for_endpoint(endpoint) {
+        memory.forget();
     }
 }
 
 /// Forgets every remembered slug.
 pub(super) fn forget_all() {
-    if let Some(directory) = directory() {
-        let _ = std::fs::remove_dir_all(directory);
+    let Some(cache_root) = lpm_common::LpmRoot::from_env()
+        .ok()
+        .map(|root| root.cache_root())
+    else {
+        return;
+    };
+    if let Some(opened) = crate::private_cache_dir::open_nofollow(&cache_root, SUBDIR, false)
+        && let Ok(entries) = opened.dir.entries()
+    {
+        for entry in entries.flatten() {
+            let _ = opened.dir.remove_file(entry.file_name());
+        }
     }
 }
 
@@ -105,38 +168,10 @@ fn is_organization_slug(slug: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
 }
 
-fn directory() -> Option<PathBuf> {
-    let mut path = lpm_common::LpmRoot::from_env().ok()?.cache_root();
-    path.push("socket-dev");
-    path.push("organizations");
-    Some(path)
-}
-
-fn remembered_path(endpoint: &Endpoint) -> Option<PathBuf> {
-    let mut path = directory()?;
-    path.push(format!("{}.json", endpoint.fingerprint("organization-v1")));
-    Some(path)
-}
-
-fn recall(path: &std::path::Path, now_ms: u64) -> Option<String> {
-    let bytes = lpm_common::read_capped_state_file(path, MAX_REMEMBERED_BYTES).ok()??;
-    let remembered: Remembered = serde_json::from_slice(&bytes).ok()?;
+fn recalled(bytes: &[u8], now_ms: u64) -> Option<String> {
+    let remembered: Remembered = serde_json::from_slice(bytes).ok()?;
     let fresh = remembered.at_ms <= now_ms && now_ms - remembered.at_ms < REMEMBER_MS;
     (fresh && is_organization_slug(&remembered.slug)).then_some(remembered.slug)
-}
-
-fn remember(path: &std::path::Path, slug: &str, now_ms: u64) {
-    let Ok(content) = serde_json::to_vec(&Remembered {
-        slug: slug.to_string(),
-        at_ms: now_ms,
-    }) else {
-        return;
-    };
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_ok()
-    {
-        let _ = lpm_common::write_file_atomic(path, content);
-    }
 }
 
 fn now_ms() -> u64 {
@@ -206,9 +241,10 @@ mod tests {
         slug(&client, &first, deadline()).await.unwrap();
         slug(&client, &second, deadline()).await.unwrap();
 
-        let remembered = std::fs::read_dir(directory().unwrap()).unwrap().count();
+        let directory = home.path().join("cache").join(SUBDIR);
+        let remembered = std::fs::read_dir(&directory).unwrap().count();
         assert_eq!(remembered, 2);
-        let written: Vec<String> = std::fs::read_dir(directory().unwrap())
+        let written: Vec<String> = std::fs::read_dir(&directory)
             .unwrap()
             .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
             .collect();
@@ -222,18 +258,38 @@ mod tests {
 
     #[test]
     fn a_slug_remembered_over_a_day_ago_or_in_the_future_is_asked_again() {
-        let home = tempfile::tempdir().unwrap();
-        let file = home.path().join("slug.json");
         let now = 10 * REMEMBER_MS;
-        for (at_ms, recalled) in [
+        for (at_ms, fresh) in [
             (now, true),
             (now - REMEMBER_MS + 1, true),
             (now - REMEMBER_MS, false),
             (now + 1, false),
         ] {
-            remember(&file, "acme", at_ms);
-            assert_eq!(recall(&file, now).is_some(), recalled, "at {at_ms}");
+            let bytes = serde_json::to_vec(&Remembered {
+                slug: "acme".into(),
+                at_ms,
+            })
+            .unwrap();
+            assert_eq!(recalled(&bytes, now).is_some(), fresh, "at {at_ms}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_slug_file_others_could_write_is_never_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([("LPM_HOME", home.path().into())]);
+        let server = wiremock::MockServer::start().await;
+        organizations(&server, "acme", 2).await;
+        let endpoint = Endpoint::for_test(format!("{}/v0", server.uri()), "token");
+        let client = super::super::client().unwrap();
+        slug(&client, &endpoint, deadline()).await.unwrap();
+        let directory = home.path().join("cache").join(SUBDIR);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        assert_eq!(slug(&client, &endpoint, deadline()).await.unwrap(), "acme");
     }
 
     #[tokio::test]

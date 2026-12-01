@@ -1160,28 +1160,27 @@ pub fn authorize_persistent_socket_firewall(
     persist_authorized_posture(&posture)
 }
 
-/// Checks that a command may run with the Socket.dev firewall `request`
-/// asks for: off where the approved posture keeps it on needs a project
-/// unlock, and a managed policy holding it on can't be unlocked here.
-pub fn ensure_runtime_socket_firewall_authorized(
+/// Whether the Socket.dev firewall runs for a command in `project_dir`: the
+/// approved or managed value when neither config nor the environment sets
+/// it, else what they ask for, once turning it off where that value keeps it
+/// on is approved. A managed policy holding it on can't be unlocked here.
+pub fn resolve_runtime_socket_firewall(
     project_dir: &Path,
     json_output: bool,
     request: crate::socket_config::FirewallRequest,
-) -> Result<(), LpmError> {
+) -> Result<bool, LpmError> {
     let effective = load_effective_authorized_posture()?;
-    if request.enabled || !effective.posture.socket_firewall() {
-        return Ok(());
-    }
-    let (source, message) = match request.source {
-        crate::socket_config::FirewallRequestSource::Env => (
-            ApprovalSource::EnvVar,
-            "LPM_SOCKET_FIREWALL turns the Socket.dev firewall off for this project.",
-        ),
-        crate::socket_config::FirewallRequestSource::Config
-        | crate::socket_config::FirewallRequestSource::Default => (
-            ApprovalSource::GlobalConfig,
-            "The persisted global setting turns the Socket.dev firewall off for this project.",
-        ),
+    let approved = effective.posture.socket_firewall();
+    let source = match request.source {
+        crate::socket_config::FirewallRequestSource::Default => return Ok(approved),
+        _ if request.enabled || !approved => return Ok(request.enabled),
+        crate::socket_config::FirewallRequestSource::Env => ApprovalSource::EnvVar,
+        crate::socket_config::FirewallRequestSource::Config => ApprovalSource::GlobalConfig,
+    };
+    let message = if source == ApprovalSource::EnvVar {
+        "LPM_SOCKET_FIREWALL turns the Socket.dev firewall off for this project."
+    } else {
+        "The persisted global setting turns the Socket.dev firewall off for this project."
     };
     if let Some(err) = managed_policy_blocks_scope(&effective, ApprovalScope::SocketFirewallDisable)
     {
@@ -1205,7 +1204,8 @@ pub fn ensure_runtime_socket_firewall_authorized(
         message,
         None,
         &[],
-    )
+    )?;
+    Ok(false)
 }
 
 pub fn ensure_runtime_install_time_source_analysis_authorized(

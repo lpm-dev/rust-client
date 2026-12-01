@@ -772,6 +772,12 @@ pub(super) fn fetch_overlap_hub_for_route(
         .ok()
 }
 
+/// Whether [`fetch_overlap_hub_for_route`] would hand a hub to an importer
+/// on `route_table`, without starting one.
+pub(super) fn fetch_overlap_hub_available(route_table: &lpm_registry::RouteTable) -> bool {
+    route_table.workspace_resolution_key().is_some() && ACTIVE_TASK.try_with(|_| ()).is_ok()
+}
+
 pub(super) fn shared_route_client_for(
     client: &lpm_registry::RegistryClient,
     route_key: lpm_registry::WorkspaceResolutionKey,

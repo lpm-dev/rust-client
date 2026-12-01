@@ -242,18 +242,75 @@ fn lockfile_package_registry_source_url(pkg: &lpm_lockfile::LockedPackage) -> Op
 }
 
 pub(crate) fn is_public_npm_origin(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
-        return false;
-    };
+    public_npm_url(url).is_some()
+}
+
+fn public_npm_url(url: &str) -> Option<reqwest::Url> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
     if parsed.scheme() != "https" || parsed.port_or_known_default() != Some(443) {
-        return false;
+        return None;
     }
-    parsed.host_str().is_some_and(|host| {
-        matches!(
-            host.to_ascii_lowercase().as_str(),
-            "registry.npmjs.org" | "registry.npmjs.com"
-        )
-    })
+    parsed
+        .host_str()
+        .is_some_and(|host| {
+            matches!(
+                host.to_ascii_lowercase().as_str(),
+                "registry.npmjs.org" | "registry.npmjs.com"
+            )
+        })
+        .then_some(parsed)
+}
+
+/// What a tarball URL downloads, as far as the public npm registry goes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PublicNpmTarball {
+    /// The URL isn't on the public npm registry.
+    Elsewhere,
+    /// The package version whose tarball the URL names.
+    Release { name: String, version: String },
+    /// On the public npm registry, at a path that doesn't name a package
+    /// version's tarball.
+    Unrecognized,
+}
+
+/// Reads a tarball URL on the public npm registry as the package version it
+/// downloads: the registry's tarball path `/<name>/-/<file name>-<version>.tgz`,
+/// where the file name is the package name without its scope, and a scoped
+/// name may be percent-encoded as one segment. The query string is ignored,
+/// as the registry ignores it.
+pub(crate) fn public_npm_tarball(url: &str) -> PublicNpmTarball {
+    let Some(parsed) = public_npm_url(url) else {
+        return PublicNpmTarball::Elsewhere;
+    };
+    public_npm_tarball_path(parsed.path())
+        .map_or(PublicNpmTarball::Unrecognized, |(name, version)| {
+            PublicNpmTarball::Release { name, version }
+        })
+}
+
+fn public_npm_tarball_path(path: &str) -> Option<(String, String)> {
+    let path = urlencoding::decode(path).ok()?;
+    let (name, file) = path.strip_prefix('/')?.split_once("/-/")?;
+    let unscoped = match name.split_once('/') {
+        None if !name.starts_with('@') => name,
+        Some((scope, unscoped))
+            if scope.len() > 1 && scope.starts_with('@') && !unscoped.contains('/') =>
+        {
+            unscoped
+        }
+        _ => return None,
+    };
+    if unscoped.is_empty() || file.contains('/') {
+        return None;
+    }
+    let version = file
+        .strip_suffix(".tgz")?
+        .strip_prefix(unscoped)?
+        .strip_prefix('-')?;
+    let canonical = lpm_semver::Version::parse(version)
+        .ok()
+        .is_some_and(|parsed| parsed.to_string() == version);
+    canonical.then(|| (name.to_string(), version.to_string()))
 }
 
 pub(crate) fn is_lpm_worker_origin(url: &str) -> bool {
@@ -319,6 +376,85 @@ mod tests {
             root_aliases: Default::default(),
             root_resolutions: Default::default(),
             ambient_peer_installs: Vec::new(),
+        }
+    }
+
+    fn release(name: &str, version: &str) -> PublicNpmTarball {
+        PublicNpmTarball::Release {
+            name: name.to_string(),
+            version: version.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_public_npm_tarball_url_names_its_package_version() {
+        assert_eq!(
+            public_npm_tarball("https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"),
+            release("left-pad", "1.3.0")
+        );
+        assert_eq!(
+            public_npm_tarball("https://registry.npmjs.com/@babel/core/-/core-7.24.0-rc.1.tgz"),
+            release("@babel/core", "7.24.0-rc.1")
+        );
+        assert_eq!(
+            public_npm_tarball("https://registry.npmjs.org/@babel%2fcore/-/core-7.24.0.tgz"),
+            release("@babel/core", "7.24.0")
+        );
+        assert_eq!(
+            public_npm_tarball("https://registry.npmjs.org/%40babel%2Fcore/-/core-7.24.0.tgz"),
+            release("@babel/core", "7.24.0")
+        );
+        assert_eq!(
+            public_npm_tarball("https://registry.npmjs.org/evil/-/evil-1.0.0.tgz?cache=0"),
+            release("evil", "1.0.0")
+        );
+        assert_eq!(
+            public_npm_tarball("https://registry.npmjs.org/a/./b/../../evil/-/evil-1.0.0.tgz"),
+            release("evil", "1.0.0")
+        );
+    }
+
+    #[test]
+    fn a_public_npm_url_that_names_no_package_version_is_unrecognized() {
+        for url in [
+            "https://registry.npmjs.org/evil/-/evil-latest.tgz",
+            "https://registry.npmjs.org/evil/-/evil-v1.0.0.tgz",
+            "https://registry.npmjs.org/evil/-/evil-1.0.tgz",
+            "https://registry.npmjs.org/evil/-/other-1.0.0.tgz",
+            "https://registry.npmjs.org/evil/-/evil-1.0.0.tar.gz",
+            "https://registry.npmjs.org/evil/-/nested/evil-1.0.0.tgz",
+            "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz/-/evil-2.0.0.tgz",
+            "https://registry.npmjs.org//evil/-/evil-1.0.0.tgz",
+            "https://registry.npmjs.org/@/core/-/core-1.0.0.tgz",
+            "https://registry.npmjs.org/@babel/-/-1.0.0.tgz",
+            "https://registry.npmjs.org/@babel/core/extra/-/extra-1.0.0.tgz",
+            "https://registry.npmjs.org/core/x/-/x-1.0.0.tgz",
+            "https://registry.npmjs.org/evil/-/evil-%FF.tgz",
+            "https://registry.npmjs.org/evil",
+            "https://registry.npmjs.org/",
+        ] {
+            assert_eq!(
+                public_npm_tarball(url),
+                PublicNpmTarball::Unrecognized,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tarball_url_off_the_public_npm_registry_is_elsewhere() {
+        for url in [
+            "https://example.com/evil/-/evil-1.0.0.tgz",
+            "http://registry.npmjs.org/evil/-/evil-1.0.0.tgz",
+            "https://registry.npmjs.org:8443/evil/-/evil-1.0.0.tgz",
+            "https://registry.npmjs.org.example.com/evil/-/evil-1.0.0.tgz",
+            "file:./evil-1.0.0.tgz",
+        ] {
+            assert_eq!(
+                public_npm_tarball(url),
+                PublicNpmTarball::Elsewhere,
+                "{url}"
+            );
         }
     }
 

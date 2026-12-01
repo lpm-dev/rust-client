@@ -1417,11 +1417,16 @@ pub(super) async fn run_offline_install_phase(
     if let Some(report) = firewall_bypass_report {
         report.record(&npm_firewall_stats);
     }
-    let socket_releases =
-        super::socket_firewall::socket_packages(&locked, route_table, arc_client.as_ref());
-    if !socket_releases.is_empty() {
-        socket_firewall.warn_when_unchecked(json_output);
+    if socket_firewall.is_on()
+        && super::socket_firewall::checks_any(&locked, route_table, arc_client.as_ref())
+    {
+        socket_firewall.announce(json_output);
     }
+    let socket_releases = if socket_firewall.is_active() {
+        super::socket_firewall::socket_packages(&locked, route_table, arc_client.as_ref())?
+    } else {
+        Vec::new()
+    };
     let socket_verdicts = super::socket_firewall::check(socket_firewall, socket_releases, true)
         .await
         .report(json_output)?;

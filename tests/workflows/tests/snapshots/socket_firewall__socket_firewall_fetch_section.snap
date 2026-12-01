@@ -1,0 +1,24 @@
+---
+source: tests/workflows/tests/socket_firewall.rs
+expression: "json(&fetched)[\"socket_firewall\"]"
+---
+{
+  "enabled": true,
+  "token_set": true,
+  "checked_count": 1,
+  "cache_hit_count": 0,
+  "request_count": 1,
+  "warn_count": 1,
+  "block_count": 0,
+  "unchecked_count": 0,
+  "unchecked_reason": null,
+  "warned": [
+    {
+      "name": "old",
+      "version": "1.0.0",
+      "alerts": [
+        "criticalCVE"
+      ]
+    }
+  ]
+}
