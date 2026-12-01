@@ -2062,12 +2062,26 @@ async fn tunnel_domain_refusal(
     body: serde_json::Value,
     args: &[&str],
 ) -> std::process::Output {
+    tunnel_domain_refusal_waiting(method, status, body, None, args).await
+}
+
+async fn tunnel_domain_refusal_waiting(
+    method: &str,
+    status: u16,
+    body: serde_json::Value,
+    retry_after: Option<&str>,
+    args: &[&str],
+) -> std::process::Output {
     use wiremock::matchers::{method as http_method, path_regex};
 
     let server = MockServer::start().await;
+    let mut answer = ResponseTemplate::new(status).set_body_json(body);
+    if let Some(retry_after) = retry_after {
+        answer = answer.insert_header("retry-after", retry_after);
+    }
     Mock::given(http_method(method))
         .and(path_regex(r"^/api/tunnel/domains"))
-        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .respond_with(answer)
         .expect(1)
         .mount(&server)
         .await;
@@ -2123,32 +2137,38 @@ async fn tunnel_claim_reports_the_registrys_refusal_and_reason_under_json() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tunnel_claim_rate_limited_without_a_wait_keeps_the_registrys_message_and_names_no_wait() {
-    let output = tunnel_domain_refusal(
-        "POST",
-        429,
-        serde_json::json!({
-            "error": "Too many domain changes. Try again later.",
-            "reason": "rate_limited"
-        }),
-        &["--json", "tunnel", "claim", "busy.lpm.llc"],
-    )
-    .await;
+async fn tunnel_claim_rate_limit_reports_rate_limited_with_the_registrys_message_and_any_wait() {
+    for (retry_after, wait) in [(Some("60"), Some(60)), (None, None)] {
+        let output = tunnel_domain_refusal_waiting(
+            "POST",
+            429,
+            serde_json::json!({
+                "error": "Too many requests. Please try again later.",
+                "reason": "rate_limited"
+            }),
+            retry_after,
+            &["--json", "tunnel", "claim", "busy.lpm.llc"],
+        )
+        .await;
 
-    assert!(!output.status.success());
-    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    insta::assert_json_snapshot!(envelope, @r#"
-    {
-      "schema_version": 1,
-      "success": false,
-      "error_code": "tunnel_domain",
-      "error": {
-        "code": "TUNNEL_DOMAIN",
-        "reason": "rate_limited",
-        "message": "Too many domain changes. Try again later."
-      }
+        assert!(!output.status.success());
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], "rate_limited", "{envelope}");
+        assert_eq!(envelope["http_status"], 429, "{envelope}");
+        assert_eq!(envelope["registry_message"], true, "{envelope}");
+        let message = envelope["error"].as_str().unwrap();
+        assert!(
+            message.contains("Too many requests. Please try again later"),
+            "{message}"
+        );
+        assert_eq!(
+            envelope
+                .get("retry_after_secs")
+                .and_then(serde_json::Value::as_u64),
+            wait,
+            "{envelope}"
+        );
     }
-    "#);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

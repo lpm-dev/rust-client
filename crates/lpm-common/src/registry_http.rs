@@ -215,8 +215,8 @@ impl fmt::Display for RegistryHttpError {
             .retry_after_secs
             .filter(|_| matches!(self.status, 429 | 503));
         // A wait or a note continues the sentence, so the message's own
-        // full stop would come before it.
-        let message = if wait.is_some() || self.note.is_some() {
+        // full stop would come before it; an ellipsis stays whole.
+        let message = if (wait.is_some() || self.note.is_some()) && !self.message.ends_with("..") {
             self.message.strip_suffix('.').unwrap_or(&self.message)
         } else {
             &self.message
@@ -335,6 +335,11 @@ mod tests {
         assert_eq!(
             timed.to_string(),
             "lpm.dev answered 429 Too Many Requests: Slow down (retry after 30s)"
+        );
+        timed.message = "Please wait...".into();
+        assert_eq!(
+            timed.to_string(),
+            "lpm.dev answered 429 Too Many Requests: Please wait... (retry after 30s)"
         );
         let plain = answer(404, RegistryKind::Lpm, true);
         assert_eq!(plain.to_string(), "lpm.dev answered 404 Not Found: m");
