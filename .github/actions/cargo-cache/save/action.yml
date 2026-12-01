@@ -62,18 +62,21 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        pinned=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+        # Windows checks the pin out with CRLF line endings.
+        pinned=$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\(.*\)"$/\1/p')
         installed=$(rustup toolchain list)
-        if ! grep -qF -- "$pinned-" <<<"$installed"; then
-          echo "::notice::The pinned toolchain $pinned isn't installed here; another job saves the registry cache."
-          exit 1
+        if [ -z "$pinned" ] || ! grep -qF -- "$pinned-" <<<"$installed"; then
+          echo "::notice::The pinned toolchain ${pinned:-(unreadable)} isn't installed here; another job saves the registry cache."
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+          exit 0
         fi
         cargo "+$pinned" fetch --locked
 
     - name: Save
       if: >-
         github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
-        env.LPM_CARGO_CACHE_HIT != 'true' && steps.prune.outcome != 'failure' && steps.fetch.outcome != 'failure'
+        env.LPM_CARGO_CACHE_HIT != 'true' && steps.prune.outcome != 'failure' && steps.fetch.outcome != 'failure' &&
+        steps.fetch.outputs.skip != 'true'
       continue-on-error: true
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
