@@ -1,0 +1,5 @@
+{
+  "files": [
+    { "src": "templates/**", "template": "yes" }
+  ]
+}

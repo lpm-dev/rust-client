@@ -465,6 +465,173 @@ async fn a_rerun_without_answers_keeps_the_answers_the_last_add_saved() {
     assert!(!project.file_exists("vendor/b.txt"));
 }
 
+fn template_source_tarball(package: &str, required: bool) -> Vec<u8> {
+    make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({
+            "configSchema": {"name": {"type": "string", "required": required, "label": "Feature name"}},
+            "files": [
+                {"src": "templates/**", "dest": "features", "template": true},
+                {"src": "index.ts"}
+            ]
+        }),
+        &[
+            (
+                "templates/__lpm_name__/__lpm_name_pascal__Table.tsx",
+                b"export function __lpm_name_pascal__Table() {\n  return \"__lpm_name__\";\n}\n",
+            ),
+            (
+                "templates/__lpm_name__/index.ts",
+                b"export * from \"./__lpm_name_pascal__Table\";\nexport const __lpm_name_constant__ = \"__lpm_name_kebab__\";\n",
+            ),
+            ("index.ts", b"export * from \"./templates/__lpm_name__\";\n"),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn a_template_rule_fills_paths_and_text_and_its_imports_follow() {
+    let mock = MockRegistry::start().await;
+    let package = "template-source";
+    mock.with_package(package, "1.0.0", &template_source_tarball(package, true))
+        .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    let add = |name: &str| {
+        lpm_with_registry(&project, &mock.url())
+            .args([
+                "add",
+                &format!("{package}?name={name}"),
+                "--path",
+                "vendor",
+                "--yes",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+    };
+
+    add("invoice-item");
+
+    assert_eq!(
+        project.read_file("vendor/features/invoice-item/InvoiceItemTable.tsx"),
+        "export function InvoiceItemTable() {\n  return \"invoice-item\";\n}\n"
+    );
+    assert_eq!(
+        project.read_file("vendor/features/invoice-item/index.ts"),
+        "export * from \"./InvoiceItemTable\";\nexport const INVOICE_ITEM = \"invoice-item\";\n"
+    );
+    let index = project.read_file("vendor/index.ts");
+    assert!(index.contains("\"./features/invoice-item"), "{index}");
+    assert!(!index.contains("__lpm_"), "{index}");
+
+    add("order");
+
+    assert!(project.file_exists("vendor/features/order/OrderTable.tsx"));
+    assert!(!project.file_exists("vendor/features/invoice-item/InvoiceItemTable.tsx"));
+}
+
+#[tokio::test]
+async fn a_template_answer_that_is_not_a_name_is_refused_before_anything_is_written() {
+    let mock = MockRegistry::start().await;
+    let package = "template-refusal-source";
+    mock.with_package(package, "1.0.0", &template_source_tarball(package, true))
+        .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    for answer in [
+        "..%2Fescape",
+        "x%22%3Balert(1)%2F%2F",
+        "2fa",
+        "a--b",
+        "con",
+        "com-1",
+    ] {
+        let output = lpm_with_registry(&project, &mock.url())
+            .args([
+                "add",
+                &format!("{package}?name={answer}"),
+                "--path",
+                "vendor",
+                "--yes",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{answer}");
+        assert!(stderr.contains("'name' names files and code"), "{stderr}");
+        assert!(!stderr.contains("alert"), "{stderr}");
+        assert!(!project.file_exists("vendor"), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_a_plain_rule_also_copies_keeps_its_tokens_there() {
+    let mock = MockRegistry::start().await;
+    let package = "template-shared-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({
+            "configSchema": {"name": {"type": "string", "required": true}},
+            "files": [
+                {"src": "snippet.ts", "dest": "__lpm_name__.ts", "template": true},
+                {"src": "snippet.ts", "dest": "examples/snippet.ts"}
+            ]
+        }),
+        &[("snippet.ts", b"export const __lpm_name_camel__ = 1;\n")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}?name=order-line"),
+            "--path",
+            "vendor",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        project.read_file("vendor/order-line.ts"),
+        "export const orderLine = 1;\n"
+    );
+    assert_eq!(
+        project.read_file("vendor/examples/snippet.ts"),
+        "export const __lpm_name_camel__ = 1;\n"
+    );
+}
+
+#[tokio::test]
+async fn a_delivered_template_without_its_answer_stops_the_add() {
+    let mock = MockRegistry::start().await;
+    let package = "template-unanswered-source";
+    mock.with_package(package, "1.0.0", &template_source_tarball(package, false))
+        .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["add", package, "--path", "vendor", "--yes", "--no-skills"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains(&format!(
+            "{package}@1.0.0 writes the answer to 'name' into the files it delivers, so it needs one"
+        )),
+        "{stderr}"
+    );
+    assert!(!project.file_exists("vendor"));
+}
+
 #[tokio::test]
 async fn a_rerun_lists_the_files_it_replaced_and_removed() {
     let mock = MockRegistry::start().await;

@@ -177,6 +177,10 @@ pub struct FileRule {
     /// runner for delivered tests.
     #[serde(rename = "devDependencies", default)]
     pub dev_dependencies: Option<Vec<String>>,
+    /// Whether `lpm add` fills template tokens in the rule's destinations
+    /// and in its files' text.
+    #[serde(default)]
+    pub template: bool,
 }
 
 /// What a condition expects of one field: a value, or a list of values any
@@ -234,7 +238,8 @@ impl SourceConfig {
     pub fn uses_new_rules(&self) -> bool {
         self.dev_dependencies.is_some()
             || self.files.iter().flatten().any(|rule| {
-                rule.dependencies.is_some()
+                rule.template
+                    || rule.dependencies.is_some()
                     || rule.dev_dependencies.is_some()
                     || rule
                         .condition

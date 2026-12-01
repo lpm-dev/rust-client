@@ -1030,16 +1030,23 @@ async fn run_locked(
         ));
     }
 
+    let mut source_index = source::ScopedSourceIndex::new(temp_dir.path());
+    let template_scan = match &lpm_config {
+        Some(config) => source::scan_templates(&mut source_index, config)?,
+        None => source::TemplateScan::default(),
+    };
     let (mut added_sources_state, added_sources_state_snapshot) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)?;
     let saved_answers = match &lpm_config {
         Some(config) => {
             lpm_source_config::check_answers(config, &mut inline_config)?;
+            lpm_source_config::check_template_answers(&template_scan.fields, &inline_config)?;
             let saved = added_sources_state
                 .package(&target.json_name())
                 .map(|record| record.config.clone())
                 .unwrap_or_default();
-            let (usable, rejected) = lpm_source_config::usable_saved_answers(config, &saved);
+            let (usable, rejected) =
+                lpm_source_config::usable_saved_answers(config, &saved, &template_scan.fields);
             for key in rejected {
                 let warning = format!(
                     "{}@{version} no longer accepts the answer saved for '{}', so it is answered again",
@@ -1132,6 +1139,15 @@ async fn run_locked(
                     if let Some(initial) = &initial {
                         prompt = prompt.default_input(&crate::prompt::untrusted(initial));
                     }
+                    if template_scan.fields.contains(key) {
+                        prompt = prompt.validate(|input: &String| {
+                            if input.is_empty() || lpm_source_config::is_template_value(input) {
+                                Ok(())
+                            } else {
+                                Err("Use a letter, then letters and digits with single '_' or '-' between them: 64 at most, and no device name such as con")
+                            }
+                        });
+                    }
                     let typed: String = prompt.interact().map_err(prompt_err)?;
                     // Left blank with nothing to start from, it stays
                     // unanswered, as `--yes` leaves it.
@@ -1150,6 +1166,7 @@ async fn run_locked(
             lpm_source_config::check_answers(config, &mut inline_config)?;
         }
         lpm_source_config::resolve_unattended(config, &mut inline_config, &saved_answers)?;
+        lpm_source_config::check_template_answers(&template_scan.fields, &inline_config)?;
     }
     let selection = lpm_config
         .as_ref()
@@ -1217,13 +1234,39 @@ async fn run_locked(
     let rules = lpm_config
         .as_ref()
         .and_then(|config| config.files.as_deref());
-    let (files, delivering_rules) = match (rules, &selection) {
+    let (files, delivering_rules, template_destinations) = match (rules, &selection) {
         (Some(rules), Some(selection)) => {
-            let configured = filter_config_files(temp_dir.path(), rules, selection)?;
-            (configured.files, configured.delivering_rules)
+            let configured = filter_config_files(&mut source_index, rules, selection)?;
+            (
+                configured.files,
+                configured.delivering_rules,
+                configured.template_destinations,
+            )
         }
-        _ => (collect_source_with_fallback(temp_dir.path())?, Vec::new()),
+        _ => (
+            collect_source_with_fallback(temp_dir.path())?,
+            Vec::new(),
+            HashSet::new(),
+        ),
     };
+    for (fields, _) in template_scan
+        .fields_by_rule
+        .iter()
+        .zip(&delivering_rules)
+        .filter(|(_, delivers)| **delivers)
+    {
+        if let Some(key) = fields
+            .iter()
+            .find(|key| inline_config.get(**key).is_none_or(String::is_empty))
+        {
+            let key = lpm_common::sanitize_terminal_inline(key);
+            return Err(LpmError::SourcePackage(format!(
+                "{}@{version} writes the answer to '{key}' into the files it delivers, so it needs \
+                 one; provide it in the package spec as '?{key}=name'",
+                target.display()
+            )));
+        }
+    }
 
     if files.is_empty() {
         return Err(LpmError::SourcePackage("no files to install".into()));
@@ -1323,6 +1366,8 @@ async fn run_locked(
         buyer_alias: buyer_alias.as_deref(),
         src_to_dest: &src_to_dest,
         dest_files: &dest_files,
+        template_destinations: &template_destinations,
+        selection: selection.as_ref(),
     };
     if dry_run {
         preview::plan_package(

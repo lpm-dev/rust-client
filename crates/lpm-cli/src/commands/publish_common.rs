@@ -431,7 +431,7 @@ pub(crate) const MAX_PUBLISH_ARCHIVE_PATH_DEPTH: usize = 256;
 const TAR_ROOT_COMPONENTS: usize = 1;
 const TAR_ROOT_PREFIX_BYTES: usize = "package/".len();
 
-fn publish_tar_read_limits() -> lpm_extractor::TarArchiveLimits {
+pub(crate) fn publish_tar_read_limits() -> lpm_extractor::TarArchiveLimits {
     lpm_extractor::TarArchiveLimits {
         max_entry_bytes: MAX_UNCOMPRESSED_TARBALL_BYTES,
         max_path_depth: MAX_PUBLISH_ARCHIVE_PATH_DEPTH,

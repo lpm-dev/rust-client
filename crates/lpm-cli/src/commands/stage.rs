@@ -63,7 +63,12 @@ async fn publish_current_project_locked(
         lifecycle.run_after_pack(project_dir, options.json_output)?;
     }
     let warnings = match &prepared.lpm_config {
-        Some(document) => publish::check_source_config(document, &prepared.tarball_files, false)?,
+        Some(document) => publish::check_source_config(
+            document,
+            &prepared.tarball_files,
+            &prepared.tarball_data,
+            false,
+        )?,
         None => Vec::new(),
     };
     if !options.json_output {
