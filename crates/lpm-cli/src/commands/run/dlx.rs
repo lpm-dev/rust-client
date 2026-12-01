@@ -563,7 +563,10 @@ async fn dlx_under_store_lock(
                     let tool = super::nested_pm::ToolRun::attach(&mut command);
                     let result = lpm_runner::dlx::exec_built_dlx_command(command, &target.install_spec);
                     tool.report(package_spec, project_dir);
-                    drop(stage);
+                    // Left for the cache sweep rather than removed now, so a
+                    // process the tool left running, such as a daemon, keeps
+                    // its files; nothing reuses an unpublished staging.
+                    let _ = stage.keep();
                     return result;
                 }
             }
@@ -578,7 +581,7 @@ enum PreparedDlx {
     /// `None` when another run already had.
     Published(Option<String>),
     /// An installation Socket.dev couldn't fully check, to run once from its
-    /// own staging directory.
+    /// own staging directory, which the cache sweep removes later.
     Unchecked(Box<UncheckedDlx>),
 }
 

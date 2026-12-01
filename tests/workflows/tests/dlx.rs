@@ -1924,6 +1924,23 @@ async fn dlx_checks_again_after_an_install_socket_dev_could_not_check() {
         published_dlx_entries(&project).is_empty(),
         "an install Socket.dev couldn't check runs from its own staging and is never published"
     );
+    let dlx_cache = project.home().join(".lpm/cache/dlx");
+    let staged: Vec<_> = std::fs::read_dir(&dlx_cache)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".staging-"))
+        .collect();
+    assert_eq!(
+        staged.len(),
+        1,
+        "the staging stays for the cache sweep, so a process the tool left running keeps its files"
+    );
+    assert!(
+        staged[0]
+            .path()
+            .join("node_modules/dlx-outage-tool")
+            .exists()
+    );
     let checked = dlx();
 
     assert!(!checked.status.success());

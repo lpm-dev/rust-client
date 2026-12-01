@@ -221,7 +221,10 @@ type RawValue = serde_json::value::RawValue;
 /// One answer row, borrowed from the response: the fields LPM reads, each
 /// kept raw so a field given as `null` stays apart from one left out, and
 /// the alerts, read as it goes. Only a JSON object is a row, and a repeated
-/// key counts with its last value, as in a parsed object.
+/// key counts with its last value, as in a parsed object. Values LPM doesn't
+/// read are checked only as JSON syntax, so a row whose unread fields hold
+/// a lone surrogate or a number out of range, which JavaScript can write,
+/// still answers rather than leaving its version unchecked.
 #[derive(Default)]
 struct RawRow<'a> {
     row_type: Option<&'a RawValue>,
@@ -732,6 +735,21 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn a_row_answers_whatever_its_unread_fields_hold() {
+        let packages = batch(&[("evil", "1.0.0")]);
+        let body = r#"{"type":"npm","name":"evil","version":"1.0.0","props":{"note":"\ud800","n":1e400},"alerts":[{"type":"malware","action":"error","props":{"s":"\udfff"}}]}"#;
+
+        let answers = parse_answer(body.as_bytes(), &purls(&packages));
+
+        assert_eq!(
+            answers[0].rows,
+            [Row::Artifact {
+                alerts: Some(vec![alert("malware", Some(AlertAction::Error))])
+            }]
+        );
     }
 
     #[test]

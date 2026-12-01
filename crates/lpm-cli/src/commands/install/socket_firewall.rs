@@ -1392,6 +1392,7 @@ async fn run_gate(
             .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
         {
             downstream.open = false;
+            continue;
         }
         let Some(release) = super::firewall::npm_firewall_package_from_selected_event(
             &event,
@@ -1656,6 +1657,29 @@ mod tests {
         }
     }
 
+    /// Waits until `server` has received a lookup, not only the organization
+    /// request before it.
+    async fn first_lookup_sent(server: &MockServer) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let lookups = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.method.as_str() == "POST")
+                .count();
+            if lookups > 0 {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first check never sent its lookup"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// The PURLs every lookup `server` received asked about, in order.
     async fn asked_purls(server: &MockServer) -> Vec<String> {
         server
@@ -1734,17 +1758,7 @@ mod tests {
             releases(&[("fine", "3.0.0"), ("a", "1.0.0")]),
             false,
         ));
-        let mut lookups = 0;
-        while lookups == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            lookups = server
-                .received_requests()
-                .await
-                .unwrap()
-                .iter()
-                .filter(|request| request.method.as_str() == "POST")
-                .count();
-        }
+        first_lookup_sent(&server).await;
         let second = tokio::spawn(check(
             firewall.clone(),
             releases(&[("fine", "3.0.0"), ("b", "1.0.0")]),
@@ -2284,17 +2298,7 @@ mod tests {
         let ledger = Ledger::for_endpoint(endpoint_of(&firewall)).await;
 
         let first = tokio::spawn(check(firewall.clone(), releases(&[("a", "1.0.0")]), false));
-        let mut lookups = 0;
-        while lookups == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            lookups = server
-                .received_requests()
-                .await
-                .unwrap()
-                .iter()
-                .filter(|request| request.method.as_str() == "POST")
-                .count();
-        }
+        first_lookup_sent(&server).await;
         let second = tokio::spawn(check(firewall.clone(), releases(&[("b", "1.0.0")]), false));
         eventually(|| lock(&ledger.state).queued.contains("b@1.0.0")).await;
 
