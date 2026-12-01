@@ -871,19 +871,6 @@ pub fn load_state_with_snapshot(
 /// The package skills the state records, as `(skills package, version)`
 /// for each delivered package that names both, read without building the
 /// delivered-file inventory.
-/// The answers the last `lpm add` of `package` used, which the next one
-/// starts from; none when the project doesn't record the package.
-pub fn saved_answers(
-    project_dir: &Path,
-    package: &str,
-) -> Result<lpm_source_config::Answers, LpmError> {
-    let (mut state, _) = load_state_with_snapshot(project_dir)?;
-    Ok(state
-        .take_package(package)
-        .map(|record| record.config)
-        .unwrap_or_default())
-}
-
 pub fn load_skill_versions(project_dir: &Path) -> Result<Vec<(String, String)>, LpmError> {
     let record_path = state_path(project_dir);
     let mut packages = match read_state_file(&record_path, "source package record")? {
@@ -1147,12 +1134,30 @@ fn to_record(state: &AddedSourcesState) -> Result<SourcesRecord, LpmError> {
     })
 }
 
+/// Why a record didn't parse, by where, without serde's message: it can
+/// quote a value, and a saved answer can be a credential.
+fn record_parse_error(path: &Path, error: &serde_json::Error) -> LpmError {
+    let problem = match error.classify() {
+        serde_json::error::Category::Data => "doesn't match the source record format",
+        serde_json::error::Category::Io => "couldn't be read",
+        serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
+            "isn't valid JSON"
+        }
+    };
+    LpmError::SourcePackage(format!(
+        "failed to parse {}: it {problem} at line {}, column {}",
+        path.display(),
+        error.line(),
+        error.column()
+    ))
+}
+
 fn parse_record(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError> {
     let invalid = |error: String| {
         LpmError::SourcePackage(format!("failed to parse {}: {error}", path.display()))
     };
     let record: SourcesRecord =
-        serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
+        serde_json::from_slice(bytes).map_err(|error| record_parse_error(path, &error))?;
     check_record_schema_version(path, record.schema_version)?;
     let mut packages = BTreeMap::new();
     for (package, entry) in record.packages {
@@ -1232,9 +1237,8 @@ fn parse_record_skill_versions(
     path: &Path,
     bytes: &[u8],
 ) -> Result<PackageSkillVersions, LpmError> {
-    let record: SourcesRecordSkillVersions = serde_json::from_slice(bytes).map_err(|error| {
-        LpmError::SourcePackage(format!("failed to parse {}: {error}", path.display()))
-    })?;
+    let record: SourcesRecordSkillVersions =
+        serde_json::from_slice(bytes).map_err(|error| record_parse_error(path, &error))?;
     check_record_schema_version(path, record.schema_version)?;
     Ok(record
         .packages
@@ -1522,16 +1526,19 @@ mod tests {
             record["packages"]["@lpm.dev/owner.utils"]["config"],
             serde_json::json!({"dates": "intl", "parts": "cn,slug"})
         );
+        let loaded = load_state_with_snapshot(dir.path()).unwrap().0;
         assert_eq!(
-            saved_answers(dir.path(), "@lpm.dev/owner.utils").unwrap(),
+            loaded.package("@lpm.dev/owner.utils").unwrap().config,
             lpm_source_config::Answers::from([
                 ("dates".to_string(), "intl".to_string()),
                 ("parts".to_string(), "cn,slug".to_string()),
             ])
         );
         assert!(
-            saved_answers(dir.path(), "@lpm.dev/owner.ui")
+            loaded
+                .package("@lpm.dev/owner.ui")
                 .unwrap()
+                .config
                 .is_empty()
         );
         assert_eq!(
@@ -1544,6 +1551,30 @@ mod tests {
         let record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join(FILENAME)).unwrap()).unwrap();
         assert_eq!(record["schemaVersion"], 1);
+    }
+
+    #[test]
+    fn a_malformed_record_error_quotes_no_value() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FILENAME),
+            r#"{"schemaVersion":2,"packages":{"p":{"config":"ghp_secretToken"}}}"#,
+        )
+        .unwrap();
+
+        let message = load_state_with_snapshot(dir.path())
+            .unwrap_err()
+            .to_string();
+
+        assert!(!message.contains("ghp_secretToken"), "{message}");
+        assert!(
+            message.contains("doesn't match the source record format at line 1"),
+            "{message}"
+        );
+        assert!(
+            load_skill_versions(dir.path()).unwrap().is_empty(),
+            "reading skill versions ignores the saved answers"
+        );
     }
 
     #[test]

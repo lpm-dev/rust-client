@@ -38,16 +38,15 @@ pub fn check_answers(config: &SourceConfig, answers: &mut Answers) -> Result<(),
 
 fn canonical_answer(key: &str, field: &Field, value: &str) -> Result<String, LpmError> {
     if value.is_empty() {
+        if field.kind == FieldKind::Boolean {
+            return Ok("false".to_string());
+        }
         if field.required {
             return Err(LpmError::SourcePackage(format!(
                 "required configuration '{key}' cannot be empty"
             )));
         }
-        return Ok(if field.kind == FieldKind::Boolean {
-            "false".to_string()
-        } else {
-            String::new()
-        });
+        return Ok(String::new());
     }
     match field.kind {
         FieldKind::Boolean if value != "true" && value != "false" => Err(LpmError::SourcePackage(
@@ -77,10 +76,11 @@ fn canonical_answer(key: &str, field: &Field, value: &str) -> Result<String, Lpm
 
 /// The saved answers this version of the package still accepts, and the
 /// fields whose saved answer it no longer does. A field the package dropped
-/// is left out of both.
+/// is left out of both, and so is every answer of a package without a
+/// `configSchema`, which `lpm add` never saves.
 pub fn usable_saved_answers(config: &SourceConfig, saved: &Answers) -> (Answers, Vec<String>) {
     let Some(fields) = config.fields.as_ref() else {
-        return (saved.clone(), Vec::new());
+        return (Answers::new(), Vec::new());
     };
     let mut usable = Answers::new();
     let mut rejected = Vec::new();
@@ -110,19 +110,12 @@ pub fn initial_answer(config: &SourceConfig, key: &str, saved: &Answers) -> Opti
 /// Answers every question nobody answered, without prompting: from the
 /// saved answers, else the package defaults, else, for a required field, a
 /// boolean's `false` or a select's only option. Any other required field
-/// is an error; an optional one stays unanswered. A package without a
-/// `configSchema` takes its saved answers as they are.
+/// is an error; an optional one stays unanswered.
 pub fn resolve_unattended(
     config: &SourceConfig,
     answers: &mut Answers,
     saved: &Answers,
 ) -> Result<(), LpmError> {
-    if config.fields.is_none() {
-        for (key, value) in saved {
-            answers.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-        return Ok(());
-    }
     for (key, field) in config.fields() {
         if answers.contains_key(key) {
             continue;
@@ -191,7 +184,12 @@ impl<'a> Selection<'a> {
     fn answer_is(&self, key: &str, expected: &str) -> bool {
         let answer = self.answers.get(key).map(String::as_str);
         let Some(field) = self.config.field(key) else {
-            return answer.is_none_or(|answer| answer.split(',').any(|value| value == expected));
+            return answer.is_none_or(|answer| {
+                answer
+                    .split(',')
+                    .map(str::trim)
+                    .any(|value| value == expected)
+            });
         };
         match field.kind {
             FieldKind::Boolean => answer.unwrap_or("false") == expected,
@@ -232,10 +230,18 @@ impl<'a> Selection<'a> {
     }
 
     /// The specifications a `dependencies` map selects, in the order the
-    /// map lists fields and a field lists its values.
+    /// map lists fields and a field lists its values. A key no question
+    /// declares and no answer gives selects every branch, as a condition on
+    /// it matches every file.
     pub fn map_dependencies(&self, map: &'a DependencyMap) -> impl Iterator<Item = &'a str> + '_ {
         map.iter().flat_map(move |(key, branches)| {
-            self.values(key)
+            let selected: Vec<&str> =
+                if self.config.field(key).is_none() && !self.answers.contains_key(key) {
+                    branches.keys().map(String::as_str).collect()
+                } else {
+                    self.values(key)
+                };
+            selected
                 .into_iter()
                 .filter_map(|value| branches.get(value))
                 .flatten()
@@ -311,13 +317,18 @@ mod tests {
     }
 
     #[test]
-    fn a_required_field_rejects_an_empty_answer() {
-        let config =
-            config(json!({"configSchema": {"name": {"type": "string", "required": true}}}));
+    fn a_required_field_rejects_an_empty_answer_except_a_boolean_which_turns_off() {
+        let config = config(json!({"configSchema": {
+            "name": {"type": "string", "required": true},
+            "flag": {"type": "boolean", "required": true}
+        }}));
 
         let error = check_answers(&config, &mut answers(&[("name", "")])).unwrap_err();
+        let mut flag = answers(&[("flag", "")]);
+        check_answers(&config, &mut flag).unwrap();
 
         assert!(error.to_string().contains("'name' cannot be empty"));
+        assert_eq!(flag, answers(&[("flag", "false")]));
     }
 
     #[test]
@@ -494,13 +505,39 @@ mod tests {
     #[test]
     fn a_package_without_a_config_schema_matches_answers_by_comma_separated_value() {
         let config = config(json!({}));
-        let given = answers(&[("theme", "dark,dim")]);
+        let given = answers(&[("theme", "dark, dim")]);
         let selection = Selection::new(&config, &given);
 
         assert!(selection.matches(&condition(json!({"theme": "dim"}))));
         assert!(!selection.matches(&condition(json!({"theme": "light"}))));
         assert!(selection.matches(&condition(json!({"unanswered": "x"}))));
         assert_eq!(selection.values("theme"), ["dark", "dim"]);
+    }
+
+    #[test]
+    fn an_unanswered_undeclared_key_selects_every_dependency_branch_as_it_matches_every_file() {
+        let config = config(json!({}));
+        let map: DependencyMap = serde_json::from_value(json!({
+            "icons": {"lucide": ["lucide-react"], "hero": ["@heroicons/react"]},
+            "theme": {"dark": ["dark-theme"], "light": ["light-theme"]}
+        }))
+        .unwrap();
+        let given = answers(&[("theme", "dark")]);
+
+        let selected: Vec<_> = Selection::new(&config, &given)
+            .map_dependencies(&map)
+            .collect();
+
+        assert_eq!(selected, ["lucide-react", "@heroicons/react", "dark-theme"]);
+    }
+
+    #[test]
+    fn a_package_without_a_config_schema_uses_no_saved_answers() {
+        let (usable, rejected) =
+            usable_saved_answers(&config(json!({})), &answers(&[("token", "secret")]));
+
+        assert!(usable.is_empty());
+        assert!(rejected.is_empty());
     }
 
     #[test]

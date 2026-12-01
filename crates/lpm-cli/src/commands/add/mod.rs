@@ -932,11 +932,15 @@ async fn run_locked(
         ));
     }
 
+    let (mut added_sources_state, added_sources_state_snapshot) =
+        crate::added_sources_state::load_state_with_snapshot(project_dir)?;
     let saved_answers = match &lpm_config {
         Some(config) => {
             lpm_source_config::check_answers(config, &mut inline_config)?;
-            let saved =
-                crate::added_sources_state::saved_answers(project_dir, &target.json_name())?;
+            let saved = added_sources_state
+                .package(&target.json_name())
+                .map(|record| record.config.clone())
+                .unwrap_or_default();
             let (usable, rejected) = lpm_source_config::usable_saved_answers(config, &saved);
             for key in rejected {
                 let warning = format!(
@@ -981,13 +985,16 @@ async fn run_locked(
                             "",
                         );
                     }
-                    let initial = initial
-                        .as_deref()
-                        .unwrap_or_default()
-                        .split(',')
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string)
-                        .collect();
+                    // With nothing saved and no default, start where `--yes`
+                    // ends: every option.
+                    let initial = match initial.as_deref() {
+                        Some(answer) => answer
+                            .split(',')
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                        None => field.option_values().map(str::to_string).collect(),
+                    };
                     prompt
                         .initial_values(initial)
                         .interact()
@@ -1016,17 +1023,26 @@ async fn run_locked(
                         .interact()
                         .map_err(prompt_err)?
                 }
-                lpm_source_config::FieldKind::String => cliclack::input(label)
-                    .default_input(&crate::prompt::untrusted(
-                        initial.as_deref().unwrap_or_default(),
-                    ))
-                    .required(field.required)
-                    .interact()
-                    .map_err(prompt_err)?,
+                lpm_source_config::FieldKind::String => {
+                    let typed: String = cliclack::input(label)
+                        .default_input(&crate::prompt::untrusted(
+                            initial.as_deref().unwrap_or_default(),
+                        ))
+                        .required(field.required)
+                        .interact()
+                        .map_err(prompt_err)?;
+                    // Left blank with nothing to start from, it stays
+                    // unanswered, as `--yes` leaves it.
+                    if typed.is_empty() && initial.is_none() {
+                        continue;
+                    }
+                    typed
+                }
             };
             inline_config.insert(key.to_string(), answer);
         }
     }
+    let given: BTreeSet<String> = inline_config.keys().cloned().collect();
     if let Some(config) = &lpm_config {
         if prompted_config {
             lpm_source_config::check_answers(config, &mut inline_config)?;
@@ -1036,10 +1052,17 @@ async fn run_locked(
     let selection = lpm_config
         .as_ref()
         .map(|config| lpm_source_config::Selection::new(config, &inline_config));
-    let delivered_answers = if lpm_config.is_some() {
-        inline_config.clone()
-    } else {
-        lpm_source_config::Answers::new()
+    // What the next `lpm add` starts from: answers someone gave, here or
+    // in an earlier add, never package defaults, which a later version may
+    // change. A package without `configSchema` saves none: its keys are
+    // unchecked, and text after `?` can be a credential.
+    let delivered_answers: lpm_source_config::Answers = match &lpm_config {
+        Some(config) if config.fields.is_some() => inline_config
+            .iter()
+            .filter(|(key, _)| given.contains(*key) || saved_answers.contains_key(*key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        _ => lpm_source_config::Answers::new(),
     };
 
     // Detect ecosystem and determine target.
@@ -1257,8 +1280,6 @@ async fn run_locked(
         crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
     let lpm_lock_bin_path = lpm_lock_path.with_extension("lockb");
     let added_sources_state_paths = crate::added_sources_state::state_paths(project_dir);
-    let (mut added_sources_state, added_sources_state_snapshot) =
-        crate::added_sources_state::load_state_with_snapshot(project_dir)?;
     let install_hash_path = project_dir.join(".lpm").join("install-hash");
     let effective_pm = PackageManager::resolve(pm, project_dir);
     let pm_lockfiles = pm_lockfile_paths(effective_pm, project_dir);

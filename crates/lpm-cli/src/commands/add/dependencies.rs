@@ -836,9 +836,6 @@ mod tests {
             .unwrap();
         }
 
-        /// Project name strings out of a `(name, intent)` collection so
-        /// the older "did this package end up in the result" assertions
-        /// stay readable after the Tier-2 refactor.
         fn collect(
             config: serde_json::Value,
             answers: &HashMap<String, String>,
@@ -873,6 +870,9 @@ mod tests {
             )
         }
 
+        /// Project name strings out of a `(name, intent)` collection, so
+        /// the "did this package end up in the result" assertions stay
+        /// readable.
         fn names(deps: &[(String, UserSaveIntent)]) -> Vec<String> {
             deps.iter().map(|(n, _)| n.clone()).collect()
         }

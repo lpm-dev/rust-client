@@ -526,10 +526,94 @@ async fn a_saved_answer_the_new_version_rejects_falls_back_to_the_default_with_a
     assert!(!project.file_exists("vendor/b.txt"));
     let record: serde_json::Value =
         serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
-    assert_eq!(
-        record["packages"][package]["config"],
-        json!({"variant": "a"})
+    assert!(
+        record["packages"][package].get("config").is_none(),
+        "the default that replaced the rejected answer isn't saved: {record:#}"
     );
+}
+
+#[tokio::test]
+async fn a_default_is_never_saved_so_a_later_version_s_default_applies() {
+    let mock = MockRegistry::start().await;
+    let package = "unsaved-default-source";
+    let source = |version: &str, default: &str| {
+        make_source_pkg_tarball(
+            package,
+            version,
+            json!({
+                "configSchema": {"variant": {"type": "select", "options": ["a", "b"], "default": default}},
+                "files": [
+                    {"src": "a.txt", "include": "when", "condition": {"variant": "a"}},
+                    {"src": "b.txt", "include": "when", "condition": {"variant": "b"}}
+                ]
+            }),
+            &[("a.txt", b"a"), ("b.txt", b"b")],
+        )
+    };
+    mock.mount_full_package_metadata_routes(
+        package,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(source("1.0.0", "a"))),
+            ("2.0.0", json!({}), Some(source("2.0.0", "b"))),
+        ],
+    )
+    .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    let add = |version: &str| {
+        lpm_with_registry(&project, &mock.url())
+            .args([
+                "add",
+                &format!("{package}@{version}"),
+                "--path",
+                "vendor",
+                "--yes",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+    };
+
+    add("1.0.0");
+    let record: serde_json::Value =
+        serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
+    assert_eq!(record["schemaVersion"], 1, "{record:#}");
+    assert!(record["packages"][package].get("config").is_none());
+
+    add("2.0.0");
+    assert!(project.file_exists("vendor/b.txt"));
+    assert!(!project.file_exists("vendor/a.txt"));
+}
+
+#[tokio::test]
+async fn a_package_without_a_config_schema_saves_none_of_its_answers() {
+    let mock = MockRegistry::start().await;
+    let package = "unchecked-answers-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": "a.txt", "include": "when", "condition": {"theme": "dark"}}]}),
+        &[("a.txt", b"a")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}?theme=dark&token=ghp_secretValue"),
+            "--path",
+            "vendor",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    assert!(project.file_exists("vendor/a.txt"));
+    let record = project.read_file("lpm-sources.json");
+    assert!(!record.contains("ghp_secretValue"), "{record}");
+    assert!(!record.contains("\"config\""), "{record}");
 }
 
 #[tokio::test]
