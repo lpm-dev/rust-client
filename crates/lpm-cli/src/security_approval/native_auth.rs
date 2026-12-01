@@ -5,10 +5,10 @@ pub(super) fn request_native_approval(prompt: &str) -> Result<bool, LpmError> {
         return match result.as_str() {
             "approve" => Ok(true),
             "deny" => Ok(false),
-            "error" => Err(LpmError::Registry(
+            "error" => Err(LpmError::NativeApproval(
                 "test native security approval backend forced an error".into(),
             )),
-            other => Err(LpmError::Registry(format!(
+            other => Err(LpmError::Internal(format!(
                 "test native security approval override must be one of: approve | deny | error (got `{other}`)"
             ))),
         };
@@ -24,19 +24,23 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
 
 #[cfg(target_os = "linux")]
 fn request_platform_approval(_prompt: &str) -> Result<bool, LpmError> {
-    run_native_auth_command(linux_native_auth_command()?)
+    run_native_auth_command(linux_native_auth_command(PKEXEC_PATHS)?)
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn linux_native_auth_command() -> Result<std::process::Command, LpmError> {
-    const BACKENDS: &[&str] = &[
-        "/usr/bin/pkexec",
-        "/bin/pkexec",
-        "/run/wrappers/bin/pkexec",
-        "/run/current-system/sw/bin/pkexec",
-    ];
-    let program = BACKENDS.iter().find(|path| trusted_native_auth_program(std::path::Path::new(path)))
-        .ok_or_else(|| LpmError::Registry("native security approval requires an administrator-owned polkit pkexec executable in a system directory".into()))?;
+const PKEXEC_PATHS: &[&str] = &[
+    "/usr/bin/pkexec",
+    "/bin/pkexec",
+    "/run/wrappers/bin/pkexec",
+    "/run/current-system/sw/bin/pkexec",
+];
+
+/// polkit's `pkexec` at the first of `candidates` an administrator owns,
+/// set to run `/bin/true` once the person approves.
+#[cfg(any(target_os = "linux", test))]
+fn linux_native_auth_command(candidates: &[&str]) -> Result<std::process::Command, LpmError> {
+    let program = candidates.iter().find(|path| trusted_native_auth_program(std::path::Path::new(path)))
+        .ok_or_else(|| LpmError::NativeApproval("native security approval requires an administrator-owned polkit pkexec executable in a system directory".into()))?;
     let mut command = std::process::Command::new(program);
     command.arg("/bin/true");
     Ok(command)
@@ -88,19 +92,19 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
-    Err(LpmError::Registry(format!(
+    Err(LpmError::NativeApproval(format!(
         "native security approval is not implemented for this platform; prompt was: {prompt}"
     )))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn run_native_auth_command(mut command: std::process::Command) -> Result<bool, LpmError> {
     match command.status() {
         Ok(status) => Ok(status.success()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(LpmError::Registry(
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(LpmError::NativeApproval(
             "native security approval is unavailable on this machine; use managed policy or install a supported desktop auth backend".into(),
         )),
-        Err(err) => Err(LpmError::Registry(format!(
+        Err(err) => Err(LpmError::NativeApproval(format!(
             "native security approval failed to launch: {err}"
         ))),
     }
@@ -121,7 +125,7 @@ fn request_windows_hello_approval(
     let availability = UserConsentVerifier::CheckAvailabilityAsync()
         .and_then(|operation| operation.join())
         .map_err(|err| {
-            LpmError::Registry(format!(
+            LpmError::NativeApproval(format!(
                 "native Windows security approval could not check Windows Hello availability: {err}"
             ))
         })?;
@@ -143,7 +147,7 @@ fn request_windows_hello_approval(
     } else {
         let interop =
             factory::<UserConsentVerifier, IUserConsentVerifierInterop>().map_err(|err| {
-                LpmError::Registry(format!(
+                LpmError::NativeApproval(format!(
                     "native Windows security approval could not load Windows Hello interop: {err}"
                 ))
             })?;
@@ -156,13 +160,13 @@ fn request_windows_hello_approval(
         }
     }
     .map_err(|err| {
-        LpmError::Registry(format!(
+        LpmError::NativeApproval(format!(
             "native Windows security approval could not open Windows Hello: {err}"
         ))
     })?;
 
     let result = operation.join().map_err(|err| {
-        LpmError::Registry(format!(
+        LpmError::NativeApproval(format!(
             "native Windows security approval did not return a result: {err}"
         ))
     })?;
@@ -193,7 +197,7 @@ impl WindowsRuntimeApartment {
             Err(err) if err.code() == changed_mode => Ok(Self {
                 should_uninitialize: false,
             }),
-            Err(err) => Err(LpmError::Registry(format!(
+            Err(err) => Err(LpmError::NativeApproval(format!(
                 "native Windows security approval could not initialize Windows Runtime: {err}"
             ))),
         }
@@ -275,7 +279,7 @@ pub(super) fn windows_hello_verification_action(code: i32) -> WindowsHelloVerifi
 
 #[cfg(target_os = "windows")]
 fn windows_hello_unavailable_error(reason: &str) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::NativeApproval(format!(
         "native Windows security approval is unavailable: {reason}"
     ))
 }
@@ -309,7 +313,7 @@ fn request_macos_local_authentication(prompt: &str) -> Result<bool, LpmError> {
     let policy = macos_local_auth_policy();
     // SAFETY: The context is valid and `policy` is a public LA policy.
     if let Err(error) = unsafe { context.canEvaluatePolicy_error(policy) } {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::NativeApproval(format!(
             "native macOS authentication is unavailable: {}",
             format_macos_auth_error(&error)
         )));
@@ -337,7 +341,7 @@ fn request_macos_local_authentication(prompt: &str) -> Result<bool, LpmError> {
     }
 
     rx.recv().map_err(|err| {
-        LpmError::Registry(format!(
+        LpmError::NativeApproval(format!(
             "native macOS authentication did not return a result: {err}"
         ))
     })
@@ -388,7 +392,7 @@ mod backend_tests {
             "PATH",
             Some(directory.path().as_os_str().to_owned()),
         )]);
-        if let Ok(command) = super::linux_native_auth_command() {
+        if let Ok(command) = super::linux_native_auth_command(super::PKEXEC_PATHS) {
             assert!(
                 std::path::Path::new(command.get_program()).is_absolute(),
                 "native approval must not search the caller's PATH"
@@ -398,6 +402,41 @@ mod backend_tests {
                 Some(directory.path())
             );
         }
+    }
+
+    #[test]
+    fn polkit_approval_without_a_root_owned_pkexec_is_a_native_approval_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let user_owned = directory.path().join("pkexec");
+        std::fs::write(&user_owned, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&user_owned, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let error = super::linux_native_auth_command(&[
+            "/nonexistent/lpm-native-approval-test/pkexec",
+            user_owned.to_str().unwrap(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(error.error_code(), "native_approval");
+        assert!(error.to_string().contains("polkit pkexec"), "{error}");
+    }
+
+    #[test]
+    fn polkit_approval_whose_backend_cannot_start_is_a_native_approval_error() {
+        let error = super::run_native_auth_command(std::process::Command::new(
+            "/nonexistent/lpm-native-approval-test/pkexec",
+        ))
+        .unwrap_err();
+
+        assert_eq!(error.error_code(), "native_approval");
+        assert!(
+            error.to_string().contains("unavailable on this machine"),
+            "{error}"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -513,7 +552,8 @@ mod windows_runtime_apartment_tests {
 
             // With S_OK as the reusable code, the RPC_E_CHANGED_MODE that the
             // single-threaded apartment produces is an unexpected failure.
-            let Err(LpmError::Registry(message)) = WindowsRuntimeApartment::initialize(S_OK) else {
+            let Err(LpmError::NativeApproval(message)) = WindowsRuntimeApartment::initialize(S_OK)
+            else {
                 panic!("an unexpected RoInitialize failure must fail closed");
             };
             assert!(

@@ -1178,11 +1178,27 @@ fn stage_rejects_global_registry_flag() {
         !output.status.success(),
         "stage must reject global --registry"
     );
+    assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("--npm-registry"),
         "error must point users to --npm-registry, got:\n{stderr}"
     );
+
+    let output = lpm(&project)
+        .args([
+            "--json",
+            "--registry",
+            "https://lpm.example.test",
+            "stage",
+            "list",
+        ])
+        .output()
+        .expect("failed to run lpm --json stage list with --registry");
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "argument_conflict", "{envelope}");
 }
 
 #[test]

@@ -76,8 +76,7 @@ pub(crate) fn is_up_to_date(
         super::FrozenLockfileMode::Auto => super::install_running_in_ci(),
     };
     let auto_install_peers = super::setup::resolve_auto_install_peers(&package, &global);
-    let routes = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)
-        .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    let routes = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)?;
     let lock_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
     let parsed_proof = crate::install_state::SyncNoopLockfileProof::parse_from_state(&cached_state);
 
@@ -1141,8 +1140,7 @@ pub(crate) fn try_workspace_up_to_date(
         return Ok(None);
     }
 
-    let routes = lpm_registry::RouteTable::from_env_and_filesystem(workspace_root)
-        .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    let routes = lpm_registry::RouteTable::from_env_and_filesystem(workspace_root)?;
     if routes.routing_fingerprint() != state.routes_fingerprint {
         return Ok(None);
     }

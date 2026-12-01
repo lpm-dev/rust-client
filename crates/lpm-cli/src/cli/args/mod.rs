@@ -10,6 +10,7 @@ pub(in crate::cli) mod registry;
 pub(in crate::cli) mod release;
 pub(in crate::cli) mod security;
 
+pub(crate) use parsers::value_validation_error;
 pub(crate) use registry::{SetupAction, StageCommands};
 pub(crate) use release::{ReleaseCommands, ReleaseSelectionArgs};
 pub(crate) use security::DoctorAction;

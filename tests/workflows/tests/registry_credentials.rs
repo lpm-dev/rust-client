@@ -265,6 +265,49 @@ async fn readable_npmrc_cannot_supply_implicit_url_credentials() {
 }
 
 #[tokio::test]
+async fn a_token_on_a_line_of_its_own_in_npmrc_is_never_repeated() {
+    const STRAY_TOKEN: &str = "npm_StrayLineToken0123456789AbCdEfGhIj";
+    let registry = MockRegistry::start().await;
+    mount_package(&registry).await;
+    let project = project();
+
+    for strict in [false, true] {
+        npmrc(
+            &project,
+            &format!(
+                "registry={}/a/\nstrict-npmrc={strict}\n{STRAY_TOKEN}\n",
+                registry.url()
+            ),
+        );
+        for json in [false, true] {
+            let mut command = read_command(&project, &registry, "info");
+            if json {
+                command.arg("--json");
+            }
+            let output = command.output().unwrap();
+
+            assert_no_secret(&output, STRAY_TOKEN);
+            assert_eq!(
+                output.status.success(),
+                !strict,
+                "strict: {strict}, json: {json}\nstderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if strict && json {
+                let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(envelope["error_code"], "config", "{envelope}");
+                assert!(
+                    envelope["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("may be a credential")),
+                    "{envelope}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn read_errors_redact_reflected_bearer_credentials_in_terminal_and_json() {
     for operation in ["info", "install", "add", "download", "search"] {
         for json in [false, true] {

@@ -765,7 +765,13 @@ pub(in crate::commands::install) async fn run(
     let link_ms = link_start.elapsed().as_millis();
     let total_ms = start.elapsed().as_millis();
 
-    report_pool_install_attribution(client.as_ref(), &install_packages, install_accounting).await?;
+    let pool_warning = report_pool_install_attribution(
+        client.as_ref(),
+        &install_packages,
+        install_accounting,
+        json_output && emit_install_report,
+    )
+    .await?;
 
     if emit_install_report && json_output {
         let package_json: Vec<serde_json::Value> = install_packages
@@ -844,7 +850,7 @@ pub(in crate::commands::install) async fn run(
             "used_lockfile": graph_source.uses_lockfile(),
             "duration_ms": total_ms as u64,
             "timing": timing_json,
-            "warnings": [],
+            "warnings": pool_warning.iter().collect::<Vec<_>>(),
             "errors": [],
         });
         let applied_patches_summary: Vec<&patch_engine::AppliedPatch> = applied_patches

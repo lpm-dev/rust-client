@@ -805,6 +805,12 @@ impl std::fmt::Display for NpmrcLoadErrors {
 
 impl std::error::Error for NpmrcLoadErrors {}
 
+impl From<NpmrcLoadErrors> for lpm_common::LpmError {
+    fn from(errors: NpmrcLoadErrors) -> Self {
+        lpm_common::LpmError::Config(format!("npmrc: {errors}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

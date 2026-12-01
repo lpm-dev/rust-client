@@ -8,7 +8,7 @@ pub(super) struct RequestDestination {
 impl RequestDestination {
     pub(super) fn parse(url: &str) -> Result<Self, LpmError> {
         let parsed = reqwest::Url::parse(url).map_err(|_| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "invalid registry URL '{}'",
                 lpm_common::safe_url_origin(url)
             ))
@@ -18,10 +18,10 @@ impl RequestDestination {
 
     pub(super) fn from_parsed(parsed: reqwest::Url) -> Result<Self, LpmError> {
         if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(LpmError::Registry(lpm_http::URL_CREDENTIALS_REFUSAL.into()));
+            return Err(LpmError::Config(lpm_http::URL_CREDENTIALS_REFUSAL.into()));
         }
         let origin = crate::npmrc::OriginKey::from_parsed_url(&parsed).ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "invalid URL '{}' — must be http(s) with a host",
                 lpm_common::safe_url_origin(parsed.as_str())
             ))
@@ -116,7 +116,7 @@ impl AuthPosture {
 ///
 /// Re-verifies that the auth's origin is compatible with the destination
 /// URL before attaching the `Authorization` header. A mismatch hard-fails
-/// with `LpmError::Registry` rather than silently dropping the auth or
+/// with `LpmError::Internal` rather than silently dropping the auth or
 /// leaking the token cross-origin. Anonymous (`auth = None`) is a no-op.
 ///
 /// Used by both metadata fetches (`get_npm_metadata_from`) and tarball
@@ -166,13 +166,13 @@ fn npmrc_auth_header_value(
         return Ok(None);
     };
     if destination.is_cleartext_non_loopback() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "refusing to send registry credentials over cleartext HTTP to {}",
             lpm_common::safe_url_origin(destination.as_str())
         )));
     }
     if !a.matches_origin_path(destination.origin(), destination.as_url().path()) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Internal(format!(
             "auth/destination scope mismatch: credential scoped to {} but request targets {} (this is an lpm bug — please report)",
             a.scope(),
             lpm_common::safe_url_origin(destination.as_str())
@@ -187,7 +187,7 @@ fn npmrc_auth_header_value(
         }
     };
     let mut value = reqwest::header::HeaderValue::from_str(&formatted).map_err(|_| {
-        LpmError::Registry(
+        LpmError::Config(
             "registry credential contains invalid HTTP Authorization header characters".to_string(),
         )
     })?;

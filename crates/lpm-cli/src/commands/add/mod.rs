@@ -597,8 +597,7 @@ async fn run_locked(
     // - the `strict-ssl=false` security warning escapes `--json` (stderr);
     // - TLS overrides (`cafile=`, `strict-ssl=false`) take effect on the
     //   metadata + tarball fetches via `with_tls_overrides`.
-    let route_table = RouteTable::from_env_and_filesystem(project_dir)
-        .map_err(|e| LpmError::Registry(format!("npmrc: {e}")))?;
+    let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
     if !json_output {
         for w in route_table.npmrc_warnings() {
             output::warn(&lpm_common::sanitize_terminal_inline(w));

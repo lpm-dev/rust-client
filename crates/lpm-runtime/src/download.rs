@@ -893,6 +893,7 @@ fn compare_checksum(expected_hex: &str, actual_bytes: &[u8]) -> Result<(), LpmEr
         Ok(())
     } else {
         Err(LpmError::IntegrityMismatch {
+            subject: None,
             expected: expected_hex,
             actual: actual_hex,
         })
@@ -1891,7 +1892,9 @@ mod tests {
         let result = compare_checksum(wrong, data);
         assert!(result.is_err(), "checksum mismatch must be an error");
         match result.unwrap_err() {
-            LpmError::IntegrityMismatch { expected, actual } => {
+            LpmError::IntegrityMismatch {
+                expected, actual, ..
+            } => {
                 assert_eq!(expected, wrong);
                 assert_eq!(
                     actual,

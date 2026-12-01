@@ -337,7 +337,19 @@ pub(super) async fn read_capped_body(
 ) -> Result<Vec<u8>, LpmError> {
     lpm_http::read_body_capped(response, cap)
         .await
-        .map_err(|error| LpmError::Registry(format!("{context}: {error}")))
+        .map_err(|error| capped_body_error(context, &error))
+}
+
+/// The error a capped read of a registry's answer is: a body over its cap
+/// is the registry's answer LPM can't use, a read that broke off is the
+/// network's.
+pub(super) fn capped_body_error(context: &str, error: &lpm_http::ResponseBodyError) -> LpmError {
+    let message = format!("{context}: {error}");
+    match error {
+        lpm_http::ResponseBodyError::Read(_) => LpmError::Network(message),
+        lpm_http::ResponseBodyError::DeclaredTooLarge { .. }
+        | lpm_http::ResponseBodyError::StreamedTooLarge { .. } => LpmError::Registry(message),
+    }
 }
 
 /// Read a metadata-shaped JSON response with the metadata cap.
@@ -359,7 +371,7 @@ pub(super) async fn parse_capped_metadata<T: serde::de::DeserializeOwned + Send 
         metadata_body_memory_budget(),
     )
     .await;
-    read.map_err(|error| LpmError::Registry(format!("{context}: {error}")))?;
+    read.map_err(|error| capped_body_error(context, &error))?;
     if buf.len() < BLOCKING_METADATA_PARSE_THRESHOLD {
         return parse_metadata_buffer(&buf, context);
     }
@@ -380,7 +392,7 @@ pub(super) async fn parse_capped_metadata<T: serde::de::DeserializeOwned + Send 
         },
     )
     .await
-    .map_err(|e| LpmError::Registry(format!("{context}: JSON parse task failed: {e}")))?
+    .map_err(|e| LpmError::Internal(format!("{context}: JSON parse task failed: {e}")))?
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -488,7 +500,7 @@ where
         ),
         ..MetadataBodyTimings::default()
     };
-    let read = read.map_err(|error| LpmError::Registry(format!("{context}: {error}")));
+    let read = read.map_err(|error| capped_body_error(context, &error));
     if let Err(error) = read {
         drop(buf);
         drop(guard);
@@ -539,7 +551,7 @@ where
             (parsed, timings)
         }
         Err(error) => (
-            Err(LpmError::Registry(format!(
+            Err(LpmError::Internal(format!(
                 "{context}: JSON parse task failed: {error}"
             ))),
             timings,
@@ -618,14 +630,20 @@ pub(super) async fn read_capped_error_text(mut response: reqwest::Response) -> S
 }
 
 /// The firewall or entitlement refusal an lpm.dev Worker's 403 names, with
-/// every field it sends cleaned for one terminal row, as any registry text is.
-pub(super) fn parse_lpm_worker_error_body(body: &str) -> Option<LpmError> {
+/// every field it sends without the request's `secrets` or any URL's
+/// userinfo and query, and cleaned for one terminal row, as any registry
+/// text is.
+pub(super) fn parse_lpm_worker_error_body(body: &str, secrets: &[&str]) -> Option<LpmError> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let error = json_string_field(&value, "error")?;
+    let shown = |text: &str, max_chars: usize| {
+        Some(super::error_body::text_without_secrets(
+            text, secrets, max_chars,
+        ))
+        .filter(|text| !text.is_empty())
+    };
     let text = |key: &str, max_chars: usize| {
-        json_string_field(&value, key)
-            .map(|text| lpm_common::sanitize_server_text(text, max_chars))
-            .filter(|text| !text.is_empty())
+        json_string_field(&value, key).and_then(|text| shown(text, max_chars))
     };
     let message = || {
         text("message", 600)
@@ -638,8 +656,7 @@ pub(super) fn parse_lpm_worker_error_body(body: &str) -> Option<LpmError> {
                 value
                     .get("display")
                     .and_then(|display| json_string_field(display, key))
-                    .map(|text| lpm_common::sanitize_server_text(text, max_chars))
-                    .filter(|text| !text.is_empty())
+                    .and_then(|text| shown(text, max_chars))
             };
             let (name, version) = split_package_coordinate(
                 text("package", 214).unwrap_or_else(|| "requested package".to_owned()),
@@ -657,7 +674,10 @@ pub(super) fn parse_lpm_worker_error_body(body: &str) -> Option<LpmError> {
                         match_source: text("matchSource", 120),
                         policy_group: None,
                         summary: display_text("summary", 600),
-                        report_url: display_text("reportUrl", 600),
+                        report_url: value
+                            .get("display")
+                            .and_then(|display| json_string_field(display, "reportUrl"))
+                            .and_then(|link| shown_report_url(link, secrets)),
                         block_class: None,
                         bypassable: false,
                     },
@@ -676,6 +696,39 @@ pub(super) fn parse_lpm_worker_error_body(body: &str) -> Option<LpmError> {
         }),
         _ => None,
     }
+}
+
+/// A firewall report link fit to show. One to LPM.dev keeps its query and
+/// fragment, which its page reads, and loses only userinfo and the
+/// request's `secrets`; any other is cut as any registry text is.
+fn shown_report_url(link: &str, secrets: &[&str]) -> Option<String> {
+    const MAX_CHARS: usize = 600;
+    let prepared = lpm_common::untrusted_text_for_redaction(link);
+    let prepared = prepared.trim();
+    let shown = if is_lpm_dev_link(prepared) {
+        let cut = lpm_common::cut_secret_spans(
+            prepared,
+            lpm_http::url_userinfo_spans_in_value(prepared),
+            lpm_common::secret_spans(prepared, secrets),
+        );
+        lpm_common::sanitize_server_text(&cut, MAX_CHARS)
+    } else {
+        super::error_body::text_without_secrets(link, secrets, MAX_CHARS)
+    };
+    Some(shown).filter(|shown| !shown.is_empty())
+}
+
+/// Whether `link` is one HTTPS URL to lpm.dev or a subdomain of it on the
+/// default port, with nothing around it.
+fn is_lpm_dev_link(link: &str) -> bool {
+    !link.contains(|ch: char| ch.is_whitespace() || ch.is_control())
+        && reqwest::Url::parse(link).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.port().is_none()
+                && url
+                    .host_str()
+                    .is_some_and(|host| host == "lpm.dev" || host.ends_with(".lpm.dev"))
+        })
 }
 
 /// Splits `name@version`, keeping a scoped name's leading `@`.
@@ -744,7 +797,8 @@ mod tests {
     fn firewall_refusal_keeps_a_scoped_name_and_reads_the_report_link() {
         let body = r#"{"error":"blocked_by_lpm_firewall","package":"@scope/pkg@1.2.3","verdict":"malicious","reason":"r","display":{"summary":"s","reportUrl":"https://firewall.lpm.dev/npm/@scope/pkg/v/1.2.3"}}"#;
 
-        let Some(LpmError::NpmFirewallBlocked(blocked)) = parse_lpm_worker_error_body(body) else {
+        let Some(LpmError::NpmFirewallBlocked(blocked)) = parse_lpm_worker_error_body(body, &[])
+        else {
             panic!("expected a firewall block");
         };
 

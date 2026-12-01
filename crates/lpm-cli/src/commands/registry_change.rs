@@ -74,6 +74,7 @@ pub(crate) async fn send_with_second_factor<T>(
                 if json_output || !interactive {
                     return Err(LpmError::OtpRequired {
                         command: change.command,
+                        help: lpm_common::OTP_REQUIRED_HELP,
                     });
                 }
                 let code = prompt_otp(change.command)?;
@@ -119,7 +120,12 @@ fn prompt_otp(command: &'static str) -> Result<OtpCode, LpmError> {
             }
         })
         .interact()
-        .map_prompt_err(|error| LpmError::Registry(format!("OTP prompt failed: {error}")))?;
+        .map_prompt_err(|error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("OTP prompt failed: {error}"),
+            ))
+        })?;
     OtpCode::parse(value, command)
 }
 

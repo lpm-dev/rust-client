@@ -93,7 +93,7 @@ pub use command_name::{PortableCommandNameError, validate_portable_command_name}
 pub use error::{
     ArtifactUnavailableErrorContext, ArtifactUnavailableKind, EngineMismatchErrorContext, LpmError,
     NpmFirewallBlockSource, NpmFirewallBlockedErrorContext, NpmFirewallBlockedPackage,
-    NpmFirewallBypassedPackage, ResolutionErrorContext, ResolutionFailureKind,
+    NpmFirewallBypassedPackage, OTP_REQUIRED_HELP, ResolutionErrorContext, ResolutionFailureKind,
     SecurityApprovalRequiredErrorContext, TyposquatErrorContext, TyposquatErrorFinding, UsageKind,
 };
 pub use global_fs::{
@@ -147,7 +147,8 @@ pub use project_state::{
 };
 pub use provenance::{ProvenanceSnapshot, ProvenanceStatus, npm_package_purl};
 pub use registry_http::{
-    RegistryBodyKind, RegistryHttpError, RegistryKind, registry_error_body_message,
+    REGISTRY_MESSAGE_MAX_CHARS, RegistryBodyKind, RegistryHttpError, RegistryKind,
+    registry_error_body_message, registry_error_body_text,
 };
 pub use symlink::{
     cap_remove_file_counting_freed_bytes, create_dir_symlink_or_junction, create_symlink,
@@ -155,8 +156,9 @@ pub use symlink::{
     remove_path_entry, remove_path_entry_counting_freed_bytes, remove_symlink_or_junction_entry,
 };
 pub use terminal::{
-    is_terminal_control, sanitize_for_terminal, sanitize_server_text, sanitize_terminal_inline,
-    sanitize_terminal_multiline,
+    TerminalEscapeStripper, is_terminal_control, sanitize_for_terminal, sanitize_server_text,
+    sanitize_terminal_inline, sanitize_terminal_multiline, strip_terminal_escapes,
+    untrusted_text_for_redaction,
 };
 pub use timestamp::Timestamp;
 pub use utf8_bom::{strip_utf8_bom_bytes, strip_utf8_bom_str};
@@ -332,25 +334,140 @@ pub fn lpm_registry_url_is_accepted(url: &str) -> bool {
     is_loopback_host(host)
 }
 
-/// Redacts an exact credential value from untrusted text without allocating
-/// when the value is empty or absent.
+/// Redacts a credential value from untrusted text without allocating when
+/// the value is empty or absent. Only the value's non-whitespace characters
+/// are compared, and the text may put any whitespace between them, as text
+/// a server wrapped, reflowed or padded carries it: the whole span goes,
+/// whitespace inside it included.
 pub fn redact_exact_secret<'a>(text: &'a str, secret: &str) -> std::borrow::Cow<'a, str> {
-    if secret.is_empty() || !text.contains(secret) {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    std::borrow::Cow::Owned(text.replace(secret, "<redacted>"))
+    redact_exact_secrets(text, &[secret])
 }
 
-/// Redacts every non-empty secret in `secrets` from untrusted text without
-/// allocating when none of them appear.
+/// Redacts every secret in `secrets` from untrusted text as
+/// [`redact_exact_secret`] does, without allocating when none of them
+/// appear.
 pub fn redact_exact_secrets<'a>(text: &'a str, secrets: &[&str]) -> std::borrow::Cow<'a, str> {
-    let mut redacted = std::borrow::Cow::Borrowed(text);
-    for &secret in secrets {
-        if !secret.is_empty() && redacted.contains(secret) {
-            redacted = std::borrow::Cow::Owned(redacted.replace(secret, "<redacted>"));
+    cut_secret_spans(text, Vec::new(), secret_spans(text, secrets))
+}
+
+/// The byte ranges of `text` where a secret in `secrets` appears, in no
+/// particular order and possibly overlapping. Only a secret's
+/// non-whitespace characters are compared, and the text may put any
+/// whitespace between them; a secret of whitespace alone appears nowhere.
+/// Linear in `text` for each secret.
+pub fn secret_spans(text: &str, secrets: &[&str]) -> Vec<std::ops::Range<usize>> {
+    let needles: Vec<std::borrow::Cow<'_, str>> = secrets
+        .iter()
+        .map(|secret| without_whitespace(secret))
+        .filter(|needle| !needle.is_empty())
+        .collect();
+    let mut spans = Vec::new();
+    if needles.is_empty() {
+        return spans;
+    }
+    let joined = without_whitespace(text);
+    for needle in &needles {
+        spans.extend(
+            joined
+                .match_indices(needle.as_ref())
+                .map(|(start, found)| start..start + found.len()),
+        );
+    }
+    if spans.is_empty() || matches!(joined, std::borrow::Cow::Borrowed(_)) {
+        return spans;
+    }
+    // Each match's first and last byte in `joined`, mapped to the same
+    // byte of `text` in one pass over it.
+    let mut ends: Vec<usize> = spans
+        .iter()
+        .flat_map(|span| [span.start, span.end - 1])
+        .collect();
+    ends.sort_unstable();
+    ends.dedup();
+    let mut in_text = Vec::with_capacity(ends.len());
+    let mut joined_offset = 0;
+    for (offset, ch) in text.char_indices() {
+        if in_text.len() == ends.len() {
+            break;
+        }
+        if ch.is_whitespace() {
+            continue;
+        }
+        let width = ch.len_utf8();
+        while let Some(&end) = ends.get(in_text.len())
+            && end < joined_offset + width
+        {
+            in_text.push(offset + end - joined_offset);
+        }
+        joined_offset += width;
+    }
+    let to_text = |joined: usize| in_text[ends.partition_point(|&end| end < joined)];
+    for span in &mut spans {
+        *span = to_text(span.start)..to_text(span.end - 1) + 1;
+    }
+    spans
+}
+
+/// `text` without its whitespace, borrowed when it has none.
+fn without_whitespace(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(char::is_whitespace) {
+        std::borrow::Cow::Owned(text.chars().filter(|ch| !ch.is_whitespace()).collect())
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// `text` with the `removed` byte ranges cut out and each `redacted` one
+/// put as `<redacted>`, or borrowed when there are none. Ranges may
+/// overlap, and overlapping ones are cut once: as `<redacted>` when a
+/// redacted range reaches outside the removed ones, and as nothing when the
+/// removed ones hold it whole.
+pub fn cut_secret_spans(
+    text: &str,
+    mut removed: Vec<std::ops::Range<usize>>,
+    redacted: Vec<std::ops::Range<usize>>,
+) -> std::borrow::Cow<'_, str> {
+    removed.retain(|span| span.start < span.end);
+    if removed.is_empty() && redacted.iter().all(|span| span.start >= span.end) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    removed.sort_unstable_by_key(|span| span.start);
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(removed.len());
+    for span in removed {
+        match merged.last_mut() {
+            Some(last) if span.start < last.end => last.end = last.end.max(span.end),
+            _ => merged.push(span),
         }
     }
-    redacted
+    let mut cuts: Vec<(std::ops::Range<usize>, bool)> =
+        merged.iter().map(|span| (span.clone(), false)).collect();
+    for span in redacted {
+        let within = merged
+            .partition_point(|removed| removed.start <= span.start)
+            .checked_sub(1)
+            .is_some_and(|holder| merged[holder].end >= span.end);
+        if span.start < span.end && !within {
+            cuts.push((span, true));
+        }
+    }
+    cuts.sort_unstable_by_key(|(span, _)| span.start);
+    let mut kept = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut cuts = cuts.into_iter().peekable();
+    while let Some((span, mut marked)) = cuts.next() {
+        let mut end = span.end;
+        while let Some((next, next_marked)) = cuts.next_if(|(next, _)| next.start < end) {
+            end = end.max(next.end);
+            marked |= next_marked;
+        }
+        kept.push_str(&text[copied..span.start]);
+        if marked {
+            kept.push_str("<redacted>");
+        }
+        copied = end;
+    }
+    kept.push_str(&text[copied..]);
+    std::borrow::Cow::Owned(kept)
 }
 
 pub fn safe_url_origin(raw: &str) -> String {
@@ -1422,6 +1539,146 @@ mod tests {
         assert_eq!(
             redacted,
             "rejected token=<redacted> otp=<redacted> proof=<redacted>"
+        );
+    }
+
+    #[test]
+    fn redact_exact_secret_removes_a_secret_split_by_line_breaks_or_tabs() {
+        for (input, expected) in [
+            ("token npm_0123\n456789 end", "token <redacted> end"),
+            ("token npm_01\r\n23\t4567\n89!", "token <redacted>!"),
+            (
+                "a npm_0123456789 b npm_012\n3456789",
+                "a <redacted> b <redacted>",
+            ),
+            ("\nnpm_0123456789\n", "\n<redacted>\n"),
+            ("ü npm_01234\n56789 ü", "ü <redacted> ü"),
+        ] {
+            assert_eq!(
+                redact_exact_secret(input, "npm_0123456789"),
+                expected,
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            redact_exact_secrets(
+                "a npm_01\n23456789 b otp\t987\n654",
+                &["npm_0123456789", "otp987654"]
+            ),
+            "a <redacted> b <redacted>"
+        );
+    }
+
+    #[test]
+    fn redact_exact_secret_borrows_text_where_a_split_secret_does_not_complete() {
+        for input in [
+            "token npm_0123\n45678 end",
+            "token npm_0123 45678 end",
+            "no line breaks npm_012345678",
+            "\n\t\r",
+        ] {
+            assert!(
+                matches!(redact_exact_secret(input, "npm_0123456789"), std::borrow::Cow::Borrowed(text) if text == input),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_is_found_across_any_whitespace_the_text_puts_between_its_characters() {
+        for input in [
+            "sent Blue  comet42 back",
+            "sent Blue\tcomet42 back",
+            "sent Blue\ncomet42 back",
+            "sent Blue\r\n comet42 back",
+            "sent Bluecomet42 back",
+            "sent Blue\u{3000}comet42 back",
+            "sent B lue com\u{a0}et42 back",
+        ] {
+            assert_eq!(
+                redact_exact_secret(input, "Blue comet42"),
+                "sent <redacted> back",
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            redact_exact_secret("token npm_0123 456789 end", "npm_0123456789"),
+            "token <redacted> end"
+        );
+        for secret in ["", " ", "\t\n"] {
+            assert!(matches!(
+                redact_exact_secret("a b", secret),
+                std::borrow::Cow::Borrowed("a b")
+            ));
+        }
+    }
+
+    #[test]
+    fn secret_spans_point_at_each_secret_in_the_text_as_written() {
+        let text = "a npm_01\n23 b ü pw-x c npm_0123";
+        let mut spans = secret_spans(text, &["npm_0123", "pw - x"]);
+        spans.sort_unstable_by_key(|span| span.start);
+        let found: Vec<&str> = spans.iter().map(|span| &text[span.clone()]).collect();
+        assert_eq!(found, ["npm_01\n23", "pw-x", "npm_0123"]);
+    }
+
+    #[test]
+    fn cut_secret_spans_cuts_overlapping_spans_once() {
+        let text = "denied https://alice:pw-s3cret@h.test/x?t=tok done";
+        let span = |part: &str| {
+            let start = text.find(part).unwrap();
+            start..start + part.len()
+        };
+        let removed = || vec![span("alice:pw-s3cret@"), span("?t=tok")];
+        for (known, expected) in [
+            (vec![span("pw-s3cret")], "denied https://h.test/x done"),
+            (vec![span("denied")], "<redacted> https://h.test/x done"),
+            (vec![span("https")], "denied <redacted>://h.test/x done"),
+            (
+                vec![span("s3cret@h.")],
+                "denied https://<redacted>test/x done",
+            ),
+            (vec![span("tok done")], "denied https://h.test/x<redacted>"),
+            (
+                vec![span("denied"), span("nied http")],
+                "<redacted>s://h.test/x done",
+            ),
+        ] {
+            assert_eq!(
+                cut_secret_spans(text, removed(), known.clone()),
+                expected,
+                "{known:?}"
+            );
+        }
+        assert!(matches!(
+            cut_secret_spans(text, Vec::new(), Vec::new()),
+            std::borrow::Cow::Borrowed(kept) if kept == text
+        ));
+    }
+
+    #[test]
+    fn secret_spans_stay_linear_on_long_whitespace_broken_text() {
+        let text = "npm_0 12 345678 ".repeat(50_000);
+        let started = std::time::Instant::now();
+        let spans = secret_spans(&text, &["npm_012345678", "npm_0123456789x"]);
+        assert_eq!(spans.len(), 50_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn redact_exact_secret_stays_linear_on_long_line_broken_text() {
+        let text = "npm_012345678\n".repeat(50_000);
+        let started = std::time::Instant::now();
+        let redacted = redact_exact_secret(&text, &format!("{}x", "npm_012345678".repeat(40)));
+        assert!(matches!(redacted, std::borrow::Cow::Borrowed(_)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
         );
     }
 }

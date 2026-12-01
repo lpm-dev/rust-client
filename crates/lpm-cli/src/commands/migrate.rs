@@ -1711,7 +1711,7 @@ fn registry_change_refusal(changes: &[RegistryChange]) -> LpmError {
          scope) and run the migration again, or pass --allow-registry-change to fetch these \
          packages from the registries LPM routes them to. No files were modified.",
     );
-    LpmError::Registry(message)
+    LpmError::Migrate(message)
 }
 
 fn render_registry_changes(changes: &[RegistryChange]) {

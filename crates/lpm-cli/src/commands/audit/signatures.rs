@@ -15,8 +15,7 @@ pub async fn run_signatures(
 ) -> Result<(), LpmError> {
     let discovery = discovery::discover_packages_retaining_lpm_lockfile(project_dir)?;
     let inputs = registry_signature_inputs_from_discovery(discovery);
-    let route_table = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)
-        .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    let route_table = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)?;
     let reads = crate::registry_signatures::registries_read(client, &route_table, &inputs);
     let read_context = crate::commands::registry_reads::configure_registry_read_context(
         client,

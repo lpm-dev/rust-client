@@ -245,7 +245,11 @@ pub(super) async fn run_swift_install_xcode_batch(
             lpm_registry::ManagedInstallRoot::new(request.name.scoped(), request.version)
         })
         .collect::<Vec<_>>();
-    let anonymous = options.client.can_install_anonymously(&coordinates).await?;
+    let anonymous = options
+        .client
+        .can_install_anonymously(&coordinates)
+        .await
+        .map_err(install_check_error)?;
     let xcode_scope_repaired = {
         let base_url = options.client.base_url().to_owned();
         run_cancelable_blocking("Xcode scope setup", move |cancel| {
@@ -465,6 +469,15 @@ async fn invalidate_cached_auth_blocking(registry_url: &str) {
     .await;
 }
 
+/// The error a failed anonymous install check ends the install with, after
+/// warning the note naming the check when the error couldn't carry it.
+fn install_check_error(failure: lpm_registry::InstallCheckError) -> LpmError {
+    if let Some(note) = failure.unreported_note {
+        output::warn(&note);
+    }
+    failure.error
+}
+
 async fn finish_swift_batch(
     resolve_dir: &Path,
     packages: &[PreparedSwiftInstall<'_>],
@@ -484,11 +497,19 @@ async fn finish_swift_batch(
         .collect::<Vec<_>>();
     let anonymous = match &xcode {
         Some(context) => context.anonymous,
-        None => options.client.can_install_anonymously(&coordinates).await?,
+        None => options
+            .client
+            .can_install_anonymously(&coordinates)
+            .await
+            .map_err(install_check_error)?,
     };
-    let warnings = options.client.check_install_access(&coordinates).await?;
-    if !options.json_output {
-        for warning in warnings {
+    // Printed as they come, or listed in the JSON report under `--json`.
+    let mut report_warnings = Vec::new();
+    let access_warnings = options.client.check_install_access(&coordinates).await?;
+    if options.json_output {
+        report_warnings.extend(access_warnings);
+    } else {
+        for warning in access_warnings {
             output::warn(&warning);
         }
     }
@@ -581,17 +602,24 @@ async fn finish_swift_batch(
         .map(|node| lpm_registry::ManagedInstallRoot::new(&node.name, &node.version))
         .collect::<Vec<_>>();
     let resolved_warnings = options.client.check_install_access(&coordinates).await?;
-    if !options.json_output {
+    if options.json_output {
+        report_warnings.extend(resolved_warnings);
+    } else {
         for warning in resolved_warnings {
             output::warn(&warning);
         }
     }
 
     if !coordinates.is_empty() {
-        options
+        let report = options
             .client
             .report_managed_pool_install(&resolved, lpm_registry::ManagedInstallAccounting)
-            .await?;
+            .await
+            .map_err(super::accounting::pool_attribution_unconfirmed)?;
+        report_warnings.extend(super::accounting::pool_limit_warning(
+            report,
+            options.json_output,
+        ));
     }
 
     let package_reports = packages
@@ -673,6 +701,7 @@ async fn finish_swift_batch(
     };
     report["packages"] = serde_json::Value::Array(package_reports);
     report["registry_setup"] = registry_setup.to_json();
+    report["warnings"] = serde_json::json!(report_warnings);
     if let Some(link) = xcode_link {
         report["project_type"] = serde_json::json!("xcode");
         report["wrapper_package"] = serde_json::json!("Packages/LPMDependencies");

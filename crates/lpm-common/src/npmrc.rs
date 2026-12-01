@@ -187,6 +187,10 @@ fn find_node_on_path() -> Option<PathBuf> {
 pub struct NpmrcIniValue<'a> {
     pub value: Cow<'a, str>,
     pub line: usize,
+    /// Whether the line had an `=`. A line without one is read as its key
+    /// set to `true`, so its "key" may be anything pasted on a line of its
+    /// own, such as a token.
+    pub assigned: bool,
 }
 
 #[derive(Debug)]
@@ -222,15 +226,15 @@ pub fn parse_npmrc_ini_settings<'a>(
             return;
         }
 
-        let (raw_key, raw_value) = if let Some(eq_index) = raw_line.find('=') {
-            (&raw_line[..eq_index], &raw_line[eq_index + 1..])
+        let (raw_key, raw_value, assigned) = if let Some(eq_index) = raw_line.find('=') {
+            (&raw_line[..eq_index], &raw_line[eq_index + 1..], true)
         } else {
             push_npmrc_diagnostic(warnings, source_label, || {
                 format!(
                     "{source_label}:{line_number}: line has no '=' separator; interpreted as true"
                 )
             });
-            (raw_line, "true")
+            (raw_line, "true", false)
         };
         let decoded_key = decode_npmrc_ini_fragment(raw_key);
         let decoded_key = decoded_key.as_ref();
@@ -246,6 +250,7 @@ pub fn parse_npmrc_ini_settings<'a>(
         let value = NpmrcIniValue {
             value: decode_npmrc_ini_fragment(raw_value),
             line: line_number,
+            assigned,
         };
 
         if let Some(index) = indices.get(key).copied() {

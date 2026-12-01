@@ -2260,13 +2260,13 @@ async fn batch_metadata_deep_fails_under_old_wallclock_timeout() {
                  re-check the timings.",
             map.len(),
         ),
-        Err(LpmError::Registry(msg)) => {
+        Err(LpmError::Network(msg)) => {
             assert!(
                 msg.contains("timed out") || msg.contains("timeout"),
                 "error should mention the timeout, but was: {msg}"
             );
         }
-        Err(other) => panic!("expected Registry timeout error, got {other:?}"),
+        Err(other) => panic!("expected Network timeout error, got {other:?}"),
     }
 }
 
@@ -3741,13 +3741,13 @@ async fn get_npm_metadata_from_origin_mismatch_returns_error() {
         .await;
 
     match result {
-        Err(LpmError::Registry(msg)) => {
+        Err(LpmError::Internal(msg)) => {
             assert!(
                 msg.contains("scope mismatch"),
                 "error must mention scope mismatch: {msg}"
             );
         }
-        other => panic!("expected origin-mismatch Registry error, got {other:?}"),
+        other => panic!("expected origin-mismatch Internal error, got {other:?}"),
     }
     // Bonus: the mock server received NO request, since we hard-
     // failed before the network. wiremock's default is "no

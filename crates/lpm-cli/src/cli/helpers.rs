@@ -336,21 +336,33 @@ pub(super) fn argv_requests_json(args: &[std::ffi::OsString]) -> bool {
         .any(|arg| arg.as_os_str() == std::ffi::OsStr::new("--json"))
 }
 
+/// The `--help` an argument error points to: the subcommand's, when the
+/// arguments name one of LPM's own.
 pub(super) fn clap_help_hint_from_argv(args: &[std::ffi::OsString]) -> Option<String> {
-    subcommand_from_argv(args)
+    use clap::CommandFactory as _;
+    let cli = super::args::Cli::command();
+    subcommand_from_argv(args, |name| cli.find_subcommand(name).is_some())
         .map(|command| format!("Run `lpm {command} --help` for command usage."))
 }
 
 /// The subcommand an argument list names: its first argument that isn't a
-/// global option or an option's value.
-pub(super) fn subcommand_from_argv(args: &[std::ffi::OsString]) -> Option<&str> {
+/// global option or an option's value, when `is_subcommand` accepts it. An
+/// argument after an option LPM doesn't know may be that option's value,
+/// which can be a credential, so it's passed over unless it is a subcommand;
+/// no other argument is returned.
+pub(super) fn subcommand_from_argv(
+    args: &[std::ffi::OsString],
+    is_subcommand: impl Fn(&str) -> bool,
+) -> Option<&str> {
     let mut skip_next = false;
+    let mut may_be_a_value = false;
     for arg in args
         .iter()
         .skip(1)
         .take_while(|arg| arg.as_os_str() != std::ffi::OsStr::new("--"))
     {
         let Some(value) = arg.to_str() else {
+            may_be_a_value = false;
             continue;
         };
 
@@ -361,20 +373,16 @@ pub(super) fn subcommand_from_argv(args: &[std::ffi::OsString]) -> Option<&str> 
 
         match value {
             "--json" | "--recursive" | "-r" | "--verbose" | "--insecure" | "-V" | "-v" => {
-                continue;
+                may_be_a_value = false;
             }
             "--registry" | "--token" | "--color" => {
                 skip_next = true;
-                continue;
+                may_be_a_value = false;
             }
-            _ if value.starts_with("--registry=")
-                || value.starts_with("--token=")
-                || value.starts_with("--color=") =>
-            {
-                continue;
-            }
-            _ if value.starts_with('-') => continue,
-            command => return Some(command),
+            _ if value.starts_with('-') => may_be_a_value = !value.contains('='),
+            command if is_subcommand(command) => return Some(command),
+            _ if std::mem::take(&mut may_be_a_value) => {}
+            _ => return None,
         }
     }
     None
@@ -383,7 +391,8 @@ pub(super) fn subcommand_from_argv(args: &[std::ffi::OsString]) -> Option<&str> 
 /// Whether an argument list runs a helper whose only output is JSON, so a
 /// usage error is reported as the JSON usage envelope without `--json`.
 pub(super) fn argv_runs_json_only_helper(args: &[std::ffi::OsString]) -> bool {
-    subcommand_from_argv(args) == Some("internal-package-signals")
+    const HELPER: &str = "internal-package-signals";
+    subcommand_from_argv(args, |name| name == HELPER) == Some(HELPER)
 }
 
 /// Whether `cmd` only takes login state or certificate trust away from the
@@ -887,6 +896,36 @@ mod tests {
             &["lpm", "audit", "--", "internal-package-signals"],
         ] {
             assert!(!argv_runs_json_only_helper(&argv(args)), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_help_hint_names_only_a_real_subcommand_and_never_an_options_value() {
+        for (args, hint) in [
+            (
+                &["lpm", "--otp", "123456", "publish"][..],
+                Some("Run `lpm publish --help` for command usage."),
+            ),
+            (
+                &[
+                    "lpm",
+                    "--login-registry",
+                    "deploy:s3cret@registry.example.test/npm",
+                ],
+                None,
+            ),
+            (&["lpm", "--otp=123456", "654321"], None),
+            (&["lpm", "my-script", "install"], None),
+            (
+                &["lpm", "--color", "never", "install", "--linker", "symlink"],
+                Some("Run `lpm install --help` for command usage."),
+            ),
+        ] {
+            assert_eq!(
+                clap_help_hint_from_argv(&argv(args)).as_deref(),
+                hint,
+                "{args:?}"
+            );
         }
     }
 

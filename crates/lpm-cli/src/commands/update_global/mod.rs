@@ -128,8 +128,7 @@ pub async fn run(
         return Ok(());
     }
 
-    let route_table = lpm_registry::RouteTable::from_env_and_filesystem(&root.global_root())
-        .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    let route_table = lpm_registry::RouteTable::from_env_and_filesystem(&root.global_root())?;
     let routes_of_targets: Vec<_> = targets
         .iter()
         .map(|target| super::global_util::metadata_route(&route_table, &target.name))
@@ -1574,6 +1573,7 @@ mod tests {
             retry_after_secs: None,
             notice: None,
             subject: None,
+            note: None,
         };
         assert_eq!(
             update_failure_reason(&LpmError::RegistryHttp(Box::new(answer))),

@@ -118,22 +118,55 @@ impl InstallRequestClient for RegistryClient {
     }
 }
 
+/// Reports a finished install's Pool use, so the packages it reused or
+/// downloaded are credited to their authors. A graph over the Pool
+/// accounting limit can never be reported, so it doesn't fail the install:
+/// it comes back as a warning for a JSON report to list when `listed`, and
+/// is printed otherwise, as [`pool_limit_warning`] does. Any other failure
+/// leaves the attribution unconfirmed.
 pub(super) async fn report_pool_install_attribution(
     client: &(dyn InstallRequestClient + Sync),
     packages: &[InstallPackage],
     accounting: ManagedInstallAccounting,
-) -> Result<(), LpmError> {
+    listed: bool,
+) -> Result<Option<String>, LpmError> {
     let graph = build_managed_install_graph(packages);
     if graph.nodes.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    client
+    let report = client
         .request_client()?
         .report_managed_pool_install(&graph, accounting)
         .await
-        .map_err(|error| LpmError::PoolAttributionUnconfirmed {
-            reason: error.to_string(),
-        })
+        .map_err(pool_attribution_unconfirmed)?;
+    Ok(pool_limit_warning(report, listed))
+}
+
+/// `error`, a failed Pool attribution report of a finished install, as the
+/// attribution it leaves unconfirmed.
+pub(super) fn pool_attribution_unconfirmed(error: LpmError) -> LpmError {
+    LpmError::PoolAttributionUnconfirmed {
+        reason: error.to_string(),
+    }
+}
+
+/// The warning for a Pool report the accounting limit kept from being
+/// sent. It's printed, to stderr, unless `listed` says a JSON report lists
+/// it, so `--json` without a report of the install's own still shows it.
+pub(super) fn pool_limit_warning(
+    report: lpm_registry::PoolInstallReport,
+    listed: bool,
+) -> Option<String> {
+    let lpm_registry::PoolInstallReport::OverLimit { reason } = report else {
+        return None;
+    };
+    let warning = format!(
+        "Pool use of this install can't be reported to LPM.dev: {reason}. The packages are installed; their authors aren't credited for this install."
+    );
+    if !listed {
+        output::warn(&warning);
+    }
+    Some(warning)
 }
 
 pub(super) async fn verify_lpm_install_access(

@@ -236,8 +236,7 @@ async fn run_list_outdated(
         return Ok(());
     }
 
-    let route_table = lpm_registry::RouteTable::from_env_and_filesystem(&root.global_root())
-        .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    let route_table = lpm_registry::RouteTable::from_env_and_filesystem(&root.global_root())?;
     let reads = crate::commands::registry_reads::RegistryReads {
         lpm: !lpm_names.is_empty(),
         npm: npm_names.iter().any(|name| {

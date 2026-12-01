@@ -1183,31 +1183,293 @@ async fn setup_local_rejection_preserves_an_existing_empty_npmrc() {
 }
 
 #[tokio::test]
-async fn setup_local_redacts_a_generated_token_echoed_by_a_registry_error() {
+async fn setup_local_redacts_the_generated_token_and_its_own_bearer_echoed_by_a_registry_error() {
     let project = TempProject::empty(r#"{"name":"setup","version":"1.0.0"}"#);
     let mock = MockRegistry::start().await;
-    mock.with_npmrc_token_replace_echoed_token_error().await;
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: Some("session-bearer-6b0e2f9d4c1a"),
+            refresh_token: Some("refresh-token"),
+            session_access_expires_at: Some("2030-01-01T00:00:00Z"),
+        }],
+    );
+    mock.with_npmrc_token_replace_echoed_token_error(2).await;
 
-    let output = lpm_with_registry(&project, &mock.url())
+    for json in [false, true] {
+        let mut command = lpm_with_registry(&project, &mock.url());
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args(["setup", "local"])
+            .output()
+            .expect("run setup local with a Registry error that echoes the token");
+
+        assert!(!output.status.success());
+        let requests = mock.server().received_requests().await.unwrap();
+        let request = requests.last().expect("setup local sends the replacement");
+        let body: serde_json::Value =
+            serde_json::from_slice(&request.body).expect("replacement body must be JSON");
+        let generated_token = body["token"].as_str().expect("request must contain token");
+        let bearer = request
+            .headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .expect("the replacement is sent with a bearer");
+        let rendered = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !rendered.contains(generated_token),
+            "Registry-controlled errors must not disclose the generated token (json: {json}):\n{rendered}"
+        );
+        assert!(
+            !rendered.contains(bearer),
+            "Registry-controlled errors must not disclose the request's bearer (json: {json}):\n{rendered}"
+        );
+        assert!(rendered.contains("<redacted>"), "json: {json}:\n{rendered}");
+    }
+}
+
+/// The generated token and bearer of the replacement `lpm setup local` sent,
+/// and what it printed, after it failed.
+async fn failed_setup_output(
+    project: &TempProject,
+    mock: &MockRegistry,
+    json: bool,
+) -> (String, String, String) {
+    let mut command = lpm_with_registry(project, &mock.url());
+    if json {
+        command.arg("--json");
+    }
+    let output = command
         .args(["setup", "local"])
         .output()
-        .expect("run setup local with a Registry error that echoes the token");
-
+        .expect("run setup local with a Registry error that echoes its credentials");
     assert!(!output.status.success());
     let requests = mock.server().received_requests().await.unwrap();
+    let request = requests
+        .iter()
+        .rev()
+        .find(|request| request.url.path() == "/api/registry/-/token/replace-project")
+        .expect("setup local sends the replacement");
     let body: serde_json::Value =
-        serde_json::from_slice(&requests[0].body).expect("replacement body must be JSON");
-    let generated_token = body["token"].as_str().expect("request must contain token");
+        serde_json::from_slice(&request.body).expect("replacement body must be JSON");
+    let token = body["token"].as_str().expect("request must contain token");
+    let bearer = request
+        .headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .expect("the replacement is sent with a bearer");
     let rendered = format!(
-        "{}{}",
+        "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        !rendered.contains(generated_token),
-        "Registry-controlled errors must not disclose the generated bearer"
+    (token.to_owned(), bearer.to_owned(), rendered)
+}
+
+fn seeded_setup_project(mock: &MockRegistry) -> TempProject {
+    let project = TempProject::empty(r#"{"name":"setup","version":"1.0.0"}"#);
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: Some("session-bearer-6b0e2f9d4c1a"),
+            refresh_token: Some("refresh-token"),
+            session_access_expires_at: Some("2030-01-01T00:00:00Z"),
+        }],
     );
-    assert!(rendered.contains("<redacted>"));
+    project
+}
+
+#[tokio::test]
+async fn setup_local_redacts_the_generated_token_and_bearer_echoed_by_a_structured_401() {
+    for json in [false, true] {
+        let mock = MockRegistry::start().await;
+        let project = seeded_setup_project(&mock);
+        mock.with_npmrc_token_replace_echoing_error(1, 401, |token, bearer| {
+            serde_json::json!({
+                "error": format!("token {token} sent with {bearer} may not replace project tokens"),
+                "code": "TOKEN_SCOPE_RESTRICTED",
+            })
+        })
+        .await;
+
+        let (token, bearer, rendered) = failed_setup_output(&project, &mock, json).await;
+
+        assert!(!rendered.contains(&token), "json: {json}:\n{rendered}");
+        assert!(!rendered.contains(&bearer), "json: {json}:\n{rendered}");
+        assert!(
+            rendered.contains("may not replace project tokens"),
+            "json: {json}:\n{rendered}"
+        );
+        assert!(
+            !project.file_exists(".npmrc") || !project.read_file(".npmrc").contains(&token),
+            "a refused replacement leaves no pending token in .npmrc (json: {json})"
+        );
+    }
+}
+
+/// A refusal's words that echo a proxy URL with a password and a signed
+/// query, and the request's token and bearer, each cut in two by a terminal
+/// escape.
+fn refusal_text_echoing_urls_and_split_credentials(token: &str, bearer: &str) -> String {
+    let (token_head, token_tail) = token.split_at(token.len() / 2);
+    let (bearer_head, bearer_tail) = bearer.split_at(bearer.len() / 2);
+    format!(
+        "upstream https://proxy-user:proxy-s3cret@proxy.example.test/npm/?X-Amz-Signature=sig-s3cret refused {token_head}\u{1b}[0m{token_tail} for {bearer_head}\u{1b}[1m{bearer_tail}"
+    )
+}
+
+/// npm's refusal shape: the words in `error`.
+fn refusal_echoing_urls_and_split_credentials(token: &str, bearer: &str) -> serde_json::Value {
+    serde_json::json!({
+        "error": refusal_text_echoing_urls_and_split_credentials(token, bearer),
+    })
+}
+
+/// An RFC 7807 problem: the words in `detail` alone.
+fn problem_echoing_urls_and_split_credentials(token: &str, bearer: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "about:blank",
+        "title": "Bad Request",
+        "detail": refusal_text_echoing_urls_and_split_credentials(token, bearer),
+    })
+}
+
+#[tokio::test]
+async fn setup_local_refusal_text_leaves_out_url_credentials_and_escape_split_secrets() {
+    for status in [400, 503] {
+        for render in [
+            refusal_echoing_urls_and_split_credentials as fn(&str, &str) -> serde_json::Value,
+            problem_echoing_urls_and_split_credentials,
+        ] {
+            for json in [false, true] {
+                let mock = MockRegistry::start().await;
+                let project = seeded_setup_project(&mock);
+                mock.with_npmrc_token_replace_echoing_error(1, status, render)
+                    .await;
+
+                let (token, bearer, rendered) = failed_setup_output(&project, &mock, json).await;
+
+                for secret in [
+                    token.as_str(),
+                    bearer.as_str(),
+                    "proxy-s3cret",
+                    "sig-s3cret",
+                    "proxy-user",
+                ] {
+                    assert!(
+                        !rendered.contains(secret),
+                        "{secret} (status {status}, json: {json}):\n{rendered}"
+                    );
+                }
+                assert!(
+                    rendered.contains("upstream https://proxy.example.test/npm/ refused"),
+                    "status {status}, json: {json}:\n{rendered}"
+                );
+            }
+        }
+    }
+}
+
+/// A restricted-token 401 whose words echo the pending token cut by an
+/// escape sequence, by BEL and by a zero-width space, and a proxy URL with
+/// a password and a signed query.
+fn restricted_refusal_echoing_a_split_token_and_url(
+    token: &str,
+    _bearer: &str,
+) -> serde_json::Value {
+    let (head, tail) = token.split_at(token.len() / 2);
+    serde_json::json!({
+        "error": format!(
+            "token {head}\u{1b}[0m{tail}, {head}\u{7}{tail} and {head}\u{200b}{tail} may not replace project tokens; ask https://proxy-user:proxy-s3cret@proxy.example.test/npm/?sig=sig-s3cret"
+        ),
+        "code": "TOKEN_SCOPE_RESTRICTED",
+    })
+}
+
+#[tokio::test]
+async fn setup_local_restricted_401_leaves_out_a_split_pending_token_and_url_credentials() {
+    for json in [false, true] {
+        let mock = MockRegistry::start().await;
+        let project = seeded_setup_project(&mock);
+        mock.with_npmrc_token_replace_echoing_error(
+            1,
+            401,
+            restricted_refusal_echoing_a_split_token_and_url,
+        )
+        .await;
+
+        let (token, bearer, rendered) = failed_setup_output(&project, &mock, json).await;
+
+        let (head, tail) = token.split_at(token.len() / 2);
+        for secret in [
+            token.as_str(),
+            head,
+            tail,
+            bearer.as_str(),
+            "proxy-user",
+            "proxy-s3cret",
+            "sig-s3cret",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "{secret} (json: {json}):\n{rendered}"
+            );
+        }
+        assert!(
+            rendered
+                .contains("may not replace project tokens; ask https://proxy.example.test/npm/"),
+            "json: {json}:\n{rendered}"
+        );
+        assert!(
+            !project.file_exists(".npmrc") || !project.read_file(".npmrc").contains(&token),
+            "a refused replacement leaves no pending token in .npmrc (json: {json})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn setup_local_json_keeps_how_to_finish_in_the_error_when_the_replacement_fails_on_the_server()
+ {
+    let project = TempProject::empty(r#"{"name":"setup","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    mock.with_npmrc_token_replace_error(503).await;
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "setup", "local"])
+        .output()
+        .expect("run setup local --json with a Registry that answers 503");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "setup local --json must print one JSON error: {error}\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+    assert_eq!(envelope["error_code"], "http", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("rerun `lpm setup local`")),
+        "{envelope}"
+    );
+    assert!(
+        project
+            .read_file(".npmrc")
+            .contains("# LPM pending project token id: "),
+        "the pending token stays for the rerun"
+    );
 }
 
 #[tokio::test]

@@ -529,7 +529,7 @@ impl RegistryClient {
                     })
                     .await
                     .map_err(|error| {
-                        LpmError::Registry(format!("latest revalidation task failed: {error}"))
+                        LpmError::Internal(format!("latest revalidation task failed: {error}"))
                     })?;
                     if let Some(body) = body {
                         self.history_cache.insert(

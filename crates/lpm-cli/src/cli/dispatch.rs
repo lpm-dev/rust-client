@@ -1705,9 +1705,10 @@ async fn async_main(cli: Cli) -> Result<()> {
         Commands::Stage(args) => {
             let registry_args::StageArgs { command } = args;
             if argv_has_global_registry_flag(std::env::args_os()) {
-                return Err(lpm_common::LpmError::Registry(
-                    "`lpm stage` uses npm registries; use --npm-registry instead of global --registry.".into(),
-                ));
+                return Err(lpm_common::LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message: "`lpm stage` uses npm registries; use --npm-registry instead of global --registry.".into(),
+                });
             }
             if !cli.json {
                 for warning in auth::check_token_expiry_warnings() {
@@ -1850,7 +1851,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 commands::third_party_login::run_github(token, save_env_token, cli.json)
             } else if gitlab {
                 commands::third_party_login::run_gitlab(token, save_env_token, cli.json)
-            } else if let Some(url) = login_registry.as_deref() {
+            } else if let Some(url) = &login_registry {
                 commands::third_party_login::run_custom(url, token, cli.json)
             } else {
                 // Standard LPM login (browser flow)

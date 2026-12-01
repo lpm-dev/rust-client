@@ -685,6 +685,15 @@ pub fn load_project_https_material(
     })
 }
 
+/// The error a failed trust-store install ends HTTPS setup with. A declined
+/// elevation prompt stays the person's "no".
+fn trust_install_error(error: LpmError) -> LpmError {
+    match error {
+        declined @ LpmError::ConfirmationDeclined(_) => declined,
+        other => LpmError::Cert(format!("failed to install CA: {other}")),
+    }
+}
+
 fn ensure_https_locked(
     operation: &paths::CertificateOperation,
     project_dir: &Path,
@@ -746,7 +755,7 @@ fn ensure_https_locked(
                         status: audit::AuditStatus::Error,
                         error: Some(e.to_string()),
                     });
-                    return Err(LpmError::Cert(format!("failed to install CA: {e}")));
+                    return Err(trust_install_error(e));
                 }
             }
         } else {
@@ -792,7 +801,7 @@ fn ensure_https_locked(
                             status: audit::AuditStatus::Error,
                             error: Some(e.to_string()),
                         });
-                        return Err(LpmError::Cert(format!("failed to install CA: {e}")));
+                        return Err(trust_install_error(e));
                     }
                 }
             } else {
@@ -1020,6 +1029,67 @@ pub fn status(project_dir: &Path) -> Result<CertStatus, LpmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe { std::env::set_var(key, value) };
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.previous.take() {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    /// An isolated LPM home and test trust store, for as long as the
+    /// guards live.
+    fn isolated_cert_home() -> (tempfile::TempDir, std::path::PathBuf, [EnvGuard; 3]) {
+        let home = tempfile::tempdir().unwrap();
+        let guards = [
+            EnvGuard::set("LPM_HOME", home.path().join(".lpm")),
+            EnvGuard::set("LPM_CERT_AUDIT_DIR", home.path().join("audit")),
+            EnvGuard::set("LPM_CERT_TEST_TRUST_STORE_DIR", home.path().join("trust")),
+        ];
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        (home, project, guards)
+    }
+
+    #[test]
+    fn a_declined_trust_prompt_for_a_new_ca_is_a_declined_confirmation() {
+        let _serial = test_env_lock();
+        let (_home, project, _guards) = isolated_cert_home();
+        trust::decline_next_install();
+
+        let error = ensure_https(&project, &[]).unwrap_err();
+
+        assert_eq!(error.error_code(), "confirmation_declined", "{error}");
+    }
+
+    #[test]
+    fn a_declined_trust_prompt_for_an_existing_ca_is_a_declined_confirmation() {
+        let _serial = test_env_lock();
+        let (_home, project, _guards) = isolated_cert_home();
+        ensure_https_with_consent(&project, &[], TrustStoreConsent::Decline).unwrap();
+        trust::decline_next_install();
+
+        let error = ensure_https(&project, &[]).unwrap_err();
+
+        assert_eq!(error.error_code(), "confirmation_declined", "{error}");
+    }
 
     #[test]
     fn https_setup_debug_output_redacts_private_key_material() {

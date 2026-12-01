@@ -272,7 +272,7 @@ impl RegistryClient {
             .send_with_retry_with_npmrc_auth(req, auth)
             .await
             .map_err(|error| match error {
-                LpmError::AuthRequired => LpmError::Registry(
+                LpmError::AuthRequired => LpmError::CredentialRequired(
                     "search authentication failed. Configure credentials in .npmrc for the selected npm-compatible registry.".into(),
                 ),
                 error => error,
@@ -497,6 +497,7 @@ impl RegistryClient {
                 status,
                 body,
                 facts,
+                credentials,
                 ..
             }) => {
                 let json = serde_json::from_str::<serde_json::Value>(&body).ok();
@@ -504,22 +505,29 @@ impl RegistryClient {
                     json.as_ref()
                         .and_then(|json| json.get(field))
                         .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
                 };
-                let error = text("error").unwrap_or_else(|| {
-                    let status = reqwest::StatusCode::from_u16(status)
-                        .map_or_else(|_| status.to_string(), |status| status.to_string());
-                    format!("HTTP {status}")
-                });
+                let secrets = credentials.secrets();
+                let error = text("error")
+                    .map(|error| super::error_body::registry_text_without_secrets(error, &secrets))
+                    .filter(|error| !error.is_empty())
+                    .unwrap_or_else(|| {
+                        let status = reqwest::StatusCode::from_u16(status)
+                            .map_or_else(|_| status.to_string(), |status| status.to_string());
+                        format!("HTTP {status}")
+                    });
+                let code =
+                    text("code").and_then(|code| super::error_body::shown_code(code, &secrets));
+                let shown_body = credentials.body_without_secrets(&body);
                 return Ok(PublishPreflightVerdict::Refused {
                     status,
-                    code: text("code"),
+                    code,
                     error,
-                    body,
+                    body: shown_body,
                     retry_after_secs: facts.retry_after_secs,
                     request_id: facts.request_id,
                     notice: facts.notice,
                     registry: self.base_url.clone(),
+                    answer: super::RefusedAnswer { body, credentials },
                 });
             }
         };
@@ -609,7 +617,9 @@ impl RegistryClient {
         let url = reqwest::Url::parse(&upload.upload_url).map_err(|_| {
             LpmError::Registry("the Registry gave a tarball upload URL that isn't valid".into())
         })?;
-        self.validate_request_url(&url)?;
+        if let Some(refusal) = self.request_url_refusal(&url) {
+            return Err(LpmError::Registry(refusal));
+        }
         let mut headers = reqwest::header::HeaderMap::new();
         for (name, value) in &upload.upload_headers {
             let header = reqwest::header::HeaderName::from_bytes(name.as_bytes())
@@ -1171,7 +1181,7 @@ impl RegistryClient {
 fn validate_search_registry_base(base_url: &str) -> Result<(), LpmError> {
     let base = RequestDestination::parse(base_url)?;
     if base.as_url().query().is_some() || base.as_url().fragment().is_some() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "search registry URL must not contain a query or fragment".into(),
         ));
     }
@@ -1180,28 +1190,31 @@ fn validate_search_registry_base(base_url: &str) -> Result<(), LpmError> {
 
 impl PublishPreflightVerdict {
     /// The accepted answer, or the refusal as the error any other request's
-    /// failure is (see [`super::transport::lpm_refusal`]), with the
-    /// Registry's message where its body gives one, and the body otherwise.
+    /// failure is (see [`super::transport::lpm_refusal`]), read from the
+    /// body as it came, with the Registry's message where its body gives
+    /// one, and the body otherwise, without the credentials the request
+    /// carried.
     pub fn into_result(self) -> Result<PublishPreflightResponse, LpmError> {
         match self {
             Self::Accepted(response) => Ok(response),
             Self::Refused {
                 status,
-                body,
                 retry_after_secs,
                 request_id,
                 notice,
                 registry,
+                answer,
                 ..
             } => Err(super::transport::lpm_refusal(
                 status,
-                &body,
+                &answer.body,
                 super::transport::LpmRefusalHeaders {
                     retry_after_secs,
                     request_id: request_id.as_deref(),
                     notice: notice.as_deref(),
                 },
                 &registry,
+                &answer.credentials,
             )),
         }
     }

@@ -120,7 +120,7 @@ pub(in crate::commands::config) async fn run_triage_wizard(
                 }
             }
             Err(lpm_triage_advisor::AdvisorFailure::IntegrationFailure(msg)) => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Config(format!(
                     "advisor integration failure (no save): {msg}"
                 )));
             }

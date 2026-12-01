@@ -54,33 +54,30 @@ pub struct ManagedInstallNode {
     pub dependencies: Vec<usize>,
 }
 
+/// What became of a Pool install report.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub enum PoolInstallReport {
+    /// The Registry recorded it, or the install had nothing to report.
+    Recorded,
+    /// The graph is over a Pool accounting limit the Registry enforces too,
+    /// so no report of it can be recorded; `reason` names the limit. The
+    /// install itself stands.
+    OverLimit { reason: String },
+}
+
 impl RegistryClient {
     /// Report a complete successful install atomically, without caller-supplied depths.
     pub async fn report_managed_pool_install(
         &self,
         graph: &ManagedInstallGraph,
         _accounting: ManagedInstallAccounting,
-    ) -> Result<(), LpmError> {
+    ) -> Result<PoolInstallReport, LpmError> {
         if graph.nodes.is_empty() {
-            return Ok(());
+            return Ok(PoolInstallReport::Recorded);
         }
-        if graph.nodes.len() > MAX_MANAGED_POOL_INSTALL_NODES
-            || graph
-                .nodes
-                .iter()
-                .map(|node| node.dependencies.len())
-                .sum::<usize>()
-                > MAX_MANAGED_POOL_INSTALL_EDGES
-            || graph
-                .nodes
-                .iter()
-                .filter(|node| lpm_common::package_name::is_lpm_package(&node.name))
-                .count()
-                > MAX_MANAGED_POOL_INSTALL_LPM_NODES
-        {
-            return Err(LpmError::Registry(
-                "The installed dependency graph exceeds the Pool accounting limit".into(),
-            ));
+        if let Some(reason) = pool_accounting_limit_exceeded(graph) {
+            return Ok(PoolInstallReport::OverLimit { reason });
         }
         let url = format!("{}/api/registry/pool/install-report", self.base_url);
         let body = serde_json::json!({ "graph": graph });
@@ -88,7 +85,7 @@ impl RegistryClient {
             .execute_with_recovery(AuthPosture::PackageRead, || self.post_json_raw(&url, &body))
             .await;
         match result {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(PoolInstallReport::Recorded),
             Err(LpmError::RegistryHttp(ref answer))
                 if answer.status == 400
                     && answer.message == "Request body must contain only a roots array" => {}
@@ -103,8 +100,51 @@ impl RegistryClient {
             .await?;
         }
         tracing::warn!("Registry uses legacy Pool accounting; dependency credit may be incomplete");
-        Ok(())
+        Ok(PoolInstallReport::Recorded)
     }
+}
+
+/// Which Pool accounting limit `graph` is over, said as the reason its
+/// attribution can't be reported, or `None` when it fits them all.
+fn pool_accounting_limit_exceeded(graph: &ManagedInstallGraph) -> Option<String> {
+    let edges = || {
+        graph
+            .nodes
+            .iter()
+            .map(|node| node.dependencies.len())
+            .sum::<usize>()
+    };
+    let lpm_nodes = || {
+        graph
+            .nodes
+            .iter()
+            .filter(|node| lpm_common::package_name::is_lpm_package(&node.name))
+            .count()
+    };
+    let (count, limit, counted) = if graph.nodes.len() > MAX_MANAGED_POOL_INSTALL_NODES {
+        (
+            graph.nodes.len(),
+            MAX_MANAGED_POOL_INSTALL_NODES,
+            "packages",
+        )
+    } else if let edges = edges()
+        && edges > MAX_MANAGED_POOL_INSTALL_EDGES
+    {
+        (edges, MAX_MANAGED_POOL_INSTALL_EDGES, "dependency links")
+    } else if let lpm_nodes = lpm_nodes()
+        && lpm_nodes > MAX_MANAGED_POOL_INSTALL_LPM_NODES
+    {
+        (
+            lpm_nodes,
+            MAX_MANAGED_POOL_INSTALL_LPM_NODES,
+            "LPM packages",
+        )
+    } else {
+        return None;
+    };
+    Some(format!(
+        "the installed dependency graph has {count} {counted}, over the Pool accounting limit of {limit}"
+    ))
 }
 
 fn legacy_pool_roots(graph: &ManagedInstallGraph) -> Result<Vec<ManagedInstallRoot>, LpmError> {
@@ -113,7 +153,7 @@ fn legacy_pool_roots(graph: &ManagedInstallGraph) -> Result<Vec<ManagedInstallRo
     let mut roots = std::collections::BTreeSet::new();
     while let Some(index) = pending.pop() {
         let node = graph.nodes.get(index).ok_or_else(|| {
-            LpmError::Registry(
+            LpmError::Internal(
                 "Installed dependency graph contains an invalid node reference".into(),
             )
         })?;
@@ -143,13 +183,31 @@ struct InstallAccessDecision {
     deprecated: Option<String>,
 }
 
+/// Why [`RegistryClient::can_install_anonymously`] couldn't tell: the
+/// error, and the note naming the check when the error's message can't
+/// carry it, as a bare rate limit's can't, for the caller to report.
+#[derive(Debug)]
+pub struct InstallCheckError {
+    pub error: LpmError,
+    pub unreported_note: Option<String>,
+}
+
+impl From<LpmError> for InstallCheckError {
+    fn from(error: LpmError) -> Self {
+        Self {
+            error,
+            unreported_note: None,
+        }
+    }
+}
+
 impl RegistryClient {
     /// Check whether exact releases can be installed without a credential.
     /// A protected or older registry response keeps authenticated Swift setup enabled.
     pub async fn can_install_anonymously(
         &self,
         packages: &[ManagedInstallRoot],
-    ) -> Result<bool, LpmError> {
+    ) -> Result<bool, InstallCheckError> {
         if packages.is_empty() {
             return Ok(true);
         }
@@ -169,9 +227,19 @@ impl RegistryClient {
                 return Ok(false);
             }
             if !response.status().is_success() {
-                return Err(LpmError::Registry(
-                    "Anonymous install access could not be verified".into(),
-                ));
+                let origin = self.registry_origin(response.url());
+                let refusal = super::transport::answer_refusal(
+                    &origin,
+                    response,
+                    &reqwest::header::HeaderMap::new(),
+                )
+                .await;
+                let (error, unreported_note) =
+                    refusal.with_note("anonymous install access could not be verified");
+                return Err(InstallCheckError {
+                    error,
+                    unreported_note,
+                });
             }
             let response: InstallAccessResponse =
                 parse_capped_api_json(response, "anonymous install access check").await?;
@@ -186,14 +254,16 @@ impl RegistryClient {
                 if !expected.contains(&identity) || !received.insert(identity) {
                     return Err(LpmError::Registry(
                         "Invalid anonymous install access decision".into(),
-                    ));
+                    )
+                    .into());
                 }
                 allowed &= decision.allowed;
             }
             if received.len() != expected.len() {
                 return Err(LpmError::Registry(
                     "Incomplete anonymous install access response".into(),
-                ));
+                )
+                .into());
             }
             if !allowed {
                 return Ok(false);
@@ -220,10 +290,11 @@ impl RegistryClient {
             let body = serde_json::json!({ "packages": chunk });
             let chunk_warnings = self
                 .execute_with_package_access_recovery(|| async {
-                    let response = self.post_json_raw(&url, &body).await?;
+                    let (response, credentials) =
+                        self.post_json_raw_with_credentials(&url, &body).await?;
                     let response: InstallAccessResponse =
                         parse_capped_api_json(response, "registry install access check").await?;
-                    validate_install_access(chunk, response)
+                    validate_install_access(chunk, response, &credentials.secrets())
                 })
                 .await?;
             warnings.extend(chunk_warnings);
@@ -232,9 +303,13 @@ impl RegistryClient {
     }
 }
 
+/// The warnings an install access answer gives for `chunk`, or the denial it
+/// is. What the Registry says loses the request's `secrets` and any URL's
+/// userinfo and query, and is cut to one bounded line.
 fn validate_install_access(
     chunk: &[ManagedInstallRoot],
     response: InstallAccessResponse,
+    secrets: &[&str],
 ) -> Result<Vec<String>, LpmError> {
     let mut warnings = Vec::new();
     let mut decisions = std::collections::BTreeMap::new();
@@ -262,19 +337,19 @@ fn validate_install_access(
                     package.name, package.version
                 ))
             })?;
+        let shown = |text: Option<String>| {
+            text.map(|text| super::error_body::registry_text_without_secrets(&text, secrets))
+                .filter(|text| !text.is_empty())
+        };
         if !decision.allowed {
             return Err(LpmError::PackageInstallDenied {
                 package: package.name.clone(),
                 version: package.version.clone(),
-                reason: decision
-                    .reason
+                reason: shown(decision.reason)
                     .unwrap_or_else(|| "Package access denied or version unavailable".into()),
             });
         }
-        if let Some(message) = decision
-            .deprecated
-            .filter(|message| !message.trim().is_empty())
-        {
+        if let Some(message) = shown(decision.deprecated) {
             warnings.push(format!(
                 "{}@{} is deprecated: {}",
                 package.name, package.version, message

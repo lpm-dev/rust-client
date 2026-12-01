@@ -502,9 +502,7 @@ fn run_certutil(args: &[&std::ffi::OsStr]) -> Result<(), LpmError> {
 #[cfg(target_os = "windows")]
 fn run_certutil_elevated(args: &[String]) -> Result<(), LpmError> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_CANCELLED, HANDLE, WAIT_FAILED, WAIT_OBJECT_0,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, INFINITE, WaitForSingleObject,
     };
@@ -550,15 +548,9 @@ fn run_certutil_elevated(args: &[String]) -> Result<(), LpmError> {
         ShellExecuteExW(&mut info)
     };
     if launched == 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
-            return Err(LpmError::Cert(
-                "Windows elevation was cancelled for certificate trust-store access".into(),
-            ));
-        }
-        return Err(LpmError::Cert(format!(
-            "failed to start elevated certutil: {error}"
-        )));
+        return Err(elevated_certutil_launch_error(
+            std::io::Error::last_os_error(),
+        ));
     }
     if info.hProcess.is_null() {
         return Err(LpmError::Cert(
@@ -603,6 +595,22 @@ fn run_certutil_elevated(args: &[String]) -> Result<(), LpmError> {
             "elevated certutil exited with code {exit_code}"
         )))
     }
+}
+
+/// `ShellExecuteExW`'s error when the UAC prompt is dismissed.
+#[cfg(any(test, target_os = "windows"))]
+const WINDOWS_ERROR_CANCELLED: i32 = 1223;
+
+/// Why elevated certutil didn't start. A dismissed UAC prompt is the
+/// person's "no", as when LPM elevates its own helper.
+#[cfg(any(test, target_os = "windows"))]
+fn elevated_certutil_launch_error(error: std::io::Error) -> LpmError {
+    if error.raw_os_error() == Some(WINDOWS_ERROR_CANCELLED) {
+        return LpmError::ConfirmationDeclined(
+            "Windows elevation was cancelled for certificate trust-store access".into(),
+        );
+    }
+    LpmError::Cert(format!("failed to start elevated certutil: {error}"))
 }
 
 #[cfg(target_os = "windows")]
@@ -654,6 +662,12 @@ fn quote_windows_arg(arg: &str) -> String {
 }
 
 fn install_ca_test(ca_cert_path: &Path, trust_store_path: &Path) -> Result<(), LpmError> {
+    #[cfg(test)]
+    if DECLINE_NEXT_INSTALL.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(elevated_certutil_launch_error(
+            std::io::Error::from_raw_os_error(WINDOWS_ERROR_CANCELLED),
+        ));
+    }
     if let Some(parent) = trust_store_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| LpmError::Cert(format!("failed to create test trust store: {e}")))?;
@@ -747,6 +761,17 @@ static FAIL_INSTALL_AFTER_MUTATION: std::sync::atomic::AtomicBool =
 #[cfg(test)]
 static FAIL_UNINSTALL_AFTER_MUTATION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+static DECLINE_NEXT_INSTALL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Has the next test trust-store install refused as a dismissed Windows UAC
+/// prompt does, before anything is installed.
+#[cfg(test)]
+pub(crate) fn decline_next_install() {
+    DECLINE_NEXT_INSTALL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
 
 #[cfg(test)]
 pub(crate) fn fail_next_install_after_mutation() {
@@ -1993,6 +2018,36 @@ fn insert_colons_uppercase(hex: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_dismissed_uac_prompt_for_certutil_is_a_declined_confirmation() {
+        let declined = super::elevated_certutil_launch_error(std::io::Error::from_raw_os_error(
+            super::WINDOWS_ERROR_CANCELLED,
+        ));
+        assert_eq!(declined.error_code(), "confirmation_declined");
+        assert_eq!(
+            declined.to_string(),
+            "Windows elevation was cancelled for certificate trust-store access"
+        );
+
+        let failed = super::elevated_certutil_launch_error(std::io::Error::from_raw_os_error(2));
+        assert_eq!(failed.error_code(), "cert");
+        assert!(
+            failed
+                .to_string()
+                .contains("failed to start elevated certutil"),
+            "{failed}"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_dismissed_prompt_code_is_windows_error_cancelled() {
+        assert_eq!(
+            super::WINDOWS_ERROR_CANCELLED,
+            windows_sys::Win32::Foundation::ERROR_CANCELLED as i32
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn interactive_trust_progress_uses_stderr() {

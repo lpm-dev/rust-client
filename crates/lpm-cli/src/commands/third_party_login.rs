@@ -17,6 +17,7 @@ pub async fn run_socket(token: Option<String>, json_output: bool) -> Result<(), 
         Some(token) => token,
         None if !json_output && std::io::stdin().is_terminal() => {
             cliclack::password("Socket API token (an organization token with packages:list)")
+                .validate(|value: &String| reject_blank_token(value))
                 .interact()
                 .map_prompt_err(|e| {
                     LpmError::Io(std::io::Error::new(
@@ -26,21 +27,24 @@ pub async fn run_socket(token: Option<String>, json_output: bool) -> Result<(), 
                 })?
         }
         None => {
-            return Err(LpmError::Registry(format!(
-                "pass the Socket API token with `--token`; or set SOCKET_CLI_API_TOKEN instead of storing one, and turn the check on with `lpm config set {} socket`",
-                crate::lpm_skills_config::SECURITY_PROVIDER_SETTING
-            )));
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::MissingRequiredArgument,
+                message: format!(
+                    "pass the Socket API token with `--token`; or set SOCKET_CLI_API_TOKEN instead of storing one, and turn the check on with `lpm config set {} socket`",
+                    crate::lpm_skills_config::SECURITY_PROVIDER_SETTING
+                ),
+            });
         }
     };
     let token = token.trim();
     if token.is_empty() {
-        return Err(LpmError::Registry("token cannot be empty".into()));
+        return Err(empty_token_error());
     }
     let organization = crate::dependency_skills::socket_organization(token)
         .await
-        .map_err(|reason| LpmError::Registry(format!("Socket refused the token: {reason}")))?;
+        .map_err(|reason| LpmError::Skills(format!("Socket refused the token: {reason}")))?;
     let backend = auth::set_socket_token_with_backend(token)
-        .map_err(|e| LpmError::Registry(format!("failed to store token: {e}")))?;
+        .map_err(|e| LpmError::CredentialStorage(format!("failed to store token: {e}")))?;
     crate::dependency_skills::socket_credentials_changed();
     crate::commands::config::set_skill_security_provider(
         crate::lpm_skills_config::SecurityProvider::Socket,
@@ -57,7 +61,7 @@ pub async fn run_socket(token: Option<String>, json_output: bool) -> Result<(), 
                 "storage_backend": storage.backend_json_value(),
                 "storage_degraded": storage.degraded,
             }))
-            .map_err(|e| LpmError::Registry(format!("failed to serialize login result: {e}")))?
+            .map_err(LpmError::Json)?
         );
     } else {
         install_ui::done_untrusted(&format!(
@@ -97,9 +101,10 @@ pub async fn run_npm(
     }
 
     if json_output || !web_auth::terminal_is_interactive() {
-        return Err(LpmError::Registry(
-            "npm web login requires an interactive terminal. Run `lpm login --npm` in a TTY, pass `--token <token>`, or set NPM_TOKEN.".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::MissingRequiredArgument,
+            message: "npm web login requires an interactive terminal. Run `lpm login --npm` in a TTY, pass `--token <token>`, or set NPM_TOKEN.".into(),
+        });
     }
 
     let current_dir = std::env::current_dir().map_err(LpmError::Io)?;
@@ -123,7 +128,7 @@ pub async fn run_npm(
     .await?;
 
     let storage_backend = auth::set_npm_token_with_backend(&token)
-        .map_err(|e| LpmError::Registry(format!("failed to store npm token: {e}")))?;
+        .map_err(|e| LpmError::CredentialStorage(format!("failed to store npm token: {e}")))?;
     auth::clear_token_expiry(NPM_DISPLAY);
 
     if json_output {
@@ -181,7 +186,7 @@ pub fn run_github(
     }
 
     let credential = auth::resolve_github_credential().ok_or_else(|| {
-        LpmError::Registry(
+        LpmError::CredentialRequired(
             "GitHub Packages auth is not available. Set GITHUB_TOKEN, run `gh auth login --hostname github.com`, or pass `--token <token>`.".into(),
         )
     })?;
@@ -234,7 +239,7 @@ pub fn run_gitlab(
 
     let credential = auth::resolve_gitlab_credential_for_host("https://gitlab.com").ok_or_else(
         || {
-            LpmError::Registry(
+            LpmError::CredentialRequired(
                 "GitLab Packages auth is not available. Set GITLAB_TOKEN or CI_JOB_TOKEN, run `glab auth login`, or pass `--token <token>`.".into(),
             )
         },
@@ -245,22 +250,28 @@ pub fn run_gitlab(
 }
 
 pub fn run_custom(
-    registry_url: &str,
+    registry_url: &LoginRegistryUrl,
     token: Option<String>,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    lpm_auth::validate_custom_registry_url_for_storage(registry_url).map_err(LpmError::Registry)?;
+    let registry_url = registry_url.as_str();
     let token = match token {
         Some(token) => token,
         None if json_output => {
-            return Err(LpmError::Registry(format!(
-                "--token <token> required in JSON mode for custom registry {registry_url}"
-            )));
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::MissingRequiredArgument,
+                message: format!(
+                    "--token <token> required in JSON mode for custom registry {registry_url}"
+                ),
+            });
         }
         None if !std::io::stdin().is_terminal() => {
-            return Err(LpmError::Registry(format!(
-                "--token <token> required in non-interactive mode for custom registry {registry_url}"
-            )));
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::MissingRequiredArgument,
+                message: format!(
+                    "--token <token> required in non-interactive mode for custom registry {registry_url}"
+                ),
+            });
         }
         None => {
             install_ui::phase("Provide the registry auth token");
@@ -268,8 +279,9 @@ pub fn run_custom(
                 "Paste {registry_url} token"
             )))
             .mask('*')
+            .validate(|value: &String| reject_blank_token(value))
             .interact()
-            .map_prompt_err(|e| LpmError::Registry(e.to_string()))?
+            .map_prompt_err(LpmError::Io)?
         }
     };
 
@@ -292,13 +304,13 @@ fn store_builtin_token(
     store: impl FnOnce(&str) -> Result<auth::AuthStorageBackend, String>,
 ) -> Result<(), LpmError> {
     if token.is_empty() {
-        return Err(LpmError::Registry("token cannot be empty".into()));
+        return Err(empty_token_error());
     }
 
     let metadata = token_metadata(registry_display, json_output, supports_otp_metadata);
     auth::clear_token_expiry(registry_display);
-    let storage_backend =
-        store(token).map_err(|e| LpmError::Registry(format!("failed to store token: {e}")))?;
+    let storage_backend = store(token)
+        .map_err(|e| LpmError::CredentialStorage(format!("failed to store token: {e}")))?;
     let storage_status = auth::AuthStorageStatus::from_backend(storage_backend);
 
     if metadata.otp_required {
@@ -476,7 +488,61 @@ fn npm_web_auth_client(builder: reqwest::ClientBuilder) -> Result<reqwest::Clien
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("lpm-rs/{}", crate::build_version::version()))
         .build()
-        .map_err(|e| LpmError::Registry(format!("failed to create HTTP client: {e}")))
+        .map_err(|e| LpmError::Network(format!("failed to create HTTP client: {e}")))
+}
+
+/// A token prompt's check: a blank answer is asked again rather than stored.
+fn reject_blank_token(value: &str) -> Result<(), &'static str> {
+    if value.trim().is_empty() {
+        Err("Enter a token")
+    } else {
+        Ok(())
+    }
+}
+
+/// `--token ""`: a token given on the command line can't be empty. The
+/// environment and the prompts never hand one over.
+fn empty_token_error() -> LpmError {
+    LpmError::Usage {
+        kind: lpm_common::UsageKind::InvalidValue,
+        message: "token cannot be empty".into(),
+    }
+}
+
+/// A registry URL a token can be stored for: http or https, without a user,
+/// password, query or fragment. Only [`LoginRegistryArg`] makes one.
+#[derive(Clone, Debug)]
+pub(crate) struct LoginRegistryUrl(String);
+
+impl LoginRegistryUrl {
+    fn parse(raw: &str) -> Result<Self, String> {
+        lpm_auth::validate_custom_registry_url_for_storage(raw)?;
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The `lpm login --login-registry` parser. Its rejection never repeats the
+/// value, which may hold a password or token.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LoginRegistryArg;
+
+impl clap::builder::TypedValueParser for LoginRegistryArg {
+    type Value = LoginRegistryUrl;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<LoginRegistryUrl, clap::Error> {
+        let raw = clap::builder::StringValueParser::new().parse_ref(cmd, arg, value)?;
+        LoginRegistryUrl::parse(&raw)
+            .map_err(|reason| crate::cli::value_validation_error(cmd, arg, &reason, None))
+    }
 }
 
 #[cfg(test)]

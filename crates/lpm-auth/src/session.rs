@@ -236,7 +236,7 @@ async fn parse_capped_refresh_response(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| LpmError::Registry(format!("refresh response read: {error}")))?
+        .map_err(|error| LpmError::Network(format!("refresh response read: {error}")))?
     {
         if body.len().saturating_add(chunk.len()) > MAX_REFRESH_RESPONSE_BYTES {
             return Err(LpmError::Registry(

@@ -2,7 +2,9 @@ mod support;
 
 use lpm_common::LpmRoot;
 use std::time::{Duration, SystemTime};
-use support::mock_registry::{MockRegistry, compute_integrity, make_tarball_from_pkg_json};
+use support::mock_registry::{
+    MockRegistry, compute_integrity, make_tarball, make_tarball_from_pkg_json,
+};
 use support::{TempProject, lpm, lpm_with_registry, write_npm_firewall_global_config};
 
 fn seed_lockfile_identity(
@@ -820,6 +822,61 @@ async fn dlx_json_reserves_stdout_for_the_child() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
         "version:1.0.0"
+    );
+}
+
+#[tokio::test]
+async fn dlx_json_prints_the_pool_limit_warning_its_install_cannot_list() {
+    const TOOL: &str = "@lpm.dev/alice.limit-tool";
+    let project = TempProject::empty(r#"{"name":"dlx-pool-limit","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    let names: Vec<String> = (0..1000)
+        .map(|index| format!("@lpm.dev/alice.limit-{index:04}"))
+        .collect();
+    for name in &names {
+        mock.with_package(name, "1.0.0", &make_tarball(name, "1.0.0"))
+            .await;
+    }
+    let dependencies: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|name| (name.clone(), serde_json::json!("1.0.0")))
+        .collect();
+    let tarball = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": TOOL,
+            "version": "1.0.0",
+            "bin": {"limit-tool": "tool.js"},
+            "dependencies": dependencies,
+        }),
+        &[(
+            "tool.js",
+            b"#!/usr/bin/env node\nconsole.log('LIMIT_TOOL_RAN');",
+        )],
+    );
+    mock.with_package_and_deps(
+        TOOL,
+        "1.0.0",
+        &tarball,
+        serde_json::Value::Object(dependencies),
+    )
+    .await;
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TOKEN", "pool-limit-fixture")
+        .args(["--json", "dlx", TOOL])
+        .output()
+        .unwrap();
+
+    assert_dlx_success(&output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "LIMIT_TOOL_RAN"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Pool use of this install can't be reported")
+            && stderr.contains("1001 LPM packages"),
+        "{stderr}"
     );
 }
 

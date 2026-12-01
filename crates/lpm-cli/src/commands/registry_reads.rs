@@ -75,8 +75,7 @@ pub fn prepare_routed_read_context(
     top_level_specs: &[String],
     json_output: bool,
 ) -> Result<RoutedReadContext, LpmError> {
-    let route_table = RouteTable::from_env_and_filesystem(project_dir)
-        .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
 
     configure_read_context(client, route_table, top_level_specs, json_output)
 }
@@ -90,8 +89,7 @@ pub fn prepare_direct_read_context(
     let route_table = RouteTable::new(
         lpm_registry::RouteMode::Direct,
         lpm_registry::NpmrcConfig::load_from_filesystem(project_dir),
-    )
-    .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    )?;
     configure_read_context(client, route_table, &[query.to_string()], json_output)
 }
 
@@ -114,8 +112,7 @@ pub fn prepare_locked_read_context(
     project_dir: &Path,
     origins: &[lpm_registry::npmrc::OriginKey],
 ) -> Result<RoutedReadContext, LpmError> {
-    let route_table = RouteTable::from_env_and_filesystem(project_dir)
-        .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
     configure_read_context_for_origins(client, route_table, origins, false)
 }
 
@@ -155,8 +152,7 @@ pub fn prepare_registry_read_context(
     config_dir: &Path,
     reads: RegistryReads,
 ) -> Result<RoutedReadContext, LpmError> {
-    let route_table = RouteTable::from_env_and_filesystem(config_dir)
-        .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    let route_table = RouteTable::from_env_and_filesystem(config_dir)?;
     configure_registry_read_context(client, route_table, reads)
 }
 
@@ -346,7 +342,7 @@ pub async fn revalidate_routed_package_metadata(
     // LPM session, so even when that registry is the LPM host a missing
     // credential is .npmrc's to supply.
     let metadata = result.map_err(|error| match error {
-        LpmError::AuthRequired => LpmError::Registry(
+        LpmError::AuthRequired => LpmError::CredentialRequired(
             "info authentication failed. Configure credentials in .npmrc for the selected npm-compatible registry.".into(),
         ),
         error => error,
@@ -356,9 +352,9 @@ pub async fn revalidate_routed_package_metadata(
 
 fn validate_metadata_registry_base(base_url: &str) -> Result<(), LpmError> {
     let parsed = reqwest::Url::parse(base_url)
-        .map_err(|_| LpmError::Registry("invalid metadata registry URL".into()))?;
+        .map_err(|_| LpmError::Config("invalid metadata registry URL".into()))?;
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "metadata registry URL must not contain a query or fragment".into(),
         ));
     }

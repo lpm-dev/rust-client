@@ -1226,6 +1226,42 @@ fn bypass_add_json_shortens_a_saved_rule_without_approval() {
 }
 
 #[test]
+fn bypass_add_with_a_ttl_it_cannot_read_is_a_usage_error_that_changes_nothing() {
+    let project = enforcing_project();
+
+    for ttl in ["soon", "0", "100000000000d"] {
+        let output = lpm(&project)
+            .args([
+                "--json",
+                "firewall",
+                "bypass",
+                "add",
+                "agent-tool",
+                "--ttl",
+                ttl,
+            ])
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(2), "{ttl}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], "usage", "{ttl}: {envelope}");
+        assert!(
+            envelope["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("use a positive duration")),
+            "{ttl}: {envelope}"
+        );
+    }
+    assert!(
+        !project
+            .home()
+            .join(".lpm/security/firewall-bypass.json")
+            .exists()
+    );
+}
+
+#[test]
 fn bypass_add_json_that_needs_approval_changes_nothing() {
     let project = enforcing_project();
     write_signed_firewall_bypass(

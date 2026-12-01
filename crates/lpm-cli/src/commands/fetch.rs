@@ -171,8 +171,7 @@ pub async fn run(
         }
     }
 
-    let route_table = RouteTable::from_env_and_filesystem(project_dir)
-        .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
     emit_route_warnings(&route_table, json_output);
 
     let lpm_root = LpmRoot::from_env()?;

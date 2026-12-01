@@ -178,7 +178,7 @@ fn revoke_unlocks(
 ) -> Result<Vec<UnlockRevocation>, LpmError> {
     let requested_scopes = normalized_scopes(scopes);
     if requested_scopes.is_empty() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Internal(
             "at least one unlock scope is required".into(),
         ));
     }
@@ -708,21 +708,17 @@ pub fn unlock_scopes_command(
     selector: &str,
     scopes: &[ApprovalScope],
     project_dir: &Path,
-    ttl_secs: u64,
+    ttl: UnlockTtl,
     json_output: bool,
     min_release_age_secs: Option<u64>,
     packages: &[String],
 ) -> Result<UnlockGrant, LpmError> {
+    let ttl_secs = ttl.as_secs();
     let requested_scopes = normalized_scopes(scopes);
     if requested_scopes.is_empty() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Internal(
             "at least one unlock scope is required".into(),
         ));
-    }
-    if !(1..=MAX_UNLOCK_TTL_SECS).contains(&ttl_secs) {
-        return Err(LpmError::Registry(format!(
-            "unlock ttl must be between 1 and {MAX_UNLOCK_TTL_SECS} seconds"
-        )));
     }
     let effective = load_effective_authorized_posture()?;
     for scope in &requested_scopes {
@@ -789,20 +785,16 @@ pub fn unlock_scopes_command(
 pub fn unlock_global_scopes_command(
     selector: &str,
     scopes: &[ApprovalScope],
-    ttl_secs: u64,
+    ttl: UnlockTtl,
     json_output: bool,
     packages: &[String],
 ) -> Result<UnlockGrant, LpmError> {
+    let ttl_secs = ttl.as_secs();
     let requested_scopes = normalized_scopes(scopes);
     if requested_scopes.is_empty() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Internal(
             "at least one unlock scope is required".into(),
         ));
-    }
-    if !(1..=MAX_UNLOCK_TTL_SECS).contains(&ttl_secs) {
-        return Err(LpmError::Registry(format!(
-            "unlock ttl must be between 1 and {MAX_UNLOCK_TTL_SECS} seconds"
-        )));
     }
     let effective = load_effective_authorized_posture()?;
     for scope in &requested_scopes {

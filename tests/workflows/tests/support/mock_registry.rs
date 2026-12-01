@@ -444,7 +444,13 @@ struct DelayedProjectTokenReplacementResponse {
     delay: std::time::Duration,
 }
 
-struct ProjectTokenReplacementEchoError;
+/// Answers a setup-token replacement with `status` and the body `render`
+/// builds from the token the request carried and its bearer, as a registry
+/// that echoes them in its refusal does.
+struct ProjectTokenReplacementEchoError {
+    status: u16,
+    render: fn(token: &str, bearer: &str) -> serde_json::Value,
+}
 
 struct ProjectTokenReplacementSequence {
     failures_remaining: AtomicUsize,
@@ -627,9 +633,18 @@ impl Respond for ProjectTokenReplacementEchoError {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body: serde_json::Value =
             serde_json::from_slice(&request.body).expect("replacement request body must be JSON");
-        ResponseTemplate::new(400).set_body_json(serde_json::json!({
-            "error": format!("replacement rejected for {}", body["token"].as_str().unwrap()),
-        }))
+        let bearer = request
+            .headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .expect("replacement request must carry a bearer");
+        ResponseTemplate::new(self.status).set_body_json((self.render)(
+            body["token"]
+                .as_str()
+                .expect("replacement request must carry a token"),
+            bearer,
+        ))
     }
 }
 
@@ -1162,11 +1177,27 @@ impl MockRegistry {
         self
     }
 
-    pub async fn with_npmrc_token_replace_echoed_token_error(&self) -> &Self {
+    pub async fn with_npmrc_token_replace_echoed_token_error(&self, expected_calls: u64) -> &Self {
+        self.with_npmrc_token_replace_echoing_error(expected_calls, 400, |token, bearer| {
+            serde_json::json!({
+                "error": format!("replacement rejected for {token} sent with {bearer}"),
+            })
+        })
+        .await
+    }
+
+    /// Answer every setup-token replacement with `status` and the body
+    /// `render` builds from the request's token and bearer.
+    pub async fn with_npmrc_token_replace_echoing_error(
+        &self,
+        expected_calls: u64,
+        status: u16,
+        render: fn(token: &str, bearer: &str) -> serde_json::Value,
+    ) -> &Self {
         Mock::given(method("POST"))
             .and(path("/api/registry/-/token/replace-project"))
-            .respond_with(ProjectTokenReplacementEchoError)
-            .expect(1)
+            .respond_with(ProjectTokenReplacementEchoError { status, render })
+            .expect(expected_calls)
             .mount(self.server())
             .await;
         self

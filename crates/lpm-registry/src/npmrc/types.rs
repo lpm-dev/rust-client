@@ -392,6 +392,11 @@ impl AuthScope {
     }
 
     pub(super) fn from_npmrc_scope(scope: &str) -> Option<Self> {
+        // A query or fragment is no part of a request's path, so no request
+        // matches a scope that has one, and it may hold a token.
+        if scope.contains(['?', '#']) {
+            return None;
+        }
         let (host_port, path) = scope.split_once('/').unwrap_or((scope, ""));
         let origin = OriginKey::from_host_port_str(host_port, None)?;
         let path_prefix = if path.is_empty() {
@@ -416,13 +421,14 @@ impl AuthScope {
 }
 
 impl std::fmt::Display for AuthScope {
+    /// Renders for warnings: the origin, with `…` for a path, as some
+    /// registries put a token in it.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}{}",
-            self.origin,
-            self.path_prefix.trim_start_matches('/')
-        )
+        if self.path_prefix.as_ref() == "/" {
+            write!(f, "{}", self.origin)
+        } else {
+            write!(f, "{}…/", self.origin)
+        }
     }
 }
 
@@ -444,6 +450,11 @@ impl OriginKey {
     /// in mind (request URL parsing). For npmrc parsing the caller
     /// passes `None` so omitted port stays `None`.
     fn from_host_port_str(host_port: &str, default_port: Option<u16>) -> Option<Self> {
+        // `user@host` names a user, not a host: no request goes to such a
+        // host, and an auth key holding one may hold a pasted token.
+        if host_port.contains('@') {
+            return None;
+        }
         // IPv6 literals: `[::1]:8080` or `[::1]`. We see them in real
         // testing fixtures occasionally; handle gracefully.
         if let Some(rest) = host_port.strip_prefix('[') {

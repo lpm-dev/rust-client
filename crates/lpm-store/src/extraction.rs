@@ -298,6 +298,7 @@ impl PackageStore {
                     LpmError::Store("streamed integrity verifier was not initialized".into())
                 })?;
                 Err(LpmError::IntegrityMismatch {
+                    subject: None,
                     expected: expected.to_string(),
                     actual,
                 })

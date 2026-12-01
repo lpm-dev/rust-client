@@ -478,7 +478,7 @@ pub(crate) fn project_policy_root(dir: &Path) -> Result<std::path::PathBuf, LpmE
 pub(crate) fn project_policy_root_text(dir: &Path) -> Result<String, LpmError> {
     let root = project_policy_root(dir)?;
     root.to_str().map(str::to_string).ok_or_else(|| {
-        LpmError::Registry(format!(
+        LpmError::ProjectFile(format!(
             "{} isn't valid UTF-8, so a project bypass rule can't name it",
             root.display()
         ))

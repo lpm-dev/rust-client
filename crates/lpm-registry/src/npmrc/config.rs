@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 #[derive(Debug)]
 pub(super) struct UnknownConfig {
-    pub key: String,
+    /// The key as the file spells it, or `None` when it doesn't read as a
+    /// config key name and may be a credential written on a line of its own.
+    pub key: Option<String>,
     pub source: String,
     pub line: usize,
 }
@@ -113,10 +115,10 @@ impl NpmrcConfig {
         lpm_common::push_npmrc_diagnostic(&mut self.errors, source_label, make);
     }
 
-    pub(super) fn push_unknown_config(&mut self, key: &str, source: &str, line: usize) {
+    pub(super) fn push_unknown_config(&mut self, key: Option<&str>, source: &str, line: usize) {
         if self.unknown_configs.len() < lpm_common::NPMRC_DIAGNOSTIC_LIMIT {
             self.unknown_configs.push(UnknownConfig {
-                key: key.to_string(),
+                key: key.map(str::to_string),
                 source: source.to_string(),
                 line,
             });
@@ -197,20 +199,20 @@ impl NpmrcConfig {
             .as_ref()
             .is_some_and(|setting| setting.value);
         for unknown in std::mem::take(&mut self.unknown_configs) {
+            let describe = || match &unknown.key {
+                Some(key) => format!(
+                    "{}:{}: unknown npm config '{key}' — check the key spelling",
+                    unknown.source, unknown.line
+                ),
+                None => format!(
+                    "{}:{}: unknown npm config, not shown because it may be a credential — check the line",
+                    unknown.source, unknown.line
+                ),
+            };
             if strict_npmrc {
-                self.push_error(&unknown.source, || {
-                    format!(
-                        "{}:{}: unknown npm config '{}' — check the key spelling",
-                        unknown.source, unknown.line, unknown.key
-                    )
-                });
+                self.push_error(&unknown.source, describe);
             } else {
-                self.push_warning(&unknown.source, || {
-                    format!(
-                        "{}:{}: unknown npm config '{}' — check the key spelling",
-                        unknown.source, unknown.line, unknown.key
-                    )
-                });
+                self.push_warning(&unknown.source, describe);
             }
         }
         if self.unknown_configs_suppressed > 0 {

@@ -525,6 +525,152 @@ async fn an_lpm_401_no_refresh_can_fix_keeps_the_registrys_reason() {
     assert!(error.is_lpm_credential_failure());
 }
 
+const PENDING_TOKEN: &str = "lpm_0123456789abcdef0123456789abcdef";
+
+/// `PENDING_TOKEN` cut in two by `split`.
+fn split_pending_token(split: &str) -> String {
+    let (head, tail) = PENDING_TOKEN.split_at(12);
+    format!("{head}{split}{tail}")
+}
+
+fn assert_no_part_of(rendered: &str, secrets: &[&str]) {
+    for secret in secrets {
+        assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_setup_token_leaves_out_its_token_split_by_any_invisible_character() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    for split in [
+        "\u{1b}[0m",
+        "\u{1b}]8;;x\u{7}",
+        "\u{7}",
+        "\u{200b}",
+        "\u{202e}",
+    ] {
+        let server = MockServer::start().await;
+        let token = split_pending_token(split);
+        Mock::given(method("POST"))
+            .and(path("/api/registry/-/token/replace-project"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .insert_header("npm-notice", format!("token {PENDING_TOKEN} is restricted"))
+                    .set_body_json(serde_json::json!({
+                        "error": format!("{} token {token} may not replace project tokens", "x".repeat(580)),
+                        "code": "TOKEN_SCOPE_RESTRICTED",
+                        "requestId": format!("req-{token}"),
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("lpm_bearer_value")
+            .post_json_raw_status_with_recovery(
+                &format!("{}/api/registry/-/token/replace-project", server.uri()),
+                &serde_json::json!({ "token": PENDING_TOKEN }),
+                &[PENDING_TOKEN],
+            )
+            .await
+            .unwrap_err();
+
+        let LpmError::RegistryHttp(answer) = &error else {
+            panic!("{split:?}: {error:?}");
+        };
+        assert_eq!(answer.code.as_deref(), Some("TOKEN_SCOPE_RESTRICTED"));
+        assert_eq!(
+            answer.notice.as_deref(),
+            Some("token <redacted> is restricted")
+        );
+        assert_eq!(answer.request_id.as_deref(), Some("req-<redacted>"));
+        assert_no_part_of(
+            &format!("{error} {error:?}"),
+            &["lpm_0123", "456789abcdef0123456789abcdef"],
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refused_setup_token_leaves_out_url_credentials_in_its_message() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/replace-project"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": "use https://proxy-user:proxy-s3cret@proxy.test/npm/?sig=sig-s3cret instead",
+            "code": "TOKEN_SCOPE_RESTRICTED",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_token("lpm_bearer_value")
+        .post_json_raw_status_with_recovery(
+            &format!("{}/api/registry/-/token/replace-project", server.uri()),
+            &serde_json::json!({ "token": PENDING_TOKEN }),
+            &[PENDING_TOKEN],
+        )
+        .await
+        .unwrap_err();
+
+    let LpmError::RegistryHttp(answer) = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(answer.message, "use https://proxy.test/npm/ instead");
+    assert_no_part_of(
+        &format!("{error} {error:?}"),
+        &["proxy-user", "proxy-s3cret", "sig-s3cret"],
+    );
+}
+
+#[tokio::test]
+async fn a_bearer_a_registry_echoes_split_by_a_control_is_redacted_from_its_refusal() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    for split in ["\u{7}", "\u{200b}", "\n"] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/registry/-/whoami"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "error": format!("token lpm_echo{split}ed_secret_value can't read this"),
+                "requestId": format!("lpm_echo{split}ed_secret_value"),
+            })))
+            .mount(&server)
+            .await;
+
+        let error = RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("lpm_echoed_secret_value")
+            .whoami()
+            .await
+            .unwrap_err();
+
+        let LpmError::RegistryHttp(answer) = &error else {
+            panic!("{split:?}: {error:?}");
+        };
+        assert_eq!(
+            answer.message, "token <redacted> can't read this",
+            "{split:?}"
+        );
+        assert_eq!(
+            answer.request_id.as_deref(),
+            Some("<redacted>"),
+            "{split:?}"
+        );
+        assert_no_part_of(&format!("{error:?}"), &["lpm_echo", "ed_secret_value"]);
+    }
+}
+
 #[tokio::test]
 async fn a_redirect_off_lpm_is_answered_by_the_host_it_ended_at() {
     use wiremock::matchers::{method, path};

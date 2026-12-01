@@ -324,8 +324,7 @@ pub(crate) fn load_install_route_table(
     project_dir: &Path,
     client: &RegistryClient,
 ) -> Result<RouteTable, LpmError> {
-    let mut route_table = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)
-        .map_err(|e| LpmError::Registry(format!("npmrc: {e}")))?;
+    let mut route_table = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)?;
     if let Some(overrides) = client.metadata_route_overrides() {
         route_table = route_table.with_package_route_overrides(overrides);
     }

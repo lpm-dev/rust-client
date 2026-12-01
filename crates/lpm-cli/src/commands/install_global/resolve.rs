@@ -26,8 +26,7 @@ pub(super) async fn pre_resolve(
     routing_root: &Path,
 ) -> Result<ResolvedSpec, LpmError> {
     let (name, intent) = parse_user_save_intent(spec)?;
-    let route_table = lpm_registry::RouteTable::from_env_and_filesystem(routing_root)
-        .map_err(|error| LpmError::Registry(format!("npmrc: {error}")))?;
+    let route_table = lpm_registry::RouteTable::from_env_and_filesystem(routing_root)?;
     let route = route_table.route_for_package(&name);
     let reads = if lpm_common::package_name::is_lpm_package(&name) {
         crate::commands::registry_reads::RegistryReads::LPM

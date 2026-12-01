@@ -349,10 +349,7 @@ pub(crate) fn change_windows_root_store_through_helper(
         "Password for LPM certificate trust: ",
         "certificate-trust",
     )
-    .map_err(|error| match error {
-        LpmError::Registry(message) => LpmError::Cert(message),
-        other => other,
-    })
+    .map_err(|error| error.into_error(LpmError::Cert))
 }
 
 /// The `lpm internal-cert-store` arguments that make `change`. A certificate

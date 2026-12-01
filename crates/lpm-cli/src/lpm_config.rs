@@ -15,7 +15,7 @@ fn validator() -> Result<&'static Validator, LpmError> {
                 .map_err(|error| format!("embedded lpm.config.json schema is invalid: {error}"))
         })
         .as_ref()
-        .map_err(|error| LpmError::Registry(error.clone()))
+        .map_err(|error| LpmError::Internal(error.clone()))
 }
 
 /// A validator for `schema` that runs its patterns on the `regex` crate, which
@@ -32,10 +32,10 @@ pub(crate) fn parse_and_validate(
     content: &str,
 ) -> Result<serde_json::Value, LpmError> {
     let value = serde_json::from_str::<serde_json::Value>(content).map_err(|error| {
-        LpmError::Registry(format!("failed to parse {}: {error}", path.display()))
+        LpmError::Config(format!("failed to parse {}: {error}", path.display()))
     })?;
     if let Err(errors) = validator()?.validate(&value) {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{} is not a valid lpm.config.json: {errors}",
             path.display()
         )));

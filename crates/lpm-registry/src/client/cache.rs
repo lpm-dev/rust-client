@@ -1966,7 +1966,7 @@ impl RegistryClient {
             tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
         });
         rx.await.map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "metadata cache worker failed unexpectedly: {error}"
             ))
         })

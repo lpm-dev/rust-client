@@ -422,6 +422,9 @@ fn security_unlock_bundle_rejects_package_filters_before_interactive_guard() {
         "lpm --json security unlock default --package esbuild",
     );
     assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "argument_conflict", "{envelope}");
+    assert_eq!(output.status.code(), Some(2));
 
     let error = envelope["error"]
         .as_str()
@@ -456,6 +459,8 @@ fn security_unlock_rejects_empty_package_filter_before_interactive_guard() {
         "lpm --json security unlock provenance-unverified --package blank",
     );
     assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(output.status.code(), Some(2));
 
     let error = envelope["error"]
         .as_str()
@@ -465,6 +470,62 @@ fn security_unlock_rejects_empty_package_filter_before_interactive_guard() {
         error.contains("must not be empty"),
         "unexpected error: {error}"
     );
+}
+
+#[test]
+fn security_unlock_with_both_global_and_project_is_a_usage_error() {
+    let project = TempProject::empty(r#"{"name":"security-test","version":"1.0.0"}"#);
+
+    for command in ["unlock", "lock", "status"] {
+        let mut args = vec!["--json", "security", command];
+        if command != "status" {
+            args.push("cooldown-bypass");
+        }
+        args.extend(["--global", "--project", "."]);
+        let output = lpm(&project)
+            .args(&args)
+            .output()
+            .expect("failed to run lpm security with --global and --project");
+
+        assert_eq!(output.status.code(), Some(2), "{command}");
+        let envelope = json_output(&output, "lpm --json security --global --project");
+        assert_eq!(envelope["error_code"], "usage", "{command}: {envelope}");
+        assert_eq!(
+            envelope["kind"], "argument_conflict",
+            "{command}: {envelope}"
+        );
+    }
+}
+
+#[test]
+fn security_unlock_refuses_a_ttl_it_cannot_read_or_longer_than_a_year_as_a_usage_error() {
+    let project = TempProject::empty(r#"{"name":"security-test","version":"1.0.0"}"#);
+
+    for ttl in ["soon", "0", "366d"] {
+        let output = lpm(&project)
+            .args([
+                "--json",
+                "security",
+                "unlock",
+                "cooldown-bypass",
+                "--project",
+                ".",
+                "--ttl",
+                ttl,
+            ])
+            .output()
+            .expect("failed to run lpm security unlock --ttl");
+
+        assert_eq!(output.status.code(), Some(2), "{ttl}");
+        let envelope = json_output(&output, "lpm --json security unlock --ttl");
+        assert_eq!(envelope["error_code"], "usage", "{ttl}: {envelope}");
+        assert!(
+            envelope["argument"]
+                .as_str()
+                .is_some_and(|argument| argument.starts_with("--ttl")),
+            "{ttl}: {envelope}"
+        );
+    }
 }
 
 #[test]

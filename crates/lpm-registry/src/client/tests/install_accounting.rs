@@ -44,10 +44,13 @@ async fn report_managed_pool_install_posts_authenticated_graph_without_depth() {
         ManagedInstallRoot::new("@lpm.dev/carol.charlie", "3.0.0"),
     ];
 
-    client
-        .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
-        .await
-        .expect("authenticated accounting report should succeed");
+    assert_eq!(
+        client
+            .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
+            .await
+            .expect("authenticated accounting report should succeed"),
+        crate::PoolInstallReport::Recorded
+    );
 }
 
 #[tokio::test]
@@ -59,10 +62,13 @@ async fn report_managed_pool_install_is_a_noop_for_empty_roots() {
         .with_base_url(server.uri())
         .with_token("test-token");
 
-    client
-        .report_managed_pool_install(&ManagedInstallGraph::default(), ManagedInstallAccounting)
-        .await
-        .expect("empty accounting roots should not require a request");
+    assert_eq!(
+        client
+            .report_managed_pool_install(&ManagedInstallGraph::default(), ManagedInstallAccounting)
+            .await
+            .expect("empty accounting roots should not require a request"),
+        crate::PoolInstallReport::Recorded
+    );
 
     assert!(
         server
@@ -114,10 +120,13 @@ async fn report_managed_pool_install_retries_transient_failures_with_identical_p
         .with_token("test-token");
     let roots = vec![ManagedInstallRoot::new("@lpm.dev/alice.alpha", "1.0.0")];
 
-    client
-        .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
-        .await
-        .expect("transient accounting failure should be retried");
+    assert_eq!(
+        client
+            .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
+            .await
+            .expect("transient accounting failure should be retried"),
+        crate::PoolInstallReport::Recorded
+    );
 
     let requests = server.received_requests().await.expect("received requests");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -167,14 +176,20 @@ async fn repeated_identical_pool_install_reports_remain_retry_safe() {
         .with_token("test-token");
     let roots = vec![ManagedInstallRoot::new("@lpm.dev/alice.alpha", "1.0.0")];
 
-    client
-        .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
-        .await
-        .expect("first report should succeed");
-    client
-        .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
-        .await
-        .expect("repeated report should succeed");
+    assert_eq!(
+        client
+            .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
+            .await
+            .expect("first report should succeed"),
+        crate::PoolInstallReport::Recorded
+    );
+    assert_eq!(
+        client
+            .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
+            .await
+            .expect("repeated report should succeed"),
+        crate::PoolInstallReport::Recorded
+    );
 
     let requests = server.received_requests().await.expect("received requests");
     assert_eq!(requests[0].body, requests[1].body);
@@ -201,10 +216,13 @@ async fn report_managed_pool_install_sends_one_atomic_graph_without_chunking() {
         .map(|index| ManagedInstallRoot::new(format!("@lpm.dev/alice.package-{index:03}"), "1.0.0"))
         .collect::<Vec<_>>();
 
-    client
-        .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
-        .await
-        .expect("bounded accounting chunks should succeed");
+    assert_eq!(
+        client
+            .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
+            .await
+            .expect("bounded accounting chunks should succeed"),
+        crate::PoolInstallReport::Recorded
+    );
 
     let requests = server.received_requests().await.expect("received requests");
     let chunks = requests
@@ -264,12 +282,15 @@ async fn legacy_pool_reports_cross_npm_bridges_and_bound_root_batches() {
         version: "1.0.0".into(),
         dependencies: vec![],
     });
-    RegistryClient::new()
-        .with_base_url(server.uri())
-        .with_token("test-token")
-        .report_managed_pool_install(&graph, ManagedInstallAccounting)
-        .await
-        .unwrap();
+    assert_eq!(
+        RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("test-token")
+            .report_managed_pool_install(&graph, ManagedInstallAccounting)
+            .await
+            .unwrap(),
+        crate::PoolInstallReport::Recorded
+    );
     let requests = server.received_requests().await.unwrap();
     let roots: Vec<Vec<serde_json::Value>> = requests[1..]
         .iter()
@@ -327,4 +348,102 @@ async fn pool_reports_do_not_downgrade_unrelated_rejections() {
                 .is_err()
         );
     }
+}
+
+#[tokio::test]
+async fn a_graph_past_the_pool_accounting_limit_is_reported_as_over_the_limit_without_a_request() {
+    use wiremock::MockServer;
+
+    let server = MockServer::start().await;
+    let roots: Vec<ManagedInstallRoot> = (0..=MAX_MANAGED_POOL_INSTALL_LPM_NODES)
+        .map(|index| ManagedInstallRoot::new(format!("@lpm.dev/alice.root-{index}"), "1.0.0"))
+        .collect();
+
+    let report = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_token("test-token")
+        .report_managed_pool_install(&graph_of_roots(&roots), ManagedInstallAccounting)
+        .await
+        .unwrap();
+
+    let crate::PoolInstallReport::OverLimit { reason } = &report else {
+        panic!("the limit is an outcome, not a recorded report: {report:?}");
+    };
+    assert_eq!(
+        reason,
+        &format!(
+            "the installed dependency graph has {} LPM packages, over the Pool accounting limit of {MAX_MANAGED_POOL_INSTALL_LPM_NODES}",
+            MAX_MANAGED_POOL_INSTALL_LPM_NODES + 1
+        )
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_anonymous_install_check_refused_by_a_bare_rate_limit_hands_back_the_check_it_names() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/install-check"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "7"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let failure = RegistryClient::new()
+        .with_base_url(server.uri())
+        .can_install_anonymously(&[ManagedInstallRoot::new("@lpm.dev/alice.root", "1.0.0")])
+        .await
+        .unwrap_err();
+
+    assert_eq!(failure.error.error_code(), "rate_limited");
+    assert!(
+        matches!(
+            failure.error,
+            LpmError::RateLimited {
+                retry_after_secs: 7
+            }
+        ),
+        "{:?}",
+        failure.error
+    );
+    assert_eq!(
+        failure.unreported_note.as_deref(),
+        Some("anonymous install access could not be verified")
+    );
+}
+
+#[tokio::test]
+async fn an_anonymous_install_check_the_registry_fails_is_its_refusal_with_status() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/install-check"))
+        .respond_with(
+            ResponseTemplate::new(500).set_body_json(serde_json::json!({"error": "check failed"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let failure = RegistryClient::new()
+        .with_base_url(server.uri())
+        .can_install_anonymously(&[ManagedInstallRoot::new("@lpm.dev/alice.root", "1.0.0")])
+        .await
+        .unwrap_err();
+
+    assert!(failure.unreported_note.is_none(), "{failure:?}");
+    let error = failure.error;
+    assert_eq!(error.http_status(), Some(500));
+    assert!(error.to_string().contains("check failed"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("anonymous install access could not be verified"),
+        "the refusal names the check it failed: {error}"
+    );
 }

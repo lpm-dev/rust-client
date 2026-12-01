@@ -1759,6 +1759,9 @@ fn login_npm_without_token_under_json_emits_error_envelope_on_stdout() {
     let envelope: serde_json::Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|e| panic!("--json login --npm must emit JSON: {e}\n---\n{stdout}"));
     assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "missing_required_argument", "{envelope}");
+    assert_eq!(output.status.code(), Some(2));
     let err = envelope["error"].as_str().unwrap_or_default();
     assert!(
         err.contains("interactive terminal")
@@ -1781,6 +1784,11 @@ fn login_github_without_token_under_json_emits_error_envelope_on_stdout() {
     let envelope: serde_json::Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|e| panic!("--json login --github must emit JSON: {e}\n---\n{stdout}"));
     assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(envelope["error_code"], "auth_required", "{envelope}");
+    assert!(
+        !envelope.to_string().contains("lpm login"),
+        "a missing GitHub token must not be sent to `lpm login`: {envelope}"
+    );
     let err = envelope["error"].as_str().unwrap_or_default();
     assert!(
         err.contains("gh auth login") && err.contains("--token") && err.contains("GITHUB_TOKEN"),
@@ -1801,6 +1809,7 @@ fn login_gitlab_without_token_under_json_emits_error_envelope_on_stdout() {
     let envelope: serde_json::Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|e| panic!("--json login --gitlab must emit JSON: {e}\n---\n{stdout}"));
     assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(envelope["error_code"], "auth_required", "{envelope}");
     let err = envelope["error"].as_str().unwrap_or_default();
     assert!(
         err.contains("glab auth login") && err.contains("--token") && err.contains("GITLAB_TOKEN"),

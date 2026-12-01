@@ -741,7 +741,7 @@ pub(crate) struct InitArgs {
     #[arg(long)]
     pub(crate) name: Option<String>,
     /// lpm.dev owner or organization slug. Used only for lpm.dev packages.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "npm")]
     pub(crate) owner: Option<String>,
     /// Do not create or update AGENTS.md.
     #[arg(long)]

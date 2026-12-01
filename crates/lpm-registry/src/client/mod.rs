@@ -27,6 +27,7 @@ mod body;
 mod cache;
 mod config;
 mod error_body;
+pub use self::error_body::{registry_error_message, registry_text_without_secrets};
 mod firewall;
 mod history_cache;
 mod http;
@@ -59,10 +60,10 @@ pub use self::firewall::{
     NpmFirewallMatchSources, NpmFirewallPolicyAction, NpmFirewallPolicyProfile, NpmFirewallSummary,
 };
 pub use self::install_accounting::{
-    MANAGED_INSTALL_ACCOUNTING_HEADER, MANAGED_INSTALL_ACCOUNTING_VERSION,
+    InstallCheckError, MANAGED_INSTALL_ACCOUNTING_HEADER, MANAGED_INSTALL_ACCOUNTING_VERSION,
     MAX_MANAGED_POOL_INSTALL_EDGES, MAX_MANAGED_POOL_INSTALL_LPM_NODES,
     MAX_MANAGED_POOL_INSTALL_NODES, ManagedInstallAccounting, ManagedInstallGraph,
-    ManagedInstallNode, ManagedInstallRoot,
+    ManagedInstallNode, ManagedInstallRoot, PoolInstallReport,
 };
 pub use self::manifest::ManifestVersionMetadata;
 pub use self::mcp::{HostedMcpAnswer, HostedMcpRequest, MAX_HOSTED_MCP_RESPONSE_BYTES};
@@ -80,6 +81,7 @@ pub use self::tarball::{
     MAX_COMPRESSED_TARBALL_SIZE, MAX_COMPRESSED_TARBALL_SPOOL_BYTES, TARBALL_BODY_ATTEMPTS,
     TarballBodyError, TarballBodyRetry, reserve_compressed_tarball_spool,
 };
+pub use self::transport::{RefusedAnswer, SentCredentials};
 pub use self::url_gate::{
     GateDecision, evaluate_cached_url, evaluate_cached_url_for_package, is_http_url, is_https_url,
     is_localhost_url,

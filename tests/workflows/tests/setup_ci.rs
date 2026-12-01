@@ -327,7 +327,7 @@ fn setup_ci_refuses_a_stored_registry_url_with_a_user_and_password_without_print
     for project in [&tracked_route, &user_route, &in_project, &in_user_config] {
         let (_, envelope) = stored_registry_refusal(project);
 
-        assert_eq!(envelope["error_code"], "registry", "{envelope}");
+        assert_eq!(envelope["error_code"], "config", "{envelope}");
     }
 }
 

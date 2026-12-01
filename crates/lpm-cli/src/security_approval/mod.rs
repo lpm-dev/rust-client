@@ -68,13 +68,13 @@ pub(crate) use managed_policy::{
     ManagedPolicyCache, current_or_new_managed_policy_cache, new_managed_policy_cache,
     scope_managed_policy_cache,
 };
+#[cfg(test)]
+pub(crate) use managed_policy::{
+    ProtectedFirewallMode, install_managed_firewall_protection, remove_managed_firewall_protection,
+};
 pub(crate) use managed_policy::{
     apply_managed_protection_with_privilege, load_managed_protection_status,
     run_internal_managed_protection,
-};
-#[cfg(test)]
-pub(crate) use managed_policy::{
-    install_managed_firewall_protection, remove_managed_firewall_protection,
 };
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use native_auth::macos_local_auth_reason;
@@ -123,6 +123,24 @@ const APPROVED_POSTURE_SCHEMA_VERSION: u32 = 1;
 const UNLOCK_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_UNLOCK_TTL_SECS: u64 = 10 * 60;
 pub const MAX_UNLOCK_TTL_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// How long a temporary unlock lasts: at least a second, at most
+/// [`MAX_UNLOCK_TTL_SECS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnlockTtl(u64);
+
+impl UnlockTtl {
+    pub fn from_secs(secs: u64) -> Option<Self> {
+        (1..=MAX_UNLOCK_TTL_SECS)
+            .contains(&secs)
+            .then_some(Self(secs))
+    }
+
+    #[inline]
+    pub fn as_secs(self) -> u64 {
+        self.0
+    }
+}
 const KEYRING_SERVICE: &str = "dev.lpm.security-approval";
 const KEYRING_ACCOUNT: &str = "signing-secret-v1";
 #[cfg(test)]
@@ -200,7 +218,7 @@ mod prelude {
         APPROVED_PROJECT_STATE_SCHEMA_VERSION, AUDIT_EVENT_SCHEMA_VERSION,
         AUDIT_HEAD_SCHEMA_VERSION, DEFAULT_SECURITY_POLICY_PATH, DEFAULT_UNLOCK_TTL_SECS,
         HmacSha256, KEYRING_ACCOUNT, KEYRING_SERVICE, MAX_UNLOCK_TTL_SECS, SIGNING_SECRET_BYTES,
-        UNLOCK_SCHEMA_VERSION, force_file_audit_head_backend, keyring_account,
+        UNLOCK_SCHEMA_VERSION, UnlockTtl, force_file_audit_head_backend, keyring_account,
         test_native_auth_override, test_secret_override,
     };
     #[cfg(test)]

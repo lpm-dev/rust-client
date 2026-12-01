@@ -357,7 +357,7 @@ fn unlock_scopes_command_accepts_year_long_ttl() {
             "default",
             ApprovalScope::default_unlock_scopes(),
             &project,
-            MAX_UNLOCK_TTL_SECS,
+            UnlockTtl::from_secs(MAX_UNLOCK_TTL_SECS).unwrap(),
             false,
             None,
             &[],
@@ -577,10 +577,7 @@ mode = "enforce"
 fn managed_firewall_protection_enforces_floor_when_lpm_home_changes() {
     let temp = tempdir().unwrap();
     with_test_env(temp.path(), || {
-        let report = install_managed_firewall_protection(
-            crate::npm_firewall_config::NpmFirewallMode::Enforce,
-        )
-        .unwrap();
+        let report = install_managed_firewall_protection(ProtectedFirewallMode::Enforce).unwrap();
 
         assert_eq!(report.change, ManagedProtectionChange::Enabled);
         assert_eq!(report.status.firewall_mode.as_deref(), Some("enforce"));
@@ -610,10 +607,7 @@ script-policy = "deny"
 "#,
         );
 
-        let report = install_managed_firewall_protection(
-            crate::npm_firewall_config::NpmFirewallMode::Monitor,
-        )
-        .unwrap();
+        let report = install_managed_firewall_protection(ProtectedFirewallMode::Monitor).unwrap();
 
         assert_eq!(report.change, ManagedProtectionChange::Enabled);
         let effective = load_effective_authorized_posture().unwrap();
@@ -3035,11 +3029,41 @@ fn tightening_the_approved_profile_restores_defaults_without_approval() {
 }
 
 #[test]
+fn an_unlock_whose_native_approval_backend_fails_reports_native_approval() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        let err = with_test_native_auth_result("error", || {
+            unlock_global_scopes_command(
+                "cooldown-bypass",
+                &[ApprovalScope::CooldownBypass],
+                UnlockTtl::from_secs(600).unwrap(),
+                false,
+                &[],
+            )
+        })
+        .unwrap_err();
+
+        assert_eq!(err.error_code(), "native_approval");
+        assert!(
+            err.to_string()
+                .contains("test native security approval backend forced an error"),
+            "{err}"
+        );
+    });
+}
+
+#[test]
 fn a_floor_edit_unlock_does_not_stand_in_for_firewall_bypass_approval() {
     let temp = tempdir().unwrap();
     with_test_env(temp.path(), || {
         with_test_native_auth_result("approve", || {
-            unlock_global_scopes_command("floor-edit", &[ApprovalScope::FloorEdit], 600, false, &[])
+            unlock_global_scopes_command(
+                "floor-edit",
+                &[ApprovalScope::FloorEdit],
+                UnlockTtl::from_secs(600).unwrap(),
+                false,
+                &[],
+            )
         })
         .unwrap();
 

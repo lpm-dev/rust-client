@@ -53,7 +53,7 @@ async fn read_capped_exchange_body(mut response: reqwest::Response) -> Result<Ve
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| LpmError::Registry(format!("exchange response read error: {error}")))?
+        .map_err(|error| LpmError::Network(format!("exchange response read error: {error}")))?
     {
         if body.len().saturating_add(chunk.len()) > MAX_CLI_EXCHANGE_RESPONSE_BYTES {
             return Err(LpmError::Registry(
@@ -172,13 +172,13 @@ pub async fn run(
         match tokio::time::timeout(std::time::Duration::from_secs(120), &mut server_handle).await {
             Ok(Ok(result)) => result?,
             Ok(Err(error)) => {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Internal(format!(
                     "login callback task failed: {error}"
                 )));
             }
             Err(_) => {
                 server_handle.abort();
-                return Err(LpmError::Registry(
+                return Err(LpmError::BrowserAuth(
                     "login timed out after 2 minutes".to_string(),
                 ));
             }
@@ -209,10 +209,7 @@ pub async fn run(
     // Verify the token via whoami
     let client = verification_client(client, registry_url, &token);
 
-    let info = client
-        .whoami()
-        .await
-        .map_err(|e| LpmError::Registry(format!("token verification failed: {e}")))?;
+    let info = client.whoami().await.map_err(token_verification_error)?;
 
     let username = info
         .profile_username
@@ -261,7 +258,7 @@ async fn exchange_authorization_code(
             .send()
             .await
             .map_err(|error| {
-                LpmError::Registry(format!(
+                LpmError::Network(format!(
                     "exchange request failed: {}",
                     lpm_http::display_error(&error)
                 ))
@@ -278,18 +275,27 @@ async fn exchange_authorization_code(
             tokio::time::sleep(wait).await;
             continue;
         }
-        let detail = serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|json| json["error"].as_str().map(str::to_string))
+        let detail = refusal_reason(&body, &[code, code_verifier])
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-        return Err(LpmError::Registry(if retryable {
-            format!("Failed to exchange authorization code: {detail}. Run `lpm login` again.")
-        } else {
-            format!(
-                "Failed to exchange authorization code: {detail}. It may have expired — please try again."
-            )
-        }));
+        return Err(LpmError::Http {
+            status: status.as_u16(),
+            message: if retryable {
+                format!("Failed to exchange authorization code: {detail}. Run `lpm login` again.")
+            } else {
+                format!(
+                    "Failed to exchange authorization code: {detail}. It may have expired — please try again."
+                )
+            },
+        });
     }
+}
+
+/// What a refused exchange's body says, for its message: the Registry's
+/// own words, without `secrets` the request carried, which it may echo.
+fn refusal_reason(body: &[u8], secrets: &[&str]) -> Option<String> {
+    let text = lpm_common::registry_error_body_text(&String::from_utf8_lossy(body))?;
+    Some(lpm_registry::registry_text_without_secrets(&text, secrets))
+        .filter(|text| !text.is_empty())
 }
 
 /// The wait a response's `Retry-After` asks, in whole seconds, or a second
@@ -321,7 +327,21 @@ fn exchange_client(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
-        .map_err(|error| LpmError::Registry(format!("exchange client build failed: {error}")))
+        .map_err(|error| LpmError::Network(format!("exchange client build failed: {error}")))
+}
+
+/// The error a failed check of the token login was just issued becomes. A
+/// refusal of that token is the registry's failure, not a missing login, so
+/// it doesn't advise `lpm login` again; any other failure keeps its code.
+fn token_verification_error(error: LpmError) -> LpmError {
+    if error.is_lpm_credential_failure() {
+        return LpmError::Registry(format!("token verification failed: {error}"));
+    }
+    let (error, unreported) = error.with_note("token verification failed");
+    if let Some(note) = unreported {
+        crate::output::warn(&note);
+    }
+    error
 }
 
 fn verification_client(client: &RegistryClient, registry_url: &str, token: &str) -> RegistryClient {
@@ -817,7 +837,7 @@ mod tests {
             let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 match client.post(format!("http://{address}")).send().await {
                     Ok(response) => read_capped_exchange_body(response).await.map(|_| ()),
-                    Err(error) => Err(LpmError::Registry(error.to_string())),
+                    Err(error) => Err(LpmError::Network(error.to_string())),
                 }
             })
             .await;
@@ -974,7 +994,97 @@ mod tests {
                 .contains("Invalid or expired exchange code"),
             "{error}"
         );
+        assert_eq!(error.error_code(), "http");
+        assert_eq!(error.http_status(), Some(401));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_exchange_refusal_that_echoes_the_code_or_verifier_leaves_both_out() {
+        use wiremock::ResponseTemplate;
+        const CODE: &str = "code-a7d3f0c2e9b14d58";
+        const VERIFIER: &str = "verifier-5c1e8b0f3a9d7e24";
+        let server = exchange_server(vec![ResponseTemplate::new(400).set_body_json(
+            serde_json::json!({
+                "error": format!(
+                    "code {CODE} does not match verifier {VERIFIER} at https://user:url-s3cret@lpm.example.test/x"
+                )
+            }),
+        )])
+        .await;
+        let client = exchange_client(
+            lpm_http::client_builder(),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let error = exchange_authorization_code(
+            &client,
+            &server.uri(),
+            CODE,
+            VERIFIER,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+
+        let message = error.to_string();
+        for secret in [CODE, VERIFIER, "url-s3cret"] {
+            assert!(!message.contains(secret), "{message}");
+        }
+        assert!(message.contains("does not match verifier"), "{message}");
+        assert_eq!(error.http_status(), Some(400));
+    }
+
+    #[tokio::test]
+    async fn an_exchange_refusal_that_echoes_the_code_split_by_a_terminal_escape_leaves_it_out() {
+        use wiremock::ResponseTemplate;
+        const CODE: &str = "code-a7d3f0c2e9b14d58";
+        const VERIFIER: &str = "verifier-5c1e8b0f3a9d7e24";
+        let (head, tail) = CODE.split_at(9);
+        let server = exchange_server(vec![ResponseTemplate::new(400).set_body_json(
+            serde_json::json!({ "error": format!("code {head}\u{1b}[0m{tail} expired") }),
+        )])
+        .await;
+        let client = exchange_client(
+            lpm_http::client_builder(),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let error = exchange_authorization_code(
+            &client,
+            &server.uri(),
+            CODE,
+            VERIFIER,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+
+        let shown = format!("{error}\n{}", crate::cli::json_error_value(&error));
+        assert!(!shown.contains(CODE), "{shown}");
+        assert!(shown.contains("code <redacted> expired"), "{shown}");
+    }
+
+    #[test]
+    fn a_refusal_of_the_token_login_just_issued_does_not_advise_logging_in_again() {
+        for refusal in [LpmError::AuthRequired, LpmError::SessionExpired] {
+            let error = token_verification_error(refusal);
+
+            assert_eq!(error.error_code(), "registry", "{error}");
+            assert!(
+                error.to_string().contains("token verification failed"),
+                "{error}"
+            );
+        }
+
+        let network = token_verification_error(LpmError::Network("connection reset".into()));
+        assert_eq!(network.error_code(), "network");
+        assert_eq!(
+            network.to_string(),
+            "network error: connection reset; token verification failed"
+        );
     }
 
     #[test]
