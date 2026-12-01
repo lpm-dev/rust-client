@@ -879,6 +879,91 @@ where
 mod tests {
     use super::*;
 
+    /// Runs `body` in a recovery scope with source recovery on, in a fresh
+    /// project, and returns the project root and whether a cleanup ran.
+    async fn scope_with_source_cleanup(
+        body: impl FnOnce(&Path) -> Result<(), LpmError>,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        Result<(), LpmError>,
+        Arc<Mutex<Option<bool>>>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".lpm")).unwrap();
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let observed = Arc::clone(&seen);
+        let delivered = root.join("delivered.ts");
+        let outcome = scope(&root, root_dir, async move {
+            enable_source_recovery();
+            write_source_with(&delivered, None, |file| file.write_all(b"copied"))
+                .map_err(LpmError::Io)?;
+            let watched = delivered.clone();
+            let deferred = after_failed_source_restore(Box::new(move || {
+                *observed.lock().unwrap() = Some(watched.exists());
+            }));
+            assert!(
+                deferred.is_none(),
+                "an active source recovery keeps the cleanup"
+            );
+            body(&delivered)
+        })
+        .await;
+        (dir, root, outcome, seen)
+    }
+
+    #[test]
+    fn a_source_cleanup_is_handed_back_when_no_source_recovery_is_active() {
+        let cleanup = after_failed_source_restore(Box::new(|| {}));
+
+        assert!(cleanup.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_source_cleanup_runs_after_a_failed_scope_restores_its_sources() {
+        let (_dir, root, outcome, seen) =
+            scope_with_source_cleanup(|_| Err(LpmError::Registry("failed add".into()))).await;
+
+        assert!(outcome.is_err());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(false),
+            "the cleanup runs once the copied file is gone"
+        );
+        assert!(!root.join("delivered.ts").exists());
+    }
+
+    #[tokio::test]
+    async fn a_source_cleanup_never_runs_after_a_successful_scope() {
+        let (_dir, root, outcome, seen) = scope_with_source_cleanup(|_| Ok(())).await;
+
+        assert!(outcome.is_ok());
+        assert_eq!(*seen.lock().unwrap(), None);
+        assert!(root.join("delivered.ts").exists());
+    }
+
+    #[tokio::test]
+    async fn a_source_cleanup_is_skipped_when_the_source_restore_fails() {
+        let (_dir, root, outcome, seen) = scope_with_source_cleanup(|delivered| {
+            std::fs::write(delivered, "edited meanwhile").unwrap();
+            Err(LpmError::Registry("failed add".into()))
+        })
+        .await;
+
+        assert!(outcome.is_err());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            None,
+            "a restore that preserved an edit leaves the directories to the user"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("delivered.ts")).unwrap(),
+            "edited meanwhile"
+        );
+    }
+
     #[tokio::test]
     async fn spawned_install_recovery_scope_propagates_journal_and_rejects_post_finish_writes() {
         let dir = tempfile::tempdir().unwrap();
