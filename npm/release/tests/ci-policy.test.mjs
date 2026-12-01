@@ -311,7 +311,7 @@ test("the merge queue runs CI, and nothing else sets a status branch protection 
 
 test("every gated job waits for the plan and runs only when its tier is switched on", () => {
   const ci = readCiWorkflow();
-  const tiers = { tier: planJobs("TIER"), platform: planJobs("PLATFORM"), post_merge: planJobs("POST_MERGE"), follow: planJobs("FOLLOW") };
+  const tiers = { tier: planJobs("TIER"), platform: planJobs("PLATFORM"), post_merge: planJobs("POST_MERGE") };
   for (const [tier, jobs] of Object.entries(tiers)) {
     assert.ok(jobs.length > 0, `the ${tier} tier has no jobs`);
     for (const id of jobs) {
@@ -338,7 +338,7 @@ test("the plan reads the merge group and the freeze switch, and writes nothing b
     /api\('(?:POST|PUT|PATCH|DELETE)', f?'repos/,
     "the plan's write access is for cancelling dead merge-group runs and nothing else",
   );
-  for (const output of ["mode", "tier", "platform", "post_merge", "follow"]) {
+  for (const output of ["mode", "tier", "platform", "post_merge"]) {
     assert.match(plan, new RegExp(`^      ${output}: \\$\\{\\{ steps\\.plan\\.outputs\\.${output} \\}\\}$`, "m"));
   }
   const step = ciStep(plan, "Choose what this run tests") ?? "";
@@ -346,23 +346,6 @@ test("the plan reads the merge group and the freeze switch, and writes nothing b
   assert.match(step, /^          MERGE_GROUP_BASE_REF: \$\{\{ github\.event\.merge_group\.base_ref \}\}$/m);
   assert.match(step, /^          MERGE_FREEZE: \$\{\{ vars\.MERGE_FREEZE \}\}$/m);
   assert.match(step, /^        run: python3 scripts\/ci\/ci-plan\.py plan --github-output "\$GITHUB_OUTPUT"$/m);
-});
-
-test("a stack member in the merge queue waits for its top's verdict, and stops in time for its gate", () => {
-  const follow = ciJob(readCiWorkflow(), "follow");
-  assert.ok(follow, "missing follow job");
-  assert.match(follow, /^    permissions:\n      checks: read\n      contents: read\n      pull-requests: read\n/m);
-  const minutes = Number(follow.match(/^    timeout-minutes: (\d+)$/m)?.[1]);
-  const step = ciStep(follow, "Wait for the stack's top") ?? "";
-  const deadline = Number(step.match(/--deadline-minutes (\d+)$/m)?.[1]);
-  assert.ok(deadline >= 150, "a member must outwait its top's platform tier");
-  assert.ok(deadline < minutes && minutes < 180, "the wait must end before the job's timeout, and both before the queue's 180 minutes");
-  assert.match(step, /^          MERGE_GROUP_HEAD_REF: \$\{\{ github\.event\.merge_group\.head_ref \}\}$/m);
-  assert.match(step, /^          BASE_BRANCH: \$\{\{ github\.event\.merge_group\.base_ref \}\}$/m);
-  assert.match(
-    step,
-    /^        run: python3 scripts\/ci\/ci-plan\.py follow --branch "\$\{BASE_BRANCH#refs\/heads\/\}" --deadline-minutes \d+$/m,
-  );
 });
 
 test("no run on main replaces another's pending verification, and a rebuilt merge group replaces its dead run", () => {
@@ -396,14 +379,25 @@ test("the CI gate gives the verdict after every gated job, whatever their result
   assert.ok(gate, "missing CI gate");
   assert.match(gate, /^    name: CI gate$/m, "branch protection requires the check by this name");
   assert.match(gate, /^    if: \$\{\{ always\(\) && !github\.event\.pull_request\.draft \}\}$/m);
+  assert.match(gate, /^    permissions:\n      checks: read\n      contents: read\n      pull-requests: read\n/m);
+  assert.ok(!ciJob(ci, "follow"), "a separate wait job leaves time between the last queue read and the verdict");
   const needs = gate.match(/^    needs: \[([^\]]+)\]$/m)?.[1].split(",").map((job) => job.trim()).sort();
-  const gated = ["plan", ...planJobs("TIER"), ...planJobs("PLATFORM"), ...planJobs("POST_MERGE"), ...planJobs("FOLLOW")].sort();
+  const gated = ["plan", ...planJobs("TIER"), ...planJobs("PLATFORM"), ...planJobs("POST_MERGE")].sort();
   assert.deepEqual(needs, gated);
   const step = ciStep(gate, "Require every job this run needs") ?? "";
   assert.match(step, /^          NEEDS: \$\{\{ toJSON\(needs\) \}\}$/m);
   assert.match(step, /^          MODE: \$\{\{ needs\.plan\.outputs\.mode \}\}$/m);
   assert.match(step, /^          MERGE_FREEZE: \$\{\{ vars\.MERGE_FREEZE \}\}$/m, "an entry already building must not land after a freeze");
-  assert.match(step, /^        run: python3 scripts\/ci\/ci-plan\.py verdict --mode "\$MODE"$/m);
+  assert.match(step, /^          MERGE_GROUP_HEAD_REF: \$\{\{ github\.event\.merge_group\.head_ref \}\}$/m);
+  assert.match(step, /^          BASE_BRANCH: \$\{\{ github\.event\.merge_group\.base_ref \}\}$/m);
+  const deadline = Number(step.match(/--deadline-minutes (\d+)$/m)?.[1]);
+  const minutes = Number(gate.match(/^    timeout-minutes: (\d+)$/m)?.[1]);
+  assert.ok(deadline >= 150, "a following member must outwait its top's platform tier");
+  assert.ok(deadline < minutes && minutes < 180, "the wait must end before the gate's timeout, and both before the queue's 180 minutes");
+  assert.match(
+    step,
+    /^        run: python3 scripts\/ci\/ci-plan\.py verdict --mode "\$MODE" --branch "\$\{BASE_BRANCH#refs\/heads\/\}" --deadline-minutes \d+$/m,
+  );
 });
 
 function workflowFiles() {

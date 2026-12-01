@@ -33,7 +33,7 @@ def passed(*jobs):
 
 
 def everything_else_skipped(needs):
-    jobs = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE | ci_plan.FOLLOW
+    jobs = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE
     return {**{job: {'result': 'skipped'} for job in jobs}, **needs}
 
 
@@ -54,7 +54,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(ci_plan.EXPECTED, {
             'pr': tier,
             'queue': tier | platform,
-            'follow': {'follow'},
+            'follow': set(),
             'mirror': {'audit-fixtures'},
             'full': tier | platform | {'audit-fixtures'},
             'frozen': set(),
@@ -152,12 +152,12 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(ci_plan.mode_for('push', freeze=True), 'full')
 
     def test_switches_follow_the_mode(self):
-        self.assertEqual(ci_plan.switches('pr'), {'tier': True, 'platform': False, 'post_merge': False, 'follow': False})
-        self.assertEqual(ci_plan.switches('queue'), {'tier': True, 'platform': True, 'post_merge': False, 'follow': False})
-        self.assertEqual(ci_plan.switches('follow'), {'tier': False, 'platform': False, 'post_merge': False, 'follow': True})
-        self.assertEqual(ci_plan.switches('mirror'), {'tier': False, 'platform': False, 'post_merge': True, 'follow': False})
-        self.assertEqual(ci_plan.switches('full'), {'tier': True, 'platform': True, 'post_merge': True, 'follow': False})
-        self.assertEqual(ci_plan.switches('frozen'), {'tier': False, 'platform': False, 'post_merge': False, 'follow': False})
+        self.assertEqual(ci_plan.switches('pr'), {'tier': True, 'platform': False, 'post_merge': False})
+        self.assertEqual(ci_plan.switches('queue'), {'tier': True, 'platform': True, 'post_merge': False})
+        self.assertEqual(ci_plan.switches('follow'), {'tier': False, 'platform': False, 'post_merge': False})
+        self.assertEqual(ci_plan.switches('mirror'), {'tier': False, 'platform': False, 'post_merge': True})
+        self.assertEqual(ci_plan.switches('full'), {'tier': True, 'platform': True, 'post_merge': True})
+        self.assertEqual(ci_plan.switches('frozen'), {'tier': False, 'platform': False, 'post_merge': False})
 
 
 class VerdictTests(unittest.TestCase):
@@ -206,6 +206,27 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(ci_plan.verdict('pr', pr, 'pull_request', freeze=True), [], 'a freeze holds only the queue')
 
 
+class FollowVerdictTests(unittest.TestCase):
+    def verdict(self, follow_status):
+        needs = everything_else_skipped(passed())
+        arguments = ci_plan.argparse.Namespace(mode='follow', branch='main', deadline_minutes=1, interval=0)
+        env = {'NEEDS': ci_plan.json.dumps(needs), 'GITHUB_EVENT_NAME': 'merge_group', 'MERGE_FREEZE': ''}
+        with patch.dict(os.environ, env), patch.object(ci_plan, 'run_follow', return_value=follow_status) as follow:
+            status = quietly(ci_plan.run_verdict, arguments)
+        follow.assert_called_once()
+        return status
+
+    def test_a_following_entry_passes_only_with_the_build_it_follows(self):
+        self.assertEqual(self.verdict(0), 0)
+        self.assertEqual(self.verdict(1), 1)
+
+    def test_other_modes_never_wait(self):
+        arguments = ci_plan.argparse.Namespace(mode='pr', branch='', deadline_minutes=1, interval=0)
+        env = {'NEEDS': ci_plan.json.dumps(everything_else_skipped(passed(*ci_plan.TIER))), 'GITHUB_EVENT_NAME': 'pull_request'}
+        with patch.dict(os.environ, env), patch.object(ci_plan, 'run_follow', side_effect=AssertionError('no wait')):
+            self.assertEqual(quietly(ci_plan.run_verdict, arguments), 0)
+
+
 class EvidenceTests(unittest.TestCase):
     def test_only_github_actions_gate_runs_count(self):
         runs = [
@@ -218,9 +239,12 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(ci_plan.latest_gate([{'id': 1, 'name': 'Lint', 'app': {'slug': 'github-actions'}}]))
 
     def test_a_queue_run_that_only_followed_is_no_evidence_for_its_commit(self):
-        built = [{'name': 'CI gate', 'conclusion': 'success'}, {'name': ci_plan.FOLLOW_JOB, 'conclusion': 'skipped'}]
-        followed = [{'name': 'CI gate', 'conclusion': 'success'}, {'name': ci_plan.FOLLOW_JOB, 'conclusion': 'success'}]
-        failed = [{'name': 'CI gate', 'conclusion': 'failure'}, {'name': ci_plan.FOLLOW_JOB, 'conclusion': 'skipped'}]
+        built = [{'name': 'Plan', 'conclusion': 'success'}, {'name': 'Lint', 'conclusion': 'success'},
+                 {'name': 'CI gate', 'conclusion': 'success'}]
+        followed = [{'name': 'Plan', 'conclusion': 'success'}, {'name': 'Lint', 'conclusion': 'skipped'},
+                    {'name': 'CI gate', 'conclusion': 'success'}]
+        failed = [{'name': 'Plan', 'conclusion': 'success'}, {'name': 'Lint', 'conclusion': 'success'},
+                  {'name': 'CI gate', 'conclusion': 'failure'}]
         self.assertTrue(ci_plan.built_in_queue(built))
         self.assertFalse(ci_plan.built_in_queue(followed))
         self.assertFalse(ci_plan.built_in_queue(failed))
@@ -268,6 +292,24 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(result, {'ok': True})
         self.assertEqual(pauses[2], 7.0, 'Retry-After must be honoured')
         self.assertEqual(len(pauses), 4)
+
+    def test_an_empty_accepted_response_is_an_empty_result(self):
+        result, pauses = self.call([''])
+        self.assertEqual((result, pauses), ({}, []))
+
+    def test_retries_stop_at_the_callers_deadline(self):
+        outcomes = iter([http_error(502)] * 6)
+        pauses = []
+        clock = iter([0, 100, 190, 300])
+
+        def urlopen(request, timeout):
+            raise next(outcomes)
+
+        api = ci_plan.github('o/r', 't', 'https://api.github.com', pause=pauses.append, deadline=200,
+                             clock=lambda: next(clock))
+        with patch.object(ci_plan.urllib.request, 'urlopen', urlopen), self.assertRaises(SystemExit):
+            quietly(api, 'GET', 'repos/{repo}/x')
+        self.assertLess(len(pauses), 5, 'a retry that would end past the deadline must not start')
 
     def test_a_permission_error_fails_at_once(self):
         with self.assertRaises(SystemExit):
@@ -369,6 +411,7 @@ class FollowTests(unittest.TestCase):
             (self.queue(), self.gate('completed', 'success')),
             (self.queue(top_sha='c' * 40), []),
             (self.queue(top_sha='c' * 40), self.gate('completed', 'failure')),
+            (self.queue(top_sha='c' * 40), []),
         ]
         self.assertEqual(self.follow(rebuilt_meanwhile), 1, 'the old build passed, the rebuilt one failed')
         removed_meanwhile = [(self.queue(), self.gate('completed', 'success')), (self.queue(top=False), [])]
@@ -414,10 +457,18 @@ class FollowTests(unittest.TestCase):
     def test_a_member_that_left_the_queue_unmerged_fails(self):
         self.assertEqual(self.follow([(self.queue(), []), ([], [])], merged=False), 1)
 
+    def test_a_member_follows_the_new_build_when_the_old_one_is_cancelled_by_a_rebuild(self):
+        self.assertEqual(self.follow([
+            (self.queue(), self.gate('completed', 'cancelled')),
+            (self.queue(top_sha='c' * 40), []),
+            (self.queue(top_sha='c' * 40), self.gate('completed', 'success')),
+            (self.queue(top_sha='c' * 40), []),
+        ]), 0)
+
     def test_a_member_fails_when_the_build_it_follows_fails_or_is_cancelled(self):
         for conclusion in ('failure', 'cancelled', 'timed_out'):
             with self.subTest(conclusion=conclusion):
-                self.assertEqual(self.follow([(self.queue(), self.gate('completed', conclusion))]), 1)
+                self.assertEqual(self.follow([(self.queue(), self.gate('completed', conclusion)), (self.queue(), [])]), 1)
 
     def test_a_member_stops_waiting_before_the_queue_gives_up_on_it(self):
         self.assertEqual(self.follow([(self.queue(), [])] * 100, deadline_minutes=3), 1)
@@ -436,7 +487,7 @@ class PlanTests(unittest.TestCase):
 
     def test_a_pull_request_needs_no_api(self):
         self.assertEqual(self.plan('pull_request'), {
-            'mode': 'pr', 'tier': 'true', 'platform': 'false', 'post_merge': 'false', 'follow': 'false'})
+            'mode': 'pr', 'tier': 'true', 'platform': 'false', 'post_merge': 'false'})
 
     def test_a_queue_entry_cancels_the_runs_of_its_dead_merge_groups(self):
         cancelled = []
@@ -468,7 +519,7 @@ class PlanTests(unittest.TestCase):
 
         outputs = self.plan('merge_group', api, MERGE_GROUP_HEAD_REF=f'refs/heads/gh-readonly-queue/main/pr-10-{SHA}',
                             MERGE_GROUP_BASE_REF='refs/heads/main', MERGE_FREEZE='')
-        self.assertEqual((outputs['mode'], outputs['follow'], outputs['tier']), ('follow', 'true', 'false'))
+        self.assertEqual((outputs['mode'], outputs['tier'], outputs['platform']), ('follow', 'false', 'false'))
 
     def test_a_freeze_fails_the_queue_without_reading_it(self):
         def api(method, path, body=None):
@@ -492,14 +543,16 @@ class PlanTests(unittest.TestCase):
             self.fail(f'unexpected call {path}')
         return api
 
-    BUILT = [{'name': 'CI gate', 'conclusion': 'success'}, {'name': ci_plan.FOLLOW_JOB, 'conclusion': 'skipped'}]
+    BUILT = [{'name': 'Plan', 'conclusion': 'success'}, {'name': 'Lint', 'conclusion': 'success'},
+             {'name': 'CI gate', 'conclusion': 'success'}]
 
     def test_a_push_the_queue_built_and_passed_only_mirrors_it(self):
         self.assertEqual(self.plan('push', self.push_api(self.BUILT))['mode'], 'mirror',
                          'a lockfile change too: the daily run refreshes caches, not an hour of repeated tests')
 
     def test_a_push_whose_queue_run_only_followed_runs_everything(self):
-        followed = [{'name': 'CI gate', 'conclusion': 'success'}, {'name': ci_plan.FOLLOW_JOB, 'conclusion': 'success'}]
+        followed = [{'name': 'Plan', 'conclusion': 'success'}, {'name': 'Lint', 'conclusion': 'skipped'},
+                    {'name': 'CI gate', 'conclusion': 'success'}]
         self.assertEqual(self.plan('push', self.push_api(followed))['mode'], 'full')
 
 
@@ -527,15 +580,11 @@ class WorkflowAgreementTests(unittest.TestCase):
         self.assertIsNotNone(gate, 'ci.yml has no gate job')
         needs = re.search(r'^    needs: \[([^\]]+)\]$', gate.group(1), re.M).group(1)
         jobs = {job.strip() for job in needs.split(',')}
-        named = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE | ci_plan.FOLLOW | {'plan'}
+        named = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE | {'plan'}
         self.assertEqual(jobs, named)
         for job in named:
             self.assertRegex(workflow, rf'(?m)^  {re.escape(job)}:$', f'ci.yml has no {job} job')
 
-    def test_the_follow_job_has_the_name_mirror_mode_looks_for(self):
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        follow = re.search(r'^  follow:\n((?:    .*\n|\n)+)', workflow, re.M).group(1)
-        self.assertIn(f'    name: {ci_plan.FOLLOW_JOB}\n', follow)
 
 
 if __name__ == '__main__':

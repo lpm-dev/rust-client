@@ -64,7 +64,6 @@ jobs:
       tier: ${{ steps.plan.outputs.tier }}
       platform: ${{ steps.plan.outputs.platform }}
       post_merge: ${{ steps.plan.outputs.post_merge }}
-      follow: ${{ steps.plan.outputs.follow }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -890,43 +889,27 @@ jobs:
       runner: ubuntu-latest
       rollback-store: true
 
+  # The one check branch protection requires. It counts a skipped job as
+  # passing, so this job runs whatever the others did, and fails unless every
+  # job this run's mode needs passed and no other job failed.
+  #
   # The merge queue builds every entry, each on top of the ones ahead of it,
-  # so a stack's top holds every member's commits. A member whose top is
-  # queued behind it waits for the top's verdict instead of building again,
-  # and fails with it, so a stack lands whole or not at all.
-  follow:
-    needs: plan
-    if: needs.plan.outputs.follow == 'true'
-    name: Wait for the stack's top in the merge queue
+  # so a stack's higher member holds the lower members' commits. A lower
+  # member's gate waits for that build's verdict instead of building again,
+  # and reads the queue a last time just before giving its own, so a stack
+  # lands whole or not at all.
+  gate:
+    name: CI gate
+    needs: [plan, release-check, lint, musl, experimental-http3, workspace-tests, special-tests, macos-build-checks, wiping-allocator-miri, engine-compatibility, windows-platform-backends, windows-clippy, windows-filesystem, macos-workspace-tests, audit-fixtures]
+    if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
-    # The queue gives an entry 180 minutes; the wait stops at 160, so the gate
-    # still reports a verdict in time.
+    # The queue gives an entry 180 minutes; a following member's wait stops
+    # at 160, so its verdict is still reported in time.
     timeout-minutes: 170
     permissions:
       checks: read
       contents: read
       pull-requests: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          sparse-checkout: scripts/ci
-
-      - name: Wait for the stack's top
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
-          BASE_BRANCH: ${{ github.event.merge_group.base_ref }}
-        run: python3 scripts/ci/ci-plan.py follow --branch "${BASE_BRANCH#refs/heads/}" --deadline-minutes 160
-
-  # The one check branch protection requires. It counts a skipped job as
-  # passing, so this job runs whatever the others did, and fails unless every
-  # job this run's mode needs passed and no other job failed.
-  gate:
-    name: CI gate
-    needs: [plan, follow, release-check, lint, musl, experimental-http3, workspace-tests, special-tests, macos-build-checks, wiping-allocator-miri, engine-compatibility, windows-platform-backends, windows-clippy, windows-filesystem, macos-workspace-tests, audit-fixtures]
-    if: ${{ always() && !github.event.pull_request.draft }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -939,7 +922,10 @@ jobs:
           # Read again here: an entry that planned before the freeze was set
           # must not land while a release is being promoted.
           MERGE_FREEZE: ${{ vars.MERGE_FREEZE }}
-        run: python3 scripts/ci/ci-plan.py verdict --mode "$MODE"
+          GITHUB_TOKEN: ${{ github.token }}
+          MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          BASE_BRANCH: ${{ github.event.merge_group.base_ref }}
+        run: python3 scripts/ci/ci-plan.py verdict --mode "$MODE" --branch "${BASE_BRANCH#refs/heads/}" --deadline-minutes 160
 
   realworld-audit:
     name: Real-world project audit

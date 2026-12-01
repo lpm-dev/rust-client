@@ -3,15 +3,17 @@
 give the one verdict branch protection requires.
 
   plan     picks the run's mode from its event and writes the job switches
-  follow   waits for the CI gate of the stack's top in the merge queue
-  verdict  passes only when every job the mode needs succeeded and none failed
+  follow   waits for the CI gate of the build a stack member follows
+  verdict  passes only when every job the mode needs succeeded and none failed;
+           a following stack member first waits for the build it follows
 
 Modes:
   pr      a pull request: the pull request tier
   queue   a merge queue entry: the pull request tier and the platform tier
   follow  a stack member with a higher member being built behind it: the
           queue builds every entry, and the higher build holds this one's
-          commits, so this entry waits for its verdict instead of building
+          commits, so the gate waits for its verdict instead of building, and
+          gives its own straight after the queue still shows that build
   mirror  a push to main of a commit the merge queue built and passed: only
           the post-merge jobs; the daily run refreshes main's caches
   full    any other run on main: every tier
@@ -30,9 +32,6 @@ import urllib.parse
 import urllib.request
 
 GATE = 'CI gate'
-# The follow job's name. A queue run in which it ran only waited for another
-# build, so it is no evidence that its own commit was tested.
-FOLLOW_JOB = "Wait for the stack's top in the merge queue"
 TIER = frozenset({
     'release-check', 'lint', 'musl', 'experimental-http3', 'workspace-tests',
     'special-tests', 'macos-build-checks', 'wiping-allocator-miri',
@@ -40,12 +39,11 @@ TIER = frozenset({
 })
 PLATFORM = frozenset({'windows-filesystem', 'macos-workspace-tests'})
 POST_MERGE = frozenset({'audit-fixtures'})
-FOLLOW = frozenset({'follow'})
 
 EXPECTED = {
     'pr': TIER,
     'queue': TIER | PLATFORM,
-    'follow': FOLLOW,
+    'follow': frozenset(),
     'mirror': POST_MERGE,
     'full': TIER | PLATFORM | POST_MERGE,
     'frozen': frozenset(),
@@ -59,6 +57,7 @@ BUILDING = frozenset({'AWAITING_CHECKS', 'MERGEABLE', 'LOCKED'})
 QUEUE_REF = re.compile(r'(?:^|/)gh-readonly-queue/[^/]+/pr-(\d+)-[0-9a-f]{40}$')
 
 TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
+PLAN_BUDGET_SECONDS = 180
 
 
 def queue_pull_number(head_ref):
@@ -130,7 +129,6 @@ def switches(mode):
         'tier': bool(expected & TIER),
         'platform': bool(expected & PLATFORM),
         'post_merge': bool(expected & POST_MERGE),
-        'follow': bool(expected & FOLLOW),
     }
 
 
@@ -169,13 +167,18 @@ def latest_gate(check_runs):
 
 
 def built_in_queue(jobs):
-    """Whether a successful queue run's jobs show it built its own commit:
-    its gate passed and it did not merely wait for another entry's build."""
+    """Whether a queue run's jobs show it built its own commit and passed: its
+    gate passed and some job besides the plan and the gate ran and passed. A
+    following entry's run has only those two."""
     by_name = {job.get('name'): job.get('conclusion') for job in jobs}
-    return by_name.get(GATE) == 'success' and by_name.get(FOLLOW_JOB) in ('skipped', None)
+    built = any(conclusion == 'success' for name, conclusion in by_name.items() if name not in ('Plan', GATE))
+    return by_name.get(GATE) == 'success' and built
 
 
-def github(repository, token, base, attempts=6, pause=time.sleep):
+def github(repository, token, base, attempts=6, pause=time.sleep, deadline=None, clock=time.monotonic):
+    """A GitHub REST and GraphQL caller that retries server errors, rate
+    limits and dropped connections, and never starts a retry that would end
+    past `deadline`, so its caller still has time to act on the failure."""
     def api(method, path, body=None):
         url = f'{base}/{path.lstrip("/")}'.replace('{repo}', repository)
         for attempt in range(attempts):
@@ -189,7 +192,9 @@ def github(repository, token, base, attempts=6, pause=time.sleep):
                 })
             try:
                 with urllib.request.urlopen(request, timeout=30) as response:
-                    return json.load(response)
+                    # A cancellation is accepted with an empty body.
+                    text = response.read()
+                    return json.loads(text) if text.strip() else {}
             except urllib.error.HTTPError as error:
                 detail = error.read().decode(errors='replace')
                 limited = error.code == 429 or (error.code == 403 and (
@@ -198,10 +203,14 @@ def github(repository, token, base, attempts=6, pause=time.sleep):
                 if not transient or attempt == attempts - 1:
                     raise SystemExit(f'{method} {path} failed: {error.code} {detail}')
                 wait = float(error.headers.get('Retry-After') or 0) or 2 ** attempt * 5
+                failure = f'{error.code}'
             except (urllib.error.URLError, socket.timeout, ConnectionError) as error:
                 if attempt == attempts - 1:
                     raise SystemExit(f'{method} {path} failed: {error}')
                 wait = 2 ** attempt * 5
+                failure = str(error)
+            if deadline is not None and clock() + wait + 30 > deadline:
+                raise SystemExit(f'{method} {path} failed: {failure}, and no time is left to retry')
             print(f'{method} {path}: retrying in {wait:.0f}s', file=sys.stderr)
             pause(wait)
         raise AssertionError('unreachable')
@@ -297,7 +306,10 @@ def run_plan(arguments):
     passed = False
     if event in ('merge_group', 'push'):
         repository = os.environ['GITHUB_REPOSITORY']
-        api = github(repository, os.environ['GITHUB_TOKEN'], os.environ.get('GITHUB_API_URL', 'https://api.github.com'))
+        # The plan job has five minutes; its lookups get three, so a slow API
+        # still leaves time to fall back and write the outputs.
+        api = github(repository, os.environ['GITHUB_TOKEN'], os.environ.get('GITHUB_API_URL', 'https://api.github.com'),
+                     deadline=time.monotonic() + PLAN_BUDGET_SECONDS)
         # A lookup that fails after its retries costs this run its shortcut,
         # never its verdict: the entry builds for itself, the push runs
         # every tier.
@@ -417,14 +429,16 @@ def run_follow(arguments, clock=time.monotonic, pause=time.sleep):
                 return 0 if state == 'pass' else 1
             if state == 'follow':
                 conclusion = verdict_of(detail)
-                if conclusion is not None and conclusion != 'success':
-                    return 1
-                if conclusion == 'success':
+                if conclusion is not None:
+                    # A verdict counts only for a build the queue still holds
+                    # once it is read: a rebuild cancels the old group's run,
+                    # and a dequeued build vouches for nothing.
                     again, after = where()
-                    if again == 'pass' or (again == 'follow' and after['headCommit']['oid'] == detail['headCommit']['oid']):
+                    same = again == 'follow' and after['headCommit']['oid'] == detail['headCommit']['oid']
+                    if again == 'pass' or (same and conclusion == 'success'):
                         return 0
-                    if again == 'fail':
-                        print(after)
+                    if again == 'fail' or same:
+                        print(after if again == 'fail' else f'The build #{number} follows ended {conclusion}.')
                         return 1
                     print(f'The queue changed what vouches for #{number} while its verdict was read; waiting again.')
             else:
@@ -438,8 +452,14 @@ def run_follow(arguments, clock=time.monotonic, pause=time.sleep):
 
 
 def run_verdict(arguments):
+    problems = []
+    if arguments.mode == 'follow':
+        # The gate waits itself, so the queue is read for the last time right
+        # before this entry's verdict is reported.
+        if run_follow(arguments) != 0:
+            problems.append('the build this stack member follows did not pass while the queue still held it')
     freeze = bool(os.environ.get('MERGE_FREEZE', '').strip())
-    problems = verdict(arguments.mode, json.loads(os.environ['NEEDS']), os.environ.get('GITHUB_EVENT_NAME', ''), freeze)
+    problems += verdict(arguments.mode, json.loads(os.environ['NEEDS']), os.environ.get('GITHUB_EVENT_NAME', ''), freeze)
     for problem in problems:
         print(f'::error::{problem}')
     if not problems:
@@ -463,6 +483,9 @@ def main():
 
     judging = commands.add_parser('verdict')
     judging.add_argument('--mode', required=True)
+    judging.add_argument('--branch', default='main')
+    judging.add_argument('--interval', type=float, default=120)
+    judging.add_argument('--deadline-minutes', type=float, default=160)
     judging.set_defaults(run=run_verdict)
 
     arguments = parser.parse_args()
