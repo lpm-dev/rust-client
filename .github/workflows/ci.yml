@@ -53,10 +53,8 @@ jobs:
     name: Plan
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # actions: write lets a merge queue run cancel the runs of its pull
-    # request's dead merge groups, which GitHub leaves running.
     permissions:
-      actions: write
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -77,6 +75,29 @@ jobs:
           MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
           MERGE_FREEZE: ${{ vars.MERGE_FREEZE }}
         run: python3 scripts/ci/ci-plan.py plan --github-output "$GITHUB_OUTPUT"
+
+  # The queue rebuilds an entry under a new ref when one ahead of it leaves,
+  # and GitHub leaves the dead group's run holding runners the new one needs.
+  # Its own job, so only merge queue runs get the token that can cancel. It
+  # decides nothing, so the gate doesn't wait for it.
+  cancel-dead-groups:
+    if: github.event_name == 'merge_group'
+    name: Cancel this entry's dead merge groups
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/ci
+
+      - name: Cancel the runs of dead merge groups
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+        run: python3 scripts/ci/ci-plan.py cancel
 
   # The Windows filesystem gate and the focused macOS workspace tests take
   # most of a run's runner time, so they run in the merge queue, on the commit

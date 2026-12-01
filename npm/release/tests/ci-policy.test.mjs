@@ -218,8 +218,8 @@ test("the CI workflow token can only read the repository", () => {
     if (grant[1].trim() === "{}") continue;
     assert.equal(grant[1].trim(), "", `job ${id} grants an unexpected token: ${grant[0]}`);
     for (const line of grant[2].trim().split("\n")) {
-      // The plan cancels the runs of a pull request's dead merge groups.
-      if (id === "plan" && line.trim() === "actions: write") continue;
+      // Only merge queue runs cancel the runs of their dead merge groups.
+      if (id === "cancel-dead-groups" && line.trim() === "actions: write") continue;
       assert.match(line.trim(), /^[a-z-]+: read$/, `job ${id} widens the workflow token beyond reading: ${line.trim()}`);
     }
   }
@@ -282,7 +282,7 @@ function skipsPullRequests(condition) {
   return condition
     .split(" || ")
     .every((clause) =>
-      /^github\.event_name == '(?:push|schedule|workflow_dispatch)'$/.test(clause) ||
+      /^github\.event_name == '(?:push|schedule|workflow_dispatch|merge_group)'$/.test(clause) ||
       /^github\.event\.schedule == '[^']+'$/.test(clause));
 }
 
@@ -328,11 +328,16 @@ test("every gated job waits for the plan and runs only when its tier is switched
   assert.doesNotMatch(reusableCall(ciJob(ci, "macos-workspace-tests")), /suite: full/, "release verification runs the full macOS suite");
 });
 
-test("the plan reads the merge group and the freeze switch, and writes nothing but run cancellations", () => {
+test("the plan only reads, and only merge queue runs can cancel runs, and nothing else", () => {
   const plan = ciJob(readCiWorkflow(), "plan");
   assert.ok(plan, "missing plan job");
   assert.match(plan, /^    if: \$\{\{ !github\.event\.pull_request\.draft \}\}$/m);
-  assert.match(plan, /^    permissions:\n      actions: write\n      contents: read\n      pull-requests: read\n/m);
+  assert.match(plan, /^    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n/m);
+  const cancel = ciJob(readCiWorkflow(), "cancel-dead-groups");
+  assert.ok(cancel, "missing the job that cancels dead merge-group runs");
+  assert.match(cancel, /^    if: github\.event_name == 'merge_group'$/m, "only merge queue runs may get a token that cancels runs");
+  assert.match(cancel, /^    permissions:\n      actions: write\n      contents: read\n/m);
+  assert.match(ciStep(cancel, "Cancel the runs of dead merge groups") ?? "", /^        run: python3 scripts\/ci\/ci-plan\.py cancel$/m);
   assert.doesNotMatch(
     planScript().replace(/api\('POST', f'repos\/\{\{repo\}\}\/actions\/runs\/\{run\}\/cancel'\)/, ""),
     /api\('(?:POST|PUT|PATCH|DELETE)', f?'repos/,
@@ -687,7 +692,8 @@ test("every ci.yml job that can run in the merge queue feeds the gate", () => {
       /^github\.event_name == '(?:push|schedule|workflow_dispatch)'$/.test(clause) ||
       /^github\.event\.schedule == '[^']+'$/.test(clause));
   for (const [id, job] of workflowJobs(ci)) {
-    if (id === "gate" || needs.has(id)) continue;
+    // Cancelling dead runs decides nothing, and only warns when it fails.
+    if (id === "gate" || id === "cancel-dead-groups" || needs.has(id)) continue;
     assert.ok(outsideQueue(job.match(/^    if: (.*)$/m)?.[1]), `${id} can run in the merge queue without the gate waiting for it`);
   }
 });

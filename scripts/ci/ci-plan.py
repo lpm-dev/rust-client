@@ -3,6 +3,7 @@
 give the one verdict branch protection requires.
 
   plan     picks the run's mode from its event and writes the job switches
+  cancel   cancels the runs of a queue entry's dead merge groups
   follow   waits for the CI gate of the build a stack member follows
   verdict  passes only when every job the mode needs succeeded and none failed;
            a following stack member first waits for the build it follows
@@ -20,6 +21,7 @@ Modes:
   frozen  a merge queue entry while MERGE_FREEZE is set: fails
 """
 import argparse
+import http.client
 import json
 import os
 import random
@@ -204,7 +206,7 @@ def github(repository, token, base, attempts=6, pause=time.sleep, deadline=None,
                     raise SystemExit(f'{method} {path} failed: {error.code} {detail}')
                 wait = float(error.headers.get('Retry-After') or 0) or 2 ** attempt * 5
                 failure = f'{error.code}'
-            except (urllib.error.URLError, socket.timeout, ConnectionError) as error:
+            except (urllib.error.URLError, socket.timeout, ConnectionError, http.client.HTTPException, ValueError) as error:
                 if attempt == attempts - 1:
                     raise SystemExit(f'{method} {path} failed: {error}')
                 wait = 2 ** attempt * 5
@@ -299,6 +301,20 @@ def cancel_superseded(api, number, own_sha, current_run):
             api('POST', f'repos/{{repo}}/actions/runs/{run}/cancel')
 
 
+def run_cancel(arguments):
+    """Cancel this queue entry's dead merge groups' runs. A failure costs
+    runner time, never a verdict, so it only warns."""
+    repository = os.environ['GITHUB_REPOSITORY']
+    api = github(repository, os.environ['GITHUB_TOKEN'], os.environ.get('GITHUB_API_URL', 'https://api.github.com'),
+                 deadline=time.monotonic() + PLAN_BUDGET_SECONDS)
+    try:
+        cancel_superseded(api, queue_pull_number(os.environ['MERGE_GROUP_HEAD_REF']), os.environ['GITHUB_SHA'],
+                          os.environ.get('GITHUB_RUN_ID', '0'))
+    except SystemExit as error:
+        print(f'::warning::Could not cancel the runs of dead merge groups: {error}')
+    return 0
+
+
 def run_plan(arguments):
     event = os.environ['GITHUB_EVENT_NAME']
     freeze = bool(os.environ.get('MERGE_FREEZE', '').strip())
@@ -316,10 +332,6 @@ def run_plan(arguments):
         if event == 'merge_group':
             number = queue_pull_number(os.environ['MERGE_GROUP_HEAD_REF'])
             branch = os.environ['MERGE_GROUP_BASE_REF'].removeprefix('refs/heads/')
-            try:
-                cancel_superseded(api, number, os.environ['GITHUB_SHA'], os.environ.get('GITHUB_RUN_ID', '0'))
-            except SystemExit as error:
-                print(f'::warning::Could not cancel the runs of dead merge groups: {error}')
             if not freeze:
                 try:
                     queue_top = stack_top(queue_entries(api, repository, branch), number, branch)
@@ -474,6 +486,9 @@ def main():
     planning = commands.add_parser('plan')
     planning.add_argument('--github-output')
     planning.set_defaults(run=run_plan)
+
+    cancelling = commands.add_parser('cancel')
+    cancelling.set_defaults(run=run_cancel)
 
     following = commands.add_parser('follow')
     following.add_argument('--branch', default='main')

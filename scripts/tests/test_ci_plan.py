@@ -293,6 +293,14 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(pauses[2], 7.0, 'Retry-After must be honoured')
         self.assertEqual(len(pauses), 4)
 
+    def test_a_garbled_or_cut_off_response_is_retried(self):
+        import http.client
+        result, pauses = self.call([
+            ValueError('Expecting value: line 1 column 1 (char 0)'),
+            http.client.IncompleteRead(b'{"o'),
+            '{"ok": true}'])
+        self.assertEqual((result, len(pauses)), ({'ok': True}, 2))
+
     def test_an_empty_accepted_response_is_an_empty_result(self):
         result, pauses = self.call([''])
         self.assertEqual((result, pauses), ({}, []))
@@ -493,8 +501,6 @@ class PlanTests(unittest.TestCase):
         cancelled = []
 
         def api(method, path, body=None):
-            if path == 'graphql':
-                return {'data': {'repository': {'mergeQueue': {'entries': {'nodes': []}}}}}
             if method == 'GET':
                 self.assertIn('event=merge_group', path)
                 return {'workflow_runs': [
@@ -502,10 +508,31 @@ class PlanTests(unittest.TestCase):
             cancelled.append(path)
             return {}
 
-        self.plan('merge_group', api, MERGE_GROUP_HEAD_REF=f'gh-readonly-queue/main/pr-10-{SHA}',
-                  MERGE_GROUP_BASE_REF='refs/heads/main', MERGE_FREEZE='', GITHUB_RUN_ID='9')
+        env = {'GITHUB_REPOSITORY': 'o/r', 'GITHUB_TOKEN': 't', 'GITHUB_SHA': SHA, 'GITHUB_RUN_ID': '9',
+               'MERGE_GROUP_HEAD_REF': f'gh-readonly-queue/main/pr-10-{SHA}'}
+        with patch.dict(os.environ, env), patch.object(ci_plan, 'github', return_value=api):
+            status = quietly(ci_plan.run_cancel, ci_plan.argparse.Namespace())
+        self.assertEqual(status, 0)
         self.assertEqual(cancelled, ['repos/{repo}/actions/runs/5/cancel'] * 2,
                          'one cancel per status listed: queued and in progress')
+
+    def test_a_failed_cancellation_only_warns(self):
+        def api(method, path, body=None):
+            raise SystemExit('GET runs failed: 503')
+        env = {'GITHUB_REPOSITORY': 'o/r', 'GITHUB_TOKEN': 't', 'GITHUB_SHA': SHA, 'GITHUB_RUN_ID': '9',
+               'MERGE_GROUP_HEAD_REF': f'gh-readonly-queue/main/pr-10-{SHA}'}
+        with patch.dict(os.environ, env), patch.object(ci_plan, 'github', return_value=api):
+            self.assertEqual(quietly(ci_plan.run_cancel, ci_plan.argparse.Namespace()), 0)
+
+    def test_the_plan_writes_nothing(self):
+        def api(method, path, body=None):
+            self.assertEqual(method if path != 'graphql' else 'GET', 'GET', f'the plan wrote {path}')
+            if path == 'graphql':
+                return {'data': {'repository': {'mergeQueue': {'entries': {'nodes': []}}}}}
+            return {'workflow_runs': [
+                {'id': 5, 'head_branch': f'gh-readonly-queue/main/pr-10-{"1" * 40}', 'head_sha': 'e' * 40}]}
+        self.plan('merge_group', api, MERGE_GROUP_HEAD_REF=f'gh-readonly-queue/main/pr-10-{SHA}',
+                  MERGE_GROUP_BASE_REF='refs/heads/main', MERGE_FREEZE='', GITHUB_RUN_ID='9')
 
     def test_a_stack_member_in_the_queue_follows_the_top_build(self):
         entries = [entry(1, 10, 'bottom', 'main'), entry(2, 11, 'top', 'bottom', sha=TOP_SHA)]
