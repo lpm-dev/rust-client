@@ -267,19 +267,22 @@ fn active_runtime_overrides(
         });
     }
     let requested_socket_firewall = crate::socket_config::firewall_request(&global)?;
-    if requested_socket_firewall.enabled != effective.posture.socket_firewall() {
+    let socket_firewall_source = match requested_socket_firewall.source {
+        crate::socket_config::FirewallRequestSource::Env => {
+            Some(crate::socket_config::FIREWALL_ENV)
+        }
+        crate::socket_config::FirewallRequestSource::Config => {
+            Some("~/.lpm/config.toml [socket].firewall")
+        }
+        crate::socket_config::FirewallRequestSource::Default => None,
+    };
+    if let Some(source) = socket_firewall_source
+        && requested_socket_firewall.enabled != effective.posture.socket_firewall()
+    {
         overrides.push(RuntimeOverride {
             control: crate::socket_config::FIREWALL_SETTING.to_string(),
             value: requested_socket_firewall.enabled.to_string(),
-            source: match requested_socket_firewall.source {
-                crate::socket_config::FirewallRequestSource::Env => {
-                    crate::socket_config::FIREWALL_ENV.to_string()
-                }
-                crate::socket_config::FirewallRequestSource::Config
-                | crate::socket_config::FirewallRequestSource::Default => {
-                    "~/.lpm/config.toml [socket].firewall".to_string()
-                }
-            },
+            source: source.to_string(),
         });
     }
     Ok(overrides)

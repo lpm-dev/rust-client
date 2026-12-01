@@ -672,6 +672,40 @@ fn security_status_reports_the_socket_dev_firewall_turned_on_and_the_approved_po
 }
 
 #[test]
+fn security_status_lists_no_override_when_the_config_leaves_the_socket_dev_firewall_to_the_managed_policy()
+ {
+    let project = TempProject::empty(r#"{"name":"security-test","version":"1.0.0"}"#);
+    let policy_path = project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(&policy_path, "[socket]\nfirewall = true\n").unwrap();
+
+    let output = lpm(&project)
+        .args(["--json", "security", "status"])
+        .output()
+        .expect("failed to run lpm --json security status");
+
+    let envelope = json_output(&output, "lpm --json security status");
+    assert_eq!(
+        envelope["status"]["effective_floor"]["socket_firewall"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        envelope["status"]["floor_sources"]["socket_firewall"],
+        serde_json::json!("managed-policy")
+    );
+    let overrides = envelope["status"]["active_runtime_overrides"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        overrides
+            .iter()
+            .all(|row| row["control"] != "socket.firewall"),
+        "an unset key leaves the managed value in force: {overrides:?}"
+    );
+}
+
+#[test]
 fn security_lock_rejects_empty_package_filter() {
     let project = TempProject::empty(r#"{"name":"security-test","version":"1.0.0"}"#);
 
