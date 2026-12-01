@@ -2080,8 +2080,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn directories_to_create_are_named_by_their_real_path_and_never_through_a_link_that_leads_nowhere_in_the_project()
-     {
+    fn directories_to_create_are_named_through_links_only_when_they_lead_into_the_project() {
         let project = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();

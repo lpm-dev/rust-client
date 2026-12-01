@@ -1643,6 +1643,7 @@ async fn a_failed_source_add_removes_the_directories_it_created_behind_an_in_pro
     );
 }
 
+#[cfg(unix)]
 async fn mount_nested_source_package(mock: &MockRegistry) {
     let tarball = make_source_pkg_tarball(
         "nested-source",
