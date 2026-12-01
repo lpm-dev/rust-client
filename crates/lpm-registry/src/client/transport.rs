@@ -1394,13 +1394,12 @@ impl FailedResponse {
 
 /// The seconds a 429's `Retry-After` asks to wait, in seconds or as an HTTP
 /// date, for a change that isn't retried and reports the wait instead.
-pub(super) fn retry_after_seconds(response: &reqwest::Response) -> u64 {
+pub(super) fn retry_after_seconds(response: &reqwest::Response) -> Option<u64> {
     response
         .headers()
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| super::error_body::retry_after_secs(value, std::time::SystemTime::now()))
-        .unwrap_or(1)
 }
 
 /// Exponential backoff with capped delay.

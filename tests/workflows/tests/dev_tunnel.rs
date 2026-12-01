@@ -2123,6 +2123,35 @@ async fn tunnel_claim_reports_the_registrys_refusal_and_reason_under_json() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tunnel_claim_rate_limited_without_a_wait_keeps_the_registrys_message_and_names_no_wait() {
+    let output = tunnel_domain_refusal(
+        "POST",
+        429,
+        serde_json::json!({
+            "error": "Too many domain changes. Try again later.",
+            "reason": "rate_limited"
+        }),
+        &["--json", "tunnel", "claim", "busy.lpm.llc"],
+    )
+    .await;
+
+    assert!(!output.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    insta::assert_json_snapshot!(envelope, @r#"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error_code": "tunnel_domain",
+      "error": {
+        "code": "TUNNEL_DOMAIN",
+        "reason": "rate_limited",
+        "message": "Too many domain changes. Try again later."
+      }
+    }
+    "#);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tunnel_claim_shows_the_registrys_refusal_instead_of_its_raw_answer() {
     let output = tunnel_domain_refusal(
         "POST",

@@ -14,7 +14,8 @@ fn session_answer(response: reqwest::Response) -> Result<reqwest::Response, LpmE
 }
 
 /// The Registry's refusal of a tunnel domain claim or release: its own
-/// message and reason, or the status when its answer gives neither.
+/// message and reason, or the status when its answer gives neither. A
+/// `rate_limited` reason with a `Retry-After` wait is a rate limit.
 async fn tunnel_domain_refusal(response: reqwest::Response) -> LpmError {
     let status = response.status().as_u16();
     let retry_after_secs = retry_after_seconds(&response);
@@ -29,7 +30,11 @@ async fn tunnel_domain_refusal(response: reqwest::Response) -> LpmError {
     let reason = field("reason")
         .filter(|reason| is_refusal_reason(reason))
         .map(str::to_owned);
-    if reason.as_deref() == Some("rate_limited") {
+    // Without a wait to name, the refusal keeps its message and its
+    // `rate_limited` reason rather than a wait LPM would invent.
+    if reason.as_deref() == Some("rate_limited")
+        && let Some(retry_after_secs) = retry_after_secs
+    {
         return LpmError::RateLimited { retry_after_secs };
     }
     let message = field("error").map_or_else(
