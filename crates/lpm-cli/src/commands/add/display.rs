@@ -145,6 +145,7 @@ pub(super) struct ChangeCounts {
     pub files_updated: usize,
     pub files_removed: usize,
     pub dependencies_added: usize,
+    pub dependencies_updated: usize,
     pub dependencies_removed: usize,
 }
 
@@ -167,7 +168,10 @@ impl ChangeCounts {
         };
         let groups = [
             ("added", counted(self.files_added, self.dependencies_added)),
-            ("updated", counted(self.files_updated, 0)),
+            (
+                "updated",
+                counted(self.files_updated, self.dependencies_updated),
+            ),
             (
                 "removed",
                 counted(self.files_removed, self.dependencies_removed),
@@ -204,27 +208,28 @@ mod tests {
 
     #[test]
     fn the_summary_names_only_what_changed() {
-        let counts = |files_added,
-                      files_updated,
-                      files_removed,
-                      dependencies_added,
-                      dependencies_removed| {
+        let counts = |files: [usize; 3], dependencies: [usize; 3]| {
             ChangeCounts {
-                files_added,
-                files_updated,
-                files_removed,
-                dependencies_added,
-                dependencies_removed,
+                files_added: files[0],
+                files_updated: files[1],
+                files_removed: files[2],
+                dependencies_added: dependencies[0],
+                dependencies_updated: dependencies[1],
+                dependencies_removed: dependencies[2],
             }
             .describe()
         };
 
-        assert_eq!(counts(1, 0, 0, 2, 0), "added 1 file and 2 dependencies");
-        assert_eq!(counts(2, 0, 0, 0, 0), "added 2 files");
         assert_eq!(
-            counts(0, 1, 2, 0, 1),
+            counts([1, 0, 0], [2, 0, 0]),
+            "added 1 file and 2 dependencies"
+        );
+        assert_eq!(counts([2, 0, 0], [0, 0, 0]), "added 2 files");
+        assert_eq!(
+            counts([0, 1, 2], [0, 0, 1]),
             "updated 1 file, removed 2 files and 1 dependency"
         );
-        assert_eq!(counts(0, 0, 0, 0, 0), "nothing changed");
+        assert_eq!(counts([0, 0, 0], [0, 2, 0]), "updated 2 dependencies");
+        assert_eq!(counts([0, 0, 0], [0, 0, 0]), "nothing changed");
     }
 }

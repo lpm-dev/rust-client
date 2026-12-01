@@ -1825,7 +1825,7 @@ async fn run_locked(
         // below surfaces what the user should add themselves.
         DependencyOutcome {
             requirements: Vec::new(),
-            inserted: Vec::new(),
+            written: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
         }
@@ -1838,7 +1838,7 @@ async fn run_locked(
         }
         DependencyOutcome {
             requirements: Vec::new(),
-            inserted: Vec::new(),
+            written: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
         }
@@ -1871,12 +1871,19 @@ async fn run_locked(
             .await?,
         );
     }
-    let installed_deps = &dependency_outcome.inserted;
-    let dep_count = installed_deps.len();
+    let written_dependencies = &dependency_outcome.written;
     if !json_output {
         let dev = |section: &str| (section == "devDependencies").then_some("(dev)");
-        for dependency in installed_deps {
-            install_ui::plus(&dependency.name, &dependency.spec, dev(&dependency.section));
+        for dependency in written_dependencies {
+            let section = dev(dependency.section);
+            match dependency.change {
+                dependencies::DependencyChange::Added => {
+                    install_ui::plus(&dependency.name, &dependency.spec, section);
+                }
+                dependencies::DependencyChange::Updated => {
+                    install_ui::tilde(&dependency.name, &dependency.spec, section);
+                }
+            }
         }
         for dependency in &removed_stale_dependencies {
             install_ui::minus(&dependency.name, None, dev(&dependency.section));
@@ -2151,7 +2158,7 @@ async fn run_locked(
                 .to_string(),
             files_copied: copied,
             files_skipped: skipped,
-            dependencies_installed: dep_count,
+            dependencies_installed: written_dependencies.len(),
             external_imports: &external_imports,
             unresolved_imports: &unresolved_imports,
             config: &inline_config,
@@ -2204,7 +2211,14 @@ async fn run_locked(
                 .iter()
                 .filter(|change| change.action == plan::StaleFileAction::Remove)
                 .count(),
-            dependencies_added: dep_count,
+            dependencies_added: written_dependencies
+                .iter()
+                .filter(|dependency| dependency.change == dependencies::DependencyChange::Added)
+                .count(),
+            dependencies_updated: written_dependencies
+                .iter()
+                .filter(|dependency| dependency.change == dependencies::DependencyChange::Updated)
+                .count(),
             dependencies_removed: removed_stale_dependencies.len(),
         };
         let elapsed = install_ui::green(&install_ui::format_duration(add_started.elapsed()));

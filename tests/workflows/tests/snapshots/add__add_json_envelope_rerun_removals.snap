@@ -1,0 +1,42 @@
+---
+source: tests/workflows/tests/add.rs
+expression: envelope
+---
+{
+  "success": true,
+  "package": {
+    "name": "rerun-snap-source",
+    "version": "2.0.0",
+    "ecosystem": "js"
+  },
+  "files": [
+    {
+      "src": "a.ts",
+      "dest": "a.ts",
+      "action": "skip"
+    }
+  ],
+  "install_path": "vendor",
+  "files_copied": 0,
+  "files_skipped": 1,
+  "dependencies_installed": 0,
+  "external_imports": [],
+  "unresolved_imports": [],
+  "config": {},
+  "alias": null,
+  "warnings": [],
+  "errors": [],
+  "stale_files": [
+    {
+      "path": "vendor/b.ts",
+      "action": "remove"
+    }
+  ],
+  "dependencies_removed": [
+    {
+      "name": "rerun-snap-leaf",
+      "section": "dependencies",
+      "spec": "1.0.0"
+    }
+  ]
+}

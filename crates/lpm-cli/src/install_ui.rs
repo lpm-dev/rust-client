@@ -887,6 +887,12 @@ pub fn plus(name: &str, version: &str, hint: Option<&str>) {
     diff_entry(&"+".green(), name, Some(version), hint);
 }
 
+/// Change diff entry: `~ {name}@{version}{?hint}`, for an entry that
+/// stays but now reads differently.
+pub fn tilde(name: &str, version: &str, hint: Option<&str>) {
+    diff_entry(&"~".yellow(), name, Some(version), hint);
+}
+
 /// Removal diff entry: `- {name}{?@version}{?hint}`.
 ///
 /// Used by uninstall / prune style flows. `name` renders unstyled; the

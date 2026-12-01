@@ -14,6 +14,23 @@ pub(super) struct DependencyRequirement {
     pub inserted: bool,
 }
 
+/// Whether an add wrote a new package.json entry or changed one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DependencyChange {
+    Added,
+    /// A new range, or a move to another section.
+    Updated,
+}
+
+/// A package.json entry an add wrote, as it now stands.
+#[derive(Debug, Clone)]
+pub(super) struct WrittenDependency {
+    pub name: String,
+    pub spec: String,
+    pub section: &'static str,
+    pub change: DependencyChange,
+}
+
 /// A dependency `lpm add` plans to install, and whether the package needs
 /// it to run or only to develop.
 #[derive(Debug, Clone)]
@@ -38,9 +55,8 @@ pub(super) struct DependencyOwnership<'a> {
 
 pub(super) struct DependencyOutcome {
     pub requirements: Vec<DependencyRequirement>,
-    /// The entries the add wrote to package.json, with the section each
-    /// went to.
-    pub inserted: Vec<DependencyRequirement>,
+    /// The entries the add wrote to package.json.
+    pub written: Vec<WrittenDependency>,
     /// The install that delivered the dependencies, when one ran.
     pub completion: crate::commands::install::InstallCompletion,
     /// Entries other source packages' records list that now read
@@ -347,7 +363,7 @@ pub(super) async fn handle_dependencies(
     if entries.is_empty() {
         return Ok(DependencyOutcome {
             requirements: Vec::new(),
-            inserted: Vec::new(),
+            written: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
         });
@@ -369,7 +385,7 @@ pub(super) async fn handle_dependencies(
             );
             return Ok(DependencyOutcome {
                 requirements: Vec::new(),
-                inserted: Vec::new(),
+                written: Vec::new(),
                 completion: crate::commands::install::InstallCompletion::confirmed(),
                 moved: Vec::new(),
             });
@@ -616,7 +632,7 @@ pub(super) async fn handle_dependencies(
     // LPM lockfiles, the selected PM's lockfile, every Step-8 dest
     // file) and invalidating `.lpm/install-hash`.
     let mut requirements = Vec::with_capacity(planned.len());
-    let mut inserted = Vec::with_capacity(entries_needing_spec.len());
+    let mut written = Vec::with_capacity(entries_needing_spec.len());
     let mut moved = Vec::new();
     {
         let object = doc.as_object_mut().ok_or_else(|| {
@@ -663,11 +679,11 @@ pub(super) async fn handle_dependencies(
                             serde_json::Value::String(desired_spec.clone()),
                         );
                         doc_mutated = true;
-                        inserted.push(DependencyRequirement {
+                        written.push(WrittenDependency {
                             name: name.clone(),
                             spec: desired_spec.clone(),
-                            section: desired_section.to_string(),
-                            inserted: true,
+                            section: desired_section,
+                            change: DependencyChange::Updated,
                         });
                     } else if previous_spec != *desired_spec {
                         object
@@ -679,11 +695,11 @@ pub(super) async fn handle_dependencies(
                                 serde_json::Value::String(desired_spec.clone()),
                             );
                         doc_mutated = true;
-                        inserted.push(DependencyRequirement {
+                        written.push(WrittenDependency {
                             name: name.clone(),
                             spec: desired_spec.clone(),
-                            section: desired_section.to_string(),
-                            inserted: true,
+                            section: desired_section,
+                            change: DependencyChange::Updated,
                         });
                     }
                     requirements.push(DependencyRequirement {
@@ -707,7 +723,12 @@ pub(super) async fn handle_dependencies(
                         spec: spec.clone(),
                         section: "dependencies",
                     });
-                    inserted.push((name.clone(), spec.clone()));
+                    written.push(WrittenDependency {
+                        name: name.clone(),
+                        spec: spec.clone(),
+                        section: "dependencies",
+                        change: DependencyChange::Updated,
+                    });
                     requirements.push(DependencyRequirement {
                         name,
                         spec,
@@ -735,6 +756,12 @@ pub(super) async fn handle_dependencies(
                         .expect("the owned entry was found in its section")
                         .remove(&name);
                     doc_mutated = true;
+                    written.push(WrittenDependency {
+                        name: name.clone(),
+                        spec: kept_spec.clone(),
+                        section: kept_section,
+                        change: DependencyChange::Updated,
+                    });
                     requirements.push(DependencyRequirement {
                         name,
                         spec: kept_spec,
@@ -752,11 +779,11 @@ pub(super) async fn handle_dependencies(
                         serde_json::Value::String(desired_spec.clone()),
                     );
                     doc_mutated = true;
-                    inserted.push(DependencyRequirement {
+                    written.push(WrittenDependency {
                         name: name.clone(),
                         spec: desired_spec.clone(),
-                        section: section.to_string(),
-                        inserted: true,
+                        section,
+                        change: DependencyChange::Added,
                     });
                     requirements.push(DependencyRequirement {
                         name: name.clone(),
@@ -807,7 +834,7 @@ pub(super) async fn handle_dependencies(
 
     Ok(DependencyOutcome {
         requirements,
-        inserted,
+        written,
         completion,
         moved,
     })
