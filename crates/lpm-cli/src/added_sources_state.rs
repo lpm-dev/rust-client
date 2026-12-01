@@ -21,8 +21,12 @@ use std::path::{Path, PathBuf};
 pub const SCHEMA_VERSION: u32 = 3;
 /// The committed record's name, at the project root.
 pub const FILENAME: &str = "lpm-sources.json";
-/// The committed record's format version.
+/// The committed record's format version while no package in it holds
+/// saved answers, so older `lpm` keeps reading the projects that don't
+/// use them.
 const RECORD_SCHEMA_VERSION: u32 = 1;
+/// The format version of a record that holds saved answers.
+const RECORD_SCHEMA_VERSION_WITH_ANSWERS: u32 = 2;
 const LEGACY_FILENAME: &str = "added-sources.json";
 const BACKUP_DIRECTORY: &str = "added-source-backups";
 
@@ -63,6 +67,10 @@ pub struct AddedSourceRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub skill_package_short: Option<String>,
+    /// The answers the delivery used, which a later `lpm add` of the
+    /// package starts from.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config: lpm_source_config::Answers,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +153,10 @@ impl AddedSourcesState {
         true
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a delivery record names each part of what one lpm add delivered"
+    )]
     pub fn record_package_delivery(
         &mut self,
         package: &str,
@@ -153,10 +165,12 @@ impl AddedSourcesState {
         created_directories: impl IntoIterator<Item = PathBuf>,
         dependencies: Option<Vec<(String, AddedSourceDependency)>>,
         skill_package_short: Option<&str>,
+        config: lpm_source_config::Answers,
     ) {
         self.schema_version = SCHEMA_VERSION;
         let entry = self.packages.entry(package.to_string()).or_default();
         entry.version = Some(version.to_string());
+        entry.config = config;
         entry.files = files.into_iter().collect();
         entry.created_directories = created_directories.into_iter().collect();
         if let Some(dependencies) = dependencies {
@@ -925,6 +939,7 @@ fn parse_state(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError>
                         created_directories: BTreeSet::new(),
                         dependencies: BTreeMap::new(),
                         skill_package_short: record.skill_package_short,
+                        config: lpm_source_config::Answers::new(),
                     },
                 )
             })
@@ -1055,6 +1070,8 @@ struct SourcesRecordPackage {
     dependencies: BTreeMap<String, AddedSourceDependency>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     skills: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    config: lpm_source_config::Answers,
 }
 
 /// A delivered file. `originalDigest` and `originalMode` describe the file
@@ -1102,13 +1119,37 @@ fn to_record(state: &AddedSourcesState) -> Result<SourcesRecord, LpmError> {
                     .collect::<Result<_, _>>()?,
                 dependencies: record.dependencies.clone(),
                 skills: record.skill_package_short.clone(),
+                config: record.config.clone(),
             },
         );
     }
+    let schema_version = if packages.values().any(|package| !package.config.is_empty()) {
+        RECORD_SCHEMA_VERSION_WITH_ANSWERS
+    } else {
+        RECORD_SCHEMA_VERSION
+    };
     Ok(SourcesRecord {
-        schema_version: RECORD_SCHEMA_VERSION,
+        schema_version,
         packages,
     })
+}
+
+/// Why a record didn't parse, by where, without serde's message: it can
+/// quote a value, and a saved answer can be a credential.
+fn record_parse_error(path: &Path, error: &serde_json::Error) -> LpmError {
+    let problem = match error.classify() {
+        serde_json::error::Category::Data => "doesn't match the source record format",
+        serde_json::error::Category::Io => "couldn't be read",
+        serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
+            "isn't valid JSON"
+        }
+    };
+    LpmError::SourcePackage(format!(
+        "failed to parse {}: it {problem} at line {}, column {}",
+        path.display(),
+        error.line(),
+        error.column()
+    ))
 }
 
 fn parse_record(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError> {
@@ -1116,14 +1157,8 @@ fn parse_record(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError
         LpmError::SourcePackage(format!("failed to parse {}: {error}", path.display()))
     };
     let record: SourcesRecord =
-        serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
-    if record.schema_version != RECORD_SCHEMA_VERSION {
-        return Err(LpmError::SourcePackage(format!(
-            "{} uses schema version {} but this lpm binary reads version {RECORD_SCHEMA_VERSION}",
-            path.display(),
-            record.schema_version,
-        )));
-    }
+        serde_json::from_slice(bytes).map_err(|error| record_parse_error(path, &error))?;
+    check_record_schema_version(path, record.schema_version)?;
     let mut packages = BTreeMap::new();
     for (package, entry) in record.packages {
         let mut files = BTreeMap::new();
@@ -1161,6 +1196,7 @@ fn parse_record(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError
                     .map_err(invalid)?,
                 dependencies: entry.dependencies,
                 skill_package_short: entry.skills,
+                config: entry.config,
             },
         );
     }
@@ -1193,27 +1229,36 @@ struct SourcesRecordPackageSkillVersion {
     _dependencies: serde::de::IgnoredAny,
     #[serde(default)]
     skills: Option<String>,
+    #[serde(default, rename = "config")]
+    _config: serde::de::IgnoredAny,
 }
 
 fn parse_record_skill_versions(
     path: &Path,
     bytes: &[u8],
 ) -> Result<PackageSkillVersions, LpmError> {
-    let record: SourcesRecordSkillVersions = serde_json::from_slice(bytes).map_err(|error| {
-        LpmError::SourcePackage(format!("failed to parse {}: {error}", path.display()))
-    })?;
-    if record.schema_version != RECORD_SCHEMA_VERSION {
-        return Err(LpmError::SourcePackage(format!(
-            "{} uses schema version {} but this lpm binary reads version {RECORD_SCHEMA_VERSION}",
-            path.display(),
-            record.schema_version,
-        )));
-    }
+    let record: SourcesRecordSkillVersions =
+        serde_json::from_slice(bytes).map_err(|error| record_parse_error(path, &error))?;
+    check_record_schema_version(path, record.schema_version)?;
     Ok(record
         .packages
         .into_iter()
         .map(|(name, package)| (name, package.skills.zip(package.version)))
         .collect())
+}
+
+fn check_record_schema_version(path: &Path, version: u32) -> Result<(), LpmError> {
+    if matches!(
+        version,
+        RECORD_SCHEMA_VERSION | RECORD_SCHEMA_VERSION_WITH_ANSWERS
+    ) {
+        return Ok(());
+    }
+    Err(LpmError::SourcePackage(format!(
+        "{} uses schema version {version} but this lpm binary reads versions \
+         {RECORD_SCHEMA_VERSION} and {RECORD_SCHEMA_VERSION_WITH_ANSWERS}",
+        path.display(),
+    )))
 }
 
 /// A project-relative path as the record stores it: its names joined by
@@ -1295,6 +1340,7 @@ mod tests {
             [PathBuf::from("custom"), PathBuf::from("custom/widgets")],
             None,
             None,
+            Default::default(),
         );
 
         write_state(dir.path(), &state).unwrap();
@@ -1355,6 +1401,7 @@ mod tests {
             [PathBuf::from("src").join("components")],
             None,
             Some("owner.ui"),
+            Default::default(),
         );
 
         write_state(dir.path(), &state).unwrap();
@@ -1407,6 +1454,7 @@ mod tests {
             [PathBuf::from("src")],
             None,
             Some("owner.ui"),
+            Default::default(),
         );
         state.record_package_delivery(
             "plain-source",
@@ -1418,6 +1466,7 @@ mod tests {
             [],
             None,
             None,
+            Default::default(),
         );
         write_state(dir.path(), &state).unwrap();
 
@@ -1431,7 +1480,7 @@ mod tests {
     fn skill_versions_reject_an_unknown_schema_or_field() {
         let dir = tempdir().unwrap();
         for record in [
-            r#"{"schemaVersion":2,"packages":{}}"#,
+            r#"{"schemaVersion":3,"packages":{}}"#,
             r#"{"schemaVersion":1,"packages":{"p":{"version":"1.0.0","skils":"o.p"}}}"#,
         ] {
             std::fs::write(dir.path().join(FILENAME), record).unwrap();
@@ -1441,6 +1490,91 @@ mod tests {
             let state_error = load_state_with_snapshot(dir.path()).unwrap_err();
             assert_eq!(state_error.error_code(), "source_package", "{record}");
         }
+    }
+
+    #[test]
+    fn saved_answers_raise_the_record_version_only_while_a_package_holds_some() {
+        let dir = tempdir().unwrap();
+        let mut state = AddedSourcesState::default();
+        state.record_package_delivery(
+            "@lpm.dev/owner.ui",
+            "1.0.0",
+            [(PathBuf::from("ui/a.ts"), created_file("a.ts", "sha256-a"))],
+            std::iter::empty(),
+            None,
+            None,
+            Default::default(),
+        );
+        state.record_package_delivery(
+            "@lpm.dev/owner.utils",
+            "1.0.0",
+            [(PathBuf::from("lib/b.ts"), created_file("b.ts", "sha256-b"))],
+            std::iter::empty(),
+            None,
+            Some("owner.utils"),
+            lpm_source_config::Answers::from([
+                ("dates".to_string(), "intl".to_string()),
+                ("parts".to_string(), "cn,slug".to_string()),
+            ]),
+        );
+        write_state(dir.path(), &state).unwrap();
+
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(FILENAME)).unwrap()).unwrap();
+        assert_eq!(record["schemaVersion"], 2);
+        assert_eq!(
+            record["packages"]["@lpm.dev/owner.utils"]["config"],
+            serde_json::json!({"dates": "intl", "parts": "cn,slug"})
+        );
+        let loaded = load_state_with_snapshot(dir.path()).unwrap().0;
+        assert_eq!(
+            loaded.package("@lpm.dev/owner.utils").unwrap().config,
+            lpm_source_config::Answers::from([
+                ("dates".to_string(), "intl".to_string()),
+                ("parts".to_string(), "cn,slug".to_string()),
+            ])
+        );
+        assert!(
+            loaded
+                .package("@lpm.dev/owner.ui")
+                .unwrap()
+                .config
+                .is_empty()
+        );
+        assert_eq!(
+            load_skill_versions(dir.path()).unwrap(),
+            vec![("owner.utils".to_string(), "1.0.0".to_string())]
+        );
+
+        state.take_package("@lpm.dev/owner.utils");
+        write_state(dir.path(), &state).unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(FILENAME)).unwrap()).unwrap();
+        assert_eq!(record["schemaVersion"], 1);
+    }
+
+    #[test]
+    fn a_malformed_record_error_quotes_no_value() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FILENAME),
+            r#"{"schemaVersion":2,"packages":{"p":{"config":"ghp_secretToken"}}}"#,
+        )
+        .unwrap();
+
+        let message = load_state_with_snapshot(dir.path())
+            .unwrap_err()
+            .to_string();
+
+        assert!(!message.contains("ghp_secretToken"), "{message}");
+        assert!(
+            message.contains("doesn't match the source record format at line 1"),
+            "{message}"
+        );
+        assert!(
+            load_skill_versions(dir.path()).unwrap().is_empty(),
+            "reading skill versions ignores the saved answers"
+        );
     }
 
     #[test]
@@ -1494,6 +1628,7 @@ mod tests {
             [],
             None,
             None,
+            Default::default(),
         );
 
         adopt_earlier_backup_names(dir.path(), &mut state, earlier).unwrap();
@@ -1549,6 +1684,7 @@ mod tests {
             [],
             None,
             None,
+            Default::default(),
         );
         state
     }
@@ -1695,6 +1831,7 @@ mod tests {
             [],
             None,
             None,
+            Default::default(),
         );
 
         adopt_earlier_backup_names(dir.path(), &mut state, earlier).unwrap();
@@ -1726,6 +1863,7 @@ mod tests {
             [],
             None,
             None,
+            Default::default(),
         );
         write_state(dir.path(), &committed).unwrap();
         std::fs::create_dir_all(dir.path().join(".lpm")).unwrap();
@@ -1854,6 +1992,7 @@ mod tests {
             std::iter::empty(),
             None,
             None,
+            Default::default(),
         );
         write_state(dir.path(), &state).unwrap();
 
@@ -1873,6 +2012,7 @@ mod tests {
             std::iter::empty(),
             None,
             None,
+            Default::default(),
         );
 
         let error = write_state(dir.path(), &state).unwrap_err();
@@ -1899,6 +2039,7 @@ mod tests {
             std::iter::empty(),
             None,
             None,
+            Default::default(),
         );
 
         assert!(write_state(project.path(), &state).is_err());

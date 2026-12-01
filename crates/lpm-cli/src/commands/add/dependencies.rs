@@ -48,8 +48,8 @@ pub(super) struct DependencyOutcome {
 /// `lpm.config.json#dependencies` was empty but whose `package.json`
 /// carried real deps would silently disagree across the three surfaces.
 pub(super) fn collect_source_pkg_deps(
-    lpm_config: &Option<serde_json::Value>,
-    inline_config: &HashMap<String, String>,
+    config: &lpm_source_config::SourceConfig,
+    selection: &lpm_source_config::Selection<'_>,
     extract_dir: &Path,
 ) -> Result<Vec<(String, crate::save_spec::UserSaveIntent)>, LpmError> {
     // Authoring contract: declaring `dependencies` in `lpm.config.json` —
@@ -60,10 +60,7 @@ pub(super) fn collect_source_pkg_deps(
     // match any conditional branch would silently pull every entry
     // from the package's own `package.json#dependencies`, which the
     // author almost certainly didn't intend.
-    let dep_config_present = lpm_config
-        .as_ref()
-        .and_then(|c| c.get("dependencies"))
-        .is_some();
+    let dep_config_present = config.dependencies.is_some();
 
     // Each entry is parsed once into `(name, intent)`. Dedup is by parsed
     // `name`, not the raw entry string — so `["react", "react@^18"]` in
@@ -91,24 +88,9 @@ pub(super) fn collect_source_pkg_deps(
     };
 
     // 1. Conditional deps from `lpm.config.json#dependencies`.
-    if let Some(config) = lpm_config
-        && let Some(dep_config) = config.get("dependencies").and_then(|d| d.as_object())
-    {
-        for (config_key, dep_map) in dep_config {
-            let config_value = inline_config.get(config_key).map_or("", |s| s.as_str());
-            if config_value.is_empty() {
-                continue;
-            }
-
-            for value in config_value.split(',').map(str::trim) {
-                if let Some(arr) = dep_map.get(value).and_then(|d| d.as_array()) {
-                    for dep in arr {
-                        if let Some(raw) = dep.as_str() {
-                            push_if_new(&mut deps, &mut seen, raw)?;
-                        }
-                    }
-                }
-            }
+    if let Some(map) = &config.dependencies {
+        for raw in selection.map_dependencies(map) {
+            push_if_new(&mut deps, &mut seen, raw)?;
         }
     }
 
@@ -152,11 +134,11 @@ pub(super) fn collect_source_pkg_deps(
 /// `--no-install-deps` skip-count agree with the install path.
 #[cfg(test)]
 fn count_dependencies(
-    lpm_config: &Option<serde_json::Value>,
-    inline_config: &HashMap<String, String>,
+    config: &lpm_source_config::SourceConfig,
+    selection: &lpm_source_config::Selection<'_>,
     extract_dir: &Path,
 ) -> Result<usize, LpmError> {
-    Ok(collect_source_pkg_deps(lpm_config, inline_config, extract_dir)?.len())
+    Ok(collect_source_pkg_deps(config, selection, extract_dir)?.len())
 }
 
 /// Reject dependency installation when the project has no package manifest.
@@ -854,9 +836,43 @@ mod tests {
             .unwrap();
         }
 
-        /// Project name strings out of a `(name, intent)` collection so
-        /// the older "did this package end up in the result" assertions
-        /// stay readable after the Tier-2 refactor.
+        fn collect(
+            config: serde_json::Value,
+            answers: &HashMap<String, String>,
+            extract_dir: &Path,
+        ) -> Result<Vec<(String, UserSaveIntent)>, LpmError> {
+            let config = lpm_source_config::SourceConfig::from_validated(config).unwrap();
+            let answers = answers
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            collect_source_pkg_deps(
+                &config,
+                &lpm_source_config::Selection::new(&config, &answers),
+                extract_dir,
+            )
+        }
+
+        fn count(
+            config: serde_json::Value,
+            answers: &HashMap<String, String>,
+            extract_dir: &Path,
+        ) -> Result<usize, LpmError> {
+            let config = lpm_source_config::SourceConfig::from_validated(config).unwrap();
+            let answers = answers
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            count_dependencies(
+                &config,
+                &lpm_source_config::Selection::new(&config, &answers),
+                extract_dir,
+            )
+        }
+
+        /// Project name strings out of a `(name, intent)` collection, so
+        /// the "did this package end up in the result" assertions stay
+        /// readable.
         fn names(deps: &[(String, UserSaveIntent)]) -> Vec<String> {
             deps.iter().map(|(n, _)| n.clone()).collect()
         }
@@ -880,7 +896,7 @@ mod tests {
             });
             let inline = HashMap::from([("icons".to_string(), "lucide".to_string())]);
 
-            let deps = collect_source_pkg_deps(&Some(lpm_config), &inline, extract.path()).unwrap();
+            let deps = collect(lpm_config, &inline, extract.path()).unwrap();
             let names = names(&deps);
 
             assert!(
@@ -929,7 +945,7 @@ mod tests {
             });
             let inline = HashMap::from([("icons".to_string(), "lucide".to_string())]);
 
-            let deps = collect_source_pkg_deps(&Some(lpm_config), &inline, extract.path()).unwrap();
+            let deps = collect(lpm_config, &inline, extract.path()).unwrap();
             assert_eq!(deps.len(), 4, "{deps:?}");
 
             let by_name: HashMap<String, UserSaveIntent> = deps.into_iter().collect();
@@ -965,7 +981,7 @@ mod tests {
             });
             let inline = HashMap::from([("ui".to_string(), "minimal".to_string())]);
 
-            let deps = collect_source_pkg_deps(&Some(lpm_config), &inline, extract.path()).unwrap();
+            let deps = collect(lpm_config, &inline, extract.path()).unwrap();
 
             assert_eq!(deps.len(), 1, "duplicates collapse: {deps:?}");
             assert_eq!(
@@ -1003,7 +1019,7 @@ mod tests {
                 }),
             );
 
-            let deps = collect_source_pkg_deps(&None, &HashMap::new(), extract.path()).unwrap();
+            let deps = collect(serde_json::json!({}), &HashMap::new(), extract.path()).unwrap();
             let by_name: HashMap<String, UserSaveIntent> = deps.iter().cloned().collect();
 
             assert_eq!(
@@ -1045,7 +1061,7 @@ mod tests {
             });
             let inline = HashMap::from([("icons".to_string(), "lucide".to_string())]);
 
-            let deps = collect_source_pkg_deps(&Some(lpm_config), &inline, extract.path()).unwrap();
+            let deps = collect(lpm_config, &inline, extract.path()).unwrap();
 
             assert_eq!(names(&deps), vec!["lucide-react".to_string()]);
             assert!(
@@ -1086,7 +1102,7 @@ mod tests {
             // Consumer picks a value that doesn't match any inner key.
             let inline = HashMap::from([("icons".to_string(), "phosphor".to_string())]);
 
-            let deps = collect_source_pkg_deps(&Some(lpm_config), &inline, extract.path()).unwrap();
+            let deps = collect(lpm_config, &inline, extract.path()).unwrap();
 
             assert!(
                 deps.is_empty(),
@@ -1111,7 +1127,7 @@ mod tests {
             );
 
             // Shape A: no lpm.config.json at all.
-            let deps_a = collect_source_pkg_deps(&None, &HashMap::new(), extract.path()).unwrap();
+            let deps_a = collect(serde_json::json!({}), &HashMap::new(), extract.path()).unwrap();
             assert_eq!(names(&deps_a), vec!["react".to_string()]);
             assert_eq!(deps_a[0].1, UserSaveIntent::Range("^18".to_string()));
 
@@ -1120,9 +1136,7 @@ mod tests {
                 "ecosystem": "js",
                 "files": [{ "src": "src/**" }]
             });
-            let deps_b =
-                collect_source_pkg_deps(&Some(lpm_config_no_deps), &HashMap::new(), extract.path())
-                    .unwrap();
+            let deps_b = collect(lpm_config_no_deps, &HashMap::new(), extract.path()).unwrap();
             assert_eq!(names(&deps_b), vec!["react".to_string()]);
             assert_eq!(deps_b[0].1, UserSaveIntent::Range("^18".to_string()));
         }
@@ -1145,9 +1159,8 @@ mod tests {
                 }
             });
             let inline_a = HashMap::from([("icons".to_string(), "lucide".to_string())]);
-            let count_a =
-                count_dependencies(&Some(lpm_config.clone()), &inline_a, extract.path()).unwrap();
-            let collect_a = collect_source_pkg_deps(&Some(lpm_config), &inline_a, extract.path())
+            let count_a = count(lpm_config.clone(), &inline_a, extract.path()).unwrap();
+            let collect_a = collect(lpm_config, &inline_a, extract.path())
                 .unwrap()
                 .len();
             assert_eq!(count_a, collect_a, "count must agree with collect");
@@ -1161,8 +1174,8 @@ mod tests {
                     "dependencies": { "react": "*", "@lpm.dev/owner.runtime": "*" }
                 }),
             );
-            let count_b = count_dependencies(&None, &HashMap::new(), extract.path()).unwrap();
-            let collect_b = collect_source_pkg_deps(&None, &HashMap::new(), extract.path())
+            let count_b = count(serde_json::json!({}), &HashMap::new(), extract.path()).unwrap();
+            let collect_b = collect(serde_json::json!({}), &HashMap::new(), extract.path())
                 .unwrap()
                 .len();
             assert_eq!(count_b, collect_b);
@@ -1185,7 +1198,7 @@ mod tests {
             });
             let inline = HashMap::from([("icons".to_string(), "lucide,heroicons".to_string())]);
 
-            let deps = collect_source_pkg_deps(&Some(lpm_config), &inline, extract.path()).unwrap();
+            let deps = collect(lpm_config, &inline, extract.path()).unwrap();
             let names = names(&deps);
 
             assert!(names.contains(&"lucide-react".to_string()));
@@ -1470,9 +1483,7 @@ mod tests {
             .unwrap();
 
             let lpm_config = serde_json::json!({ "ecosystem": "js", "files": [] });
-            let planned =
-                collect_source_pkg_deps(&Some(lpm_config), &HashMap::new(), extract.path())
-                    .unwrap();
+            let planned = collect(lpm_config, &HashMap::new(), extract.path()).unwrap();
 
             let err = preflight_no_manifest_with_deps(project.path(), false, planned.len())
                 .expect_err("preflight must catch legacy-fallback deps too");

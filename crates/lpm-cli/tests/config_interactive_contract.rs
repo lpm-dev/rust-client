@@ -12,7 +12,17 @@ mod unix {
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
-    fn run_in_terminal(mut command: Command, prompts: &[(&str, &[u8])]) -> (ExitStatus, String) {
+    fn run_in_terminal(command: Command, prompts: &[(&str, &[u8])]) -> (ExitStatus, String) {
+        run_in_terminal_with(command, prompts, |_| {})
+    }
+
+    /// Like [`run_in_terminal`], calling `before_answer` with each prompt's
+    /// index just before it answers that prompt.
+    fn run_in_terminal_with(
+        mut command: Command,
+        prompts: &[(&str, &[u8])],
+        mut before_answer: impl FnMut(usize),
+    ) -> (ExitStatus, String) {
         let mut master_fd = -1;
         let mut slave_fd = -1;
         // SAFETY: openpty initializes two distinct owned descriptors on success.
@@ -68,6 +78,7 @@ mod unix {
             if next < prompts.len()
                 && String::from_utf8_lossy(&transcript).contains(prompts[next].0)
             {
+                before_answer(next);
                 master.write_all(prompts[next].1).unwrap();
                 next += 1;
             }
@@ -90,10 +101,14 @@ mod unix {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn source_package_optional_select_preserves_unset_and_explicit_defaults() {
+    async fn source_package_optional_select_starts_at_its_saved_answer_its_default_or_none() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        for default in [None, Some("b")] {
+        for (default, saved, delivered) in [
+            (None, None, None),
+            (Some("b"), None, Some("b")),
+            (Some("b"), Some("a"), Some("a")),
+        ] {
             let server = MockServer::start().await;
             let project = TempDir::new().unwrap();
             let home = TempDir::new().unwrap();
@@ -110,6 +125,7 @@ mod unix {
             let config = serde_json::json!({
                 "configSchema":{"variant":field},
                 "files":[
+                    {"src":"always.txt"},
                     {"src":"a.txt","include":"when","condition":{"variant":"a"}},
                     {"src":"b.txt","include":"when","condition":{"variant":"b"}}
                 ]
@@ -124,6 +140,7 @@ mod unix {
                     br#"{"name":"optional-select-source","version":"1.0.0"}"#.to_vec(),
                 ),
                 ("lpm.config.json", serde_json::to_vec(&config).unwrap()),
+                ("always.txt", b"always".to_vec()),
                 ("a.txt", b"variant a".to_vec()),
                 ("b.txt", b"variant b".to_vec()),
             ] {
@@ -156,33 +173,272 @@ mod unix {
                 .respond_with(ResponseTemplate::new(200).set_body_bytes(tarball))
                 .mount(&server)
                 .await;
-            let command = common::lpm_command(
-                project.path(),
-                home.path(),
-                Some(&server.uri()),
-                &[
+            let add = |spec: &str, extra: &[&'static str]| {
+                let mut arguments = vec![
                     "add",
-                    "optional-select-source",
+                    spec,
                     "--path",
                     "vendor",
                     "--alias",
                     "@/vendor",
                     "--no-install-deps",
                     "--no-skills",
-                ],
+                ];
+                arguments.extend_from_slice(extra);
+                common::lpm_command(project.path(), home.path(), Some(&server.uri()), &arguments)
+            };
+            if let Some(saved) = saved {
+                let status = add(
+                    &format!("optional-select-source?variant={saved}"),
+                    &["--yes"],
+                )
+                .status()
+                .unwrap();
+                assert!(status.success());
+            }
+            let (status, output) = run_in_terminal(
+                add("optional-select-source", &[]),
+                &[("Select variant", b"\r")],
             );
-            let (status, output) = run_in_terminal(command, &[("Select variant", b"\r")]);
             assert!(status.success(), "{output}");
             assert!(
-                project.path().join("vendor/b.txt").exists(),
-                "Enter lost the unset or explicit default: {output}"
-            );
-            assert_eq!(
-                project.path().join("vendor/a.txt").exists(),
-                default.is_none(),
+                project.path().join("vendor/always.txt").exists(),
                 "{output}"
             );
+            for variant in ["a", "b"] {
+                assert_eq!(
+                    project
+                        .path()
+                        .join(format!("vendor/{variant}.txt"))
+                        .exists(),
+                    delivered == Some(variant),
+                    "Enter didn't keep the starting answer {delivered:?}: {output}"
+                );
+            }
+            let record: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(project.path().join("lpm-sources.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                record["packages"]["optional-select-source"]["config"]
+                    .get("variant")
+                    .and_then(serde_json::Value::as_str),
+                delivered,
+                "None kept with nothing to start from is saved as no answer: {output}"
+            );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_required_text_question_asks_again_when_left_blank() {
+        let server = wiremock::MockServer::start().await;
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"host","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        serve_source_package(
+            &server,
+            "required-text-source",
+            &serde_json::json!({
+                "configSchema": {"title": {"type": "string", "label": "Page title", "required": true}},
+                "files": [{"src": "page.txt"}]
+            }),
+            &[("page.txt", b"page")],
+        )
+        .await;
+        let command = common::lpm_command(
+            project.path(),
+            home.path(),
+            Some(&server.uri()),
+            &[
+                "add",
+                "required-text-source",
+                "--path",
+                "vendor",
+                "--alias",
+                "@/vendor",
+                "--no-install-deps",
+                "--no-skills",
+            ],
+        );
+
+        let (status, output) = run_in_terminal(
+            command,
+            &[("Page title", b"\r"), ("Input required", b"Home\r")],
+        );
+
+        assert!(status.success(), "{output}");
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(project.path().join("lpm-sources.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            record["packages"]["required-text-source"]["config"],
+            serde_json::json!({"title": "Home"}),
+            "{output}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_record_changed_while_the_questions_are_open_stops_the_add() {
+        let server = wiremock::MockServer::start().await;
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"host","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        serve_source_package(
+            &server,
+            "record-race-source",
+            &serde_json::json!({
+                "configSchema": {"title": {"type": "string", "label": "Page title"}},
+                "files": [{"src": "page.txt"}]
+            }),
+            &[("page.txt", b"page")],
+        )
+        .await;
+        let command = common::lpm_command(
+            project.path(),
+            home.path(),
+            Some(&server.uri()),
+            &[
+                "add",
+                "record-race-source",
+                "--path",
+                "vendor",
+                "--alias",
+                "@/vendor",
+                "--no-install-deps",
+                "--no-skills",
+            ],
+        );
+        let record = project.path().join("lpm-sources.json");
+        let pulled = r#"{"schemaVersion":1,"packages":{}}"#;
+
+        let (status, output) = run_in_terminal_with(command, &[("Page title", b"Home\r")], |_| {
+            std::fs::write(&record, pulled).unwrap();
+        });
+
+        assert!(!status.success(), "{output}");
+        assert!(output.contains("changed since it was read"), "{output}");
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), pulled);
+        assert!(!project.path().join("vendor").exists(), "{output}");
+    }
+
+    /// Serves a source package `name@1.0.0` with `config` as its
+    /// lpm.config.json and `files` beside it.
+    async fn serve_source_package(
+        server: &wiremock::MockServer,
+        name: &str,
+        config: &serde_json::Value,
+        files: &[(&str, &[u8])],
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        let manifest =
+            serde_json::to_vec(&serde_json::json!({"name": name, "version": "1.0.0"})).unwrap();
+        let lpm_config = serde_json::to_vec(config).unwrap();
+        let entries = [
+            ("package.json", manifest.as_slice()),
+            ("lpm.config.json", lpm_config.as_slice()),
+        ]
+        .into_iter()
+        .chain(files.iter().copied());
+        for (entry, bytes) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, format!("package/{entry}"), bytes)
+                .unwrap();
+        }
+        let tarball = tar.into_inner().unwrap().finish().unwrap();
+        let metadata = serde_json::json!({
+            "name": name, "dist-tags": {"latest": "1.0.0"},
+            "versions": {"1.0.0": {"name": name, "version": "1.0.0",
+                "dist": {"tarball": format!("{}/source.tgz", server.uri()), "integrity": common::sri_for(&tarball)}}},
+            "time": {"1.0.0": "2020-01-01T00:00:00.000Z"}
+        });
+        for endpoint in [format!("/{name}"), format!("/api/registry/{name}")] {
+            Mock::given(method("GET"))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&metadata))
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/source.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(tarball))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checklist_without_a_default_starts_fully_ticked_and_a_blank_text_stays_unanswered() {
+        let server = wiremock::MockServer::start().await;
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"host","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        serve_source_package(
+            &server,
+            "checklist-source",
+            &serde_json::json!({
+                "configSchema": {
+                    "parts": {"type": "select", "multiSelect": true, "label": "Pick parts", "options": ["a", "b"]},
+                    "note": {"type": "string", "label": "Optional note"}
+                },
+                "files": [
+                    {"src": "a.txt", "include": "when", "condition": {"parts": "a"}},
+                    {"src": "b.txt", "include": "when", "condition": {"parts": "b"}}
+                ]
+            }),
+            &[("a.txt", b"a"), ("b.txt", b"b")],
+        )
+        .await;
+        let command = common::lpm_command(
+            project.path(),
+            home.path(),
+            Some(&server.uri()),
+            &[
+                "add",
+                "checklist-source",
+                "--path",
+                "vendor",
+                "--alias",
+                "@/vendor",
+                "--no-install-deps",
+                "--no-skills",
+            ],
+        );
+
+        let (status, output) =
+            run_in_terminal(command, &[("Pick parts", b"\r"), ("Optional note", b"\r")]);
+
+        assert!(status.success(), "{output}");
+        assert!(project.path().join("vendor/a.txt").exists(), "{output}");
+        assert!(project.path().join("vendor/b.txt").exists(), "{output}");
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(project.path().join("lpm-sources.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            record["packages"]["checklist-source"]["config"],
+            serde_json::json!({"parts": "a,b"}),
+            "{output}"
+        );
     }
 
     #[test]

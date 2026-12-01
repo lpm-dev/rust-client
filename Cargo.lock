@@ -3583,6 +3583,7 @@ dependencies = [
  "lpm-security",
  "lpm-semver",
  "lpm-skill",
+ "lpm-source-config",
  "lpm-store",
  "lpm-task",
  "lpm-triage-advisor",
@@ -4296,6 +4297,16 @@ dependencies = [
  "serde",
  "serde_json",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "lpm-source-config"
+version = "0.89.0"
+dependencies = [
+ "indexmap",
+ "lpm-common",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

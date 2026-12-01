@@ -1,5 +1,5 @@
 use lpm_common::{LpmError, PackageName};
-use std::collections::HashMap;
+use lpm_source_config::Answers;
 
 /// What `lpm add` resolved the user's input to.
 ///
@@ -54,13 +54,11 @@ impl AddTarget {
 /// Splits the `lpm add` argument at its first `?` into the package request
 /// and the `key=value` configuration after it. An entry the error rejects is
 /// left out of it, as text pasted after `?` can be a credential.
-pub(super) fn split_inline_configuration(
-    argument: &str,
-) -> Result<(&str, HashMap<String, String>), LpmError> {
+pub(super) fn split_inline_configuration(argument: &str) -> Result<(&str, Answers), LpmError> {
     let Some((requested, query)) = argument.split_once('?') else {
-        return Ok((argument, HashMap::new()));
+        return Ok((argument, Answers::new()));
     };
-    let mut inline_config = HashMap::new();
+    let mut inline_config = Answers::new();
     for param in query.split('&') {
         let Some((key, value)) = param.split_once('=') else {
             return Err(invalid_inline_configuration(
@@ -171,7 +169,7 @@ mod tests {
     use super::*;
 
     /// The parsed target, version selector and inline configuration.
-    type ResolvedAddInput = (AddTarget, Option<String>, HashMap<String, String>);
+    type ResolvedAddInput = (AddTarget, Option<String>, Answers);
 
     fn resolve_add_target(argument: &str) -> Result<ResolvedAddInput, LpmError> {
         let (requested, config) = split_inline_configuration(argument)?;
