@@ -143,8 +143,9 @@ pub(in crate::commands::config) fn read_socket_settings(
     config_path: &std::path::Path,
 ) -> Result<SocketSettings, LpmError> {
     let global = GlobalConfig::from_value(read_config(config_path)?)?;
+    let configured = read_firewall(&global)?;
     let firewall = if firewall_configured(&global) {
-        read_firewall(&global)?
+        configured
     } else {
         crate::security_approval::load_effective_authorized_posture()?
             .posture
@@ -336,6 +337,18 @@ mod tests {
 
         std::fs::write(&path, "[socket]\nfirewall = false\n").unwrap();
         assert!(!read_socket_settings(&path).unwrap().firewall);
+    }
+
+    #[test]
+    fn a_malformed_socket_table_is_an_error_not_the_posture_value() {
+        let (home, _env) = isolated_home();
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "socket = true\n").unwrap();
+
+        assert!(matches!(
+            read_socket_settings(&path),
+            Err(LpmError::Config(_))
+        ));
     }
 
     #[test]
