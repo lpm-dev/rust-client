@@ -4938,7 +4938,7 @@ async fn mount_sources_sharing_a_leaf(
     leaf: &str,
     sources: &[(&str, &[(&str, &str)])],
 ) {
-    let with_specs: Vec<(&str, Vec<(&str, &str, &str)>)> = sources
+    let with_specs: Vec<(&str, Vec<LeafVersion<'_>>)> = sources
         .iter()
         .map(|(package, versions)| {
             (
@@ -4950,12 +4950,16 @@ async fn mount_sources_sharing_a_leaf(
             )
         })
         .collect();
-    let borrowed: Vec<(&str, &[(&str, &str, &str)])> = with_specs
+    let borrowed: Vec<(&str, &[LeafVersion<'_>])> = with_specs
         .iter()
         .map(|(package, versions)| (*package, versions.as_slice()))
         .collect();
     mount_sources_sharing_a_leaf_with_specs(mock, leaf, &borrowed).await;
 }
+
+/// A source package version, the section its rule lists the leaf in, and
+/// the leaf's spec.
+type LeafVersion<'a> = (&'a str, &'a str, &'a str);
 
 /// Mounts source packages whose versions each copy one file and list
 /// `leaf` at the given spec in the given section of its rule, or no
@@ -4963,7 +4967,7 @@ async fn mount_sources_sharing_a_leaf(
 async fn mount_sources_sharing_a_leaf_with_specs(
     mock: &MockRegistry,
     leaf: &str,
-    sources: &[(&str, &[(&str, &str, &str)])],
+    sources: &[(&str, &[LeafVersion<'_>])],
 ) {
     let leaf_tarball = make_tarball_from_pkg_json(json!({"name": leaf, "version": "1.0.0"}), &[]);
     let mut batch = vec![
