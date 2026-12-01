@@ -4938,6 +4938,33 @@ async fn mount_sources_sharing_a_leaf(
     leaf: &str,
     sources: &[(&str, &[(&str, &str)])],
 ) {
+    let with_specs: Vec<(&str, Vec<(&str, &str, &str)>)> = sources
+        .iter()
+        .map(|(package, versions)| {
+            (
+                *package,
+                versions
+                    .iter()
+                    .map(|(version, section)| (*version, *section, "1.0.0"))
+                    .collect(),
+            )
+        })
+        .collect();
+    let borrowed: Vec<(&str, &[(&str, &str, &str)])> = with_specs
+        .iter()
+        .map(|(package, versions)| (*package, versions.as_slice()))
+        .collect();
+    mount_sources_sharing_a_leaf_with_specs(mock, leaf, &borrowed).await;
+}
+
+/// Mounts source packages whose versions each copy one file and list
+/// `leaf` at the given spec in the given section of its rule, or no
+/// dependency for the section "none", and `leaf@1.0.0` itself.
+async fn mount_sources_sharing_a_leaf_with_specs(
+    mock: &MockRegistry,
+    leaf: &str,
+    sources: &[(&str, &[(&str, &str, &str)])],
+) {
     let leaf_tarball = make_tarball_from_pkg_json(json!({"name": leaf, "version": "1.0.0"}), &[]);
     let mut batch = vec![
         mock.mount_full_package_metadata_routes(
@@ -4950,11 +4977,16 @@ async fn mount_sources_sharing_a_leaf(
     for (package, versions) in sources {
         let mut tarballs = Vec::new();
         let mut entries = serde_json::Map::new();
-        for (version, section) in *versions {
+        for (version, section, spec) in *versions {
+            let rule = if *section == "none" {
+                json!({"src": format!("{package}.ts")})
+            } else {
+                json!({"src": format!("{package}.ts"), (*section): [format!("{leaf}@{spec}")]})
+            };
             let tarball = make_source_pkg_tarball(
                 package,
                 version,
-                json!({"files": [{"src": format!("{package}.ts"), (*section): [format!("{leaf}@1.0.0")]}]}),
+                json!({"files": [rule]}),
                 &[(&format!("{package}.ts"), b"export {};\n")],
             );
             entries.insert(
@@ -5061,6 +5093,152 @@ async fn a_runtime_need_moves_another_source_package_s_dev_entry_to_dependencies
     let needing = &record["packages"]["promoting-runtime"]["dependencies"][leaf];
     assert_eq!(needing["section"], "dependencies");
     assert_eq!(needing["inserted"], false);
+}
+
+#[tokio::test]
+async fn a_shared_dev_entry_moves_to_dependencies_when_its_owner_needs_it_at_runtime() {
+    let mock = MockRegistry::start().await;
+    let leaf = "shared-dev-up-leaf";
+    mount_sources_sharing_a_leaf(
+        &mock,
+        leaf,
+        &[
+            (
+                "shared-dev-owner",
+                &[("1.0.0", "devDependencies"), ("2.0.0", "dependencies")],
+            ),
+            ("shared-dev-other", &[("1.0.0", "devDependencies")]),
+        ],
+    )
+    .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    add_source_version(&project, &mock.url(), "shared-dev-owner", "1.0.0");
+    add_source_version(&project, &mock.url(), "shared-dev-other", "1.0.0");
+
+    add_source_version(&project, &mock.url(), "shared-dev-owner", "2.0.0");
+
+    let (manifest, record) = manifest_and_record(&project);
+    assert_eq!(manifest["dependencies"][leaf], "1.0.0", "{manifest:#}");
+    assert!(
+        manifest["devDependencies"].get(leaf).is_none(),
+        "{manifest:#}"
+    );
+    let owner = &record["packages"]["shared-dev-owner"]["dependencies"][leaf];
+    assert_eq!(owner["section"], "dependencies");
+    assert_eq!(owner["inserted"], true);
+    let other = &record["packages"]["shared-dev-other"]["dependencies"][leaf];
+    assert_eq!(other["section"], "dependencies");
+}
+
+#[tokio::test]
+async fn an_owned_dev_entry_yields_to_the_project_s_own_runtime_entry() {
+    let mock = MockRegistry::start().await;
+    let leaf = "yield-up-leaf";
+    mount_sources_sharing_a_leaf(
+        &mock,
+        leaf,
+        &[(
+            "yield-up-source",
+            &[("1.0.0", "devDependencies"), ("2.0.0", "dependencies")],
+        )],
+    )
+    .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    add_source_version(&project, &mock.url(), "yield-up-source", "1.0.0");
+    let (mut manifest, _) = manifest_and_record(&project);
+    manifest["dependencies"] = json!({leaf: "^1.0.0"});
+    project.write_file(
+        "package.json",
+        &serde_json::to_string_pretty(&manifest).unwrap(),
+    );
+
+    add_source_version(&project, &mock.url(), "yield-up-source", "2.0.0");
+
+    let (manifest, record) = manifest_and_record(&project);
+    assert_eq!(manifest["dependencies"][leaf], "^1.0.0", "{manifest:#}");
+    assert!(
+        manifest["devDependencies"].get(leaf).is_none(),
+        "{manifest:#}"
+    );
+    let owned = &record["packages"]["yield-up-source"]["dependencies"][leaf];
+    assert_eq!(owned["section"], "dependencies");
+    assert_eq!(owned["spec"], "^1.0.0");
+    assert_eq!(owned["inserted"], false);
+}
+
+#[tokio::test]
+async fn a_runtime_entry_another_source_package_needs_stays_although_the_project_lists_it_for_dev()
+{
+    let mock = MockRegistry::start().await;
+    let leaf = "kept-runtime-leaf";
+    mount_sources_sharing_a_leaf(
+        &mock,
+        leaf,
+        &[
+            (
+                "kept-runtime-owner",
+                &[("1.0.0", "dependencies"), ("2.0.0", "devDependencies")],
+            ),
+            ("kept-runtime-other", &[("1.0.0", "dependencies")]),
+        ],
+    )
+    .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    add_source_version(&project, &mock.url(), "kept-runtime-owner", "1.0.0");
+    add_source_version(&project, &mock.url(), "kept-runtime-other", "1.0.0");
+    let (mut manifest, _) = manifest_and_record(&project);
+    manifest["devDependencies"] = json!({leaf: "^1.0.0"});
+    project.write_file(
+        "package.json",
+        &serde_json::to_string_pretty(&manifest).unwrap(),
+    );
+
+    add_source_version(&project, &mock.url(), "kept-runtime-owner", "2.0.0");
+
+    let (manifest, record) = manifest_and_record(&project);
+    assert_eq!(manifest["dependencies"][leaf], "1.0.0", "{manifest:#}");
+    assert_eq!(manifest["devDependencies"][leaf], "^1.0.0", "{manifest:#}");
+    let other = &record["packages"]["kept-runtime-other"]["dependencies"][leaf];
+    assert_eq!(other["section"], "dependencies");
+}
+
+#[tokio::test]
+async fn a_new_range_on_a_shared_entry_keeps_the_other_record_able_to_take_it_over() {
+    let mock = MockRegistry::start().await;
+    let leaf = "shared-range-leaf";
+    mount_sources_sharing_a_leaf_with_specs(
+        &mock,
+        leaf,
+        &[
+            (
+                "shared-range-owner",
+                &[
+                    ("1.0.0", "dependencies", "1.0.0"),
+                    ("2.0.0", "dependencies", "^1.0.0"),
+                    ("3.0.0", "none", ""),
+                ],
+            ),
+            ("shared-range-other", &[("1.0.0", "dependencies", "1.0.0")]),
+        ],
+    )
+    .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    add_source_version(&project, &mock.url(), "shared-range-owner", "1.0.0");
+    add_source_version(&project, &mock.url(), "shared-range-other", "1.0.0");
+
+    add_source_version(&project, &mock.url(), "shared-range-owner", "2.0.0");
+
+    let (manifest, record) = manifest_and_record(&project);
+    assert_eq!(manifest["dependencies"][leaf], "^1.0.0", "{manifest:#}");
+    let other = &record["packages"]["shared-range-other"]["dependencies"][leaf];
+    assert_eq!(other["spec"], "^1.0.0");
+
+    add_source_version(&project, &mock.url(), "shared-range-owner", "3.0.0");
+
+    let (manifest, record) = manifest_and_record(&project);
+    assert_eq!(manifest["dependencies"][leaf], "^1.0.0", "{manifest:#}");
+    let other = &record["packages"]["shared-range-other"]["dependencies"][leaf];
+    assert_eq!(other["inserted"], true);
 }
 
 #[tokio::test]

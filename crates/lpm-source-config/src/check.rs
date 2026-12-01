@@ -321,6 +321,8 @@ impl<'a> Checker<'a> {
         for answers in std::iter::once(defaults.clone()).chain(variations(config, &defaults)) {
             let selection = Selection::new(config, &answers);
             let mut copied: HashMap<&str, (usize, &str)> = HashMap::new();
+            // Destinations in rule order, so reports don't depend on hashing.
+            let mut order: Vec<&str> = Vec::new();
             for (index, rule) in rules.iter().enumerate() {
                 if !selection.includes(rule) {
                     continue;
@@ -338,11 +340,13 @@ impl<'a> Checker<'a> {
                         }
                         None => {
                             copied.insert(identity, (index, target));
+                            order.push(identity);
                         }
                     }
                 }
             }
-            for (identity, &(index, target)) in &copied {
+            for identity in &order {
+                let (index, target) = copied[identity];
                 let mut folder = *identity;
                 while let Some((parent, _)) = folder.rsplit_once('/') {
                     folder = parent;
@@ -410,11 +414,18 @@ fn map_keys(map: &DependencyMap) -> impl Iterator<Item = &str> {
 /// names joined by `/`, without empty or `.` names, in lowercase, as a
 /// case-insensitive file system sees it.
 fn path_identity(path: &str) -> String {
-    path.split(['/', '\\'])
+    let mut identity = String::with_capacity(path.len());
+    for name in path
+        .split(['/', '\\'])
         .filter(|name| !name.is_empty() && *name != ".")
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join("/")
+    {
+        if !identity.is_empty() {
+            identity.push('/');
+        }
+        // Letter by letter, as `lpm add` compares names: a final Σ stays σ.
+        identity.extend(name.chars().flat_map(char::to_lowercase));
+    }
+    identity
 }
 
 /// Whether a path is absolute or climbs out of the folder it's read from.
@@ -746,6 +757,44 @@ mod tests {
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert!(errors.contains(&"files[2] and files[3] both copy to 'out//C.ts' with the answers left unanswered, which lpm add refuses"), "{errors:?}");
         assert!(errors.contains(&"files[0] copies the file 'lib' where files[1] copies 'lib/index.ts' into it as a folder, with the answers left unanswered, which lpm add refuses"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_folder_conflict_names_the_first_rule_that_copies_into_it_every_time() {
+        let document = json!({"files": [
+            {"src": "a.ts", "dest": "lib"},
+            {"src": "b.ts", "dest": "lib/b.ts"},
+            {"src": "c.ts", "dest": "lib/c.ts"},
+            {"src": "d.ts", "dest": "lib/d.ts"}
+        ]});
+
+        for _ in 0..20 {
+            let found = problems(document.clone(), &["a.ts", "b.ts", "c.ts", "d.ts"]);
+            assert_eq!(
+                errors(&found),
+                [
+                    "files[0] copies the file 'lib' where files[1] copies 'lib/b.ts' into it as a folder, with the answers left unanswered, which lpm add refuses"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn destinations_differing_only_in_a_final_sigma_collide_as_lpm_add_compares_them() {
+        let found = problems(
+            json!({"files": [
+                {"src": "a.ts", "dest": "xΣ.ts"},
+                {"src": "b.ts", "dest": "xσ.ts"}
+            ]}),
+            &["a.ts", "b.ts"],
+        );
+
+        assert_eq!(
+            errors(&found),
+            [
+                "files[0] and files[1] both copy to 'xσ.ts' with the answers left unanswered, which lpm add refuses"
+            ]
+        );
     }
 
     #[test]

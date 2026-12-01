@@ -1736,7 +1736,7 @@ async fn run_locked(
             requirements: Vec::new(),
             inserted: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
-            promoted: Vec::new(),
+            moved: Vec::new(),
         }
     } else {
         let count = planned_dependency_entries.len();
@@ -1749,17 +1749,17 @@ async fn run_locked(
             requirements: Vec::new(),
             inserted: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
-            promoted: Vec::new(),
+            moved: Vec::new(),
         }
     };
-    // An entry this package promoted is in `dependencies` now for every
-    // package that records it.
-    for name in &dependency_outcome.promoted {
+    // Every other record that lists an entry this add rewrote follows it,
+    // so the record still matches package.json when its package is added
+    // again or removed.
+    for moved in &dependency_outcome.moved {
         for record in added_sources_state.packages.values_mut() {
-            if let Some(dependency) = record.dependencies.get_mut(name)
-                && dependency.section == "devDependencies"
-            {
-                dependency.section = "dependencies".to_string();
+            if let Some(dependency) = record.dependencies.get_mut(&moved.name) {
+                dependency.spec.clone_from(&moved.spec);
+                moved.section.clone_into(&mut dependency.section);
             }
         }
     }

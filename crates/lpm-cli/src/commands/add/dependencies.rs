@@ -41,9 +41,17 @@ pub(super) struct DependencyOutcome {
     pub inserted: Vec<(String, String)>,
     /// The install that delivered the dependencies, when one ran.
     pub completion: crate::commands::install::InstallCompletion,
-    /// Entries another source package placed in `devDependencies` that
-    /// this one needs at runtime, now in `dependencies`.
-    pub promoted: Vec<String>,
+    /// Entries other source packages' records list that now read
+    /// differently: every record that lists one follows it.
+    pub moved: Vec<MovedDependency>,
+}
+
+/// A package.json entry other source packages rely on, as an add left it.
+#[derive(Debug, Clone)]
+pub(super) struct MovedDependency {
+    pub name: String,
+    pub spec: String,
+    pub section: &'static str,
 }
 
 /// Collect every dependency the source package would install into the
@@ -339,7 +347,7 @@ pub(super) async fn handle_dependencies(
             requirements: Vec::new(),
             inserted: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
-            promoted: Vec::new(),
+            moved: Vec::new(),
         });
     }
 
@@ -361,7 +369,7 @@ pub(super) async fn handle_dependencies(
                 requirements: Vec::new(),
                 inserted: Vec::new(),
                 completion: crate::commands::install::InstallCompletion::confirmed(),
-                promoted: Vec::new(),
+                moved: Vec::new(),
             });
         }
         Err(e) => {
@@ -384,6 +392,8 @@ pub(super) async fn handle_dependencies(
             section: String,
             previous_spec: String,
             desired_section: &'static str,
+            /// Another source package's record lists the entry.
+            shared: bool,
         },
         InsertNew {
             decision_index: usize,
@@ -399,6 +409,7 @@ pub(super) async fn handle_dependencies(
             section: String,
             kept_section: &'static str,
             kept_spec: String,
+            shared: bool,
         },
     }
 
@@ -432,42 +443,54 @@ pub(super) async fn handle_dependencies(
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string)
             };
+            // The entry this package placed, where its record says it put
+            // it, unchanged since. Only the sections LPM writes count, so a
+            // tampered record can't point the add at another field.
+            let owned = ownership.owned.get(name).and_then(|previous| {
+                let section = match previous.section.as_str() {
+                    "dependencies" => "dependencies",
+                    "devDependencies" => "devDependencies",
+                    _ => return None,
+                };
+                in_section(section)
+                    .filter(|spec| *spec == previous.spec)
+                    .map(|spec| (section, spec))
+            });
+            if let Some((section, spec)) = owned {
+                let shared = ownership.held_by_others.contains(name);
+                // Another source package's files may need a shared entry
+                // at runtime, so it never moves to devDependencies.
+                let desired_section = if shared && section == "dependencies" {
+                    "dependencies"
+                } else {
+                    kind.section()
+                };
+                if section != desired_section
+                    && let Some(kept_spec) = in_section(desired_section)
+                {
+                    planned.push(PlannedEntry::YieldToProject {
+                        name: name.clone(),
+                        section: section.to_string(),
+                        kept_section: desired_section,
+                        kept_spec,
+                        shared,
+                    });
+                } else {
+                    let decision_index = entries_needing_spec.len();
+                    entries_needing_spec.push((name.clone(), intent.clone()));
+                    planned.push(PlannedEntry::UpdateOwned {
+                        decision_index,
+                        section: section.to_string(),
+                        previous_spec: spec,
+                        desired_section,
+                        shared,
+                    });
+                }
+                continue;
+            }
             match existing {
                 Some((section, spec)) => {
-                    let owned = ownership.owned.get(name).is_some_and(|previous| {
-                        previous.section == section && previous.spec == spec
-                    });
-                    let wanted = kind.section();
-                    if owned
-                        && section != wanted
-                        && let Some(kept_spec) = in_section(wanted)
-                    {
-                        planned.push(PlannedEntry::YieldToProject {
-                            name: name.clone(),
-                            section,
-                            kept_section: wanted,
-                            kept_spec,
-                        });
-                    } else if owned {
-                        let decision_index = entries_needing_spec.len();
-                        entries_needing_spec.push((name.clone(), intent.clone()));
-                        // An entry another source package relies on stays
-                        // where it is: its files may need it at runtime.
-                        let desired_section = if ownership.held_by_others.contains(name) {
-                            match section.as_str() {
-                                "devDependencies" => "devDependencies",
-                                _ => "dependencies",
-                            }
-                        } else {
-                            wanted
-                        };
-                        planned.push(PlannedEntry::UpdateOwned {
-                            decision_index,
-                            section,
-                            previous_spec: spec,
-                            desired_section,
-                        });
-                    } else if *kind == lpm_source_config::DependencyKind::Runtime
+                    if *kind == lpm_source_config::DependencyKind::Runtime
                         && section == "devDependencies"
                         && ownership.placed_dev_by_others.get(name) == Some(&spec)
                     {
@@ -592,7 +615,7 @@ pub(super) async fn handle_dependencies(
     // file) and invalidating `.lpm/install-hash`.
     let mut requirements = Vec::with_capacity(planned.len());
     let mut inserted = Vec::with_capacity(entries_needing_spec.len());
-    let mut promoted = Vec::new();
+    let mut moved = Vec::new();
     {
         let object = doc.as_object_mut().ok_or_else(|| {
             LpmError::PackageJson("package.json root must be a JSON object".to_string())
@@ -617,8 +640,16 @@ pub(super) async fn handle_dependencies(
                     section,
                     previous_spec,
                     desired_section,
+                    shared,
                 } => {
                     let (name, desired_spec) = &decisions[decision_index];
+                    if shared && (section != desired_section || previous_spec != *desired_spec) {
+                        moved.push(MovedDependency {
+                            name: name.clone(),
+                            spec: desired_spec.clone(),
+                            section: desired_section,
+                        });
+                    }
                     if section != desired_section {
                         object
                             .get_mut(&section)
@@ -659,7 +690,11 @@ pub(super) async fn handle_dependencies(
                     dependency_section(object, "dependencies")?
                         .insert(name.clone(), serde_json::Value::String(spec.clone()));
                     doc_mutated = true;
-                    promoted.push(name.clone());
+                    moved.push(MovedDependency {
+                        name: name.clone(),
+                        spec: spec.clone(),
+                        section: "dependencies",
+                    });
                     inserted.push((name.clone(), spec.clone()));
                     requirements.push(DependencyRequirement {
                         name,
@@ -673,7 +708,15 @@ pub(super) async fn handle_dependencies(
                     section,
                     kept_section,
                     kept_spec,
+                    shared,
                 } => {
+                    if shared {
+                        moved.push(MovedDependency {
+                            name: name.clone(),
+                            spec: kept_spec.clone(),
+                            section: kept_section,
+                        });
+                    }
                     object
                         .get_mut(&section)
                         .and_then(serde_json::Value::as_object_mut)
@@ -749,7 +792,7 @@ pub(super) async fn handle_dependencies(
         requirements,
         inserted,
         completion,
-        promoted,
+        moved,
     })
 }
 
