@@ -2736,7 +2736,7 @@ mod tests {
         assert_eq!(answer.note.as_deref(), Some("rerun `lpm setup local`"));
         assert_eq!(
             error.to_string(),
-            "lpm.dev answered 503 Service Unavailable: Version 1.0.0 already exists. (retry after 7s); rerun `lpm setup local`"
+            "lpm.dev answered 503 Service Unavailable: Version 1.0.0 already exists (retry after 7s); rerun `lpm setup local`"
         );
     }
 
@@ -2765,7 +2765,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "@lpm.dev/acme.ui@1.0.0: lpm.dev answered 409 Conflict: Version 1.0.0 already exists.; @lpm.dev/acme.ui@1.0.0 was not published"
+            "@lpm.dev/acme.ui@1.0.0: lpm.dev answered 409 Conflict: Version 1.0.0 already exists; @lpm.dev/acme.ui@1.0.0 was not published"
         );
     }
 

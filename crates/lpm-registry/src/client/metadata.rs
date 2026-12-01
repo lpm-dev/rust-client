@@ -5000,8 +5000,9 @@ impl RegistryClient {
     ///
     /// ## Halve-on-429
     ///
-    /// If any in-flight request surfaces [`LpmError::RateLimited`], the
-    /// effective concurrency is halved for the remainder of this call.
+    /// If any in-flight request is rate-limited
+    /// ([`LpmError::is_rate_limited`]), the effective concurrency is halved
+    /// for the remainder of this call.
     /// Floor is 4. This is a one-way ratchet per call; the next
     /// `parallel_fetch_npm_manifests` invocation starts fresh.
     ///

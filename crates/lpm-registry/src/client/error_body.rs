@@ -349,8 +349,9 @@ pub(super) fn decode_registry_error(
 /// The error a registry's non-success answer is. A 403 from lpm.dev that
 /// names one of its firewall or entitlement codes keeps its typed error;
 /// no other registry can produce those, so a third party can't pose as
-/// LPM's firewall. A 429 keeps the full wait it asked for. What the answer
-/// says loses the request's `secrets`.
+/// LPM's firewall. A 429 keeps the full wait it asked for, and names none
+/// when it asked for none. What the answer says loses the request's
+/// `secrets`.
 pub(super) fn registry_refusal(
     status: u16,
     facts: &AnswerFacts,
@@ -366,12 +367,15 @@ pub(super) fn registry_refusal(
     }
     let answer = decode_registry_error(status, facts, body, origin, secrets);
     // A rate limit the registry explains keeps its explanation, such as a
-    // quota and whom to ask; `is_rate_limited` and its `rate_limited` code
+    // quota and whom to ask, and one without `Retry-After` names no wait LPM
+    // would have to invent; `is_rate_limited` and its `rate_limited` code
     // hold either way.
-    if status == 429 && !answer.message_from_registry && answer.code.is_none() {
-        return LpmError::RateLimited {
-            retry_after_secs: facts.retry_after_secs.unwrap_or(1),
-        };
+    if status == 429
+        && !answer.message_from_registry
+        && answer.code.is_none()
+        && let Some(retry_after_secs) = facts.retry_after_secs
+    {
+        return LpmError::RateLimited { retry_after_secs };
     }
     LpmError::RegistryHttp(Box::new(answer))
 }
@@ -927,6 +931,18 @@ mod tests {
                 retry_after_secs: 3600
             }
         ));
+    }
+
+    #[test]
+    fn a_rate_limit_without_retry_after_names_no_wait() {
+        let error = registry_refusal(429, &AnswerFacts::default(), "", &lpm(), NOTHING);
+        assert!(error.is_rate_limited());
+        assert_eq!(error.error_code(), "rate_limited");
+        let LpmError::RegistryHttp(answer) = error else {
+            panic!("a bare 429 invented a wait: {error:?}");
+        };
+        assert_eq!(answer.status, 429);
+        assert_eq!(answer.retry_after_secs, None);
     }
 
     #[test]

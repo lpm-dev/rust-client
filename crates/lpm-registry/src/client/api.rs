@@ -14,9 +14,12 @@ fn session_answer(response: reqwest::Response) -> Result<reqwest::Response, LpmE
 }
 
 /// The Registry's refusal of a tunnel domain claim or release: its own
-/// message and reason, or the status when its answer gives neither.
+/// message and reason, or the status when its answer gives neither. A
+/// `rate_limited` refusal is the Registry's rate-limit answer, with its
+/// message and the wait `Retry-After` names, or none when it names none.
 async fn tunnel_domain_refusal(response: reqwest::Response) -> LpmError {
     let status = response.status().as_u16();
+    let registry = response.url().origin().ascii_serialization();
     let retry_after_secs = retry_after_seconds(&response);
     let body = parse_capped_api_json::<serde_json::Value>(response, "tunnel domain refusal")
         .await
@@ -29,13 +32,29 @@ async fn tunnel_domain_refusal(response: reqwest::Response) -> LpmError {
     let reason = field("reason")
         .filter(|reason| is_refusal_reason(reason))
         .map(str::to_owned);
+    let registry_message =
+        field("error").map(|message| lpm_common::sanitize_terminal_inline(message).into_owned());
     if reason.as_deref() == Some("rate_limited") {
-        return LpmError::RateLimited { retry_after_secs };
+        let message_from_registry = registry_message.is_some();
+        return LpmError::RegistryHttp(Box::new(lpm_common::RegistryHttpError {
+            status,
+            message: registry_message.unwrap_or_else(|| {
+                format!("LPM.dev Registry rate-limited tunnel domain changes with HTTP {status}.")
+            }),
+            registry,
+            registry_kind: lpm_common::RegistryKind::Lpm,
+            code: None,
+            message_from_registry,
+            body_kind: lpm_common::RegistryBodyKind::Json,
+            request_id: None,
+            retry_after_secs,
+            notice: None,
+            subject: None,
+            note: None,
+        }));
     }
-    let message = field("error").map_or_else(
-        || format!("LPM.dev Registry refused it with HTTP {status}"),
-        |message| lpm_common::sanitize_terminal_inline(message).into_owned(),
-    );
+    let message = registry_message
+        .unwrap_or_else(|| format!("LPM.dev Registry refused it with HTTP {status}"));
     LpmError::TunnelDomain { reason, message }
 }
 

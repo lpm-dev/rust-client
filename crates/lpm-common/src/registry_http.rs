@@ -153,6 +153,14 @@ impl RegistryHttpError {
                 None => format!("{host} failed to answer. Retry in a moment."),
             }),
             _ if self.message_from_registry => None,
+            (429, _) => Some(match self.retry_after_secs {
+                Some(secs) => format!(
+                    "{host} is limiting requests; wait {secs}s, then run the command again."
+                ),
+                None => format!(
+                    "{host} is limiting requests and didn't say for how long. Wait a minute, then run the command again."
+                ),
+            }),
             _ => Some(format!(
                 "{host} gave no reason. Retry, or check the registry's status."
             )),
@@ -203,21 +211,27 @@ impl fmt::Display for RegistryHttpError {
         {
             write!(f, "{subject}: ")?;
         }
+        let wait = self
+            .retry_after_secs
+            .filter(|_| matches!(self.status, 429 | 503));
+        // A wait or a note continues the sentence, so the message's own
+        // full stop would come before it; an ellipsis stays whole.
+        let message = if (wait.is_some() || self.note.is_some()) && !self.message.ends_with("..") {
+            self.message.strip_suffix('.').unwrap_or(&self.message)
+        } else {
+            &self.message
+        };
         if self.message_from_registry {
             write!(
                 f,
-                "{} answered {}: {}",
+                "{} answered {}: {message}",
                 self.registry_host(),
                 self.status_line(),
-                self.message
             )?;
         } else {
-            f.write_str(&self.message)?;
+            f.write_str(message)?;
         }
-        if let Some(wait) = self
-            .retry_after_secs
-            .filter(|_| matches!(self.status, 429 | 503))
-        {
+        if let Some(wait) = wait {
             write!(f, " (retry after {wait}s)")?;
         }
         match &self.note {
@@ -292,6 +306,43 @@ mod tests {
         assert_eq!(answer(403, RegistryKind::Lpm, true).hint(), None);
         assert_eq!(answer(409, RegistryKind::Custom, true).hint(), None);
         assert!(answer(409, RegistryKind::Custom, false).hint().is_some());
+    }
+
+    #[test]
+    fn tells_an_unexplained_rate_limit_to_wait_before_running_again() {
+        let bare = answer(429, RegistryKind::Lpm, false).hint().unwrap();
+        assert!(bare.contains("limiting requests"), "{bare}");
+        assert!(bare.contains("didn't say for how long"), "{bare}");
+        assert!(!bare.contains("gave no reason"), "{bare}");
+        let mut timed = answer(429, RegistryKind::Custom, false);
+        timed.retry_after_secs = Some(30);
+        assert!(timed.hint().unwrap().contains("wait 30s"));
+        assert_eq!(answer(429, RegistryKind::Lpm, true).hint(), None);
+    }
+
+    #[test]
+    fn joins_a_note_or_wait_to_a_sentence_without_doubling_its_punctuation() {
+        let mut bare = answer(429, RegistryKind::Lpm, false);
+        bare.message = "lpm.dev answered HTTP 429 Too Many Requests without saying why.".into();
+        bare.note = Some("needed for a@^1".into());
+        assert_eq!(
+            bare.to_string(),
+            "lpm.dev answered HTTP 429 Too Many Requests without saying why; needed for a@^1"
+        );
+        let mut timed = answer(429, RegistryKind::Lpm, true);
+        timed.message = "Slow down.".into();
+        timed.retry_after_secs = Some(30);
+        assert_eq!(
+            timed.to_string(),
+            "lpm.dev answered 429 Too Many Requests: Slow down (retry after 30s)"
+        );
+        timed.message = "Please wait...".into();
+        assert_eq!(
+            timed.to_string(),
+            "lpm.dev answered 429 Too Many Requests: Please wait... (retry after 30s)"
+        );
+        let plain = answer(404, RegistryKind::Lpm, true);
+        assert_eq!(plain.to_string(), "lpm.dev answered 404 Not Found: m");
     }
 
     #[test]
