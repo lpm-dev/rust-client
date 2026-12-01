@@ -1254,7 +1254,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         Some(document) => super::source_config::check_source_config(
             document,
             &tarball_files,
-            &source_dir,
+            &tarball_data,
             targets_lpm,
         )?,
         None => Vec::new(),

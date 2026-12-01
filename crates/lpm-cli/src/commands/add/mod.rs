@@ -1030,8 +1030,9 @@ async fn run_locked(
         ));
     }
 
+    let mut source_index = source::ScopedSourceIndex::new(temp_dir.path());
     let template_scan = match &lpm_config {
-        Some(config) => source::scan_templates(temp_dir.path(), config)?,
+        Some(config) => source::scan_templates(&mut source_index, config)?,
         None => source::TemplateScan::default(),
     };
     let (mut added_sources_state, added_sources_state_snapshot) =
@@ -1143,7 +1144,7 @@ async fn run_locked(
                             if input.is_empty() || lpm_source_config::is_template_value(input) {
                                 Ok(())
                             } else {
-                                Err("Start with a letter, then use letters, digits, '_' or '-', 64 at most")
+                                Err("Use a letter, then letters and digits with single '_' or '-' between them: 64 at most, and no device name such as con")
                             }
                         });
                     }
@@ -1233,13 +1234,13 @@ async fn run_locked(
     let rules = lpm_config
         .as_ref()
         .and_then(|config| config.files.as_deref());
-    let (files, delivering_rules, template_sources) = match (rules, &selection) {
+    let (files, delivering_rules, template_destinations) = match (rules, &selection) {
         (Some(rules), Some(selection)) => {
-            let configured = filter_config_files(temp_dir.path(), rules, selection)?;
+            let configured = filter_config_files(&mut source_index, rules, selection)?;
             (
                 configured.files,
                 configured.delivering_rules,
-                configured.template_sources,
+                configured.template_destinations,
             )
         }
         _ => (
@@ -1258,9 +1259,11 @@ async fn run_locked(
             .iter()
             .find(|key| inline_config.get(**key).is_none_or(String::is_empty))
         {
+            let key = lpm_common::sanitize_terminal_inline(key);
             return Err(LpmError::SourcePackage(format!(
-                "configuration '{key}' needs an answer, as lpm add writes it into the files it delivers; \
-                 provide it in the package spec as '?{key}=name'"
+                "{}@{version} writes the answer to '{key}' into the files it delivers, so it needs \
+                 one; provide it in the package spec as '?{key}=name'",
+                target.display()
             )));
         }
     }
@@ -1363,8 +1366,7 @@ async fn run_locked(
         buyer_alias: buyer_alias.as_deref(),
         src_to_dest: &src_to_dest,
         dest_files: &dest_files,
-        templates: &template_sources,
-        template_texts: &template_scan.texts,
+        template_destinations: &template_destinations,
         selection: selection.as_ref(),
     };
     if dry_run {

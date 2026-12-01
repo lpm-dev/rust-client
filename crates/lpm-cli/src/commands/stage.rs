@@ -66,7 +66,7 @@ async fn publish_current_project_locked(
         Some(document) => publish::check_source_config(
             document,
             &prepared.tarball_files,
-            &prepared.source_dir,
+            &prepared.tarball_data,
             false,
         )?,
         None => Vec::new(),

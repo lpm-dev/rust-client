@@ -539,7 +539,14 @@ async fn a_template_answer_that_is_not_a_name_is_refused_before_anything_is_writ
         .await;
     let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
 
-    for answer in ["..%2Fescape", "x%22%3Balert(1)%2F%2F", "2fa"] {
+    for answer in [
+        "..%2Fescape",
+        "x%22%3Balert(1)%2F%2F",
+        "2fa",
+        "a--b",
+        "con",
+        "com-1",
+    ] {
         let output = lpm_with_registry(&project, &mock.url())
             .args([
                 "add",
@@ -561,6 +568,47 @@ async fn a_template_answer_that_is_not_a_name_is_refused_before_anything_is_writ
 }
 
 #[tokio::test]
+async fn a_file_a_plain_rule_also_copies_keeps_its_tokens_there() {
+    let mock = MockRegistry::start().await;
+    let package = "template-shared-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({
+            "configSchema": {"name": {"type": "string", "required": true}},
+            "files": [
+                {"src": "snippet.ts", "dest": "__lpm_name__.ts", "template": true},
+                {"src": "snippet.ts", "dest": "examples/snippet.ts"}
+            ]
+        }),
+        &[("snippet.ts", b"export const __lpm_name_camel__ = 1;\n")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}?name=order-line"),
+            "--path",
+            "vendor",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        project.read_file("vendor/order-line.ts"),
+        "export const orderLine = 1;\n"
+    );
+    assert_eq!(
+        project.read_file("vendor/examples/snippet.ts"),
+        "export const __lpm_name_camel__ = 1;\n"
+    );
+}
+
+#[tokio::test]
 async fn a_delivered_template_without_its_answer_stops_the_add() {
     let mock = MockRegistry::start().await;
     let package = "template-unanswered-source";
@@ -576,7 +624,9 @@ async fn a_delivered_template_without_its_answer_stops_the_add() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(
-        stderr.contains("'name' needs an answer, as lpm add writes it into the files it delivers"),
+        stderr.contains(&format!(
+            "{package}@1.0.0 writes the answer to 'name' into the files it delivers, so it needs one"
+        )),
         "{stderr}"
     );
     assert!(!project.file_exists("vendor"));

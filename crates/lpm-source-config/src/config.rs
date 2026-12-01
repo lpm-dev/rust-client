@@ -238,7 +238,8 @@ impl SourceConfig {
     pub fn uses_new_rules(&self) -> bool {
         self.dev_dependencies.is_some()
             || self.files.iter().flatten().any(|rule| {
-                rule.dependencies.is_some()
+                rule.template
+                    || rule.dependencies.is_some()
                     || rule.dev_dependencies.is_some()
                     || rule
                         .condition

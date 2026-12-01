@@ -5,7 +5,9 @@
 use crate::answers::{Answers, Selection, canonical_answer};
 use crate::config::{ConfigValue, DependencyMap, Field, FieldKind, Include, SourceConfig};
 use crate::files::{destination, select_sources};
-use crate::template::{is_template_value, tokens};
+use crate::template::{MAX_TEMPLATE_FILE_BYTES, is_template_value, tokens};
+use indexmap::IndexMap;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,17 +32,45 @@ const MAX_OPTIONS: usize = 64;
 const MAX_RULES: usize = 1_000;
 const MAX_SPECS: usize = 200;
 
+/// A template rule's file as the package ships it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateFile<'t> {
+    Text(&'t str),
+    /// Not UTF-8 text, which `lpm add` copies as it is.
+    Binary,
+    /// Larger than [`MAX_TEMPLATE_FILE_BYTES`], which `lpm add` copies as
+    /// it is.
+    TooLarge,
+}
+
+/// The files [`check`] reads through `read_template`: those a template
+/// rule selects, as `paths` spells them.
+pub fn template_files(config: &SourceConfig, paths: &BTreeSet<String>) -> BTreeSet<String> {
+    config
+        .files
+        .iter()
+        .flatten()
+        .filter(|rule| rule.template)
+        .flat_map(|rule| rule_sources(rule, paths))
+        .map(|source| normal_path(&source))
+        .collect()
+}
+
+/// The answer the checks give a template's question that has none, so its
+/// paths are compared filled. One word reads the same in every case but
+/// letter case, so two tokens that differ only by case meet on it.
+const SAMPLE_ANSWER: &str = "sample";
+
 /// Checks `config` against `paths`, the package's files as `/`-separated
 /// paths from its root. `dependency_name` reads a dependency specification
 /// as `lpm add` does: the package it names, or why `lpm add` refuses it.
-/// `read_text` reads a package file as UTF-8 text, or `None` for a binary
-/// one; only template rules' files are read. `registry_limits` adds
-/// LPM.dev's size limits, for a publish to LPM.dev.
-pub fn check(
+/// `read_template` reads one of the [`template_files`]. `registry_limits`
+/// adds LPM.dev's size limits, for a publish to LPM.dev.
+pub fn check<'t>(
     config: &SourceConfig,
     paths: &BTreeSet<String>,
     dependency_name: impl Fn(&str) -> Result<String, String>,
-    read_text: impl Fn(&str) -> Option<String>,
+    read_template: impl Fn(&str) -> TemplateFile<'t>,
     registry_limits: bool,
 ) -> Vec<Problem> {
     let mut checker = Checker {
@@ -48,14 +78,29 @@ pub fn check(
         problems: Vec::new(),
         registry_limits,
         template_fields: BTreeSet::new(),
+        sources: config
+            .files
+            .iter()
+            .flatten()
+            .map(|rule| rule_sources(rule, paths))
+            .collect(),
     };
     checker.fields();
-    checker.rules(paths);
+    checker.rules();
     checker.dependencies(dependency_name);
-    checker.destinations(paths);
-    checker.templates(paths, read_text);
+    checker.templates(read_template);
+    checker.destinations();
     checker.unused_and_undefaulted();
     checker.problems
+}
+
+/// The files a rule copies, unless it never copies or its `src` leaves the
+/// package.
+fn rule_sources(rule: &crate::FileRule, paths: &BTreeSet<String>) -> Vec<String> {
+    if rule.include == Include::Never || leaves_its_folder(&rule.src) {
+        return Vec::new();
+    }
+    select_sources(&rule.src, paths)
 }
 
 struct Checker<'a> {
@@ -64,6 +109,8 @@ struct Checker<'a> {
     registry_limits: bool,
     /// The string questions template tokens name.
     template_fields: BTreeSet<&'a str>,
+    /// The files each rule copies, by its index.
+    sources: Vec<Vec<String>>,
 }
 
 impl<'a> Checker<'a> {
@@ -188,7 +235,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn rules(&mut self, paths: &BTreeSet<String>) {
+    fn rules(&mut self) {
         let config = self.config;
         let Some(rules) = &config.files else {
             return;
@@ -227,8 +274,7 @@ impl<'a> Checker<'a> {
                     "{location}.src '{}' points outside the package, which lpm add refuses",
                     rule.src
                 ));
-            } else if rule.include != Include::Never && select_sources(&rule.src, paths).is_empty()
-            {
+            } else if rule.include != Include::Never && self.sources[index].is_empty() {
                 self.error(format!(
                     "{location}.src '{}' names no file in the package",
                     rule.src
@@ -297,27 +343,27 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Two rules that copy to one destination stop `lpm add`, and so does
-    /// a file copied where another is copied into as a folder. Destinations
+    /// Two files copied to one destination stop `lpm add`, and so does a
+    /// file copied where another is copied into as a folder. Destinations
     /// are compared as the install folder names them: `.` segments and
     /// separators normalized, and letter case ignored. The default answers
     /// are checked, then each answer one field can take while the others
-    /// keep their defaults.
-    fn destinations(&mut self, paths: &BTreeSet<String>) {
+    /// keep their defaults, then the default answers with every template
+    /// question answered [`SAMPLE_ANSWER`]; a template question left
+    /// unanswered takes it too.
+    fn destinations(&mut self) {
         let config = self.config;
         let Some(rules) = &config.files else {
             return;
         };
         let targets: Vec<Vec<(String, String)>> = rules
             .iter()
-            .map(|rule| {
-                if rule.include == Include::Never || leaves_its_folder(&rule.src) {
-                    return Vec::new();
-                }
-                select_sources(&rule.src, paths)
-                    .into_iter()
+            .zip(&self.sources)
+            .map(|(rule, sources)| {
+                sources
+                    .iter()
                     .map(|source| {
-                        let target = destination(&rule.src, rule.dest.as_deref(), &source);
+                        let target = destination(&rule.src, rule.dest.as_deref(), source);
                         let identity = path_identity(&target);
                         (target, identity)
                     })
@@ -325,47 +371,86 @@ impl<'a> Checker<'a> {
             })
             .collect();
         let defaults = default_answers(config);
+        let with_samples = |mut answers: Answers| {
+            for key in &self.template_fields {
+                let answer = answers.entry((*key).to_string()).or_default();
+                if answer.is_empty() {
+                    SAMPLE_ANSWER.clone_into(answer);
+                }
+            }
+            answers
+        };
+        let mut answer_sets: Vec<Answers> = std::iter::once(defaults.clone())
+            .chain(variations(config, &defaults))
+            .map(with_samples)
+            .collect();
+        if !self.template_fields.is_empty() {
+            let mut sampled = defaults;
+            for key in &self.template_fields {
+                sampled.insert((*key).to_string(), SAMPLE_ANSWER.to_string());
+            }
+            answer_sets.push(sampled);
+        }
         let mut reported = BTreeSet::new();
-        for answers in std::iter::once(defaults.clone()).chain(variations(config, &defaults)) {
-            let selection = Selection::new(config, &answers);
-            let mut copied: HashMap<&str, (usize, &str)> = HashMap::new();
-            // Destinations in rule order, so reports don't depend on hashing.
-            let mut order: Vec<&str> = Vec::new();
+        for answers in &answer_sets {
+            let selection = Selection::new(config, answers);
+            // In rule order, so reports don't depend on hashing.
+            let mut copied: IndexMap<Cow<'_, str>, (usize, Cow<'_, str>)> = IndexMap::new();
             for (index, rule) in rules.iter().enumerate() {
                 if !selection.includes(rule) {
                     continue;
                 }
                 for (target, identity) in &targets[index] {
-                    match copied.get(identity.as_str()) {
+                    let (target, identity) = if rule.template {
+                        match selection.fill(target) {
+                            Cow::Owned(filled) => {
+                                let identity = path_identity(&filled);
+                                (Cow::Owned(filled), Cow::Owned(identity))
+                            }
+                            Cow::Borrowed(_) => (
+                                Cow::Borrowed(target.as_str()),
+                                Cow::Borrowed(identity.as_str()),
+                            ),
+                        }
+                    } else {
+                        (
+                            Cow::Borrowed(target.as_str()),
+                            Cow::Borrowed(identity.as_str()),
+                        )
+                    };
+                    match copied.get(&identity) {
                         Some(&(first, _)) => {
-                            if first != index && reported.insert(identity.clone()) {
+                            if reported.insert(identity.clone().into_owned()) {
+                                let copiers = if first == index {
+                                    format!("files[{index}] copies two files")
+                                } else {
+                                    format!("files[{first}] and files[{index}] both copy")
+                                };
                                 self.error(format!(
-                                    "files[{first}] and files[{index}] both copy to '{target}' \
-                                     with the answers {}, which lpm add refuses",
-                                    describe(&answers)
+                                    "{copiers} to '{target}' with the answers {}, which lpm add \
+                                     refuses",
+                                    describe(answers)
                                 ));
                             }
                         }
                         None => {
                             copied.insert(identity, (index, target));
-                            order.push(identity);
                         }
                     }
                 }
             }
-            for identity in &order {
-                let (index, target) = copied[identity];
-                let mut folder = *identity;
+            for (identity, (index, target)) in &copied {
+                let mut folder: &str = identity;
                 while let Some((parent, _)) = folder.rsplit_once('/') {
                     folder = parent;
-                    if let Some(&(file_index, file)) = copied.get(folder)
+                    if let Some((file_index, file)) = copied.get(folder)
                         && reported.insert(format!("{folder}/"))
                     {
                         self.error(format!(
                             "files[{file_index}] copies the file '{file}' where files[{index}] \
                              copies '{target}' into it as a folder, with the answers {}, which \
                              lpm add refuses",
-                            describe(&answers)
+                            describe(answers)
                         ));
                     }
                 }
@@ -373,62 +458,71 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn templates(&mut self, paths: &BTreeSet<String>, read_text: impl Fn(&str) -> Option<String>) {
+    fn templates<'t>(&mut self, read_template: impl Fn(&str) -> TemplateFile<'t>) {
         let config = self.config;
         let Some(rules) = &config.files else {
             return;
         };
         let mut reported = BTreeSet::new();
-        for (index, rule) in rules.iter().enumerate() {
-            if rule.include == Include::Never || leaves_its_folder(&rule.src) {
-                continue;
-            }
+        let all_sources = std::mem::take(&mut self.sources);
+        for (index, (rule, sources)) in rules.iter().zip(&all_sources).enumerate() {
             if !rule.template {
-                if rule
-                    .dest
-                    .as_deref()
-                    .is_some_and(|dest| !tokens(dest).is_empty())
+                if let Some(target) = sources
+                    .iter()
+                    .map(|source| destination(&rule.src, rule.dest.as_deref(), source))
+                    .find(|target| tokens(target).next().is_some())
                 {
                     self.warning(format!(
-                        "files[{index}].dest holds a template token, but lpm add only fills it \
-                         with \"template\": true"
+                        "files[{index}] copies to '{target}', a path with a template token, but \
+                         lpm add fills tokens only in a rule with \"template\": true"
                     ));
                 }
                 continue;
             }
             let mut found = false;
-            for source in select_sources(&rule.src, paths) {
-                let target = destination(&rule.src, rule.dest.as_deref(), &source);
-                let text = read_text(&normal_path(&source)).unwrap_or_default();
-                for token in tokens(&target).into_iter().chain(tokens(&text)) {
+            let mut too_large = Vec::new();
+            for source in sources {
+                let target = destination(&rule.src, rule.dest.as_deref(), source);
+                let text = match read_template(&normal_path(source)) {
+                    TemplateFile::Text(text) => text,
+                    TemplateFile::Binary => "",
+                    TemplateFile::TooLarge => {
+                        too_large.push(source.as_str());
+                        ""
+                    }
+                };
+                for token in tokens(&target).chain(tokens(text)) {
                     found = true;
                     let body = token.body;
-                    match config.token_field(body) {
+                    let problem = match config.token_field(body) {
                         Some((key, _))
                             if config
                                 .field(key)
                                 .is_some_and(|field| field.kind == FieldKind::String) =>
                         {
                             self.template_fields.insert(key);
+                            continue;
                         }
-                        Some((key, _)) => {
-                            if reported.insert((index, body.to_string())) {
-                                self.error(format!(
-                                    "files[{index}] has the token '__lpm_{body}__', but '{key}' \
-                                     isn't a string question, and only a string answer fills a template"
-                                ));
-                            }
-                        }
-                        None => {
-                            if reported.insert((index, body.to_string())) {
-                                self.error(format!(
-                                    "files[{index}] has the token '__lpm_{body}__', which names no \
-                                     question in configSchema"
-                                ));
-                            }
-                        }
+                        Some((key, _)) => format!(
+                            "files[{index}] has the token '__lpm_{body}__', but '{key}' isn't a \
+                             string question, and only a string answer fills a template"
+                        ),
+                        None => format!(
+                            "files[{index}] has the token '__lpm_{body}__', which names no \
+                             question in configSchema"
+                        ),
+                    };
+                    if reported.insert((index, body.to_string())) {
+                        self.error(problem);
                     }
                 }
+            }
+            for source in too_large {
+                self.warning(format!(
+                    "files[{index}] ships '{source}', larger than the {} MiB lpm add fills \
+                     tokens in, so lpm add copies it as it is",
+                    MAX_TEMPLATE_FILE_BYTES / (1024 * 1024)
+                ));
             }
             if !found {
                 self.warning(format!(
@@ -436,6 +530,7 @@ impl<'a> Checker<'a> {
                 ));
             }
         }
+        self.sources = all_sources;
         let fields: Vec<&str> = self.template_fields.iter().copied().collect();
         for key in fields {
             if config
@@ -443,9 +538,8 @@ impl<'a> Checker<'a> {
                 .is_some_and(|value| !value.is_empty() && !is_template_value(&value))
             {
                 self.error(format!(
-                    "the default of '{key}' can't fill a template: an answer that does takes a \
-                     letter followed by up to {} letters, digits, '_' or '-'",
-                    crate::MAX_TEMPLATE_VALUE - 1
+                    "the default of '{key}' can't fill a template, which takes {}",
+                    crate::template::TEMPLATE_VALUE_RULE
                 ));
             }
         }
@@ -618,7 +712,11 @@ mod tests {
             .iter()
             .map(|(path, text)| (path.to_string(), text.to_string()))
             .collect();
-        let read_text = move |path: &str| texts.get(path).cloned();
+        let read_template = |path: &str| {
+            texts
+                .get(path)
+                .map_or(TemplateFile::Binary, |text| TemplateFile::Text(text))
+        };
         check(
             &config,
             &paths,
@@ -632,7 +730,7 @@ mod tests {
                     .map_or(spec, |at| &spec[..at + 1])
                     .to_string())
             },
-            read_text,
+            read_template,
             true,
         )
     }
@@ -934,7 +1032,7 @@ mod tests {
             &config,
             &BTreeSet::new(),
             |spec| Ok(spec.to_string()),
-            |_| None,
+            |_| TemplateFile::Binary,
             false,
         );
 
@@ -989,15 +1087,120 @@ mod tests {
             [
                 "files[0] has the token '__lpm_flag__', but 'flag' isn't a string question, and only a string answer fills a template",
                 "files[0] has the token '__lpm_typo__', which names no question in configSchema",
-                "the default of 'name' can't fill a template: an answer that does takes a letter followed by up to 63 letters, digits, '_' or '-'",
+                "the default of 'name' can't fill a template, which takes a name of up to 64 characters: a letter, then letters and digits with single '_' or '-' between them, and not one Windows keeps for a device, such as 'con' or 'com1'",
             ]
         );
         assert_eq!(
             warnings(&found),
             [
                 "files[1] is a template, but neither its paths nor its files hold a token",
-                "files[2].dest holds a template token, but lpm add only fills it with \"template\": true",
+                "files[2] copies to '__lpm_name__.ts', a path with a template token, but lpm add fills tokens only in a rule with \"template\": true",
+                "this lpm.config.json uses rules LPM CLI before 0.90.0 refuses (file rules' dependencies, the devDependencies map, listed condition values or templates), so consumers need 0.90.0 or newer to add the package",
             ]
+        );
+    }
+
+    #[test]
+    fn a_token_in_a_file_name_a_plain_rule_copies_is_reported() {
+        let found = problems(
+            json!({
+                "configSchema": {"name": {"type": "string", "default": "invoice"}},
+                "files": [{"src": "components/**"}]
+            }),
+            &["components/__lpm_name__.tsx", "components/index.ts"],
+        );
+
+        assert_eq!(
+            warnings(&found),
+            [
+                "files[0] copies to 'components/__lpm_name__.tsx', a path with a template token, but lpm add fills tokens only in a rule with \"template\": true",
+                "'name' asks for text, but no condition, dependency or template uses the answer",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_template_file_too_large_to_fill_is_reported() {
+        let config = SourceConfig::from_validated(json!({
+            "configSchema": {"name": {"type": "string", "default": "invoice"}},
+            "files": [{"src": "__lpm_name__.ts", "template": true}]
+        }))
+        .unwrap();
+        let paths = BTreeSet::from(["__lpm_name__.ts".to_string()]);
+
+        let found = check(
+            &config,
+            &paths,
+            |spec| Ok(spec.to_string()),
+            |_| TemplateFile::TooLarge,
+            false,
+        );
+
+        assert!(errors(&found).is_empty(), "{found:?}");
+        assert!(
+            warnings(&found).contains(
+                &"files[0] ships '__lpm_name__.ts', larger than the 64 MiB lpm add fills tokens in, so lpm add copies it as it is"
+            ),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn filled_template_paths_that_meet_are_refused() {
+        let found = problems_with_text(
+            json!({
+                "configSchema": {
+                    "name": {"type": "string", "default": "invoice-item"},
+                    "page": {"type": "string"},
+                    "index": {"type": "string", "default": "index"}
+                },
+                "files": [
+                    {"src": "a/__lpm_name_kebab__.ts", "dest": "lib/", "template": true},
+                    {"src": "b/__lpm_name_snake__.ts", "dest": "lib/", "template": true},
+                    {"src": "pages/*", "template": true},
+                    {"src": "__lpm_index__.ts", "template": true},
+                    {"src": "index.ts"}
+                ]
+            }),
+            &[
+                "a/__lpm_name_kebab__.ts",
+                "b/__lpm_name_snake__.ts",
+                "pages/__lpm_page__.ts",
+                "pages/__lpm_page_pascal__.ts",
+                "__lpm_index__.ts",
+                "index.ts",
+            ],
+            &[],
+        );
+
+        assert_eq!(
+            errors(&found),
+            [
+                "files[2] copies two files to 'pages/Sample.ts' with the answers index=index&name=invoice-item&page=sample, which lpm add refuses",
+                "files[3] and files[4] both copy to 'index.ts' with the answers index=index&name=invoice-item&page=sample, which lpm add refuses",
+                "files[0] and files[1] both copy to 'lib/sample.ts' with the answers index=sample&name=sample&page=sample, which lpm add refuses",
+            ]
+        );
+    }
+
+    #[test]
+    fn template_files_are_those_template_rules_copy() {
+        let config = SourceConfig::from_validated(json!({
+            "files": [
+                {"src": "./templates/*", "template": true},
+                {"src": "never.ts", "include": "never", "template": true},
+                {"src": "plain.ts"}
+            ]
+        }))
+        .unwrap();
+        let paths = ["templates/a.ts", "templates/b.bin", "never.ts", "plain.ts"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        assert_eq!(
+            template_files(&config, &paths),
+            BTreeSet::from(["templates/a.ts".to_string(), "templates/b.bin".to_string()])
         );
     }
 }

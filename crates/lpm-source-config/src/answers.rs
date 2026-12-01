@@ -97,9 +97,8 @@ pub fn check_template_answers(
 /// What an answer that fills a template must look like.
 pub fn template_answer_rule(key: &str) -> String {
     format!(
-        "configuration '{key}' names files and code lpm add writes, so it takes a letter \
-         followed by up to {} letters, digits, '_' or '-'",
-        crate::MAX_TEMPLATE_VALUE - 1
+        "configuration '{key}' names files and code lpm add writes, so it takes {}",
+        crate::template::TEMPLATE_VALUE_RULE
     )
 }
 

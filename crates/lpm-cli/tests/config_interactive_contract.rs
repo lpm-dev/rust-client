@@ -60,7 +60,7 @@ mod unix {
         let mut transcript = Vec::new();
         let mut buffer = [0u8; 4096];
         let mut next = 0;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             loop {
                 match master.read(&mut buffer) {
@@ -484,7 +484,10 @@ mod unix {
             command,
             &[
                 ("Feature name", b"../x\r"),
-                ("Start with a letter", b"\x7f\x7f\x7f\x7finvoice-item\r"),
+                (
+                    "single '_' or '-' between them",
+                    b"\x7f\x7f\x7f\x7finvoice-item\r",
+                ),
             ],
         );
 

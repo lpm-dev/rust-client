@@ -13,9 +13,8 @@ pub(super) struct SourceContent<'a> {
     pub buyer_alias: Option<&'a str>,
     pub src_to_dest: &'a HashMap<&'a str, &'a str>,
     pub dest_files: &'a HashSet<&'a str>,
-    /// Sources whose text the answers fill, read once already.
-    pub templates: &'a HashSet<String>,
-    pub template_texts: &'a HashMap<String, String>,
+    /// Destinations whose text the answers fill.
+    pub template_destinations: &'a HashSet<String>,
     pub selection: Option<&'a lpm_source_config::Selection<'a>>,
 }
 
@@ -28,7 +27,7 @@ impl SourceContent<'_> {
         external_imports: &mut HashSet<String>,
     ) -> Result<Option<String>, LpmError> {
         if let Some(selection) = self.selection
-            && self.templates.contains(source_relative)
+            && self.template_destinations.contains(destination_relative)
         {
             return self.fill_template(source, source_relative, destination_relative, selection);
         }
@@ -70,21 +69,13 @@ impl SourceContent<'_> {
         destination_relative: &str,
         selection: &lpm_source_config::Selection<'_>,
     ) -> Result<Option<String>, LpmError> {
-        let read;
-        let text = match self.template_texts.get(source_relative) {
-            Some(text) => text.as_str(),
-            None => match super::source::read_template_text(source)? {
-                Some(text) => {
-                    read = text;
-                    read.as_str()
-                }
-                None => return Ok(None),
-            },
+        let Some(text) = super::source::read_template_text(source)? else {
+            return Ok(None);
         };
         let rewritten = super::source::is_runtime_source_text_file(source)
             .then(|| {
                 crate::import_rewriter::rewrite_imports_indexed(
-                    text,
+                    &text,
                     source_relative,
                     destination_relative,
                     self.author_alias,
@@ -94,7 +85,7 @@ impl SourceContent<'_> {
                 )
             })
             .flatten();
-        let text = rewritten.as_deref().unwrap_or(text);
+        let text = rewritten.as_deref().unwrap_or(&text);
         Ok(Some(selection.fill(text).into_owned()))
     }
 }
