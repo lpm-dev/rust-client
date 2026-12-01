@@ -5207,6 +5207,35 @@ let package = Package(
         }
     }
 
+    #[test]
+    fn ensure_wrapper_package_stops_before_any_directory_when_cancelled_during_the_scaffold_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let packages = dir.path().join("Packages");
+        std::fs::write(&packages, "not a directory").unwrap();
+        let cancel = ProcessCancellation::new();
+        assert!(cancel.try_start());
+
+        let result = ensure_wrapper_package_with_hook(dir.path(), Some(&cancel), || {
+            cancel.cancel_and_wait_within(std::time::Duration::ZERO);
+        });
+
+        // A worker that went on into directory setup would fail on the file at
+        // `Packages` with another error, so only the cancellation error passes.
+        match result {
+            Err(LpmError::Swift(message)) => {
+                assert_eq!(message, "Xcode wrapper scaffolding was cancelled");
+            }
+            other => panic!(
+                "expected the scaffolding cancellation, got {:?}",
+                other.map(|_| ())
+            ),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&packages).unwrap(),
+            "not a directory"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn run_bounded_swift_output_cancelable_aborts_runaway_stdout_and_stderr_floods_promptly() {

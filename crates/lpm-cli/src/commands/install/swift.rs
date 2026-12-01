@@ -1193,6 +1193,59 @@ exit 0
         );
     }
 
+    #[test]
+    fn dropping_a_running_cancelable_task_waits_for_its_worker_to_finish() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (cancelled_tx, cancelled_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                let mut task = Box::pin(run_cancelable_blocking("test task", move |cancel| {
+                    let _ = started_tx.send(());
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    let mut cancelled = false;
+                    while !cancelled && Instant::now() < deadline {
+                        cancelled = cancel
+                            .wait_cancelled_for(deadline.saturating_duration_since(Instant::now()));
+                    }
+                    let _ = cancelled_tx.send(cancelled);
+                    let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                    Ok(())
+                }));
+                tokio::select! {
+                    Ok(()) = started_rx => {}
+                    result = &mut task => panic!("the task ended before its worker started: {result:?}"),
+                }
+                drop(task);
+            });
+            let _ = dropped_tx.send(());
+        });
+
+        assert_eq!(
+            cancelled_rx.recv_timeout(Duration::from_secs(30)),
+            Ok(true),
+            "dropping the task must cancel its running worker"
+        );
+        // `CancelOnDrop` stops waiting after 3 s, so this check stays well inside that.
+        assert!(
+            dropped_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "dropping the task must wait while its worker is still running"
+        );
+        release_tx.send(()).unwrap();
+        dropped_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("dropping the task must return once its worker finishes");
+        dropper.join().unwrap();
+    }
+
     #[tokio::test]
     async fn cancelling_xcode_preflight_before_scaffolding_prevents_post_rollback_wrapper_creation()
     {
@@ -1242,7 +1295,7 @@ exit 0
 
         assert!(
             resumed_on_cancel.load(Ordering::SeqCst),
-            "dropping the install future must cancel the worker parked before scaffolding and wait for it"
+            "dropping the install future must cancel the worker parked before scaffolding"
         );
         assert!(
             !project_dir
