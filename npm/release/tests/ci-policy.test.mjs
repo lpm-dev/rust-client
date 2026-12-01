@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -142,19 +143,88 @@ function macosWorkspaceTests() {
 
 test("macOS workspace tests compile lpm-rs once, with the hermetic test feature", () => {
   const job = macosWorkspaceTests();
-  assert.match(job, /^    name: macOS workspace tests$/m);
+  assert.match(job, /^    name: macOS workspace tests \(\$\{\{ inputs\.suite \}\}\)$/m);
   assert.doesNotMatch(job, /^    needs:/m);
   assert.doesNotMatch(job, /cargo (?:build|check|clippy)\b/);
 
-  const selection = escapeRegExp("--locked --workspace --features lpm-cli/internal-test-sigstore-mock");
+  const feature = "--features lpm-cli/internal-test-sigstore-mock";
+  const full = escapeRegExp(`--locked --workspace ${feature}`);
+  const build = ciStep(job, "Build workspace tests") ?? "";
+  assert.match(build, /^        if: inputs\.suite == 'full'$/m);
+  assert.match(build, new RegExp(`^        run: cargo nextest run ${full} --no-run$`, "m"));
+  const run = ciStep(job, "Workspace tests") ?? "";
+  assert.match(run, /^        if: inputs\.suite == 'full'$/m);
   assert.match(
-    ciStep(job, "Build workspace tests") ?? "",
-    new RegExp(`^        run: cargo nextest run ${selection} --no-run$`, "m"),
+    run,
+    new RegExp(`^        run: scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt python3 scripts/ci/nextest-run\\.py ${full} `, "m"),
+  );
+
+  const crates = escapeRegExp(`--locked --workspace --exclude lpm-workflows ${feature}`);
+  assert.match(
+    ciStep(job, "Build crate tests") ?? "",
+    new RegExp(`^        run: cargo nextest run ${crates} --no-run$`, "m"),
   );
   assert.match(
-    ciStep(job, "Workspace tests") ?? "",
-    new RegExp(`^        run: scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt python3 scripts/ci/nextest-run\\.py ${selection} `, "m"),
+    ciStep(job, "Crate tests") ?? "",
+    new RegExp(`^        run: scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt python3 scripts/ci/nextest-run\\.py ${crates} `, "m"),
   );
+  const workflows = ciStep(job, "Build macOS workflow tests") ?? "";
+  assert.match(workflows, /cargo nextest run --locked -p lpm-workflows "\$\{tests\[@\]\}" --no-run$/m);
+  assert.doesNotMatch(workflows, /--features/, "a feature here would rebuild lpm-rs without the mock");
+  assert.match(
+    ciStep(job, "macOS workflow tests") ?? "",
+    /scripts\/ci\/with-hermetic-workflow-cli\.sh --prebuilt python3 scripts\/ci\/nextest-run\.py --locked -p lpm-workflows "\$\{tests\[@\]\}" /,
+  );
+});
+
+test("the focused macOS suite runs the workflow tests with macOS-specific code, and never all of them", {
+  skip: process.platform === "win32" && "runs the selection script with bash",
+}, (t) => {
+  const select = (root) => spawnSync("bash", [path.join(repoRoot, "scripts/ci/macos-workflow-tests.sh"), root], { encoding: "utf8" });
+  const result = select(path.join(repoRoot, "tests/workflows/tests"));
+  assert.equal(result.status, 0, result.stderr);
+  const names = result.stdout.trim().split("\n");
+  assert.ok(names.includes("self_update"), "self_update has macOS-specific code and must run on macOS");
+  assert.ok(
+    names.includes("patch"),
+    "patch loads patch_contract/, whose case-variant tests only assert on a case-insensitive filesystem like macOS's",
+  );
+  for (const name of ["sandbox_filesystem_denial", "sandbox_network_denial", "lifecycle_containment", "env_folder_links"]) {
+    assert.ok(names.includes(name), `${name} drives macOS-only product code (Seatbelt or the Keychain) through cfg(unix) and must run on macOS`);
+  }
+  assert.ok(names.includes("publish"), "publish has non-Linux assertions (cfg(not(target_os = \"linux\"))) and must run on macOS");
+  assert.ok(!names.includes("install"), "the focused suite selected workflow tests without macOS-specific code");
+  for (const name of names) {
+    assert.ok(fs.existsSync(path.join(repoRoot, "tests/workflows/tests", `${name}.rs`)), `${name} is not a workflow test binary`);
+  }
+
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "lpm-macos-tests-"));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(fixture, "support"));
+  fs.mkdirSync(path.join(fixture, "nested_contract"));
+  fs.writeFileSync(path.join(fixture, "support/mod.rs"), '#[cfg(target_os = "macos")] fn helper() {}\n');
+  fs.writeFileSync(path.join(fixture, "plain.rs"), "mod support;\n#[test] fn t() {}\n");
+  fs.writeFileSync(path.join(fixture, "nested_contract/mod.rs"), '#[cfg(target_os = "macos")] #[test] fn t() {}\n');
+  fs.writeFileSync(path.join(fixture, "nested.rs"), 'mod support;\n#[path = "nested_contract/mod.rs"]\nmod nested_contract;\n');
+  fs.writeFileSync(path.join(fixture, "direct.rs"), '#[cfg(target_os = "macos")] #[test] fn t() {}\n');
+  fs.writeFileSync(path.join(fixture, "not_linux.rs"), '#[cfg(not(target_os = "linux"))] #[test] fn t() {}\n');
+  const product = ["sandbox_filesystem_denial", "sandbox_network_denial", "lifecycle_containment", "env_folder_links"];
+  for (const name of product) fs.writeFileSync(path.join(fixture, `${name}.rs`), "#[cfg(unix)] #[test] fn t() {}\n");
+  const picked = select(fixture);
+  assert.equal(picked.status, 0, picked.stderr);
+  assert.deepEqual(
+    picked.stdout.trim().split("\n"),
+    ["direct", "nested", "not_linux", ...product].sort(),
+    "shared support code must not select every binary",
+  );
+
+  fs.rmSync(path.join(fixture, "lifecycle_containment.rs"));
+  const stale = select(fixture);
+  assert.notEqual(stale.status, 0, "a renamed macOS product test would silently stop running on macOS");
+  assert.match(stale.stderr, /lifecycle_containment\.rs is listed as a macOS product test but no longer exists/);
+
+  const job = macosWorkspaceTests();
+  assert.match(ciStep(job, "Choose the macOS workflow tests") ?? "", /scripts\/ci\/macos-workflow-tests\.sh\b/);
 });
 
 test("macOS clippy, keychain and app bundle checks run beside the workspace tests", () => {
@@ -261,14 +331,14 @@ function skipsPullRequests(condition) {
     .every((clause) => /^github\.event_name == '(?:push|schedule|workflow_dispatch)'$/.test(clause));
 }
 
-const FULL_TIER = ["windows-filesystem", "windows-filesystem-arm64", "macos-workspace-tests"];
+const FULL_TIER = ["windows-filesystem", "macos-workspace-tests"];
 const FULL_CI_EVENTS = "(github.event.action != 'labeled' || github.event.label.name == 'full-ci')";
 
 function reusableCall(job) {
   return job.match(/^    uses: .*\n(?:    with:\n(?:      .*\n)+)?/m)?.[0];
 }
 
-test("pull request CI leaves the Windows filesystem gates and macOS workspace tests to Full CI", () => {
+test("pull request CI leaves the Windows filesystem gate and the focused macOS workspace tests to Full CI", () => {
   const ci = readCiWorkflow();
   const fullCi = readWorkflow("full-ci.yml");
   for (const id of FULL_TIER) {
@@ -280,7 +350,7 @@ test("pull request CI leaves the Windows filesystem gates and macOS workspace te
     assert.ok(reusableCall(inCi), `${id} must call a reusable workflow`);
     assert.equal(reusableCall(inFullCi), reusableCall(inCi), `${id} must be the same job in both workflows`);
   }
-  assert.match(ciJob(ci, "windows-filesystem-arm64"), /^      runner: windows-11-arm$/m);
+  assert.doesNotMatch(ci + fullCi, /runner: windows-11-arm|stress-tests: true|suite: full/, "release verification runs these, not pull requests");
 });
 
 test("Full CI runs its tier where the plan says, and never for a draft or an unrelated label", () => {
@@ -520,4 +590,108 @@ test("every test run under the retrying profile annotates its retried tests", ()
   const bash = [...gate.matchAll(/^      - name: (.*)\n((?:        (?!run:).*\n)*)        shell: bash$/gm)].map(([, name]) => name);
   assert.deepEqual(bash.sort(), ["Windows source removal and recursive-add recovery", "Windows version transactions and Git recovery"]);
   assert.doesNotMatch(gate, /python3 scripts\/ci\/nextest-run\.py/, "Windows runners call Python `python`");
+});
+
+test("Fast tests passes only when every Linux test job passes", {
+  skip: process.platform === "win32" && "runs the gate script with bash and jq",
+}, () => {
+  const gate = ciJob(readCiWorkflow(), "test");
+  assert.ok(gate, "missing Fast tests gate");
+  assert.match(gate, /^    name: Fast tests$/m, "branch protection requires the check by this name");
+  assert.match(gate, /^    permissions: \{\}$/m);
+  assert.match(gate, /^    if: \$\{\{ always\(\) && !github\.event\.pull_request\.draft \}\}$/m);
+  const needs = gate.match(/^    needs: \[([^\]]+)\]$/m)?.[1].split(",").map((job) => job.trim());
+  assert.deepEqual(needs, ["workspace-tests", "special-tests"]);
+  const script = ciStep(gate, "Require every Linux test job to pass")
+    ?.match(/^        run: \|\n((?:          .*\n|\n)+)/m)?.[1]
+    .replace(/^ {10}/gm, "");
+  assert.ok(script, "missing Fast tests gate script");
+  const gateStatus = (results) => spawnSync("bash", ["-e", "-c", script], {
+    env: { ...process.env, NEEDS: JSON.stringify(Object.fromEntries(needs.map((job, i) => [job, { result: results[i] }]))) },
+    encoding: "utf8",
+  }).status;
+  assert.equal(gateStatus(["success", "success"]), 0);
+  for (const result of ["failure", "cancelled", "skipped"]) {
+    assert.notEqual(gateStatus([result, "success"]), 0, `Fast tests passed with workspace-tests ${result}`);
+    assert.notEqual(gateStatus(["success", result]), 0, `Fast tests passed with special-tests ${result}`);
+  }
+});
+
+test("every pull request runs the whole workspace test suite on Linux", () => {
+  const job = ciJob(readCiWorkflow(), "workspace-tests");
+  assert.ok(job, "missing Linux workspace tests");
+  assert.match(job, /^    if: \$\{\{ !github\.event\.pull_request\.draft \}\}$/m);
+  const partitions = job.match(/^        partition: \[([^\]]+)\]$/m)?.[1].split(",").map((n) => Number(n.trim()));
+  assert.ok(partitions?.length > 0, "missing partition matrix");
+  assert.deepEqual(partitions, partitions.map((_, i) => i + 1), "partitions must be numbered from 1");
+  const selection = escapeRegExp("--locked --workspace --features lpm-cli/internal-test-sigstore-mock");
+  assert.match(ciStep(job, "Build workspace tests") ?? "", new RegExp(`^        run: cargo nextest run ${selection} --no-run$`, "m"));
+  const run = ciStep(job, "Workspace tests") ?? "";
+  assert.match(
+    run,
+    new RegExp(`^          PARTITION: hash:\\$\\{\\{ matrix\\.partition \\}\\}/${partitions.length}$`, "m"),
+    "the partitions must cover every test",
+  );
+  assert.match(
+    run,
+    new RegExp(`^        run: scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt python3 scripts/ci/nextest-run\\.py ${selection} --partition "\\$PARTITION" `, "m"),
+  );
+  assert.doesNotMatch(job, /-E |--exclude|--run-ignored/, "the workspace tests must not leave tests out");
+});
+
+test("release verification runs what pull requests leave out", () => {
+  const release = readWorkflow("release.yml");
+  const reusable = (id) => {
+    const job = workflowJobs(release).find(([name]) => name === id)?.[1];
+    assert.ok(job, `release.yml is missing ${id}`);
+    assert.match(job, /^    needs: release-metadata$/m);
+    assert.match(job, /mode == 'candidate' \|\| needs\.release-metadata\.outputs\.mode == 'full'/, `${id} must verify candidates and nightlies`);
+    return job;
+  };
+  const x64 = reusable("verify-windows-filesystem");
+  assert.match(x64, /^    uses: \.\/\.github\/workflows\/windows-filesystem-gate\.yml\n    with:\n      stress-tests: true$/m);
+  const arm64 = reusable("verify-windows-filesystem-arm64");
+  assert.match(arm64, /^    uses: \.\/\.github\/workflows\/windows-filesystem-gate\.yml\n    with:\n      runner: windows-11-arm\n      stress-tests: true$/m);
+  const macos = reusable("verify-macos-workspace");
+  assert.match(macos, /^    uses: \.\/\.github\/workflows\/macos-workspace-tests\.yml\n    with:\n      suite: full$/m);
+  const audit = reusable("verify-audit-windows");
+  assert.match(audit, /^    uses: \.\/\.github\/workflows\/audit-fixtures\.yml\n    with:\n      runner: windows-latest$/m);
+
+  for (const id of ["build", "build-windows"]) {
+    const job = workflowJobs(release).find(([name]) => name === id)?.[1] ?? "";
+    for (const verification of ["verify-windows-filesystem", "verify-windows-filesystem-arm64", "verify-macos-workspace", "verify-audit-windows"]) {
+      assert.match(job, new RegExp(`^      - ${verification}$`, "m"), `${id} must wait for ${verification}`);
+      assert.match(job, new RegExp(`needs\\.${verification}\\.result == 'success' &&`), `${id} must not build after ${verification} fails`);
+    }
+  }
+
+  const gate = readWorkflow("windows-filesystem-gate.yml");
+  assert.match(gate, /^      stress-tests:\n(?:        .*\n)*        type: boolean\n        default: false$/m);
+  assert.match(
+    ciStep(workflowJobs(gate).find(([id]) => id === "verify")?.[1] ?? "", "Windows extractor file-count stress tests") ?? "",
+    /^        if: inputs\.stress-tests$/m,
+  );
+});
+
+test("Linux runs the lpm-rs unit tests built as they ship, without the Sigstore mock", () => {
+  const job = ciJob(readCiWorkflow(), "special-tests");
+  assert.ok(job, "missing Linux special-environment tests");
+  const step = ciStep(job, "CLI unit tests without the Sigstore mock") ?? "";
+  assert.match(step, /^        run: python3 scripts\/ci\/nextest-run\.py --locked -p lpm-cli --bin lpm-rs --no-fail-fast /m);
+  assert.doesNotMatch(step, /--features|with-hermetic-workflow-cli/, "the shipped build's own rejection paths only compile without the mock");
+});
+
+test("each cargo build cache belongs to one job, so one job's first save can't freeze another's build", () => {
+  const owners = new Map();
+  for (const [file, text] of workflowFiles()) {
+    for (const [id, job] of workflowJobs(text)) {
+      const restore = job.match(/uses: \.\/\.github\/actions\/cargo-cache\/restore\n        with:\n((?:          .*\n)+)/)?.[1];
+      if (!restore || !/^          target: true$/m.test(restore)) continue;
+      const name = restore.match(/^          name: (.+)$/m)?.[1];
+      const owner = `${file} ${id}`;
+      assert.ok(!owners.has(name) || owners.get(name) === owner, `${owner} and ${owners.get(name)} share the ${name} build cache`);
+      owners.set(name, owner);
+    }
+  }
+  assert.ok(owners.size > 5, "build caches are no longer restored");
 });

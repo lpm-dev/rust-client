@@ -465,12 +465,45 @@ jobs:
       APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
       APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
 
+  # Pull requests run the x64 gate without its stress tests and only the
+  # macOS-specific workspace tests, so every nightly and stable release runs
+  # the rest before anything is built.
   verify-windows-filesystem:
     needs: release-metadata
     if: >-
       needs.release-metadata.outputs.should_release == 'true' &&
       (needs.release-metadata.outputs.mode == 'candidate' || needs.release-metadata.outputs.mode == 'full')
     uses: ./.github/workflows/windows-filesystem-gate.yml
+    with:
+      stress-tests: true
+
+  verify-windows-filesystem-arm64:
+    needs: release-metadata
+    if: >-
+      needs.release-metadata.outputs.should_release == 'true' &&
+      (needs.release-metadata.outputs.mode == 'candidate' || needs.release-metadata.outputs.mode == 'full')
+    uses: ./.github/workflows/windows-filesystem-gate.yml
+    with:
+      runner: windows-11-arm
+      stress-tests: true
+
+  verify-macos-workspace:
+    needs: release-metadata
+    if: >-
+      needs.release-metadata.outputs.should_release == 'true' &&
+      (needs.release-metadata.outputs.mode == 'candidate' || needs.release-metadata.outputs.mode == 'full')
+    uses: ./.github/workflows/macos-workspace-tests.yml
+    with:
+      suite: full
+
+  verify-audit-windows:
+    needs: release-metadata
+    if: >-
+      needs.release-metadata.outputs.should_release == 'true' &&
+      (needs.release-metadata.outputs.mode == 'candidate' || needs.release-metadata.outputs.mode == 'full')
+    uses: ./.github/workflows/audit-fixtures.yml
+    with:
+      runner: windows-latest
 
   build:
     name: Build ${{ matrix.target }}
@@ -480,12 +513,18 @@ jobs:
       - verify-candidate-source
       - release-preflight
       - verify-windows-filesystem
+      - verify-windows-filesystem-arm64
+      - verify-macos-workspace
+      - verify-audit-windows
     if: >-
       !cancelled() &&
       needs.release-metadata.result == 'success' &&
       needs.release-metadata.outputs.should_release == 'true' &&
       needs.release-preflight.result == 'success' &&
       needs.verify-windows-filesystem.result == 'success' &&
+      needs.verify-windows-filesystem-arm64.result == 'success' &&
+      needs.verify-macos-workspace.result == 'success' &&
+      needs.verify-audit-windows.result == 'success' &&
       ((needs.release-metadata.outputs.mode == 'full' && needs.verify.result == 'success') ||
       (needs.release-metadata.outputs.mode == 'candidate' && needs.verify-candidate-source.result == 'success'))
     runs-on: ${{ matrix.os }}
@@ -1118,12 +1157,18 @@ jobs:
       - verify-candidate-source
       - release-preflight
       - verify-windows-filesystem
+      - verify-windows-filesystem-arm64
+      - verify-macos-workspace
+      - verify-audit-windows
     if: >-
       !cancelled() &&
       needs.release-metadata.result == 'success' &&
       needs.release-metadata.outputs.should_release == 'true' &&
       needs.release-preflight.result == 'success' &&
       needs.verify-windows-filesystem.result == 'success' &&
+      needs.verify-windows-filesystem-arm64.result == 'success' &&
+      needs.verify-macos-workspace.result == 'success' &&
+      needs.verify-audit-windows.result == 'success' &&
       ((needs.release-metadata.outputs.mode == 'full' && needs.verify.result == 'success') ||
       (needs.release-metadata.outputs.mode == 'candidate' && needs.verify-candidate-source.result == 'success'))
     # Each target builds on its own architecture, so the binary it stages

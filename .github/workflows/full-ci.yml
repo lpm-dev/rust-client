@@ -1,10 +1,10 @@
 name: Full CI
 
-# The Windows filesystem gates and the macOS workspace tests take most of a
-# run's runner time, so a pull request runs them once for its whole stack. They
-# run on the head no other branch builds on, the stack's top, which holds every
-# commit of the members below it. When they pass, the `Full CI` status that
-# branch protection requires is set on that head and on each member it
+# The Windows filesystem gate and the focused macOS workspace tests take most
+# of a run's runner time, so a pull request runs them once for its whole stack.
+# They run on the head no other branch builds on, the stack's top, which holds
+# every commit of the members below it. When they pass, the `Full CI` status
+# that branch protection requires is set on that head and on each member it
 # contains.
 #
 # The `full-ci` label runs them on a member below the top, and a run started by
@@ -61,13 +61,6 @@ jobs:
     if: ${{ needs.plan.outputs.run == 'true' }}
     uses: ./.github/workflows/windows-filesystem-gate.yml
 
-  windows-filesystem-arm64:
-    needs: plan
-    if: ${{ needs.plan.outputs.run == 'true' }}
-    uses: ./.github/workflows/windows-filesystem-gate.yml
-    with:
-      runner: windows-11-arm
-
   macos-workspace-tests:
     needs: plan
     if: ${{ needs.plan.outputs.run == 'true' }}
@@ -75,7 +68,7 @@ jobs:
 
   report:
     name: Full CI result
-    needs: [plan, windows-filesystem, windows-filesystem-arm64, macos-workspace-tests]
+    needs: [plan, windows-filesystem, macos-workspace-tests]
     # A cancelled run reports nothing, so a head whose run was replaced keeps
     # no status and cannot merge on it.
     if: ${{ !cancelled() && needs.plan.outputs.run == 'true' }}

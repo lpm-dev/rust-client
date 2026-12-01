@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Decide where the full CI tier runs, and record what it found.
 
-The Windows filesystem gates and the macOS workspace tests take most of a
-run's runner time. A stack's top branch holds every commit of the members
+The Windows filesystem gate and the focused macOS workspace tests take most
+of a run's runner time. A stack's top branch holds every commit of the members
 below it, so the tier runs on that branch alone and its result stands for
 them too:
 
@@ -97,7 +97,7 @@ def statuses(api, owner, needs, head_ref, head_sha):
     if failed:
         return [(head_sha, 'failure', 'Did not pass: ' + ', '.join(failed))]
     tested, members = covered(api, owner, head_ref, head_sha)
-    passed = 'The Windows filesystem gates and the macOS workspace tests passed'
+    passed = 'The Windows filesystem gate and the macOS workspace tests passed'
     source = f'#{tested["number"]}' if tested else head_ref
     return [(head_sha, 'success', passed)] + [
         (member['head']['sha'], 'success', f'{passed} on {source}, which contains this head')

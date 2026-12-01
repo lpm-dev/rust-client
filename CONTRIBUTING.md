@@ -41,13 +41,11 @@ Use the correct test tier:
 | Integration | `tests/integration/tests/` | Cross-crate local pipelines that do not need the CLI binary. |
 | Unit | Inline `#[cfg(test)]` modules | Pure helpers and internal invariants. |
 
-Before opening a pull request, run the fast PR-equivalent build and test gate:
+Before opening a pull request, run the workspace tests the way pull request CI does:
 
 ```bash
-cargo build --workspace --locked
-cargo nextest run --locked -p lpm-workflows --test native_build_cache --no-fail-fast --status-level slow --final-status-level fail
-cargo nextest run --locked --workspace --exclude lpm-workflows --exclude lpm-cli --no-fail-fast --status-level slow --final-status-level fail
-cargo nextest run --locked -p lpm-cli --no-fail-fast --status-level slow --final-status-level fail
+cargo nextest run --locked --workspace --features lpm-cli/internal-test-sigstore-mock --no-run
+scripts/ci/with-hermetic-workflow-cli.sh --prebuilt cargo nextest run --locked --workspace --features lpm-cli/internal-test-sigstore-mock --no-fail-fast --status-level slow --final-status-level fail
 ```
 
 Also run the formatting and lint checks:
@@ -68,9 +66,11 @@ The **Windows clippy** CI job checks `x86_64-pc-windows-msvc`. Its lint results 
 
 List the exact commands and results in the pull request. The current [CI workflow](.github/workflows/ci.yml) is authoritative for additional platform, shell, npm, audit, and release checks.
 
+Every pull request runs the whole workspace test suite on Linux, split across two runners. The required **Fast tests** check passes when both halves and the special-environment tests (keyring, user namespaces, Swift, release-mode signing) pass.
+
 ### Full CI
 
-The Windows filesystem gates and the macOS workspace tests, which run every workflow test, take most of a run's runner time. A pull request's CI leaves them to the [Full CI workflow](.github/workflows/full-ci.yml), which runs them once for a whole stack:
+The Windows filesystem gate and the focused macOS workspace tests take most of a run's runner time. The focused macOS suite runs every crate's tests and the workflow tests whose source has macOS-specific code; Linux runs the other workflow tests. A pull request's CI leaves both to the [Full CI workflow](.github/workflows/full-ci.yml), which runs them once for a whole stack:
 
 - They run on the pull request no other branch builds on: a pull request on its own, or the top of a stack. That head holds every commit of the members below it.
 - When they pass, the workflow sets the `Full CI` status, which `main` requires, on that head and on each stack member the head contains. A member pushed on its own afterward loses the status until the top is rebased onto it and passes again.
@@ -78,6 +78,8 @@ The Windows filesystem gates and the macOS workspace tests, which run every work
 - To merge only the lower part of a stack, add the `full-ci` label to the highest pull request you are merging, so the tier runs on the tree that lands. `gh workflow run full-ci.yml --ref <branch>` does the same for any branch.
 
 Pushes to `main` still run both, with the rest of CI.
+
+Release verification, before every nightly and stable release is built, runs what pull requests leave out: the Windows gate on ARM64, the 100,000-file extractor stress tests on both Windows architectures, every macOS workspace test, and the Windows compat audit.
 
 ## Contracts and documentation
 

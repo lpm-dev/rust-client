@@ -39,20 +39,14 @@ env:
   # Retries and JUnit reports; see .config/nextest.toml.
   NEXTEST_PROFILE: ci
 jobs:
-  # The Windows filesystem gates and the macOS workspace tests take most of a
-  # run's runner time. A pull request leaves them to the Full CI workflow,
-  # which runs them once for a whole stack, on its top member.
+  # The Windows filesystem gate and the focused macOS workspace tests take
+  # most of a run's runner time. A pull request leaves them to the Full CI
+  # workflow, which runs them once for a whole stack, on its top member. Release
+  # verification runs the rest: the gate on Windows ARM64, the extractor stress
+  # tests, every macOS workspace test and the Windows compat audit.
   windows-filesystem:
     if: github.event_name != 'pull_request'
     uses: ./.github/workflows/windows-filesystem-gate.yml
-
-  # The same gate on GitHub's ARM64 Windows runner, where the win32-arm64
-  # release builds and runs.
-  windows-filesystem-arm64:
-    if: github.event_name != 'pull_request'
-    uses: ./.github/workflows/windows-filesystem-gate.yml
-    with:
-      runner: windows-11-arm
 
   macos-workspace-tests:
     if: github.event_name != 'pull_request'
@@ -354,9 +348,72 @@ jobs:
       - name: Save cargo cache
         uses: ./.github/actions/cargo-cache/save
 
-  test:
+  # Every workspace test, split across two runners. Each builds the whole
+  # workspace once, with the Sigstore mock feature the workflow tests need, so
+  # one lpm-rs serves every test.
+  workspace-tests:
     if: ${{ !github.event.pull_request.draft }}
-    name: Fast tests
+    name: Linux workspace tests (${{ matrix.partition }}/2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Restore cargo cache
+        uses: ./.github/actions/cargo-cache/restore
+        with:
+          name: linux-test
+          target: true
+
+      - name: Install Linux keyring build deps
+        run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev
+
+      - name: Install nextest
+        uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+        with:
+          tool: nextest
+
+      - name: Install Node 22
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      - name: Prepare Verdaccio
+        uses: ./.github/actions/prepare-verdaccio
+
+      - name: Build workspace tests
+        run: cargo nextest run --locked --workspace --features lpm-cli/internal-test-sigstore-mock --no-run
+
+      - name: Workspace tests
+        env:
+          PARTITION: hash:${{ matrix.partition }}/2
+        run: scripts/ci/with-hermetic-workflow-cli.sh --prebuilt python3 scripts/ci/nextest-run.py --locked --workspace --features lpm-cli/internal-test-sigstore-mock --partition "$PARTITION" --no-fail-fast --status-level slow --final-status-level fail
+
+      - name: Upload test timings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-linux-workspace-${{ matrix.partition }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 14
+
+      - name: Save cargo cache
+        uses: ./.github/actions/cargo-cache/save
+
+  # Tests that need a runner set up differently, or lpm-rs built another way,
+  # than the workspace tests.
+  special-tests:
+    if: ${{ !github.event.pull_request.draft }}
+    name: Linux special-environment tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -370,7 +427,7 @@ jobs:
       - name: Restore cargo cache
         uses: ./.github/actions/cargo-cache/restore
         with:
-          name: linux-test
+          name: linux-special
           target: true
 
       - name: Install Linux keyring build deps
@@ -394,20 +451,17 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build workspace
-        run: cargo build --workspace --locked
+      - name: Build the shipped lpm-rs
+        run: cargo build --locked -p lpm-cli --bin lpm-rs
 
       - name: Generated environment TypeScript and ESM consumers
         run: npx --yes --package typescript@5.9.3 -- node scripts/check-env-codegen-types.mjs target/debug/lpm-rs
 
-      - name: Local package archive installs
-        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test install_local_tarball --no-fail-fast --status-level slow --final-status-level fail
-
-      - name: Optional tarball download overlap
-        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test install_speculation --no-fail-fast --status-level slow --final-status-level fail
-
-      - name: Install and publish interruption recovery
-        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test install_concurrency --test publish -E 'test(interrupted_install) | test(publish_duplicate_version_explains) | test(install_with_metadata_404)' --no-fail-fast --status-level slow --final-status-level fail
+      # The workspace tests build lpm-rs with the Sigstore mock, which compiles
+      # out the shipped build's own rejection of mock Fulcio and Rekor roots
+      # and of fault injection, and those paths' tests with it.
+      - name: CLI unit tests without the Sigstore mock
+        run: python3 scripts/ci/nextest-run.py --locked -p lpm-cli --bin lpm-rs --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Secret overlay fails closed without user namespaces
         run: |
@@ -416,36 +470,20 @@ jobs:
           sudo sysctl -q -w user.max_user_namespaces=0 >/dev/null
           cargo test --locked -p lpm-sandbox --test secret_overlay_bind_mount unavailable_secret_overlay_setup_prevents_command_execution -- --nocapture
 
-      - name: Lifecycle sandbox permission and cancellation workflows
-        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test lifecycle_containment --no-fail-fast --status-level slow --final-status-level fail
+      # Before the Swift step, whose hermetic wrapper rebuilds lpm-rs with the
+      # Sigstore mock: the audit-scale fixture installs with the shipped build.
+      - name: Prepare Verdaccio
+        if: github.event_name != 'pull_request'
+        uses: ./.github/actions/prepare-verdaccio
 
-      - name: Native build cache workflow (Linux sandbox)
-        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test native_build_cache --no-fail-fast --status-level slow --final-status-level fail
-
-      - name: Generated npm provenance workflow
-        run: scripts/ci/with-hermetic-workflow-cli.sh python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test publish -E 'test(publish_npm_generated_provenance_attaches_sigstore_bundle_to_registry_put)' --no-fail-fast --status-level slow --final-status-level fail
-
-      - name: LPM registry publish limits and preflight workflows
-        run: scripts/ci/with-hermetic-workflow-cli.sh python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test publish --test release -E 'test(/lpm_dev/)' --no-fail-fast --status-level slow --final-status-level fail
-
-      - name: Whoami workflow
-        run: scripts/ci/with-hermetic-workflow-cli.sh python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test whoami --no-fail-fast --status-level slow --final-status-level fail
+      - name: Audit-scale workflow fixtures
+        if: github.event_name != 'pull_request'
+        run: cargo nextest run --locked -P audit -p lpm-workflows --test install_realworld --run-ignored only --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Native Swift publication workflow
         run: |
           swift --version
           scripts/ci/with-hermetic-workflow-cli.sh python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --features swift-tests --test publish -E 'test(/native_swift/)' --no-fail-fast --status-level slow --final-status-level fail
-
-      - name: Registry credential isolation workflows
-        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test registry_credentials --test health --no-fail-fast --status-level slow --final-status-level fail
-
-      - name: Unit and integration tests (non-workflow, non-CLI)
-        run: python3 scripts/ci/nextest-run.py --locked --workspace --exclude lpm-workflows --exclude lpm-cli --no-fail-fast --status-level slow --final-status-level fail
-
-      # nextest runs each test in a process of its own, so the unit tests that
-      # set environment variables run in parallel without seeing each other's.
-      - name: CLI unit and binary-surface tests
-        run: python3 scripts/ci/nextest-run.py --locked -p lpm-cli --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Release signature verification boundaries
         env:
@@ -457,6 +495,24 @@ jobs:
 
       - name: Save cargo cache
         uses: ./.github/actions/cargo-cache/save
+
+  # Branch protection requires this check by its old name, and counts a
+  # skipped job as passing, so it has to run, and fail, when a Linux test job
+  # fails. Draft PRs skip it with the jobs it waits on.
+  test:
+    name: Fast tests
+    needs: [workspace-tests, special-tests]
+    if: ${{ always() && !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Require every Linux test job to pass
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e 'to_entries | all(.value.result == "success")' <<<"$NEEDS" >/dev/null
 
   macos-build-checks:
     if: ${{ !github.event.pull_request.draft }}
@@ -528,58 +584,6 @@ jobs:
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
           jq -e --arg deferred "$DEFERRED" 'to_entries | all(.value.result == "success" or (.key == $deferred and .value.result == "skipped"))' <<<"$NEEDS" >/dev/null
-
-  full-nextest:
-    name: Full isolated nextest
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    if: github.event_name != 'pull_request'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - name: Restore cargo cache
-        uses: ./.github/actions/cargo-cache/restore
-        with:
-          name: linux-full-nextest
-          target: true
-
-      - name: Install Linux keyring build deps
-        run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev
-
-      - name: Install nextest
-        uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
-        with:
-          tool: nextest
-
-      - name: Install Node 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22"
-
-      - name: Prepare Verdaccio
-        uses: ./.github/actions/prepare-verdaccio
-
-      - name: Full workspace nextest
-        run: scripts/ci/with-hermetic-workflow-cli.sh python3 scripts/ci/nextest-run.py --locked --workspace --ignore-default-filter --no-fail-fast --status-level slow --final-status-level fail
-
-      - name: Upload test timings
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: junit-linux-workspace
-          path: target/nextest/ci/junit.xml
-          retention-days: 14
-
-      - name: Audit-scale workflow fixtures
-        run: cargo nextest run --locked -P audit -p lpm-workflows --test install_realworld --run-ignored only --no-fail-fast --status-level slow --final-status-level fail
-
-      - name: Save cargo cache
-        uses: ./.github/actions/cargo-cache/save
 
   osv-live:
     name: Live OSV API contracts
@@ -862,20 +866,14 @@ jobs:
       - name: Save cargo cache
         uses: ./.github/actions/cargo-cache/save
 
-  # Linux covers both store backends with one optimized build; Windows covers
-  # the v2 default through Git Bash.
+  # Linux covers both store backends with one optimized build. Release
+  # verification covers the v2 default on Windows, through Git Bash.
   audit-fixtures:
     if: github.event_name != 'pull_request'
     uses: ./.github/workflows/audit-fixtures.yml
     with:
       runner: ubuntu-latest
       rollback-store: true
-
-  audit-fixtures-windows:
-    if: github.event_name != 'pull_request'
-    uses: ./.github/workflows/audit-fixtures.yml
-    with:
-      runner: windows-latest
 
   realworld-audit:
     name: Real-world project audit
