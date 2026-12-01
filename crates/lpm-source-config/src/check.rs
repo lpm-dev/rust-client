@@ -8,7 +8,7 @@ use crate::files::{destination, select_sources};
 use crate::template::{MAX_TEMPLATE_FILE_BYTES, is_template_value, tokens};
 use indexmap::IndexMap;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -23,6 +23,14 @@ pub struct Problem {
     pub severity: Severity,
     pub message: String,
 }
+
+/// The most files the rules may select in all, a file once for each rule
+/// that selects it, before the checks stop: past it a crafted config would
+/// hold one path per rule and file.
+const MAX_SELECTED: usize = 1_000_000;
+/// The most rule and destination visits the collision check makes over
+/// every answer set it compares.
+const MAX_DESTINATION_VISITS: usize = 10_000_000;
 
 /// LPM.dev Registry's limits on an lpm.config.json, which a publish past
 /// them would only meet there.
@@ -77,19 +85,33 @@ pub fn check<'t>(
     read_template: impl Fn(&str) -> TemplateFile<'t>,
     registry_limits: bool,
 ) -> Vec<Problem> {
+    let rules = config.files.as_deref().unwrap_or_default();
+    let mut sources = Vec::with_capacity(rules.len());
+    let mut selected = 0usize;
+    for rule in rules {
+        if selected > MAX_SELECTED {
+            break;
+        }
+        let found = rule_sources(rule, paths);
+        selected += found.len();
+        sources.push(found);
+    }
     let mut checker = Checker {
         config,
         problems: Vec::new(),
         registry_limits,
         template_fields: BTreeSet::new(),
-        sources: config
-            .files
-            .iter()
-            .flatten()
-            .map(|rule| rule_sources(rule, paths))
-            .collect(),
+        sources,
     };
     checker.fields();
+    if selected > MAX_SELECTED {
+        checker.dependencies(dependency_name);
+        checker.error(format!(
+            "the file rules select more than {MAX_SELECTED} files in all, counting a file once \
+             for each rule that selects it, more than the checks read"
+        ));
+        return checker.problems;
+    }
     checker.rules();
     checker.dependencies(dependency_name);
     checker.templates(read_template);
@@ -98,9 +120,9 @@ pub fn check<'t>(
     checker.problems
 }
 
-/// The files a rule copies, unless it never copies or its `src` leaves the
-/// package.
-fn rule_sources(rule: &crate::FileRule, paths: &BTreeSet<String>) -> Vec<String> {
+/// The files a rule copies for some answers, as `paths` spells them: none
+/// when it never copies or its `src` leaves the package.
+pub fn rule_sources(rule: &crate::FileRule, paths: &BTreeSet<String>) -> Vec<String> {
     if rule.include == Include::Never || leaves_its_folder(&rule.src) {
         return Vec::new();
     }
@@ -381,92 +403,68 @@ impl<'a> Checker<'a> {
             .enumerate()
             .map(|(n, key)| (*key, sample_answer(n)))
             .collect();
-        let with_samples = |mut answers: Answers| {
-            for (key, sample) in &samples {
-                let answer = answers.entry((*key).to_string()).or_default();
-                if answer.is_empty() {
-                    answer.clone_from(sample);
-                }
+        let mut answers = defaults.clone();
+        for (key, sample) in &samples {
+            let answer = answers.entry((*key).to_string()).or_default();
+            if answer.is_empty() {
+                answer.clone_from(sample);
             }
-            answers
-        };
-        let mut answer_sets: Vec<Answers> = std::iter::once(defaults.clone())
-            .chain(variations(config, &defaults))
-            .map(with_samples)
+        }
+        // Only an answer a condition reads can change which rules copy, so
+        // only those questions are varied.
+        let conditioned: BTreeSet<&str> = rules
+            .iter()
+            .filter(|rule| rule.include == Include::When)
+            .flat_map(|rule| rule.condition.iter().flatten())
+            .map(|(key, _)| key.as_str())
             .collect();
+        let mut comparison = Comparison {
+            rules,
+            targets: &targets,
+            samples: &samples,
+            seen: HashSet::new(),
+            reported: BTreeSet::new(),
+            visits: 0,
+            cut_short: false,
+        };
+        // Each answer variation runs as answered, and again with every
+        // template question on its sample word.
+        let mut bases = vec![answers];
         if !samples.is_empty() {
             let mut sampled = defaults;
             for (key, sample) in &samples {
                 sampled.insert((*key).to_string(), sample.clone());
             }
-            let sampled_variations: Vec<Answers> = variations(config, &sampled).collect();
-            answer_sets.push(sampled);
-            answer_sets.extend(sampled_variations);
+            bases.push(sampled);
         }
-        let mut reported = BTreeSet::new();
-        for answers in &answer_sets {
-            let selection = Selection::new(config, answers);
-            // In rule order, so reports don't depend on hashing.
-            let mut copied: IndexMap<Cow<'_, str>, (usize, Cow<'_, str>)> = IndexMap::new();
-            for (index, rule) in rules.iter().enumerate() {
-                if !selection.includes(rule) {
+        'bases: for mut answers in bases {
+            comparison.compare(self, &answers);
+            for (key, field) in config.fields() {
+                if !conditioned.contains(key) {
                     continue;
                 }
-                for (target, identity) in &targets[index] {
-                    let (target, identity) = if rule.template {
-                        match selection.fill(target) {
-                            Cow::Owned(filled) => {
-                                let identity = path_identity(&filled);
-                                (Cow::Owned(filled), Cow::Owned(identity))
-                            }
-                            Cow::Borrowed(_) => (
-                                Cow::Borrowed(target.as_str()),
-                                Cow::Borrowed(identity.as_str()),
-                            ),
-                        }
-                    } else {
-                        (
-                            Cow::Borrowed(target.as_str()),
-                            Cow::Borrowed(identity.as_str()),
-                        )
+                for value in field_values(field) {
+                    if answers.get(key) == Some(&value) {
+                        continue;
+                    }
+                    let previous = answers.insert(key.to_string(), value);
+                    comparison.compare(self, &answers);
+                    match previous {
+                        Some(previous) => answers.insert(key.to_string(), previous),
+                        None => answers.remove(key),
                     };
-                    match copied.get(&identity) {
-                        Some(&(first, _)) => {
-                            if reported.insert(identity.clone().into_owned()) {
-                                let copiers = if first == index {
-                                    format!("files[{index}] copies two files")
-                                } else {
-                                    format!("files[{first}] and files[{index}] both copy")
-                                };
-                                self.error(format!(
-                                    "{copiers} to '{target}' with the answers {}, which lpm add \
-                                     refuses",
-                                    describe(answers)
-                                ));
-                            }
-                        }
-                        None => {
-                            copied.insert(identity, (index, target));
-                        }
+                    if comparison.cut_short {
+                        break 'bases;
                     }
                 }
             }
-            for (identity, (index, target)) in &copied {
-                let mut folder: &str = identity;
-                while let Some((parent, _)) = folder.rsplit_once('/') {
-                    folder = parent;
-                    if let Some((file_index, file)) = copied.get(folder)
-                        && reported.insert(format!("{folder}/"))
-                    {
-                        self.error(format!(
-                            "files[{file_index}] copies the file '{file}' where files[{index}] \
-                             copies '{target}' into it as a folder, with the answers {}, which \
-                             lpm add refuses",
-                            describe(answers)
-                        ));
-                    }
-                }
-            }
+        }
+        if comparison.cut_short {
+            self.warning(format!(
+                "the rules copy too many files for every combination of answers to be compared \
+                 for destinations they share; the checks stopped after {MAX_DESTINATION_VISITS} \
+                 comparisons"
+            ));
         }
     }
 
@@ -666,31 +664,129 @@ pub fn default_answers(config: &SourceConfig) -> Answers {
 
 /// The defaults with one field answered otherwise, for each other answer a
 /// boolean or a single select can take.
-fn variations<'c>(
-    config: &'c SourceConfig,
-    defaults: &'c Answers,
-) -> impl Iterator<Item = Answers> + 'c {
-    config.fields().flat_map(move |(key, field)| {
-        let values: Vec<String> = match field.kind {
-            FieldKind::Boolean => vec!["true".into(), "false".into()],
-            FieldKind::Select if !field.multi_select => {
-                let mut values: Vec<String> = field.option_values().map(str::to_string).collect();
-                if !field.required {
-                    values.push(String::new());
-                }
-                values
+/// Each answer a boolean or a single select can take.
+fn field_values(field: &Field) -> Vec<String> {
+    match field.kind {
+        FieldKind::Boolean => vec!["true".into(), "false".into()],
+        FieldKind::Select if !field.multi_select => {
+            let mut values: Vec<String> = field.option_values().map(str::to_string).collect();
+            if !field.required {
+                values.push(String::new());
             }
-            _ => Vec::new(),
-        };
-        values
-            .into_iter()
-            .filter(move |value| defaults.get(key) != Some(value))
-            .map(move |value| {
-                let mut answers = defaults.clone();
-                answers.insert(key.to_string(), value);
-                answers
-            })
-    })
+            values
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The destination comparison over answer sets: each set of rules that
+/// copy, with its template answers, is compared once, within
+/// [`MAX_DESTINATION_VISITS`].
+struct Comparison<'r> {
+    rules: &'r [crate::FileRule],
+    /// Each rule's destinations and their identities, by rule index.
+    targets: &'r [Vec<(String, String)>],
+    samples: &'r [(&'r str, String)],
+    seen: HashSet<(Vec<bool>, Vec<String>)>,
+    reported: BTreeSet<String>,
+    visits: usize,
+    cut_short: bool,
+}
+
+impl Comparison<'_> {
+    fn compare(&mut self, checker: &mut Checker<'_>, answers: &Answers) {
+        if self.cut_short {
+            return;
+        }
+        let config = checker.config;
+        let selection = Selection::new(config, answers);
+        let included: Vec<bool> = self
+            .rules
+            .iter()
+            .map(|rule| selection.includes(rule))
+            .collect();
+        let cost = self.rules.len()
+            + included
+                .iter()
+                .zip(self.targets)
+                .filter(|(includes, _)| **includes)
+                .map(|(_, targets)| targets.len())
+                .sum::<usize>();
+        if self.visits + cost > MAX_DESTINATION_VISITS {
+            self.cut_short = true;
+            return;
+        }
+        self.visits += cost;
+        let filled: Vec<String> = self
+            .samples
+            .iter()
+            .map(|(key, _)| answers.get(*key).cloned().unwrap_or_default())
+            .collect();
+        if !self.seen.insert((included.clone(), filled)) {
+            return;
+        }
+        // In rule order, so reports don't depend on hashing.
+        let mut copied: IndexMap<Cow<'_, str>, (usize, Cow<'_, str>)> = IndexMap::new();
+        for (index, rule) in self.rules.iter().enumerate() {
+            if !included[index] {
+                continue;
+            }
+            for (target, identity) in &self.targets[index] {
+                let (target, identity) = if rule.template {
+                    match selection.fill(target) {
+                        Cow::Owned(filled) => {
+                            let identity = path_identity(&filled);
+                            (Cow::Owned(filled), Cow::Owned(identity))
+                        }
+                        Cow::Borrowed(_) => (
+                            Cow::Borrowed(target.as_str()),
+                            Cow::Borrowed(identity.as_str()),
+                        ),
+                    }
+                } else {
+                    (
+                        Cow::Borrowed(target.as_str()),
+                        Cow::Borrowed(identity.as_str()),
+                    )
+                };
+                match copied.get(&identity) {
+                    Some(&(first, _)) => {
+                        if self.reported.insert(identity.clone().into_owned()) {
+                            let copiers = if first == index {
+                                format!("files[{index}] copies two files")
+                            } else {
+                                format!("files[{first}] and files[{index}] both copy")
+                            };
+                            checker.error(format!(
+                                "{copiers} to '{target}' with the answers {}, which lpm add \
+                                 refuses",
+                                describe(answers)
+                            ));
+                        }
+                    }
+                    None => {
+                        copied.insert(identity, (index, target));
+                    }
+                }
+            }
+        }
+        for (identity, (index, target)) in &copied {
+            let mut folder: &str = identity;
+            while let Some((parent, _)) = folder.rsplit_once('/') {
+                folder = parent;
+                if let Some((file_index, file)) = copied.get(folder)
+                    && self.reported.insert(format!("{folder}/"))
+                {
+                    checker.error(format!(
+                        "files[{file_index}] copies the file '{file}' where files[{index}] \
+                         copies '{target}' into it as a folder, with the answers {}, which \
+                         lpm add refuses",
+                        describe(answers)
+                    ));
+                }
+            }
+        }
+    }
 }
 
 fn describe(answers: &Answers) -> String {
@@ -1238,6 +1334,93 @@ mod tests {
         );
 
         assert!(errors(&found).is_empty(), "{found:?}");
+    }
+
+    fn crafted(
+        fields: usize,
+        rules: usize,
+        conditioned: bool,
+        files: usize,
+    ) -> (SourceConfig, BTreeSet<String>) {
+        let options: Vec<String> = (0..64).map(|index| format!("o{index}")).collect();
+        let schema: serde_json::Map<String, serde_json::Value> = (0..fields)
+            .map(|index| {
+                (
+                    format!("f{index}"),
+                    json!({"type": "select", "options": options, "default": "o0"}),
+                )
+            })
+            .collect();
+        let rules: Vec<serde_json::Value> = (0..rules)
+            .map(|index| {
+                if conditioned {
+                    json!({"src": "src/**", "dest": format!("d{index}"), "include": "when", "condition": {format!("f{}", index % fields): "o1"}})
+                } else {
+                    json!({"src": "src/**", "dest": format!("d{index}")})
+                }
+            })
+            .collect();
+        let config =
+            SourceConfig::from_validated(json!({"configSchema": schema, "files": rules})).unwrap();
+        let paths = (0..files).map(|index| format!("src/f{index}.ts")).collect();
+        (config, paths)
+    }
+
+    fn timed_check(
+        config: &SourceConfig,
+        paths: &BTreeSet<String>,
+    ) -> (Vec<Problem>, std::time::Duration) {
+        let start = std::time::Instant::now();
+        let found = check(
+            config,
+            paths,
+            |spec| Ok(spec.to_string()),
+            |_| TemplateFile::Binary,
+            false,
+        );
+        (found, start.elapsed())
+    }
+
+    #[test]
+    fn questions_no_condition_reads_add_no_comparisons() {
+        let (config, paths) = crafted(290, 1000, false, 100);
+
+        let (found, took) = timed_check(&config, &paths);
+
+        assert!(errors(&found).is_empty(), "{found:?}");
+        // Comparing every option of every question took a minute and a half
+        // in a release build; one comparison takes milliseconds.
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+    }
+
+    #[test]
+    fn comparing_destinations_stops_within_its_budget() {
+        let (config, paths) = crafted(300, 1000, true, 200);
+
+        let (found, took) = timed_check(&config, &paths);
+
+        assert!(
+            warnings(&found)
+                .iter()
+                .any(|warning| warning.contains("the checks stopped after")),
+            "{found:?}"
+        );
+        assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+    }
+
+    #[test]
+    fn rules_that_select_too_many_files_in_all_stop_the_checks() {
+        let (config, paths) = crafted(1, 3, false, 400_000);
+
+        let (found, took) = timed_check(&config, &paths);
+
+        assert_eq!(
+            errors(&found),
+            [
+                "the file rules select more than 1000000 files in all, counting a file once for each rule that selects it, more than the checks read"
+            ]
+        );
+        assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
     }
 
     #[test]

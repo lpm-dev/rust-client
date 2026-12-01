@@ -57,11 +57,11 @@ pub(super) fn run(context: &Context<'_>, delivery: Delivery) -> Vec<CheckResult>
         }
         return results.finish();
     };
-    let package = Package::new(context, json);
     readme_install(context, delivery, &mut results);
     install_scripts(context, json, &mut results);
     match delivery {
         Delivery::Package => {
+            let package = Package::new(context, json);
             readme_example(context, &package, &mut results);
             api_docs(&package, &mut results);
             entry_points(&package, &mut results);
@@ -72,7 +72,7 @@ pub(super) fn run(context: &Context<'_>, delivery: Delivery) -> Vec<CheckResult>
             engines(json, &mut results);
             lean_install(json, &mut results);
         }
-        Delivery::Source => source::run(&package, &mut results),
+        Delivery::Source => source::run(context, json, &mut results),
     }
     results.finish()
 }
@@ -88,6 +88,17 @@ struct Package<'a> {
     /// Names every export set together has kept, against
     /// `MAX_EXPORT_ENTRIES`.
     export_entries: Cell<usize>,
+    /// For a source package: what `lpm add` copies, within which its
+    /// modules' re-exports resolve.
+    scope: Option<SourceScope>,
+}
+
+/// The files `lpm add` copies of a source package, and the prefix their
+/// imports of one another start with, which names a path from the package
+/// root.
+struct SourceScope {
+    alias: Option<String>,
+    copied: HashSet<String>,
 }
 
 /// What a module exports by name, re-exports followed.
@@ -141,7 +152,14 @@ impl<'a> Package<'a> {
             facts: RefCell::new(HashMap::new()),
             export_sets: RefCell::new(HashMap::new()),
             export_entries: Cell::new(0),
+            scope: None,
         }
+    }
+
+    /// The package with its re-exports resolved as `lpm add` copies them.
+    fn within(mut self, scope: SourceScope) -> Self {
+        self.scope = Some(scope);
+        self
     }
 
     fn archive(&self) -> &super::Archive {
@@ -202,10 +220,31 @@ impl<'a> Package<'a> {
     /// The file a relative specifier in `from` names, as TypeScript finds a
     /// declaration or Node.js a module.
     fn resolve_specifier(&self, from: &str, specifier: &str) -> Option<String> {
-        if !specifier.starts_with("./") && !specifier.starts_with("../") {
-            return None;
+        let resolved = self.resolve_in_archive(from, specifier)?;
+        match &self.scope {
+            Some(scope) if !scope.copied.contains(&resolved) => None,
+            _ => Some(resolved),
         }
-        let directory = from.rsplit_once('/').map_or("", |(directory, _)| directory);
+    }
+
+    fn resolve_in_archive(&self, from: &str, specifier: &str) -> Option<String> {
+        let from_root;
+        let (directory, specifier) = match self
+            .scope
+            .as_ref()
+            .and_then(|scope| scope.alias.as_deref())
+            .and_then(|alias| specifier.strip_prefix(alias))
+        {
+            Some(rest) => {
+                from_root = format!("./{rest}");
+                ("", from_root.as_str())
+            }
+            None if specifier.starts_with("./") || specifier.starts_with("../") => (
+                from.rsplit_once('/').map_or("", |(directory, _)| directory),
+                specifier,
+            ),
+            None => return None,
+        };
         let joined = if directory.is_empty() {
             specifier.to_string()
         } else {

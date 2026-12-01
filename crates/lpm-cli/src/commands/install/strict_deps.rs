@@ -41,12 +41,11 @@ pub(super) fn check(project_dir: &Path, package: &PackageJson) -> Result<(), Lpm
         .map(String::as_str)
         .chain(package.name.as_deref())
         .collect();
-    let builtins = crate::intelligence::node_builtin_package_names();
     let mut missing = BTreeMap::new();
     for import in &imports {
         if let Some(name) = import.package_name.as_deref()
             && !declared.contains(name)
-            && !crate::intelligence::is_node_builtin_specifier(&import.specifier, builtins)
+            && !lpm_common::node_builtins::is_node_builtin(&import.specifier)
         {
             missing.entry(name).or_insert(import);
         }

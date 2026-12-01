@@ -2,88 +2,167 @@
 //! copies a JavaScript package's files into a project: they read its
 //! lpm.config.json and the files its rules copy for any answers.
 
-use super::{JS_LANGUAGES, Package, TS_LANGUAGES, is_javascript, lean_install_points};
-use crate::quality::{Results, SourceConfigFile, js_api, markdown, npm};
+use super::{JS_LANGUAGES, Package, SourceScope, TS_LANGUAGES, is_javascript, lean_install_points};
+use crate::quality::{Context, Results, SourceConfigFile, js_api, markdown, npm};
 use lpm_source_config::{
-    DependencyKind, Include, Selection, Severity, SourceConfig, TemplateFile, destination,
-    select_sources,
+    DependencyKind, Selection, Severity, SourceConfig, TemplateFile, destination, fallback_copies,
+    import_alias_prefix, rule_sources,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-pub(super) fn run(package: &Package<'_>, results: &mut Results) {
-    let copied = Copied::read(package);
-    source_config(package, &copied, results);
-    readme_example(package, &copied, results);
-    api_docs(package, &copied, results);
+/// The most files the rules may select in all, a file once for each rule
+/// that selects it, before the checks stop reading the package.
+const MAX_SELECTED: usize = 1_000_000;
+
+pub(super) fn run(context: &Context<'_>, json: &Value, results: &mut Results) {
+    let copied = Copied::read(context, json);
+    let package = Package::new(context, json).within(SourceScope {
+        alias: copied.alias.clone(),
+        copied: copied.files.keys().cloned().collect(),
+    });
+    source_config(context, &copied, results);
+    readme_example(&package, &copied, results);
+    api_docs(&package, &copied, results);
     typed_sources(&copied, results);
-    declared_imports(package, &copied, results);
+    declared_imports(&package, &copied, results);
     delivered_tests(&copied, results);
-    lean_install(package, &copied, results);
+    lean_install(json, &copied, results);
 }
 
 /// What `lpm add` copies of the package, for any answers.
 struct Copied {
-    /// The lpm.config.json, or why `lpm add` refuses it; `None` for a
-    /// package with only the legacy `lpm.source`.
-    config: Option<Result<SourceConfig, String>>,
-    /// Each file a rule copies for some answers, by its path in the
-    /// package, with where it lands in the install folder.
-    files: BTreeMap<String, String>,
+    /// The lpm.config.json; `None` without one, or when `lpm add` refuses
+    /// the package's sources.
+    config: Option<SourceConfig>,
+    /// Why `lpm add` refuses the package's sources, when it does.
+    refused: Option<String>,
+    /// Each file it copies for some answers, by its path in the package,
+    /// with every place it lands in the install folder.
+    files: BTreeMap<String, Vec<String>>,
+    /// The files each rule copies, by the rule's index.
+    rule_sources: Vec<Vec<String>>,
     /// The archive's files, as the config's rules select them.
     paths: BTreeSet<String>,
+    /// The prefix the package's imports of its own files start with.
+    alias: Option<String>,
 }
 
-/// Folders and files `lpm add` leaves out when a package has no `files`
-/// rules and no `lpm.source`.
-const FALLBACK_SKIPPED_FILES: &[&str] = &["package.json", "lpm.config.json", "lpm-sources.json"];
-const FALLBACK_SKIPPED_FOLDERS: &[&str] =
-    &["node_modules", ".git", ".lpm", "__tests__", "test", "tests"];
-
 impl Copied {
-    fn read(package: &Package<'_>) -> Self {
-        let paths: BTreeSet<String> = package
-            .context
-            .archive
-            .paths()
-            .map(str::to_string)
-            .collect();
-        let config = match package.context.source_config {
-            Some(SourceConfigFile::Json(document)) => Some(
-                SourceConfig::from_validated(document.clone()).map_err(|error| error.to_string()),
-            ),
-            Some(SourceConfigFile::Unreadable(reason)) => Some(Err(reason.clone())),
-            None => None,
+    fn read(context: &Context<'_>, json: &Value) -> Self {
+        let mut copied = Self {
+            config: None,
+            refused: None,
+            files: BTreeMap::new(),
+            rule_sources: Vec::new(),
+            paths: context.archive.paths().map(str::to_string).collect(),
+            alias: None,
         };
-        let mut files = BTreeMap::new();
-        match &config {
-            Some(Ok(SourceConfig {
-                files: Some(rules), ..
-            })) => {
-                for rule in rules {
-                    if rule.include == Include::Never || leaves_its_folder(&rule.src) {
-                        continue;
-                    }
-                    for source in select_sources(&rule.src, &paths) {
-                        let target = destination(&rule.src, rule.dest.as_deref(), &source);
-                        files.entry(normal_path(&source)).or_insert(target);
+        match context.source_config {
+            Some(SourceConfigFile::Unreadable(reason)) => {
+                copied.refused = Some(reason.clone());
+                return copied;
+            }
+            Some(SourceConfigFile::Json(document)) => {
+                let read = lpm_source_config::validate(document)
+                    .map_err(|error| format!("it isn't a valid lpm.config.json: {error}"))
+                    .and_then(|()| {
+                        SourceConfig::from_validated(document.clone())
+                            .map_err(|error| error.to_string())
+                    });
+                match read {
+                    Ok(config) => copied.config = Some(config),
+                    Err(reason) => {
+                        copied.refused = Some(reason);
+                        return copied;
                     }
                 }
             }
-            Some(Err(_)) => {}
-            Some(Ok(_)) | None => {
-                let legacy_source = package
-                    .json
-                    .get("lpm")
-                    .and_then(|lpm| lpm.get("source"))
-                    .and_then(Value::as_str);
-                fallback_files(legacy_source, &paths, &mut files);
+            None => {}
+        }
+        copied.alias = copied
+            .config
+            .as_ref()
+            .and_then(|config| config.import_alias.as_deref())
+            .and_then(import_alias_prefix);
+        if let Some(rules) = copied
+            .config
+            .as_ref()
+            .and_then(|config| config.files.as_deref())
+        {
+            let mut selected = 0usize;
+            let mut rule_sources_by_index = Vec::with_capacity(rules.len());
+            for rule in rules {
+                let sources = rule_sources(rule, &copied.paths);
+                selected += sources.len();
+                if selected > MAX_SELECTED {
+                    copied.refused = Some(format!(
+                        "its rules select more than {MAX_SELECTED} files in all, more than the \
+                         checks read"
+                    ));
+                    copied.files.clear();
+                    copied.config = None;
+                    return copied;
+                }
+                for source in &sources {
+                    let target = destination(&rule.src, rule.dest.as_deref(), source);
+                    let targets = copied.files.entry(normal_path(source)).or_default();
+                    if !targets.contains(&target) {
+                        targets.push(target);
+                    }
+                }
+                rule_sources_by_index.push(sources);
+            }
+            copied.rule_sources = rule_sources_by_index;
+            return copied;
+        }
+        match json
+            .get("lpm")
+            .and_then(|lpm| lpm.get("source"))
+            .and_then(Value::as_str)
+        {
+            Some(source) => copied.read_legacy_source(source),
+            None => {
+                for path in &copied.paths {
+                    if fallback_copies(path) {
+                        copied.files.insert(path.clone(), vec![path.clone()]);
+                    }
+                }
             }
         }
-        Self {
-            config,
-            files,
-            paths,
+        copied
+    }
+
+    /// What `lpm.source` names: the whole package for `.`, a file, or a
+    /// folder's files, without the fallback's exclusions.
+    fn read_legacy_source(&mut self, source: &str) {
+        let source = normal_path(&source.replace('\\', "/"));
+        if source.split('/').any(|segment| segment == "..") {
+            self.refused = Some(format!("lpm.source '{source}' leaves the package"));
+            return;
+        }
+        if self.paths.contains(&source) {
+            let name = source.rsplit('/').next().unwrap_or(&source).to_string();
+            self.files.insert(source, vec![name]);
+            return;
+        }
+        let prefix = if source.is_empty() {
+            String::new()
+        } else {
+            format!("{source}/")
+        };
+        for path in self
+            .paths
+            .range(prefix.clone()..)
+            .take_while(|path| path.starts_with(&prefix))
+        {
+            self.files
+                .insert(path.clone(), vec![path[prefix.len()..].to_string()]);
+        }
+        if self.files.is_empty() {
+            self.refused = Some(format!(
+                "lpm.source '{source}' names no file or folder in the package"
+            ));
         }
     }
 
@@ -97,42 +176,6 @@ impl Copied {
     }
 }
 
-/// The files `lpm add` copies without `files` rules: what `lpm.source`
-/// names, or every file but the package's own records and tests.
-fn fallback_files(
-    legacy_source: Option<&str>,
-    paths: &BTreeSet<String>,
-    files: &mut BTreeMap<String, String>,
-) {
-    match legacy_source.map(normal_path) {
-        Some(source) if paths.contains(&source) => {
-            let name = source.rsplit('/').next().unwrap_or(&source).to_string();
-            files.insert(source, name);
-        }
-        Some(folder) => {
-            let prefix = format!("{folder}/");
-            for path in paths
-                .range(prefix.clone()..)
-                .take_while(|path| path.starts_with(&prefix))
-            {
-                files.insert(path.clone(), path[prefix.len()..].to_string());
-            }
-        }
-        None => {
-            for path in paths {
-                if FALLBACK_SKIPPED_FILES.contains(&path.as_str())
-                    || path
-                        .split('/')
-                        .any(|segment| FALLBACK_SKIPPED_FOLDERS.contains(&segment))
-                {
-                    continue;
-                }
-                files.insert(path.clone(), path.clone());
-            }
-        }
-    }
-}
-
 fn normal_path(path: &str) -> String {
     path.split('/')
         .filter(|segment| !segment.is_empty() && *segment != ".")
@@ -140,74 +183,76 @@ fn normal_path(path: &str) -> String {
         .join("/")
 }
 
-fn leaves_its_folder(path: &str) -> bool {
-    path.starts_with('/') || path.contains('\\') || path.split('/').any(|segment| segment == "..")
-}
-
 fn is_code(path: &str) -> bool {
     npm::is_typescript_source(path) || is_javascript(path)
 }
 
-/// The package a dependency specification names, read closely enough to
-/// count it: the name before its version, or why `lpm add` would refuse a
-/// specification that isn't from a registry.
+/// Whether `name` is a package name npm accepts today: `name` or
+/// `@scope/name`, each part starting with a letter or digit, then letters,
+/// digits, `-`, `.` and `_`.
+fn is_package_name(name: &str) -> bool {
+    let part = |part: &str| {
+        part.bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphanumeric())
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+    };
+    name.len() <= 214
+        && match name.strip_prefix('@') {
+            Some(scoped) => scoped
+                .split_once('/')
+                .is_some_and(|(scope, rest)| part(scope) && part(rest)),
+            None => part(name),
+        }
+}
+
+/// The package a dependency specification names, read as `lpm add` reads
+/// it, or why it refuses the specification: a name that isn't a package's,
+/// or a version token that is a catalog reference or a source other than a
+/// registry.
 fn dependency_name(spec: &str) -> Result<String, String> {
     let at = match spec.strip_prefix('@') {
         Some(rest) => rest.find('@').map(|at| at + 1),
         None => spec.find('@'),
     };
-    let (name, range) = match at {
+    let (name, token) = match at {
         Some(at) => (&spec[..at], Some(&spec[at + 1..])),
         None => (spec, None),
     };
-    let scoped_without_name = name.strip_prefix('@').is_some_and(|scoped| {
-        scoped
-            .split_once('/')
-            .is_none_or(|(scope, rest)| scope.is_empty() || rest.is_empty())
-    });
-    if name.is_empty() || scoped_without_name {
+    if !is_package_name(name) {
         return Err(format!("'{spec}' names no package"));
     }
-    const NOT_A_REGISTRY: &[&str] = &[
-        "workspace:",
-        "file:",
-        "link:",
-        "git:",
-        "git+",
-        "github:",
-        "http:",
-        "https:",
-        "catalog:",
-    ];
-    if range.is_some_and(|range| {
-        NOT_A_REGISTRY
-            .iter()
-            .any(|prefix| range.starts_with(prefix))
-    }) {
+    let Some(token) = token.filter(|token| !token.is_empty() && *token != "*") else {
+        return Ok(name.to_string());
+    };
+    if lpm_semver::Version::parse(token).is_ok() || lpm_semver::VersionReq::parse(token).is_ok() {
+        return Ok(name.to_string());
+    }
+    if token.starts_with("workspace:")
+        || token.trim().starts_with("catalog:")
+        || token.contains([':', '/', '\\'])
+        || matches!(token, "." | "..")
+    {
         return Err(format!("'{spec}' must come from a registry"));
     }
     Ok(name.to_string())
 }
 
-fn source_config(package: &Package<'_>, copied: &Copied, results: &mut Results) {
-    let config = match &copied.config {
-        None => {
-            results.fail(
-                "source-config",
-                "No lpm.config.json: lpm add copies what lpm.source names, with no questions or dependencies",
-            );
-            return;
-        }
-        Some(Err(reason)) => {
-            results.fail(
-                "source-config",
-                format!("lpm add refuses the lpm.config.json: {reason}"),
-            );
-            return;
-        }
-        Some(Ok(config)) => config,
+fn source_config(context: &Context<'_>, copied: &Copied, results: &mut Results) {
+    if let Some(reason) = &copied.refused {
+        results.fail("source-config", format!("lpm add refuses it: {reason}"));
+        return;
+    }
+    let Some(config) = &copied.config else {
+        results.fail(
+            "source-config",
+            "No lpm.config.json: lpm add copies the package's files with no questions or dependencies",
+        );
+        return;
     };
-    let archive = &package.context.archive;
+    let archive = &context.archive;
     let problems = lpm_source_config::check(
         config,
         &copied.paths,
@@ -217,7 +262,7 @@ fn source_config(package: &Package<'_>, copied: &Copied, results: &mut Results) 
                 .retained(path)
                 .map_or(TemplateFile::Binary, TemplateFile::Text)
         },
-        false,
+        true,
     );
     let errors: Vec<&str> = problems
         .iter()
@@ -241,13 +286,65 @@ fn source_config(package: &Package<'_>, copied: &Copied, results: &mut Results) 
     }
 }
 
-/// A destination without its JavaScript or TypeScript extension: how an
-/// import names the copied file.
-fn import_path(destination: &str) -> &str {
+/// A path without its JavaScript or TypeScript extension: how an import
+/// names a module.
+fn import_path(path: &str) -> &str {
     [".tsx", ".mts", ".cts", ".ts", ".jsx", ".mjs", ".cjs", ".js"]
         .iter()
-        .find_map(|extension| destination.strip_suffix(extension))
-        .unwrap_or(destination)
+        .find_map(|extension| path.strip_suffix(extension))
+        .unwrap_or(path)
+}
+
+/// The copied modules by the paths an import can end with: each
+/// destination without its extension, and a folder for its index file. A
+/// path a template fills can't be named before it's filled.
+fn modules_by_import_path(copied: &Copied) -> HashMap<&str, Vec<&str>> {
+    let mut modules: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (source, targets) in &copied.files {
+        if !is_code(source) {
+            continue;
+        }
+        for target in targets {
+            if target.contains("__lpm_") {
+                continue;
+            }
+            let named = import_path(target);
+            let folder = named.strip_suffix("/index");
+            for key in std::iter::once(named).chain(folder) {
+                let sources = modules.entry(key).or_default();
+                if !sources.contains(&source.as_str()) {
+                    sources.push(source);
+                }
+            }
+        }
+    }
+    modules
+}
+
+/// The copied modules a README import names, by the longest match of the
+/// end of its path, or none for an import of another package.
+fn named_modules<'m>(
+    specifier: &str,
+    alias: Option<&str>,
+    modules: &'m HashMap<&str, Vec<&str>>,
+) -> Option<&'m [&'m str]> {
+    let mut path = specifier;
+    if let Some(rest) = alias.and_then(|alias| path.strip_prefix(alias)) {
+        path = rest;
+    } else if path.starts_with("./") || path.starts_with("../") {
+        while let Some(rest) = path.strip_prefix("./").or_else(|| path.strip_prefix("../")) {
+            path = rest;
+        }
+    } else if imported_package(path, None).is_some() {
+        return None;
+    }
+    let mut path = import_path(path);
+    loop {
+        if let Some(found) = modules.get(path) {
+            return Some(found.as_slice());
+        }
+        path = path.split_once('/')?.1;
+    }
 }
 
 fn readme_example(package: &Package<'_>, copied: &Copied, results: &mut Results) {
@@ -255,43 +352,24 @@ fn readme_example(package: &Package<'_>, copied: &Copied, results: &mut Results)
         results.fail("readme-example", "No README");
         return;
     };
-    // Each copied module by the paths an import can end with: the file
-    // without its extension, and its folder for an index file. A path a
-    // template fills can't be named before it's filled.
-    let mut targets: Vec<(String, &str)> = Vec::new();
-    for (source, target) in &copied.files {
-        if !is_code(source) || target.contains("__lpm_") {
-            continue;
-        }
-        let named = import_path(target);
-        if let Some(folder) = named.strip_suffix("/index") {
-            targets.push((folder.to_string(), source));
-        }
-        targets.push((named.to_string(), source));
-    }
-    let target_of = |specifier: &str| {
-        targets.iter().find_map(|(named, source)| {
-            (specifier == named
-                || specifier
-                    .strip_suffix(named.as_str())
-                    .is_some_and(|before| before.ends_with('/')))
-            .then_some(*source)
-        })
-    };
+    let modules = modules_by_import_path(copied);
+    let alias = copied.alias.as_deref();
     let readme = markdown::Readme::parse(text);
-    let imports: Vec<(js_api::ExampleImport, &str)> = readme
+    let imports: Vec<(js_api::ExampleImport, &[&str])> = readme
         .blocks
         .iter()
         .filter_map(|block| {
             let typescript = TS_LANGUAGES.contains(&block.language.as_str());
             (typescript || JS_LANGUAGES.contains(&block.language.as_str())).then(|| {
                 js_api::example_imports_where(block.body, typescript, |specifier| {
-                    target_of(specifier).is_some()
+                    named_modules(specifier, alias, &modules).is_some()
                 })
             })
         })
         .flatten()
-        .filter_map(|import| target_of(&import.specifier).map(|source| (import, source)))
+        .filter_map(|import| {
+            named_modules(&import.specifier, alias, &modules).map(|sources| (import, sources))
+        })
         .collect();
     if imports.is_empty() {
         results.fail(
@@ -300,35 +378,35 @@ fn readme_example(package: &Package<'_>, copied: &Copied, results: &mut Results)
         );
         return;
     }
-    for (import, source) in &imports {
-        let set = package.export_set(source);
-        match &import.names {
-            None if set.names.is_empty() => {
-                results.score(
-                    "readme-example",
-                    2,
-                    format!("{source} exports nothing the example could use"),
-                );
-                return;
-            }
-            None => {}
-            Some(names) => {
-                if let Some(missing) = names
-                    .iter()
-                    .find(|imported| !set.names.contains_key(imported.as_str()))
-                {
-                    let detail = if set.incomplete {
-                        format!(
-                            "The example imports {missing} from {}, which couldn't be confirmed",
-                            import.specifier
-                        )
-                    } else {
-                        format!("The example imports {missing}, which {source} doesn't export")
-                    };
-                    results.score("readme-example", 2, detail);
-                    return;
+    for (import, sources) in &imports {
+        let sets: Vec<_> = sources
+            .iter()
+            .map(|source| package.export_set(source))
+            .collect();
+        let exported = |name: &str| sets.iter().any(|set| set.names.contains_key(name));
+        let problem = match &import.names {
+            None if sets.iter().all(|set| set.names.is_empty()) => Some(format!(
+                "{} exports nothing the example could use",
+                import.specifier
+            )),
+            None => None,
+            Some(names) => names.iter().find(|name| !exported(name)).map(|missing| {
+                if sets.iter().any(|set| set.incomplete) {
+                    format!(
+                        "The example imports {missing} from {}, which couldn't be confirmed",
+                        import.specifier
+                    )
+                } else {
+                    format!(
+                        "The example imports {missing}, which {} doesn't export",
+                        import.specifier
+                    )
                 }
-            }
+            }),
+        };
+        if let Some(problem) = problem {
+            results.score("readme-example", 2, problem);
+            return;
         }
     }
     results.pass(
@@ -338,6 +416,10 @@ fn readme_example(package: &Package<'_>, copied: &Copied, results: &mut Results)
 }
 
 fn api_docs(package: &Package<'_>, copied: &Copied, results: &mut Results) {
+    if let Some(reason) = &copied.refused {
+        results.fail("api-docs", format!("lpm add refuses the package: {reason}"));
+        return;
+    }
     let files: Vec<String> = copied.code().map(str::to_string).collect();
     if files.is_empty() {
         results.fail(
@@ -350,18 +432,37 @@ fn api_docs(package: &Package<'_>, copied: &Copied, results: &mut Results) {
 }
 
 fn typed_sources(copied: &Copied, results: &mut Results) {
+    if let Some(reason) = &copied.refused {
+        results.fail(
+            "typed-sources",
+            format!("lpm add refuses the package: {reason}"),
+        );
+        return;
+    }
     let code: Vec<&str> = copied.code().collect();
     if code.is_empty() {
         results.pass("typed-sources", "lpm add copies no JavaScript to type");
         return;
     }
+    // A declaration types a JavaScript file where both land in the project.
+    let landed: HashSet<&str> = copied
+        .files
+        .values()
+        .flatten()
+        .map(String::as_str)
+        .collect();
     let typed = code
         .iter()
         .filter(|path| {
             npm::is_typescript_source(path)
-                || npm::declaration_candidates(path)
-                    .iter()
-                    .any(|declaration| copied.files.contains_key(declaration))
+                || copied.files[**path].iter().any(|target| {
+                    npm::declaration_candidates(target)
+                        .iter()
+                        .any(|declaration| {
+                            npm::is_declaration(declaration)
+                                && landed.contains(declaration.as_str())
+                        })
+                })
         })
         .count();
     let total = code.len();
@@ -380,7 +481,8 @@ fn typed_sources(copied: &Copied, results: &mut Results) {
 }
 
 /// The package an import names, or `None` for one that names a file, a
-/// Node.js built-in, a subpath import or a URL.
+/// Node.js built-in, a subpath import, a URL, or a path through an alias
+/// such as `@/` or `~/`, which no package name can be.
 fn imported_package<'s>(specifier: &'s str, alias: Option<&str>) -> Option<&'s str> {
     if specifier.starts_with(['.', '/', '#'])
         || specifier.contains(':')
@@ -396,26 +498,15 @@ fn imported_package<'s>(specifier: &'s str, alias: Option<&str>) -> Option<&'s s
     } else {
         first.len()
     };
-    Some(&specifier[..end])
+    let name = &specifier[..end];
+    is_package_name(name).then_some(name)
 }
 
-/// The prefix that marks an import into the package, as `lpm add` reads
-/// `importAlias`: one trailing `/`, added after a name character.
-fn alias_prefix(config: &SourceConfig) -> Option<String> {
-    let alias = config.import_alias.as_deref()?.trim_end_matches('/');
-    let last = alias.chars().last()?;
-    Some(
-        if last.is_ascii_alphanumeric() || matches!(last, '@' | '.' | '_' | '-') {
-            format!("{alias}/")
-        } else {
-            alias.to_string()
-        },
-    )
-}
-
-/// The packages a config declares for any answer, or, when it declares
-/// none, the package.json dependencies and peers `lpm add` falls back to.
-fn declared_packages(config: &SourceConfig, json: &Value) -> HashSet<String> {
+/// The packages `lpm add` can install from a config for some answers: its
+/// `dependencies` and `devDependencies` maps, and the lists of rules that
+/// copy a file; or, when it declares none, the package.json dependencies
+/// and peers it falls back to.
+fn installable_packages(config: &SourceConfig, json: &Value, copied: &Copied) -> HashSet<String> {
     if !config.declares_dependencies() {
         return ["dependencies", "peerDependencies"]
             .into_iter()
@@ -429,30 +520,33 @@ fn declared_packages(config: &SourceConfig, json: &Value) -> HashSet<String> {
         .flat_map(|map| map.values())
         .flat_map(|branches| branches.values())
         .flatten();
-    let rules = config.files.iter().flatten().flat_map(|rule| {
-        rule.dependencies
-            .iter()
-            .chain(rule.dev_dependencies.iter())
-            .flatten()
-    });
+    let rules = config
+        .files
+        .iter()
+        .flatten()
+        .zip(&copied.rule_sources)
+        .filter(|(_, sources)| !sources.is_empty())
+        .flat_map(|(rule, _)| {
+            rule.dependencies
+                .iter()
+                .chain(rule.dev_dependencies.iter())
+                .flatten()
+        });
     maps.chain(rules)
         .filter_map(|spec| dependency_name(spec).ok())
         .collect()
 }
 
 fn declared_imports(package: &Package<'_>, copied: &Copied, results: &mut Results) {
-    let config = match &copied.config {
-        Some(Ok(config)) => Some(config),
-        Some(Err(_)) => {
-            results.fail(
-                "declared-imports",
-                "lpm add refuses the lpm.config.json, so it installs nothing the files import",
-            );
-            return;
-        }
-        None => None,
-    };
-    let alias = config.and_then(alias_prefix);
+    if let Some(reason) = &copied.refused {
+        results.fail(
+            "declared-imports",
+            format!(
+                "lpm add refuses the package, so it installs nothing the files import: {reason}"
+            ),
+        );
+        return;
+    }
     let mut imported = BTreeSet::new();
     let mut unread = 0usize;
     for path in copied.code() {
@@ -466,16 +560,16 @@ fn declared_imports(package: &Package<'_>, copied: &Copied, results: &mut Result
             facts
                 .imports
                 .iter()
-                .filter_map(|specifier| imported_package(specifier, alias.as_deref()))
+                .filter_map(|specifier| imported_package(specifier, copied.alias.as_deref()))
                 .map(str::to_string),
         );
     }
-    let declared = config.map_or_else(HashSet::new, |config| {
-        declared_packages(config, package.json)
+    let installable = copied.config.as_ref().map_or_else(HashSet::new, |config| {
+        installable_packages(config, package.json, copied)
     });
     let undeclared: Vec<&String> = imported
         .iter()
-        .filter(|name| !declared.contains(*name))
+        .filter(|name| !installable.contains(*name))
         .collect();
     let unread_note = if unread > 0 {
         format!(
@@ -502,7 +596,7 @@ fn declared_imports(package: &Package<'_>, copied: &Copied, results: &mut Result
             } else {
                 String::new()
             };
-            let source = if config.is_some() {
+            let source = if copied.config.is_some() {
                 "lpm.config.json doesn't declare"
             } else {
                 "nothing declares, as there's no lpm.config.json,"
@@ -522,7 +616,7 @@ fn delivered_tests(copied: &Copied, results: &mut Results) {
     let tests = copied
         .files
         .keys()
-        .filter(|path| crate::behavioral::roles::is_test_path(path))
+        .filter(|path| is_code(path) && crate::behavioral::roles::is_test_path(path))
         .count();
     if tests == 0 {
         results.fail("delivered-tests", "No rule copies a test file");
@@ -537,30 +631,28 @@ fn delivered_tests(copied: &Copied, results: &mut Results) {
     }
 }
 
-fn lean_install(package: &Package<'_>, copied: &Copied, results: &mut Results) {
+fn lean_install(json: &Value, copied: &Copied, results: &mut Results) {
+    if let Some(reason) = &copied.refused {
+        results.fail(
+            "lean-install",
+            format!("lpm add refuses the package, so what it installs can't be counted: {reason}"),
+        );
+        return;
+    }
     let count = match &copied.config {
         None => 0,
-        Some(Err(_)) => {
-            results.fail(
-                "lean-install",
-                "lpm add refuses the lpm.config.json, so what it installs can't be counted",
-            );
-            return;
+        Some(config) if !config.declares_dependencies() => {
+            installable_packages(config, json, copied).len()
         }
-        Some(Ok(config)) if !config.declares_dependencies() => {
-            declared_packages(config, package.json).len()
-        }
-        Some(Ok(config)) => {
+        Some(config) => {
             let answers = lpm_source_config::default_answers(config);
             let selection = Selection::new(config, &answers);
-            let rules = config.files.as_deref().unwrap_or_default();
-            let delivers: Vec<bool> = rules
+            let delivers: Vec<bool> = config
+                .files
                 .iter()
-                .map(|rule| {
-                    selection.includes(rule)
-                        && !leaves_its_folder(&rule.src)
-                        && !select_sources(&rule.src, &copied.paths).is_empty()
-                })
+                .flatten()
+                .zip(&copied.rule_sources)
+                .map(|(rule, sources)| selection.includes(rule) && !sources.is_empty())
                 .collect();
             selection
                 .dependencies(|index| delivers.get(index).copied().unwrap_or(false))
@@ -587,19 +679,34 @@ mod tests {
 
     #[test]
     fn a_dependency_spec_names_its_package_or_says_why_not() {
-        assert_eq!(dependency_name("clsx@^2").unwrap(), "clsx");
-        assert_eq!(dependency_name("@scope/name@1.0.0").unwrap(), "@scope/name");
-        assert_eq!(dependency_name("@scope/name").unwrap(), "@scope/name");
-        assert_eq!(dependency_name("react").unwrap(), "react");
-        assert!(dependency_name("x@workspace:*").is_err());
-        assert!(dependency_name("x@github:o/r").is_err());
-        assert!(dependency_name("@").is_err());
-        assert!(dependency_name("@scope").is_err());
-        assert!(dependency_name("@scope/").is_err());
+        for (spec, name) in [
+            ("clsx@^2", "clsx"),
+            ("@scope/name@1.0.0", "@scope/name"),
+            ("@scope/name", "@scope/name"),
+            ("react", "react"),
+            ("react@latest", "react"),
+            ("react@*", "react"),
+        ] {
+            assert_eq!(dependency_name(spec).unwrap(), name, "{spec}");
+        }
+        for spec in [
+            "x@workspace:*",
+            "x@github:o/r",
+            "x@npm:preact@10",
+            "x@file:../x",
+            "x@catalog:",
+            "@",
+            "@scope",
+            "@scope/",
+            "Not A Name@1",
+            "-flag",
+        ] {
+            assert!(dependency_name(spec).is_err(), "{spec}");
+        }
     }
 
     #[test]
-    fn an_import_names_a_package_unless_it_names_a_file_or_a_built_in() {
+    fn an_import_names_a_package_unless_it_names_a_file_an_alias_path_or_a_built_in() {
         let alias = Some("@/");
         assert_eq!(imported_package("react", alias), Some("react"));
         assert_eq!(
@@ -616,16 +723,57 @@ mod tests {
             "/abs",
             "#internal",
             "@/lib/cn",
+            "~/lib/cn",
             "node:fs",
             "fs/promises",
             "https://cdn.example/x.js",
         ] {
             assert_eq!(imported_package(specifier, alias), None, "{specifier}");
         }
+        assert_eq!(imported_package("@/lib/cn", None), None);
     }
 
     #[test]
-    fn an_import_names_a_copied_file_by_its_path_without_extension() {
+    fn a_readme_import_names_copied_modules_by_the_end_of_its_path() {
+        let copied = Copied {
+            config: None,
+            refused: None,
+            files: BTreeMap::from([
+                ("cn.ts".to_string(), vec!["cn.ts".to_string()]),
+                ("x/cn.ts".to_string(), vec!["x/cn.ts".to_string()]),
+                ("ui/index.ts".to_string(), vec!["ui/index.ts".to_string()]),
+                ("variants/dayjs.ts".to_string(), vec!["date.ts".to_string()]),
+                (
+                    "variants/date-fns.ts".to_string(),
+                    vec!["date.ts".to_string()],
+                ),
+                (
+                    "__lpm_name__.ts".to_string(),
+                    vec!["__lpm_name__.ts".to_string()],
+                ),
+            ]),
+            rule_sources: Vec::new(),
+            paths: BTreeSet::new(),
+            alias: Some("@/".to_string()),
+        };
+        let modules = modules_by_import_path(&copied);
+        let named = |specifier| named_modules(specifier, copied.alias.as_deref(), &modules);
+
+        assert_eq!(named("@/lib/cn"), Some(&["cn.ts"][..]));
+        assert_eq!(named("~/lib/x/cn.js"), Some(&["x/cn.ts"][..]));
+        assert_eq!(named("./lib/cn.ts"), Some(&["cn.ts"][..]));
+        assert_eq!(named("@/components/ui"), Some(&["ui/index.ts"][..]));
+        assert_eq!(
+            named("@/lib/date").map(<[&str]>::len),
+            Some(2),
+            "both variants that land at date.ts"
+        );
+        assert_eq!(named("next/link"), None);
+        assert_eq!(named("other-package/lib/cn"), None);
+    }
+
+    #[test]
+    fn a_path_without_its_code_extension_is_how_an_import_names_it() {
         assert_eq!(import_path("lib/cn.ts"), "lib/cn");
         assert_eq!(import_path("components/Button.tsx"), "components/Button");
         assert_eq!(import_path("styles.css"), "styles.css");

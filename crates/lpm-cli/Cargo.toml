@@ -155,7 +155,6 @@ ecdsa = { workspace = true }
 # Phase 46 P4: x509 cert parsing for Sigstore attestation SAN extraction
 # (identity-only, not full Sigstore verification — see plan §7.1 / D5).
 x509-parser = "0.18"
-jsonschema = { version = "0.63", default-features = false }
 
 # Typed errors for the C1 Sigstore verifier (`sigstore_verify.rs`).
 # Matches the workspace-wide convention (`lpm_common::LpmError`).
@@ -253,6 +252,7 @@ optional = true
 flate2 = { workspace = true }
 
 [dev-dependencies]
+jsonschema = { version = "0.63", default-features = false }
 # Disk images the macOS deploy tests attach.
 lpm-common = { workspace = true, features = ["test-support"] }
 reqwest = { workspace = true, features = ["blocking"] }

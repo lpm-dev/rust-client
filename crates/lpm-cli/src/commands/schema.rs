@@ -30,7 +30,7 @@ use serde_json::Value;
 /// compile time. Source of truth; the copy under
 /// each public schema host is regenerated from this via
 /// `lpm schema lpm.config.json --out <path>` and the drift-guard test.
-pub const LPM_CONFIG_SCHEMA: &str = include_str!("../../schemas/lpm.config.schema.json");
+pub const LPM_CONFIG_SCHEMA: &str = lpm_source_config::SCHEMA_TEXT;
 
 /// The config files `lpm schema` has a schema for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]

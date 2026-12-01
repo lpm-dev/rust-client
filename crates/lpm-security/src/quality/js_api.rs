@@ -31,7 +31,9 @@ pub(crate) struct ModuleFacts {
     pub named_reexports: Vec<(String, String, Rc<str>)>,
     /// `export * from "x"`.
     pub star_reexports: Vec<String>,
-    /// What its `import` and `export … from` declarations name, in order.
+    /// What its `import` and `export … from` declarations name, in order,
+    /// then what it loads with `require("…")`, `import("…")` and
+    /// `import x = require("…")`.
     pub imports: Vec<String>,
 }
 
@@ -198,6 +200,46 @@ fn declaration_start(declaration: &Declaration<'_>) -> u32 {
     declaration.span().start
 }
 
+/// The modules code loads by a string literal outside import and export
+/// declarations.
+struct ModuleLoads {
+    specifiers: Vec<String>,
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for ModuleLoads {
+    fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+        if call
+            .callee
+            .get_identifier_reference()
+            .is_some_and(|callee| callee.name == "require")
+            && call.arguments.len() == 1
+            && let Some(oxc_ast::ast::Argument::StringLiteral(literal)) = call.arguments.first()
+            && let Some(specifier) = literal.value.as_str()
+        {
+            self.specifiers.push(specifier.to_string());
+        }
+        oxc_ast_visit::walk::walk_call_expression(self, call);
+    }
+
+    fn visit_import_expression(&mut self, expression: &oxc_ast::ast::ImportExpression<'a>) {
+        if let oxc_ast::ast::Expression::StringLiteral(literal) = &expression.source
+            && let Some(specifier) = literal.value.as_str()
+        {
+            self.specifiers.push(specifier.to_string());
+        }
+        oxc_ast_visit::walk::walk_import_expression(self, expression);
+    }
+
+    fn visit_ts_external_module_reference(
+        &mut self,
+        reference: &oxc_ast::ast::TSExternalModuleReference<'a>,
+    ) {
+        if let Some(specifier) = reference.expression.value.as_str() {
+            self.specifiers.push(specifier.to_string());
+        }
+    }
+}
+
 fn collect(program: &Program<'_>, source: &str) -> ModuleFacts {
     use oxc_span::GetSpan as _;
     let docs = DocIndex::new(&program.comments, source);
@@ -353,7 +395,11 @@ fn collect(program: &Program<'_>, source: &str) -> ModuleFacts {
     }
     facts.named_reexports = named_reexports;
     facts.star_reexports = star_reexports;
-    facts.imports = imports;
+    let mut loads = ModuleLoads {
+        specifiers: imports,
+    };
+    oxc_ast_visit::Visit::visit_program(&mut loads, program);
+    facts.imports = loads.specifiers;
     facts.esm_syntax = esm_syntax;
     facts
 }
@@ -557,6 +603,15 @@ mod tests {
             "/** Reads a value from the store by its key. */\nexport declare function get(key: string): string;\nexport declare function get(key: number): string;\n",
         );
         assert_eq!(documented(&facts), [("get", true), ("get", true)]);
+    }
+
+    #[test]
+    fn required_and_dynamically_imported_modules_count_as_imports() {
+        let facts = parse(
+            "a.ts",
+            "import x = require('legacy');\nconst y = require('lodash');\nexport async function z() {\n  return import('chalk');\n}\nrequire(name);\n",
+        );
+        assert_eq!(facts.imports, ["legacy", "lodash", "chalk"]);
     }
 
     #[test]

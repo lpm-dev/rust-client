@@ -509,8 +509,9 @@ fn installs(command: &str, package: &str, installers: Installers) -> bool {
 
 fn names_package(word: &str, package: &str) -> bool {
     let word = word.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    // `@<version>`, or `?<answers>` for the questions `lpm add` asks.
     word.strip_prefix(package)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('@'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['@', '?']))
 }
 
 /// The first line of a code block that declares the Swift registry

@@ -14,9 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::commands::install::{FrozenLockfileMode, InstallOmitPolicy};
 use crate::install_ui;
-use crate::intelligence::{
-    SourceImport, SourcePathFilter, node_builtin_package_names, scan_dependency_imports_checked,
-};
+use crate::intelligence::{SourceImport, SourcePathFilter, scan_dependency_imports_checked};
 use crate::json_stream::{BorrowedJsonKey, StrictIgnoredJson};
 
 const DEPENDENCY_SECTIONS: [DependencySection; 4] = [
@@ -454,7 +452,6 @@ impl ImportUsage {
     fn from_imports(imports: Vec<SourceImport>, declared: &[DeclaredDependency]) -> Self {
         let declared_names: HashSet<&str> =
             declared.iter().map(|entry| entry.name.as_str()).collect();
-        let node_builtins = node_builtin_package_names();
         let mut pkg_ids: HashMap<String, u32> = HashMap::new();
         let mut summaries: Vec<(String, PackageImportSummary)> = Vec::new();
         let mut file_ids: HashMap<Arc<Path>, u32> = HashMap::new();
@@ -466,7 +463,7 @@ impl ImportUsage {
         for import in imports {
             // A type reference names a types package, not a module to load.
             if !import.type_reference
-                && crate::intelligence::is_node_builtin_specifier(&import.specifier, node_builtins)
+                && lpm_common::node_builtins::is_node_builtin(&import.specifier)
             {
                 uses_node_builtin = true;
                 continue;

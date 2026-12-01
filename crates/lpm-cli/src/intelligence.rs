@@ -1561,7 +1561,7 @@ fn absorb_lpm_import_alias(content: &str, aliases: &mut ProjectAliases) {
     if let Some(prefix) = value
         .get("importAlias")
         .and_then(|v| v.as_str())
-        .and_then(crate::lpm_config::import_alias_prefix)
+        .and_then(lpm_source_config::import_alias_prefix)
     {
         aliases.prefixes.push(prefix);
     }
@@ -1800,10 +1800,9 @@ pub fn detect_phantom_deps_from_imports(
     declared_deps: &HashMap<String, String>,
     installed_packages: &HashSet<String>,
 ) -> PhantomDepResult {
-    let builtins = node_builtins();
     let mut package_imports: HashMap<&str, (&SourceImport, usize)> = HashMap::new();
     for import in imports {
-        if is_node_builtin_specifier(&import.specifier, builtins) {
+        if lpm_common::node_builtins::is_node_builtin(&import.specifier) {
             continue;
         }
         if let Some(pkg) = import.package_name.as_deref() {
@@ -1885,8 +1884,6 @@ pub fn verify_imports_from_imports(
     installed_packages: &HashSet<String>,
     declared_deps: &HashMap<String, String>,
 ) -> ImportVerification {
-    let builtins = node_builtins();
-
     let mut unresolved = Vec::new();
     let mut seen_packages: HashSet<&str> = HashSet::new();
 
@@ -1895,7 +1892,7 @@ pub fn verify_imports_from_imports(
             continue;
         };
 
-        if is_node_builtin_specifier(&import.specifier, builtins) {
+        if lpm_common::node_builtins::is_node_builtin(&import.specifier) {
             continue;
         }
 
@@ -1920,24 +1917,6 @@ pub fn verify_imports_from_imports(
         unresolved,
         total_checked: imports.len(),
     }
-}
-
-fn node_builtins() -> &'static HashSet<&'static str> {
-    lpm_common::node_builtins::node_builtins()
-}
-
-/// Whether `specifier` loads a Node built-in: `node:<name>`, or exactly a
-/// built-in name or one of Node's built-in subpaths such as `fs/promises`.
-/// Anything else, such as `punycode/` or `process/browser`, loads an npm
-/// package.
-#[inline]
-pub(crate) fn is_node_builtin_specifier(specifier: &str, builtins: &HashSet<&str>) -> bool {
-    specifier.starts_with("node:") || builtins.contains(specifier)
-}
-
-#[inline]
-pub(crate) fn node_builtin_package_names() -> &'static HashSet<&'static str> {
-    node_builtins()
 }
 
 // ─── Quality & Security Warnings ───────────────────────────────────

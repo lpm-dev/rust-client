@@ -1871,3 +1871,224 @@ fn a_source_config_lpm_publish_refuses_loses_its_points() {
         config.detail
     );
 }
+
+fn source_package_with(changes: &[(&'static str, &str)]) -> QualityReport {
+    let mut files = good_source_package();
+    for (path, content) in changes {
+        replace(&mut files, path, *content);
+    }
+    report_of(&files)
+}
+
+#[test]
+fn a_legacy_lpm_source_folder_is_what_lpm_add_copies() {
+    let mut files = good_source_package();
+    files.retain(|(path, _)| *path != "lpm.config.json");
+    replace(
+        &mut files,
+        "package.json",
+        json!({"name": "@lpm.dev/acme.utils", "version": "1.0.0", "lpm": {"source": "src"}})
+            .to_string(),
+    );
+    files.push(("src/slug.ts", "/** Turns text into a URL slug. */\nexport function slug(text: string): string {\n  return text;\n}\n".to_string()));
+
+    let report = report_of(&files);
+
+    assert_eq!(report.delivery, Delivery::Source);
+    assert_eq!(points(&report, "source-config"), 0);
+    let docs = check(&report, "api-docs");
+    assert!(docs.detail.starts_with("1 of 1 exports"), "{}", docs.detail);
+}
+
+#[test]
+fn an_lpm_source_that_names_nothing_earns_no_api_points() {
+    let mut files = good_source_package();
+    files.retain(|(path, _)| *path != "lpm.config.json");
+    replace(
+        &mut files,
+        "package.json",
+        json!({"name": "@lpm.dev/acme.utils", "version": "1.0.0", "lpm": {"source": "missing"}})
+            .to_string(),
+    );
+
+    let report = report_of(&files);
+
+    for id in [
+        "typed-sources",
+        "declared-imports",
+        "api-docs",
+        "lean-install",
+    ] {
+        let result = check(&report, id);
+        assert_eq!(result.points, 0, "{id}: {}", result.detail);
+        assert!(
+            result.detail.contains("lpm.source 'missing'"),
+            "{id}: {}",
+            result.detail
+        );
+    }
+}
+
+#[test]
+fn a_config_outside_the_schema_is_refused_by_every_check_that_reads_it() {
+    let report = source_package_with(&[(
+        "lpm.config.json",
+        r#"{"files": [{"src": "cn.ts"}], "futureField": true}"#,
+    )]);
+
+    for id in ["source-config", "typed-sources", "declared-imports"] {
+        let result = check(&report, id);
+        assert_eq!(result.points, 0, "{id}: {}", result.detail);
+        assert!(
+            result.detail.contains("futureField"),
+            "{id}: {}",
+            result.detail
+        );
+    }
+}
+
+#[test]
+fn a_config_without_rules_copies_the_fallback_files() {
+    let report = source_package_with(&[("lpm.config.json", r#"{"importAlias": "@/"}"#)]);
+
+    let docs = check(&report, "api-docs");
+    assert!(docs.detail.starts_with("1 of 1 exports"), "{}", docs.detail);
+    assert_eq!(points(&report, "delivered-tests"), 0);
+}
+
+#[test]
+fn a_readme_import_with_an_extension_names_the_copied_file() {
+    let readme = format!(
+        "# Utils\n\n{SOURCE_PROSE}\n\n```sh\nlpm add @lpm.dev/acme.utils?tests=true\n```\n\n```ts\nimport {{ cn }} from \"./lib/cn.js\";\n```\n"
+    );
+    let report = source_package_with(&[("README.md", &readme)]);
+
+    assert_eq!(points(&report, "readme-example"), 5);
+    assert_eq!(points(&report, "readme-install"), 3);
+}
+
+#[test]
+fn a_readme_import_of_a_name_the_copied_file_lacks_earns_part() {
+    let readme =
+        format!("# Utils\n\n{SOURCE_PROSE}\n\n```ts\nimport {{ cx }} from \"@/lib/cn\";\n```\n");
+    let report = source_package_with(&[("README.md", &readme)]);
+
+    let example = check(&report, "readme-example");
+    assert_eq!(example.points, 2, "{}", example.detail);
+}
+
+#[test]
+fn a_barrel_re_exporting_through_the_alias_counts_the_copied_names() {
+    let readme = format!(
+        "# Utils\n\n{SOURCE_PROSE}\n\n```ts\nimport {{ Button }} from \"@/components/ui\";\n```\n"
+    );
+    let report = source_package_with(&[
+        ("README.md", &readme),
+        (
+            "lpm.config.json",
+            r#"{"importAlias": "@/", "files": [{"src": "ui/**"}, {"src": "tests/cn.test.ts", "dest": "__tests__/"}]}"#,
+        ),
+        ("ui/index.ts", "export * from \"@/ui/button\";\n"),
+        (
+            "ui/button.ts",
+            "/** A button that submits nothing on its own. */\nexport function Button(): string {\n  return \"button\";\n}\n",
+        ),
+    ]);
+
+    let example = check(&report, "readme-example");
+    assert_eq!(example.points, 5, "{}", example.detail);
+}
+
+#[test]
+fn a_re_export_of_a_file_lpm_add_leaves_behind_isnt_counted() {
+    let readme = format!(
+        "# Utils\n\n{SOURCE_PROSE}\n\n```ts\nimport {{ Button }} from \"@/components/ui\";\n```\n"
+    );
+    let report = source_package_with(&[
+        ("README.md", &readme),
+        (
+            "lpm.config.json",
+            r#"{"files": [{"src": "ui/index.ts"}, {"src": "tests/cn.test.ts", "dest": "__tests__/"}]}"#,
+        ),
+        ("ui/index.ts", "export * from \"./button\";\n"),
+        (
+            "ui/button.ts",
+            "/** A button that submits nothing on its own. */\nexport function Button(): string {\n  return \"button\";\n}\n",
+        ),
+    ]);
+
+    let example = check(&report, "readme-example");
+    assert_eq!(example.points, 2, "{}", example.detail);
+}
+
+#[test]
+fn a_required_module_counts_as_an_import_to_declare() {
+    let report = source_package_with(&[(
+        "cn.ts",
+        "const merge = require(\"tailwind-merge\");\n/** Joins the class names that are set, in order. */\nexport function cn(...names: string[]): string {\n  return merge(names.join(\" \"));\n}\n",
+    )]);
+
+    let declared = check(&report, "declared-imports");
+    assert_eq!(declared.points, 0);
+    assert!(
+        declared.detail.contains("tailwind-merge"),
+        "{}",
+        declared.detail
+    );
+}
+
+#[test]
+fn a_dependency_only_a_rule_that_copies_nothing_declares_isnt_installable() {
+    let report = source_package_with(&[
+        (
+            "cn.ts",
+            "import { clsx } from \"clsx\";\n/** Joins the class names that are set, in order. */\nexport function cn(...names: string[]): string {\n  return clsx(names);\n}\n",
+        ),
+        (
+            "lpm.config.json",
+            r#"{"files": [{"src": "cn.ts"}, {"src": "gone.ts", "include": "never", "dependencies": ["clsx@^2"]}, {"src": "tests/cn.test.ts", "dest": "__tests__/"}]}"#,
+        ),
+    ]);
+
+    assert_eq!(points(&report, "declared-imports"), 0);
+}
+
+#[test]
+fn a_declaration_types_javascript_only_where_both_land() {
+    let report = source_package_with(&[
+        (
+            "lpm.config.json",
+            r#"{"files": [{"src": "src/widget.js", "dest": "lib/"}, {"src": "src/widget.d.ts", "dest": "types/"}, {"src": "cn.ts"}, {"src": "tests/cn.test.ts", "dest": "__tests__/"}]}"#,
+        ),
+        ("src/widget.js", "export const widget = 1;\n"),
+        ("src/widget.d.ts", "export declare const widget: number;\n"),
+    ]);
+
+    let typed = check(&report, "typed-sources");
+    assert!(typed.detail.starts_with("1 of 2"), "{}", typed.detail);
+}
+
+#[test]
+fn a_fixture_in_a_test_folder_isnt_a_copied_test() {
+    let report = source_package_with(&[
+        (
+            "lpm.config.json",
+            r#"{"files": [{"src": "cn.ts"}, {"src": "__fixtures__/data.json"}]}"#,
+        ),
+        ("__fixtures__/data.json", "{}"),
+    ]);
+
+    assert_eq!(points(&report, "delivered-tests"), 0);
+}
+
+#[test]
+fn a_source_package_without_a_manifest_fails_its_checks_without_panicking() {
+    let mut files = good_source_package();
+    files.retain(|(path, _)| *path != "package.json");
+
+    let report = report_of(&files);
+
+    assert_eq!(report.delivery, Delivery::Source);
+    assert_eq!(points(&report, "source-config"), 0);
+    assert_eq!(points(&report, "typed-sources"), 0);
+}
