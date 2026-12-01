@@ -292,16 +292,14 @@ fn validate_destination_plan(
     Ok(destinations)
 }
 
-/// The directories under `root_canonical`, the project's real path, that `path`
-/// needs and that don't exist yet, deepest first, under the real path of their
-/// nearest existing ancestor. The add creates them there when an in-project
-/// symlink is on the way, so the recovery journal records the directories it
-/// will have to remove.
-fn missing_path_directories(root_canonical: &Path, path: &Path) -> Vec<PathBuf> {
+/// The directories under `root_canonical`, the project's real path, that
+/// `directory` needs and that don't exist yet, itself included, deepest first,
+/// under the real path of their nearest existing ancestor. The add creates
+/// them there when an in-project symlink is on the way, so the recovery
+/// journal records the directories it will have to remove.
+fn directories_to_create(root_canonical: &Path, directory: &Path) -> Vec<PathBuf> {
     let mut missing = Vec::new();
-    let Some(mut directory) = path.parent() else {
-        return missing;
-    };
+    let mut directory = directory;
     while directory.starts_with(root_canonical)
         && directory != root_canonical
         && directory.symlink_metadata().is_err()
@@ -1353,12 +1351,16 @@ async fn run_locked(
 
     let mut created_directory_rollback = CreatedDirectoryRollback::new(&project_root_canonical)?;
     crate::install_recovery::enable_source_recovery();
-    let missing_directories: Vec<_> = files
+    let destination_directories: HashSet<PathBuf> = files
         .iter()
-        .flat_map(|(_, destination)| {
-            missing_path_directories(&project_root_canonical, &target_dir.join(destination))
-        })
+        .filter_map(|(_, destination)| target_dir.join(destination).parent().map(Path::to_path_buf))
         .collect();
+    let mut missing_directories: Vec<PathBuf> = destination_directories
+        .iter()
+        .flat_map(|directory| directories_to_create(&project_root_canonical, directory))
+        .collect();
+    missing_directories.sort_unstable();
+    missing_directories.dedup();
     crate::install_recovery::record_source_directories(&missing_directories)?;
     let prepared_destinations = (|| {
         let target_root_canonical = prepare_safe_dest_parent_tracked(
@@ -1547,8 +1549,10 @@ async fn run_locked(
                     &manifest_path,
                 );
                 let absolute_backup = project_root_canonical.join(&backup_path);
-                let backup_directories =
-                    missing_path_directories(&project_root_canonical, &absolute_backup);
+                let backup_directories = absolute_backup
+                    .parent()
+                    .map(|directory| directories_to_create(&project_root_canonical, directory))
+                    .unwrap_or_default();
                 crate::install_recovery::record_source_directories(&backup_directories)?;
                 tx.remove_dirs_on_rollback(backup_directories);
                 tx.snapshot_optional_path(&absolute_backup)
@@ -2073,6 +2077,31 @@ async fn run_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn directories_to_create_are_named_by_their_real_path_and_never_through_a_link_that_leads_nowhere_in_the_project()
+     {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", root.join("link")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("out")).unwrap();
+
+        assert_eq!(
+            directories_to_create(&root, &root.join("new/ui")),
+            [root.join("new/ui"), root.join("new")]
+        );
+        assert_eq!(
+            directories_to_create(&root, &root.join("link/ui/nested")),
+            [root.join("real/ui/nested"), root.join("real/ui")]
+        );
+        assert!(directories_to_create(&root, &root.join("real")).is_empty());
+        assert!(directories_to_create(&root, &root.join("dangling/ui")).is_empty());
+        assert!(directories_to_create(&root, &root.join("out/ui")).is_empty());
+    }
 
     #[test]
     fn a_destination_is_shown_without_url_credentials_or_a_query() {

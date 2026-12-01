@@ -1511,13 +1511,23 @@ async fn lpm_add_reports_an_unknown_bare_source_dependency_under_the_registrys_c
     assert_eq!(project.read_file("package.json"), original_manifest);
 }
 
-/// Every path under `root` except LPM's own `.lpm` state, which any command
-/// that takes the install lock creates.
-fn project_files(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+/// What a path in a project holds.
+#[derive(Debug, PartialEq)]
+enum ProjectEntry {
+    Directory,
+    File(Vec<u8>),
+    Symlink(std::path::PathBuf),
+}
+
+/// Every path under `root` with what it holds, except LPM's own `.lpm` state,
+/// which any command that takes the install lock creates.
+fn project_snapshot(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, ProjectEntry> {
     fn walk(
         root: &std::path::Path,
         dir: &std::path::Path,
-        files: &mut std::collections::BTreeSet<std::path::PathBuf>,
+        entries: &mut std::collections::BTreeMap<std::path::PathBuf, ProjectEntry>,
     ) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
@@ -1526,40 +1536,48 @@ fn project_files(root: &std::path::Path) -> std::collections::BTreeSet<std::path
             if relative.starts_with(".lpm") {
                 continue;
             }
-            files.insert(relative);
-            if entry.file_type().unwrap().is_dir() {
-                walk(root, &path, files);
-            }
+            let file_type = entry.file_type().unwrap();
+            let held = if file_type.is_symlink() {
+                ProjectEntry::Symlink(std::fs::read_link(&path).unwrap())
+            } else if file_type.is_dir() {
+                walk(root, &path, entries);
+                ProjectEntry::Directory
+            } else {
+                ProjectEntry::File(std::fs::read(&path).unwrap())
+            };
+            entries.insert(relative, held);
         }
     }
-    let mut files = std::collections::BTreeSet::new();
-    walk(root, root, &mut files);
-    files
+    let mut entries = std::collections::BTreeMap::new();
+    walk(root, root, &mut entries);
+    entries
 }
 
 /// Runs a failing source add of `package` with `extra` arguments and checks
-/// what every failed add must leave: the project's files as they were, no
-/// pending install recovery, no reported rollback failure, and the
-/// dependency's own error rather than a recovery error. Returns stderr.
+/// what every failed add must leave: the project's files and their contents
+/// as they were, no pending install recovery, no reported rollback failure,
+/// the add's own error naming `expected_error` rather than a recovery error,
+/// and a project a later `lpm install` works in.
 fn assert_failed_add_leaves_the_project(
     project: &TempProject,
     registry: &str,
     package: &str,
     extra: &[&str],
-) -> String {
-    let before = project_files(project.path());
+    expected_error: &str,
+) {
+    let before = project_snapshot(project.path());
     let output = lpm_with_registry(project, registry)
         .env("RUST_LOG", "lpm=warn")
         .args(["add", package, "--yes", "--no-skills"])
         .args(extra)
         .output()
         .expect("run lpm add");
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "stderr:\n{stderr}");
     assert_eq!(
-        project_files(project.path()),
+        project_snapshot(project.path()),
         before,
-        "the failed add left files behind; stderr:\n{stderr}"
+        "the failed add changed the project; stderr:\n{stderr}"
     );
     assert!(
         !project.path().join(".lpm/install-recovery").exists(),
@@ -1573,7 +1591,20 @@ fn assert_failed_add_leaves_the_project(
         !stderr.contains("Recovery files"),
         "a recovery error replaced the add's own error:\n{stderr}"
     );
-    stderr
+    assert!(
+        stderr.contains(expected_error),
+        "the add's own error doesn't name {expected_error:?}:\n{stderr}"
+    );
+
+    let install = lpm_with_registry(project, registry)
+        .args(["install", "--no-skills"])
+        .output()
+        .expect("run lpm install");
+    assert!(
+        install.status.success(),
+        "a later install failed:\n{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
 }
 
 #[tokio::test]
@@ -1584,13 +1615,13 @@ async fn a_failed_source_add_restores_the_project_without_reporting_a_failed_rol
     let project =
         TempProject::empty(r#"{"name":"add-unknown-dep","version":"1.0.0","dependencies":{}}"#);
 
-    let stderr = assert_failed_add_leaves_the_project(
+    assert_failed_add_leaves_the_project(
         &project,
         &mock.url(),
         "unknown-dep-source?withDependencies=true",
         &[],
+        "unknown-source-dep",
     );
-    assert!(stderr.contains("unknown-source-dep"), "{stderr}");
 }
 
 #[cfg(unix)]
@@ -1603,13 +1634,13 @@ async fn a_failed_source_add_removes_the_directories_it_created_behind_an_in_pro
     std::fs::create_dir(project.path().join("ui")).unwrap();
     std::os::unix::fs::symlink("ui", project.path().join("components")).unwrap();
 
-    let stderr = assert_failed_add_leaves_the_project(
+    assert_failed_add_leaves_the_project(
         &project,
         &mock.url(),
         "nested-source?withDependencies=true",
         &[],
+        "unknown-source-dep",
     );
-    assert!(stderr.contains("unknown-source-dep"), "{stderr}");
 }
 
 async fn mount_nested_source_package(mock: &MockRegistry) {
@@ -1637,22 +1668,12 @@ async fn a_failed_source_add_through_a_symlinked_path_leaves_later_installs_work
     std::fs::create_dir(project.path().join("real")).unwrap();
     std::os::unix::fs::symlink("real", project.path().join("link")).unwrap();
 
-    let stderr = assert_failed_add_leaves_the_project(
+    assert_failed_add_leaves_the_project(
         &project,
         &mock.url(),
         "nested-source?withDependencies=true",
         &["--path", "link/ui"],
-    );
-    assert!(stderr.contains("unknown-source-dep"), "{stderr}");
-
-    let install = lpm_with_registry(&project, &mock.url())
-        .args(["install", "--no-skills"])
-        .output()
-        .expect("run lpm install");
-    assert!(
-        install.status.success(),
-        "a later install failed:\n{}",
-        String::from_utf8_lossy(&install.stderr)
+        "unknown-source-dep",
     );
 }
 
@@ -1670,16 +1691,7 @@ async fn a_source_add_through_a_dangling_symlink_fails_without_leaving_recovery_
         &mock.url(),
         "nested-source?withDependencies=true",
         &["--path", "dangling/ui"],
-    );
-
-    let install = lpm_with_registry(&project, &mock.url())
-        .args(["install", "--no-skills"])
-        .output()
-        .expect("run lpm install");
-    assert!(
-        install.status.success(),
-        "a later install failed:\n{}",
-        String::from_utf8_lossy(&install.stderr)
+        "could not canonicalize existing destination ancestor",
     );
 }
 
