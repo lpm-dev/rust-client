@@ -5,8 +5,9 @@ give the one verdict branch protection requires.
   plan     picks the run's mode from its event and writes the job switches
   cancel   cancels the runs of a queue entry's dead merge groups
   follow   waits for the CI gate of the build a stack member follows
-  verdict  passes only when every job the mode needs succeeded and none failed;
-           a following stack member first waits for the build it follows
+  verdict  passes only when every job the mode needs succeeded, or never got a
+           runner and its retry did, and none failed; a following stack
+           member first waits for the build it follows
 
 Modes:
   pr      a pull request: the pull request tier
@@ -42,6 +43,14 @@ TIER = frozenset({
 })
 PLATFORM = frozenset({'windows-filesystem', 'macos-workspace-tests'})
 POST_MERGE = frozenset({'audit-fixtures'})
+
+# GitHub sometimes finds no macOS runner for a job and gives up on it. Each of
+# these jobs has a twin that runs once more in the same run when that
+# happened, so a shortage costs a second wait instead of the queue entry.
+RETRIED_BY = {
+    'macos-build-checks': 'macos-build-checks-retry',
+    'macos-workspace-tests': 'macos-workspace-tests-retry',
+}
 
 EXPECTED = {
     'pr': TIER,
@@ -135,6 +144,16 @@ def switches(mode):
     }
 
 
+def never_started(need):
+    """Whether a job ended before any runner started it. GitHub reports a job
+    it found no runner for as `abandoned`, a result its documentation doesn't
+    list; a job cancelled before its first step set `started` never ran
+    either."""
+    result = need.get('result')
+    started = (need.get('outputs') or {}).get('started') == 'true'
+    return result == 'abandoned' or (result == 'cancelled' and not started)
+
+
 def verdict(mode, needs):
     """The reasons the gate fails; empty when it passes."""
     problems = []
@@ -154,6 +173,9 @@ def verdict(mode, needs):
             continue
         result = (needs[job] or {}).get('result')
         if job in expected and result != 'success':
+            retry = RETRIED_BY.get(job)
+            if retry and never_started(needs[job] or {}) and (needs.get(retry) or {}).get('result') == 'success':
+                continue
             problems.append(f'{job}: {result}')
         elif job not in expected and result not in ('success', 'skipped'):
             problems.append(f'{job}: {result}')

@@ -115,6 +115,11 @@ jobs:
     if: needs.plan.outputs.platform == 'true'
     uses: ./.github/workflows/macos-workspace-tests.yml
 
+  macos-workspace-tests-retry:
+    needs: macos-workspace-tests
+    if: ${{ !cancelled() && (needs.macos-workspace-tests.result == 'abandoned' || (needs.macos-workspace-tests.result == 'cancelled' && needs.macos-workspace-tests.outputs.started != 'true')) }}
+    uses: ./.github/workflows/macos-workspace-tests.yml
+
   release-check:
     needs: plan
     if: needs.plan.outputs.tier == 'true'
@@ -124,7 +129,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     env:
       RUSTFLAGS: "-D warnings"
     steps:
@@ -568,10 +573,16 @@ jobs:
   macos-build-checks:
     needs: plan
     if: needs.plan.outputs.tier == 'true'
-    name: macOS clippy, keychain and app bundle checks
+    name: macOS clippy, release warnings, keychain and app bundle checks
     runs-on: macos-latest
     timeout-minutes: 60
-    steps:
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: &macos-build-checks-steps
+      - name: Mark the job started
+        id: started
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
@@ -598,6 +609,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Check release binaries without warnings
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --locked --release -p lpm-cli -p lpm-sandbox --bins
+
       - name: Assemble and validate unsigned macOS app bundle
         run: |
           set -euo pipefail
@@ -615,6 +631,16 @@ jobs:
 
       - name: Save cargo cache
         uses: ./.github/actions/cargo-cache/save
+
+  macos-build-checks-retry:
+    needs: macos-build-checks
+    if: ${{ !cancelled() && (needs.macos-build-checks.result == 'abandoned' || (needs.macos-build-checks.result == 'cancelled' && needs.macos-build-checks.outputs.started != 'true')) }}
+    name: macOS clippy, release warnings, keychain and app bundle checks (retry)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *macos-build-checks-steps
 
   osv-live:
     name: Live OSV API contracts
@@ -922,7 +948,7 @@ jobs:
   # lands whole or not at all.
   gate:
     name: CI gate
-    needs: [plan, release-check, lint, musl, experimental-http3, workspace-tests, special-tests, macos-build-checks, wiping-allocator-miri, engine-compatibility, windows-platform-backends, windows-clippy, windows-filesystem, macos-workspace-tests, audit-fixtures]
+    needs: [plan, release-check, lint, musl, experimental-http3, workspace-tests, special-tests, macos-build-checks, macos-build-checks-retry, wiping-allocator-miri, engine-compatibility, windows-platform-backends, windows-clippy, windows-filesystem, macos-workspace-tests, macos-workspace-tests-retry, audit-fixtures]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     # The queue gives an entry 180 minutes; a following member's wait stops

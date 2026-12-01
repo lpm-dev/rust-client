@@ -16,16 +16,23 @@ const job = (source, name, nextName) => {
 };
 
 test("PR CI rejects release-profile warnings on every supported operating system", () => {
-  const check = job(workflow("ci.yml"), "release-check", "lint");
+  const ci = workflow("ci.yml");
+  const check = job(ci, "release-check", "lint");
   assert.deepEqual(
     check.match(/^ {4}(?:needs|if):.*$/gm),
     ["    needs: plan", "    if: needs.plan.outputs.tier == 'true'"],
     "release warnings run in the pull request tier, which skips only draft PRs",
   );
   assert.doesNotMatch(check, /^ +continue-on-error:/m);
-  assert.match(check, /os: \[ubuntu-latest, macos-15, windows-latest\]/);
+  assert.match(check, /os: \[ubuntu-latest, windows-latest\]/);
   assert.match(check, /RUSTFLAGS: "-D warnings"/);
   assert.match(check, /cargo check --locked --release -p lpm-cli -p lpm-sandbox --bins/);
+  // macOS checks them in its build checks job, so a pull request waits for
+  // one macOS runner instead of two.
+  const macos = job(ci, "macos-build-checks", "macos-build-checks-retry");
+  const step = macos.match(/^      - name: Check release binaries without warnings\n((?:        .*\n)+)/m)?.[1] ?? "";
+  assert.match(step, /^        env:\n          RUSTFLAGS: "-D warnings"\n/m);
+  assert.match(step, /^        run: cargo check --locked --release -p lpm-cli -p lpm-sandbox --bins$/m);
 });
 
 test("native release builds reject compiler warnings for the CLI and sandbox helper", () => {

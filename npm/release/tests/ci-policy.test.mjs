@@ -248,13 +248,22 @@ test("draft pull requests run no CI jobs, and marking one ready runs them all", 
 
     const jobs = workflowJobs(workflow);
     assert.ok(jobs.length > 0, `${name} has no jobs`);
+    const conditionOf = (job) => job?.match(/^    if: (.*)$/m)?.[1];
+    const followsPlanIn = (job) =>
+      /^    needs: plan$/m.test(job ?? "") && /^needs\.plan\.outputs\.[a-z_]+ == 'true'$/.test(conditionOf(job) ?? "");
     for (const [id, job] of jobs) {
-      const condition = job.match(/^    if: (.*)$/m)?.[1];
-      const followsPlan = /^    needs: plan$/m.test(job) && /^needs\.plan\.outputs\.[a-z_]+ == 'true'$/.test(condition ?? "");
+      const condition = conditionOf(job);
+      const followsPlan = followsPlanIn(job);
+      // A retry runs only after the job it retries, which follows the plan.
+      const retried = Object.entries(retriedBy()).find(([, retry]) => retry === id)?.[0];
+      const retriesPlannedJob = name === "ci.yml" && retried !== undefined &&
+        new RegExp(`^    needs: ${retried}$`, "m").test(job) && condition === retryCondition(retried) &&
+        followsPlanIn(jobs.find(([other]) => other === retried)?.[1]);
       assert.ok(
-        condition === DRAFT_GATE || condition === DRAFT_GATE_AFTER_ANY_RESULT || skipsPullRequests(condition) || followsPlan,
+        condition === DRAFT_GATE || condition === DRAFT_GATE_AFTER_ANY_RESULT || skipsPullRequests(condition) ||
+          followsPlan || retriesPlannedJob,
         `${name} job ${id} must skip draft PRs and nothing else (if: ${DRAFT_GATE}), wait for a plan that does, ` +
-          `or not run on pull requests; found ${condition ?? "no condition"}`,
+          `retry a job that waits for it, or not run on pull requests; found ${condition ?? "no condition"}`,
       );
       if (followsPlan) {
         const plan = workflowJobs(workflow).find(([planId]) => planId === "plan")?.[1] ?? "";
@@ -292,6 +301,17 @@ function reusableCall(job) {
 
 function planScript() {
   return readRepoFile("scripts/ci/ci-plan.py");
+}
+
+function retriedBy() {
+  const map = planScript().match(/^RETRIED_BY = \{([^}]*)\}/m)?.[1];
+  assert.ok(map, "ci-plan.py has no RETRIED_BY map");
+  return Object.fromEntries([...map.matchAll(/'([a-z0-9-]+)': '([a-z0-9-]+)'/g)].map(([, job, retry]) => [job, retry]));
+}
+
+function retryCondition(job) {
+  return `\${{ !cancelled() && (needs.${job}.result == 'abandoned' || ` +
+    `(needs.${job}.result == 'cancelled' && needs.${job}.outputs.started != 'true')) }}`;
 }
 
 function planJobs(group) {
@@ -388,7 +408,7 @@ test("the CI gate gives the verdict after every gated job, whatever their result
   assert.match(gate, /^    permissions:\n      checks: read\n      contents: read\n      pull-requests: read\n/m);
   assert.ok(!ciJob(ci, "follow"), "a separate wait job leaves time between the last queue read and the verdict");
   const needs = gate.match(/^    needs: \[([^\]]+)\]$/m)?.[1].split(",").map((job) => job.trim()).sort();
-  const gated = ["plan", ...planJobs("TIER"), ...planJobs("PLATFORM"), ...planJobs("POST_MERGE")].sort();
+  const gated = ["plan", ...planJobs("TIER"), ...planJobs("PLATFORM"), ...planJobs("POST_MERGE"), ...Object.values(retriedBy())].sort();
   assert.deepEqual(needs, gated);
   const step = ciStep(gate, "Require every job this run needs") ?? "";
   assert.match(step, /^          NEEDS: \$\{\{ toJSON\(needs\) \}\}$/m);

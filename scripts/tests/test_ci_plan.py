@@ -33,7 +33,7 @@ def passed(*jobs):
 
 
 def everything_else_skipped(needs):
-    jobs = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE
+    jobs = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE | set(ci_plan.RETRIED_BY.values())
     return {**{job: {'result': 'skipped'} for job in jobs}, **needs}
 
 
@@ -58,6 +58,12 @@ class InventoryTests(unittest.TestCase):
             'mirror': {'audit-fixtures'},
             'full': tier | platform | {'audit-fixtures'},
             'frozen': set(),
+        })
+
+    def test_only_the_macos_jobs_get_a_second_try_at_a_runner(self):
+        self.assertEqual(ci_plan.RETRIED_BY, {
+            'macos-build-checks': 'macos-build-checks-retry',
+            'macos-workspace-tests': 'macos-workspace-tests-retry',
         })
 
 
@@ -197,6 +203,45 @@ class VerdictTests(unittest.TestCase):
     def test_a_frozen_queue_entry_fails(self):
         problems = ci_plan.verdict('frozen', everything_else_skipped(passed()))
         self.assertTrue(any('MERGE_FREEZE' in problem for problem in problems))
+
+    def retried(self, mode, job, first, retry):
+        needs = everything_else_skipped(passed(*ci_plan.EXPECTED[mode]))
+        needs[job] = first
+        needs[ci_plan.RETRIED_BY[job]] = retry
+        return ci_plan.verdict(mode, needs)
+
+    def test_a_job_that_never_got_a_runner_passes_on_its_retry(self):
+        for mode in ('pr', 'queue', 'full'):
+            for job in sorted(ci_plan.RETRIED_BY.keys() & ci_plan.EXPECTED[mode]):
+                # GitHub reports a job it found no runner for as abandoned; one
+                # cancelled before its first step never ran either.
+                for first in ({'result': 'abandoned', 'outputs': {}}, {'result': 'cancelled', 'outputs': {}}):
+                    with self.subTest(mode=mode, job=job, first=first['result']):
+                        self.assertEqual(self.retried(mode, job, first, {'result': 'success'}), [])
+
+    def test_a_retry_never_excuses_a_job_that_ran(self):
+        for job in ci_plan.RETRIED_BY:
+            for first in ({'result': 'cancelled', 'outputs': {'started': 'true'}},
+                          {'result': 'failure', 'outputs': {'started': 'true'}},
+                          {'result': 'failure', 'outputs': {}},
+                          {'result': 'skipped', 'outputs': {}}):
+                with self.subTest(job=job, first=first):
+                    problems = self.retried('queue', job, first, {'result': 'success'})
+                    self.assertIn(f"{job}: {first['result']}", problems)
+
+    def test_a_retry_that_fails_or_finds_no_runner_fails_the_gate(self):
+        for job, retry in ci_plan.RETRIED_BY.items():
+            for result in ('failure', 'abandoned', 'cancelled', 'skipped'):
+                with self.subTest(job=job, retry=result):
+                    problems = self.retried('queue', job, {'result': 'abandoned', 'outputs': {}}, {'result': result})
+                    self.assertIn(f'{job}: abandoned', problems)
+                    if result != 'skipped':
+                        self.assertIn(f'{retry}: {result}', problems)
+
+    def test_a_job_without_a_retry_must_get_a_runner(self):
+        needs = everything_else_skipped(passed(*ci_plan.EXPECTED['queue']))
+        needs['windows-filesystem'] = {'result': 'abandoned', 'outputs': {}}
+        self.assertIn('windows-filesystem: abandoned', ci_plan.verdict('queue', needs))
 
 
 
@@ -693,11 +738,56 @@ class WorkflowAgreementTests(unittest.TestCase):
         self.assertIsNotNone(gate, 'ci.yml has no gate job')
         needs = re.search(r'^    needs: \[([^\]]+)\]$', gate.group(1), re.M).group(1)
         jobs = {job.strip() for job in needs.split(',')}
-        named = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE | {'plan'}
+        named = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE | set(ci_plan.RETRIED_BY.values()) | {'plan'}
         self.assertEqual(jobs, named)
         for job in named:
             self.assertRegex(workflow, rf'(?m)^  {re.escape(job)}:$', f'ci.yml has no {job} job')
 
+
+    def test_each_retry_reruns_its_job_only_when_no_runner_ever_started_it(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+
+        def block(text, job):
+            found = re.search(rf'^  {re.escape(job)}:\n((?:    .*\n|\n)+)', text, re.M)
+            self.assertIsNotNone(found, f'no {job} job')
+            return found.group(1)
+
+        def line(text, key):
+            found = re.search(rf'^    {key}: (.*)$', text, re.M)
+            return found.group(1) if found else None
+
+        def calls(text):
+            return re.findall(r'^    with:\n(?:      .*\n)+', text, re.M)
+
+        for job, retry in ci_plan.RETRIED_BY.items():
+            with self.subTest(job=job):
+                first, second = block(workflow, job), block(workflow, retry)
+                self.assertEqual(line(second, 'needs'), job)
+                self.assertEqual(
+                    line(second, 'if'),
+                    f"${{{{ !cancelled() && (needs.{job}.result == 'abandoned' || "
+                    f"(needs.{job}.result == 'cancelled' && needs.{job}.outputs.started != 'true')) }}}}")
+                uses = line(first, 'uses')
+                if uses:
+                    self.assertEqual(line(second, 'uses'), uses)
+                    self.assertEqual(calls(second), calls(first), 'the retry must run the same suite')
+                    reusable = (ROOT / uses.removeprefix('./')).read_text()
+                    jobs = reusable.split('\njobs:\n', 1)[1]
+                    called = re.match(r'  ([a-z][\w-]*):\n', jobs).group(1)
+                    self.assertIn(
+                        f'    outputs:\n      started:\n        value: ${{{{ jobs.{called}.outputs.started }}}}\n',
+                        reusable, 'the caller must see whether the job started')
+                    steps_of = block(jobs, called)
+                else:
+                    for key in ('runs-on', 'timeout-minutes'):
+                        self.assertEqual(line(second, key), line(first, key))
+                    self.assertEqual(line(first, 'steps'), f'&{job}-steps')
+                    self.assertEqual(line(second, 'steps'), f'*{job}-steps', 'the retry must run the same steps')
+                    steps_of = first
+                self.assertIn('    outputs:\n      started: ${{ steps.started.outputs.started }}\n', steps_of)
+                first_step = re.search(r'^    steps:.*\n(      - (?:.*\n)(?:        .*\n)*)', steps_of, re.M).group(1)
+                self.assertIn('        id: started\n', first_step, 'the started output must be set before anything can fail')
+                self.assertIn('        run: echo "started=true" >> "$GITHUB_OUTPUT"\n', first_step)
 
 
 if __name__ == '__main__':
