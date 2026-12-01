@@ -18,7 +18,9 @@ Modes:
   mirror  a push to main of a commit the merge queue built and passed: only
           the post-merge jobs; the daily run refreshes main's caches
   full    any other run on main: every tier
-  frozen  a merge queue entry while MERGE_FREEZE is set: fails
+  frozen  a merge queue entry queued while MERGE_FREEZE is set: fails.
+          GitHub reads repository variables when a run is queued, so entries
+          already building when it is set can still land
 """
 import argparse
 import http.client
@@ -133,7 +135,7 @@ def switches(mode):
     }
 
 
-def verdict(mode, needs, event='', freeze=False):
+def verdict(mode, needs):
     """The reasons the gate fails; empty when it passes."""
     problems = []
     plan = (needs.get('plan') or {}).get('result')
@@ -143,7 +145,7 @@ def verdict(mode, needs, event='', freeze=False):
     if expected is None:
         problems.append(f'unknown mode {mode!r}')
         expected = frozenset()
-    if mode == 'frozen' or (event == 'merge_group' and freeze):
+    if mode == 'frozen':
         problems.append('MERGE_FREEZE is set, so the merge queue lands nothing until it is cleared')
     for job in sorted(expected - needs.keys()):
         problems.append(f'{job}: not among the gate\'s needs')
@@ -167,13 +169,17 @@ def latest_gate(check_runs):
     return max(gates, key=lambda run: run['id']) if gates else None
 
 
+# Jobs that run only when a queue run builds its own commit. A following
+# member's run skips them, so their success is the evidence mirror mode needs.
+BUILD_EVIDENCE = ('Lint', 'windows-filesystem / Windows filesystem release gate')
+
+
 def built_in_queue(jobs):
-    """Whether a queue run's jobs show it built its own commit and passed: its
-    gate passed and some job besides the plan and the gate ran and passed. A
-    following entry's run has only those two."""
+    """Whether a queue run's jobs show it built its own commit and passed:
+    its gate passed and so did a pull request tier job and a platform tier
+    job, which a following member's run skips."""
     by_name = {job.get('name'): job.get('conclusion') for job in jobs}
-    built = any(conclusion == 'success' for name, conclusion in by_name.items() if name not in ('Plan', GATE))
-    return by_name.get(GATE) == 'success' and built
+    return by_name.get(GATE) == 'success' and all(by_name.get(name) == 'success' for name in BUILD_EVIDENCE)
 
 
 def github(repository, token, base, attempts=6, pause=time.sleep, deadline=None, clock=time.monotonic):
@@ -197,13 +203,19 @@ def github(repository, token, base, attempts=6, pause=time.sleep, deadline=None,
                     text = response.read()
                     return json.loads(text) if text.strip() else {}
             except urllib.error.HTTPError as error:
-                detail = error.read().decode(errors='replace')
+                try:
+                    detail = error.read().decode(errors='replace')
+                except (OSError, http.client.HTTPException):
+                    detail = ''
                 limited = error.code == 429 or (error.code == 403 and (
                     error.headers.get('X-RateLimit-Remaining') == '0' or 'rate limit' in detail.lower()))
                 transient = limited or error.code in TRANSIENT_STATUSES
                 if not transient or attempt == attempts - 1:
                     raise SystemExit(f'{method} {path} failed: {error.code} {detail}')
-                wait = float(error.headers.get('Retry-After') or 0) or 2 ** attempt * 5
+                try:
+                    wait = float(error.headers.get('Retry-After') or 0) or 2 ** attempt * 5
+                except ValueError:
+                    wait = 2 ** attempt * 5
                 failure = f'{error.code}'
             # URLError, socket timeouts, TLS and connection errors are all
             # OSErrors; a cut-off body is an HTTPException, a garbled one a
@@ -243,7 +255,7 @@ query($owner: String!, $name: String!, $number: Int!) {
 '''
 
 
-def graphql(api, repository, query, pause=time.sleep, attempts=5, **variables):
+def graphql(api, repository, query, pause=time.sleep, attempts=5, deadline=None, clock=time.monotonic, **variables):
     """Run a GraphQL query, retrying the errors GitHub reports in a successful
     response for rate limits and server-side timeouts."""
     owner, name = repository.split('/')
@@ -259,13 +271,15 @@ def graphql(api, repository, query, pause=time.sleep, attempts=5, **variables):
         if not transient or attempt == attempts - 1:
             raise SystemExit(f'GraphQL query failed: {errors}')
         wait = 2 ** attempt * 5
+        if deadline is not None and clock() + wait + 30 > deadline:
+            raise SystemExit(f'GraphQL query failed: {errors}, and no time is left to retry')
         print(f'GraphQL query: retrying in {wait}s after {errors}', file=sys.stderr)
         pause(wait)
     raise AssertionError('unreachable')
 
 
-def queue_entries(api, repository, branch):
-    queue = graphql(api, repository, QUEUE_QUERY, branch=branch).get('repository', {}).get('mergeQueue') or {}
+def queue_entries(api, repository, branch, deadline=None):
+    queue = graphql(api, repository, QUEUE_QUERY, deadline=deadline, branch=branch).get('repository', {}).get('mergeQueue') or {}
     return (queue.get('entries') or {}).get('nodes') or []
 
 
@@ -316,7 +330,7 @@ def run_cancel(arguments):
     try:
         cancel_superseded(api, queue_pull_number(os.environ['MERGE_GROUP_HEAD_REF']), os.environ['GITHUB_SHA'],
                           os.environ.get('GITHUB_RUN_ID', '0'))
-    except SystemExit as error:
+    except (SystemExit, ValueError) as error:
         print(f'::warning::Could not cancel the runs of dead merge groups: {error}')
     return 0
 
@@ -330,8 +344,9 @@ def run_plan(arguments):
         repository = os.environ['GITHUB_REPOSITORY']
         # The plan job has five minutes; its lookups get three, so a slow API
         # still leaves time to fall back and write the outputs.
+        deadline = time.monotonic() + PLAN_BUDGET_SECONDS
         api = github(repository, os.environ['GITHUB_TOKEN'], os.environ.get('GITHUB_API_URL', 'https://api.github.com'),
-                     deadline=time.monotonic() + PLAN_BUDGET_SECONDS)
+                     deadline=deadline)
         # A lookup that fails after its retries costs this run its shortcut,
         # never its verdict: the entry builds for itself, the push runs
         # every tier.
@@ -339,7 +354,7 @@ def run_plan(arguments):
             branch = os.environ['MERGE_GROUP_BASE_REF'].removeprefix('refs/heads/')
             try:
                 number = queue_pull_number(os.environ['MERGE_GROUP_HEAD_REF'])
-                queue_top = stack_top(queue_entries(api, repository, branch), number, branch)
+                queue_top = stack_top(queue_entries(api, repository, branch, deadline), number, branch)
             except (SystemExit, ValueError) as error:
                 print(f'::warning::Could not read the merge queue, so this entry builds for itself: {error}')
         if event == 'push':
@@ -360,8 +375,8 @@ def run_plan(arguments):
     return 0
 
 
-def pull_merged(api, repository, number):
-    pull = graphql(api, repository, PULL_QUERY, number=number).get('repository', {}).get('pullRequest') or {}
+def pull_merged(api, repository, number, deadline=None):
+    pull = graphql(api, repository, PULL_QUERY, deadline=deadline, number=number).get('repository', {}).get('pullRequest') or {}
     return bool(pull.get('merged'))
 
 
@@ -418,14 +433,17 @@ def run_follow(arguments, clock=time.monotonic, pause=time.sleep):
     repository = os.environ['GITHUB_REPOSITORY']
     own_sha = os.environ['GITHUB_SHA']
     number = queue_pull_number(os.environ['MERGE_GROUP_HEAD_REF'])
-    api = github(repository, os.environ['GITHUB_TOKEN'], os.environ.get('GITHUB_API_URL', 'https://api.github.com'))
     deadline = clock() + arguments.deadline_minutes * 60
+    # Every call, its retries included, ends by the deadline, so the gate
+    # still reports inside its job's timeout.
+    api = github(repository, os.environ['GITHUB_TOKEN'], os.environ.get('GITHUB_API_URL', 'https://api.github.com'),
+                 deadline=deadline, clock=clock)
     query = urllib.parse.urlencode({'check_name': GATE, 'filter': 'latest', 'per_page': 100})
 
     def where():
-        state, detail = standing(queue_entries(api, repository, arguments.branch), number, own_sha, arguments.branch)
+        state, detail = standing(queue_entries(api, repository, arguments.branch, deadline), number, own_sha, arguments.branch)
         if state == 'gone':
-            if pull_merged(api, repository, number):
+            if pull_merged(api, repository, number, deadline):
                 return 'pass', f'#{number} merged with the build it followed.'
             return 'fail', f'#{number} left the merge queue without merging.'
         return state, detail
@@ -469,11 +487,10 @@ def run_follow(arguments, clock=time.monotonic, pause=time.sleep):
 
 
 def run_verdict(arguments):
-    freeze = bool(os.environ.get('MERGE_FREEZE', '').strip())
-    problems = verdict(arguments.mode, json.loads(os.environ['NEEDS']), os.environ.get('GITHUB_EVENT_NAME', ''), freeze)
+    problems = verdict(arguments.mode, json.loads(os.environ['NEEDS']))
     # A following member's gate waits itself, so the queue is read for the
     # last time right before its verdict is reported. A verdict that already
-    # fails, a freeze included, needs no wait.
+    # fails needs no wait.
     if arguments.mode == 'follow' and not problems and run_follow(arguments) != 0:
         problems.append('the build this stack member follows did not pass while the queue still held it')
     for problem in problems:

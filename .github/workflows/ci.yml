@@ -940,9 +940,6 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           MODE: ${{ needs.plan.outputs.mode }}
-          # Read again here: an entry that planned before the freeze was set
-          # must not land while a release is being promoted.
-          MERGE_FREEZE: ${{ vars.MERGE_FREEZE }}
           GITHUB_TOKEN: ${{ github.token }}
           MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
           BASE_BRANCH: ${{ github.event.merge_group.base_ref }}

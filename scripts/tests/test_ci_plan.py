@@ -198,19 +198,13 @@ class VerdictTests(unittest.TestCase):
         problems = ci_plan.verdict('frozen', everything_else_skipped(passed()))
         self.assertTrue(any('MERGE_FREEZE' in problem for problem in problems))
 
-    def test_a_freeze_set_while_an_entry_builds_fails_it_at_the_gate(self):
-        needs = everything_else_skipped(passed(*ci_plan.EXPECTED['queue']))
-        self.assertTrue(any('MERGE_FREEZE' in p for p in ci_plan.verdict('queue', needs, 'merge_group', freeze=True)))
-        self.assertEqual(ci_plan.verdict('queue', needs, 'merge_group', freeze=False), [])
-        pr = everything_else_skipped(passed(*ci_plan.TIER))
-        self.assertEqual(ci_plan.verdict('pr', pr, 'pull_request', freeze=True), [], 'a freeze holds only the queue')
 
 
 class FollowVerdictTests(unittest.TestCase):
     def verdict(self, follow_status):
         needs = everything_else_skipped(passed())
         arguments = ci_plan.argparse.Namespace(mode='follow', branch='main', deadline_minutes=1, interval=0)
-        env = {'NEEDS': ci_plan.json.dumps(needs), 'GITHUB_EVENT_NAME': 'merge_group', 'MERGE_FREEZE': ''}
+        env = {'NEEDS': ci_plan.json.dumps(needs), 'GITHUB_EVENT_NAME': 'merge_group'}
         with patch.dict(os.environ, env), patch.object(ci_plan, 'run_follow', return_value=follow_status) as follow:
             status = quietly(ci_plan.run_verdict, arguments)
         follow.assert_called_once()
@@ -220,11 +214,13 @@ class FollowVerdictTests(unittest.TestCase):
         self.assertEqual(self.verdict(0), 0)
         self.assertEqual(self.verdict(1), 1)
 
-    def test_a_frozen_follower_fails_without_waiting(self):
+
+    def test_a_follower_whose_verdict_already_fails_does_not_wait(self):
+        needs = everything_else_skipped(passed())
+        needs['plan'] = {'result': 'failure'}
         arguments = ci_plan.argparse.Namespace(mode='follow', branch='main', deadline_minutes=1, interval=0)
-        env = {'NEEDS': ci_plan.json.dumps(everything_else_skipped(passed())), 'GITHUB_EVENT_NAME': 'merge_group',
-               'MERGE_FREEZE': 'promoting 0.90.0'}
-        with patch.dict(os.environ, env), patch.object(ci_plan, 'run_follow', side_effect=AssertionError('no wait')):
+        with patch.dict(os.environ, {'NEEDS': ci_plan.json.dumps(needs)}), \
+                patch.object(ci_plan, 'run_follow', side_effect=AssertionError('no wait')):
             self.assertEqual(quietly(ci_plan.run_verdict, arguments), 1)
 
     def test_other_modes_never_wait(self):
@@ -246,15 +242,16 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(ci_plan.latest_gate([{'id': 1, 'name': 'Lint', 'app': {'slug': 'github-actions'}}]))
 
     def test_a_queue_run_that_only_followed_is_no_evidence_for_its_commit(self):
-        built = [{'name': 'Plan', 'conclusion': 'success'}, {'name': 'Lint', 'conclusion': 'success'},
-                 {'name': 'CI gate', 'conclusion': 'success'}]
-        followed = [{'name': 'Plan', 'conclusion': 'success'}, {'name': 'Lint', 'conclusion': 'skipped'},
-                    {'name': 'CI gate', 'conclusion': 'success'}]
-        failed = [{'name': 'Plan', 'conclusion': 'success'}, {'name': 'Lint', 'conclusion': 'success'},
-                  {'name': 'CI gate', 'conclusion': 'failure'}]
-        self.assertTrue(ci_plan.built_in_queue(built))
-        self.assertFalse(ci_plan.built_in_queue(followed))
-        self.assertFalse(ci_plan.built_in_queue(failed))
+        def jobs(**conclusions):
+            names = {'Plan': 'success', "Cancel this entry's dead merge groups": 'success', 'Lint': 'skipped',
+                     'windows-filesystem / Windows filesystem release gate': 'skipped', 'CI gate': 'success'}
+            names.update(conclusions)
+            return [{'name': name, 'conclusion': conclusion} for name, conclusion in names.items()]
+        built = {'Lint': 'success', 'windows-filesystem / Windows filesystem release gate': 'success'}
+        self.assertTrue(ci_plan.built_in_queue(jobs(**built)))
+        self.assertFalse(ci_plan.built_in_queue(jobs()), 'a follower: only Plan, the cancel job and the gate ran')
+        self.assertFalse(ci_plan.built_in_queue(jobs(Lint='success')), 'the platform tier must have run too')
+        self.assertFalse(ci_plan.built_in_queue(jobs(**{**built, 'CI gate': 'failure'})))
         self.assertFalse(ci_plan.built_in_queue([]))
 
 
@@ -331,6 +328,28 @@ class RetryTests(unittest.TestCase):
             quietly(api, 'GET', 'repos/{repo}/x')
         self.assertLess(len(pauses), 5, 'a retry that would end past the deadline must not start')
 
+    def test_a_cut_off_error_body_or_odd_retry_after_is_still_retried(self):
+        import http.client
+        class Broken(io.BytesIO):
+            def read(self, *a):
+                raise http.client.IncompleteRead(b'')
+        broken = urllib.error.HTTPError('https://api.github.com/x', 502, 'error', email.message.Message(), Broken())
+        odd = http_error(503, headers={'Retry-After': 'Wed, 21 Oct 2026 07:28:00 GMT'})
+        result, pauses = self.call([broken, odd, '{"ok": true}'])
+        self.assertEqual((result, len(pauses)), ({'ok': True}, 2))
+
+    def test_a_retry_after_longer_than_the_deadline_allows_is_not_slept(self):
+        outcomes = iter([http_error(429, headers={'Retry-After': '3600'})])
+        pauses = []
+
+        def urlopen(request, timeout):
+            raise next(outcomes)
+
+        api = ci_plan.github('o/r', 't', 'https://api.github.com', pause=pauses.append, deadline=100, clock=lambda: 0)
+        with patch.object(ci_plan.urllib.request, 'urlopen', urlopen), self.assertRaises(SystemExit):
+            quietly(api, 'GET', 'repos/{repo}/x')
+        self.assertEqual(pauses, [])
+
     def test_a_permission_error_fails_at_once(self):
         with self.assertRaises(SystemExit):
             self.call([http_error(403, 'Resource not accessible by integration')])
@@ -352,6 +371,14 @@ class GraphqlTests(unittest.TestCase):
         data = quietly(ci_plan.graphql, api, 'o/r', ci_plan.PULL_QUERY, pause=pauses.append, number=1)
         self.assertEqual(data, {'repository': {'pullRequest': {'merged': True}}})
         self.assertEqual(len(pauses), 2)
+
+    def test_graphql_retries_stop_at_the_deadline(self):
+        api = lambda method, path, body=None: {'errors': [{'type': 'RATE_LIMITED', 'message': 'slow down'}]}  # noqa: E731
+        pauses = []
+        with self.assertRaises(SystemExit):
+            quietly(ci_plan.graphql, api, 'o/r', ci_plan.PULL_QUERY, pause=pauses.append, deadline=39,
+                    clock=lambda: 0, number=1)
+        self.assertEqual(pauses, [5], 'with 30 seconds kept for the call, the 10-second retry would end past the deadline')
 
     def test_a_query_error_fails_at_once(self):
         api = lambda method, path, body=None: {'errors': [{'type': 'NOT_FOUND', 'message': 'Could not resolve'}]}  # noqa: E731
@@ -553,6 +580,12 @@ class PlanTests(unittest.TestCase):
                             MERGE_GROUP_BASE_REF='refs/heads/main', MERGE_FREEZE='')
         self.assertEqual(outputs['mode'], 'queue')
 
+    def test_cancelling_with_an_unexpected_queue_ref_only_warns(self):
+        env = {'GITHUB_REPOSITORY': 'o/r', 'GITHUB_TOKEN': 't', 'GITHUB_SHA': SHA, 'GITHUB_RUN_ID': '9',
+               'MERGE_GROUP_HEAD_REF': 'refs/heads/gh-readonly-queue/main/something-new'}
+        with patch.dict(os.environ, env), patch.object(ci_plan, 'github', return_value=lambda *a, **k: {'workflow_runs': []}):
+            self.assertEqual(quietly(ci_plan.run_cancel, ci_plan.argparse.Namespace()), 0)
+
     def test_a_failed_cancellation_only_warns(self):
         def api(method, path, body=None):
             raise SystemExit('GET runs failed: 503')
@@ -608,6 +641,7 @@ class PlanTests(unittest.TestCase):
         return api
 
     BUILT = [{'name': 'Plan', 'conclusion': 'success'}, {'name': 'Lint', 'conclusion': 'success'},
+             {'name': 'windows-filesystem / Windows filesystem release gate', 'conclusion': 'success'},
              {'name': 'CI gate', 'conclusion': 'success'}]
 
     def test_a_push_the_queue_built_and_passed_only_mirrors_it(self):
@@ -616,6 +650,7 @@ class PlanTests(unittest.TestCase):
 
     def test_a_push_whose_queue_run_only_followed_runs_everything(self):
         followed = [{'name': 'Plan', 'conclusion': 'success'}, {'name': 'Lint', 'conclusion': 'skipped'},
+                    {'name': "Cancel this entry's dead merge groups", 'conclusion': 'success'},
                     {'name': 'CI gate', 'conclusion': 'success'}]
         self.assertEqual(self.plan('push', self.push_api(followed))['mode'], 'full')
 
@@ -638,12 +673,19 @@ class PlanTests(unittest.TestCase):
 
 
 class WorkflowAgreementTests(unittest.TestCase):
-    def test_the_job_names_mirror_evidence_reads_match_the_workflow(self):
+    def test_the_jobs_mirror_evidence_reads_exist_in_the_workflow(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         plan = re.search(r'^  plan:\n((?:    .*\n|\n)+)', workflow, re.M).group(1)
         gate = re.search(r'^  gate:\n((?:    .*\n|\n)+)', workflow, re.M).group(1)
-        self.assertIn('    name: Plan\n', plan, 'built_in_queue tells a building run from a following one by this name')
         self.assertIn(f'    name: {ci_plan.GATE}\n', gate)
+        lint = re.search(r'^  lint:\n((?:    .*\n|\n)+)', workflow, re.M).group(1)
+        self.assertIn('    name: Lint\n', lint)
+        windows = re.search(r'^  windows-filesystem:\n((?:    .*\n|\n)+)', workflow, re.M).group(1)
+        self.assertIn('    uses: ./.github/workflows/windows-filesystem-gate.yml\n', windows)
+        gate_workflow = (ROOT / '.github/workflows/windows-filesystem-gate.yml').read_text()
+        self.assertIn('    name: Windows filesystem release gate\n', gate_workflow)
+        self.assertEqual(set(ci_plan.BUILD_EVIDENCE),
+                         {'Lint', 'windows-filesystem / Windows filesystem release gate'})
 
     def test_the_gate_waits_for_every_job_the_modes_name(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()

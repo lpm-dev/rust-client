@@ -392,7 +392,6 @@ test("the CI gate gives the verdict after every gated job, whatever their result
   const step = ciStep(gate, "Require every job this run needs") ?? "";
   assert.match(step, /^          NEEDS: \$\{\{ toJSON\(needs\) \}\}$/m);
   assert.match(step, /^          MODE: \$\{\{ needs\.plan\.outputs\.mode \}\}$/m);
-  assert.match(step, /^          MERGE_FREEZE: \$\{\{ vars\.MERGE_FREEZE \}\}$/m, "an entry already building must not land after a freeze");
   assert.match(step, /^          MERGE_GROUP_HEAD_REF: \$\{\{ github\.event\.merge_group\.head_ref \}\}$/m);
   assert.match(step, /^          BASE_BRANCH: \$\{\{ github\.event\.merge_group\.base_ref \}\}$/m);
   const deadline = Number(step.match(/--deadline-minutes (\d+)$/m)?.[1]);
