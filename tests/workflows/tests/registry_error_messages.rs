@@ -127,6 +127,27 @@ async fn a_registrys_message_cannot_drive_the_terminal() {
 }
 
 #[tokio::test]
+async fn install_reports_a_rate_limit_that_named_no_wait_without_inventing_one() {
+    let registry = MockRegistry::start().await;
+    refuse_metadata(&registry, "busy-widget", ResponseTemplate::new(429)).await;
+    let project = project_with("busy-widget");
+
+    let output = install(&project, &registry, true);
+
+    assert!(!output.status.success());
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "rate_limited", "{json}");
+    assert_eq!(json["http_status"], 429, "{json}");
+    assert_eq!(json["registry_message"], false, "{json}");
+    assert!(json.get("retry_after_secs").is_none(), "{json}");
+    let message = json["error"].as_str().unwrap();
+    assert!(message.contains("busy-widget"), "{message}");
+    assert!(message.contains("without saying why"), "{message}");
+    let advice = json["next_steps"][0]["description"].as_str().unwrap();
+    assert!(advice.contains("Wait a minute"), "{advice}");
+}
+
+#[tokio::test]
 async fn install_keeps_a_rate_limits_explanation_and_its_wait() {
     let registry = MockRegistry::start().await;
     refuse_metadata(
