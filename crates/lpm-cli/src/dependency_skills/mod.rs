@@ -39,7 +39,6 @@ pub(crate) use plan::{HoldReason, Naming};
 pub(crate) use plan::{InstanceRuling, SkillDetails, may_match_any};
 pub(crate) use policy::validate_selector;
 pub(crate) use scope::Scope;
-pub(crate) use socket::login_organization as socket_organization;
 pub(crate) use state::{LinkKind, LinkedSkillRecord, Site};
 
 use crate::lpm_skills_config::LpmSkillsPreference;
@@ -880,20 +879,20 @@ fn reconcile_with_checks(
         let mut report = apply::apply(site, &plan, stored, inputs, &lock)?;
         if stale > 0 {
             report.warnings.push(format!(
-                "Socket's verdicts for {stale} {} are more than a day old and LPM couldn't ask again ({}); their skills stay as they were and no new one links until Socket answers",
+                "Socket.dev's verdicts for {stale} {} are more than a day old and LPM couldn't ask again ({}); their skills stay as they were and no new one links until Socket answers",
                 if stale == 1 { "package" } else { "packages" },
                 if settings.offline {
                     "the install runs offline"
                 } else {
                     failure
                         .as_deref()
-                        .unwrap_or("they came up after this run asked Socket; the next run asks")
+                        .unwrap_or("they came up after this run asked Socket.dev; the next run asks")
                 }
             ));
         }
         if let Some(error) = unsaved {
             report.warnings.push(format!(
-                "Socket's answers couldn't be saved, so other projects ask again: {error}"
+                "Socket.dev's answers couldn't be saved, so other projects ask again: {error}"
             ));
         }
         return Ok(report);

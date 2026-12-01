@@ -116,6 +116,18 @@ expression: envelope
           "rpc_failed": false,
           "offline_skipped": false
         },
+        "socket_firewall": {
+          "enabled": false,
+          "token_set": false,
+          "checked_count": 0,
+          "cache_hit_count": 0,
+          "request_count": 0,
+          "warn_count": 0,
+          "block_count": 0,
+          "unchecked_count": 0,
+          "unchecked_reason": null,
+          "warned": []
+        },
         "policy_extensions": {
           "enabled": false,
           "configured_count": 0,

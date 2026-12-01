@@ -3448,6 +3448,7 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::OtpInvalid { .. }
         | LpmError::ConfirmationRequired { .. }
         | LpmError::NpmFirewallBlocked(_)
+        | LpmError::SocketFirewallBlocked(_)
         | LpmError::NpmFirewallEntitlementRequired { .. }
         | LpmError::UpstreamProxyEntitlementRequired { .. }
         | LpmError::ArtifactUnavailable(_)

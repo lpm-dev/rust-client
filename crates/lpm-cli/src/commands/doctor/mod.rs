@@ -1254,10 +1254,18 @@ fn render_autofix_failed(action: &str, error: &LpmError) {
     // A quiet install showed nothing of a firewall block, and doctor keeps
     // going, so the block's versions and the command that allows them are
     // shown with the failure.
-    if let LpmError::NpmFirewallBlocked(blocked) = error {
-        for line in crate::cli::npm_firewall_block_failure_lines(blocked) {
-            install_ui::detail_line(line);
+    match error {
+        LpmError::NpmFirewallBlocked(blocked) => {
+            for line in crate::cli::npm_firewall_block_failure_lines(blocked) {
+                install_ui::detail_line(line);
+            }
         }
+        LpmError::SocketFirewallBlocked(blocked) => {
+            for line in crate::cli::socket_firewall_block_lines(blocked) {
+                install_ui::detail_line(line);
+            }
+        }
+        _ => {}
     }
 }
 

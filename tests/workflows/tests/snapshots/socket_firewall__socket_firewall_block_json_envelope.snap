@@ -1,0 +1,24 @@
+---
+source: tests/workflows/tests/socket_firewall.rs
+expression: envelope
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "error_code": "socket_firewall_blocked",
+  "error": {
+    "code": "SOCKET_FIREWALL_BLOCKED",
+    "message": "1 package blocked by Socket.dev Firewall",
+    "blocked_count": 1,
+    "packages": [
+      {
+        "name": "evil",
+        "version": "1.0.0",
+        "alerts": [
+          "malware"
+        ],
+        "report_url": "https://socket.dev/npm/package/evil/overview/1.0.0"
+      }
+    ]
+  }
+}

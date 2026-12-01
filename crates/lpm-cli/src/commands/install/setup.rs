@@ -34,6 +34,7 @@ pub(super) struct InstallSetupContext {
     pub(super) frozen_lockfile_active: bool,
     pub(super) pkg: lpm_workspace::PackageJson,
     pub(super) npm_firewall_mode: crate::npm_firewall_config::NpmFirewallMode,
+    pub(super) socket_firewall: super::socket_firewall::SocketFirewall,
     pub(super) effective_min_age_secs: u64,
     pub(super) resolver_min_age_secs: u64,
     pub(super) release_age_policy: crate::release_age_config::ReleaseAgePolicy,
@@ -147,6 +148,11 @@ pub(super) fn prepare_install_setup_context(
         &pkg,
         input.json_output,
     )?;
+    let socket_firewall = super::socket_firewall::SocketFirewall::resolve(
+        &global_config,
+        input.policy_project_dir,
+        input.json_output,
+    )?;
 
     let release_age_config =
         crate::release_age_config::ReleaseAgeResolver::resolve_config_with_context(
@@ -256,6 +262,7 @@ pub(super) fn prepare_install_setup_context(
         frozen_lockfile_active,
         pkg,
         npm_firewall_mode,
+        socket_firewall,
         effective_min_age_secs,
         resolver_min_age_secs,
         release_age_policy,

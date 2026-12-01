@@ -192,8 +192,11 @@ pub(super) async fn apply(
                     action: label,
                     error: error.to_string(),
                     error_code: error.error_code(),
-                    block: matches!(error, LpmError::NpmFirewallBlocked(_))
-                        .then(|| crate::cli::json_error_value(&error)["error"].take()),
+                    block: matches!(
+                        error,
+                        LpmError::NpmFirewallBlocked(_) | LpmError::SocketFirewallBlocked(_)
+                    )
+                    .then(|| crate::cli::json_error_value(&error)["error"].take()),
                 });
             }
         }

@@ -43,6 +43,11 @@ impl NpmFirewallMaterializationPackage {
         }
     }
 
+    /// The npm name and version.
+    pub(super) fn release(&self) -> (String, String) {
+        (self.name.clone(), self.version.clone())
+    }
+
     fn to_batch_package(&self, lookup_mode: NpmFirewallLookupMode) -> NpmFirewallBatchPackage {
         NpmFirewallBatchPackage {
             name: self.name.clone(),
@@ -1775,209 +1780,11 @@ fn is_valid_monitor_verdict_expiry(expires_at: u64, now_secs: u64) -> bool {
     expires_at > now_secs && expires_at <= max_expiry
 }
 
-struct OpenedMonitorVerdictDir {
-    dir: cap_std::fs::Dir,
-    was_previously_untrusted: bool,
-}
-
-#[cfg(unix)]
-fn is_trusted_verdict_file_unix(file_uid: u32, euid: u32, mode: u32) -> bool {
-    file_uid == euid && (mode & 0o077) == 0
-}
-
 fn open_monitor_verdict_cache_dir_nofollow(
     cache_root: &Path,
     create: bool,
-) -> Option<OpenedMonitorVerdictDir> {
-    // Reject a symlinked or non-directory cache root before mutating permissions
-    // so pathname-based `chmod` can never follow a link to an unrelated target.
-    match std::fs::symlink_metadata(cache_root) {
-        Ok(root_meta) => {
-            if !root_meta.is_dir() || lpm_common::is_symlink_or_junction(&root_meta) {
-                return None;
-            }
-        }
-        Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                let mut builder = std::fs::DirBuilder::new();
-                builder.recursive(true).mode(0o700);
-                builder.create(cache_root).ok()?;
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::create_dir_all(cache_root).ok()?;
-            }
-        }
-        Err(_) => return None,
-    }
-
-    #[cfg(unix)]
-    let (root_dir, root_was_writable) = {
-        use std::os::fd::AsRawFd as _;
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-
-        let euid = unsafe { libc::geteuid() };
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(cache_root)
-            .ok()?;
-        let opened_meta = file.metadata().ok()?;
-        if !opened_meta.is_dir() || opened_meta.uid() != euid {
-            return None;
-        }
-        let mode = opened_meta.permissions().mode() & 0o777;
-        let was_writable = (mode & 0o022) != 0;
-        if create {
-            if mode != 0o700 {
-                // SAFETY: `file` is a valid open directory descriptor pinned without following symlinks.
-                if unsafe { libc::fchmod(file.as_raw_fd(), 0o700) } != 0 {
-                    return None;
-                }
-            }
-        } else if was_writable {
-            return None;
-        }
-        (cap_std::fs::Dir::from_std_file(file), was_writable)
-    };
-    #[cfg(not(unix))]
-    let (root_dir, root_was_writable) = {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-                FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-                FILE_TRAVERSE,
-            };
-
-            let file = std::fs::OpenOptions::new()
-                .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(cache_root)
-                .ok()?;
-            let opened_meta = file.metadata().ok()?;
-            if !opened_meta.is_dir() || lpm_common::is_symlink_or_junction(&opened_meta) {
-                return None;
-            }
-            (cap_std::fs::Dir::from_std_file(file), false)
-        }
-        #[cfg(not(windows))]
-        {
-            let root_meta = std::fs::symlink_metadata(cache_root).ok()?;
-            if !root_meta.is_dir() || lpm_common::is_symlink_or_junction(&root_meta) {
-                return None;
-            }
-            (
-                cap_std::fs::Dir::open_ambient_dir(cache_root, cap_std::ambient_authority())
-                    .ok()?,
-                false,
-            )
-        }
-    };
-
-    #[cfg(unix)]
-    let (sub_dir, sub_was_writable) = {
-        use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _};
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-        let euid = unsafe { libc::geteuid() };
-        let root_fd = root_dir.as_fd().as_raw_fd();
-        let subdir_cstr = std::ffi::CString::new(MONITOR_VERDICT_SUBDIR).ok()?;
-        if create {
-            // SAFETY: `root_fd` is a valid open directory descriptor and `subdir_cstr` is NUL-terminated.
-            let rc = unsafe { libc::mkdirat(root_fd, subdir_cstr.as_ptr(), 0o700) };
-            if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
-                return None;
-            }
-        }
-        // Open with `O_RDONLY` rather than `cap_std`'s Linux `O_PATH` so `fchmod`
-        // succeeds on the pinned descriptor even when the process umask widens mode bits.
-        // SAFETY: `root_fd` is a valid open directory descriptor and `subdir_cstr` is NUL-terminated.
-        let sub_fd = unsafe {
-            libc::openat(
-                root_fd,
-                subdir_cstr.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if sub_fd < 0 {
-            return None;
-        }
-        // SAFETY: `sub_fd` was just returned by `openat` and is exclusively owned here.
-        let sub_file = unsafe { std::fs::File::from_raw_fd(sub_fd) };
-        let sub_meta = sub_file.metadata().ok()?;
-        if !sub_meta.is_dir() || sub_meta.uid() != euid {
-            return None;
-        }
-        let sub_mode = sub_meta.permissions().mode() & 0o777;
-        let was_writable = (sub_mode & 0o022) != 0;
-        let sub_dir = cap_std::fs::Dir::from_std_file(sub_file);
-        if create {
-            if root_was_writable || was_writable {
-                // Purge pre-existing files while the untrusted mode still causes
-                // concurrent readers to reject the directory, then seal to 0700
-                // and sweep once more to clear any entry planted before fchmod.
-                purge_monitor_verdict_dir_entries(&sub_dir);
-            }
-            if sub_mode != 0o700 {
-                // SAFETY: `sub_dir` wraps a real `O_RDONLY` directory descriptor opened with `O_NOFOLLOW`.
-                if unsafe { libc::fchmod(sub_dir.as_fd().as_raw_fd(), 0o700) } != 0 {
-                    return None;
-                }
-            }
-            if root_was_writable || was_writable {
-                purge_monitor_verdict_dir_entries(&sub_dir);
-            }
-        } else if was_writable {
-            return None;
-        }
-        (sub_dir, was_writable)
-    };
-    #[cfg(not(unix))]
-    let (sub_dir, sub_was_writable) = {
-        use cap_fs_ext::DirExt as _;
-
-        if create {
-            match root_dir.create_dir(MONITOR_VERDICT_SUBDIR) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => return None,
-            }
-        }
-        let sub_dir = root_dir.open_dir_nofollow(MONITOR_VERDICT_SUBDIR).ok()?;
-        let sub_meta = sub_dir.dir_metadata().ok()?;
-        if !sub_meta.is_dir() {
-            return None;
-        }
-        (sub_dir, false)
-    };
-    Some(OpenedMonitorVerdictDir {
-        dir: sub_dir,
-        was_previously_untrusted: root_was_writable || sub_was_writable,
-    })
-}
-
-#[cfg(unix)]
-fn purge_monitor_verdict_dir_entries(dir: &cap_std::fs::Dir) {
-    let Ok(entries) = dir.entries() else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let is_dir = entry
-            .metadata()
-            .ok()
-            .is_some_and(|meta| meta.file_type().is_dir());
-        if is_dir {
-            let _ = dir.remove_dir_all(&name);
-        } else {
-            let _ = dir.remove_file(&name);
-        }
-    }
+) -> Option<crate::private_cache_dir::OpenedPrivateCacheDir> {
+    crate::private_cache_dir::open_nofollow(cache_root, MONITOR_VERDICT_SUBDIR, create)
 }
 
 fn read_monitor_verdict_cache_from_dir(
@@ -1985,37 +1792,13 @@ fn read_monitor_verdict_cache_from_dir(
     filename: &str,
     now_secs: u64,
 ) -> HashMap<String, MonitorVerdictCacheEntry> {
-    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
-    use std::io::Read as _;
-
-    let mut options = cap_std::fs::OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No).nonblock(true);
-    let Ok(file) = dir.open_with(filename, &options) else {
+    let Some(bytes) = crate::private_cache_dir::read_trusted_file(
+        dir,
+        filename,
+        MAX_MONITOR_VERDICT_CACHE_FILE_BYTES,
+    ) else {
         return HashMap::new();
     };
-    let Ok(metadata) = file.metadata() else {
-        return HashMap::new();
-    };
-    if !metadata.is_file() || metadata.len() > MAX_MONITOR_VERDICT_CACHE_FILE_BYTES {
-        return HashMap::new();
-    }
-    #[cfg(unix)]
-    {
-        use cap_std::fs::{MetadataExt as _, PermissionsExt as _};
-        let euid = unsafe { libc::geteuid() };
-        if !is_trusted_verdict_file_unix(metadata.uid(), euid, metadata.permissions().mode()) {
-            return HashMap::new();
-        }
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    let mut limited = file
-        .into_std()
-        .take(MAX_MONITOR_VERDICT_CACHE_FILE_BYTES.saturating_add(1));
-    if limited.read_to_end(&mut bytes).is_err()
-        || bytes.len() as u64 > MAX_MONITOR_VERDICT_CACHE_FILE_BYTES
-    {
-        return HashMap::new();
-    }
     let Ok(mut parsed) = serde_json::from_slice::<MonitorVerdictCacheFile>(&bytes) else {
         return HashMap::new();
     };
@@ -2113,8 +1896,6 @@ fn update_monitor_verdict_cache(
     removals: Vec<String>,
     now_secs: u64,
 ) {
-    use std::io::Write as _;
-
     if additions.is_empty() && removals.is_empty() {
         return;
     }
@@ -2152,13 +1933,7 @@ fn update_monitor_verdict_cache(
     let Some(bytes) = serialize_bounded_monitor_verdict_cache(entries, now_secs) else {
         return;
     };
-    let options = lpm_common::atomic_write::AtomicWriteOptions::new().owner_only();
-    if let Err(error) = lpm_common::atomic_write::write_file_atomic_in_dir_with_options(
-        &dir,
-        std::ffi::OsStr::new(&target.filename),
-        options,
-        |file| file.write_all(&bytes),
-    ) {
+    if let Err(error) = crate::private_cache_dir::write_owner_only(&dir, &target.filename, &bytes) {
         tracing::debug!(%error, "failed to persist firewall monitor verdict cache");
         return;
     }
@@ -4313,9 +4088,6 @@ mod tests {
             after.contains_key("fresh-pkg@1.0.0"),
             "fresh addition written during heal must be persisted"
         );
-        assert!(!is_trusted_verdict_file_unix(1001, 1000, 0o600));
-        assert!(!is_trusted_verdict_file_unix(1000, 1000, 0o640));
-        assert!(is_trusted_verdict_file_unix(1000, 1000, 0o600));
     }
 
     #[cfg(unix)]

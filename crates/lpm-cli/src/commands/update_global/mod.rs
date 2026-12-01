@@ -740,6 +740,7 @@ struct UpdateFailure {
     /// The JSON `error_code` of the error behind the failure.
     error_code: &'static str,
     firewall_block: Option<Box<lpm_common::NpmFirewallBlockedErrorContext>>,
+    socket_block: Option<Box<lpm_common::SocketFirewallBlockedErrorContext>>,
     /// The nested install already listed the blocked versions.
     details_shown: bool,
     /// What bypass rules let through before the update failed.
@@ -782,7 +783,7 @@ impl UpdateFailure {
     /// Whether planning announces this failure as it happens. A firewall
     /// block waits for the results, which print it once with its details.
     fn prints_while_planning(&self) -> bool {
-        self.firewall_block.is_none()
+        self.firewall_block.is_none() && self.socket_block.is_none()
     }
 
     /// The reason as printed above [`Self::detail_lines`]: a lone registry
@@ -807,6 +808,9 @@ impl UpdateFailure {
     /// The lines printed under this failure: the blocked versions unless the
     /// install listed them, and the block's notes.
     fn detail_lines(&self) -> Vec<install_ui::TerminalLine> {
+        if let Some(blocked) = self.socket_block.as_deref() {
+            return crate::cli::socket_firewall_block_lines(blocked);
+        }
         self.firewall_block
             .as_deref()
             .map(|blocked| {
@@ -820,10 +824,15 @@ impl UpdateFailure {
             LpmError::NpmFirewallBlocked(blocked) => Some(blocked.clone()),
             _ => None,
         };
+        let socket_block = match error {
+            LpmError::SocketFirewallBlocked(blocked) => Some(blocked.clone()),
+            _ => None,
+        };
         Self {
             reason,
             error_code: error.error_code(),
             firewall_block,
+            socket_block,
             details_shown: false,
             firewall_bypassed: crate::commands::install::FirewallBypassRecord::default(),
             firewall_bypassed_shown: false,
@@ -837,9 +846,13 @@ impl UpdateFailure {
             "reason": self.reason,
             "error_code": self.error_code,
         });
-        if let Some(blocked) = &self.firewall_block {
-            let envelope =
-                crate::cli::json_error_value(&LpmError::NpmFirewallBlocked(blocked.clone()));
+        let block = match (&self.firewall_block, &self.socket_block) {
+            (Some(blocked), _) => Some(LpmError::NpmFirewallBlocked(blocked.clone())),
+            (None, Some(blocked)) => Some(LpmError::SocketFirewallBlocked(blocked.clone())),
+            (None, None) => None,
+        };
+        if let Some(block) = block {
+            let envelope = crate::cli::json_error_value(&block);
             json["error_code"] = envelope["error_code"].clone();
             json["error"] = envelope["error"].clone();
         }

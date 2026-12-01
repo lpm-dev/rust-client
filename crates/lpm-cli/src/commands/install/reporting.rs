@@ -37,6 +37,7 @@ pub(super) struct OnlineInstallReportInput<'a> {
     pub(super) fetch_ms: u128,
     pub(super) link_ms: u128,
     pub(super) npm_firewall_stats: &'a NpmFirewallPreflightStats,
+    pub(super) socket_verdicts: &'a super::socket_firewall::SocketVerdicts,
     pub(super) policy_extension_stats: &'a PolicyExtensionStats,
     pub(super) gate_stats: &'a GateStats,
     pub(super) wf_setup_ms: u128,
@@ -110,6 +111,7 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         fetch_ms,
         link_ms,
         npm_firewall_stats,
+        socket_verdicts,
         policy_extension_stats,
         gate_stats,
         wf_setup_ms,
@@ -440,10 +442,12 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
                    "peer_issues": peer_issues_json_value(&[], &[]),
                });
         json["counts"] = counts;
+        json["timing"]["socket_firewall_ms"] = serde_json::json!(socket_verdicts.elapsed_ms());
         json["timing"]["resolve"]["dispatcher"] = metadata_dispatcher.clone();
         json["timing"]["resolve"]["metadata_dispatcher"] = metadata_dispatcher;
         json["security"] = serde_json::json!({
             "firewall": npm_firewall_stats.to_security_json(),
+            "socket_firewall": socket_verdicts.to_json(),
             "policy_extensions": policy_extension_stats.to_json(),
         });
         json["timing"]["policy_extensions"] = policy_extension_stats.to_json();

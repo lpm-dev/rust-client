@@ -31,6 +31,9 @@ pub(super) struct PackagePreview {
     /// reports it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub firewall: Option<serde_json::Value>,
+    /// The added package's own Socket.dev firewall check, when it is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socket_firewall: Option<serde_json::Value>,
     /// What LPM Firewall bypass rules let through while previewing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<serde_json::Value>,
@@ -453,6 +456,7 @@ pub(super) fn plan_package(
         stale_files,
         dependencies_removed: removed,
         firewall: None,
+        socket_firewall: None,
         security: None,
         source_dependencies: Vec::new(),
     });

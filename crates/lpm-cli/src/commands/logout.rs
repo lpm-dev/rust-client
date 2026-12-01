@@ -206,6 +206,7 @@ pub async fn run(
             &mut errors,
         );
         crate::dependency_skills::socket_credentials_changed();
+        crate::socket_dev::credentials_changed();
         if credential_cleared && !json_output {
             output::success("Logged out from Socket.dev");
         }

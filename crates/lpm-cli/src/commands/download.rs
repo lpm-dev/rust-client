@@ -1,7 +1,8 @@
 mod publication;
 
 use crate::commands::install::{
-    NpmFirewallMaterializationPackage, begin_prepared_npm_firewall_materialization_preflight,
+    NpmFirewallMaterializationPackage, SocketMaterialization,
+    begin_prepared_npm_firewall_materialization_preflight,
     prepare_npm_firewall_materialization_preflight, registry_materialization_route_is_public_npm,
 };
 use crate::commands::registry_reads::{
@@ -85,6 +86,8 @@ pub async fn run(
         &firewall_packages,
         json_output,
     )?;
+    let socket_firewall =
+        SocketMaterialization::prepare(project_dir, &firewall_packages, json_output)?;
 
     if !json_output {
         let download_message = install_ui::TerminalLine::new("Downloading ")
@@ -93,16 +96,21 @@ pub async fn run(
             .field(&version_key);
         install_ui::phase_line(install_ui::with_firewall_badge(
             download_message,
-            firewall_preflight.is_active(),
+            install_ui::ActiveFirewalls {
+                lpm: firewall_preflight.is_active(),
+                socket: socket_firewall.is_active(),
+            },
         ));
     }
 
-    let firewall_verdict = begin_prepared_npm_firewall_materialization_preflight(
-        &context.client,
-        firewall_preflight,
-        json_output,
-    )
-    .await?;
+    let (firewall_verdict, socket_firewall_json) = tokio::try_join!(
+        begin_prepared_npm_firewall_materialization_preflight(
+            &context.client,
+            firewall_preflight,
+            json_output,
+        ),
+        socket_firewall.check(json_output),
+    )?;
 
     let downloaded = match integrity_str.as_ref() {
         Some(sri) => {
@@ -178,6 +186,9 @@ pub async fn run(
         });
         if let Some(firewall_json) = firewall_json {
             json["firewall"] = firewall_json;
+        }
+        if let Some(socket_firewall_json) = socket_firewall_json {
+            json["socket_firewall"] = socket_firewall_json;
         }
         println!("{}", serde_json::to_string_pretty(&json).unwrap());
     } else {

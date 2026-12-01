@@ -1160,6 +1160,54 @@ pub fn authorize_persistent_socket_firewall(
     persist_authorized_posture(&posture)
 }
 
+/// Checks that a command may run with the Socket.dev firewall `request`
+/// asks for: off where the approved posture keeps it on needs a project
+/// unlock, and a managed policy holding it on can't be unlocked here.
+pub fn ensure_runtime_socket_firewall_authorized(
+    project_dir: &Path,
+    json_output: bool,
+    request: crate::socket_config::FirewallRequest,
+) -> Result<(), LpmError> {
+    let effective = load_effective_authorized_posture()?;
+    if request.enabled || !effective.posture.socket_firewall() {
+        return Ok(());
+    }
+    let (source, message) = match request.source {
+        crate::socket_config::FirewallRequestSource::Env => (
+            ApprovalSource::EnvVar,
+            "LPM_SOCKET_FIREWALL turns the Socket.dev firewall off for this project.",
+        ),
+        crate::socket_config::FirewallRequestSource::Config
+        | crate::socket_config::FirewallRequestSource::Default => (
+            ApprovalSource::GlobalConfig,
+            "The persisted global setting turns the Socket.dev firewall off for this project.",
+        ),
+    };
+    if let Some(err) = managed_policy_blocks_scope(&effective, ApprovalScope::SocketFirewallDisable)
+    {
+        record_audit_event(
+            AuditRecord::new(
+                "guarded-attempt",
+                false,
+                vec![ApprovalScope::SocketFirewallDisable.as_str().to_string()],
+            )
+            .project_root(canonical_project_root(project_dir))
+            .source(source)
+            .detail("runtime Socket.dev firewall is weaker than managed policy".to_string()),
+        );
+        return Err(err);
+    }
+    ensure_project_unlock(
+        ApprovalScope::SocketFirewallDisable,
+        project_dir,
+        json_output,
+        source,
+        message,
+        None,
+        &[],
+    )
+}
+
 pub fn ensure_runtime_install_time_source_analysis_authorized(
     project_dir: &Path,
     json_output: bool,

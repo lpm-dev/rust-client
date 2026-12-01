@@ -4654,7 +4654,7 @@ async fn an_aged_clean_verdict_keeps_its_copy_through_a_policy_edit_that_still_a
         "{report:#}"
     );
     assert!(linked_document(&project, ".agents/skills", "browser-tool").is_some());
-    assert!(warned(&report, "Socket answered 503"), "{report:#}");
+    assert!(warned(&report, "Socket.dev answered 503"), "{report:#}");
 }
 
 /// Records a clean verdict from Socket for `name` at `version`, given now,
@@ -4915,7 +4915,7 @@ async fn a_package_from_a_local_directory_is_never_vouched_for_by_socket() {
         "package": "browser-tool",
         "version": "1.0.0",
         "reason": "not_checkable",
-        "detail": "Socket's verdicts can't vouch for this copy: it was installed from a local directory",
+        "detail": "Socket.dev's verdicts can't vouch for this copy: it was installed from a local directory",
         "kept_version": null
       }
     ]
@@ -4998,7 +4998,7 @@ async fn answers_lpm_cannot_save_still_decide_the_install_and_it_warns() {
         "{report:#}"
     );
     assert!(
-        warned(&report, "Socket's answers couldn't be saved"),
+        warned(&report, "Socket.dev's answers couldn't be saved"),
         "{report:#}"
     );
 }
@@ -5314,7 +5314,7 @@ async fn a_malware_package_never_keeps_a_clean_one_with_the_same_skill_name_out(
         "package": "bad-tool",
         "version": "1.0.0",
         "reason": "malware",
-        "detail": "Socket flags bad-tool@1.0.0 as known malware",
+        "detail": "Socket.dev flags bad-tool@1.0.0 as known malware",
         "kept_version": null
       }
     ]

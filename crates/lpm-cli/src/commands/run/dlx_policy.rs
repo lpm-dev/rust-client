@@ -153,6 +153,11 @@ pub(super) fn authorize(
         project_dir,
         options.reserve_stdout,
     )?;
+    crate::commands::install::socket_firewall::SocketFirewall::authorize(
+        &global,
+        project_dir,
+        options.reserve_stdout,
+    )?;
     crate::sandbox_config::resolve_sandbox_mode_from_chain(
         project_dir,
         false,

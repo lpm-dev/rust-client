@@ -44,6 +44,7 @@ pub(in crate::commands::install) struct ExperimentalResolverAdmission {
     pub(in crate::commands::install) strict_integrity: bool,
     pub(in crate::commands::install) force_security_floor: bool,
     pub(in crate::commands::install) npm_firewall_enabled: bool,
+    pub(in crate::commands::install) socket_firewall_enabled: bool,
     pub(in crate::commands::install) policy_extensions_enabled: bool,
     pub(in crate::commands::install) auto_build: bool,
     pub(in crate::commands::install) script_policy_override:
@@ -155,6 +156,9 @@ pub(super) fn unsupported_admission_reasons(
     }
     if admission.npm_firewall_enabled {
         reasons.push("npm firewall is not supported");
+    }
+    if admission.socket_firewall_enabled {
+        reasons.push("Socket.dev firewall is not supported");
     }
     if admission.policy_extensions_enabled {
         reasons.push("policy extensions are not supported");
