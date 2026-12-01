@@ -427,7 +427,11 @@ test("the cargo cache keeps only third-party build output", () => {
   assert.match(stepCondition(steps[store]) ?? "", /steps\.prune\.outcome != 'failure'/, "an unpruned cache must not be saved");
   assert.match(stepCondition(steps[store]) ?? "", /steps\.fetch\.outcome != 'failure'/);
 
+  assert.match(steps[prune], /^        rm -rf target\/nextest$/m, "a saved cache must not carry one run's test reports into another");
+
   const restore = fs.readFileSync(path.join(repoRoot, ".github/actions/cargo-cache/restore/action.yml"), "utf8");
+  const dropReports = compositeSteps(restore).find((step) => /rm -rf target\/nextest/.test(step)) ?? "";
+  assert.match(dropReports, /^      if: steps\.key\.outputs\.target == 'true'$/m, "an older cache's test reports must not pass for this run's");
   assert.match(restore, /week="\$family\$\(date -u \+%G-W%V\)-"/, "keys start afresh each week, so stale artifacts don't live for ever");
   assert.match(restore, /if \[ "\$SAVES" != true \]; then\n {10}restore_keys\+=\$'\\n'"\$family"/, "only runs that don't save may build on older weeks' caches");
 });

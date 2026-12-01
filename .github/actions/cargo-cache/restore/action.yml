@@ -54,6 +54,7 @@ runs:
         paths=$'~/.cargo/registry\n~/.cargo/git'
         if [ "$TARGET" = true ]; then paths+=$'\ntarget'; fi
         {
+          echo "target=$TARGET"
           echo "key=$week$SOURCES"
           echo "restore-keys<<LPM_CARGO_CACHE_KEYS"
           echo "$restore_keys"
@@ -77,6 +78,13 @@ runs:
         path: ${{ steps.key.outputs.paths }}
         key: ${{ steps.key.outputs.key }}
         restore-keys: ${{ steps.key.outputs.restore-keys }}
+
+    # Caches saved before reports were pruned may hold an older run's JUnit
+    # report, which a job failing before its tests would upload as its own.
+    - name: Drop restored test reports
+      if: steps.key.outputs.target == 'true'
+      shell: bash
+      run: rm -rf target/nextest
 
     - name: Record whether the exact cache was restored
       shell: bash

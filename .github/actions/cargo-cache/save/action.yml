@@ -31,6 +31,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        rm -rf target/nextest
         cargo clean --locked --workspace
         if [ -d target/release ]; then
           cargo clean --locked --workspace --release
