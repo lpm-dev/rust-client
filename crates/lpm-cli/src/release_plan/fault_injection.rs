@@ -26,7 +26,7 @@ pub(crate) fn ensure_fault_injection_supported() -> Result<(), LpmError> {
     .into_iter()
     .find(|name| std::env::var_os(name).is_some())
     {
-        Some(name) => Err(LpmError::Registry(format!(
+        Some(name) => Err(LpmError::Config(format!(
             "{name} is reserved for hermetic workflow tests; this lpm-rs binary was built \
              without the internal-test-sigstore-mock feature (run workflow tests through \
              scripts/ci/with-hermetic-workflow-cli.sh)"

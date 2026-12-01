@@ -50,7 +50,7 @@ fn enforce_minimum_score(report: &QualityReport, minimum: u32) -> Result<(), Lpm
     let score = preflight_score(report);
     if score < minimum {
         let (earned, max) = report.archive_points();
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Publish(format!(
             "local preflight quality score {score} is below minimum {minimum} ({earned} of {max} archive points; LPM.dev Registry checks {} more after publish; use --min-score to adjust)",
             registry_points(report.ecosystem)
         )));

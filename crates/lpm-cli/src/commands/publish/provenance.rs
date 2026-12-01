@@ -1,7 +1,9 @@
 use super::npm_artifact::{
-    load_provenance_bytes, load_provenance_file, read_open_provenance_file_with_known_size,
+    load_provenance_bytes, load_provenance_file, provenance_file_not_regular,
+    provenance_file_unopenable, read_open_provenance_file_with_known_size,
 };
 use super::types::{ProvenanceContext, ResolvedProvenance};
+use crate::commands::publish_common::{SourceFileOpenError, open_source_file_nofollow};
 use crate::oidc;
 use lpm_common::LpmError;
 use std::path::{Path, PathBuf};
@@ -70,11 +72,18 @@ pub(super) async fn load_provenance_request_file(
             relative_path,
             source_dir,
         } => {
-            let (file, known_size) = crate::commands::publish_common::open_tarball_source_file(
-                source_dir,
-                relative_path,
-                &display_path.to_string_lossy(),
-            )?;
+            let (file, known_size) = open_source_file_nofollow(source_dir, relative_path)
+                .map_err(|error| match error {
+                    SourceFileOpenError::Unreachable(Some(cause))
+                    | SourceFileOpenError::Io(cause) => {
+                        provenance_file_unopenable(display_path, &cause)
+                    }
+                    SourceFileOpenError::Unreachable(None) => LpmError::ProvenanceSigning(format!(
+                        "provenance file path {} is unsafe: relative paths must stay inside the selected project",
+                        display_path.display()
+                    )),
+                    SourceFileOpenError::NotRegularFile => provenance_file_not_regular(display_path),
+                })?;
             let bytes = read_open_provenance_file_with_known_size(file, display_path, known_size)?;
             load_provenance_bytes(display_path, bytes).await
         }
@@ -99,7 +108,9 @@ pub(crate) fn resolve_provenance_request(
         provenance_flag,
         no_provenance,
         provenance_file,
-        |path| resolve_provenance_file_request(&canonical_project_dir, &project_source, path),
+        |path, source| {
+            resolve_provenance_file_request(&canonical_project_dir, &project_source, path, source)
+        },
     )
 }
 
@@ -117,7 +128,7 @@ pub(crate) fn resolve_provenance_request_from_project_source(
         provenance_flag,
         no_provenance,
         provenance_file,
-        |path| resolve_provenance_file_request(project_dir, project_source, path),
+        |path, source| resolve_provenance_file_request(project_dir, project_source, path, source),
     )
 }
 
@@ -127,7 +138,7 @@ fn resolve_provenance_request_with_sources(
     provenance_flag: bool,
     no_provenance: bool,
     provenance_file: Option<&Path>,
-    mut resolve_file: impl FnMut(&Path) -> Result<ProvenanceFileRequest, LpmError>,
+    mut resolve_file: impl FnMut(&Path, ProvenancePathSource) -> Result<ProvenanceFileRequest, LpmError>,
 ) -> Result<ProvenanceRequest, LpmError> {
     if no_provenance {
         return Ok(ProvenanceRequest::Disabled);
@@ -136,15 +147,20 @@ fn resolve_provenance_request_with_sources(
         return Ok(ProvenanceRequest::Generate);
     }
     if let Some(path) = provenance_file {
-        return Ok(ProvenanceRequest::File(resolve_file(path)?));
+        return Ok(ProvenanceRequest::File(resolve_file(
+            path,
+            ProvenancePathSource::Flag,
+        )?));
     }
+    let mut resolve_configured_file =
+        |path: &Path| resolve_file(path, ProvenancePathSource::NpmConfig);
 
     if let Some(request) = package_publish_config_request(pkg_json)? {
         return request.resolve_file(|path| {
             resolve_repository_provenance_file(
                 path,
                 "publishConfig.provenance-file",
-                &mut resolve_file,
+                &mut resolve_configured_file,
             )
         });
     }
@@ -188,26 +204,26 @@ fn resolve_provenance_request_with_sources(
         .flatten()
         .any(|request| matches!(request, NpmrcRequest::File(_)));
     if has_boolean && has_file {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Config(
             "provenance and provenance-file are mutually exclusive across npm configuration layers"
                 .into(),
         ));
     }
 
     if let Some(request) = environment {
-        return request.resolve_file(&mut resolve_file);
+        return request.resolve_file(&mut resolve_configured_file);
     }
     if let Some(request) = project {
         return request.resolve_file(|path| {
             resolve_repository_provenance_file(
                 path,
                 "project .npmrc provenance-file",
-                &mut resolve_file,
+                &mut resolve_configured_file,
             )
         });
     }
     if let Some(request) = user.or(global) {
-        return request.resolve_file(&mut resolve_file);
+        return request.resolve_file(&mut resolve_configured_file);
     }
 
     Ok(ProvenanceRequest::Disabled)
@@ -219,7 +235,7 @@ fn resolve_repository_provenance_file(
     resolve: &mut impl FnMut(&Path) -> Result<ProvenanceFileRequest, LpmError>,
 ) -> Result<ProvenanceFileRequest, LpmError> {
     if path.is_absolute() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{source} must not use an absolute path; repository configuration can select only files inside the selected project"
         )));
     }
@@ -234,15 +250,33 @@ fn publish_project_npmrc_path(project_dir: &Path) -> PathBuf {
         .join(".npmrc")
 }
 
+/// Where a provenance file path came from, which decides what a path that
+/// can't be used is: the command line's `--provenance-file` names a bundle
+/// the publish can't read, while npm configuration (`.npmrc`,
+/// `NPM_CONFIG_*`, `publishConfig`) holds a value it can't use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProvenancePathSource {
+    Flag,
+    NpmConfig,
+}
+
+impl ProvenancePathSource {
+    fn unusable(self, message: String) -> LpmError {
+        match self {
+            Self::Flag => LpmError::ProvenanceSigning(message),
+            Self::NpmConfig => LpmError::Config(message),
+        }
+    }
+}
+
 fn resolve_provenance_file_request(
     project_dir: &Path,
     project_source: &Arc<cap_std::fs::Dir>,
     path: &Path,
+    source: ProvenancePathSource,
 ) -> Result<ProvenanceFileRequest, LpmError> {
     if path.as_os_str().is_empty() {
-        return Err(LpmError::Registry(
-            "provenance file path must not be empty".into(),
-        ));
+        return Err(source.unusable("provenance file path must not be empty".into()));
     }
     if path.is_absolute() {
         return Ok(ProvenanceFileRequest::AmbientPath(path.to_path_buf()));
@@ -253,7 +287,7 @@ fn resolve_provenance_file_request(
             std::path::Component::Normal(component) => relative_path.push(component),
             std::path::Component::CurDir => {}
             _ => {
-                return Err(LpmError::Registry(format!(
+                return Err(source.unusable(format!(
                     "provenance file path {} is unsafe: relative paths must stay inside the selected project",
                     path.display()
                 )));
@@ -261,7 +295,7 @@ fn resolve_provenance_file_request(
         }
     }
     if relative_path.as_os_str().is_empty() {
-        return Err(LpmError::Registry(
+        return Err(source.unusable(
             "provenance file path must identify a file inside the selected project".into(),
         ));
     }
@@ -278,7 +312,7 @@ fn env_request() -> Result<Option<NpmrcRequest>, LpmError> {
         env_path_pair("NPM_CONFIG_PROVENANCE_FILE", "npm_config_provenance_file")?;
     let provenance = env_bool_pair("NPM_CONFIG_PROVENANCE", "npm_config_provenance")?;
     match (provenance_file, provenance) {
-        (Some(_), Some(_)) => Err(LpmError::Registry(
+        (Some(_), Some(_)) => Err(LpmError::Config(
             "NPM_CONFIG_PROVENANCE and NPM_CONFIG_PROVENANCE_FILE are mutually exclusive".into(),
         )),
         (Some(path), None) => Ok(Some(NpmrcRequest::File(path))),
@@ -293,7 +327,7 @@ fn env_bool(key: &str) -> Result<Option<bool>, LpmError> {
         Ok(value) if value.is_empty() => Ok(None),
         Ok(value) => Ok(Some(value == "true")),
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(LpmError::Registry(format!(
+        Err(std::env::VarError::NotUnicode(_)) => Err(LpmError::Config(format!(
             "{key} must be valid UTF-8 to configure npm provenance"
         ))),
     }
@@ -304,7 +338,7 @@ fn env_bool_pair(upper: &str, lower: &str) -> Result<Option<bool>, LpmError> {
     let lower_value = env_bool(lower)?;
     match (upper_value, lower_value) {
         (Some(upper_value), Some(lower_value)) if upper_value != lower_value => {
-            Err(LpmError::Registry(format!(
+            Err(LpmError::Config(format!(
                 "{upper} and {lower} configure conflicting npm provenance values"
             )))
         }
@@ -315,7 +349,7 @@ fn env_bool_pair(upper: &str, lower: &str) -> Result<Option<bool>, LpmError> {
 
 fn env_path(key: &str) -> Result<Option<PathBuf>, LpmError> {
     match std::env::var_os(key) {
-        Some(value) if value.is_empty() => Err(LpmError::Registry(format!(
+        Some(value) if value.is_empty() => Err(LpmError::Config(format!(
             "{key} must not be empty when used as a provenance file path"
         ))),
         Some(value) => Ok(Some(PathBuf::from(value))),
@@ -328,7 +362,7 @@ fn env_path_pair(upper: &str, lower: &str) -> Result<Option<PathBuf>, LpmError> 
     let lower_value = env_path(lower)?;
     match (upper_value, lower_value) {
         (Some(upper_value), Some(lower_value)) if upper_value != lower_value => {
-            Err(LpmError::Registry(format!(
+            Err(LpmError::Config(format!(
                 "{upper} and {lower} configure conflicting provenance file paths"
             )))
         }
@@ -364,7 +398,7 @@ fn package_publish_config_request(
         .map(PathBuf::from)
         .map(NpmrcRequest::File);
     match (provenance, provenance_file) {
-        (Some(_), Some(_)) => Err(LpmError::Registry(
+        (Some(_), Some(_)) => Err(LpmError::Config(
             "publishConfig.provenance and publishConfig.provenance-file are mutually exclusive"
                 .into(),
         )),
@@ -405,7 +439,7 @@ fn read_npmrc_content(path: &Path) -> Result<Option<String>, LpmError> {
     match lpm_common::read_text_file_capped_nofollow(path, lpm_common::NPMRC_FILE_SIZE_CAP_BYTES) {
         Ok(content) => Ok(Some(content)),
         Err(lpm_common::BoundedReadError::NotFound { .. }) => Ok(None),
-        Err(error) => Err(LpmError::Registry(format!(
+        Err(error) => Err(LpmError::Config(format!(
             "refusing unreadable or unsafe npm config {}: {error}",
             path.display()
         ))),
@@ -428,7 +462,7 @@ fn read_user_npmrc_content(path: &Path) -> Result<Option<(String, std::fs::Metad
             Ok(Some((content, metadata)))
         }
         Err(lpm_common::BoundedReadError::NotFound { .. }) => Ok(None),
-        Err(error) => Err(LpmError::Registry(format!(
+        Err(error) => Err(LpmError::Config(format!(
             "refusing unreadable or unsafe npm config {}: {error}",
             path.display()
         ))),
@@ -449,7 +483,7 @@ fn parse_npmrc_request(path: &Path, content: &str) -> Result<Option<NpmrcRequest
         }
         let key = lpm_common::interpolate_npmrc_env(&setting.key, &|name| std::env::var(name).ok())
             .map_err(|error| {
-                LpmError::Registry(format!(
+                LpmError::Config(format!(
                     "{}: npm config key interpolation failed: {error}",
                     path.display()
                 ))
@@ -464,7 +498,7 @@ fn parse_npmrc_request(path: &Path, content: &str) -> Result<Option<NpmrcRequest
             std::env::var(name).ok()
         })
         .map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Config(format!(
                 "{}:{}: npm config value interpolation failed: {error}",
                 path.display(),
                 raw_value.line
@@ -482,7 +516,7 @@ fn parse_npmrc_request(path: &Path, content: &str) -> Result<Option<NpmrcRequest
             "provenance-file" => {
                 provenance_file_line = Some(raw_value.line);
                 if value.is_empty() {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Config(format!(
                         "{}:{} provenance-file must not be empty",
                         path.display(),
                         raw_value.line
@@ -501,7 +535,7 @@ fn parse_npmrc_request(path: &Path, content: &str) -> Result<Option<NpmrcRequest
     if let (Some(provenance_line), Some(provenance_file_line)) =
         (provenance_line, provenance_file_line)
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Config(format!(
             "{} has mutually exclusive npm provenance settings at lines {provenance_line} and {provenance_file_line}",
             path.display()
         )));
@@ -617,10 +651,44 @@ mod tests {
             false,
             Some(Path::new("../outside.sigstore")),
         )
-        .expect_err("relative provenance paths must stay inside the project")
-        .to_string();
+        .expect_err("relative provenance paths must stay inside the project");
 
+        assert_eq!(error.error_code(), "provenance_signing");
+        let error = error.to_string();
         assert!(error.contains("unsafe"), "{error}");
+    }
+
+    #[test]
+    fn an_npm_config_provenance_file_outside_the_project_is_a_config_error() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let canonical = project.canonicalize().unwrap();
+        let source = Arc::new(
+            crate::commands::publish_common::open_tarball_source_root(&canonical).unwrap(),
+        );
+        let _env = ScopedEnv::update([
+            ("NPM_CONFIG_PROVENANCE", None),
+            ("npm_config_provenance", None),
+            (
+                "NPM_CONFIG_PROVENANCE_FILE",
+                Some("../outside.sigstore".into()),
+            ),
+            ("npm_config_provenance_file", None),
+        ]);
+
+        let error = resolve_provenance_request_from_project_source(
+            &canonical,
+            &source,
+            &pkg_json(serde_json::json!({})),
+            false,
+            false,
+            None,
+        )
+        .expect_err("a configured provenance path must stay inside the project");
+
+        assert_eq!(error.error_code(), "config");
+        assert!(error.to_string().contains("unsafe"), "{error}");
     }
 
     #[test]
@@ -804,9 +872,10 @@ mod tests {
             false,
             None,
         )
-        .expect_err("repository publishConfig must not select an ambient file")
-        .to_string();
+        .expect_err("repository publishConfig must not select an ambient file");
 
+        assert_eq!(error.error_code(), "config");
+        let error = error.to_string();
         assert!(
             error.contains("absolute") && error.contains("publishConfig"),
             "{error}"
@@ -916,6 +985,7 @@ mod tests {
             None,
         )
         .unwrap_err();
+        assert_eq!(err.error_code(), "config");
         assert!(err.to_string().contains("mutually exclusive"));
     }
 

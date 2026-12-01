@@ -152,9 +152,9 @@ impl SelectedReleaseWorkspaceRoot {
         self.validate_named_path()?;
         let relative = path
             .strip_prefix(&self.path)
-            .map_err(|_| LpmError::Registry("release member is outside the workspace".into()))?;
+            .map_err(|_| LpmError::Release("release member is outside the workspace".into()))?;
         publish_common::open_cap_directory_path(&self.directory, relative)?.ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Release(format!(
                 "release member directory changed: {}",
                 path.display()
             ))
@@ -291,6 +291,28 @@ fn release_apply_transaction_operation(
     ))
 }
 
+/// Refuses target flags that contradict each other, as plain `lpm publish`
+/// refuses them while it parses its arguments. A release checks them once
+/// a package needs publishing, after an interrupted `release apply` is
+/// recovered, so a retry whose versions are all published still skips them.
+fn check_release_publish_flags(options: &ReleasePublishOptions) -> Result<(), LpmError> {
+    if options.lpm && options.provenance_file.is_some() {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "--provenance-file can't be used with --lpm: a provenance file is only supported for npm-compatible publish targets".into(),
+        });
+    }
+    publish::check_target_flag_conflicts(
+        options.npm,
+        options.lpm,
+        options.github,
+        options.gitlab,
+        options.publish_registry.as_deref(),
+        options.min_score,
+        false,
+    )
+}
+
 pub(crate) async fn publish(
     client: &RegistryClient,
     project_dir: &Path,
@@ -367,6 +389,7 @@ async fn plan_release_publish_under_workspace_lock(
             &allowed_manifests,
         )?;
     }
+    publish::check_publish_registry_flag(options.publish_registry.as_deref())?;
     let mut workspace = initial_root.discover(project_dir)?;
     let (graph, selected) = resolve_workspace_selection_for(&workspace, selection)?;
     release_plan::validate_workspace_internal_ranges(&workspace)?;
@@ -397,7 +420,7 @@ async fn plan_release_publish_under_workspace_lock(
                     .map_err(LpmError::Io)?,
             )
         {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Release(
                 "release member directory changed before lifecycle execution".into(),
             ));
         }
@@ -427,7 +450,7 @@ async fn plan_release_publish_under_workspace_lock(
             .map(|index| workspace.members[*index].path.clone())
             .collect();
         if current_paths != planned_paths {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Release(
                 "release workspace selection changed while running publish lifecycle scripts; retry the command"
                     .into(),
             ));
@@ -437,14 +460,14 @@ async fn plan_release_publish_under_workspace_lock(
     for idx in publish_order {
         let member = &workspace.members[idx];
         let relative = member.path.strip_prefix(&initial_root.path).map_err(|_| {
-            LpmError::Registry(format!(
+            LpmError::Release(format!(
                 "release workspace member is outside the selected root: {}",
                 member.path.display()
             ))
         })?;
         let directory = publish_common::open_cap_directory_path(&initial_root.directory, relative)?
             .ok_or_else(|| {
-                LpmError::Registry(format!(
+                LpmError::Release(format!(
                     "release workspace member changed during publish preflight: {}",
                     member.path.display()
                 ))
@@ -452,7 +475,7 @@ async fn plan_release_publish_under_workspace_lock(
         let source_identity =
             publish_common::DirectoryIdentity::from_directory(&directory).map_err(LpmError::Io)?;
         if source_identities.get(&member.path) != Some(&source_identity) {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Release(
                 "release member directory changed after lifecycle execution".into(),
             ));
         }
@@ -499,6 +522,9 @@ async fn publish_intent_members(
     )
     .await?;
     let already_published = preflight_publish_members(client, &members, &publish_clients).await?;
+    if already_published.iter().any(|published| !published) {
+        check_release_publish_flags(options)?;
+    }
     let mut workspace = refresh_release_publish_workspace(&initial_root, &members)?;
     let mut declined = Vec::new();
 
@@ -514,12 +540,11 @@ async fn publish_intent_members(
                 options,
                 validate_workspace_generation,
             ) {
-                let error_summary = release_publish_error_summary(&error);
                 append_failed_and_unattempted_results(
                     &mut results,
                     member,
                     &members[index + 1..],
-                    &error_summary,
+                    &release_publish_failure(&error),
                     &[],
                 );
                 emit_release_publish_results(
@@ -556,12 +581,11 @@ async fn publish_intent_members(
         {
             Ok(prepared) => prepared,
             Err(error) => {
-                let error_summary = release_publish_error_summary(&error);
                 append_failed_and_unattempted_results(
                     &mut results,
                     member,
                     &members[index + 1..],
-                    &error_summary,
+                    &release_publish_failure(&error),
                     &[],
                 );
                 emit_release_publish_results(
@@ -584,12 +608,11 @@ async fn publish_intent_members(
                 });
             drop(prepared);
             if let Err(error) = lifecycle_result {
-                let error_summary = release_publish_error_summary(&error);
                 append_failed_and_unattempted_results(
                     &mut results,
                     member,
                     &members[index + 1..],
-                    &error_summary,
+                    &release_publish_failure(&error),
                     &[],
                 );
                 emit_release_publish_results(
@@ -615,12 +638,11 @@ async fn publish_intent_members(
         match publish_result {
             Ok(report) if report.success => {}
             Ok(report) => {
-                let failure_summary = report.failure_summary();
                 append_failed_and_unattempted_results(
                     &mut results,
                     member,
                     &members[index + 1..],
-                    &failure_summary,
+                    &report.failure(),
                     &report.results,
                 );
                 emit_release_publish_results(
@@ -645,7 +667,7 @@ async fn publish_intent_members(
                 declined.push(format!("{name}@{version}"));
                 continue;
             }
-            Err(error @ LpmError::ExitCode(130)) => {
+            Err(error @ LpmError::ExitCode(crate::prompt::PROMPT_CANCELLED_EXIT_CODE)) => {
                 append_interrupted_and_unattempted_results(
                     &mut results,
                     member,
@@ -661,12 +683,11 @@ async fn publish_intent_members(
                 return Err(error);
             }
             Err(error) => {
-                let error_summary = release_publish_error_summary(&error);
                 append_failed_and_unattempted_results(
                     &mut results,
                     member,
                     &members[index + 1..],
-                    &error_summary,
+                    &release_publish_failure(&error),
                     &[],
                 );
                 emit_release_publish_results(
@@ -716,7 +737,7 @@ fn append_failed_and_unattempted_results(
     results: &mut Vec<serde_json::Value>,
     failed: &ReleasePublishMember,
     remaining: &[ReleasePublishMember],
-    error: &str,
+    failure: &publish::ReportedFailure,
     target_results: &[serde_json::Value],
 ) {
     let mut failed_result = serde_json::json!({
@@ -724,8 +745,12 @@ fn append_failed_and_unattempted_results(
         "version": failed.intent.package_version(),
         "path": failed.path,
         "status": "failed",
-        "error": error,
+        "error": failure.message,
+        "error_code": failure.code,
     });
+    if let Some(help) = &failure.help {
+        failed_result["help"] = serde_json::Value::String(help.clone());
+    }
     if !target_results.is_empty() {
         failed_result["targets"] = serde_json::Value::Array(target_results.to_vec());
     }
@@ -801,13 +826,19 @@ fn retry_scope(results: &[serde_json::Value]) -> String {
     }
 }
 
-fn release_publish_error_summary(error: &LpmError) -> String {
+/// Why a package failed to publish, as the release's result for it
+/// reports it.
+fn release_publish_failure(error: &LpmError) -> publish::ReportedFailure {
     match error {
-        LpmError::ExitCode(_) => "one or more publish targets failed".to_string(),
-        error => lpm_common::sanitize_terminal_inline(&error.to_string())
-            .chars()
-            .take(500)
-            .collect(),
+        LpmError::ExitCode(_) => publish::ReportedFailure::new(publish::TARGETS_FAILED, "publish"),
+        error => {
+            let mut failure = publish::ReportedFailure::from_error(error);
+            failure.message = lpm_common::sanitize_terminal_inline(&failure.message)
+                .chars()
+                .take(500)
+                .collect();
+            failure
+        }
     }
 }
 
@@ -855,6 +886,9 @@ fn emit_release_publish_results(
                 let version = result["version"].as_str().unwrap_or("unknown");
                 let error = result["error"].as_str().unwrap_or("publish failed");
                 install_ui::failed_untrusted(&format!("{name}@{version}: {error}"));
+                if let Some(help) = result["help"].as_str() {
+                    install_ui::detail_line(publish::format_failure_help(help));
+                }
             }
         }
         if let Some(warning) = &warning {
@@ -882,7 +916,7 @@ fn refresh_release_publish_workspace(
         .collect();
     for member in members {
         if !current_member_paths.contains(member.path.as_path()) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Release(format!(
                 "{} changed after release publish preflight; retry the command",
                 member.path.display()
             )));
@@ -899,14 +933,14 @@ fn current_release_publish_projection(
 ) -> Result<(lpm_workspace::Workspace, publish::PublishManifest), LpmError> {
     initial_root.validate_named_path()?;
     let relative = member.path.strip_prefix(&initial_root.path).map_err(|_| {
-        LpmError::Registry(format!(
+        LpmError::Release(format!(
             "release workspace member is outside the selected root: {}",
             member.path.display()
         ))
     })?;
     let directory = publish_common::open_cap_directory_path(&initial_root.directory, relative)?
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Release(format!(
                 "release workspace member changed during publish: {}",
                 member.path.display()
             ))
@@ -914,7 +948,7 @@ fn current_release_publish_projection(
     if publish_common::DirectoryIdentity::from_directory(&directory).map_err(LpmError::Io)?
         != member.source_identity
     {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Release(
             "release member directory changed after preflight".into(),
         ));
     }
@@ -1087,7 +1121,7 @@ async fn preflight_publish_members(
                 let all_exist = existing.len() == checked_targets[member_index];
                 if !all_exist && !existing.is_empty() {
                     let member = &members[member_index];
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Release(format!(
                         "{}@{} already exists on {}; release publish cannot partially skip targets. Re-run with a narrower publish target.",
                         member.intent.package_name(),
                         member.intent.package_version(),
@@ -1162,7 +1196,7 @@ fn validate_unique_publication_destinations(
                         "the same remote package {name} at different versions ({previous_version} and {version})"
                     )
                 };
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Release(format!(
                     "{} and {} resolve to {detail}",
                     previous_path.display(),
                     member.path.display()
@@ -1175,7 +1209,7 @@ fn validate_unique_publication_destinations(
 
 fn normalize_publication_endpoint(endpoint: &str) -> Result<String, LpmError> {
     let mut parsed = reqwest::Url::parse(endpoint).map_err(|error| {
-        LpmError::Registry(format!("invalid publish registry endpoint: {error}"))
+        LpmError::Release(format!("invalid publish registry endpoint: {error}"))
     })?;
     let normalized_path = canonicalize_url_path(parsed.path());
     let normalized_path = normalized_path.trim_end_matches('/');

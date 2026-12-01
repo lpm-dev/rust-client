@@ -41,6 +41,14 @@ async fn publish_current_project_locked(
     options: StagePublishOptions<'_>,
 ) -> Result<(), LpmError> {
     let started_at = std::time::Instant::now();
+    if options.access == Some("restricted")
+        && (options.provenance || options.provenance_file.is_some())
+    {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "npm provenance requires public access; `--access restricted` can't be combined with `--provenance` or `--provenance-file`".into(),
+        });
+    }
     let publish_lifecycle = publish::PublishLifecycle::load_for_stage(
         project_dir,
         options.yes,
@@ -90,7 +98,7 @@ async fn publish_current_project_locked(
         options.provenance_file,
     )?;
     if !matches!(provenance_request, publish::ProvenanceRequest::Disabled) && access != "public" {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Publish(format!(
             "npm provenance requires public access for {npm_name}. \
              Pass --access public or set publish.npm.access to \"public\"."
         )));
@@ -124,11 +132,11 @@ async fn publish_current_project_locked(
     let mut final_secret_scans = Vec::with_capacity(2);
     if !options.allow_secrets {
         final_secret_scans.push(prepared.secret_scan.as_ref().ok_or_else(|| {
-            LpmError::Registry("base stage artifact was prepared without a secret scan".into())
+            LpmError::Internal("base stage artifact was prepared without a secret scan".into())
         })?);
         if let Some(rewritten) = &rewritten_tarball {
             final_secret_scans.push(rewritten.secret_scan.as_ref().ok_or_else(|| {
-                LpmError::Registry(
+                LpmError::Internal(
                     "rewritten stage artifact was prepared without a secret scan".into(),
                 )
             })?);
@@ -140,11 +148,11 @@ async fn publish_current_project_locked(
         options.allow_secrets,
     )?;
     let mut collector = prepared.quality_collector.take().ok_or_else(|| {
-        LpmError::Registry("stage artifact was prepared without quality collection".into())
+        LpmError::Internal("stage artifact was prepared without quality collection".into())
     })?;
     let staged_manifest = if let Some(tarball) = &rewritten_tarball {
         let rewritten_manifest = tarball.package_json_content.as_deref().ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "missing rewritten package.json for renamed package {npm_name}"
             ))
         })?;
@@ -197,7 +205,7 @@ async fn publish_current_project_locked(
             )))
             .initial_value(true)
             .interact()
-            .map_prompt_err(|e| LpmError::Registry(e.to_string()))?;
+            .map_prompt_err(LpmError::Io)?;
             if !confirm {
                 return Err(LpmError::ConfirmationDeclined("Stage cancelled".into()));
             }
@@ -509,10 +517,24 @@ fn auth_policy(registry: &npm_stage::NpmStageRegistry) -> npm_auth::NpmRegistryA
 }
 
 fn read_npm_config(cwd: &Path) -> Result<Option<NpmPublishConfig>, LpmError> {
-    Ok(lpm_json::read_lpm_json(cwd)
-        .map_err(|error| LpmError::Registry(format!("invalid lpm.json: {error}")))?
-        .and_then(|config| config.publish)
-        .and_then(|publish| publish.npm))
+    let path = cwd.join("lpm.json");
+    let content =
+        match lpm_common::read_text_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
+            Ok(content) => content,
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+            Err(error) => {
+                return Err(LpmError::Publish(format!(
+                    "invalid lpm.json: failed to read lpm.json: {error}"
+                )));
+            }
+        };
+    let config = lpm_json::parse_lpm_json_in(cwd, &content).map_err(|error| {
+        LpmError::Publish(format!(
+            "invalid lpm.json: {}",
+            publish::lpm_json_refusal(&content, error)
+        ))
+    })?;
+    Ok(config.publish.and_then(|publish| publish.npm))
 }
 
 fn resolve_stage_access(
@@ -525,15 +547,15 @@ fn resolve_stage_access(
         str::to_string,
     );
     if access == "restricted" && !npm_name.starts_with('@') {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Publish(
             "npm cannot restrict access to an unscoped package".into(),
         ));
     }
     match access.as_str() {
         "public" | "restricted" => Ok(access),
-        other => Err(LpmError::Registry(format!(
-            "invalid npm access {other:?}: expected public or restricted"
-        ))),
+        _ => Err(LpmError::Publish(
+            "invalid npm access in publish.npm.access: expected public or restricted".into(),
+        )),
     }
 }
 

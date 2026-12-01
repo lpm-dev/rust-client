@@ -189,23 +189,22 @@ pub(in crate::commands::deploy) fn scan_bound(
     Ok(reader.scanned(size))
 }
 
-/// Publish's file selection reports its refusals as `registry`, which under
-/// `lpm deploy` are deploy refusals. A refusal of `provider`'s files names
-/// that workspace package, here and on a `package_json` refusal.
+/// Publish's file selection reports its refusals as `publish`, which under
+/// `lpm deploy` are deploy refusals. A failure to select `provider`'s files
+/// names that workspace package: first in a refusal's message, and after
+/// the message of any other failure, which keeps its own code.
 fn refused_by_publish_rules(error: LpmError, provider: Option<&str>, src_dir: &Path) -> LpmError {
-    let naming_provider = |message: String| match provider {
-        Some(name) => format!(
-            "workspace provider {name:?} ({}): {message}",
-            src_dir.display()
-        ),
-        None => message,
+    let Some(name) = provider else {
+        return match error {
+            LpmError::Publish(message) => LpmError::Deploy(message),
+            other => other,
+        };
     };
+    let provider = format!("workspace provider {name:?} ({})", src_dir.display());
     match error {
-        LpmError::Registry(message) => LpmError::Deploy(naming_provider(message)),
-        LpmError::PackageJson(message) if provider.is_some() => {
-            LpmError::PackageJson(naming_provider(message))
-        }
-        other => other,
+        LpmError::Publish(message) => LpmError::Deploy(format!("{provider}: {message}")),
+        LpmError::PackageJson(message) => LpmError::PackageJson(format!("{provider}: {message}")),
+        other => crate::commands::npmrc::report_note(other.with_note(provider)),
     }
 }
 
@@ -323,10 +322,7 @@ pub(in crate::commands::deploy) fn write_member_source(
         scanned,
         scanned_lpm_json,
     } = selection;
-    let source = Arc::new(
-        publish_common::open_tarball_source_root(resolved)
-            .map_err(|error| refused_by_publish_rules(error, None, src_dir))?,
-    );
+    let source = Arc::new(publish_common::open_tarball_source_root(resolved)?);
     if publish_common::DirectoryIdentity::from_directory(&source).map_err(LpmError::Io)?
         != *identity
     {

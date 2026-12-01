@@ -1,5 +1,6 @@
 //! Cli-binary coverage for a "no" at a command's confirmation: the command
-//! stops without its change, prints a cancelled line and exits 1.
+//! stops without its change, prints a cancelled line and exits 1. A prompt
+//! interrupted with Ctrl+C stops the command with the interrupt status.
 //!
 //! **Tier-placement justification:** TTY/stdin interactive behavior.
 //! These prompts run only in an interactive terminal; the workflow tier
@@ -328,6 +329,46 @@ mod tty {
             !session
                 .transcript
                 .contains("Publish @lpm.dev/acme.app@1.0.0?"),
+            "{}",
+            session.transcript
+        );
+        assert!(published_packages(&server).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn publish_interrupted_at_its_authenticator_code_prompt_stops_with_the_interrupt_status()
+    {
+        let project = TempDir::new().expect("create project");
+        let lpm_home = TempDir::new().expect("create LPM home");
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"@lpm.dev/acme.kit","version":"1.0.0","description":"kit","license":"MIT"}"#,
+        )
+        .unwrap();
+        std::fs::write(project.path().join("index.js"), "module.exports = 1;\n").unwrap();
+        let server = publishing_registry(lpm_home.path()).await;
+        Mock::given(method("GET"))
+            .and(path("/api/registry/-/whoami"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "username": "test@example.com",
+                "profile_username": "acme",
+                "mfa_enabled": true,
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+
+        let session = run(
+            project.path(),
+            lpm_home.path(),
+            Some(server.uri()),
+            &["publish", "--lpm", "--yes"],
+            &[(b"Enter 2FA code", b"\x03")],
+        );
+
+        assert_eq!(session.status.code(), Some(130), "{}", session.transcript);
+        assert!(
+            !session.transcript.contains("LPM publish failed"),
             "{}",
             session.transcript
         );

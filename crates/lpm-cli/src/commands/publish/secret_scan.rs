@@ -22,7 +22,7 @@ pub(crate) fn run_publish_secret_scan<'a>(
     for secret_scan in secret_scans {
         scanned_artifact = true;
         if let Some(limit) = secret_scan.limit_exceeded {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Publish(format!(
                 "publish secret scan stopped at the {limit} limit; the artifact was not published"
             )));
         }
@@ -36,7 +36,7 @@ pub(crate) fn run_publish_secret_scan<'a>(
         }
     }
     if !scanned_artifact {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Internal(
             "publish artifact was prepared without a secret scan".into(),
         ));
     }

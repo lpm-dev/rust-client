@@ -58,8 +58,8 @@ struct TarballSourceRoot {
 }
 
 struct TarballSourceCursor {
-    source_root: Option<Arc<TarballSourceRoot>>,
-    root_directory: Option<Dir>,
+    /// The source root the cursor last opened a file in, with its directory.
+    root: Option<(Arc<TarballSourceRoot>, Dir)>,
     parent_directories: Vec<(std::ffi::OsString, Dir)>,
     #[cfg(test)]
     parent_open_count: usize,
@@ -68,8 +68,7 @@ struct TarballSourceCursor {
 impl TarballSourceCursor {
     fn new() -> Self {
         Self {
-            source_root: None,
-            root_directory: None,
+            root: None,
             parent_directories: Vec::new(),
             #[cfg(test)]
             parent_open_count: 0,
@@ -93,15 +92,15 @@ impl TarballSourceCursor {
             .file_name()
             .ok_or_else(|| unsafe_publish_file_error(archive_path))?;
 
-        if !self
-            .source_root
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, source_root))
-        {
-            self.parent_directories.clear();
-            self.root_directory = Some(source_root.open_directory()?);
-            self.source_root = Some(Arc::clone(source_root));
-        }
+        let root_directory = match &mut self.root {
+            Some((current, directory)) if Arc::ptr_eq(current, source_root) => &*directory,
+            root => {
+                self.parent_directories.clear();
+                &root
+                    .insert((Arc::clone(source_root), source_root.open_directory()?))
+                    .1
+            }
+        };
 
         let parent = relative_path.parent().unwrap_or_else(|| Path::new(""));
         let common_depth = parent
@@ -121,11 +120,7 @@ impl TarballSourceCursor {
             let directory = self
                 .parent_directories
                 .last()
-                .map(|(_, directory)| directory)
-                .or(self.root_directory.as_ref())
-                .ok_or_else(|| {
-                    LpmError::Registry("publish source root was unavailable while packing".into())
-                })?;
+                .map_or(root_directory, |(_, directory)| directory);
             let child = open_cap_directory_entry(directory, name, &walked)?;
             self.parent_directories.push((name.to_os_string(), child));
             #[cfg(test)]
@@ -137,11 +132,7 @@ impl TarballSourceCursor {
         let directory = self
             .parent_directories
             .last()
-            .map(|(_, directory)| directory)
-            .or(self.root_directory.as_ref())
-            .ok_or_else(|| {
-                LpmError::Registry("publish source root was unavailable while packing".into())
-            })?;
+            .map_or(root_directory, |(_, directory)| directory);
         open_tarball_source_file(directory, Path::new(file_name), archive_path)
     }
 }
@@ -236,11 +227,11 @@ impl RewrittenTarball {
         use std::io::{Read as _, Seek as _};
 
         let mut file = self.file.lock().map_err(|_| {
-            LpmError::Registry("prepared publish tarball file lock is poisoned".into())
+            LpmError::Internal("prepared publish tarball file lock is poisoned".into())
         })?;
         let metadata = file.as_file().metadata().map_err(LpmError::Io)?;
         if metadata.len() != self.len as u64 {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Publish(
                 "prepared publish tarball changed before upload".into(),
             ));
         }
@@ -253,7 +244,7 @@ impl RewrittenTarball {
             .read_to_end(&mut bytes)
             .map_err(LpmError::Io)?;
         if bytes.len() != self.len {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Publish(
                 "prepared publish tarball changed while being read".into(),
             ));
         }
@@ -484,9 +475,7 @@ pub(crate) fn prepare_tarball(
     pkg_json: &serde_json::Value,
     options: TarballOptions<'_>,
 ) -> Result<PreparedTarball, LpmError> {
-    let canonical_root = project_dir
-        .canonicalize()
-        .map_err(|e| LpmError::Registry(format!("cannot canonicalize project directory: {e}")))?;
+    let canonical_root = project_dir.canonicalize().map_err(LpmError::Io)?;
     let source_dir = open_tarball_source_root(&canonical_root)?;
     prepare_tarball_with_source_root_and_open_hook(
         pkg_json,
@@ -523,9 +512,7 @@ fn prepare_tarball_with_open_hook(
     options: TarballOptions<'_>,
     before_candidate_open: impl FnMut(&str),
 ) -> Result<PreparedTarball, LpmError> {
-    let canonical_root = project_dir
-        .canonicalize()
-        .map_err(|e| LpmError::Registry(format!("cannot canonicalize project directory: {e}")))?;
+    let canonical_root = project_dir.canonicalize().map_err(LpmError::Io)?;
     let source_dir = open_tarball_source_root(&canonical_root)?;
     prepare_tarball_with_source_root_and_open_hook(
         pkg_json,
@@ -546,9 +533,7 @@ fn prepare_tarball_with_collection_and_open_hook(
     before_file_collection: impl FnOnce(),
     before_candidate_open: impl FnMut(&str),
 ) -> Result<PreparedTarball, LpmError> {
-    let canonical_root = project_dir
-        .canonicalize()
-        .map_err(|e| LpmError::Registry(format!("cannot canonicalize project directory: {e}")))?;
+    let canonical_root = project_dir.canonicalize().map_err(LpmError::Io)?;
     let source_dir = open_tarball_source_root(&canonical_root)?;
     prepare_tarball_with_source_root_and_open_hook(
         pkg_json,
@@ -568,9 +553,7 @@ fn prepare_tarball_with_archive_limit(
     options: TarballOptions<'_>,
     max_archive_bytes: u64,
 ) -> Result<PreparedTarball, LpmError> {
-    let canonical_root = project_dir
-        .canonicalize()
-        .map_err(|e| LpmError::Registry(format!("cannot canonicalize project directory: {e}")))?;
+    let canonical_root = project_dir.canonicalize().map_err(LpmError::Io)?;
     let source_dir = open_tarball_source_root(&canonical_root)?;
     prepare_tarball_with_source_root_and_open_hook(
         pkg_json,
@@ -683,7 +666,7 @@ fn prepare_tarball_with_source_root_and_open_hook(
     candidates.sort_by(|left, right| left.archive_path.cmp(&right.archive_path));
     candidates.dedup_by(|left, right| left.archive_path == right.archive_path);
     if candidates.is_empty() {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Publish(
             "no files to pack (check package.json 'files' field)".to_string(),
         ));
     }
@@ -846,14 +829,14 @@ fn prepare_tarball_with_source_root_and_open_hook(
                 });
             if stream_without_buffering {
                 let (mut opened_file, opened_size) = opened.ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::Internal(format!(
                         "publish source file was unavailable while packing `{}`",
                         candidate.archive_path
                     ))
                 })?;
                 accumulated = accumulated.saturating_add(opened_size);
                 if accumulated > MAX_UNCOMPRESSED_TARBALL_BYTES {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::Publish(format!(
                         "uncompressed tarball payload would exceed {} bytes (already at {} after `{}`) — \
                          reduce the publish set or split the package",
                         MAX_UNCOMPRESSED_TARBALL_BYTES, accumulated, candidate.archive_path,
@@ -979,7 +962,7 @@ fn prepare_tarball_with_source_root_and_open_hook(
             let content = override_content.map_or_else(
                 || {
                     let (opened_file, opened_size) = opened.ok_or_else(|| {
-                        LpmError::Registry(format!(
+                        LpmError::Internal(format!(
                             "publish source file was unavailable while packing `{}`",
                             candidate.archive_path
                         ))
@@ -1012,7 +995,7 @@ fn prepare_tarball_with_source_root_and_open_hook(
 
             accumulated = accumulated.saturating_add(actual_size);
             if accumulated > MAX_UNCOMPRESSED_TARBALL_BYTES {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Publish(format!(
                     "uncompressed tarball payload would exceed {} bytes (already at {} after `{}`) — \
                      reduce the publish set or split the package",
                     MAX_UNCOMPRESSED_TARBALL_BYTES, accumulated, candidate.archive_path,
@@ -1311,7 +1294,7 @@ fn push_tarball_candidate(
     candidate: TarballCandidate,
 ) -> Result<(), LpmError> {
     if candidates.len() >= MAX_PUBLISH_ARCHIVE_ENTRIES {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Publish(format!(
             "publish archive exceeds the {MAX_PUBLISH_ARCHIVE_ENTRIES}-entry limit"
         )));
     }
@@ -1329,7 +1312,7 @@ impl TarballSourceRoot {
         if let Some(expected) = self.identity {
             let current = DirectoryIdentity::from_directory(&directory).map_err(LpmError::Io)?;
             if current != expected {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Publish(format!(
                     "publish source directory changed while preparing the tarball: {}",
                     self.path.display()
                 )));
@@ -1378,9 +1361,12 @@ impl DirectoryIdentity {
 
 pub(crate) fn open_tarball_source_root(path: &Path) -> Result<Dir, LpmError> {
     open_directory_nofollow(path).map_err(|error| {
-        LpmError::Registry(format!(
-            "failed to open publish source directory {}: {error}",
-            path.display()
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "failed to open publish source directory {}: {error}",
+                path.display()
+            ),
         ))
     })
 }
@@ -1390,34 +1376,61 @@ pub(crate) fn open_tarball_source_file(
     relative: &Path,
     archive_path: &str,
 ) -> Result<(std::fs::File, u64), LpmError> {
+    open_source_file_nofollow(source_root, relative).map_err(|error| match error {
+        SourceFileOpenError::Unreachable(_) | SourceFileOpenError::NotRegularFile => {
+            unsafe_publish_file_error(archive_path)
+        }
+        SourceFileOpenError::Io(error) => LpmError::Io(error),
+    })
+}
+
+/// Why [`open_source_file_nofollow`] didn't open a file.
+#[derive(Debug)]
+pub(crate) enum SourceFileOpenError {
+    /// The path has a component that isn't a plain name, or a component
+    /// couldn't be opened without following a link: the operating system's
+    /// cause, where it gave one.
+    Unreachable(Option<std::io::Error>),
+    /// The path names something other than a regular file.
+    NotRegularFile,
+    /// Reading the source directory or the opened file failed.
+    Io(std::io::Error),
+}
+
+/// Opens `relative`, a path of plain names below `source_root`, for reading
+/// without following a link at any component, with its length when opened.
+pub(crate) fn open_source_file_nofollow(
+    source_root: &Dir,
+    relative: &Path,
+) -> Result<(std::fs::File, u64), SourceFileOpenError> {
     use cap_fs_ext::{
         DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _,
     };
 
     let mut components = relative.components().peekable();
-    let mut parent = source_root.try_clone().map_err(LpmError::Io)?;
+    let mut parent = source_root.try_clone().map_err(SourceFileOpenError::Io)?;
     while let Some(component) = components.next() {
         let std::path::Component::Normal(name) = component else {
-            return Err(unsafe_publish_file_error(archive_path));
+            return Err(SourceFileOpenError::Unreachable(None));
         };
         if components.peek().is_some() {
             parent = parent
                 .open_dir_nofollow(name)
-                .map_err(|_| unsafe_publish_file_error(archive_path))?;
+                .map_err(|error| SourceFileOpenError::Unreachable(Some(error)))?;
             continue;
         }
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No).nonblock(true);
         let file = parent
             .open_with(name, &options)
-            .map_err(|_| unsafe_publish_file_error(archive_path))?;
-        let metadata = file.metadata().map_err(LpmError::Io)?;
+            .map_err(|error| SourceFileOpenError::Unreachable(Some(error)))?;
+        let metadata = file.metadata().map_err(SourceFileOpenError::Io)?;
         if metadata_is_link_or_reparse(&metadata) || !metadata.is_file() {
-            return Err(unsafe_publish_file_error(archive_path));
+            return Err(SourceFileOpenError::NotRegularFile);
         }
         return Ok((file.into_std(), metadata.len()));
     }
-    Err(unsafe_publish_file_error(archive_path))
+    Err(SourceFileOpenError::Unreachable(None))
 }
 
 #[cfg(unix)]
@@ -1493,13 +1506,13 @@ fn open_directory_nofollow(path: &Path) -> std::io::Result<Dir> {
 }
 
 fn unsafe_publish_file_error(archive_path: &str) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Publish(format!(
         "publish file changed or became unsafe while packing `{archive_path}`"
     ))
 }
 
 fn publish_file_too_large(archive_path: &str, size: u64) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Publish(format!(
         "file `{archive_path}` size {size} exceeds per-file cap of {MAX_TARBALL_FILE_BYTES} bytes — \
          remove it from the publish set or add an exclusion in package.json `files`"
     ))
@@ -1541,7 +1554,7 @@ fn ensure_publish_secret_scan_complete(
     let Some(limit) = scan.limit_exceeded else {
         return Ok(());
     };
-    Err(LpmError::Registry(format!(
+    Err(LpmError::Publish(format!(
         "publish secret scan stopped at the {} {limit} limit; the artifact was not published",
         secret_scan_maximum(limit)
     )))
@@ -1641,7 +1654,7 @@ pub(crate) fn collect_package_files(
 ) -> Result<Vec<TarballFile>, LpmError> {
     let home = LpmHome::active()?;
     if home.is(&source_dir.dir_metadata()?, source_dir)? {
-        return Err(LpmError::Registry(
+        return Err(LpmError::LpmHome(
             "the package directory is the LPM home, which holds login and env secrets; \
              point LPM_HOME at another directory"
                 .to_owned(),
@@ -2025,9 +2038,12 @@ impl LpmHome {
             {
                 Ok(Self(None))
             }
-            Err(error) => Err(LpmError::Registry(format!(
-                "could not check where the LPM home {} is: {error}",
-                root.root().display()
+            Err(error) => Err(LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "could not check where the LPM home {} is: {error}",
+                    root.root().display()
+                ),
             ))),
         }
     }
@@ -2151,7 +2167,7 @@ fn is_npm_always_included_root_file(name: &str) -> bool {
 
 fn push_tarball_file(result: &mut Vec<TarballFile>, file: TarballFile) -> Result<(), LpmError> {
     if result.len() >= MAX_PUBLISH_ARCHIVE_ENTRIES {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Publish(format!(
             "publish archive exceeds the {MAX_PUBLISH_ARCHIVE_ENTRIES}-entry limit"
         )));
     }
@@ -2166,7 +2182,7 @@ fn validate_publish_archive_path(path: &Path) -> Result<(), LpmError> {
         .count()
         .saturating_add(TAR_ROOT_COMPONENTS);
     if depth > MAX_PUBLISH_ARCHIVE_PATH_DEPTH {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Publish(format!(
             "publish archive exceeds the {MAX_PUBLISH_ARCHIVE_PATH_DEPTH}-component nesting limit: {}",
             path.display()
         )));
@@ -2177,7 +2193,7 @@ fn validate_publish_archive_path(path: &Path) -> Result<(), LpmError> {
         .len()
         .saturating_add(TAR_ROOT_PREFIX_BYTES);
     if path_bytes > lpm_extractor::DEFAULT_MAX_ARCHIVE_PATH_BYTES {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Publish(format!(
             "publish archive path exceeds the {}-byte limit: {}",
             lpm_extractor::DEFAULT_MAX_ARCHIVE_PATH_BYTES,
             path.display()
@@ -2694,14 +2710,14 @@ fn load_cap_ignore(
         builder
             .add_line(Some(display_path.clone()), line)
             .map_err(|error| {
-                LpmError::Registry(format!(
+                LpmError::Publish(format!(
                     "invalid publish ignore rule in {}: {error}",
                     display_path.display()
                 ))
             })?;
     }
     builder.build().map(Some).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Publish(format!(
             "invalid publish ignore rules in {}: {error}",
             display_path.display()
         ))
@@ -3045,7 +3061,7 @@ fn collect_bundled_dependencies(
             &links_roots,
         )?
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::NotFound(format!(
                 "bundled dependency `{name}` is not installed in a verified project or LPM store layout; run `lpm install` before publishing"
             ))
         })?;
@@ -3181,7 +3197,7 @@ fn resolve_dependency_candidate(
     let mut parent_relative = PathBuf::new();
     while let Some(component) = components.next() {
         let std::path::Component::Normal(segment) = component else {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Publish(format!(
                 "invalid installed path for bundled dependency `{name}`"
             )));
         };
@@ -3209,14 +3225,14 @@ fn resolve_dependency_candidate(
             }));
         }
         if !metadata_is_link_or_reparse(&metadata) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Publish(format!(
                 "bundled dependency `{name}` is not an installed package directory: {}",
                 candidate_path.display()
             )));
         }
 
         let target = parent.read_link_contents(Path::new(segment)).map_err(|_| {
-            LpmError::Registry(format!(
+            LpmError::Publish(format!(
                 "bundled dependency `{name}` uses an unreadable linked package path: {}",
                 candidate_path.display()
             ))
@@ -3253,9 +3269,12 @@ fn resolve_dependency_candidate(
             base_path.join(&parent_relative).join(target)
         };
         let canonical_target = target_path.canonicalize().map_err(|error| {
-            LpmError::Registry(format!(
-                "bundled dependency `{name}` has an unreadable installed path {}: {error}",
-                candidate_path.display()
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "bundled dependency `{name}` has an unreadable installed path {}: {error}",
+                    candidate_path.display()
+                ),
             ))
         })?;
         if let Ok(project_relative) = canonical_target.strip_prefix(canonical_project_root)
@@ -3366,7 +3385,7 @@ pub(crate) fn open_cap_directory_path(
 }
 
 fn unverified_bundle_path(name: &str, candidate: &Path) -> LpmError {
-    LpmError::Registry(format!(
+    LpmError::Publish(format!(
         "bundled dependency `{name}` resolves outside the verified project and LPM store roots: {}",
         candidate.display()
     ))
@@ -3393,7 +3412,7 @@ impl BundledDependencyCollector<'_> {
     ) -> Result<(), LpmError> {
         if let Some(existing) = self.packed.get(archive_root) {
             if existing != package_root {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Publish(format!(
                     "bundled dependency archive path `{archive_root}` resolves to multiple installed packages"
                 )));
             }
@@ -3401,7 +3420,7 @@ impl BundledDependencyCollector<'_> {
         }
         if let Some(active_name) = self.active_roots.get(package_root) {
             if active_name != expected_name {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Publish(format!(
                     "bundled dependency `{expected_name}` resolved to a package with a different identity"
                 )));
             }
@@ -3424,7 +3443,7 @@ impl BundledDependencyCollector<'_> {
         archive_root: &str,
     ) -> Result<(), LpmError> {
         if self.home.is(&source_dir.dir_metadata()?, source_dir)? {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::LpmHome(format!(
                 "bundled dependency `{expected_name}` is the LPM home, which holds login and env secrets"
             )));
         }
@@ -3441,7 +3460,7 @@ impl BundledDependencyCollector<'_> {
                 &format!("{archive_root}/package.json"),
             )?;
             if manifest_size > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Publish(format!(
                     "bundled dependency `{expected_name}` package.json exceeds the {} byte limit",
                     lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
                 )));
@@ -3455,12 +3474,12 @@ impl BundledDependencyCollector<'_> {
                 )?;
             let manifest =
                 serde_json::from_str::<serde_json::Value>(&manifest_content).map_err(|error| {
-                    LpmError::Registry(format!(
+                    LpmError::Publish(format!(
                         "bundled dependency `{expected_name}` has an invalid package.json: {error}"
                     ))
                 })?;
             if manifest.get("name").and_then(|value| value.as_str()) != Some(expected_name) {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Publish(format!(
                     "bundled dependency `{expected_name}` resolved to a package with a different identity"
                 )));
             }
@@ -3511,7 +3530,7 @@ impl BundledDependencyCollector<'_> {
             )?;
             let Some(source) = source else {
                 if required {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::NotFound(format!(
                         "bundled dependency `{expected_name}` requires `{child}`, but it is not installed; run `lpm install` before publishing"
                     )));
                 }
@@ -3558,7 +3577,7 @@ fn collect_bundle_tree(
             Err(error) => return Err(LpmError::Io(error)),
         };
         if metadata_is_link_or_reparse(&metadata) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Publish(format!(
                 "bundled dependency contains an unsupported symlink: {}",
                 package_root.join(&relative).display()
             )));
@@ -3721,7 +3740,7 @@ pub(crate) fn rewrite_tarball_name_for_publish(
         },
     )?;
     let package_json_size = package_json_size.ok_or_else(|| {
-        LpmError::Registry("publish tarball is missing package/package.json".into())
+        LpmError::Internal("publish tarball is missing package/package.json".into())
     })?;
 
     let (buffered, hashes, len) = output.finish();
@@ -3729,7 +3748,7 @@ pub(crate) fn rewrite_tarball_name_for_publish(
         .into_inner()
         .map_err(|error| LpmError::Io(error.into_error()))?;
     let len = usize::try_from(len)
-        .map_err(|_| LpmError::Registry("prepared publish tarball is too large".into()))?;
+        .map_err(|_| LpmError::Internal("prepared publish tarball is too large".into()))?;
     Ok(Some(RewrittenTarball {
         file: std::sync::Mutex::new(file),
         len,
@@ -3790,14 +3809,14 @@ pub(crate) fn rewrite_workspace_deps_in_package_json_value(
         }
 
         lpm_workspace::resolve_workspace_protocol(&mut deps_map, workspace).map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Workspace(format!(
                 "failed to resolve workspace: protocol in {field}: {error}"
             ))
         })?;
 
         lpm_workspace::resolve_catalog_protocol(&mut deps_map, &workspace.root_package.catalogs)
             .map_err(|error| {
-                LpmError::Registry(format!(
+                LpmError::Workspace(format!(
                     "failed to resolve catalog: protocol in {field}: {error}"
                 ))
             })?;
@@ -4052,7 +4071,7 @@ fn write_json_publish_payload_prefix<W: std::io::Write>(
     for (index, (key, value)) in fields.iter().enumerate() {
         write_json_member_prefix(writer, key, index == 0)?;
         serde_json::to_writer(&mut *writer, value).map_err(|error| {
-            LpmError::Registry(format!("failed to serialize publish payload: {error}"))
+            LpmError::Internal(format!("failed to serialize publish payload: {error}"))
         })?;
     }
     write_json_member_prefix(writer, "_attachments", fields.is_empty())?;
@@ -4062,7 +4081,7 @@ fn write_json_publish_payload_prefix<W: std::io::Write>(
         .write_all(b"{\"content_type\":")
         .map_err(LpmError::Io)?;
     serde_json::to_writer(&mut *writer, tarball_content_type).map_err(|error| {
-        LpmError::Registry(format!("failed to serialize publish payload: {error}"))
+        LpmError::Internal(format!("failed to serialize publish payload: {error}"))
     })?;
     writer.write_all(b",\"data\":\"").map_err(LpmError::Io)
 }
@@ -4074,7 +4093,7 @@ fn write_json_publish_payload_suffix<W: std::io::Write>(
 ) -> Result<(), LpmError> {
     writer.write_all(b"\",\"length\":").map_err(LpmError::Io)?;
     serde_json::to_writer(&mut *writer, &tarball_length).map_err(|error| {
-        LpmError::Registry(format!("failed to serialize publish payload: {error}"))
+        LpmError::Internal(format!("failed to serialize publish payload: {error}"))
     })?;
     writer.write_all(b"}").map_err(LpmError::Io)?;
 
@@ -4084,15 +4103,15 @@ fn write_json_publish_payload_suffix<W: std::io::Write>(
             .write_all(b"{\"content_type\":")
             .map_err(LpmError::Io)?;
         serde_json::to_writer(&mut *writer, attachment.content_type).map_err(|error| {
-            LpmError::Registry(format!("failed to serialize publish payload: {error}"))
+            LpmError::Internal(format!("failed to serialize publish payload: {error}"))
         })?;
         writer.write_all(b",\"data\":").map_err(LpmError::Io)?;
         serde_json::to_writer(&mut *writer, attachment.data.as_ref()).map_err(|error| {
-            LpmError::Registry(format!("failed to serialize publish payload: {error}"))
+            LpmError::Internal(format!("failed to serialize publish payload: {error}"))
         })?;
         writer.write_all(b",\"length\":").map_err(LpmError::Io)?;
         serde_json::to_writer(&mut *writer, &attachment.length).map_err(|error| {
-            LpmError::Registry(format!("failed to serialize publish payload: {error}"))
+            LpmError::Internal(format!("failed to serialize publish payload: {error}"))
         })?;
         writer.write_all(b"}").map_err(LpmError::Io)?;
     }
@@ -4106,7 +4125,7 @@ fn write_json_publish_payload_infix<W: std::io::Write>(
 ) -> Result<(), LpmError> {
     writer.write_all(b"\",\"length\":").map_err(LpmError::Io)?;
     serde_json::to_writer(&mut *writer, &tarball_length).map_err(|error| {
-        LpmError::Registry(format!("failed to serialize publish payload: {error}"))
+        LpmError::Internal(format!("failed to serialize publish payload: {error}"))
     })?;
     writer.write_all(b"}").map_err(LpmError::Io)?;
     write_json_member_prefix(writer, &attachment.key, false)?;
@@ -4114,7 +4133,7 @@ fn write_json_publish_payload_infix<W: std::io::Write>(
         .write_all(b"{\"content_type\":")
         .map_err(LpmError::Io)?;
     serde_json::to_writer(&mut *writer, attachment.content_type).map_err(|error| {
-        LpmError::Registry(format!("failed to serialize publish payload: {error}"))
+        LpmError::Internal(format!("failed to serialize publish payload: {error}"))
     })?;
     writer.write_all(b",\"data\":").map_err(LpmError::Io)
 }
@@ -4125,7 +4144,7 @@ fn write_json_publish_payload_final_suffix<W: std::io::Write>(
 ) -> Result<(), LpmError> {
     writer.write_all(b",\"length\":").map_err(LpmError::Io)?;
     serde_json::to_writer(&mut *writer, &attachment_length).map_err(|error| {
-        LpmError::Registry(format!("failed to serialize publish payload: {error}"))
+        LpmError::Internal(format!("failed to serialize publish payload: {error}"))
     })?;
     writer.write_all(b"}}}").map_err(LpmError::Io)
 }
@@ -4139,7 +4158,7 @@ fn write_json_member_prefix<W: std::io::Write>(
         writer.write_all(b",").map_err(LpmError::Io)?;
     }
     serde_json::to_writer(&mut *writer, key).map_err(|error| {
-        LpmError::Registry(format!("failed to serialize publish payload: {error}"))
+        LpmError::Internal(format!("failed to serialize publish payload: {error}"))
     })?;
     writer.write_all(b":").map_err(LpmError::Io)
 }
@@ -6986,7 +7005,7 @@ mod tests {
 
         assert_eq!(
             error,
-            "registry error: publish file changed or became unsafe while packing `node_modules/foo/package.json`"
+            "publish error: publish file changed or became unsafe while packing `node_modules/foo/package.json`"
         );
     }
 

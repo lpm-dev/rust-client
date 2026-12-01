@@ -19,13 +19,14 @@ pub(crate) use npm_artifact::prepare_npm_target_artifact;
 pub use orchestrator::run;
 pub(crate) use orchestrator::{
     PreparedPublish, PublishExecutionReport, PublishIntent, PublishTargetPreflight,
-    ReleasePreflightPermits, ReleasePublishClients, execute_prepared_for_release,
+    ReleasePreflightPermits, ReleasePublishClients, TARGETS_FAILED, execute_prepared_for_release,
     finish_release_publish_preparation, plan_publish_intent_from_source,
     prepare_intent_with_workspace_lock_held, validate_intent_with_workspace_lock_held,
     with_publish_install_lock_for_project,
 };
+pub(crate) use output::format_failure_help;
 pub(crate) use prepare::{
-    PublishManifest, PublishSource, bundled_lpm_json, prepare_publish_project,
+    PublishManifest, PublishSource, bundled_lpm_json, lpm_json_refusal, prepare_publish_project,
     read_publish_manifest_from_source, select_publish_projection, shipped_lpm_json,
     validate_publish_tarball_size, validate_publish_version,
 };
@@ -37,10 +38,11 @@ pub(crate) use quality_gate::{quality_json, run_publish_quality_gate};
 pub(crate) use secret_scan::run_publish_secret_scan;
 #[allow(unused_imports)]
 pub use target::resolve_targets;
+pub(crate) use target::{check_publish_registry_flag, check_target_flag_conflicts};
 #[allow(unused_imports)]
 pub(crate) use types::{
     NpmTargetArtifactInput, ProvenanceContext, PublishProject, PublishQualityGateInput,
-    PublishResult, PublishTarget, ResolvedProvenance,
+    PublishResult, PublishTarget, ReportedFailure, ResolvedProvenance,
 };
 pub(crate) use version_data::build_publish_version_data;
 

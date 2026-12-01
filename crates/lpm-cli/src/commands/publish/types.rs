@@ -354,13 +354,49 @@ fn swift_rejection_error(rejection: &SwiftReleaseState) -> String {
     )
 }
 
+/// Why a publish target or a release's package didn't publish, as its
+/// result reports it: what a command failing with the same error would.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedFailure {
+    pub message: String,
+    /// The error's `error_code`.
+    pub code: &'static str,
+    /// What to do about it, where the error says.
+    pub help: Option<String>,
+}
+
+impl ReportedFailure {
+    pub(crate) fn from_error(error: &LpmError) -> Self {
+        Self {
+            message: error.to_string(),
+            code: error.error_code(),
+            help: miette::Diagnostic::help(error).map(|help| help.to_string()),
+        }
+    }
+
+    /// A failure with `message` under `code`, which no error carries.
+    pub(crate) fn new(message: impl Into<String>, code: &'static str) -> Self {
+        Self {
+            message: message.into(),
+            code,
+            help: None,
+        }
+    }
+
+    /// An npm-compatible registry's refusal of the upload, which the npm
+    /// publish reports as text alone.
+    pub(super) fn npm_refusal(message: String) -> Self {
+        Self::new(message, "publish")
+    }
+}
+
 /// Result of publishing to a single registry.
 #[derive(Debug)]
 pub struct PublishResult {
     pub warnings: Vec<String>,
     pub target: String,
     pub success: bool,
-    pub error: Option<String>,
+    pub error: Option<ReportedFailure>,
     pub auth: Option<&'static str>,
     pub publication_status: Option<LpmPublicationStatus>,
     pub current_latest_version: Option<String>,

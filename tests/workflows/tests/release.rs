@@ -466,6 +466,222 @@ fn bare_release_apply_and_publish_recover_a_pending_journal_before_refusing_the_
     }
 }
 
+/// Points `packages/core` of `project`'s npm publishes at `npm_registry`,
+/// with a token for it, and answers its packument there with `versions`.
+async fn publish_core_to_npm_at(
+    project: &TempProject,
+    npm_registry: &MockServer,
+    versions: serde_json::Value,
+) {
+    project.write_file(
+        "packages/core/lpm.json",
+        &format!(
+            r#"{{"publish":{{"npm":{{"registry":"{}"}}}}}}"#,
+            npm_registry.uri()
+        ),
+    );
+    let login = lpm(project)
+        .args([
+            "--json",
+            "login",
+            "--login-registry",
+            &npm_registry.uri(),
+            "--token",
+            "release-npm-flag-token",
+        ])
+        .output()
+        .expect("store the npm registry's token");
+    assert!(login.status.success(), "{login:?}");
+    Mock::given(method("GET"))
+        .and(path("/core"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "core",
+            "versions": versions,
+        })))
+        .mount(npm_registry)
+        .await;
+}
+
+#[tokio::test]
+async fn release_publish_target_flags_that_leave_out_lpm_make_min_score_a_usage_error() {
+    let project = workspace_project();
+    let npm_registry = MockServer::start().await;
+    publish_core_to_npm_at(&project, &npm_registry, serde_json::json!({})).await;
+
+    let output = lpm(&project)
+        .args([
+            "release",
+            "publish",
+            "--filter",
+            "core",
+            "--npm",
+            "--min-score",
+            "50",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run lpm release publish");
+
+    assert_eq!(output.status.code(), Some(2));
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "usage", "{json}");
+    assert_eq!(json["kind"], "argument_conflict", "{json}");
+}
+
+#[tokio::test]
+async fn release_publish_recovers_an_interrupted_apply_before_refusing_conflicting_target_flags() {
+    let project = workspace_project();
+    interrupt_release_apply_after_first_manifest(&project);
+    let npm_registry = MockServer::start().await;
+    publish_core_to_npm_at(&project, &npm_registry, serde_json::json!({})).await;
+
+    let output = lpm(&project)
+        .args([
+            "release",
+            "publish",
+            "--filter",
+            "core",
+            "--npm",
+            "--min-score",
+            "50",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run lpm release publish");
+
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(output.status.code(), Some(2), "{json}");
+    assert_eq!(json["error_code"], "usage", "{json}");
+    assert_eq!(json["kind"], "argument_conflict", "{json}");
+    assert_eq!(
+        read_package_json(&project, "packages/core/package.json")["version"],
+        "1.2.3",
+        "release publish must roll back the interrupted apply first"
+    );
+    assert!(
+        !project
+            .path()
+            .join(".lpm/release-apply/journal.json")
+            .exists(),
+        "release publish must clear the recovered journal"
+    );
+}
+
+#[tokio::test]
+async fn release_publish_skips_published_members_whatever_flags_only_an_upload_would_refuse() {
+    let project = workspace_project();
+    let npm_registry = MockServer::start().await;
+    publish_core_to_npm_at(
+        &project,
+        &npm_registry,
+        serde_json::json!({ "1.2.3": { "name": "core", "version": "1.2.3" } }),
+    )
+    .await;
+
+    let output = lpm(&project)
+        .args([
+            "release",
+            "publish",
+            "--filter",
+            "core",
+            "--npm",
+            "--min-score",
+            "50",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run lpm release publish");
+
+    let json = parse_json_output(&output.stdout);
+    assert!(output.status.success(), "{json}");
+    assert_eq!(json["results"][0]["status"], "skipped", "{json}");
+    assert_eq!(json["results"][0]["reason"], "already_published", "{json}");
+
+    let project = TempProject::empty(
+        r#"{"name":"root","private":true,"version":"0.0.0","workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/published/package.json",
+        r#"{"name":"@lpm.dev/acme.published","version":"1.0.0"}"#,
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(PUBLISH_PREFLIGHT_PATH))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": "Version 1.0.0 already exists. You cannot overwrite versions.",
+            "code": "VERSION_EXISTS",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let output = lpm_with_registry(&project, &server.uri())
+        .args([
+            "release",
+            "publish",
+            "--all",
+            "--lpm",
+            "--provenance-file",
+            "absent.sigstore",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run lpm release publish");
+
+    let json = parse_json_output(&output.stdout);
+    assert!(output.status.success(), "{json}");
+    assert_eq!(json["results"][0]["status"], "skipped", "{json}");
+    assert_eq!(json["results"][0]["reason"], "already_published", "{json}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn release_publish_refuses_a_provenance_file_with_the_lpm_flag_once_a_member_needs_publishing()
+ {
+    let project = TempProject::empty(
+        r#"{"name":"root","private":true,"version":"0.0.0","workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/fresh/package.json",
+        r#"{"name":"@lpm.dev/acme.fresh","version":"1.0.0"}"#,
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(PUBLISH_PREFLIGHT_PATH))
+        .respond_with(AvailableLpmPublishPreflight)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let output = lpm_with_registry(&project, &server.uri())
+        .args([
+            "release",
+            "publish",
+            "--all",
+            "--lpm",
+            "--provenance-file",
+            "absent.sigstore",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run lpm release publish");
+
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(output.status.code(), Some(2), "{json}");
+    assert_eq!(json["error_code"], "usage", "{json}");
+    assert_eq!(json["kind"], "argument_conflict", "{json}");
+    server.verify().await;
+}
+
 #[test]
 fn release_plan_without_a_bump_or_change_files_reports_the_release_code() {
     let project = workspace_project();
@@ -1880,7 +2096,9 @@ async fn release_publish_redacts_lpm_dev_s_reflection_of_its_bearer_from_a_refus
             r#"{"name":"@lpm.dev/acme.reflected","version":"1.0.0"}"#,
         );
         let server = MockServer::start().await;
-        let reflected = format!("Authorization: Bearer {token} may not publish");
+        let reflected = format!(
+            "Authorization: Bearer {token} may not publish; approve it at https://approve-user:approve-secret@approvals.example.test/publish?signature=approve-signature"
+        );
         let response = if json_body {
             ResponseTemplate::new(status).set_body_json(serde_json::json!({ "error": reflected }))
         } else {
@@ -1906,10 +2124,12 @@ async fn release_publish_redacts_lpm_dev_s_reflection_of_its_bearer_from_a_refus
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(!output.status.success(), "{status}: {stdout}");
-            assert!(
-                !stdout.contains(token) && !stderr.contains(token),
-                "bearer leaked ({status}, JSON body: {json_body}, --json: {json})\nstdout: {stdout}\nstderr: {stderr}"
-            );
+            for secret in [token, "approve-user", "approve-secret", "approve-signature"] {
+                assert!(
+                    !stdout.contains(secret) && !stderr.contains(secret),
+                    "{secret} leaked ({status}, JSON body: {json_body}, --json: {json})\nstdout: {stdout}\nstderr: {stderr}"
+                );
+            }
             if json_body {
                 assert!(
                     format!("{stdout}{stderr}").contains("Bearer <redacted> may not publish"),
@@ -3008,6 +3228,10 @@ async fn release_publish_refuses_manifest_drift_after_remote_preflight() {
             .is_some_and(|error| error.contains("changed after release publish preflight")),
         "release publish used stale prepared state: {envelope:#}"
     );
+    assert_eq!(
+        envelope["results"][0]["error_code"], "release",
+        "{envelope:#}"
+    );
 }
 
 #[tokio::test]
@@ -3699,11 +3923,13 @@ async fn release_publish_reports_completed_and_unattempted_packages_after_failur
           "path": "[@lpm.dev/acme.app]",
           "status": "failed",
           "error": "one or more publish targets failed",
+          "error_code": "publish",
           "targets": [
             {
               "registry": "lpm",
               "success": false,
               "error": "[registry] answered 500 Internal Server Error: simulated registry failure",
+              "error_code": "http",
               "duration_ms": "[duration]"
             }
           ]
@@ -3719,6 +3945,63 @@ async fn release_publish_reports_completed_and_unattempted_packages_after_failur
       "warning": "Publishing is not transactional. Successful uploads were not rolled back; retry only failed and not-attempted packages."
     }
     "###);
+}
+
+#[tokio::test]
+async fn release_publish_json_reports_a_member_s_second_factor_refusal_for_the_release_command() {
+    let project = TempProject::empty(
+        r#"{"name":"root","private":true,"version":"0.0.0","workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/guarded/package.json",
+        r#"{"name":"@lpm.dev/acme.guarded","version":"1.0.0"}"#,
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(PUBLISH_PREFLIGHT_PATH))
+        .respond_with(AvailableLpmPublishPreflight)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "username": "test@example.com",
+            "profile_username": "acme",
+            "mfa_enabled": true,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let output = lpm_with_registry(&project, &server.uri())
+        .args(["release", "publish", "--all", "--lpm", "--yes", "--json"])
+        .output()
+        .expect("run release publish for an account that needs a code");
+
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+    let member = &envelope["results"][0];
+    assert_eq!(member["status"], "failed", "{envelope:#}");
+    assert_eq!(member["error_code"], "publish", "{envelope:#}");
+    let target = &member["targets"][0];
+    assert_eq!(target["error_code"], "otp_required", "{envelope:#}");
+    assert!(
+        target["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("`lpm release publish`")),
+        "{envelope:#}"
+    );
+    assert!(
+        target["help"]
+            .as_str()
+            .is_some_and(|help| help.contains("`--otp <CODE>`")),
+        "{envelope:#}"
+    );
+    server.verify().await;
 }
 
 #[tokio::test]

@@ -497,8 +497,46 @@ fn resolve_targets_rejects_unknown_entries() {
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(err.contains("unknown publish registries"));
-    assert!(err.contains("nmm"));
-    assert!(err.contains("typo"));
+    assert!(err.contains("publish.registries[0]"), "{err}");
+    assert!(err.contains("publish.registries[1]"), "{err}");
+}
+
+#[test]
+fn unknown_publish_registries_leave_credential_shaped_entries_out_of_the_error() {
+    let config = lpm_json::PublishConfig {
+        registries: vec![
+            "npm".into(),
+            "nmm".into(),
+            "//registry.corp.test/:_authToken=publish-entry-token".into(),
+            "registry.corp.test/?token=publish-entry-query".into(),
+            "npm_publishentrybaretoken".into(),
+            "shortentrytoken9".into(),
+        ],
+        lpm: None,
+        npm: None,
+        github: None,
+        gitlab: None,
+    };
+
+    let error = resolve_targets(false, false, false, false, None, Some(&config)).unwrap_err();
+
+    let message = error.to_string();
+    for entry in [
+        "nmm",
+        "publish-entry-token",
+        "publish-entry-query",
+        "publishentrybaretoken",
+        "shortentrytoken9",
+    ] {
+        assert!(!message.contains(entry), "{message}");
+    }
+    assert!(
+        message.contains(
+            "publish.registries[1], publish.registries[2], publish.registries[3], publish.registries[4], publish.registries[5]"
+        ),
+        "{message}"
+    );
+    assert_eq!(error.error_code(), "publish");
 }
 
 #[test]
@@ -1439,9 +1477,10 @@ fn resolve_targets_all_invalid_entries_errors() {
     let result = resolve_targets(false, false, false, false, None, Some(&config));
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
-    assert!(err.contains("nmm"));
-    assert!(err.contains("githb"));
-    assert!(err.contains("foobar"));
+    assert!(
+        err.contains("publish.registries[0], publish.registries[1], publish.registries[2]"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -1457,7 +1496,10 @@ fn resolve_targets_mixed_valid_and_invalid_errors() {
     let result = resolve_targets(false, false, false, false, None, Some(&config));
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
-    assert!(err.contains("typo"));
+    assert!(
+        err.contains("unknown publish registries in lpm.json: publish.registries[1]."),
+        "{err}"
+    );
 }
 
 #[test]

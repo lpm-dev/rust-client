@@ -1,11 +1,12 @@
-use super::npm_artifact::prepare_npm_target_artifact;
+use super::npm_artifact::{prepare_npm_target_artifact, sigstore_signing_failed};
 use super::output::{
-    DryRunSummary, format_lpm_publication_notice, format_multi_publish_partial_summary,
-    format_multi_publish_success_summary, format_publish_retry_detail,
-    format_single_publish_success_summary, format_swift_preparation_hint, format_upload_message,
-    lpm_visibility, print_dry_run_summary, print_swift_release_rejection, print_tarball_contents,
-    print_upload_details, publish_check_json, publish_detail, publish_result_json,
-    tarball_files_json, visibility_from_access,
+    DryRunSummary, format_failure_help, format_lpm_publication_notice,
+    format_multi_publish_partial_summary, format_multi_publish_success_summary,
+    format_publish_retry_detail, format_single_publish_success_summary,
+    format_swift_preparation_hint, format_upload_message, lpm_visibility, print_dry_run_summary,
+    print_swift_release_rejection, print_tarball_contents, print_upload_details,
+    publish_check_json, publish_detail, publish_result_json, tarball_files_json,
+    visibility_from_access,
 };
 #[cfg(test)]
 use super::prepare::read_publish_manifest;
@@ -21,13 +22,16 @@ use super::provenance::{
 use super::quality_gate::{quality_json, run_publish_quality_gate};
 use super::secret_scan::run_publish_secret_scan;
 use super::skills::compute_published_skills_digest;
-use super::target::resolve_targets;
+use super::target::{MIN_SCORE_NEEDS_LPM, WAIT_NEEDS_LPM, check_target_flags, resolve_targets};
 use super::types::{
     LpmPublicationStatus, NpmTargetArtifact, NpmTargetArtifactInput, PublicationFailure,
     PublicationWaitResult, PublishProject, PublishQualityGateInput, PublishResult, PublishTarget,
-    ResolvedProvenance, hold_explanation,
+    ReportedFailure, ResolvedProvenance, hold_explanation,
 };
-use super::upload_lpm::{LpmPublishBody, OtpFailure, lpm_second_factor, publish_to_lpm};
+use super::upload_lpm::{
+    LpmPublishBody, OtpFailure, PUBLISH_COMMAND, RELEASE_PUBLISH_COMMAND, lpm_second_factor,
+    publish_to_lpm,
+};
 use super::version_data::{build_publish_version_data, integrity_to_sha512_hex};
 use super::wait::{DEFAULT_PUBLICATION_WAIT_TIMEOUT, wait_for_lpm_publication_with_oidc};
 use crate::commands::skills::author;
@@ -39,6 +43,33 @@ use lpm_registry::{PublishPreflightVerdict, RegistryClient};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// Names the package a failed Trusted Publisher exchange was for, keeping
+/// the failure's own code.
+fn trusted_publisher_exchange_failed(error: LpmError, package: &str) -> LpmError {
+    relayed_with_context(
+        error,
+        &format!("Trusted Publisher exchange for {package}"),
+        format_args!("Trusted Publisher exchange failed for {package}"),
+    )
+}
+
+/// An error a publish step relays with what the step was doing, keeping the
+/// error's own code: a registry's answer names `subject`, and any other
+/// error carries `context` in its message, or in a warning when its message
+/// can't carry it.
+fn relayed_with_context(
+    error: LpmError,
+    subject: &str,
+    context: std::fmt::Arguments<'_>,
+) -> LpmError {
+    match error {
+        LpmError::RegistryHttp(ref answer) if answer.subject.is_none() => {
+            error.with_registry_subject(subject)
+        }
+        error => crate::commands::npmrc::report_note(error.with_note(context)),
+    }
+}
 
 struct NpmFilePreflightInput<'a> {
     provenance_request: &'a ProvenanceRequest,
@@ -113,28 +144,31 @@ impl ReleasePublishClients {
         })
     }
 
-    async fn exchange_registry_publish_token(
-        &self,
-        registry_url: &str,
-        package_name: &str,
+    /// The release's Trusted Publisher exchange of its CI identity for a
+    /// publish token for `package_name`, or `None` when the release has no
+    /// CI identity to exchange.
+    fn registry_publish_token_exchange<'a>(
+        &'a self,
+        registry_url: &'a str,
+        package_name: &'a str,
         publication_wait_timeout: Option<std::time::Duration>,
-    ) -> Result<oidc::OidcToken, LpmError> {
-        let client = self.registry_oidc.as_ref().ok_or_else(|| {
-            LpmError::Registry("release registry OIDC client is unavailable".into())
-        })?;
-        oidc::validate_registry_exchange_url(registry_url)?;
-        let provider_jwt = self
-            .registry_provider_jwt
-            .get_or_try_init(oidc::resolve_registry_exchange_jwt)
-            .await?;
-        oidc::exchange_publish_oidc_token_with_client_and_jwt(
-            client,
-            registry_url,
-            package_name,
-            provider_jwt,
-            publication_wait_timeout,
-        )
-        .await
+    ) -> Option<impl std::future::Future<Output = Result<oidc::OidcToken, LpmError>> + 'a> {
+        let client = self.registry_oidc.as_ref()?;
+        Some(async move {
+            oidc::validate_registry_exchange_url(registry_url)?;
+            let provider_jwt = self
+                .registry_provider_jwt
+                .get_or_try_init(oidc::resolve_registry_exchange_jwt)
+                .await?;
+            oidc::exchange_publish_oidc_token_with_client_and_jwt(
+                client,
+                registry_url,
+                package_name,
+                provider_jwt,
+                publication_wait_timeout,
+            )
+            .await
+        })
     }
 }
 
@@ -190,13 +224,16 @@ pub(crate) struct PreparedPublish {
     publish_lifecycle_dir: PathBuf,
 }
 
+/// What a publish reports when a target it published to failed.
+pub(crate) const TARGETS_FAILED: &str = "one or more publish targets failed";
+
 pub(crate) struct PublishExecutionReport {
     pub(crate) success: bool,
     pub(crate) results: Vec<serde_json::Value>,
     json_output: bool,
     any_upload_failed: bool,
     publication_failure: Option<PublicationFailure>,
-    lifecycle_error: Option<String>,
+    lifecycle_error: Option<ReportedFailure>,
 }
 
 impl PublishExecutionReport {
@@ -218,9 +255,7 @@ impl PublishExecutionReport {
         if self.json_output || self.lifecycle_error.is_some() {
             Err(LpmError::ExitCode(1))
         } else if self.any_upload_failed {
-            Err(LpmError::Registry(
-                "one or more publish targets failed".into(),
-            ))
+            Err(LpmError::Publish(TARGETS_FAILED.into()))
         } else if let Some(failure) = self.publication_failure {
             Err(LpmError::Registry(failure.summary().into()))
         } else {
@@ -228,17 +263,22 @@ impl PublishExecutionReport {
         }
     }
 
-    pub(crate) fn failure_summary(&self) -> String {
+    /// Why the publish failed, as a release's result for the package
+    /// reports it.
+    pub(crate) fn failure(&self) -> ReportedFailure {
         if let Some(error) = &self.lifecycle_error {
-            return lpm_common::sanitize_terminal_inline(error).into_owned();
+            return ReportedFailure {
+                message: lpm_common::sanitize_terminal_inline(&error.message).into_owned(),
+                ..error.clone()
+            };
         }
         if self.any_upload_failed {
-            return "one or more publish targets failed".into();
+            return ReportedFailure::new(TARGETS_FAILED, "publish");
         }
         if let Some(failure) = self.publication_failure {
-            return failure.summary().into();
+            return ReportedFailure::new(failure.summary(), "registry");
         }
-        "publish failed".into()
+        ReportedFailure::new("publish failed", "publish")
     }
 }
 
@@ -304,22 +344,18 @@ impl PublishIntent {
         permits: &ReleasePreflightPermits,
     ) -> Result<PublishTargetPreflight, LpmError> {
         let resolved = self.targets.get(target_index).ok_or_else(|| {
-            LpmError::Registry("release publish preflight target index is invalid".into())
+            LpmError::Internal("release publish preflight target index is invalid".into())
         })?;
         let version_exists = match &resolved.target {
             PublishTarget::Lpm => {
                 let light_permit = permits.acquire_light().await?;
                 let oidc_client;
-                let client = if clients.registry_oidc.is_some() {
-                    let oidc_token = clients
-                        .exchange_registry_publish_token(client.base_url(), &resolved.name, None)
-                        .await
-                        .map_err(|error| {
-                            LpmError::Registry(format!(
-                                "Trusted Publisher exchange failed for {}: {error}",
-                                resolved.name
-                            ))
-                        })?;
+                let client = if let Some(exchange) =
+                    clients.registry_publish_token_exchange(client.base_url(), &resolved.name, None)
+                {
+                    let oidc_token = exchange.await.map_err(|error| {
+                        trusted_publisher_exchange_failed(error, &resolved.name)
+                    })?;
                     oidc_client = client
                         .clone_with_config()
                         .with_token_override(oidc_token.token);
@@ -351,7 +387,17 @@ impl PublishIntent {
                 }
                 // Any other refusal is the error the request's failure is,
                 // as `--json` reports it.
-                if !verdict.into_result()?.package_exists {
+                let accepted = verdict.into_result().map_err(|error| {
+                    relayed_with_context(
+                        error,
+                        &preflight_subject(&resolved.name, &self.package_version),
+                        format_args!(
+                            "LPM.dev publish preflight failed for {}@{}",
+                            resolved.name, self.package_version
+                        ),
+                    )
+                })?;
+                if !accepted.package_exists {
                     false
                 } else {
                     let _metadata_permit = permits.acquire_heavy_metadata().await?;
@@ -376,7 +422,7 @@ impl PublishIntent {
             | PublishTarget::GitLab
             | PublishTarget::Custom(_) => {
                 let endpoint = resolved.npm_endpoint.as_ref().ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::Internal(format!(
                         "no npm-compatible endpoint resolved for {}",
                         resolved.target.display_name()
                     ))
@@ -385,7 +431,7 @@ impl PublishIntent {
                     .npm_preflight
                     .as_ref()
                     .ok_or_else(|| {
-                        LpmError::Registry("npm publish preflight client is unavailable".into())
+                        LpmError::Internal("npm publish preflight client is unavailable".into())
                     })?
                     .for_registry(&endpoint.registry_url)
                     .await?;
@@ -464,7 +510,7 @@ impl ReleasePreflightPermits {
 
     pub(crate) async fn acquire_light(&self) -> Result<ReleasePreflightGuard<'_>, LpmError> {
         let request = self.requests.acquire().await.map_err(|_| {
-            LpmError::Registry("release preflight scheduler closed unexpectedly".into())
+            LpmError::Internal("release preflight scheduler closed unexpectedly".into())
         })?;
         Ok(ReleasePreflightGuard {
             _request: request,
@@ -478,10 +524,10 @@ impl ReleasePreflightPermits {
         // Acquire heavy_metadata before requests so waiting packument fetches
         // never hold an HTTP slot idle while queued behind another packument.
         let heavy = self.heavy_metadata.acquire().await.map_err(|_| {
-            LpmError::Registry("release preflight scheduler closed unexpectedly".into())
+            LpmError::Internal("release preflight scheduler closed unexpectedly".into())
         })?;
         let request = self.requests.acquire().await.map_err(|_| {
-            LpmError::Registry("release preflight scheduler closed unexpectedly".into())
+            LpmError::Internal("release preflight scheduler closed unexpectedly".into())
         })?;
         Ok(ReleasePreflightGuard {
             _request: request,
@@ -558,7 +604,7 @@ fn publish_intent_from_manifest(
     for target in targets {
         let key = target.key();
         let name = target_names.get(&key).cloned().ok_or_else(|| {
-            LpmError::Registry(format!("no name resolved for {}", target.display_name()))
+            LpmError::Internal(format!("no name resolved for {}", target.display_name()))
         })?;
         let npm_endpoint =
             resolve_npm_compatible_publish_endpoint(&target, manifest.publish_config.as_ref())?;
@@ -569,7 +615,7 @@ fn publish_intent_from_manifest(
         });
     }
     let publish_config = serde_json::to_vec(&manifest.publish_config).map_err(|error| {
-        LpmError::Registry(format!("failed to fingerprint publish config: {error}"))
+        LpmError::Internal(format!("failed to fingerprint publish config: {error}"))
     })?;
     let projected_manifest_fingerprint = projected_manifest_fingerprint(manifest, workspace)?;
     Ok(PublishIntent {
@@ -618,7 +664,7 @@ pub(super) fn validate_publish_intent(
         } else {
             "publish inputs"
         };
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Release(format!(
             "{subject} for {} changed after release publish preflight; retry the command",
             project_dir.display(),
         )));
@@ -636,7 +682,7 @@ fn projected_manifest_fingerprint(
         return Ok(Sha256::digest(source).into());
     }
     let projected = serde_json::to_vec_pretty(&projected).map_err(|error| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "failed to fingerprint projected package.json: {error}"
         ))
     })?;
@@ -662,7 +708,7 @@ fn resolve_publish_targets(
     )?;
     const MAX_REGISTRIES: usize = 5;
     if targets.len() > MAX_REGISTRIES {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Publish(format!(
             "too many target registries ({}, max {MAX_REGISTRIES})",
             targets.len()
         )));
@@ -676,12 +722,12 @@ fn resolve_publish_targets(
             continue;
         };
         let endpoint = super::target::normalized_custom_publish_endpoint(&endpoint.registry_url)
-            .ok_or_else(|| LpmError::Registry("invalid publish registry endpoint".into()))?;
+            .ok_or_else(|| LpmError::Internal("invalid publish registry endpoint".into()))?;
         let name = target_names.get(&target.key()).ok_or_else(|| {
-            LpmError::Registry("publish target has no resolved package name".into())
+            LpmError::Internal("publish target has no resolved package name".into())
         })?;
         if let Some(previous) = destinations.insert((endpoint, name), target.display_name()) {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Publish(format!(
                 "{previous} and {} resolve to the same publication destination for {name}; select only one target",
                 target.display_name()
             )));
@@ -713,6 +759,15 @@ pub async fn run(
     no_provenance: bool,
     provenance_file: Option<&Path>,
 ) -> Result<(), LpmError> {
+    check_target_flags(
+        cli_npm,
+        cli_lpm,
+        cli_github,
+        cli_gitlab,
+        cli_registry,
+        min_score,
+        wait_for_publication,
+    )?;
     let publish_source = PublishSource::open(project_dir)?;
     let project_dir = publish_source.project_dir().to_path_buf();
     let transaction_root = select_publish_transaction_root(&project_dir, &publish_source)?;
@@ -883,7 +938,7 @@ fn ensure_publish_transaction_root_unchanged(
 ) -> Result<(), LpmError> {
     let current = select_publish_transaction_root(project_dir, publish_source)?;
     if current.path != expected.path || current.identity != expected.identity {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Publish(format!(
             "publish project scope changed while waiting for the transaction lock ({} -> {}); retry the command",
             expected.path.display(),
             current.path.display()
@@ -1099,15 +1154,10 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
 
     let targets_lpm = targets.contains(&PublishTarget::Lpm);
     if min_score.is_some() && !targets_lpm {
-        return Err(LpmError::Registry(
-            "--min-score requires publishing to the LPM registry, which runs the quality gate"
-                .into(),
-        ));
+        return Err(LpmError::Publish(MIN_SCORE_NEEDS_LPM.into()));
     }
     if wait_for_publication && !targets_lpm {
-        return Err(LpmError::Registry(
-            "--wait requires publishing to the LPM registry".into(),
-        ));
+        return Err(LpmError::Publish(WAIT_NEEDS_LPM.into()));
     }
     let publication_wait_timeout = wait_for_publication.then(|| {
         wait_timeout_seconds.map_or(
@@ -1131,7 +1181,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
                     lpm_common::sanitize_terminal_inline(&issue.rule_id)
                 ));
             }
-            return Err(LpmError::Registry(
+            return Err(LpmError::Skills(
                 "skills contain blocked security patterns".into(),
             ));
         }
@@ -1140,7 +1190,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
             for error in &validation.errors {
                 install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(error));
             }
-            return Err(LpmError::Registry(
+            return Err(LpmError::Skills(
                 "skills validation failed — fix errors above".into(),
             ));
         }
@@ -1217,7 +1267,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         provenance_file,
     )?;
     if matches!(provenance_request, ProvenanceRequest::File(_)) && targets_lpm {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Publish(
             "--provenance-file is only supported for npm-compatible publish targets".into(),
         ));
     }
@@ -1227,12 +1277,12 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
                 continue;
             }
             let npm_name_str = target_names.get(&target.key()).ok_or_else(|| {
-                LpmError::Registry(format!("no name resolved for {}", target.display_name()))
+                LpmError::Internal(format!("no name resolved for {}", target.display_name()))
             })?;
             let (npm_access, _) =
                 resolve_npm_target_access(target, npm_config, github_config, gitlab_config);
             if npm_access != "public" {
-                return Err(LpmError::Registry(format!(
+                return Err(LpmError::Publish(format!(
                     "npm provenance requires public access for {npm_name_str}. \
                      Set publish.npm.access to \"public\" or omit restricted access."
                 )));
@@ -1281,19 +1331,19 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
     let mut final_secret_scans = Vec::with_capacity(targets.len().saturating_add(1));
     if !allow_secrets {
         let base_secret_scan = secret_scan.as_ref().ok_or_else(|| {
-            LpmError::Registry("base publish artifact was prepared without a secret scan".into())
+            LpmError::Internal("base publish artifact was prepared without a secret scan".into())
         })?;
         final_secret_scans.push(base_secret_scan);
         for target in &targets {
             let target_name = target_names.get(&target.key()).ok_or_else(|| {
-                LpmError::Registry(format!("no name resolved for {}", target.display_name()))
+                LpmError::Internal(format!("no name resolved for {}", target.display_name()))
             })?;
             if target_name != &name {
                 let rewritten_secret_scan = rewritten_tarballs
                     .get(target_name)
                     .and_then(|tarball| tarball.secret_scan.as_ref())
                     .ok_or_else(|| {
-                        LpmError::Registry(format!(
+                        LpmError::Internal(format!(
                             "rewritten publish artifact for {target_name} was prepared without a secret scan"
                         ))
                     })?;
@@ -1316,7 +1366,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
     // the archive data collected during packing without re-decompressing it.
     let quality_report = if targets_lpm {
         let mut collector = quality_collector.ok_or_else(|| {
-            LpmError::Registry("publish artifact was prepared without quality collection".into())
+            LpmError::Internal("publish artifact was prepared without quality collection".into())
         })?;
         let lpm_name = lpm_target_name(&target_names, &name);
         let lpm_manifest = if lpm_name != name {
@@ -1324,7 +1374,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
                 .get(lpm_name)
                 .and_then(|tarball| tarball.package_json_content.as_deref())
                 .ok_or_else(|| {
-                    LpmError::Registry(format!(
+                    LpmError::Internal(format!(
                         "missing rewritten package.json for renamed package {lpm_name}"
                     ))
                 })?;
@@ -1483,6 +1533,11 @@ async fn execute_prepared_inner(
         publish_lifecycle,
         publish_lifecycle_dir,
     } = prepared;
+    let publish_command = if release_clients.is_some() {
+        RELEASE_PUBLISH_COMMAND
+    } else {
+        PUBLISH_COMMAND
+    };
     let publish_config = publish_config.as_ref();
     let npm_config = publish_config.and_then(|config| config.npm.as_ref());
     let github_config = publish_config.and_then(|config| config.github.as_ref());
@@ -1515,32 +1570,28 @@ async fn execute_prepared_inner(
     let oidc_swapped_client;
     let client: &RegistryClient = if using_registry_oidc {
         let resolved_lpm_name = target_names.get("lpm").ok_or_else(|| {
-            LpmError::Registry("no resolved LPM.dev package name for OIDC exchange".into())
+            LpmError::Internal("no resolved LPM.dev package name for OIDC exchange".into())
         })?;
-        let oidc_token = if let Some(release_clients) =
-            release_clients.filter(|clients| clients.registry_oidc.is_some())
-        {
-            release_clients
-                .exchange_registry_publish_token(
+        let release_exchange = release_clients.and_then(|clients| {
+            clients.registry_publish_token_exchange(
+                client.base_url(),
+                resolved_lpm_name,
+                publication_wait_timeout,
+            )
+        });
+        let oidc_token = match release_exchange {
+            Some(exchange) => exchange.await,
+            None => {
+                oidc::exchange_publish_oidc_token(
+                    client,
                     client.base_url(),
                     resolved_lpm_name,
                     publication_wait_timeout,
                 )
                 .await
-        } else {
-            oidc::exchange_publish_oidc_token(
-                client,
-                client.base_url(),
-                resolved_lpm_name,
-                publication_wait_timeout,
-            )
-            .await
+            }
         }
-        .map_err(|error| {
-            LpmError::Registry(format!(
-                "Trusted Publisher exchange failed for {resolved_lpm_name}: {error}"
-            ))
-        })?;
+        .map_err(|error| trusted_publisher_exchange_failed(error, resolved_lpm_name))?;
         if let Some(timeout) = publication_wait_timeout {
             oidc_token.publication_status_token_for_wait(timeout)?;
             oidc_token_for_wait = Some(oidc_token.clone());
@@ -1571,7 +1622,7 @@ async fn execute_prepared_inner(
     // LPM-side preflight a dry-run is meant to surface.
     if has_skills && targets_lpm && !check_only {
         let resolved_lpm_name = target_names.get("lpm").ok_or_else(|| {
-            LpmError::Registry("no resolved LPM.dev package name for skills preflight".into())
+            LpmError::Internal("no resolved LPM.dev package name for skills preflight".into())
         })?;
         let name_short = resolved_lpm_name
             .strip_prefix("@lpm.dev/")
@@ -1580,9 +1631,13 @@ async fn execute_prepared_inner(
             Ok(prev) => Some(prev),
             Err(error) if error.is_not_found() => None,
             Err(error) => {
-                return Err(LpmError::Registry(format!(
-                    "could not check previously published skills for {resolved_lpm_name}: {error}"
-                )));
+                return Err(relayed_with_context(
+                    error,
+                    &format!("previously published skills of {resolved_lpm_name}"),
+                    format_args!(
+                        "could not check previously published skills for {resolved_lpm_name}"
+                    ),
+                ));
             }
         };
         if let Some(prev) = prev
@@ -1625,22 +1680,36 @@ async fn execute_prepared_inner(
     if dry_run {
         if targets_lpm {
             let request = lpm_target_request(lpm_source)?;
-            let refusal = match client
+            let failed = |error: LpmError| {
+                relayed_with_context(
+                    error,
+                    &preflight_subject(request.name, &version),
+                    format_args!(
+                        "LPM.dev publish preflight failed for {}@{version}",
+                        request.name
+                    ),
+                )
+            };
+            let verdict = client
                 .publish_preflight(request.name, &version, Some(request.tarball.len() as u64))
                 .await
+                .map_err(failed)?;
+            if let PublishPreflightVerdict::Refused {
+                status,
+                code,
+                error,
+                ..
+            } = &verdict
             {
-                Ok(PublishPreflightVerdict::Accepted(_)) => None,
-                Ok(PublishPreflightVerdict::Refused { error, .. }) => {
-                    Some(lpm_common::sanitize_terminal_inline(&error).into_owned())
+                let refusal = lpm_common::sanitize_terminal_inline(error);
+                if lpm_dev_has_the_version(*status, code.as_deref(), &refusal, &version) {
+                    return Err(LpmError::VersionExists(format!(
+                        "LPM.dev publish preflight failed for {}@{version}: {refusal}",
+                        request.name
+                    )));
                 }
-                Err(error) => Some(error.to_string()),
-            };
-            if let Some(refusal) = refusal {
-                return Err(LpmError::Registry(format!(
-                    "LPM.dev publish preflight failed for {}@{version}: {refusal}",
-                    request.name
-                )));
             }
+            verdict.into_result().map_err(failed)?;
         }
         if !npm_version_preflighted && targets.iter().any(is_npm_compatible_target) {
             let owned_preflight_clients;
@@ -1660,11 +1729,11 @@ async fn execute_prepared_inner(
                 .filter(|target| is_npm_compatible_target(target))
             {
                 let target_name = target_names.get(&target.key()).ok_or_else(|| {
-                    LpmError::Registry(format!("no name resolved for {}", target.display_name()))
+                    LpmError::Internal(format!("no name resolved for {}", target.display_name()))
                 })?;
                 let endpoint = resolve_npm_compatible_publish_endpoint(target, publish_config)?
                     .ok_or_else(|| {
-                        LpmError::Registry(format!(
+                        LpmError::Internal(format!(
                             "no npm-compatible endpoint resolved for {}",
                             target.display_name()
                         ))
@@ -1692,7 +1761,7 @@ async fn execute_prepared_inner(
                     .await?,
                     publish_npm::NpmPublishVersionPreflight::AlreadyPublished
                 ) {
-                    return Err(LpmError::Registry(format!(
+                    return Err(LpmError::VersionExists(format!(
                         "version {version} already exists on {} for {target_name}",
                         target.display_name()
                     )));
@@ -1761,7 +1830,7 @@ async fn execute_prepared_inner(
             let confirm = cliclack::confirm(prompt_msg)
                 .initial_value(true)
                 .interact()
-                .map_prompt_err(|e| LpmError::Registry(e.to_string()))?;
+                .map_prompt_err(LpmError::Io)?;
 
             if !confirm {
                 return Err(LpmError::ConfirmationDeclined("Publish cancelled".into()));
@@ -1779,8 +1848,14 @@ async fn execute_prepared_inner(
         lpm_dev_has_the_version =
             refuse_before_any_publish_what_lpm_dev_refuses(client, lpm_source, &version).await?;
         if lpm_dev_has_the_version.is_none()
-            && let Err(OtpFailure::Final(error)) =
-                lpm_second_factor(client, otp.as_deref(), json_output, lpm_whoami_cache).await
+            && let Err(OtpFailure::Final(error)) = lpm_second_factor(
+                client,
+                otp.as_deref(),
+                json_output,
+                lpm_whoami_cache,
+                publish_command,
+            )
+            .await
         {
             return Err(error);
         }
@@ -1810,7 +1885,7 @@ async fn execute_prepared_inner(
                 // Wrap the entire LPM publish path so any error becomes a PublishResult
                 let lpm_result: Result<serde_json::Value, LpmError> = async {
                     if let Some(refusal) = &lpm_dev_has_the_version {
-                        return Err(LpmError::Registry(refusal.clone()));
+                        return Err(LpmError::VersionExists(refusal.clone()));
                     }
                     let mut request = lpm_target_request(LpmTargetSource {
                         target_names: &target_names,
@@ -1826,7 +1901,7 @@ async fn execute_prepared_inner(
                     // Generate per-target provenance from the final rewritten tarball
                     if let Some(ref provenance) = provenance_context {
                         let ResolvedProvenance::Generate(context) = provenance else {
-                            return Err(LpmError::Registry(
+                            return Err(LpmError::Internal(
                                 "--provenance-file is only supported for npm-compatible publish targets"
                                     .into(),
                             ));
@@ -1839,14 +1914,11 @@ async fn execute_prepared_inner(
                             &sha512_hex,
                         );
                         let slsa_json = serde_json::to_vec(&slsa)
-                            .map_err(|e| LpmError::Registry(format!("failed to serialize SLSA statement: {e}")))?;
+                            .map_err(|e| LpmError::Internal(format!("failed to serialize SLSA statement: {e}")))?;
 
                         // --provenance is strict: fail if Sigstore fails
                         let bundle = sigstore::sign_and_record(&context.jwt, &slsa_json).await
-                            .map_err(|e| LpmError::Registry(format!(
-                                "Sigstore provenance failed: {e}. \
-                                 Publish aborted because --provenance requires successful provenance generation."
-                            )))?;
+                            .map_err(|error| sigstore_signing_failed(error, "--provenance"))?;
 
                         if !json_output {
                             install_ui::done("Sigstore provenance generated and recorded in Rekor");
@@ -1876,6 +1948,7 @@ async fn execute_prepared_inner(
                         otp.as_deref(),
                         json_output,
                         lpm_whoami_cache,
+                        publish_command,
                     )
                     .await?;
                     drop(upload_spinner);
@@ -1949,19 +2022,15 @@ async fn execute_prepared_inner(
                             duration,
                         });
                     }
-                    Err(e) => {
-                        if !json_output {
-                            let error = e.to_string();
-                            install_ui::warn_untrusted(&format!(
-                                "LPM publish failed: {}",
-                                lpm_common::sanitize_terminal_inline(&error)
-                            ));
-                        }
+                    Err(error @ LpmError::ExitCode(crate::prompt::PROMPT_CANCELLED_EXIT_CODE)) => {
+                        return Err(error);
+                    }
+                    Err(error) => {
                         results.push(PublishResult {
                             warnings: Vec::new(),
                             target: "lpm".into(),
                             success: false,
-                            error: Some(e.to_string()),
+                            error: Some(failed_target(&error, "LPM", json_output)),
                             auth: None,
                             publication_status: None,
                             current_latest_version: None,
@@ -1979,7 +2048,7 @@ async fn execute_prepared_inner(
                 // This ensures the loop always continues to the next target.
                 let npm_target_result: Result<PublishResult, LpmError> = async {
                     let npm_name_str = target_names.get(&target.key()).ok_or_else(|| {
-                        LpmError::Registry(format!(
+                        LpmError::Internal(format!(
                             "no name resolved for {}",
                             target.display_name()
                         ))
@@ -1987,7 +2056,7 @@ async fn execute_prepared_inner(
 
                     let endpoint = resolve_npm_compatible_publish_endpoint(target, publish_config)?
                         .ok_or_else(|| {
-                            LpmError::Registry(format!(
+                            LpmError::Internal(format!(
                                 "no npm-compatible endpoint resolved for {}",
                                 target.display_name()
                             ))
@@ -2026,7 +2095,7 @@ async fn execute_prepared_inner(
                         gitlab_config,
                     );
                     if provenance_context.is_some() && npm_access != "public" {
-                        return Err(LpmError::Registry(format!(
+                        return Err(LpmError::Publish(format!(
                             "npm provenance requires public access for {npm_name_str}. \
                              Set publish.npm.access to \"public\" or omit restricted access."
                         )));
@@ -2046,7 +2115,7 @@ async fn execute_prepared_inner(
                             .await?,
                             publish_npm::NpmPublishVersionPreflight::AlreadyPublished
                         ) {
-                            return Err(LpmError::Registry(format!(
+                            return Err(LpmError::VersionExists(format!(
                                 "version {version} already exists on npm for {npm_name_str}"
                             )));
                         }
@@ -2185,7 +2254,7 @@ async fn execute_prepared_inner(
                         warnings: Vec::new(),
                         target: target.output_key(),
                         success: npm_result.success,
-                        error: npm_result.error,
+                        error: npm_result.error.map(ReportedFailure::npm_refusal),
                         auth: auth_source,
                         publication_status: None,
                         current_latest_version: None,
@@ -2199,21 +2268,16 @@ async fn execute_prepared_inner(
                 // This ensures the loop always continues to the next target.
                 match npm_target_result {
                     Ok(result) => results.push(result),
-                    Err(e) => {
+                    Err(error @ LpmError::ExitCode(crate::prompt::PROMPT_CANCELLED_EXIT_CODE)) => {
+                        return Err(error);
+                    }
+                    Err(error) => {
                         let duration = start.elapsed();
-                        if !json_output {
-                            let error = e.to_string();
-                            install_ui::warn_untrusted(&format!(
-                                "{} publish failed: {}",
-                                lpm_common::sanitize_terminal_inline(target.display_name()),
-                                lpm_common::sanitize_terminal_inline(&error)
-                            ));
-                        }
                         results.push(PublishResult {
                             warnings: Vec::new(),
                             target: target.output_key(),
                             success: false,
-                            error: Some(e.to_string()),
+                            error: Some(failed_target(&error, target.display_name(), json_output)),
                             auth: None,
                             publication_status: None,
                             current_latest_version: None,
@@ -2294,7 +2358,7 @@ async fn execute_prepared_inner(
         lifecycle
             .run_after_publish(&publish_lifecycle_dir, json_output)
             .err()
-            .map(|error| error.to_string())
+            .map(|error| ReportedFailure::from_error(&error))
     } else {
         None
     };
@@ -2311,7 +2375,7 @@ async fn execute_prepared_inner(
             "results": results.iter().map(publish_result_json).collect::<Vec<_>>(),
         });
         if let Some(error) = &lifecycle_error {
-            json["lifecycle_error"] = serde_json::Value::String(error.clone());
+            json["lifecycle_error"] = serde_json::Value::String(error.message.clone());
             json["retry_warning"] = serde_json::Value::String(
                 "The upload succeeded and this package version may already exist; inspect the registry before retrying."
                     .into(),
@@ -2321,7 +2385,7 @@ async fn execute_prepared_inner(
     } else if emit_summary && let Some(error) = &lifecycle_error {
         install_ui::warn_untrusted(&format!(
             "Upload succeeded, but a publish lifecycle script failed: {}",
-            lpm_common::sanitize_terminal_inline(error)
+            lpm_common::sanitize_terminal_inline(&error.message)
         ));
         install_ui::warn(
             "This package version may already exist; inspect the registry before retrying.",
@@ -2367,6 +2431,23 @@ async fn execute_prepared_inner(
     })
 }
 
+/// What the result of a target that failed with `error` reports, after
+/// telling human output that `display`'s publish failed and what to do.
+fn failed_target(error: &LpmError, display: &str, json_output: bool) -> ReportedFailure {
+    let failure = ReportedFailure::from_error(error);
+    if !json_output {
+        install_ui::warn_untrusted(&format!(
+            "{} publish failed: {}",
+            lpm_common::sanitize_terminal_inline(display),
+            lpm_common::sanitize_terminal_inline(&failure.message)
+        ));
+        if let Some(help) = &failure.help {
+            install_ui::detail_line(format_failure_help(help));
+        }
+    }
+    failure
+}
+
 fn prepare_rewritten_target_tarballs(
     targets: &[PublishTarget],
     target_names: &HashMap<String, String>,
@@ -2377,7 +2458,7 @@ fn prepare_rewritten_target_tarballs(
     let mut rewritten_tarballs = HashMap::with_capacity(targets.len());
     for target in targets {
         let target_name = target_names.get(&target.key()).ok_or_else(|| {
-            LpmError::Registry(format!("no name resolved for {}", target.display_name()))
+            LpmError::Internal(format!("no name resolved for {}", target.display_name()))
         })?;
         if target_name == package_json_name || rewritten_tarballs.contains_key(target_name) {
             continue;
@@ -2390,7 +2471,7 @@ fn prepare_rewritten_target_tarballs(
             scan_secrets,
         )?
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "target tarball rewrite was skipped for renamed package {target_name}"
             ))
         })?;
@@ -2616,29 +2697,44 @@ async fn refuse_before_any_publish_what_lpm_dev_refuses(
     version: &str,
 ) -> Result<Option<String>, LpmError> {
     let request = lpm_target_request(source)?;
-    let verdict = client
+    let Ok(verdict) = client
         .publish_preflight(request.name, version, Some(request.tarball.len() as u64))
-        .await;
-    let Ok(PublishPreflightVerdict::Refused {
+        .await
+    else {
+        return Ok(None);
+    };
+    let PublishPreflightVerdict::Refused {
         status,
         code,
         error,
         ..
-    }) = verdict
+    } = &verdict
     else {
         return Ok(None);
     };
-    let error = lpm_common::sanitize_terminal_inline(&error).into_owned();
-    if lpm_dev_has_the_version(status, code.as_deref(), &error, version) {
-        return Ok(Some(error));
+    let refusal = lpm_common::sanitize_terminal_inline(error).into_owned();
+    if lpm_dev_has_the_version(*status, code.as_deref(), &refusal, version) {
+        return Ok(Some(refusal));
     }
-    if refusal_stops_every_target(status, code.as_deref(), &error, version) {
-        return Err(LpmError::Registry(format!(
-            "LPM.dev refuses {}@{version}, so no target was published: {error}",
-            request.name,
-        )));
+    if !refusal_stops_every_target(*status, code.as_deref(), &refusal, version) {
+        return Ok(None);
     }
+    verdict.into_result().map_err(|error| {
+        relayed_with_context(
+            error,
+            &preflight_subject(request.name, version),
+            format_args!(
+                "LPM.dev refuses {}@{version}, so no target was published",
+                request.name
+            ),
+        )
+    })?;
     Ok(None)
+}
+
+/// What a preflight's refusal names as the request it refused.
+fn preflight_subject(name: &str, version: &str) -> String {
+    format!("publish preflight for {name}@{version}")
 }
 
 /// Room a `--provenance` publish keeps for its Sigstore bundle, which goes
@@ -2684,7 +2780,7 @@ fn target_tarball<'a>(
             package_json_size: tarball.package_json_size,
         })
         .ok_or_else(|| {
-            LpmError::Registry(format!(
+            LpmError::Internal(format!(
                 "missing prepared tarball for renamed package {target_name}"
             ))
         })
@@ -2711,7 +2807,7 @@ async fn precompute_file_provenance_artifacts(
         }
         let key = target.key();
         let npm_name = input.target_names.get(&key).ok_or_else(|| {
-            LpmError::Registry(format!("no name resolved for {}", target.display_name()))
+            LpmError::Internal(format!("no name resolved for {}", target.display_name()))
         })?;
         let tarball = target_tarball(
             npm_name,
@@ -2760,7 +2856,7 @@ fn resolve_npm_compatible_publish_endpoint(
             let project_id = gitlab_config
                 .and_then(|config| config.project_id.as_deref())
                 .ok_or_else(|| {
-                    LpmError::Registry(
+                    LpmError::Publish(
                         "GitLab Packages requires publish.gitlab.projectId in lpm.json".into(),
                     )
                 })?;
@@ -3117,7 +3213,7 @@ async fn resolve_npm_target_credential(
         }
         PublishTarget::GitHub => Ok(ResolvedNpmTargetCredential {
             token: auth::get_github_token().ok_or_else(|| {
-                LpmError::Registry(
+                LpmError::CredentialRequired(
                     "no GitHub Packages token found. Run `gh auth login --hostname github.com`, run `lpm login --github --token <pat>`, or set GITHUB_TOKEN."
                         .into(),
                 )
@@ -3126,7 +3222,7 @@ async fn resolve_npm_target_credential(
         }),
         PublishTarget::GitLab => Ok(ResolvedNpmTargetCredential {
             token: auth::get_gitlab_token_for_host(registry_url).ok_or_else(|| {
-                LpmError::Registry(
+                LpmError::CredentialRequired(
                     "no GitLab Packages token found. For gitlab.com, run `glab auth login`; otherwise run `lpm login --login-registry <gitlab-package-registry-url> --token <token>`. Use the full project endpoint ending in `/api/v4/projects/<project-id>/packages/npm`, not only the instance origin."
                         .into(),
                 )
@@ -3136,13 +3232,13 @@ async fn resolve_npm_target_credential(
         PublishTarget::Custom(url) => Ok(ResolvedNpmTargetCredential {
             token: npm_auth::custom_registry_token(url).ok_or_else(|| {
                 let safe_origin = crate::install_ui::safe_url_origin(url);
-                LpmError::Registry(format!(
+                LpmError::CredentialRequired(format!(
                     "no token found for {safe_origin}. Run `lpm login --login-registry <configured-registry-url> --token <token>`."
                 ))
             })?,
             auth_source: None,
         }),
-        PublishTarget::Lpm => Err(LpmError::Registry(
+        PublishTarget::Lpm => Err(LpmError::Internal(
             "LPM is not an npm-compatible publish target".into(),
         )),
     }
@@ -3162,12 +3258,12 @@ pub(crate) fn resolve_target_names(
         let project_id = gitlab_config
             .and_then(|config| config.project_id.as_deref())
             .ok_or_else(|| {
-                LpmError::Registry(
+                LpmError::Publish(
                     "GitLab Packages requires publish.gitlab.projectId in lpm.json".into(),
                 )
             })?;
         if project_id.trim().is_empty() || project_id.trim() != project_id {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Publish(
                 "publish.gitlab.projectId must be a non-empty value without surrounding whitespace"
                     .into(),
             ));
@@ -3187,7 +3283,7 @@ pub(crate) fn resolve_target_names(
             .is_none()
             && lpm_semver::Version::parse(&manifest.version)?.is_prerelease()
         {
-            return Err(LpmError::Registry(
+            return Err(LpmError::Publish(
                 "prerelease publishing requires an explicit publish.npm.tag".into(),
             ));
         }
@@ -3206,7 +3302,7 @@ pub(crate) fn resolve_target_names(
                     .or_else(|| npm_config.and_then(|config| config.name.clone()))
                     .map_or_else(|| publish_npm::resolve_npm_name(&manifest.name, None), Ok)?;
                 if !name.starts_with('@') {
-                    return Err(LpmError::Registry(
+                    return Err(LpmError::Publish(
                         "GitHub Packages requires scoped package names (@owner/package). \
 						 Set publish.github.name in lpm.json."
                             .into(),
@@ -3233,7 +3329,7 @@ pub(crate) fn resolve_target_names(
                 && access == "restricted"
                 && !resolved.starts_with('@')
             {
-                return Err(LpmError::Registry(
+                return Err(LpmError::Publish(
                     "npm cannot restrict access to an unscoped package".into(),
                 ));
             }
@@ -3595,5 +3691,59 @@ mod rewritten_tarball_tests {
         let tarball = &rewritten["target-name"];
 
         assert_eq!(tarball.read_data().unwrap(), tarball.read_data().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod relayed_error_tests {
+    use super::{relayed_with_context, trusted_publisher_exchange_failed};
+    use lpm_common::LpmError;
+
+    fn lpm_dev_answer(status: u16) -> lpm_common::RegistryHttpError {
+        lpm_common::RegistryHttpError {
+            status,
+            registry: "https://lpm.dev".into(),
+            registry_kind: lpm_common::RegistryKind::Lpm,
+            code: None,
+            message: "publisher policy denied".into(),
+            message_from_registry: true,
+            body_kind: lpm_common::RegistryBodyKind::Json,
+            request_id: None,
+            retry_after_secs: None,
+            notice: None,
+            subject: None,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_trusted_publisher_exchange_keeps_a_network_failure_s_code_and_names_the_package() {
+        let error = trusted_publisher_exchange_failed(
+            LpmError::Network("connection refused".into()),
+            "@lpm.dev/acme.widget",
+        );
+
+        assert_eq!(error.error_code(), "network");
+        assert_eq!(
+            error.to_string(),
+            "network error: connection refused; Trusted Publisher exchange failed for @lpm.dev/acme.widget"
+        );
+    }
+
+    #[test]
+    fn a_relayed_registry_refusal_keeps_its_status_code_and_names_its_subject() {
+        let error = relayed_with_context(
+            LpmError::RegistryHttp(Box::new(lpm_dev_answer(403))),
+            "previously published skills of @lpm.dev/acme.widget",
+            format_args!("could not check previously published skills for @lpm.dev/acme.widget"),
+        );
+
+        assert_eq!(error.error_code(), "forbidden");
+        assert!(
+            error
+                .to_string()
+                .starts_with("previously published skills of @lpm.dev/acme.widget: "),
+            "{error}"
+        );
     }
 }
