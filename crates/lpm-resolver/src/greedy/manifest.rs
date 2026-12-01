@@ -2357,7 +2357,7 @@ mod tests {
                 unauthorized,
                 "auth_required",
                 "react-dom: registry.npmjs.org answered HTTP 401 Unauthorized without saying \
-                 why.; needed for react-dom@^18 (required by ui-kit@2.1.0)",
+                 why; needed for react-dom@^18 (required by ui-kit@2.1.0)",
             ),
         ] {
             let fetch_error = metadata_fetch_error(&CanonicalKey::npm("react-dom"), cause);

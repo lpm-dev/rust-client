@@ -211,21 +211,27 @@ impl fmt::Display for RegistryHttpError {
         {
             write!(f, "{subject}: ")?;
         }
+        let wait = self
+            .retry_after_secs
+            .filter(|_| matches!(self.status, 429 | 503));
+        // A wait or a note continues the sentence, so the message's own
+        // full stop would come before it.
+        let message = if wait.is_some() || self.note.is_some() {
+            self.message.strip_suffix('.').unwrap_or(&self.message)
+        } else {
+            &self.message
+        };
         if self.message_from_registry {
             write!(
                 f,
-                "{} answered {}: {}",
+                "{} answered {}: {message}",
                 self.registry_host(),
                 self.status_line(),
-                self.message
             )?;
         } else {
-            f.write_str(&self.message)?;
+            f.write_str(message)?;
         }
-        if let Some(wait) = self
-            .retry_after_secs
-            .filter(|_| matches!(self.status, 429 | 503))
-        {
+        if let Some(wait) = wait {
             write!(f, " (retry after {wait}s)")?;
         }
         match &self.note {
@@ -312,6 +318,26 @@ mod tests {
         timed.retry_after_secs = Some(30);
         assert!(timed.hint().unwrap().contains("wait 30s"));
         assert_eq!(answer(429, RegistryKind::Lpm, true).hint(), None);
+    }
+
+    #[test]
+    fn joins_a_note_or_wait_to_a_sentence_without_doubling_its_punctuation() {
+        let mut bare = answer(429, RegistryKind::Lpm, false);
+        bare.message = "lpm.dev answered HTTP 429 Too Many Requests without saying why.".into();
+        bare.note = Some("needed for a@^1".into());
+        assert_eq!(
+            bare.to_string(),
+            "lpm.dev answered HTTP 429 Too Many Requests without saying why; needed for a@^1"
+        );
+        let mut timed = answer(429, RegistryKind::Lpm, true);
+        timed.message = "Slow down.".into();
+        timed.retry_after_secs = Some(30);
+        assert_eq!(
+            timed.to_string(),
+            "lpm.dev answered 429 Too Many Requests: Slow down (retry after 30s)"
+        );
+        let plain = answer(404, RegistryKind::Lpm, true);
+        assert_eq!(plain.to_string(), "lpm.dev answered 404 Not Found: m");
     }
 
     #[test]
