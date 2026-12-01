@@ -399,7 +399,9 @@ impl<'a> Checker<'a> {
             for (key, sample) in &samples {
                 sampled.insert((*key).to_string(), sample.clone());
             }
+            let sampled_variations: Vec<Answers> = variations(config, &sampled).collect();
             answer_sets.push(sampled);
+            answer_sets.extend(sampled_variations);
         }
         let mut reported = BTreeSet::new();
         for answers in &answer_sets {
@@ -1189,6 +1191,31 @@ mod tests {
                 "files[2] copies two files to 'pages/Sample3.ts' with the answers index=index&name=invoice-item&page=sample3, which lpm add refuses",
                 "files[3] and files[4] both copy to 'index.ts' with the answers index=index&name=invoice-item&page=sample3, which lpm add refuses",
                 "files[0] and files[1] both copy to 'lib/sample2.ts' with the answers index=sample1&name=sample2&page=sample3, which lpm add refuses",
+            ]
+        );
+    }
+
+    #[test]
+    fn case_suffix_twins_behind_a_condition_meet_on_the_sample_word() {
+        let found = problems_with_text(
+            json!({
+                "configSchema": {
+                    "name": {"type": "string", "default": "invoice-item"},
+                    "extra": {"type": "boolean", "default": false}
+                },
+                "files": [
+                    {"src": "a/__lpm_name_kebab__.ts", "dest": "lib/", "template": true, "include": "when", "condition": {"extra": true}},
+                    {"src": "b/__lpm_name_snake__.ts", "dest": "lib/", "template": true, "include": "when", "condition": {"extra": true}}
+                ]
+            }),
+            &["a/__lpm_name_kebab__.ts", "b/__lpm_name_snake__.ts"],
+            &[],
+        );
+
+        assert_eq!(
+            errors(&found),
+            [
+                "files[0] and files[1] both copy to 'lib/sample1.ts' with the answers extra=true&name=sample1, which lpm add refuses"
             ]
         );
     }

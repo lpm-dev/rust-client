@@ -157,6 +157,10 @@ pub(super) struct ScopedSourceIndex<'a> {
     dir_entries: HashMap<String, Option<Vec<(String, PathBuf)>>>,
     subtree_files: HashMap<String, Vec<(PathBuf, String)>>,
     full_index: Option<BTreeMap<String, PathBuf>>,
+    /// Each folder's entry names as the disk spells them, by its path,
+    /// read once for every exact-case check under it.
+    #[cfg(any(target_os = "macos", windows))]
+    exact_names: HashMap<String, HashSet<String>>,
 }
 
 impl<'a> ScopedSourceIndex<'a> {
@@ -166,6 +170,8 @@ impl<'a> ScopedSourceIndex<'a> {
             dir_entries: HashMap::new(),
             subtree_files: HashMap::new(),
             full_index: None,
+            #[cfg(any(target_os = "macos", windows))]
+            exact_names: HashMap::new(),
         }
     }
 
@@ -194,10 +200,14 @@ impl<'a> ScopedSourceIndex<'a> {
             // On case-insensitive filesystems, verify the exact entry name exists in parent.
             #[cfg(any(target_os = "macos", windows))]
             {
-                let exact_match = std::fs::read_dir(&current_path)?
-                    .filter_map(Result::ok)
-                    .any(|entry| entry.file_name().to_str() == Some(segment));
-                if !exact_match {
+                if !self.exact_names.contains_key(&current_rel) {
+                    let names = std::fs::read_dir(&current_path)?
+                        .filter_map(Result::ok)
+                        .filter_map(|entry| entry.file_name().into_string().ok())
+                        .collect();
+                    self.exact_names.insert(current_rel.clone(), names);
+                }
+                if !self.exact_names[&current_rel].contains(segment) {
                     return Ok(None);
                 }
             }
