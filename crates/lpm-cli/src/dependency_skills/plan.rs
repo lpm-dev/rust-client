@@ -2,7 +2,6 @@ use super::discovery::{read_skill_directory, skill_directory_listing};
 use super::policy::{ParsedPolicy, SkillsPolicy};
 use crate::commands::audit::discovery::{DiscoveredPackage, ManagerKind};
 use crate::commands::audit::inventory::PackageInventory;
-use crate::commands::query::selector_uses_pseudo_class;
 use crate::lpm_skills_config::SecurityProvider;
 use lpm_common::LpmError;
 use lpm_registry::SkillReviewIssue;
@@ -472,7 +471,9 @@ fn plan(
     if sources.provider == SecurityProvider::None
         && (sources.other || mode == PlanMode::Inspect)
         && policy.allow.iter().chain(&policy.deny).any(|entry| {
-            selector_uses_pseudo_class(&entry.selector, PseudoClass::needs_security_verdict)
+            entry
+                .selector
+                .uses_pseudo_class(PseudoClass::needs_security_verdict)
         })
     {
         plan.problems.push(format!(
@@ -483,7 +484,9 @@ fn plan(
     let book = checks.filter(|_| sources.provider == SecurityProvider::Socket);
     let reads_malware = book.is_some()
         && policy.allow.iter().chain(&policy.deny).any(|entry| {
-            selector_uses_pseudo_class(&entry.selector, PseudoClass::needs_security_verdict)
+            entry
+                .selector
+                .uses_pseudo_class(PseudoClass::needs_security_verdict)
         });
     let scope = Scope {
         policy,

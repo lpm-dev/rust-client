@@ -319,10 +319,8 @@ fn read_targets(
 fn malware_before_child(selector: &Selector) -> bool {
     match selector {
         Selector::DirectChild { parent, child } => {
-            crate::commands::query::selector_uses_pseudo_class(
-                parent,
-                PseudoClass::needs_security_verdict,
-            ) || malware_before_child(child)
+            parent.uses_pseudo_class(PseudoClass::needs_security_verdict)
+                || malware_before_child(child)
         }
         Selector::And(parts) | Selector::Or(parts) => parts.iter().any(malware_before_child),
         Selector::Not(inner) => malware_before_child(inner),
