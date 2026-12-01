@@ -3280,6 +3280,25 @@ fn publish_check_rejects_semver_shaped_npm_tag() {
 }
 
 #[test]
+fn publish_check_names_an_invalid_npm_tag_without_its_value() {
+    let envelope = assert_npm_publish_check_rejected(
+        r#"{
+  "name": "invalid-tag-value-pkg",
+  "version": "1.0.0",
+  "main": "index.js"
+}"#,
+        Some(r#"{"publish":{"npm":{"tag":"npm_TagTokenPastedByMistake value"}}}"#),
+        "publish.npm.tag",
+    );
+
+    assert_eq!(envelope["error_code"], "config", "{envelope:#}");
+    assert!(
+        !envelope.to_string().contains("npm_TagToken"),
+        "the tag value must not be repeated: {envelope:#}"
+    );
+}
+
+#[test]
 fn publish_check_rejects_non_loopback_http_npm_registry() {
     assert_npm_publish_check_rejected(
         r#"{
@@ -5789,6 +5808,537 @@ async fn publish_npm_allows_a_lower_version_with_an_explicit_tag() {
         "explicit maintenance tag must allow the lower version\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A package whose npm target is `mock`, with the registry's own token
+/// stored for it.
+fn custom_npm_registry_project(mock: &MockRegistry, package: &str) -> TempProject {
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"{package}","version":"1.0.0","main":"index.js","license":"MIT"}}"#
+    ));
+    project.write_file("index.js", "module.exports = {}");
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{"publish":{{"npm":{{"registry":"{}","access":"public"}}}}}}"#,
+            mock.url()
+        ),
+    );
+    let login = lpm(&project)
+        .args([
+            "--json",
+            "login",
+            "--login-registry",
+            &mock.url(),
+            "--token",
+            CUSTOM_REGISTRY_TOKEN,
+        ])
+        .output()
+        .expect("store custom registry token");
+    assert!(login.status.success(), "{login:?}");
+    project
+}
+
+async fn mount_npm_publish_answer(mock: &MockRegistry, package: &str, answer: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(format!("/{package}")))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(mock.server())
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/{package}")))
+        .respond_with(answer)
+        .expect(1)
+        .mount(mock.server())
+        .await;
+}
+
+/// Answers a look at `package@1.0.0`'s document, asked with the token the
+/// publish used, with `answer`, expecting `looks` of them.
+async fn mount_npm_version_document(
+    mock: &MockRegistry,
+    package: &str,
+    answer: ResponseTemplate,
+    looks: u64,
+) {
+    Mock::given(method("GET"))
+        .and(path(format!("/{package}/1.0.0")))
+        .and(header(
+            "authorization",
+            format!("Bearer {CUSTOM_REGISTRY_TOKEN}").as_str(),
+        ))
+        .respond_with(answer)
+        .expect(looks)
+        .mount(mock.server())
+        .await;
+}
+
+fn npm_version_document(package: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .set_body_json(serde_json::json!({ "name": package, "version": "1.0.0" }))
+}
+
+#[tokio::test]
+async fn publish_npm_reports_a_duplicate_refusal_as_version_exists_only_when_the_registry_has_the_version()
+ {
+    let package = "npm-duplicate-check";
+    let npm_duplicate = "You cannot publish over the previously published versions: 1.0.0.";
+    let github_duplicate = "Cannot publish over existing version";
+    let error = |status: u16, text: &str| {
+        ResponseTemplate::new(status).set_body_json(serde_json::json!({ "error": text }))
+    };
+    let cases = [
+        (
+            "npm, version present",
+            error(403, npm_duplicate),
+            npm_version_document(package),
+            "version_exists",
+            npm_duplicate,
+        ),
+        (
+            "npm, version unpublished",
+            error(403, npm_duplicate),
+            ResponseTemplate::new(404),
+            "forbidden",
+            "can't be reused",
+        ),
+        (
+            "GitHub Packages, version present",
+            error(409, github_duplicate),
+            npm_version_document(package),
+            "version_exists",
+            github_duplicate,
+        ),
+        (
+            "Verdaccio, version present",
+            error(409, "this package is already present"),
+            npm_version_document(package),
+            "version_exists",
+            "this package is already present",
+        ),
+        (
+            "a policy naming an older version",
+            error(
+                403,
+                "previously published version 2.0.0 is higher than the new version 1.0.0",
+            ),
+            ResponseTemplate::new(404),
+            "forbidden",
+            "2.0.0 is higher",
+        ),
+        (
+            "a duplicate in message",
+            ResponseTemplate::new(409)
+                .set_body_json(serde_json::json!({ "message": "version 1.0.0 already exists" })),
+            npm_version_document(package),
+            "version_exists",
+            "version 1.0.0 already exists",
+        ),
+        (
+            "the look failing",
+            error(409, github_duplicate),
+            ResponseTemplate::new(500),
+            "publish",
+            "couldn't check whether npm-duplicate-check@1.0.0",
+        ),
+    ];
+    for (case, refusal, version_document, code, text) in cases {
+        let mock = MockRegistry::start().await;
+        mount_npm_publish_answer(&mock, package, refusal).await;
+        mount_npm_version_document(&mock, package, version_document, 1).await;
+        let project = custom_npm_registry_project(&mock, package);
+
+        let output = lpm(&project)
+            .args(["--json", "publish", "--npm", "--yes"])
+            .output()
+            .expect("run lpm publish --npm");
+
+        let envelope = parse_json_output(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{case}: {envelope:#}");
+        let result = &envelope["results"][0];
+        assert_eq!(result["error_code"], code, "{case}: {envelope:#}");
+        let message = result["error"].as_str().unwrap_or_default();
+        assert!(message.contains(text), "{case}: {envelope:#}");
+        if code == "forbidden" && case != "npm, version unpublished" {
+            assert!(!message.contains("can't be reused"), "{case}: {envelope:#}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn publish_npm_reports_each_refusal_under_the_code_its_status_means() {
+    let package = "npm-refusal-codes";
+    for (status, error, code) in [
+        (401, "", "auth_required"),
+        (403, "You do not have permission to publish", "forbidden"),
+        (
+            403,
+            "new versions of this package must be published with provenance",
+            "forbidden",
+        ),
+        (
+            403,
+            "You cannot publish over the previously published versions: 1.0.0.",
+            "version_exists",
+        ),
+        (404, "", "not_found"),
+        (409, "Document update conflict.", "publish"),
+        (429, "", "rate_limited"),
+        (400, "invalid package", "publish"),
+        (503, "unavailable", "registry"),
+    ] {
+        let mock = MockRegistry::start().await;
+        mount_npm_publish_answer(
+            &mock,
+            package,
+            ResponseTemplate::new(status)
+                .insert_header("retry-after", "30")
+                .set_body_json(serde_json::json!({ "error": error })),
+        )
+        .await;
+        let looks = u64::from(code == "version_exists");
+        mount_npm_version_document(&mock, package, npm_version_document(package), looks).await;
+        let project = custom_npm_registry_project(&mock, package);
+
+        let output = lpm(&project)
+            .args(["--json", "publish", "--npm", "--yes"])
+            .output()
+            .expect("run lpm publish --npm");
+
+        let envelope = parse_json_output(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{status}: {envelope:#}");
+        let result = &envelope["results"][0];
+        assert_eq!(result["registry"], "npm", "{envelope:#}");
+        assert_eq!(
+            result["error_code"], code,
+            "{status} {error:?}: {envelope:#}"
+        );
+        if status == 429 {
+            assert!(
+                result["error"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("retry after 30s")),
+                "{envelope:#}"
+            );
+        }
+        if matches!(status, 403 | 409) && code != "version_exists" {
+            assert!(
+                result["error"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(error)),
+                "npm's own text must stay in the message: {envelope:#}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn publish_npm_rate_limit_without_retry_after_reports_http_429_with_its_context() {
+    let package = "npm-rate-limit-no-wait";
+    let mock = MockRegistry::start().await;
+    mount_npm_publish_answer(
+        &mock,
+        package,
+        ResponseTemplate::new(429).set_body_json(serde_json::json!({ "error": "slow down" })),
+    )
+    .await;
+    let project = custom_npm_registry_project(&mock, package);
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--npm", "--yes"])
+        .output()
+        .expect("run lpm publish --npm");
+
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+    let result = &envelope["results"][0];
+    assert_eq!(result["error_code"], "http", "{envelope:#}");
+    let error = result["error"].as_str().unwrap_or_default();
+    assert!(error.contains("npm rate limit exceeded"), "{envelope:#}");
+    assert!(!error.contains("retry after"), "{envelope:#}");
+}
+
+#[tokio::test]
+async fn publish_npm_rate_limit_with_retry_after_warns_the_context_its_code_cannot_carry() {
+    let package = "npm-rate-limit-wait";
+    let mock = MockRegistry::start().await;
+    mount_npm_publish_answer(
+        &mock,
+        package,
+        ResponseTemplate::new(429).insert_header("retry-after", "30"),
+    )
+    .await;
+    let project = custom_npm_registry_project(&mock, package);
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--npm", "--yes"])
+        .output()
+        .expect("run lpm publish --npm");
+
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(
+        envelope["results"][0]["error_code"], "rate_limited",
+        "{envelope:#}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("npm rate limit exceeded"), "{stderr}");
+}
+
+#[tokio::test]
+async fn publish_npm_metadata_preflight_refusal_reports_its_code_on_publish_and_dry_run() {
+    let package = "npm-preflight-refusals";
+    for dry_run in [false, true] {
+        for (status, retry_after, code) in [
+            (401, None, "auth_required"),
+            (403, None, "forbidden"),
+            (429, Some("30"), "rate_limited"),
+            (429, None, "http"),
+            (500, None, "registry"),
+        ] {
+            let mock = MockRegistry::start().await;
+            let mut refusal = ResponseTemplate::new(status)
+                .set_body_json(serde_json::json!({ "error": "refused" }));
+            if let Some(seconds) = retry_after {
+                refusal = refusal.insert_header("retry-after", seconds);
+            }
+            Mock::given(method("GET"))
+                .and(path(format!("/{package}")))
+                .respond_with(refusal)
+                .mount(mock.server())
+                .await;
+            let project = custom_npm_registry_project(&mock, package);
+
+            let mut command = lpm(&project);
+            command.args(["--json", "publish", "--npm", "--yes"]);
+            if dry_run {
+                command.arg("--dry-run");
+            }
+            let output = command.output().expect("run lpm publish --npm");
+
+            let envelope = parse_json_output(&output.stdout);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{status} dry_run={dry_run}: {envelope:#}"
+            );
+            let reported = if dry_run {
+                &envelope["error_code"]
+            } else {
+                &envelope["results"][0]["error_code"]
+            };
+            assert_eq!(reported, code, "{status} dry_run={dry_run}: {envelope:#}");
+            let requests = mock.server().received_requests().await.unwrap();
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.method.as_str() != "PUT"),
+                "a refused preflight must not publish"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn publish_npm_sends_to_a_loopback_registry_spelled_as_validation_reads_it() {
+    let package = "npm-registry-spellings";
+    for source in [
+        "npm-registry",
+        "publish-registries",
+        "publish-registry-flag",
+    ] {
+        let mock = MockRegistry::start().await;
+        mount_npm_publish_answer(
+            &mock,
+            package,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
+        )
+        .await;
+        let port = mock.server().address().port();
+        let registry = format!("http://127.1:{port}");
+        let project = TempProject::empty(&format!(
+            r#"{{"name":"{package}","version":"1.0.0","main":"index.js","license":"MIT"}}"#
+        ));
+        project.write_file("index.js", "module.exports = {}");
+        let lpm_json = match source {
+            "npm-registry" => {
+                format!(r#"{{"publish":{{"npm":{{"registry":"{registry}","access":"public"}}}}}}"#)
+            }
+            "publish-registries" => format!(r#"{{"publish":{{"registries":["{registry}"]}}}}"#),
+            _ => r#"{"publish":{"npm":{"access":"public"}}}"#.to_owned(),
+        };
+        project.write_file("lpm.json", &lpm_json);
+        let login = lpm(&project)
+            .args([
+                "--json",
+                "login",
+                "--login-registry",
+                &registry,
+                "--token",
+                CUSTOM_REGISTRY_TOKEN,
+            ])
+            .output()
+            .expect("store the loopback registry's token");
+        assert!(login.status.success(), "{source}: {login:?}");
+
+        let mut command = lpm(&project);
+        command.args(["--json", "publish", "--yes"]);
+        match source {
+            "npm-registry" => {
+                command.arg("--npm");
+            }
+            "publish-registry-flag" => {
+                command.args(["--publish-registry", &registry]);
+            }
+            _ => {}
+        }
+        let output = command.output().expect("run lpm publish");
+
+        let envelope = parse_json_output(&output.stdout);
+        assert!(output.status.success(), "{source}: {envelope:#}");
+        let requests = mock.server().received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.method.as_str() == "PUT"),
+            "{source}: the package must reach the registry"
+        );
+    }
+}
+
+#[tokio::test]
+async fn publish_npm_json_reports_npm_s_second_factor_request_with_help_for_npm() {
+    let package = "npm-second-factor";
+    for (code, browser, help) in [
+        ("otp_required", false, "`--otp` codes go to lpm.dev only"),
+        (
+            "browser_approval_required",
+            true,
+            "approve the publish in the browser",
+        ),
+    ] {
+        let mock = MockRegistry::start().await;
+        let refusal = if browser {
+            ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "authUrl": format!("{}/auth/start", mock.url()),
+                "doneUrl": format!("{}/auth/done", mock.url()),
+            }))
+        } else {
+            ResponseTemplate::new(401).insert_header("www-authenticate", "OTP")
+        };
+        mount_npm_publish_answer(&mock, package, refusal).await;
+        let project = custom_npm_registry_project(&mock, package);
+
+        let output = lpm(&project)
+            .args(["--json", "publish", "--npm", "--yes"])
+            .output()
+            .expect("run lpm publish --npm");
+
+        let envelope = parse_json_output(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+        let result = &envelope["results"][0];
+        assert_eq!(result["error_code"], code, "{envelope:#}");
+        assert!(
+            result["help"]
+                .as_str()
+                .is_some_and(|text| text.contains(help)),
+            "{envelope:#}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn publish_npm_provenance_without_a_ci_identity_reports_oidc() {
+    let mock = MockRegistry::start().await;
+    let package = "provenance-without-ci";
+    let project = custom_npm_registry_project(&mock, package);
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--npm", "--provenance", "--yes"])
+        .output()
+        .expect("run lpm publish --npm --provenance");
+
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+    assert_eq!(envelope["error_code"], "oidc", "{envelope:#}");
+    let requests = mock.server().received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method.as_str() != "PUT"),
+        "nothing may publish without the provenance it was asked for"
+    );
+}
+
+#[tokio::test]
+async fn publish_npm_provenance_fulcio_refuses_reports_provenance_signing_without_the_identity_token()
+ {
+    let mock = MockRegistry::start().await;
+    let sigstore = MockServer::start().await;
+    let package = "provenance-fulcio-refusal";
+    let sigstore_jwt = unsigned_sigstore_jwt(serde_json::json!({
+        "iss": "https://gitlab.com",
+        "sub": "project_path:owner/repo:ref_type:branch:ref:main",
+        "aud": "sigstore"
+    }));
+    Mock::given(method("POST"))
+        .and(path("/api/v2/signingCert"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_string(format!("identity token {sigstore_jwt} was refused")),
+        )
+        .expect(1)
+        .mount(&sigstore)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{package}")))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(mock.server())
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .expect(0)
+        .mount(mock.server())
+        .await;
+    let project = custom_npm_registry_project(&mock, package);
+
+    let output = lpm(&project)
+        .env("LPM_INTERNAL_TEST_SIGSTORE_FULCIO_URL", sigstore.uri())
+        .env("LPM_INTERNAL_TEST_SIGSTORE_REKOR_URL", sigstore.uri())
+        .env("SIGSTORE_ID_TOKEN", &sigstore_jwt)
+        .env("CI", "true")
+        .env("GITLAB_CI", "true")
+        .env("CI_PROJECT_URL", "https://gitlab.com/owner/repo")
+        .env("CI_PROJECT_PATH", "owner/repo")
+        .env("CI_COMMIT_SHA", "fedcba9876543210")
+        .env("CI_CONFIG_PATH", ".gitlab-ci.yml")
+        .env("CI_JOB_ID", "456")
+        .env("CI_JOB_NAME", "publish")
+        .env("CI_JOB_URL", "https://gitlab.com/owner/repo/-/jobs/456")
+        .env("CI_PIPELINE_ID", "123")
+        .env("CI_RUNNER_ID", "789")
+        .env("CI_RUNNER_DESCRIPTION", "shared-runner")
+        .env("CI_RUNNER_EXECUTABLE_ARCH", "linux/amd64")
+        .env("CI_SERVER_URL", "https://gitlab.com")
+        .args(["--json", "publish", "--npm", "--provenance", "--yes"])
+        .output()
+        .expect("run lpm publish --npm --provenance");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains(&sigstore_jwt) && !stderr.contains(&sigstore_jwt),
+        "the identity token leaked:\n{stdout}\n{stderr}"
+    );
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{envelope:#}");
+    let result = &envelope["results"][0];
+    assert_eq!(result["error_code"], "provenance_signing", "{envelope:#}");
+    assert!(
+        result["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Fulcio certificate exchange failed")),
+        "{envelope:#}"
     );
 }
 

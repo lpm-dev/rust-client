@@ -1533,10 +1533,13 @@ async fn execute_prepared_inner(
         publish_lifecycle,
         publish_lifecycle_dir,
     } = prepared;
-    let publish_command = if release_clients.is_some() {
-        RELEASE_PUBLISH_COMMAND
+    let (publish_command, npm_publish_command) = if release_clients.is_some() {
+        (
+            RELEASE_PUBLISH_COMMAND,
+            publish_npm::NPM_RELEASE_PUBLISH_COMMAND,
+        )
     } else {
-        PUBLISH_COMMAND
+        (PUBLISH_COMMAND, publish_npm::NPM_PUBLISH_COMMAND)
     };
     let publish_config = publish_config.as_ref();
     let npm_config = publish_config.and_then(|config| config.npm.as_ref());
@@ -2181,6 +2184,7 @@ async fn execute_prepared_inner(
                             otp_preempt,
                             json_output,
                             yes,
+                            npm_publish_command,
                         )
                         .await?
                     } else {
@@ -2199,6 +2203,7 @@ async fn execute_prepared_inner(
                             otp_preempt,
                             json_output,
                             yes,
+                            npm_publish_command,
                         )
                         .await?
                     };
@@ -2212,49 +2217,42 @@ async fn execute_prepared_inner(
                         );
                     }
 
-                    if npm_result.success {
-                        if !json_output {
-                            let package_url = match target {
-                                PublishTarget::Npm => {
-                                    npm_auth::registry_is_default_npm(&registry_url).then(|| {
-                                        format!("https://www.npmjs.com/package/{npm_name_str}")
-                                    })
-                                }
-                                PublishTarget::GitHub => npm_name_str
-                                    .strip_prefix('@')
-                                    .and_then(|s| s.split_once('/'))
-                                    .map(|(scope, pkg)| {
-                                        format!("https://github.com/users/{scope}/packages/npm/package/{pkg}")
-                                    }),
-                                PublishTarget::GitLab => {
-                                    let gl_cfg = publish_config.and_then(|p| p.gitlab.as_ref());
-                                    let host = gl_cfg
-                                        .and_then(|c| c.registry.as_deref())
-                                        .unwrap_or("https://gitlab.com");
-                                    gl_cfg
-                                        .and_then(|c| c.project_id.as_deref())
-                                        .map(|pid| format!("{host}/projects/{pid}/packages"))
-                                }
-                                _ => None,
-                            };
-                            if let Some(url) = package_url {
-                                publish_detail("url", install_ui::url(&url));
+                    if npm_result.refusal.is_none() && !json_output {
+                        let package_url = match target {
+                            PublishTarget::Npm => {
+                                npm_auth::registry_is_default_npm(&registry_url).then(|| {
+                                    format!("https://www.npmjs.com/package/{npm_name_str}")
+                                })
                             }
+                            PublishTarget::GitHub => npm_name_str
+                                .strip_prefix('@')
+                                .and_then(|s| s.split_once('/'))
+                                .map(|(scope, pkg)| {
+                                    format!("https://github.com/users/{scope}/packages/npm/package/{pkg}")
+                                }),
+                            PublishTarget::GitLab => {
+                                let gl_cfg = publish_config.and_then(|p| p.gitlab.as_ref());
+                                let host = gl_cfg
+                                    .and_then(|c| c.registry.as_deref())
+                                    .unwrap_or("https://gitlab.com");
+                                gl_cfg
+                                    .and_then(|c| c.project_id.as_deref())
+                                    .map(|pid| format!("{host}/projects/{pid}/packages"))
+                            }
+                            _ => None,
+                        };
+                        if let Some(url) = package_url {
+                            publish_detail("url", install_ui::url(&url));
                         }
-                    } else if !json_output {
-                        let err_msg = npm_result.error.as_deref().unwrap_or("unknown error");
-                        install_ui::warn_untrusted(&format!(
-                            "{} publish failed: {}",
-                            lpm_common::sanitize_terminal_inline(display),
-                            lpm_common::sanitize_terminal_inline(err_msg)
-                        ));
                     }
 
                     Ok(PublishResult {
                         warnings: Vec::new(),
                         target: target.output_key(),
-                        success: npm_result.success,
-                        error: npm_result.error.map(ReportedFailure::npm_refusal),
+                        success: npm_result.refusal.is_none(),
+                        error: npm_result.refusal.as_ref().map(|refusal| {
+                            failed_target(&refusal.to_error(), display, json_output)
+                        }),
                         auth: auth_source,
                         publication_status: None,
                         current_latest_version: None,

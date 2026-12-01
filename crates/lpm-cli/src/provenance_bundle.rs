@@ -311,18 +311,20 @@ pub(crate) fn read_cache(
         .read_to_end(&mut bytes)
         .map_err(LpmError::Io)?;
 
-    if bytes.len() < CACHE_HEADER_BYTES || &bytes[..CACHE_MAGIC.len()] != CACHE_MAGIC {
+    let Some((magic, rest)) = bytes.split_first_chunk::<{ CACHE_MAGIC.len() }>() else {
+        return Ok(None);
+    };
+    let Some((cached_at, bundle)) = rest.split_first_chunk::<{ std::mem::size_of::<u64>() }>()
+    else {
+        return Ok(None);
+    };
+    if magic != CACHE_MAGIC {
         return Ok(None);
     }
-    let cached_at_secs = u64::from_le_bytes(
-        bytes[CACHE_MAGIC.len()..CACHE_HEADER_BYTES]
-            .try_into()
-            .map_err(|_| LpmError::Registry("invalid provenance cache header".into()))?,
-    );
+    let cached_at_secs = u64::from_le_bytes(*cached_at);
     if current_epoch_secs().saturating_sub(cached_at_secs) >= CACHE_TTL_SECS {
         return Ok(None);
     }
-    let bundle = &bytes[CACHE_HEADER_BYTES..];
     if bundle.is_empty() || bundle.len() > MAX_BUNDLE_BYTES {
         return Ok(None);
     }
@@ -350,7 +352,7 @@ pub(crate) fn write_cache(
     bundle: &[u8],
 ) -> Result<(), LpmError> {
     if bundle.is_empty() || bundle.len() > MAX_BUNDLE_BYTES {
-        return Err(LpmError::Registry(
+        return Err(LpmError::Internal(
             "refusing to cache an empty or oversized provenance bundle".into(),
         ));
     }

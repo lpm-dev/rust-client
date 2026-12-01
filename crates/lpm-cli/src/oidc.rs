@@ -54,7 +54,7 @@ impl OidcToken {
         now: lpm_common::Timestamp,
     ) -> Result<Option<&str>, LpmError> {
         let timeout = lpm_common::timestamp::Duration::try_from(timeout)
-            .map_err(|_| LpmError::Registry("publication wait timeout is out of range".into()))?;
+            .map_err(|_| LpmError::Internal("publication wait timeout is out of range".into()))?;
         let required_until = now + timeout + lpm_common::timestamp::Duration::seconds(5);
 
         if let Some(credential) = &self.publication_status {
@@ -115,7 +115,7 @@ const GITHUB_OIDC_MAX_BODY_BYTES: u64 = 64 * 1024;
 /// Custom HTTPS hosts remain supported for GitHub Enterprise Server.
 fn validate_github_runtime_url(url: &str) -> Result<reqwest::Url, LpmError> {
     let parsed = reqwest::Url::parse(url).map_err(|e| {
-        LpmError::Registry(format!(
+        LpmError::Oidc(format!(
             "ACTIONS_ID_TOKEN_REQUEST_URL is not a parseable URL: {e}"
         ))
     })?;
@@ -138,7 +138,7 @@ fn validate_github_runtime_url(url: &str) -> Result<reqwest::Url, LpmError> {
     if scheme == "http" && parsed.host_str().is_some_and(url_host_is_loopback) {
         return Ok(parsed);
     }
-    Err(LpmError::Registry(format!(
+    Err(LpmError::Oidc(format!(
         "ACTIONS_ID_TOKEN_REQUEST_URL refused: only https:// (any host) or http:// (loopback only) is accepted, got scheme={scheme} host={host}",
     )))
 }
@@ -165,14 +165,14 @@ fn url_host_is_loopback(host: &str) -> bool {
 /// redirects disabled, an explicit timeout, and a capped response body.
 async fn fetch_github_runtime_jwt(audience: &str) -> Result<String, LpmError> {
     let request_url = std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL").map_err(|_| {
-        LpmError::Registry(
+        LpmError::Oidc(
             "ACTIONS_ID_TOKEN_REQUEST_URL not set. Add `permissions: id-token: write` to your workflow."
                 .into(),
         )
     })?;
     let mut url = validate_github_runtime_url(&request_url)?;
     let request_token = std::env::var("ACTIONS_ID_TOKEN_REQUEST_TOKEN").map_err(|_| {
-        LpmError::Registry(
+        LpmError::Oidc(
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN not set. Add `permissions: id-token: write` to your workflow."
                 .into(),
         )
@@ -191,16 +191,21 @@ async fn fetch_github_runtime_jwt(audience: &str) -> Result<String, LpmError> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()
-        .map_err(|e| LpmError::Registry(format!("GitHub OIDC client build failed: {e}")))?;
+        .map_err(|e| LpmError::Network(format!("GitHub OIDC client build failed: {e}")))?;
     let response = client
         .get(url)
         .bearer_auth(&request_token)
         .send()
         .await
-        .map_err(|e| LpmError::Registry(format!("GitHub OIDC fetch failed: {e}")))?;
+        .map_err(|e| {
+            LpmError::Network(format!(
+                "GitHub OIDC fetch failed: {}",
+                lpm_http::display_error(&e)
+            ))
+        })?;
 
     if !response.status().is_success() {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Oidc(format!(
             "GitHub OIDC fetch failed ({})",
             response.status()
         )));
@@ -209,7 +214,7 @@ async fn fetch_github_runtime_jwt(audience: &str) -> Result<String, LpmError> {
     if let Some(declared) = response.content_length()
         && declared > GITHUB_OIDC_MAX_BODY_BYTES
     {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Oidc(format!(
             "GitHub OIDC response exceeds {} B cap (declared {declared} B)",
             GITHUB_OIDC_MAX_BODY_BYTES
         )));
@@ -219,10 +224,14 @@ async fn fetch_github_runtime_jwt(audience: &str) -> Result<String, LpmError> {
     let mut stream = response.bytes_stream();
     use futures::StreamExt;
     while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|e| LpmError::Registry(format!("GitHub OIDC body read failed: {e}")))?;
+        let chunk = chunk.map_err(|e| {
+            LpmError::Network(format!(
+                "GitHub OIDC body read failed: {}",
+                lpm_http::display_error(&e)
+            ))
+        })?;
         if bytes.len() as u64 + chunk.len() as u64 > GITHUB_OIDC_MAX_BODY_BYTES {
-            return Err(LpmError::Registry(format!(
+            return Err(LpmError::Oidc(format!(
                 "GitHub OIDC response exceeds {} B cap mid-stream",
                 GITHUB_OIDC_MAX_BODY_BYTES
             )));
@@ -231,13 +240,13 @@ async fn fetch_github_runtime_jwt(audience: &str) -> Result<String, LpmError> {
     }
 
     let body: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|e| LpmError::Registry(format!("GitHub OIDC parse error: {e}")))?;
+        .map_err(|e| LpmError::Oidc(format!("GitHub OIDC parse error: {e}")))?;
 
     body.get("value")
         .and_then(|v| v.as_str())
         .filter(|value| !value.trim().is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| LpmError::Registry("GitHub OIDC response missing 'value' field".into()))
+        .ok_or_else(|| LpmError::Oidc("GitHub OIDC response missing 'value' field".into()))
 }
 
 fn nonblank_env(name: &str) -> Option<String> {
@@ -294,7 +303,7 @@ pub async fn resolve_npm_trusted_publish_jwt() -> Result<NpmTrustedPublishJwt, L
     let base = "no OIDC signal found for npm Trusted Publishing. Set NPM_ID_TOKEN \
                 with audience `npm:registry.npmjs.org`, or run inside GitHub Actions \
                 with `permissions: id-token: write`.";
-    Err(LpmError::Registry(match github_partial_runtime_hint() {
+    Err(LpmError::Oidc(match github_partial_runtime_hint() {
         Some(hint) => format!("{base} {hint}"),
         None => base.to_string(),
     }))
@@ -340,7 +349,7 @@ pub async fn resolve_registry_exchange_jwt() -> Result<String, LpmError> {
     let base = "no OIDC signal found for registry exchange. Set LPM_OIDC_TOKEN \
                 (canonical) or run inside GitHub Actions with `permissions: id-token: write`. \
                 GitLab CI: mint LPM_OIDC_TOKEN via `id_tokens` with `aud: https://lpm.dev`.";
-    Err(LpmError::Registry(match github_partial_runtime_hint() {
+    Err(LpmError::Oidc(match github_partial_runtime_hint() {
         Some(hint) => format!("{base} {hint}"),
         None => base.to_string(),
     }))
@@ -446,7 +455,7 @@ fn build_registry_oidc_exchange_client_with_timeout(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(request_timeout)
         .build()
-        .map_err(|error| LpmError::Registry(format!("OIDC client build failed: {error}")))
+        .map_err(|error| LpmError::Network(format!("OIDC client build failed: {error}")))
 }
 
 async fn exchange_oidc_token_request_with_client(
@@ -493,7 +502,7 @@ async fn exchange_oidc_token_request_with_resolved_jwt(
         .send()
         .await
         .map_err(|error| {
-            LpmError::Registry(format!(
+            LpmError::Network(format!(
                 "OIDC exchange failed: {}",
                 lpm_http::display_error(&error)
             ))
@@ -502,7 +511,7 @@ async fn exchange_oidc_token_request_with_resolved_jwt(
     let status = response.status();
     let body = lpm_http::read_body_capped(response, REGISTRY_OIDC_RESPONSE_MAX_BYTES)
         .await
-        .map_err(|error| LpmError::Registry(format!("OIDC exchange response {error}")))?;
+        .map_err(|error| crate::outbound_http::body_error("OIDC exchange response ", &error))?;
     if !status.is_success() {
         return Err(LpmError::Registry(format!(
             "OIDC exchange failed with HTTP {status}"
@@ -547,7 +556,7 @@ async fn exchange_oidc_token_request_with_resolved_jwt(
 
 pub(crate) fn validate_registry_exchange_url(registry_url: &str) -> Result<(), LpmError> {
     let parsed = reqwest::Url::parse(registry_url)
-        .map_err(|error| LpmError::Registry(format!("OIDC registry URL is invalid: {error}")))?;
+        .map_err(|error| LpmError::Config(format!("OIDC registry URL is invalid: {error}")))?;
     let scheme = parsed.scheme();
     let host = parsed.host_str().unwrap_or("");
     if scheme == "https"
@@ -555,7 +564,7 @@ pub(crate) fn validate_registry_exchange_url(registry_url: &str) -> Result<(), L
     {
         return Ok(());
     }
-    Err(LpmError::Registry(format!(
+    Err(LpmError::Config(format!(
         "OIDC registry URL refused: only https:// or loopback http:// is accepted, got scheme={scheme} host={host}",
     )))
 }
@@ -607,7 +616,7 @@ pub async fn resolve_provenance_jwt() -> Result<(CiEnvironment, String), LpmErro
     let base = "--provenance requires a CI environment with a Sigstore-audience OIDC token. \
                 GitHub Actions: enable `permissions: id-token: write`. \
                 GitLab CI: mint SIGSTORE_ID_TOKEN via `id_tokens` with `aud: sigstore`.";
-    Err(LpmError::Registry(match github_partial_runtime_hint() {
+    Err(LpmError::Oidc(match github_partial_runtime_hint() {
         Some(hint) => format!("{base} {hint}"),
         None => base.to_string(),
     }))
@@ -1185,6 +1194,64 @@ mod tests {
         assert!(validate_github_runtime_url("javascript:alert(1)").is_err());
         assert!(validate_github_runtime_url("not a url").is_err());
     }
+
+    #[tokio::test]
+    async fn github_runtime_fetch_failure_leaves_the_runtime_url_query_out() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let runtime_url = format!("http://127.0.0.1:{port}/oidc?sig=runtime-query-secret");
+        let _env = scoped(&[
+            ("ACTIONS_ID_TOKEN_REQUEST_URL", runtime_url.as_str()),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runtime-bearer"),
+        ]);
+
+        let error = fetch_github_runtime_jwt("sigstore").await.unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            !message.contains("runtime-query-secret"),
+            "runtime URL query leaked: {message}"
+        );
+        assert!(matches!(error, LpmError::Network(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn github_runtime_refusal_is_an_oidc_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/oidc"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let runtime_url = format!("{}/oidc", server.uri());
+        let _env = scoped(&[
+            ("ACTIONS_ID_TOKEN_REQUEST_URL", runtime_url.as_str()),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runtime-bearer"),
+        ]);
+
+        let error = fetch_github_runtime_jwt("sigstore").await.unwrap_err();
+
+        assert_eq!(error.error_code(), "oidc", "{error}");
+        assert!(
+            error.to_string().contains("GitHub OIDC fetch failed"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_ci_identity_is_an_oidc_error() {
+        let _env = scoped(&[]);
+
+        for error in [
+            resolve_provenance_jwt().await.unwrap_err(),
+            resolve_registry_exchange_jwt().await.unwrap_err(),
+            resolve_npm_trusted_publish_jwt().await.unwrap_err(),
+        ] {
+            assert_eq!(error.error_code(), "oidc", "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn blank_oidc_tokens_do_not_mask_valid_sources() {
         for blank in ["", " \t "] {

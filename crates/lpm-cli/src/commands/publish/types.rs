@@ -382,12 +382,6 @@ impl ReportedFailure {
             help: None,
         }
     }
-
-    /// An npm-compatible registry's refusal of the upload, which the npm
-    /// publish reports as text alone.
-    pub(super) fn npm_refusal(message: String) -> Self {
-        Self::new(message, "publish")
-    }
 }
 
 /// Result of publishing to a single registry.

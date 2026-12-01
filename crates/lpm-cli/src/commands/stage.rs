@@ -310,11 +310,10 @@ pub(crate) async fn list(
     let npm_config = read_npm_config(cwd)?;
     let registry =
         npm_stage::resolve_npm_stage_registry_with_source(npm_config.as_ref(), npm_registry)?;
-    let package_filter = npm_stage::parse_stage_list_filter(package)?;
+    let package_filter = package.filter(|name| !name.is_empty());
     let token = npm_token(&registry)?;
     let result =
-        npm_stage::list_staged_packages(tls, &token, registry.url(), package_filter.as_deref())
-            .await?;
+        npm_stage::list_staged_packages(tls, &token, registry.url(), package_filter).await?;
 
     if json_output {
         print_json(serde_json::json!({
@@ -338,7 +337,7 @@ pub(crate) async fn list(
 pub(crate) async fn view(
     tls: &lpm_registry::RegistryClient,
     cwd: &Path,
-    stage_id: &str,
+    stage_id: &npm_stage::StageId,
     npm_registry: Option<&str>,
     json_output: bool,
 ) -> Result<(), LpmError> {
@@ -353,7 +352,7 @@ pub(crate) async fn view(
             "success": true,
             "target": "npm",
             "registry": registry.url(),
-            "stageId": stage_id,
+            "stageId": stage_id.as_str(),
             "data": data,
         }));
     } else {
@@ -366,7 +365,7 @@ pub(crate) async fn view(
 pub(crate) async fn approve(
     tls: &lpm_registry::RegistryClient,
     cwd: &Path,
-    stage_id: &str,
+    stage_id: &npm_stage::StageId,
     otp: Option<&str>,
     npm_registry: Option<&str>,
     json_output: bool,
@@ -388,7 +387,7 @@ pub(crate) async fn approve(
 pub(crate) async fn reject(
     tls: &lpm_registry::RegistryClient,
     cwd: &Path,
-    stage_id: &str,
+    stage_id: &npm_stage::StageId,
     otp: Option<&str>,
     npm_registry: Option<&str>,
     json_output: bool,
@@ -410,7 +409,7 @@ pub(crate) async fn reject(
 pub(crate) async fn download(
     tls: &lpm_registry::RegistryClient,
     cwd: &Path,
-    stage_id: &str,
+    stage_id: &npm_stage::StageId,
     npm_registry: Option<&str>,
     json_output: bool,
 ) -> Result<(), LpmError> {
@@ -426,7 +425,7 @@ pub(crate) async fn download(
             "success": true,
             "target": "npm",
             "registry": registry.url(),
-            "stageId": stage_id,
+            "stageId": stage_id.as_str(),
             "path": result.path,
             "bytes": result.bytes,
             "data": result.manifest,
@@ -445,7 +444,7 @@ pub(crate) async fn download(
 async fn mutate_stage(
     tls: &lpm_registry::RegistryClient,
     cwd: &Path,
-    stage_id: &str,
+    stage_id: &npm_stage::StageId,
     otp: Option<&str>,
     npm_registry: Option<&str>,
     json_output: bool,
@@ -486,14 +485,14 @@ async fn mutate_stage(
             "success": true,
             "target": "npm",
             "registry": registry.url(),
-            "stageId": stage_id,
+            "stageId": stage_id.as_str(),
             "action": action,
             "data": data,
         }));
     } else {
         install_ui::done_line(crate::install_ui::terminal_line!(
             "Staged package {} {}",
-            install_ui::cyan(stage_id),
+            install_ui::cyan(stage_id.as_str()),
             action,
         ));
     }
@@ -563,10 +562,25 @@ fn resolve_stage_tag(
     cli_tag: Option<&str>,
     npm_config: Option<&NpmPublishConfig>,
 ) -> Result<(String, bool), LpmError> {
-    let explicit_tag = cli_tag.or_else(|| npm_config.and_then(|config| config.tag.as_deref()));
-    let tag = explicit_tag.unwrap_or("latest");
-    publish_npm::validate_npm_tag(tag)?;
-    Ok((tag.to_string(), explicit_tag.is_some()))
+    let explicit_tag = match cli_tag {
+        Some(tag) => {
+            debug_assert!(
+                publish_npm::npm_dist_tag_problem(tag).is_none(),
+                "clap accepts only dist-tags npm takes for --tag"
+            );
+            Some(tag)
+        }
+        None => npm_config.and_then(|config| config.tag.as_deref()),
+    };
+    if cli_tag.is_none()
+        && let Some(tag) = explicit_tag
+    {
+        publish_npm::validate_npm_tag(tag)?;
+    }
+    Ok((
+        explicit_tag.unwrap_or("latest").to_string(),
+        explicit_tag.is_some(),
+    ))
 }
 
 fn print_stage_item(item: &serde_json::Value) {
@@ -627,10 +641,9 @@ mod tests {
             "name": "pkg",
             "versions": { "1.0.0": { "name": "pkg", "version": "1.0.0" } }
         }));
-        let err = publish_npm::enforce_npm_version_policy(&metadata, "pkg", "1.0.0", false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("already exists"));
+        let err =
+            publish_npm::enforce_npm_version_policy(&metadata, "pkg", "1.0.0", false).unwrap_err();
+        assert!(matches!(err, LpmError::VersionExists(_)), "{err:?}");
     }
 
     #[test]
@@ -640,9 +653,11 @@ mod tests {
             "versions": { "1.0.0": { "name": "pkg", "version": "1.0.0" } }
         }));
         let err = publish_npm::enforce_npm_version_policy(&metadata, "pkg", "1.1.0-beta.1", false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("--tag"));
+            .unwrap_err();
+        assert!(
+            matches!(&err, LpmError::Publish(message) if message.contains("--tag")),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -651,10 +666,12 @@ mod tests {
             "name": "pkg",
             "versions": { "2.0.0": { "name": "pkg", "version": "2.0.0" } }
         }));
-        let err = publish_npm::enforce_npm_version_policy(&metadata, "pkg", "1.9.0", false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("latest"));
+        let err =
+            publish_npm::enforce_npm_version_policy(&metadata, "pkg", "1.9.0", false).unwrap_err();
+        assert!(
+            matches!(&err, LpmError::Publish(message) if message.contains("\"latest\"")),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -673,10 +690,12 @@ mod tests {
             "versions": {}
         }));
 
-        let error = publish_npm::enforce_npm_version_policy(&metadata, "pkg", "1.0.0", false)
-            .unwrap_err()
-            .to_string();
+        let error =
+            publish_npm::enforce_npm_version_policy(&metadata, "pkg", "1.0.0", false).unwrap_err();
 
-        assert!(error.contains("unexpected package"), "{error}");
+        assert!(
+            matches!(&error, LpmError::Registry(message) if message.contains("unexpected package")),
+            "{error:?}"
+        );
     }
 }

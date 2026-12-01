@@ -3,7 +3,6 @@ use crate::{auth, oidc};
 use futures::StreamExt;
 use lpm_common::LpmError;
 use reqwest::StatusCode;
-use serde::Deserialize;
 use std::time::Duration;
 
 const NPM_OIDC_EXCHANGE_RESPONSE_CAP_BYTES: u64 = 64 * 1024;
@@ -152,7 +151,7 @@ async fn resolve_publish_auth_with_policy_and_oidc_client(
 
 pub(crate) fn resolve_token_auth() -> Result<NpmAuth, LpmError> {
     auth::try_get_npm_token()
-        .map_err(LpmError::Registry)?
+        .map_err(LpmError::Config)?
         .map(|token| NpmAuth {
             token,
             source: NpmAuthSource::Token,
@@ -180,14 +179,14 @@ pub(crate) fn resolve_token_auth_for_registry(
 }
 
 pub(crate) fn missing_npm_token_error() -> LpmError {
-    LpmError::Registry(
+    LpmError::CredentialRequired(
         "no npm token found. Run `lpm login --npm` for browser login, pass `lpm login --npm --token <token>`, or set NPM_TOKEN.".into(),
     )
 }
 
 fn missing_custom_registry_token_error(registry_url: &str) -> LpmError {
     let registry = crate::install_ui::safe_url_origin(registry_url);
-    LpmError::Registry(format!(
+    LpmError::CredentialRequired(format!(
         "no registry-scoped token found for {registry}. Run `lpm login --login-registry <configured-registry-url> --token <token>`. Generic NPM_TOKEN and `lpm login --npm` credentials are only used for {NPM_REGISTRY_URL}."
     ))
 }
@@ -221,7 +220,7 @@ pub(crate) fn build_npm_oidc_exchange_client(
         .timeout(Duration::from_secs(30))
         .user_agent(format!("lpm-rs/{}", crate::build_version::version()))
         .build()
-        .map_err(|error| LpmError::Registry(format!("npm OIDC client build failed: {error}")))
+        .map_err(|error| LpmError::Network(format!("npm OIDC client build failed: {error}")))
 }
 
 async fn exchange_trusted_publish_token(
@@ -255,7 +254,12 @@ async fn exchange_trusted_publish_token(
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|e| LpmError::Registry(format!("npm OIDC token exchange failed: {e}")))?;
+        .map_err(|e| {
+            LpmError::Network(format!(
+                "npm OIDC token exchange failed: {}",
+                lpm_http::display_error(&e)
+            ))
+        })?;
 
     let status = response.status();
     let body = read_response_body_capped(response, "npm OIDC token exchange").await?;
@@ -263,8 +267,15 @@ async fn exchange_trusted_publish_token(
         return Err(LpmError::Registry(npm_oidc_error_message(status)));
     }
 
-    let payload: NpmOidcExchangeResponse = serde_json::from_slice(&body)
-        .map_err(|e| LpmError::Registry(format!("npm OIDC response parse error: {e}")))?;
+    // The decoder's errors are rendered without the values they quote, so an
+    // answer that echoes the identity token can't put it in the error or the
+    // fallback's log.
+    let payload: NpmOidcExchangeResponse = serde_json::from_slice(&body).map_err(|e| {
+        LpmError::Registry(format!(
+            "npm OIDC response parse error: {}",
+            lpm_registry::json_error_without_values(&e)
+        ))
+    })?;
     if payload.token.trim().is_empty() {
         return Err(LpmError::Registry(
             "npm OIDC token exchange response missing token".into(),
@@ -279,7 +290,10 @@ async fn exchange_trusted_publish_token(
     Ok(payload.token)
 }
 
-#[derive(Debug, Deserialize)]
+/// npm's answer to a Trusted Publishing exchange. Decoded as a type, an
+/// answer that names `token` twice is refused rather than one of them
+/// taken.
+#[derive(serde::Deserialize)]
 struct NpmOidcExchangeResponse {
     token: String,
 }
@@ -354,8 +368,12 @@ async fn read_response_body_capped(
     let mut bytes = Vec::with_capacity(8 * 1024);
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|e| LpmError::Registry(format!("{label} body read failed: {e}")))?;
+        let chunk = chunk.map_err(|e| {
+            LpmError::Network(format!(
+                "{label} body read failed: {}",
+                lpm_http::display_error(&e)
+            ))
+        })?;
         if bytes.len() as u64 + chunk.len() as u64 > NPM_OIDC_EXCHANGE_RESPONSE_CAP_BYTES {
             return Err(LpmError::Registry(format!(
                 "{label} response exceeds {} B cap mid-stream",
@@ -519,6 +537,116 @@ mod tests {
 
         assert!(!error.contains(NPM_ID_TOKEN), "OIDC JWT leaked: {error}");
         assert!(error.contains("HTTP 403") || error.contains("403 Forbidden"));
+    }
+
+    #[test]
+    fn npm_oidc_exchange_answer_of_the_wrong_shape_stays_out_of_the_error_and_the_fallback_log() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = runtime.block_on(MockServer::start());
+        let uri = server.uri();
+        runtime.block_on(
+            Mock::given(method("POST"))
+                .and(path("/-/npm/v1/oidc/token/exchange/package/%40scope%2Fpkg"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!(format!("Bearer {NPM_ID_TOKEN}"))),
+                )
+                .mount(&server),
+        );
+
+        {
+            let _env = scoped(&[
+                ("NPM_ID_TOKEN", NPM_ID_TOKEN),
+                (NPM_OIDC_TEST_REGISTRY_ENV, &uri),
+            ]);
+            let tls = lpm_registry::RegistryClient::new();
+            let error = runtime
+                .block_on(exchange_trusted_publish_token(
+                    "@scope/pkg",
+                    &uri,
+                    OidcExchangeClient::Build(&tls),
+                    None,
+                ))
+                .expect_err("an answer that isn't an object must fail")
+                .to_string();
+            assert!(!error.contains(NPM_ID_TOKEN), "OIDC JWT leaked: {error}");
+        }
+
+        let _env = scoped(&[
+            ("NPM_ID_TOKEN", NPM_ID_TOKEN),
+            ("NPM_TOKEN", "fallback-npm-token"),
+            (NPM_OIDC_TEST_REGISTRY_ENV, &uri),
+        ]);
+        let (auth, logs) = crate::test_tracing::captured_logs(|| {
+            runtime.block_on(resolve_publish_auth_with_policy(
+                &lpm_registry::RegistryClient::new(),
+                "@scope/pkg",
+                &uri,
+                NpmRegistryAuthPolicy::AllowAmbientNpmToken,
+            ))
+        });
+
+        assert_eq!(auth.expect("token fallback").token(), "fallback-npm-token");
+        assert!(logs.contains("falling back to token auth"), "{logs}");
+        assert!(!logs.contains(NPM_ID_TOKEN), "OIDC JWT leaked: {logs}");
+    }
+
+    #[test]
+    fn npm_oidc_exchange_answer_with_two_tokens_is_refused_so_the_npm_token_is_used() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = runtime.block_on(MockServer::start());
+        let uri = server.uri();
+        runtime.block_on(
+            Mock::given(method("POST"))
+                .and(path("/-/npm/v1/oidc/token/exchange/package/%40scope%2Fpkg"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    r#"{"token":"first-exchanged-token","token":"second-exchanged-token"}"#,
+                    "application/json",
+                ))
+                .mount(&server),
+        );
+
+        {
+            let _env = scoped(&[
+                ("NPM_ID_TOKEN", NPM_ID_TOKEN),
+                (NPM_OIDC_TEST_REGISTRY_ENV, &uri),
+            ]);
+            let tls = lpm_registry::RegistryClient::new();
+            let error = runtime
+                .block_on(exchange_trusted_publish_token(
+                    "@scope/pkg",
+                    &uri,
+                    OidcExchangeClient::Build(&tls),
+                    None,
+                ))
+                .expect_err("an answer with two tokens must be refused")
+                .to_string();
+            assert!(error.contains("duplicate field `token`"), "{error}");
+            assert!(!error.contains("exchanged-token"), "{error}");
+        }
+
+        let _env = scoped(&[
+            ("NPM_ID_TOKEN", NPM_ID_TOKEN),
+            ("NPM_TOKEN", "fallback-npm-token"),
+            (NPM_OIDC_TEST_REGISTRY_ENV, &uri),
+        ]);
+        let (auth, logs) = crate::test_tracing::captured_logs(|| {
+            runtime.block_on(resolve_publish_auth_with_policy(
+                &lpm_registry::RegistryClient::new(),
+                "@scope/pkg",
+                &uri,
+                NpmRegistryAuthPolicy::AllowAmbientNpmToken,
+            ))
+        });
+
+        assert_eq!(auth.expect("token fallback").token(), "fallback-npm-token");
+        assert!(!logs.contains("exchanged-token"), "{logs}");
     }
 
     #[tokio::test]

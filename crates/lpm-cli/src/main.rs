@@ -45,6 +45,7 @@ mod npm_firewall_config;
 mod npm_public_source;
 mod oidc;
 mod open_file_limit;
+mod outbound_http;
 mod output;
 pub mod overrides_state;
 pub mod patch_engine;

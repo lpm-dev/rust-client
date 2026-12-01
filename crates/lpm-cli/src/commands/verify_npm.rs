@@ -42,12 +42,38 @@ const FINAL_CODES: [&str; 4] = [
 /// The dist-tag of a proof in a package the person already had, so its
 /// `latest` stays where it was.
 const PROOF_TAG: &str = "lpm-verify";
+const COMMAND: &str = "lpm verify-npm";
+const SECOND_FACTOR_HELP: &str = "Run `lpm verify-npm` in an interactive terminal, without `--json`, to confirm with npm's second factor.";
+const PROOF_PUBLISH_COMMAND: publish_npm::NpmPublishCommand = publish_npm::NpmPublishCommand {
+    name: COMMAND,
+    otp_help: "Run `lpm verify-npm` in an interactive terminal, without `--json`, to enter npm's one-time password, or sign in to npm with a token that needs none: `lpm login --npm --token <TOKEN>`.",
+    browser_approval_help: "Run `lpm verify-npm` in an interactive terminal, without `--json`, to approve the publish in the browser.",
+};
 
 /// What became of the proof package after the proof.
+#[derive(Debug)]
 enum Cleanup {
     Removed,
     Kept,
     Failed(LpmError),
+    /// The person cancelled a prompt while it was being removed.
+    Cancelled,
+}
+
+/// What the command says once the proof is over.
+#[derive(Debug)]
+enum Conclusion {
+    /// The proof went through: its lines, then what became of the package.
+    Proved {
+        proof: Box<NpmVerificationResult>,
+        cleanup: Cleanup,
+    },
+    /// The proof failed: why, when the command ends with another status
+    /// and the failure would go unsaid, then what to do about the package.
+    Failed {
+        unsaid_error: Option<String>,
+        advice: String,
+    },
 }
 
 pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmError> {
@@ -95,13 +121,11 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
         false,
         json_output,
         false,
+        PROOF_PUBLISH_COMMAND,
     )
     .await?;
-    if !published.success {
-        let reason = published.error.unwrap_or_else(|| "npm refused it".into());
-        return Err(LpmError::Registry(format!(
-            "could not publish {package_name} to npm: {reason}. npm refuses to publish a package again for 24 hours after it was unpublished; if that's the reason, try again tomorrow."
-        )));
+    if let Some(refusal) = published.refusal {
+        return Err(proof_publish_refused(&package_name, &refusal));
     }
 
     if !json_output {
@@ -109,11 +133,11 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
     }
     let proof = wait_for_proof(client, &npm_username, PROOF_WAIT, PROOF_CHECK_INTERVAL).await;
 
-    let cleanup = if proof.is_ok() || proof.as_ref().is_err_and(proof_is_final) {
+    let removed = if proof.is_ok() || proof.as_ref().is_err_and(proof_is_final) {
         if !json_output {
             install_ui::phase_untrusted(&format!("Removing {package_name}@{version} from npm"));
         }
-        let removed = if existed {
+        Some(if existed {
             unpublish_npm_version(
                 &http,
                 client,
@@ -134,26 +158,118 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
                 json_output,
             )
             .await
-        };
-        removed.map_or_else(Cleanup::Failed, |()| Cleanup::Removed)
+        })
     } else {
-        Cleanup::Kept
+        None
     };
 
-    match proof {
-        Ok(proof) => {
-            report(&proof, &package_name, &version, &cleanup, json_output);
-            Ok(())
+    let (conclusion, ending) = conclude(proof, removed, &package_name, &version, &npm_username);
+    match &conclusion {
+        Conclusion::Proved { proof, cleanup } => {
+            report(proof, &package_name, &version, cleanup, json_output);
         }
-        Err(error) => {
-            let advice = cleanup_advice(&package_name, &version, &npm_username, &cleanup);
-            if json_output {
-                eprintln!("{}", lpm_common::sanitize_terminal_inline(&advice));
-            } else {
-                install_ui::warn_untrusted(&advice);
+        Conclusion::Failed {
+            unsaid_error,
+            advice,
+        } => {
+            if let Some(error) = unsaid_error {
+                say_proof_failed(error, json_output);
             }
-            Err(error)
+            say_after_proof(advice, json_output);
         }
+    }
+    ending
+}
+
+/// What the command says after the proof and how it ends, from the proof
+/// and how removing its package went, if it was removed. A prompt the
+/// person cancelled while the package was being removed ends the command
+/// with the cancel's status, after the proof's outcome is said all the
+/// same.
+fn conclude(
+    proof: Result<NpmVerificationResult, LpmError>,
+    removed: Option<Result<(), LpmError>>,
+    package_name: &str,
+    version: &str,
+    npm_username: &str,
+) -> (Conclusion, Result<(), LpmError>) {
+    let (cleanup, cancelled) = match removed.map(cleanup_after) {
+        None => (Cleanup::Kept, None),
+        Some(Ok(cleanup)) => (cleanup, None),
+        Some(Err(cancelled)) => (Cleanup::Cancelled, Some(cancelled)),
+    };
+    let (conclusion, ending) = match proof {
+        Ok(proof) => (
+            Conclusion::Proved {
+                proof: Box::new(proof),
+                cleanup,
+            },
+            Ok(()),
+        ),
+        Err(error) => {
+            let advice = cleanup_advice(package_name, version, npm_username, &cleanup);
+            let unsaid_error = cancelled.is_some().then(|| error.to_string());
+            (
+                Conclusion::Failed {
+                    unsaid_error,
+                    advice,
+                },
+                Err(error),
+            )
+        }
+    };
+    match cancelled {
+        Some(cancelled) => (conclusion, Err(cancelled)),
+        None => (conclusion, ending),
+    }
+}
+
+/// Tells the person why the proof failed when the command ends with
+/// another status, on stderr.
+fn say_proof_failed(error: &str, json_output: bool) {
+    let line = format!("The proof failed: {error}");
+    if json_output {
+        eprintln!("{}", lpm_common::sanitize_terminal_inline(&line));
+    } else {
+        install_ui::failed_untrusted(&line);
+    }
+}
+
+/// Tells the person what to do about the proof package after the command
+/// stops, on stderr, as a warning unless the answer is JSON.
+fn say_after_proof(advice: &str, json_output: bool) {
+    if json_output {
+        eprintln!("{}", lpm_common::sanitize_terminal_inline(advice));
+    } else {
+        install_ui::warn_untrusted(advice);
+    }
+}
+
+/// npm's refusal to publish the proof, under the code its status means.
+/// A refusal npm's wait after an unpublish may explain gets the reason to
+/// try again tomorrow, which npm doesn't say.
+fn proof_publish_refused(package_name: &str, refusal: &publish_npm::NpmPublishRefusal) -> LpmError {
+    let reason = refusal.message().trim_end_matches('.');
+    let wait = if refusal.may_be_npm_republish_wait() {
+        " npm refuses to publish a package again for 24 hours after it was unpublished; if that's the reason, try again tomorrow."
+    } else {
+        ""
+    };
+    refusal.error_with_message(format!(
+        "could not publish {package_name} to npm: {reason}.{wait}"
+    ))
+}
+
+/// What became of the proof package, from how removing it went. A prompt
+/// the person cancelled ends the command with the cancel's status instead
+/// of becoming a cleanup failure the command reports and exits 0 after.
+fn cleanup_after(removed: Result<(), LpmError>) -> Result<Cleanup, LpmError> {
+    match removed {
+        Ok(()) => Ok(Cleanup::Removed),
+        Err(cancelled @ LpmError::ExitCode(crate::prompt::PROMPT_CANCELLED_EXIT_CODE)) => {
+            Err(cancelled)
+        }
+        Err(error) => Ok(Cleanup::Failed(error)),
     }
 }
 
@@ -168,7 +284,7 @@ fn npm_http_client(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, L
         .timeout(NPM_REQUEST_TIMEOUT)
         .user_agent(format!("lpm-rs/{}", crate::build_version::version()))
         .build()
-        .map_err(|e| LpmError::Registry(format!("failed to create HTTP client: {e}")))
+        .map_err(|e| LpmError::Network(format!("failed to create HTTP client: {e}")))
 }
 
 /// Tells the person which username they wait for, and warns when the npm
@@ -236,7 +352,7 @@ fn proof_manifest(
 /// A package holding only its `package.json`, as npm expects it.
 fn proof_tarball(manifest: &serde_json::Value) -> Result<Vec<u8>, LpmError> {
     let contents = serde_json::to_vec_pretty(manifest)
-        .map_err(|e| LpmError::Registry(format!("failed to write package.json: {e}")))?;
+        .map_err(|e| LpmError::Internal(format!("failed to write package.json: {e}")))?;
     let mut archive = Vec::new();
     {
         let mut builder = tar::Builder::new(&mut archive);
@@ -269,7 +385,7 @@ async fn npm_whoami(
         .map_err(|e| LpmError::Network(format!("npm whoami failed: {e}")))?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(LpmError::Registry(
+        return Err(LpmError::CredentialRequired(
             "npm doesn't accept your npm token. Run `lpm login --npm`, then try again.".into(),
         ));
     }
@@ -287,13 +403,18 @@ async fn npm_whoami(
 }
 
 async fn read_capped_json(response: reqwest::Response) -> Result<serde_json::Value, LpmError> {
-    let bytes = response
-        .bytes()
+    let bytes = lpm_http::read_body_capped(response, NPM_RESPONSE_MAX_BYTES)
         .await
-        .map_err(|e| LpmError::Network(format!("failed to read npm's answer: {e}")))?;
-    if bytes.len() > NPM_RESPONSE_MAX_BYTES {
-        return Err(LpmError::Registry("npm's answer is too large".into()));
-    }
+        .map_err(|error| match error {
+            lpm_http::ResponseBodyError::Read(error) => LpmError::Network(format!(
+                "failed to read npm's answer: {}",
+                lpm_http::display_error(&error)
+            )),
+            lpm_http::ResponseBodyError::DeclaredTooLarge { .. }
+            | lpm_http::ResponseBodyError::StreamedTooLarge { .. } => {
+                LpmError::Registry("npm's answer is too large".into())
+            }
+        })?;
     serde_json::from_slice(&bytes)
         .map_err(|e| LpmError::Registry(format!("npm sent an unexpected answer: {e}")))
 }
@@ -422,14 +543,22 @@ async fn send_npm_write(
         .unwrap_or(serde_json::Value::Null);
     let challenge = web_auth::parse_web_auth_challenge_from_body(&body, registry_url);
     if challenge.is_none() && !asks_for_otp {
-        return Err(LpmError::Registry(format!(
+        return Err(LpmError::Forbidden(format!(
             "npm refused to change {package_name}: the token may lack permission"
         )));
     }
     if json_output || !web_auth::terminal_is_interactive() {
-        return Err(LpmError::Registry(format!(
-            "npm asks for your second factor to change {package_name}, and this command isn't interactive"
-        )));
+        return Err(if challenge.is_some() {
+            LpmError::BrowserApprovalUnavailable {
+                action: format!("npm unpublish of {package_name}"),
+                help: SECOND_FACTOR_HELP,
+            }
+        } else {
+            LpmError::OtpRequired {
+                command: COMMAND,
+                help: SECOND_FACTOR_HELP,
+            }
+        });
     }
     let code = match challenge {
         Some(challenge) => {
@@ -601,7 +730,7 @@ fn validate_cleanup_tarball_url(
     version: &str,
 ) -> Result<(reqwest::Url, String), LpmError> {
     let registry_base = reqwest::Url::parse(registry_url).map_err(|_| {
-        LpmError::Registry(format!(
+        LpmError::Internal(format!(
             "invalid npm registry URL for {package_name}@{version} cleanup"
         ))
     })?;
@@ -695,6 +824,9 @@ fn cleanup_advice(
         Cleanup::Failed(error) => format!(
             "Could not remove {package_name}@{version} from npm ({error}). Run `{unpublish}` within 72 hours."
         ),
+        Cleanup::Cancelled => {
+            format!("{package_name}@{version} stays on npm. Run `{unpublish}` within 72 hours.")
+        }
     }
 }
 
@@ -757,7 +889,8 @@ fn report(
     json_output: bool,
 ) {
     let unpublish_error = match cleanup {
-        Cleanup::Failed(error) => Some(error),
+        Cleanup::Failed(error) => Some(error.to_string()),
+        Cleanup::Cancelled => Some("removing it was cancelled".to_owned()),
         Cleanup::Removed | Cleanup::Kept => None,
     };
     if json_output {
@@ -773,7 +906,7 @@ fn report(
             "package": package_name,
             "version": version,
             "unpublished": matches!(cleanup, Cleanup::Removed),
-            "unpublishError": unpublish_error.map(ToString::to_string),
+            "unpublishError": unpublish_error,
         });
         println!(
             "{}",
@@ -793,10 +926,15 @@ fn report(
             Tone::Detail => install_ui::detail_untrusted(&line),
         }
     }
-    match unpublish_error {
-        None => install_ui::done_untrusted(&format!("Removed {package_name}@{version} from npm")),
-        Some(error) => install_ui::warn_untrusted(&format!(
-            "Could not remove {package_name}@{version} from npm ({error}). Run `npm unpublish {package_name}@{version} --force` within 72 hours."
+    match cleanup {
+        Cleanup::Removed | Cleanup::Kept => {
+            install_ui::done_untrusted(&format!("Removed {package_name}@{version} from npm"));
+        }
+        Cleanup::Failed(_) | Cleanup::Cancelled => install_ui::warn_untrusted(&cleanup_advice(
+            package_name,
+            version,
+            &proof.npm_username,
+            cleanup,
         )),
     }
 }
@@ -977,6 +1115,146 @@ mod tests {
         assert_eq!(removed, "Removed @me/lpm-verify@1.0.7 from npm.");
     }
 
+    #[test]
+    fn a_proof_npm_rate_limits_keeps_its_context_and_invents_no_wait() {
+        let refused = |headers: &[(&str, &str)]| {
+            let mut map = reqwest::header::HeaderMap::new();
+            for (name, value) in headers {
+                map.insert(
+                    reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    value.parse().unwrap(),
+                );
+            }
+            proof_publish_refused(
+                "@me/lpm-verify",
+                &publish_npm::NpmPublishRefusal::for_test(429, &map, serde_json::json!({}), None),
+            )
+        };
+
+        let without_wait = refused(&[]);
+        assert_eq!(without_wait.error_code(), "http", "{without_wait:?}");
+        let message = without_wait.to_string();
+        assert!(
+            message.contains(
+                "could not publish @me/lpm-verify to npm: npm rate limit exceeded. Wait and try again."
+            ),
+            "{message}"
+        );
+        assert!(matches!(
+            refused(&[("retry-after", "30")]),
+            LpmError::RateLimited {
+                retry_after_secs: 30
+            }
+        ));
+    }
+
+    #[test]
+    fn a_refused_proof_says_to_try_again_tomorrow_only_when_npm_s_republish_wait_may_be_why() {
+        let refused = |status: u16, error: &str, looked| {
+            proof_publish_refused(
+                "@me/lpm-verify",
+                &publish_npm::NpmPublishRefusal::for_test(
+                    status,
+                    &reqwest::header::HeaderMap::new(),
+                    serde_json::json!({ "error": error }),
+                    looked,
+                ),
+            )
+            .to_string()
+        };
+        let used_up = "You cannot publish over the previously published versions: 1.0.0.";
+        let absent = Ok(publish_npm::NpmPublishVersionPreflight::Available);
+        let present = Ok(publish_npm::NpmPublishVersionPreflight::AlreadyPublished);
+
+        let forbidden = refused(403, "You do not have permission to publish", None);
+        assert!(forbidden.contains("try again tomorrow"), "{forbidden}");
+        for message in [
+            refused(403, used_up, Some(&absent)),
+            refused(403, used_up, Some(&present)),
+            refused(429, "", None),
+            refused(401, "", None),
+            refused(503, "unavailable", None),
+        ] {
+            assert!(!message.contains("tomorrow"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_cleanup_still_says_how_the_proof_went_then_ends_with_the_cancel_status() {
+        let cancelled = || {
+            Some(Err(LpmError::ExitCode(
+                crate::prompt::PROMPT_CANCELLED_EXIT_CODE,
+            )))
+        };
+        let conclude = |proof, removed| conclude(proof, removed, "@me/lpm-verify", "1.0.7", "me");
+
+        let (said, ending) = conclude(Ok(proved("tolga")), cancelled());
+        assert!(
+            matches!(
+                &said,
+                Conclusion::Proved {
+                    cleanup: Cleanup::Cancelled,
+                    ..
+                }
+            ),
+            "{said:?}"
+        );
+        assert!(matches!(ending, Err(LpmError::ExitCode(130))), "{ending:?}");
+
+        let (said, ending) = conclude(Err(LpmError::Network("npm is down".into())), cancelled());
+        let Conclusion::Failed {
+            unsaid_error: Some(error),
+            advice,
+        } = &said
+        else {
+            panic!("a failed proof is said even when the command ends cancelled: {said:?}");
+        };
+        assert!(error.contains("npm is down"), "{error}");
+        assert!(
+            advice.contains("npm unpublish @me/lpm-verify@1.0.7 --force"),
+            "{advice}"
+        );
+        assert!(matches!(ending, Err(LpmError::ExitCode(130))), "{ending:?}");
+    }
+
+    #[test]
+    fn a_failed_proof_ends_the_command_with_its_own_error_when_nothing_was_cancelled() {
+        let (said, ending) = conclude(
+            Err(LpmError::Network("npm is down".into())),
+            Some(Ok(())),
+            "@me/lpm-verify",
+            "1.0.7",
+            "me",
+        );
+
+        assert!(
+            matches!(
+                &said,
+                Conclusion::Failed {
+                    unsaid_error: None,
+                    ..
+                }
+            ),
+            "{said:?}"
+        );
+        assert!(matches!(ending, Err(LpmError::Network(_))), "{ending:?}");
+    }
+
+    #[test]
+    fn a_cancelled_cleanup_prompt_ends_the_command_with_the_cancel_status() {
+        assert!(matches!(
+            cleanup_after(Err(LpmError::ExitCode(
+                crate::prompt::PROMPT_CANCELLED_EXIT_CODE
+            ))),
+            Err(LpmError::ExitCode(130))
+        ));
+        assert!(matches!(
+            cleanup_after(Err(LpmError::Network("down".into()))),
+            Ok(Cleanup::Failed(LpmError::Network(_)))
+        ));
+        assert!(matches!(cleanup_after(Ok(())), Ok(Cleanup::Removed)));
+    }
+
     #[tokio::test]
     async fn whoami_names_the_npm_account_lowercase() {
         let npm = MockServer::start().await;
@@ -1100,7 +1378,52 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("second factor"));
+        assert!(
+            matches!(
+                error,
+                LpmError::OtpRequired {
+                    command: "lpm verify-npm",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unpublish_that_needs_a_browser_approval_fails_without_a_terminal() {
+        let npm = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/@me%2Flpm-verify"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "_rev": "1-a"
+            })))
+            .mount(&npm)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "authUrl": format!("{}/auth/start", npm.uri()),
+                "doneUrl": format!("{}/auth/done", npm.uri()),
+            })))
+            .mount(&npm)
+            .await;
+
+        let error = unpublish_npm_package(
+            &npm_http_client(lpm_http::client_builder()).unwrap(),
+            &RegistryClient::new(),
+            &npm.uri(),
+            "@me/lpm-verify",
+            "npm_token",
+            true,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.error_code(), "browser_approval_required", "{error}");
+        assert_eq!(
+            error.to_string(),
+            "npm unpublish of @me/lpm-verify needs your approval in the browser"
+        );
     }
 
     fn verify_answer(status: u16, body: serde_json::Value) -> ResponseTemplate {

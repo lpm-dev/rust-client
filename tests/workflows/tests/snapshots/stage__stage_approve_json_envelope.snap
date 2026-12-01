@@ -8,7 +8,5 @@ expression: envelope
   "registry": "http://mock.registry",
   "stageId": "123e4567-e89b-12d3-a456-426614174000",
   "action": "approved",
-  "data": {
-    "ok": true
-  }
+  "data": {}
 }

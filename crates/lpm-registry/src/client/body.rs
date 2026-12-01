@@ -566,7 +566,7 @@ fn json_parse_error(context: &str, error: &serde_json::Error) -> LpmError {
 /// `error` from parsing a registry's answer without the values it quotes,
 /// which repeat whatever the answer held: the kind of mistake, what was
 /// expected, and where. Syntax errors quote nothing from the input.
-pub(super) fn json_error_without_values(error: &serde_json::Error) -> String {
+pub fn json_error_without_values(error: &serde_json::Error) -> String {
     let rendered = error.to_string();
     let position = format!(" at line {} column {}", error.line(), error.column());
     let message = rendered.strip_suffix(&position).unwrap_or(&rendered);
