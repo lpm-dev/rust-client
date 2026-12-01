@@ -16,6 +16,6 @@ pub use answers::{
 pub use check::{Problem, Severity, check};
 pub use config::{
     ConditionValue, ConfigValue, DependencyMap, Ecosystem, Field, FieldKind, FileRule, Include,
-    PackageType, SelectOption, SourceConfig,
+    NEW_RULES_MINIMUM_CLI, PackageType, SelectOption, SourceConfig,
 };
 pub use files::{destination, select_sources};

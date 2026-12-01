@@ -34,6 +34,11 @@ pub struct SourceConfig {
     pub dev_dependencies: Option<DependencyMap>,
 }
 
+/// The first LPM CLI release that reads file rules' dependencies, the
+/// `devDependencies` map, listed condition values and templates. Earlier
+/// ones refuse a config that uses them.
+pub const NEW_RULES_MINIMUM_CLI: &str = "0.90.0";
+
 /// Field name → answer → dependency specifications.
 pub type DependencyMap = IndexMap<String, IndexMap<String, Vec<String>>>;
 
@@ -222,6 +227,21 @@ impl SourceConfig {
                 .iter()
                 .flatten()
                 .any(|rule| rule.dependencies.is_some() || rule.dev_dependencies.is_some())
+    }
+
+    /// Whether the config uses a rule LPM CLI before
+    /// [`NEW_RULES_MINIMUM_CLI`] refuses.
+    pub fn uses_new_rules(&self) -> bool {
+        self.dev_dependencies.is_some()
+            || self.files.iter().flatten().any(|rule| {
+                rule.dependencies.is_some()
+                    || rule.dev_dependencies.is_some()
+                    || rule
+                        .condition
+                        .iter()
+                        .flatten()
+                        .any(|(_, expected)| matches!(expected, ConditionValue::AnyOf(_)))
+            })
     }
 
     pub fn field(&self, key: &str) -> Option<&Field> {

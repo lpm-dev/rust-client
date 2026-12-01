@@ -4929,6 +4929,173 @@ async fn development_dependencies_land_in_dev_dependencies_and_an_owned_entry_fo
     assert_eq!(owned["inserted"], false);
 }
 
+/// Mounts `leaf@1.0.0` and source packages whose one file rule declares
+/// `leaf@1.0.0` under `section` (`dependencies` or `devDependencies`), by
+/// package and version. The metadata of every mounted package is served
+/// in one batch, as the install asks for it.
+async fn mount_sources_sharing_a_leaf(
+    mock: &MockRegistry,
+    leaf: &str,
+    sources: &[(&str, &[(&str, &str)])],
+) {
+    let leaf_tarball = make_tarball_from_pkg_json(json!({"name": leaf, "version": "1.0.0"}), &[]);
+    let mut batch = vec![
+        mock.mount_full_package_metadata_routes(
+            leaf,
+            "1.0.0",
+            &[("1.0.0", json!({}), Some(leaf_tarball))],
+        )
+        .await,
+    ];
+    for (package, versions) in sources {
+        let mut tarballs = Vec::new();
+        let mut entries = serde_json::Map::new();
+        for (version, section) in *versions {
+            let tarball = make_source_pkg_tarball(
+                package,
+                version,
+                json!({"files": [{"src": format!("{package}.ts"), (*section): [format!("{leaf}@1.0.0")]}]}),
+                &[(&format!("{package}.ts"), b"export {};\n")],
+            );
+            entries.insert(
+                (*version).to_string(),
+                json!({"name": package, "version": version, "dist": {"tarball": mock.tarball_url(package, version), "integrity": compute_integrity(&tarball)}}),
+            );
+            tarballs.push(((*version).to_string(), tarball));
+        }
+        let latest = versions.last().unwrap().0;
+        let metadata =
+            json!({"name": package, "dist-tags": {"latest": latest}, "versions": entries});
+        let tarballs: Vec<(&str, Vec<u8>)> = tarballs
+            .iter()
+            .map(|(version, tarball)| (version.as_str(), tarball.clone()))
+            .collect();
+        mock.with_package_metadata_and_tarballs(package, metadata.clone(), &tarballs)
+            .await;
+        batch.push(metadata);
+    }
+    mock.with_batch_metadata(batch).await;
+}
+
+fn add_source_version(project: &TempProject, registry: &str, package: &str, version: &str) {
+    lpm_with_registry(project, registry)
+        .args([
+            "add",
+            &format!("{package}@{version}"),
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+}
+
+fn manifest_and_record(project: &TempProject) -> (serde_json::Value, serde_json::Value) {
+    (
+        serde_json::from_str(&project.read_file("package.json")).unwrap(),
+        serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn an_entry_another_source_package_relies_on_keeps_its_section() {
+    let mock = MockRegistry::start().await;
+    let leaf = "shared-section-leaf";
+    mount_sources_sharing_a_leaf(
+        &mock,
+        leaf,
+        &[
+            (
+                "shared-section-a",
+                &[("1.0.0", "dependencies"), ("2.0.0", "devDependencies")],
+            ),
+            ("shared-section-b", &[("1.0.0", "dependencies")]),
+        ],
+    )
+    .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    add_source_version(&project, &mock.url(), "shared-section-a", "1.0.0");
+    add_source_version(&project, &mock.url(), "shared-section-b", "1.0.0");
+    add_source_version(&project, &mock.url(), "shared-section-a", "2.0.0");
+
+    let (manifest, record) = manifest_and_record(&project);
+    assert_eq!(manifest["dependencies"][leaf], "1.0.0", "{manifest:#}");
+    assert!(
+        manifest
+            .get("devDependencies")
+            .is_none_or(|section| section.get(leaf).is_none())
+    );
+    assert_eq!(
+        record["packages"]["shared-section-a"]["dependencies"][leaf]["section"],
+        "dependencies"
+    );
+}
+
+#[tokio::test]
+async fn a_runtime_need_moves_another_source_package_s_dev_entry_to_dependencies() {
+    let mock = MockRegistry::start().await;
+    let leaf = "promoted-leaf";
+    mount_sources_sharing_a_leaf(
+        &mock,
+        leaf,
+        &[
+            ("promoting-dev", &[("1.0.0", "devDependencies")]),
+            ("promoting-runtime", &[("1.0.0", "dependencies")]),
+        ],
+    )
+    .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    add_source_version(&project, &mock.url(), "promoting-dev", "1.0.0");
+    add_source_version(&project, &mock.url(), "promoting-runtime", "1.0.0");
+
+    let (manifest, record) = manifest_and_record(&project);
+    assert_eq!(manifest["dependencies"][leaf], "1.0.0", "{manifest:#}");
+    assert!(
+        manifest["devDependencies"].get(leaf).is_none(),
+        "{manifest:#}"
+    );
+    let placed = &record["packages"]["promoting-dev"]["dependencies"][leaf];
+    assert_eq!(placed["section"], "dependencies");
+    assert_eq!(placed["inserted"], true);
+    let needing = &record["packages"]["promoting-runtime"]["dependencies"][leaf];
+    assert_eq!(needing["section"], "dependencies");
+    assert_eq!(needing["inserted"], false);
+}
+
+#[tokio::test]
+async fn an_owned_entry_yields_to_the_project_s_own_entry_in_its_new_section() {
+    let mock = MockRegistry::start().await;
+    let leaf = "yielding-leaf";
+    mount_sources_sharing_a_leaf(
+        &mock,
+        leaf,
+        &[(
+            "yielding-source",
+            &[("1.0.0", "dependencies"), ("2.0.0", "devDependencies")],
+        )],
+    )
+    .await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    add_source_version(&project, &mock.url(), "yielding-source", "1.0.0");
+    let (mut manifest, _) = manifest_and_record(&project);
+    manifest["devDependencies"] = json!({leaf: "^1.0.0"});
+    project.write_file(
+        "package.json",
+        &serde_json::to_string_pretty(&manifest).unwrap(),
+    );
+
+    add_source_version(&project, &mock.url(), "yielding-source", "2.0.0");
+
+    let (manifest, record) = manifest_and_record(&project);
+    assert_eq!(manifest["devDependencies"][leaf], "^1.0.0", "{manifest:#}");
+    assert!(manifest["dependencies"].get(leaf).is_none(), "{manifest:#}");
+    let owned = &record["packages"]["yielding-source"]["dependencies"][leaf];
+    assert_eq!(owned["section"], "devDependencies");
+    assert_eq!(owned["spec"], "^1.0.0");
+    assert_eq!(owned["inserted"], false);
+}
+
 #[tokio::test]
 async fn add_transfers_dependency_cleanup_ownership_until_the_last_source_drops_it() {
     let mock = MockRegistry::start().await;

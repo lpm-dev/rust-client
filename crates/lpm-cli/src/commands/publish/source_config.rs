@@ -10,23 +10,25 @@ const MAX_CONFIG_BYTES: usize = 128 * 1024;
 
 /// Checks a package's lpm.config.json against the files it ships. Returns
 /// the warnings, or an error that lists every problem `lpm add` would stop
-/// on or LPM.dev Registry would refuse.
-pub(super) fn check_source_config(
+/// on, and with `registry_limits`, every limit LPM.dev Registry would
+/// refuse.
+pub(crate) fn check_source_config(
     document: &serde_json::Value,
     files: &[TarballFile],
+    registry_limits: bool,
 ) -> Result<Vec<String>, LpmError> {
     let config = lpm_source_config::SourceConfig::from_validated(document.clone())?;
     let paths: BTreeSet<String> = files.iter().map(|file| file.path.clone()).collect();
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let compact = serde_json::to_vec(document).map_or(0, |bytes| bytes.len());
-    if compact > MAX_CONFIG_BYTES {
+    if registry_limits && compact > MAX_CONFIG_BYTES {
         errors.push(format!(
             "lpm.config.json is larger than the {} KiB LPM.dev accepts",
             MAX_CONFIG_BYTES / 1024
         ));
     }
-    for problem in lpm_source_config::check(&config, &paths, dependency_name) {
+    for problem in lpm_source_config::check(&config, &paths, dependency_name, registry_limits) {
         match problem.severity {
             lpm_source_config::Severity::Error => errors.push(problem.message),
             lpm_source_config::Severity::Warning => warnings.push(problem.message),
@@ -86,6 +88,7 @@ mod tests {
                 ]
             }),
             &files(&["a.ts"]),
+            true,
         )
         .unwrap_err()
         .to_string();
@@ -113,15 +116,19 @@ mod tests {
         let warnings = check_source_config(
             &json!({
                 "configSchema": {"note": {"type": "string"}},
-                "files": [{"src": "a.ts", "dependencies": ["clsx@^2"]}]
+                "files": [{"src": "a.ts"}],
+                "dependencies": {"note": {"x": ["clsx@^2"]}}
             }),
             &files(&["a.ts"]),
+            true,
         )
         .unwrap();
 
         assert_eq!(
             warnings,
-            ["'note' asks for text, but no condition or dependency uses the answer"]
+            [
+                "'note' has no default, and older lpm versions read an unanswered 'note' differently; a default makes every version deliver the same files"
+            ]
         );
     }
 }

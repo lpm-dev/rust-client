@@ -62,6 +62,13 @@ async fn publish_current_project_locked(
     if let Some(lifecycle) = &publish_lifecycle {
         lifecycle.run_after_pack(project_dir, options.json_output)?;
     }
+    if let Some(document) = &prepared.lpm_config {
+        for warning in publish::check_source_config(document, &prepared.tarball_files, false)? {
+            if !options.json_output {
+                crate::install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(&warning));
+            }
+        }
+    }
     let npm_config = prepared
         .publish_config
         .as_ref()

@@ -37,6 +37,7 @@ pub(crate) use provenance::{
 };
 pub(crate) use quality_gate::{quality_json, run_publish_quality_gate};
 pub(crate) use secret_scan::run_publish_secret_scan;
+pub(crate) use source_config::check_source_config;
 #[allow(unused_imports)]
 pub use target::resolve_targets;
 pub(crate) use target::{check_publish_registry_flag, check_target_flag_conflicts};

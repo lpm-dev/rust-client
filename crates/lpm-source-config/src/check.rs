@@ -32,14 +32,17 @@ const MAX_SPECS: usize = 200;
 /// Checks `config` against `paths`, the package's files as `/`-separated
 /// paths from its root. `dependency_name` reads a dependency specification
 /// as `lpm add` does: the package it names, or why `lpm add` refuses it.
+/// `registry_limits` adds LPM.dev's size limits, for a publish to LPM.dev.
 pub fn check(
     config: &SourceConfig,
     paths: &BTreeSet<String>,
     dependency_name: impl Fn(&str) -> Result<String, String>,
+    registry_limits: bool,
 ) -> Vec<Problem> {
     let mut checker = Checker {
         config,
         problems: Vec::new(),
+        registry_limits,
     };
     checker.fields();
     checker.rules(paths);
@@ -52,6 +55,7 @@ pub fn check(
 struct Checker<'a> {
     config: &'a SourceConfig,
     problems: Vec<Problem>,
+    registry_limits: bool,
 }
 
 impl<'a> Checker<'a> {
@@ -70,7 +74,7 @@ impl<'a> Checker<'a> {
     }
 
     fn text_limit(&mut self, location: &str, text: &str, limit: usize) {
-        if text.encode_utf16().count() > limit {
+        if self.registry_limits && text.encode_utf16().count() > limit {
             self.error(format!(
                 "{location} is longer than the {limit} characters LPM.dev accepts"
             ));
@@ -86,7 +90,7 @@ impl<'a> Checker<'a> {
             if let Some(label) = &field.label {
                 self.text_limit(&format!("configSchema.{key}.label"), label, MAX_TEXT);
             }
-            if field.options.len() > MAX_OPTIONS {
+            if self.registry_limits && field.options.len() > MAX_OPTIONS {
                 self.error(format!(
                     "configSchema.{key} lists more than the {MAX_OPTIONS} options LPM.dev accepts"
                 ));
@@ -181,7 +185,7 @@ impl<'a> Checker<'a> {
         let Some(rules) = &config.files else {
             return;
         };
-        if rules.len() > MAX_RULES {
+        if self.registry_limits && rules.len() > MAX_RULES {
             self.error(format!(
                 "files lists more than the {MAX_RULES} rules LPM.dev accepts"
             ));
@@ -260,7 +264,7 @@ impl<'a> Checker<'a> {
             *lists.entry(location).or_default() += 1;
         }
         for (location, count) in lists {
-            if count > MAX_SPECS {
+            if self.registry_limits && count > MAX_SPECS {
                 self.error(format!(
                     "{location} lists more than the {MAX_SPECS} dependencies LPM.dev accepts"
                 ));
@@ -285,48 +289,72 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Two rules that copy to one destination stop `lpm add`. The default
-    /// answers are checked, then each answer one field can take while the
-    /// others keep their defaults.
+    /// Two rules that copy to one destination stop `lpm add`, and so does
+    /// a file copied where another is copied into as a folder. Destinations
+    /// are compared as the install folder names them: `.` segments and
+    /// separators normalized, and letter case ignored. The default answers
+    /// are checked, then each answer one field can take while the others
+    /// keep their defaults.
     fn destinations(&mut self, paths: &BTreeSet<String>) {
         let config = self.config;
         let Some(rules) = &config.files else {
             return;
         };
-        let sources: Vec<Vec<String>> = rules
+        let targets: Vec<Vec<(String, String)>> = rules
             .iter()
             .map(|rule| {
                 if rule.include == Include::Never || leaves_its_folder(&rule.src) {
-                    Vec::new()
-                } else {
-                    select_sources(&rule.src, paths)
-                        .into_iter()
-                        .map(|source| destination(&rule.src, rule.dest.as_deref(), &source))
-                        .collect()
+                    return Vec::new();
                 }
+                select_sources(&rule.src, paths)
+                    .into_iter()
+                    .map(|source| {
+                        let target = destination(&rule.src, rule.dest.as_deref(), &source);
+                        let identity = path_identity(&target);
+                        (target, identity)
+                    })
+                    .collect()
             })
             .collect();
         let defaults = default_answers(config);
         let mut reported = BTreeSet::new();
         for answers in std::iter::once(defaults.clone()).chain(variations(config, &defaults)) {
             let selection = Selection::new(config, &answers);
-            let mut copied: HashMap<String, usize> = HashMap::new();
+            let mut copied: HashMap<&str, (usize, &str)> = HashMap::new();
             for (index, rule) in rules.iter().enumerate() {
                 if !selection.includes(rule) {
                     continue;
                 }
-                for target in &sources[index] {
-                    let identity = target.to_lowercase();
-                    if let Some(&first) = copied.get(&identity) {
-                        if first != index && reported.insert(identity) {
-                            self.error(format!(
-                                "files[{first}] and files[{index}] both copy to '{target}' with \
-                                 the answers {}, which lpm add refuses",
-                                describe(&answers)
-                            ));
+                for (target, identity) in &targets[index] {
+                    match copied.get(identity.as_str()) {
+                        Some(&(first, _)) => {
+                            if first != index && reported.insert(identity.clone()) {
+                                self.error(format!(
+                                    "files[{first}] and files[{index}] both copy to '{target}' \
+                                     with the answers {}, which lpm add refuses",
+                                    describe(&answers)
+                                ));
+                            }
                         }
-                    } else {
-                        copied.insert(identity, index);
+                        None => {
+                            copied.insert(identity, (index, target));
+                        }
+                    }
+                }
+            }
+            for (identity, &(index, target)) in &copied {
+                let mut folder = *identity;
+                while let Some((parent, _)) = folder.rsplit_once('/') {
+                    folder = parent;
+                    if let Some(&(file_index, file)) = copied.get(folder)
+                        && reported.insert(format!("{folder}/"))
+                    {
+                        self.error(format!(
+                            "files[{file_index}] copies the file '{file}' where files[{index}] \
+                             copies '{target}' into it as a folder, with the answers {}, which \
+                             lpm add refuses",
+                            describe(&answers)
+                        ));
                     }
                 }
             }
@@ -347,9 +375,19 @@ impl<'a> Checker<'a> {
         {
             used.extend(map_keys(map));
         }
+        let needs_current_cli = config.uses_new_rules();
+        if needs_current_cli {
+            self.warning(format!(
+                "this lpm.config.json uses rules LPM CLI before {} refuses (file rules' \
+                 dependencies, the devDependencies map, listed condition values or templates), so \
+                 consumers need {} or newer to add the package",
+                crate::NEW_RULES_MINIMUM_CLI,
+                crate::NEW_RULES_MINIMUM_CLI
+            ));
+        }
         for (key, field) in config.fields() {
             let has_default = config.default_answer(key).is_some();
-            if used.contains(key) && !field.required && !has_default {
+            if !needs_current_cli && used.contains(key) && !field.required && !has_default {
                 self.warning(format!(
                     "'{key}' has no default, and older lpm versions read an unanswered '{key}' \
                      differently; a default makes every version deliver the same files"
@@ -366,6 +404,17 @@ impl<'a> Checker<'a> {
 
 fn map_keys(map: &DependencyMap) -> impl Iterator<Item = &str> {
     map.keys().map(String::as_str)
+}
+
+/// A destination as the install folder names it, for comparing two: its
+/// names joined by `/`, without empty or `.` names, in lowercase, as a
+/// case-insensitive file system sees it.
+fn path_identity(path: &str) -> String {
+    path.split(['/', '\\'])
+        .filter(|name| !name.is_empty() && *name != ".")
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Whether a path is absolute or climbs out of the folder it's read from.
@@ -449,16 +498,21 @@ mod tests {
     fn problems(document: serde_json::Value, files: &[&str]) -> Vec<Problem> {
         let config = SourceConfig::from_validated(document).unwrap();
         let paths = files.iter().map(|path| path.to_string()).collect();
-        check(&config, &paths, |spec| {
-            if spec.contains("workspace:") {
-                return Err("a dependency must come from a registry".to_string());
-            }
-            Ok(spec
-                .get(1..)
-                .and_then(|rest| rest.find('@'))
-                .map_or(spec, |at| &spec[..at + 1])
-                .to_string())
-        })
+        check(
+            &config,
+            &paths,
+            |spec| {
+                if spec.contains("workspace:") {
+                    return Err("a dependency must come from a registry".to_string());
+                }
+                Ok(spec
+                    .get(1..)
+                    .and_then(|rest| rest.find('@'))
+                    .map_or(spec, |at| &spec[..at + 1])
+                    .to_string())
+            },
+            true,
+        )
     }
 
     fn errors(problems: &[Problem]) -> Vec<&str> {
@@ -478,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn a_consistent_config_has_no_problems() {
+    fn a_consistent_config_has_no_errors() {
         let found = problems(
             json!({
                 "configSchema": {
@@ -504,7 +558,12 @@ mod tests {
             ],
         );
 
-        assert!(found.is_empty(), "{found:?}");
+        assert!(errors(&found).is_empty(), "{found:?}");
+        assert_eq!(
+            warnings(&found).len(),
+            1,
+            "only the minimum LPM CLI: {found:?}"
+        );
     }
 
     #[test]
@@ -669,6 +728,56 @@ mod tests {
                 "'name' asks for text, but no condition or dependency uses the answer",
             ]
         );
+    }
+
+    #[test]
+    fn a_file_copied_where_another_needs_a_folder_and_dot_spelled_twins_collide() {
+        let found = problems(
+            json!({"files": [
+                {"src": "a.ts", "dest": "lib"},
+                {"src": "b.ts", "dest": "lib/index.ts"},
+                {"src": "c.ts", "dest": "./out/c.ts"},
+                {"src": "d.ts", "dest": "out//C.ts"}
+            ]}),
+            &["a.ts", "b.ts", "c.ts", "d.ts"],
+        );
+
+        let errors = errors(&found);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors.contains(&"files[2] and files[3] both copy to 'out//C.ts' with the answers left unanswered, which lpm add refuses"), "{errors:?}");
+        assert!(errors.contains(&"files[0] copies the file 'lib' where files[1] copies 'lib/index.ts' into it as a folder, with the answers left unanswered, which lpm add refuses"), "{errors:?}");
+    }
+
+    #[test]
+    fn new_rules_warn_that_consumers_need_the_current_cli_instead_of_the_older_lpm_warning() {
+        let found = problems(
+            json!({
+                "configSchema": {"tests": {"type": "boolean"}},
+                "files": [{"src": "a.ts", "include": "when", "condition": {"tests": [true]}}]
+            }),
+            &["a.ts"],
+        );
+
+        assert_eq!(
+            warnings(&found),
+            [
+                "this lpm.config.json uses rules LPM CLI before 0.90.0 refuses (file rules' dependencies, the devDependencies map, listed condition values or templates), so consumers need 0.90.0 or newer to add the package"
+            ]
+        );
+    }
+
+    #[test]
+    fn registry_limits_apply_only_to_a_publish_to_lpm_dev() {
+        let config = SourceConfig::from_validated(json!({"importAlias": "x".repeat(201)})).unwrap();
+
+        let found = check(
+            &config,
+            &BTreeSet::new(),
+            |spec| Ok(spec.to_string()),
+            false,
+        );
+
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[test]

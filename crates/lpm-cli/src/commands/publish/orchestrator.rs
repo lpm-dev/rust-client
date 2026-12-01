@@ -1248,7 +1248,9 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         !allow_secrets,
     )?;
     if let Some(document) = &lpm_config {
-        for warning in super::source_config::check_source_config(document, &tarball_files)? {
+        for warning in
+            super::source_config::check_source_config(document, &tarball_files, targets_lpm)?
+        {
             if !json_output {
                 install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(&warning));
             }

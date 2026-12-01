@@ -3,7 +3,7 @@ use crate::{install_ui, output};
 use futures::{StreamExt, TryStreamExt};
 use lpm_common::{LpmError, PackageName};
 use lpm_registry::{RegistryClient, RouteTable};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -23,11 +23,27 @@ pub(super) struct PlannedDependency {
     pub kind: lpm_source_config::DependencyKind,
 }
 
+/// What the project's source packages record about its dependencies, which
+/// decides what an add may change.
+pub(super) struct DependencyOwnership<'a> {
+    /// Entries this package inserted, unchanged since, that no other source
+    /// package inserted too.
+    pub owned: &'a HashMap<String, crate::added_sources_state::AddedSourceDependency>,
+    /// Names another source package's record lists, whoever inserted them.
+    pub held_by_others: HashSet<String>,
+    /// Entries another source package inserted into `devDependencies`, with
+    /// the specification it wrote.
+    pub placed_dev_by_others: HashMap<String, String>,
+}
+
 pub(super) struct DependencyOutcome {
     pub requirements: Vec<DependencyRequirement>,
     pub inserted: Vec<(String, String)>,
     /// The install that delivered the dependencies, when one ran.
     pub completion: crate::commands::install::InstallCompletion,
+    /// Entries another source package placed in `devDependencies` that
+    /// this one needs at runtime, now in `dependencies`.
+    pub promoted: Vec<String>,
 }
 
 /// Collect every dependency the source package would install into the
@@ -308,7 +324,7 @@ pub(super) async fn handle_dependencies(
     route_table: &RouteTable,
     project_dir: &Path,
     entries: &[PlannedDependency],
-    exclusively_owned: &HashMap<String, crate::added_sources_state::AddedSourceDependency>,
+    ownership: &DependencyOwnership<'_>,
     _ecosystem: &str,
     _yes: bool,
     json_output: bool,
@@ -323,6 +339,7 @@ pub(super) async fn handle_dependencies(
             requirements: Vec::new(),
             inserted: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
+            promoted: Vec::new(),
         });
     }
 
@@ -344,6 +361,7 @@ pub(super) async fn handle_dependencies(
                 requirements: Vec::new(),
                 inserted: Vec::new(),
                 completion: crate::commands::install::InstallCompletion::confirmed(),
+                promoted: Vec::new(),
             });
         }
         Err(e) => {
@@ -371,6 +389,17 @@ pub(super) async fn handle_dependencies(
             decision_index: usize,
             section: &'static str,
         },
+        /// Moves another source package's `devDependencies` entry, which
+        /// this one needs at runtime, to `dependencies`, as it is.
+        Promote { name: String, spec: String },
+        /// Drops an entry this package owns where the project has its own
+        /// entry in the section the package now wants.
+        YieldToProject {
+            name: String,
+            section: String,
+            kept_section: &'static str,
+            kept_spec: String,
+        },
     }
 
     let mut planned = Vec::with_capacity(entries.len());
@@ -395,18 +424,56 @@ pub(super) async fn handle_dependencies(
                     .and_then(serde_json::Value::as_str)
                     .map(|spec| (section.to_string(), spec.to_string()))
             });
+            let in_section = |section: &str| {
+                object
+                    .get(section)
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|dependencies| dependencies.get(name))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            };
             match existing {
                 Some((section, spec)) => {
-                    if exclusively_owned.get(name).is_some_and(|previous| {
+                    let owned = ownership.owned.get(name).is_some_and(|previous| {
                         previous.section == section && previous.spec == spec
-                    }) {
+                    });
+                    let wanted = kind.section();
+                    if owned
+                        && section != wanted
+                        && let Some(kept_spec) = in_section(wanted)
+                    {
+                        planned.push(PlannedEntry::YieldToProject {
+                            name: name.clone(),
+                            section,
+                            kept_section: wanted,
+                            kept_spec,
+                        });
+                    } else if owned {
                         let decision_index = entries_needing_spec.len();
                         entries_needing_spec.push((name.clone(), intent.clone()));
+                        // An entry another source package relies on stays
+                        // where it is: its files may need it at runtime.
+                        let desired_section = if ownership.held_by_others.contains(name) {
+                            match section.as_str() {
+                                "devDependencies" => "devDependencies",
+                                _ => "dependencies",
+                            }
+                        } else {
+                            wanted
+                        };
                         planned.push(PlannedEntry::UpdateOwned {
                             decision_index,
                             section,
                             previous_spec: spec,
-                            desired_section: kind.section(),
+                            desired_section,
+                        });
+                    } else if *kind == lpm_source_config::DependencyKind::Runtime
+                        && section == "devDependencies"
+                        && ownership.placed_dev_by_others.get(name) == Some(&spec)
+                    {
+                        planned.push(PlannedEntry::Promote {
+                            name: name.clone(),
+                            spec,
                         });
                     } else {
                         planned.push(PlannedEntry::RetainExisting {
@@ -525,6 +592,7 @@ pub(super) async fn handle_dependencies(
     // file) and invalidating `.lpm/install-hash`.
     let mut requirements = Vec::with_capacity(planned.len());
     let mut inserted = Vec::with_capacity(entries_needing_spec.len());
+    let mut promoted = Vec::new();
     {
         let object = doc.as_object_mut().ok_or_else(|| {
             LpmError::PackageJson("package.json root must be a JSON object".to_string())
@@ -580,6 +648,43 @@ pub(super) async fn handle_dependencies(
                         spec: desired_spec.clone(),
                         section: desired_section.to_string(),
                         inserted: true,
+                    });
+                }
+                PlannedEntry::Promote { name, spec } => {
+                    object
+                        .get_mut("devDependencies")
+                        .and_then(serde_json::Value::as_object_mut)
+                        .expect("the promoted entry was found in devDependencies")
+                        .remove(&name);
+                    dependency_section(object, "dependencies")?
+                        .insert(name.clone(), serde_json::Value::String(spec.clone()));
+                    doc_mutated = true;
+                    promoted.push(name.clone());
+                    inserted.push((name.clone(), spec.clone()));
+                    requirements.push(DependencyRequirement {
+                        name,
+                        spec,
+                        section: "dependencies".to_string(),
+                        inserted: false,
+                    });
+                }
+                PlannedEntry::YieldToProject {
+                    name,
+                    section,
+                    kept_section,
+                    kept_spec,
+                } => {
+                    object
+                        .get_mut(&section)
+                        .and_then(serde_json::Value::as_object_mut)
+                        .expect("the owned entry was found in its section")
+                        .remove(&name);
+                    doc_mutated = true;
+                    requirements.push(DependencyRequirement {
+                        name,
+                        spec: kept_spec,
+                        section: kept_section.to_string(),
+                        inserted: false,
                     });
                 }
                 PlannedEntry::InsertNew {
@@ -644,6 +749,7 @@ pub(super) async fn handle_dependencies(
         requirements,
         inserted,
         completion,
+        promoted,
     })
 }
 

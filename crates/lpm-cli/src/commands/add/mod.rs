@@ -21,8 +21,8 @@ use crate::prompt::prompt_err;
 use crate::{install_ui, output};
 use conflict::{ConflictAction, handle_file_conflict};
 use dependencies::{
-    DependencyOutcome, collect_source_pkg_deps, handle_dependencies, pm_lockfile_paths,
-    preflight_no_manifest_with_deps, refresh_dependency_install,
+    DependencyOutcome, DependencyOwnership, collect_source_pkg_deps, handle_dependencies,
+    pm_lockfile_paths, preflight_no_manifest_with_deps, refresh_dependency_install,
 };
 use display::{dependencies_word, files_word, print_add_file, print_add_project_structure};
 use lpm_common::LpmError;
@@ -1702,7 +1702,23 @@ async fn run_locked(
             &route_table,
             project_dir,
             &planned_dependency_entries,
-            &exclusively_owned_dependencies,
+            &DependencyOwnership {
+                owned: &exclusively_owned_dependencies,
+                held_by_others: added_sources_state
+                    .packages
+                    .values()
+                    .flat_map(|record| record.dependencies.keys().cloned())
+                    .collect(),
+                placed_dev_by_others: added_sources_state
+                    .packages
+                    .values()
+                    .flat_map(|record| &record.dependencies)
+                    .filter(|(_, dependency)| {
+                        dependency.inserted && dependency.section == "devDependencies"
+                    })
+                    .map(|(name, dependency)| (name.clone(), dependency.spec.clone()))
+                    .collect(),
+            },
             ecosystem,
             yes,
             json_output,
@@ -1720,6 +1736,7 @@ async fn run_locked(
             requirements: Vec::new(),
             inserted: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
+            promoted: Vec::new(),
         }
     } else {
         let count = planned_dependency_entries.len();
@@ -1732,8 +1749,20 @@ async fn run_locked(
             requirements: Vec::new(),
             inserted: Vec::new(),
             completion: crate::commands::install::InstallCompletion::confirmed(),
+            promoted: Vec::new(),
         }
     };
+    // An entry this package promoted is in `dependencies` now for every
+    // package that records it.
+    for name in &dependency_outcome.promoted {
+        for record in added_sources_state.packages.values_mut() {
+            if let Some(dependency) = record.dependencies.get_mut(name)
+                && dependency.section == "devDependencies"
+            {
+                dependency.section = "dependencies".to_string();
+            }
+        }
+    }
     let installed_with_lpm = effective_pm == PackageManager::Lpm
         && (removed_stale_dependencies || !dependency_outcome.requirements.is_empty());
     let mut completion = dependency_outcome.completion;
