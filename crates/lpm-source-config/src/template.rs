@@ -243,6 +243,60 @@ mod tests {
         );
     }
 
+    /// The same table runs against LPM.dev's port of the case conversion,
+    /// in its `source-templates` tests.
+    #[test]
+    fn each_case_splits_words_as_lpm_dev_expects() {
+        let config =
+            SourceConfig::from_validated(json!({"configSchema": {"name": {"type": "string"}}}))
+                .unwrap();
+        for [value, pascal, camel, kebab, snake, constant] in [
+            [
+                "invoice-item",
+                "InvoiceItem",
+                "invoiceItem",
+                "invoice-item",
+                "invoice_item",
+                "INVOICE_ITEM",
+            ],
+            [
+                "invoiceItem",
+                "InvoiceItem",
+                "invoiceItem",
+                "invoice-item",
+                "invoice_item",
+                "INVOICE_ITEM",
+            ],
+            [
+                "HTTPServer",
+                "HttpServer",
+                "httpServer",
+                "http-server",
+                "http_server",
+                "HTTP_SERVER",
+            ],
+            [
+                "user_2fa-code",
+                "User2faCode",
+                "user2faCode",
+                "user-2fa-code",
+                "user_2fa_code",
+                "USER_2FA_CODE",
+            ],
+            ["ABc", "ABc", "aBc", "a-bc", "a_bc", "A_BC"],
+        ] {
+            let filled = config.fill_template(
+                "__lpm_name_pascal__ __lpm_name_camel__ __lpm_name_kebab__ __lpm_name_snake__ __lpm_name_constant__",
+                &answers(&[("name", value)]),
+            );
+            assert_eq!(
+                filled,
+                format!("{pascal} {camel} {kebab} {snake} {constant}"),
+                "{value}"
+            );
+        }
+    }
+
     #[test]
     fn a_question_named_like_a_case_wins_over_the_suffix() {
         let config = config();
