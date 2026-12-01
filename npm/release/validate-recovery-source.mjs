@@ -35,6 +35,9 @@ const COMMON_REQUIRED_JOBS = [
   "Resolve release metadata",
   "Release verification",
   "verify-windows-filesystem / Windows filesystem release gate",
+  "verify-windows-filesystem-arm64 / Windows filesystem release gate",
+  "verify-macos-workspace / macOS workspace tests (full)",
+  "verify-audit-windows / Hoisted-mode compat audit (windows-latest)",
   ...BUILD_JOBS,
   "Pack exact npm release artifacts",
 ];

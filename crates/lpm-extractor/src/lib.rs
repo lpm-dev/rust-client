@@ -3669,7 +3669,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "100,000-file stress test; the Windows filesystem gate runs it serially"]
+    #[ignore = "100,000-file stress test; release verification runs it serially on Windows"]
     fn extract_accepts_exact_max_file_count() {
         let tgz = create_tarball_with_n_empty_files(MAX_FILE_COUNT);
         let dir = tempfile::tempdir().unwrap();
@@ -3681,7 +3681,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "100,001-file stress test; the Windows filesystem gate runs it serially"]
+    #[ignore = "100,001-file stress test; release verification runs it serially on Windows"]
     fn extract_rejects_more_than_max_file_count() {
         let tgz = create_tarball_with_n_empty_files(MAX_FILE_COUNT + 1);
         let dir = tempfile::tempdir().unwrap();

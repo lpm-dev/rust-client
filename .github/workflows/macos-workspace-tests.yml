@@ -2,6 +2,14 @@ name: macOS workspace tests
 
 on:
   workflow_call:
+    inputs:
+      suite:
+        description: >-
+          focused runs every crate's tests and the workflow tests whose source
+          has macOS-specific code; Linux runs the other workflow tests on every
+          pull request. full runs every test, as release verification does.
+        type: string
+        default: focused
 
 permissions:
   contents: read
@@ -16,12 +24,21 @@ env:
 
 jobs:
   verify:
-    name: macOS workspace tests
+    name: macOS workspace tests (${{ inputs.suite }})
     runs-on: macos-latest
-    # From a cold cache, the 3-core runner can spend 35 minutes compiling the
-    # workspace tests before running them for 15.
-    timeout-minutes: 90
+    # The 3-core runner's build time varies several-fold between runs of the
+    # same commit: a cold full build has taken from 5 to 35 minutes.
+    timeout-minutes: ${{ inputs.suite == 'full' && 90 || 60 }}
     steps:
+      - name: Check the suite
+        env:
+          SUITE: ${{ inputs.suite }}
+        run: |
+          case "$SUITE" in
+            focused|full) ;;
+            *) echo "::error::suite must be focused or full, not '$SUITE'."; exit 1 ;;
+          esac
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
@@ -32,7 +49,7 @@ jobs:
       - name: Restore cargo cache
         uses: ./.github/actions/cargo-cache/restore
         with:
-          name: macos-workspace
+          name: macos-workspace-${{ inputs.suite }}
           target: true
 
       - name: Install nextest
@@ -51,16 +68,68 @@ jobs:
       # The workflow tests need lpm-rs built with the Sigstore mock feature, so
       # every test is built with it and one lpm-rs serves them all.
       - name: Build workspace tests
+        if: inputs.suite == 'full'
         run: cargo nextest run --locked --workspace --features lpm-cli/internal-test-sigstore-mock --no-run
 
       - name: Workspace tests
+        if: inputs.suite == 'full'
         run: scripts/ci/with-hermetic-workflow-cli.sh --prebuilt python3 scripts/ci/nextest-run.py --locked --workspace --features lpm-cli/internal-test-sigstore-mock --no-fail-fast --status-level slow --final-status-level fail
 
-      - name: Upload test timings
-        if: ${{ !cancelled() }}
+      - name: Upload workspace test timings
+        if: ${{ !cancelled() && inputs.suite == 'full' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-macos-workspace
+          path: target/nextest/ci/junit.xml
+          retention-days: 14
+
+      # Most of a full build's time goes to linking the workflow test binaries,
+      # one per file, on a runner with 7 GB of memory.
+      - name: Choose the macOS workflow tests
+        if: inputs.suite == 'focused'
+        run: |
+          set -euo pipefail
+          tests=$(scripts/ci/macos-workflow-tests.sh | sed 's/^/--test /' | tr '\n' ' ')
+          echo "$tests"
+          echo "MACOS_WORKFLOW_TESTS=$tests" >> "$GITHUB_ENV"
+
+      - name: Build crate tests
+        if: inputs.suite == 'focused'
+        run: cargo nextest run --locked --workspace --exclude lpm-workflows --features lpm-cli/internal-test-sigstore-mock --no-run
+
+      # lpm-workflows doesn't depend on lpm-cli, so this build keeps the
+      # feature-built lpm-rs from the crate tests' build.
+      - name: Build macOS workflow tests
+        id: build-workflow-tests
+        if: inputs.suite == 'focused'
+        run: |
+          read -ra tests <<<"$MACOS_WORKFLOW_TESTS"
+          cargo nextest run --locked -p lpm-workflows "${tests[@]}" --no-run
+
+      - name: Crate tests
+        if: inputs.suite == 'focused'
+        run: scripts/ci/with-hermetic-workflow-cli.sh --prebuilt python3 scripts/ci/nextest-run.py --locked --workspace --exclude lpm-workflows --features lpm-cli/internal-test-sigstore-mock --no-fail-fast --status-level slow --final-status-level fail
+
+      - name: Upload crate test timings
+        if: ${{ !cancelled() && inputs.suite == 'focused' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-macos-crates
+          path: target/nextest/ci/junit.xml
+          retention-days: 14
+
+      # Runs when the crate tests fail too, so one run reports both.
+      - name: macOS workflow tests
+        if: ${{ !cancelled() && steps.build-workflow-tests.outcome == 'success' }}
+        run: |
+          read -ra tests <<<"$MACOS_WORKFLOW_TESTS"
+          scripts/ci/with-hermetic-workflow-cli.sh --prebuilt python3 scripts/ci/nextest-run.py --locked -p lpm-workflows "${tests[@]}" --no-fail-fast --status-level slow --final-status-level fail
+
+      - name: Upload workflow test timings
+        if: ${{ !cancelled() && steps.build-workflow-tests.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-macos-workflows
           path: target/nextest/ci/junit.xml
           retention-days: 14
 

@@ -18,6 +18,9 @@ const PUBLISH_JOBS = [
   "Resolve release metadata",
   "Release verification",
   "verify-windows-filesystem / Windows filesystem release gate",
+  "verify-windows-filesystem-arm64 / Windows filesystem release gate",
+  "verify-macos-workspace / macOS workspace tests (full)",
+  "verify-audit-windows / Hoisted-mode compat audit (windows-latest)",
   "Build aarch64-apple-darwin",
   "Build aarch64-pc-windows-msvc",
   "Build aarch64-unknown-linux-gnu",
@@ -41,6 +44,18 @@ const PUBLISH_JOBS = [
   "Publish Smoke-Verified Release",
 ];
 
+function reusableInputs(reusable, caller) {
+  const values = {};
+  const declared = reusable.match(/^    inputs:\n((?:      .*\n)+)/m)?.[1] ?? "";
+  for (const [, input, definition] of declared.matchAll(/^      ([\w-]+):\n((?:        .*\n)+)/gm)) {
+    const fallback = /^        default: (.+)$/m.exec(definition)?.[1];
+    if (fallback !== undefined) values[input] = fallback.replace(/^"(.*)"$/, "$1");
+  }
+  const given = caller.match(/^    with:\n((?:      .*\n)+)/m)?.[1] ?? "";
+  for (const [, input, value] of given.matchAll(/^      ([\w-]+): (.+)$/gm)) values[input] = value;
+  return values;
+}
+
 function workflowJobNames(source, repoRoot) {
   const names = new Set();
   const jobs = source.matchAll(
@@ -51,9 +66,13 @@ function workflowJobNames(source, repoRoot) {
     if (!name) {
       const reusablePath = /^    uses: \.\/(.+)$/m.exec(body)?.[1];
       if (reusablePath) {
-        const reusable = fs.readFileSync(path.join(repoRoot, reusablePath), "utf8");
-        const reusableJobNames = [...reusable.matchAll(/^    name: (.+)$/gm)].map(
-          match => match[1],
+        const reusable = fs.readFileSync(path.join(repoRoot, reusablePath), "utf8").replaceAll("\r\n", "\n");
+        const inputs = reusableInputs(reusable, body);
+        const reusableJobNames = [...reusable.matchAll(/^    name: (.+)$/gm)].map(match =>
+          match[1].replace(/\$\{\{ inputs\.([\w-]+) \}\}/g, (_, input) => {
+            assert.ok(input in inputs, `${reusablePath} names a job with unknown input ${input}`);
+            return inputs[input];
+          }),
         );
         assert.ok(reusableJobNames.length > 0, `reusable workflow ${reusablePath} must name its jobs`);
         for (const reusableJobName of reusableJobNames) {
