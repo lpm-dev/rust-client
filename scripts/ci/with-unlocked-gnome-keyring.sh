@@ -23,17 +23,43 @@ if [ "${1:-}" != "--in-session" ]; then
   # a daemon this bus never sees. A private runtime dir keeps both off that path.
   runtime_dir=$(mktemp -d)
   trap 'rm -rf "$runtime_dir"' EXIT
+  # A bus with no service files can't start a daemon on demand, so a client that
+  # finds org.freedesktop.secrets unowned gets an error, not a second daemon
+  # whose collection is locked and needs a prompter the runner doesn't have.
+  cat > "$runtime_dir/session.conf" <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:dir=$runtime_dir</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
   status=0
-  XDG_RUNTIME_DIR=$runtime_dir dbus-run-session -- "$BASH" "$0" --in-session "$@" || status=$?
+  XDG_RUNTIME_DIR=$runtime_dir dbus-run-session --config-file="$runtime_dir/session.conf" -- \
+    "$BASH" "$0" --in-session "$@" || status=$?
   exit "$status"
 fi
 shift
 [ $# -gt 0 ] || usage
 
-printf lpm-ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-# The unlocked daemon joins the bus in the background. Without --start, a client
-# that arrives first makes D-Bus activate a second daemon instead.
-gnome-keyring-daemon --start --components=secrets >/dev/null
+# In the foreground the daemon stays this script's child: it registers
+# org.freedesktop.secrets itself, and if it exits, its status and log say why.
+daemon_log=$XDG_RUNTIME_DIR/gnome-keyring-daemon.log
+printf lpm-ci | gnome-keyring-daemon --foreground --unlock --components=secrets >"$daemon_log" 2>&1 &
+daemon=$!
+
+report_daemon_exit() {
+  local daemon_status=0
+  wait "$daemon" || daemon_status=$?
+  echo "error: gnome-keyring-daemon exited with status $daemon_status $1" >&2
+  cat "$daemon_log" >&2 || true
+}
 
 secret_service_is_registered() {
   dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
@@ -42,13 +68,32 @@ secret_service_is_registered() {
 }
 
 attempts=$((wait_seconds * 10))
+registered=false
 for ((attempt = 0; attempt < attempts; attempt++)); do
   if secret_service_is_registered; then
-    exec "$@"
+    registered=true
+    break
+  fi
+  if ! kill -0 "$daemon" 2>/dev/null; then
+    report_daemon_exit "before it registered org.freedesktop.secrets"
+    exit 1
   fi
   sleep 0.1
 done
+if [ "$registered" != true ]; then
+  echo "error: gnome-keyring did not register org.freedesktop.secrets on the session bus within ${wait_seconds}s" >&2
+  kill "$daemon" 2>/dev/null || true
+  wait "$daemon" 2>/dev/null || true
+  cat "$daemon_log" >&2 || true
+  exit 1
+fi
 
-echo "error: gnome-keyring did not register org.freedesktop.secrets on the session bus within ${wait_seconds}s" >&2
-ls -la "$XDG_RUNTIME_DIR/keyring" >&2 || true
-exit 1
+status=0
+"$@" || status=$?
+if kill -0 "$daemon" 2>/dev/null; then
+  kill "$daemon"
+  wait "$daemon" 2>/dev/null || true
+else
+  report_daemon_exit "while the command ran"
+fi
+exit "$status"
