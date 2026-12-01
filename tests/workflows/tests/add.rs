@@ -1511,6 +1511,64 @@ async fn lpm_add_reports_an_unknown_bare_source_dependency_under_the_registrys_c
     assert_eq!(project.read_file("package.json"), original_manifest);
 }
 
+/// Every path under `root` except LPM's own `.lpm` state, which any command
+/// that takes the install lock creates.
+fn project_files(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        files: &mut std::collections::BTreeSet<std::path::PathBuf>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            if relative.starts_with(".lpm") {
+                continue;
+            }
+            files.insert(relative);
+            if entry.file_type().unwrap().is_dir() {
+                walk(root, &path, files);
+            }
+        }
+    }
+    let mut files = std::collections::BTreeSet::new();
+    walk(root, root, &mut files);
+    files
+}
+
+#[tokio::test]
+async fn a_source_add_whose_dependency_does_not_resolve_leaves_the_project_as_it_was() {
+    let mock = MockRegistry::start().await;
+    mount_source_package_with_dependencies(&mock, "unknown-dep-source", &["unknown-source-dep"])
+        .await;
+    let project =
+        TempProject::empty(r#"{"name":"add-unknown-dep","version":"1.0.0","dependencies":{}}"#);
+    let before = project_files(project.path());
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            "unknown-dep-source?withDependencies=true",
+            "--yes",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run lpm add");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr:\n{stderr}");
+    assert_eq!(
+        project_files(project.path()),
+        before,
+        "the failed add left files behind; stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("rollback was incomplete"),
+        "the rollback reported leftovers:\n{stderr}"
+    );
+}
+
 #[tokio::test]
 async fn lpm_add_firewall_enforce_blocks_source_package_before_tarball_fetch() {
     let mock = MockRegistry::start().await;

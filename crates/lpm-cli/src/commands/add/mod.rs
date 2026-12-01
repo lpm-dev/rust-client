@@ -1408,7 +1408,10 @@ async fn run_locked(
             return Err(error);
         }
     };
-    if !created_directory_rollback.is_empty() {
+    // A recovery journal restores the delivered files only after the
+    // transaction rolls back, so this cleanup would find the directories it
+    // created still holding them and report a rollback the journal finishes.
+    if !created_directory_rollback.is_empty() && !crate::install_recovery::sources_are_journaled() {
         tx.on_rollback_cleanup(move || created_directory_rollback.rollback_best_effort());
     }
 
