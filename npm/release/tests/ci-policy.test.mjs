@@ -356,7 +356,7 @@ function compositeSteps(action) {
   return [...action.matchAll(/^    - ([\s\S]*?)(?=^    - |(?![\s\S]))/gm)].map(([step]) => step);
 }
 
-const SAVES_ONLY_ON_MAIN = /^github\.ref == 'refs\/heads\/main' && github\.event_name != 'pull_request'(?: &&|$)/;
+const SAVES_ONLY_ON_MAIN = /^github\.ref == 'refs\/heads\/main' && github\.event_name != 'pull_request'(?: && (?:(?!\|\|).)+)?$/;
 
 function stepCondition(step) {
   const block = step.match(/^      if: >-\n((?:        .*\n)+)/m)?.[1];
@@ -402,7 +402,7 @@ test("every job that restores the cargo cache saves it after its last build", ()
       assert.equal(saves.length, 1, `${file} job ${id} must save its cargo cache once`);
       assert.ok(saves[0].index > restore, `${file} job ${id} saves its cargo cache before restoring it`);
       const after = job.slice(saves[0].index);
-      assert.doesNotMatch(after, /\bcargo (?:build|test|nextest|clippy|check|rustc)\b/, `${file} job ${id} builds after saving its cache`);
+      assert.doesNotMatch(after, /\bcargo (?:build|test|nextest|clippy|check|rustc|run|miri|fuzz|doc)\b/, `${file} job ${id} builds after saving its cache`);
     }
   }
   assert.ok(restoring > 10, "the cargo cache is no longer restored where CI builds");
@@ -417,6 +417,19 @@ test("the cargo cache keeps only third-party build output", () => {
   assert.ok(prune < store, "the cache must be pruned before it is saved");
   assert.match(steps[prune], /cargo clean --locked --workspace --release\n/, "optimized workspace artifacts must be cleaned too");
   assert.match(stepCondition(steps[prune]) ?? "", SAVES_ONLY_ON_MAIN, "only main may prune before saving");
+  assert.match(steps[prune], /cargo clean --locked --workspace --target "\$triple"\n/, "cross-compiled workspace output must be pruned too");
+  const fetch = steps.findIndex((step) => /run: cargo fetch --locked\n/.test(step));
+  assert.ok(fetch !== -1 && fetch < store, "a shared registry cache must hold every locked crate before it is saved");
+  assert.match(stepCondition(steps[fetch]) ?? "", /env\.LPM_CARGO_CACHE_TARGET != 'true'/);
+  for (const index of [prune, fetch, store]) {
+    assert.match(steps[index], /^      continue-on-error: true$/m, "a cache that can't be saved must not fail the job");
+  }
+  assert.match(stepCondition(steps[store]) ?? "", /steps\.prune\.outcome != 'failure'/, "an unpruned cache must not be saved");
+  assert.match(stepCondition(steps[store]) ?? "", /steps\.fetch\.outcome != 'failure'/);
+
+  const restore = fs.readFileSync(path.join(repoRoot, ".github/actions/cargo-cache/restore/action.yml"), "utf8");
+  assert.match(restore, /week="\$family\$\(date -u \+%G-W%V\)-"/, "keys start afresh each week, so stale artifacts don't live for ever");
+  assert.match(restore, /if \[ "\$SAVES" != true \]; then\n {10}restore_keys\+=\$'\\n'"\$family"/, "only runs that don't save may build on older weeks' caches");
 });
 
 test("Windows gate steps build only the workflow test binaries they run", () => {
@@ -444,7 +457,7 @@ test("lpm-rs unit tests run in parallel processes, never serially in one", () =>
   for (const [file, text] of workflowFiles()) {
     assert.doesNotMatch(
       text,
-      /cargo test [^\n]*-p lpm-cli --bin lpm-rs -- [^\n]*--test-threads=1/,
+      /cargo test\b(?=[^\n]*(?:-p|--package) lpm-cli\b)(?=[^\n]*--bin lpm-rs\b)(?![^\n]*--bin lpm-rs [a-z_:]+ --)(?=[^\n]*--test-threads[= ]1\b)/,
       `${file} runs the lpm-rs unit tests one at a time`,
     );
   }

@@ -28,6 +28,7 @@ on:
       - 'scripts/ci/macos-developer-tools.sh'
       - 'scripts/ci/test-macos-developer-tools.sh'
       - '.github/workflows/macos-without-developer-tools.yml'
+      - '.github/actions/cargo-cache/**'
   # The latest releases change without a commit here, so the checks also run
   # daily.
   schedule:

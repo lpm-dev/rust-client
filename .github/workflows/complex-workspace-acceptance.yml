@@ -17,6 +17,7 @@ on:
       - 'tests/workflows/tests/workspace_acceptance.rs'
       - 'tests/fixtures/complex-workspace-portable/**'
       - 'scripts/ci/test-complex-workspace-consumer.py'
+      - '.github/actions/cargo-cache/**'
   workflow_dispatch:
 
 permissions:

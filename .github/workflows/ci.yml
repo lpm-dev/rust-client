@@ -567,6 +567,10 @@ jobs:
       - name: Full workspace nextest
         run: scripts/ci/with-hermetic-workflow-cli.sh cargo nextest run --locked --workspace --ignore-default-filter --no-fail-fast --status-level slow --final-status-level fail
 
+      - name: Report flaky tests
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/report-flaky-tests.py target/nextest/ci/junit.xml
+
       - name: Upload test timings
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -682,6 +686,9 @@ jobs:
         uses: ./.github/actions/cargo-cache/restore
         with:
           name: registry
+      # The env engine installs this allocator for the whole process, so its
+      # wiping and resizing, and the engine releasing results through it,
+      # must be defined behavior.
       - name: Wiping allocator and engine result release
         run: |
           cargo +nightly miri test --locked -p lpm-env-backup --lib wiping_allocator::
@@ -711,6 +718,10 @@ jobs:
         uses: ./.github/actions/cargo-cache/restore
         with:
           name: registry
+      # CLI 0.84.0 and LPM Vault 1.1.0 ship this engine. Every state local
+      # history leaves, mid-crash ones included, must be a valid project they
+      # write to, and every interrupted step one they finish: a step they
+      # can't finish is repaired by a project-wide discard, which loses "off".
       - name: Every history state and override change through the v0.84.0 engine
         run: bash scripts/ci/check-engine-compatibility.sh v0.84.0
 
@@ -823,11 +834,12 @@ jobs:
       - name: Windows project roots in security status
         run: cargo test --locked -p lpm-workflows --test security security_status_json_defaults_to_project_target
 
-  # Lint and the macOS job run Clippy on Unix only, so code behind
-  # `cfg(windows)` or `cfg(not(unix))` is linted nowhere else.
 
       - name: Save cargo cache
         uses: ./.github/actions/cargo-cache/save
+
+  # Lint and the macOS job run Clippy on Unix only, so code behind
+  # `cfg(windows)` or `cfg(not(unix))` is linted nowhere else.
   windows-clippy:
     if: ${{ !github.event.pull_request.draft }}
     name: Windows clippy

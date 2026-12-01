@@ -15,6 +15,7 @@ on:
       - 'install.sh'
       - 'tests/install-sh/**'
       - '.github/workflows/release-upgrade-compatibility.yml'
+      - '.github/actions/cargo-cache/**'
   workflow_dispatch:
 
 permissions:

@@ -33,6 +33,7 @@ runs:
         TARGET: ${{ inputs.target }}
         # The toolchain file names the compiler every cached artifact came from.
         SOURCES: ${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
+        SAVES: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
       run: |
         set -euo pipefail
         case "$TARGET" in
@@ -40,18 +41,29 @@ runs:
           false) contents=registry ;;
           *) echo "::error::cargo-cache target must be true or false, not '$TARGET'."; exit 1 ;;
         esac
-        prefix="cargo-$RUNNER_OS-$RUNNER_ARCH-$NAME-$contents-"
+        # A cache restored from an older lockfile keeps that lockfile's
+        # artifacts, and saving it again would carry them forward for ever.
+        # Keys start afresh each ISO week, and a run that saves only builds on
+        # this week's caches, so stale output lasts a week at most.
+        family="cargo-$RUNNER_OS-$RUNNER_ARCH-$NAME-$contents-"
+        week="$family$(date -u +%G-W%V)-"
+        restore_keys="$week"
+        if [ "$SAVES" != true ]; then
+          restore_keys+=$'\n'"$family"
+        fi
         paths=$'~/.cargo/registry\n~/.cargo/git'
         if [ "$TARGET" = true ]; then paths+=$'\ntarget'; fi
         {
-          echo "prefix=$prefix"
-          echo "key=$prefix$SOURCES"
+          echo "key=$week$SOURCES"
+          echo "restore-keys<<LPM_CARGO_CACHE_KEYS"
+          echo "$restore_keys"
+          echo "LPM_CARGO_CACHE_KEYS"
           echo "paths<<LPM_CARGO_CACHE_PATHS"
           echo "$paths"
           echo "LPM_CARGO_CACHE_PATHS"
         } >> "$GITHUB_OUTPUT"
         {
-          echo "LPM_CARGO_CACHE_KEY=$prefix$SOURCES"
+          echo "LPM_CARGO_CACHE_KEY=$week$SOURCES"
           echo "LPM_CARGO_CACHE_TARGET=$TARGET"
           echo "LPM_CARGO_CACHE_PATHS<<LPM_CARGO_CACHE_PATHS"
           echo "$paths"
@@ -64,7 +76,7 @@ runs:
       with:
         path: ${{ steps.key.outputs.paths }}
         key: ${{ steps.key.outputs.key }}
-        restore-keys: ${{ steps.key.outputs.prefix }}
+        restore-keys: ${{ steps.key.outputs.restore-keys }}
 
     - name: Record whether the exact cache was restored
       shell: bash

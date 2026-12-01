@@ -28,6 +28,7 @@ on:
       - 'scripts/ci/sigstore-signed-time.py'
       - 'scripts/ci/with-apple-service-retry.sh'
       - '.github/workflows/release-trust.yml'
+      - '.github/actions/cargo-cache/**'
   schedule:
     - cron: '17 6 * * *'
   workflow_dispatch:
