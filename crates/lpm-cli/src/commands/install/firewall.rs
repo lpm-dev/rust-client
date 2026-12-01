@@ -75,6 +75,12 @@ impl NpmFirewallMaterializationPreflight {
     pub(crate) fn is_active(&self) -> bool {
         self.mode.is_enabled() && !self.verdict_packages.is_empty()
     }
+
+    /// Whether a block stops the command, as in enforce mode.
+    #[inline]
+    pub(crate) fn enforces(&self) -> bool {
+        matches!(self.mode, NpmFirewallMode::Enforce)
+    }
 }
 
 #[derive(Clone)]
@@ -713,6 +719,9 @@ pub(super) struct NpmFirewallChunkedPreflightConfig {
     /// Cancelled once a block or a failed request means nothing more
     /// downloads, before the check stops passing versions on.
     pub(super) stopped: Option<tokio_util::sync::CancellationToken>,
+    /// Versions resolved before streaming started, such as those tarball URL
+    /// dependencies name, asked about in the first chunk.
+    pub(super) pre_resolved: Vec<NpmFirewallBatchPackage>,
 }
 
 pub(super) fn spawn_chunked_npm_firewall_preflight(
@@ -732,6 +741,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
             bypass,
             released_bypasses,
             stopped,
+            pre_resolved,
         } = config;
 
         if !mode.is_enabled() {
@@ -756,6 +766,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                 ));
             }
             stats.offline_skipped = true;
+            stats.checked_count = pre_resolved.len() as u64;
             while let Some(event) = selected_rx.recv().await {
                 if npm_firewall_package_from_selected_event(
                     &event,
@@ -793,6 +804,7 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
                     Ok(resolved) => resolved,
                     Err(error) => {
                         stats.rpc_failed = true;
+                        stats.checked_count = pre_resolved.len() as u64;
                         while let Some(event) = selected_rx.recv().await {
                             if npm_firewall_package_from_selected_event(
                                 &event,
@@ -868,6 +880,17 @@ pub(super) fn spawn_chunked_npm_firewall_preflight(
         // still awaiting Enforce verdicts; released only once in-flight chunks
         // settle clean and discarded on any block or preflight failure.
         let mut held_uncovered_events: Vec<lpm_resolver::SelectedPackageEvent> = Vec::new();
+        for package in pre_resolved {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                seen_verdicts.entry(stream_verdict_key(&package))
+            {
+                slot.insert(StreamVerdictState::Pending(Vec::new()));
+                chunk.verdict_packages.push(package);
+            }
+        }
+        if !chunk.is_empty() {
+            idle_flush_deadline = Some(tokio::time::Instant::now() + STREAM_CHUNK_IDLE_FLUSH);
+        }
 
         loop {
             if (blocked || failure.is_some())
@@ -3338,35 +3361,106 @@ pub(super) fn npm_firewall_package_from_selected_event(
     })
 }
 
+/// The verdict request for `package` when it is a public npm version: one
+/// from the public registry or LPM's proxy of it, or one a tarball URL on the
+/// public registry names, which is asked about by the URL's name and version.
 pub(super) fn npm_firewall_package(
     package: &InstallPackage,
     _route_table: &RouteTable,
     client: &RegistryClient,
     lookup_mode: NpmFirewallLookupMode,
 ) -> Option<NpmFirewallBatchPackage> {
-    if package.is_lpm || lpm_common::package_name::is_lpm_package(&package.name) {
+    if package.is_lpm || !package_platform_compatible(package) {
         return None;
     }
-    if !package_platform_compatible(package) {
-        return None;
-    }
-    let Ok(lpm_lockfile::Source::Registry { url }) = package.source_kind() else {
-        return None;
+    let (name, version) = match package.source_kind() {
+        Ok(lpm_lockfile::Source::Tarball { url }) => {
+            crate::npm_public_source::public_npm_tarball(&url).into_release()?
+        }
+        Ok(lpm_lockfile::Source::Registry { url })
+            if crate::npm_public_source::is_public_npm_origin(&url)
+                || crate::npm_public_source::is_lpm_registry_origin(&url, client) =>
+        {
+            (package.name.clone(), package.version.clone())
+        }
+        _ => return None,
     };
-    if !crate::npm_public_source::is_public_npm_origin(&url)
-        && !crate::npm_public_source::is_lpm_registry_origin(&url, client)
-    {
+    if lpm_common::package_name::is_lpm_package(&name) {
         return None;
     }
     Some(NpmFirewallBatchPackage {
-        name: package.name.clone(),
-        version: package.version.clone(),
+        name,
+        version,
         integrity: lookup_mode
             .include_integrity()
             .then(|| package.integrity.clone())
             .flatten(),
         published_at: package.registry_published_at.clone(),
     })
+}
+
+/// The LPM Firewall an install checks with, for the tarball URL dependencies
+/// it downloads before resolution.
+pub(super) struct NpmFirewallPrecheck<'a> {
+    pub(super) mode: NpmFirewallMode,
+    pub(super) lookup_mode: NpmFirewallLookupMode,
+    pub(super) policy_profile: NpmFirewallPolicyProfile,
+    pub(super) bypass: &'a FirewallBypassRules,
+    pub(super) client: &'a Arc<RegistryClient>,
+    pub(super) force: bool,
+}
+
+/// In enforce mode, asks LPM Firewall about the npm versions that tarball
+/// URLs on the public registry among `dependencies` name, each a dependency
+/// name and its URL, before they download: a block, or a failed request, ends
+/// the install here. The install's own check asks about them again and
+/// reports them; monitor mode, which blocks nothing, leaves them to it.
+pub(super) async fn precheck_npm_tarball_urls(
+    settings: &NpmFirewallPrecheck<'_>,
+    dependencies: &[(&str, &str)],
+    json_output: bool,
+) -> Result<(), LpmError> {
+    if !matches!(settings.mode, NpmFirewallMode::Enforce) {
+        return Ok(());
+    }
+    let mut seen = HashSet::with_capacity(dependencies.len());
+    let mut verdict_packages = Vec::with_capacity(dependencies.len());
+    for &(dependency, url) in dependencies {
+        let Some((name, version)) = crate::npm_public_source::tarball_url_release(dependency, url)?
+        else {
+            continue;
+        };
+        if !lpm_common::package_name::is_lpm_package(&name)
+            && seen.insert((name.clone(), version.clone()))
+        {
+            verdict_packages.push(NpmFirewallBatchPackage {
+                name,
+                version,
+                integrity: None,
+                published_at: None,
+            });
+        }
+    }
+    if verdict_packages.is_empty() {
+        return Ok(());
+    }
+    let result = request_npm_firewall_preflight_with_bypass(
+        PreflightSettings {
+            mode: settings.mode,
+            lookup_mode: settings.lookup_mode,
+            policy_profile: settings.policy_profile,
+            offline: false,
+            force: settings.force,
+            bypass: settings.bypass.clone(),
+        },
+        Arc::clone(settings.client),
+        verdict_packages,
+    )
+    .await?;
+    if npm_firewall_preflight_lets_through(&result) {
+        return Ok(());
+    }
+    finish_npm_firewall_preflight(result, json_output).map(drop)
 }
 
 fn route_is_public_npm(route_table: &RouteTable, client: &RegistryClient, name: &str) -> bool {

@@ -248,7 +248,7 @@ fn socket_release(
     client: &lpm_registry::RegistryClient,
 ) -> Result<Option<(String, String)>, LpmError> {
     if let Ok(lpm_lockfile::Source::Tarball { url }) = package.source_kind() {
-        return tarball_url_release(&package.name, &url);
+        return crate::npm_public_source::tarball_url_release(&package.name, &url);
     }
     Ok(super::firewall::npm_firewall_package(
         package,
@@ -257,25 +257,6 @@ fn socket_release(
         super::firewall::NpmFirewallLookupMode::PackageOnly,
     )
     .map(|release| (release.name, release.version)))
-}
-
-/// The npm release a tarball URL dependency downloads, when the URL is on the
-/// public npm registry. One there that names no package version is refused,
-/// since nothing could be checked for it.
-fn tarball_url_release(dependency: &str, url: &str) -> Result<Option<(String, String)>, LpmError> {
-    match crate::npm_public_source::public_npm_tarball(url) {
-        crate::npm_public_source::PublicNpmTarball::Elsewhere => Ok(None),
-        crate::npm_public_source::PublicNpmTarball::Release { name, version } => {
-            Ok(Some((name, version)))
-        }
-        crate::npm_public_source::PublicNpmTarball::Unrecognized => {
-            Err(LpmError::InstallPolicy(format!(
-                "Socket.dev Firewall can't tell which npm package version the tarball URL of '{}' ({}) downloads; depend on it by name and version instead",
-                lpm_common::sanitize_terminal_inline(dependency),
-                lpm_common::safe_url_origin(url),
-            )))
-        }
-    }
 }
 
 /// What the Socket.dev firewall found, before resolution, about the npm
@@ -301,7 +282,8 @@ pub(super) async fn precheck_tarball_urls<'a>(
     let mut covered = HashSet::new();
     let mut releases = Vec::new();
     for (dependency, url) in dependencies {
-        if let Some((name, version)) = tarball_url_release(dependency, url)?
+        if let Some((name, version)) =
+            crate::npm_public_source::tarball_url_release(dependency, url)?
             && covered.insert(entry_key(&name, &version))
         {
             releases.push((name, version));
@@ -362,7 +344,8 @@ impl SocketMaterialization {
             .map(|(name, version)| entry_key(name, version))
             .collect();
         for (package, url) in downloads {
-            if let Some((name, version)) = tarball_url_release(package, url)?
+            if let Some((name, version)) =
+                crate::npm_public_source::tarball_url_release(package, url)?
                 && seen.insert(entry_key(&name, &version))
             {
                 self.packages.push((name, version));

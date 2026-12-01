@@ -76,9 +76,10 @@ use fetch::*;
 use fetch_overlap::*;
 use firewall::{
     NpmFirewallChunkedPreflightConfig, NpmFirewallLookupMode, NpmFirewallMode, NpmFirewallOutcome,
-    NpmFirewallPreflightJoin, NpmFirewallPreflightRequest, NpmFirewallPreflightStats,
-    finish_npm_firewall_preflight_into, npm_firewall_chunk_size_from_env,
-    npm_firewall_has_packages, npm_firewall_preflight_lets_through, run_npm_firewall_preflight,
+    NpmFirewallPrecheck, NpmFirewallPreflightJoin, NpmFirewallPreflightRequest,
+    NpmFirewallPreflightStats, finish_npm_firewall_preflight_into,
+    npm_firewall_chunk_size_from_env, npm_firewall_has_packages, npm_firewall_packages,
+    npm_firewall_preflight_lets_through, run_npm_firewall_preflight,
     spawn_chunked_npm_firewall_preflight, spawn_npm_firewall_preflight,
 };
 pub(crate) use firewall::{
@@ -2109,7 +2110,10 @@ async fn run_with_options_under_store_lock(
             &v2_workspace_root_pre_resolve.promoted_git_root_names,
             auto_install_peers,
             None,
-            &socket_firewall,
+            &TarballFirewalls {
+                npm: None,
+                socket: &socket_firewall,
+            },
         )
         .await?;
 

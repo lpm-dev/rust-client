@@ -595,7 +595,7 @@ async fn an_npm_registry_url_the_firewall_cannot_name_a_version_for_is_refused()
     assert!(!output.status.success(), "{}", combined(&output));
     let text = combined(&output);
     assert!(
-        text.contains("Socket.dev Firewall can't tell which npm package version"),
+        text.contains("its path names no npm package version"),
         "{text}"
     );
     assert!(socket_lookups(&socket).await.is_empty());

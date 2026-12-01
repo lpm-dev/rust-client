@@ -1,0 +1,199 @@
+//! LPM Firewall on dependencies declared as tarball URLs on the public npm
+//! registry: the version the URL names is checked before it downloads, on a
+//! fresh install, an install from `lpm.lock`, and `lpm fetch`.
+
+mod support;
+
+use support::mock_registry::{MockRegistry, make_tarball};
+use support::{TempProject, lpm_with_registry, write_npm_firewall_global_config};
+
+/// How many times `registry` served the npm registry's tarball of
+/// `name@version`.
+async fn npm_tarball_request_count(registry: &MockRegistry, name: &str, version: &str) -> usize {
+    let tarball_path = format!("/{name}/-/{name}-{version}.tgz");
+    registry
+        .server()
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == tarball_path)
+        .count()
+}
+
+fn project_depending_on(name: &str, spec: &str) -> TempProject {
+    TempProject::empty(
+        &serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": { name: spec },
+        })
+        .to_string(),
+    )
+}
+
+fn run(project: &TempProject, registry: &MockRegistry, args: &[&str]) -> std::process::Output {
+    lpm_with_registry(project, &registry.url())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn combined(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn json(output: &std::process::Output) -> serde_json::Value {
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", combined(output)))
+}
+
+#[tokio::test]
+async fn an_npm_registry_tarball_url_lpm_firewall_blocks_stops_the_install_before_it_downloads() {
+    let registry = MockRegistry::start().await;
+    let url = registry
+        .with_npm_registry_tarball("evil", "1.0.0", &make_tarball("evil", "1.0.0"))
+        .await;
+    registry.with_npm_firewall_block("evil", "1.0.0").await;
+    let project = project_depending_on("evil", &url);
+    write_npm_firewall_global_config(&project, "enforce");
+
+    let output = run(&project, &registry, &["--json", "install", "--no-skills"]);
+
+    assert!(!output.status.success(), "{}", combined(&output));
+    assert_eq!(json(&output)["error_code"], "npm_firewall_blocked");
+    assert_eq!(
+        npm_tarball_request_count(&registry, "evil", "1.0.0").await,
+        0
+    );
+    assert!(!project.path().join("node_modules/evil").exists());
+}
+
+#[tokio::test]
+async fn lpm_firewall_checks_the_version_a_tarball_url_names_not_the_one_its_manifest_claims() {
+    let registry = MockRegistry::start().await;
+    let url = registry
+        .with_npm_registry_tarball("evil", "1.0.0", &make_tarball("nice", "1.0.0"))
+        .await;
+    registry.with_npm_firewall_block("evil", "1.0.0").await;
+    let project = project_depending_on("nice", &url);
+    write_npm_firewall_global_config(&project, "enforce");
+
+    let output = run(&project, &registry, &["--json", "install", "--no-skills"]);
+
+    assert!(!output.status.success(), "{}", combined(&output));
+    assert_eq!(json(&output)["error_code"], "npm_firewall_blocked");
+    assert_eq!(
+        npm_tarball_request_count(&registry, "evil", "1.0.0").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_lockfile_install_checks_its_npm_registry_tarball_urls_with_lpm_firewall() {
+    let registry = MockRegistry::start().await;
+    let url = registry
+        .with_npm_registry_tarball("evil", "1.0.0", &make_tarball("evil", "1.0.0"))
+        .await;
+    let project = project_depending_on("evil", &url);
+    let unchecked = run(&project, &registry, &["install", "--no-skills"]);
+    assert!(unchecked.status.success(), "{}", combined(&unchecked));
+    assert!(project.path().join("lpm.lock").exists());
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    registry.with_npm_firewall_block("evil", "1.0.0").await;
+    write_npm_firewall_global_config(&project, "enforce");
+
+    let output = run(&project, &registry, &["--json", "install", "--no-skills"]);
+
+    assert!(!output.status.success(), "{}", combined(&output));
+    assert_eq!(json(&output)["error_code"], "npm_firewall_blocked");
+    assert!(!project.path().join("node_modules/evil").exists());
+}
+
+#[tokio::test]
+async fn monitor_mode_reports_an_npm_registry_tarball_url_with_the_install() {
+    let registry = MockRegistry::start().await;
+    let url = registry
+        .with_npm_registry_tarball("evil", "1.0.0", &make_tarball("evil", "1.0.0"))
+        .await;
+    registry.with_npm_firewall_block("evil", "1.0.0").await;
+    let project = project_depending_on("evil", &url);
+    write_npm_firewall_global_config(&project, "monitor");
+
+    let output = run(&project, &registry, &["--json", "install", "--no-skills"]);
+
+    assert!(output.status.success(), "{}", combined(&output));
+    let firewall = &json(&output)["security"]["firewall"];
+    assert_eq!(firewall["checked_count"], 1, "{firewall}");
+    assert_eq!(firewall["block_count"], 1, "{firewall}");
+    assert!(project.path().join("node_modules/evil").exists());
+}
+
+#[tokio::test]
+async fn a_clean_npm_registry_tarball_url_installs_with_lpm_firewall_enforcing() {
+    let registry = MockRegistry::start().await;
+    let url = registry
+        .with_npm_registry_tarball("fine", "1.0.0", &make_tarball("fine", "1.0.0"))
+        .await;
+    registry
+        .with_npm_firewall_allow_expected("fine", "1.0.0", 1..=2)
+        .await;
+    let project = project_depending_on("fine", &url);
+    write_npm_firewall_global_config(&project, "enforce");
+
+    let output = run(&project, &registry, &["--json", "install", "--no-skills"]);
+
+    assert!(output.status.success(), "{}", combined(&output));
+    let firewall = &json(&output)["security"]["firewall"];
+    assert_eq!(firewall["checked_count"], 1, "{firewall}");
+    assert_eq!(firewall["block_count"], 0, "{firewall}");
+    assert!(project.path().join("node_modules/fine").exists());
+}
+
+#[tokio::test]
+async fn fetch_checks_the_version_a_locked_tarball_url_names() {
+    let registry = MockRegistry::start().await;
+    let url = registry
+        .with_npm_registry_tarball("evil", "1.0.0", &make_tarball("nice", "1.0.0"))
+        .await;
+    let installed = project_depending_on("nice", &url);
+    let unchecked = run(&installed, &registry, &["install", "--no-skills"]);
+    assert!(unchecked.status.success(), "{}", combined(&unchecked));
+    let project = TempProject::empty(&installed.read_file("package.json"));
+    project.write_file("lpm.lock", &installed.read_file("lpm.lock"));
+    let downloads_before = npm_tarball_request_count(&registry, "evil", "1.0.0").await;
+    registry.with_npm_firewall_block("evil", "1.0.0").await;
+    write_npm_firewall_global_config(&project, "enforce");
+
+    let output = run(&project, &registry, &["--json", "fetch"]);
+
+    assert!(!output.status.success(), "{}", combined(&output));
+    assert_eq!(json(&output)["error_code"], "npm_firewall_blocked");
+    assert_eq!(
+        npm_tarball_request_count(&registry, "evil", "1.0.0").await,
+        downloads_before
+    );
+}
+
+#[tokio::test]
+async fn an_npm_registry_url_naming_no_version_is_refused_while_lpm_firewall_enforces() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_npm_registry_tarball("evil", "1.0.0", &make_tarball("evil", "1.0.0"))
+        .await;
+    let project = project_depending_on("evil", "https://registry.npmjs.org/evil/-/evil-latest.tgz");
+    write_npm_firewall_global_config(&project, "enforce");
+
+    let output = run(&project, &registry, &["install", "--no-skills"]);
+
+    assert!(!output.status.success(), "{}", combined(&output));
+    assert!(
+        combined(&output).contains("its path names no npm package version"),
+        "{}",
+        combined(&output)
+    );
+}

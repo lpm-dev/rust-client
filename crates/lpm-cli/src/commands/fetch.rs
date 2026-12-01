@@ -187,12 +187,16 @@ pub async fn run(
         &firewall_packages,
         json_output,
     )?;
+    if firewall_preflight.enforces() {
+        refuse_unrecognized_npm_tarball_urls(&targets)?;
+    }
     let mut socket_firewall =
         SocketMaterialization::prepare(project_dir, &firewall_packages, json_output)?;
-    socket_firewall.add_tarball_urls(targets.iter().filter_map(|target| match &target.source {
-        FetchSource::RemoteTarball { url } => Some((target.name.as_str(), url.as_str())),
-        FetchSource::Registry { .. } | FetchSource::GitHub { .. } => None,
-    }))?;
+    socket_firewall.add_tarball_urls(
+        targets
+            .iter()
+            .filter_map(|target| Some((target.name.as_str(), npm_tarball_url(target)?))),
+    )?;
 
     if !json_output {
         let fetch_message = install_ui::TerminalLine::new("Fetching ")
@@ -938,45 +942,63 @@ fn npm_firewall_packages_for_fetch_targets(
 ) -> Vec<NpmFirewallMaterializationPackage> {
     let mut packages = Vec::with_capacity(targets.len());
     for target in targets {
-        match &target.source {
+        let release = match &target.source {
+            FetchSource::RemoteTarball { url } => {
+                crate::npm_public_source::public_npm_tarball(url).into_release()
+            }
+            // A registry row downloads its own name and version: a kept URL is
+            // used only when it is that version's tarball.
             FetchSource::Registry {
                 registry_url,
                 tarball_url,
             } if registry_source_is_public_npm_package(
                 &target.name,
-                &target.version,
                 registry_url,
                 tarball_url.as_deref(),
                 client,
                 route_table,
             ) =>
             {
-                packages.push(NpmFirewallMaterializationPackage::new(
-                    &target.name,
-                    &target.version,
-                    Some(&target.integrity),
-                    None,
-                ));
+                Some((target.name.clone(), target.version.clone()))
             }
-            FetchSource::RemoteTarball { url }
-                if is_canonical_public_npm_tarball(&target.name, &target.version, url) =>
-            {
-                packages.push(NpmFirewallMaterializationPackage::new(
-                    &target.name,
-                    &target.version,
-                    Some(&target.integrity),
-                    None,
-                ));
-            }
-            _ => {}
+            FetchSource::Registry { .. } | FetchSource::GitHub { .. } => None,
+        };
+        if let Some((name, version)) = release
+            && !lpm_common::package_name::is_lpm_package(&name)
+        {
+            packages.push(NpmFirewallMaterializationPackage::new(
+                name,
+                version,
+                Some(&target.integrity),
+                None,
+            ));
         }
     }
     packages
 }
 
+/// The tarball URL a firewall reads `target`'s npm version from: a remote
+/// tarball's.
+fn npm_tarball_url(target: &FetchTarget) -> Option<&str> {
+    match &target.source {
+        FetchSource::RemoteTarball { url } => Some(url),
+        FetchSource::Registry { .. } | FetchSource::GitHub { .. } => None,
+    }
+}
+
+/// Refuses a public npm tarball URL among `targets` that names no package
+/// version, which no firewall could check.
+fn refuse_unrecognized_npm_tarball_urls(targets: &[FetchTarget]) -> Result<(), LpmError> {
+    for target in targets {
+        if let Some(url) = npm_tarball_url(target) {
+            crate::npm_public_source::tarball_url_release(&target.name, url)?;
+        }
+    }
+    Ok(())
+}
+
 fn registry_source_is_public_npm_package(
     name: &str,
-    version: &str,
     registry_url: &str,
     tarball_url: Option<&str>,
     client: &RegistryClient,
@@ -986,49 +1008,13 @@ fn registry_source_is_public_npm_package(
         return false;
     }
     // A row from before lockfiles recorded sources is fetched from its kept
-    // URL, or, without one, from the registry its name routes to.
+    // URL, or, when there is none or it isn't used, from the registry its
+    // name routes to.
     crate::npm_public_source::is_public_npm_origin(registry_url)
         || crate::npm_public_source::is_lpm_registry_origin(registry_url, client)
         || (registry_url == "legacy"
-            && match tarball_url {
-                Some(url) => is_canonical_public_npm_tarball(name, version, url),
-                None => registry_materialization_route_is_public_npm(route_table, client, name),
-            })
-}
-
-fn is_canonical_public_npm_tarball(name: &str, version: &str, url: &str) -> bool {
-    if lpm_common::package_name::is_lpm_package(name)
-        || !crate::npm_public_source::is_public_npm_origin(url)
-    {
-        return false;
-    }
-
-    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
-        return false;
-    };
-    if parsed.query().is_some() {
-        return false;
-    }
-
-    let filename_name = name.rsplit('/').next().unwrap_or(name);
-    let expected_file = format!("{filename_name}-{version}.tgz");
-    let expected_plain_path = format!("{name}/-/{expected_file}");
-    let expected_encoded_path = format!("{}/-/{}", npm_package_path_encoded(name), expected_file);
-    let path = parsed.path().trim_start_matches('/');
-
-    path == expected_plain_path || path.eq_ignore_ascii_case(&expected_encoded_path)
-}
-
-fn npm_package_path_encoded(name: &str) -> String {
-    let mut encoded = String::with_capacity(name.len());
-    for byte in name.bytes() {
-        match byte {
-            b'@' => encoded.push_str("%40"),
-            b'/' => encoded.push_str("%2F"),
-            _ => encoded.push(byte as char),
-        }
-    }
-    encoded
+            && (tarball_url.is_some_and(crate::npm_public_source::is_public_npm_origin)
+                || registry_materialization_route_is_public_npm(route_table, client, name)))
 }
 
 fn result_for(target: &FetchTarget, status: FetchPackageStatus) -> FetchPackageResult {
@@ -1306,31 +1292,75 @@ mod tests {
         }
     }
 
-    #[test]
-    fn canonical_public_npm_tarball_matches_unscoped_package_url() {
-        assert!(is_canonical_public_npm_tarball(
-            "ms",
-            "2.1.3",
-            "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz"
-        ));
+    fn fetch_target(name: &str, source: FetchSource) -> FetchTarget {
+        FetchTarget {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            integrity: "sha512-test".to_string(),
+            source,
+        }
     }
 
     #[test]
-    fn canonical_public_npm_tarball_matches_scoped_package_url() {
-        assert!(is_canonical_public_npm_tarball(
-            "@scope/pkg",
-            "1.2.3",
-            "https://registry.npmjs.org/@scope/pkg/-/pkg-1.2.3.tgz"
-        ));
+    fn the_firewalls_check_a_tarball_urls_own_version_and_a_registry_rows_name_and_version() {
+        let targets = vec![
+            fetch_target(
+                "nice",
+                FetchSource::RemoteTarball {
+                    url: "https://registry.npmjs.org/evil/-/evil-2.0.0.tgz".to_string(),
+                },
+            ),
+            fetch_target(
+                "@scope/pkg",
+                FetchSource::Registry {
+                    registry_url: "legacy".to_string(),
+                    tarball_url: Some("https://example.com/@scope/pkg/-/pkg-1.0.0.tgz".to_string()),
+                },
+            ),
+            fetch_target(
+                "elsewhere",
+                FetchSource::RemoteTarball {
+                    url: "https://example.com/elsewhere-1.0.0.tgz".to_string(),
+                },
+            ),
+        ];
+        let client = RegistryClient::new();
+        let routes = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+
+        assert_eq!(
+            npm_firewall_packages_for_fetch_targets(&targets, &client, &routes),
+            [
+                NpmFirewallMaterializationPackage::new("evil", "2.0.0", Some("sha512-test"), None),
+                NpmFirewallMaterializationPackage::new(
+                    "@scope/pkg",
+                    "1.0.0",
+                    Some("sha512-test"),
+                    None
+                ),
+            ]
+        );
     }
 
     #[test]
-    fn canonical_public_npm_tarball_rejects_mismatched_version() {
-        assert!(!is_canonical_public_npm_tarball(
-            "ms",
-            "2.1.3",
-            "https://registry.npmjs.org/ms/-/ms-2.1.4.tgz"
+    fn a_public_npm_tarball_url_that_names_no_version_is_refused() {
+        let unrecognized = [fetch_target(
+            "evil",
+            FetchSource::RemoteTarball {
+                url: "https://registry.npmjs.org/evil/-/evil-latest.tgz".to_string(),
+            },
+        )];
+        let elsewhere = [fetch_target(
+            "other",
+            FetchSource::RemoteTarball {
+                url: "https://example.com/other-latest.tgz".to_string(),
+            },
+        )];
+
+        assert!(matches!(
+            refuse_unrecognized_npm_tarball_urls(&unrecognized),
+            Err(LpmError::InstallPolicy(_))
         ));
+        assert!(refuse_unrecognized_npm_tarball_urls(&elsewhere).is_ok());
     }
 
     #[test]

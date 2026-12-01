@@ -4166,7 +4166,7 @@ async fn pre_resolve_tarball_url_extracts_directly_into_v2_store_without_populat
         &HashSet::new(),
         true,
         None,
-        &crate::commands::install::socket_firewall::SocketFirewall::Off,
+        &super::super::source_resolution::TarballFirewalls::OFF,
     )
     .await
     .expect("pre_resolve with v2 store must succeed");
@@ -4251,7 +4251,7 @@ async fn pre_resolve_github_coalesces_duplicate_refs_and_commits_into_single_fet
         &HashSet::new(),
         true,
         None,
-        &crate::commands::install::socket_firewall::SocketFirewall::Off,
+        &super::super::source_resolution::TarballFirewalls::OFF,
     )
     .await
     .expect("coalesced GitHub pre_resolve must succeed");
@@ -4296,7 +4296,7 @@ async fn pre_resolve_local_tarball_streams_into_v2_store_and_reuses_cached_objec
             &HashSet::new(),
             true,
             None,
-            &crate::commands::install::socket_firewall::SocketFirewall::Off,
+            &super::super::source_resolution::TarballFirewalls::OFF,
         )
         .await
         .expect("streaming local tarball pre_resolve must succeed");
