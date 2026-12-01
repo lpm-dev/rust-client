@@ -51,8 +51,13 @@ struct Recovery {
     total_bytes: usize,
     sources: Option<source::Sources>,
     moves: Option<moves::Moves>,
+    source_cleanups: Vec<SourceCleanup>,
     finished: bool,
 }
+
+/// Work a failed scope does once it has restored the source files it
+/// recorded, such as removing the directories that held them.
+pub(crate) type SourceCleanup = Box<dyn FnOnce() + Send>;
 
 tokio::task_local! {
     static ACTIVE: Arc<Mutex<Recovery>>;
@@ -701,6 +706,21 @@ pub(crate) fn enable_source_recovery() {
     });
 }
 
+/// Defers `cleanup` until a failed scope has restored its source files: a
+/// transaction rollback leaves those files to this recovery, so until then
+/// the directories that hold them aren't empty. Hands `cleanup` back when
+/// no source recovery is active, for the caller to run with its rollback.
+pub(crate) fn after_failed_source_restore(cleanup: SourceCleanup) -> Option<SourceCleanup> {
+    let mut cleanup = Some(cleanup);
+    let _ = ACTIVE.try_with(|recovery| {
+        let mut recovery = recovery.lock().unwrap_or_else(PoisonError::into_inner);
+        if !recovery.finished && recovery.sources.is_some() {
+            recovery.source_cleanups.extend(cleanup.take());
+        }
+    });
+    cleanup
+}
+
 pub(crate) fn record_source_directories(paths: &[PathBuf]) -> io::Result<()> {
     ACTIVE
         .try_with(|recovery| {
@@ -816,6 +836,7 @@ where
         total_bytes: 0,
         sources: None,
         moves: None,
+        source_cleanups: Vec::new(),
         finished: false,
     };
     recovery.recover()?;
@@ -837,12 +858,19 @@ where
                 result = &mut future => result,
             }
         };
-        ACTIVE.with(|recovery| {
-            recovery
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .finish(result.is_ok())
-        })?;
+        let (finished, cleanups) = ACTIVE.with(|recovery| {
+            let mut recovery = recovery.lock().unwrap_or_else(PoisonError::into_inner);
+            let cleanups = std::mem::take(&mut recovery.source_cleanups);
+            (recovery.finish(result.is_ok()), cleanups)
+        });
+        finished?;
+        if result.is_err() {
+            for cleanup in cleanups.into_iter().rev() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(cleanup)).is_err() {
+                    tracing::error!("source recovery cleanup panicked");
+                }
+            }
+        }
         result
     })).await
 }

@@ -1907,6 +1907,65 @@ async fn lpm_add_rollback_restores_manifest_and_source_files_on_install_failure(
     );
 }
 
+#[tokio::test]
+async fn a_failed_add_removes_the_directories_it_created_without_reporting_an_incomplete_rollback()
+{
+    let mock = MockRegistry::start().await;
+    let source_tarball = make_source_pkg_tarball(
+        "rollback-dirs-pkg",
+        "1.0.0",
+        json!({
+            "configSchema": { "withDep": { "type": "boolean", "default": true } },
+            "files": [{ "src": "Baz.tsx", "dest": "nested/deeper/Baz.tsx" }],
+            "dependencies": { "withDep": { "true": ["unfetchable@1.0.0"] } },
+        }),
+        &[("Baz.tsx", b"export const Baz = () => null;\n")],
+    );
+    mock.with_package("rollback-dirs-pkg", "1.0.0", &source_tarball)
+        .await;
+    mock.with_batch_metadata(vec![json!({
+        "name": "unfetchable",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": {
+                "name": "unfetchable",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("{}/tarballs/unfetchable/-/unfetchable-1.0.0.tgz", mock.url()),
+                    "integrity": "sha512-placeholder",
+                },
+                "dependencies": {}
+            }
+        },
+        "time": { "1.0.0": "2025-01-01T00:00:00.000Z" }
+    })])
+    .await;
+    let project = TempProject::empty(r#"{"name":"add-rollback-dirs","version":"1.0.0"}"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            "rollback-dirs-pkg",
+            "--path",
+            "src/components",
+            "--yes",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the trailing install must fail");
+    assert!(
+        !project.path().join("src").exists(),
+        "a failed add removes every directory it created"
+    );
+    assert!(
+        !stderr.contains("rollback was incomplete"),
+        "a rollback that restored everything must not be reported as incomplete: {stderr}"
+    );
+}
+
 // ─── security + non-interactive + npm-simple paths ───
 //
 // Three behavior clusters migrated from cli/tests/:

@@ -1409,7 +1409,11 @@ async fn run_locked(
         }
     };
     if !created_directory_rollback.is_empty() {
-        tx.on_rollback_cleanup(move || created_directory_rollback.rollback_best_effort());
+        let cleanup: crate::install_recovery::SourceCleanup =
+            Box::new(move || created_directory_rollback.rollback_best_effort());
+        if let Some(cleanup) = crate::install_recovery::after_failed_source_restore(cleanup) {
+            tx.on_rollback_cleanup(cleanup);
+        }
     }
 
     let mut final_identities = HashSet::with_capacity(final_dest_paths.len());
