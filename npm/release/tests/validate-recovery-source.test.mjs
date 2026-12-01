@@ -164,6 +164,28 @@ function stableFixture() {
   };
 }
 
+const LATER_VERIFICATIONS = [
+  "verify-windows-filesystem-arm64 / Windows filesystem release gate",
+  "verify-macos-workspace / macOS workspace tests (full)",
+  "verify-audit-windows / Hoisted-mode compat audit (windows-latest)",
+];
+
+test("recovery accepts a source run from before the release verification jobs existed", () => {
+  const fixture = stableFixture();
+  fixture.jobs = fixture.jobs.filter((job) => !LATER_VERIFICATIONS.includes(job.name));
+  assert.equal(validateRecoverySource(fixture).sourceSha, SOURCE_SHA);
+});
+
+test("recovery rejects a source run whose release verification job didn't pass", () => {
+  for (const name of LATER_VERIFICATIONS) {
+    for (const conclusion of ["failure", "skipped", "cancelled"]) {
+      const fixture = stableFixture();
+      fixture.jobs.find((job) => job.name === name).conclusion = conclusion;
+      assert.throws(() => validateRecoverySource(fixture), /did not succeed/, `${name} ${conclusion}`);
+    }
+  }
+});
+
 test("npm recovery accepts a failed release run only after every publish prerequisite succeeded", () => {
   const fixture = stableFixture();
 

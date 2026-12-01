@@ -31,6 +31,15 @@ const NPM_SMOKE_JOBS = [
   "Smoke npm artifacts (win32-x64)",
 ];
 
+// Release verification jobs added after earlier release runs. A source run
+// whose workflow revision defined them must show them passed; a run from
+// before they existed has none, and recovers on the checks it ran.
+const REQUIRED_WHEN_DEFINED = new Set([
+  "verify-windows-filesystem-arm64 / Windows filesystem release gate",
+  "verify-macos-workspace / macOS workspace tests (full)",
+  "verify-audit-windows / Hoisted-mode compat audit (windows-latest)",
+]);
+
 const COMMON_REQUIRED_JOBS = [
   "Resolve release metadata",
   "Release verification",
@@ -231,6 +240,7 @@ function validateRequiredJobs({ jobs, purpose, headSha }) {
   }
   for (const name of RECOVERY_REQUIRED_JOBS[purpose]) {
     const matches = jobsByName.get(name) ?? [];
+    if (matches.length === 0 && REQUIRED_WHEN_DEFINED.has(name)) continue;
     if (matches.length !== 1) {
       throw new Error(`source run must contain exactly one ${name} job, found ${matches.length}`);
     }
