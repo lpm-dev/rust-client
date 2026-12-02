@@ -11,8 +11,8 @@ const GATE = "CI gate";
 
 /**
  * Returns the ID of a completed push run of this repository's CI workflow on
- * `main` for `sha` whose latest CI gate passed for that commit, and throws when
- * there is none.
+ * `main` for `sha` whose CI gate, in the attempt the run record names, passed
+ * for that commit, and throws when there is none.
  */
 export function candidateCiRun({ repository, sha, runs, jobsByRun }) {
   validateInputs({ repository, sha });
@@ -32,6 +32,8 @@ function verifiesCommit(run, { repository, sha }) {
     run.event === "push" &&
     run.head_branch === "main" &&
     run.head_sha === sha &&
+    Number.isSafeInteger(run.run_attempt) &&
+    run.run_attempt > 0 &&
     run.status === "completed" &&
     run.repository?.full_name === repository &&
     run.head_repository?.full_name === repository
@@ -57,14 +59,31 @@ export async function resolveCandidateCi({ repository, sha, token, fetchImpl = f
     event: "push",
     head_sha: sha,
   });
+  // The jobs of the attempt the run record describes: a rerun started after the
+  // run was read must not answer for it.
   const jobsByRun = new Map();
+  const unreadable = [];
   for (const run of runs.filter(run => verifiesCommit(run, { repository, sha }))) {
-    jobsByRun.set(
-      run.id,
-      await githubCollection(fetchImpl, token, `${base}/actions/runs/${run.id}/jobs`, "jobs", { filter: "latest" }),
-    );
+    try {
+      const jobs = await githubCollection(
+        fetchImpl,
+        token,
+        `${base}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`,
+        "jobs",
+        {},
+      );
+      jobsByRun.set(run.id, jobs);
+      if (gatePassed(jobs, sha)) break;
+    } catch (error) {
+      unreadable.push(`run ${run.id}: ${error.message}`);
+    }
   }
-  return candidateCiRun({ repository, sha, runs, jobsByRun });
+  try {
+    return candidateCiRun({ repository, sha, runs, jobsByRun });
+  } catch (error) {
+    if (unreadable.length === 0) throw error;
+    throw new Error(`${error.message}; could not read ${unreadable.join("; ")}`);
+  }
 }
 
 function validateInputs({ repository, sha }) {

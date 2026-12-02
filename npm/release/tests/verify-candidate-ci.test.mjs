@@ -18,6 +18,7 @@ function pushRun(id, overrides = {}) {
     event: "push",
     head_branch: "main",
     head_sha: SHA,
+    run_attempt: 1,
     status: "completed",
     conclusion: "success",
     repository: { full_name: REPOSITORY },
@@ -70,6 +71,8 @@ test("only a completed push to main of this repository's CI workflow verifies th
     { head_sha: OTHER_SHA },
     { path: ".github/workflows/release.yml" },
     { status: "in_progress" },
+    { run_attempt: 0 },
+    { run_attempt: undefined },
     { repository: { full_name: "fork/rust-client" } },
     { head_repository: { full_name: "fork/rust-client" } },
   ]) {
@@ -86,27 +89,47 @@ test("malformed inputs are refused", () => {
   assert.throws(() => candidateCiRun({ repository: REPOSITORY, sha: "abc", runs: [], jobsByRun: new Map() }), /commit SHA/);
 });
 
-test("the resolver reads main's push runs of the commit and the latest attempt's jobs of each", async () => {
+function fakeGitHub(responses) {
   const requested = [];
-  const responses = new Map([
-    ["/repos/lpm-dev/rust-client/actions/workflows/ci.yml/runs", { total_count: 2, workflow_runs: [pushRun(21, { conclusion: "failure" }), pushRun(22, { event: "merge_group" })] }],
-    ["/repos/lpm-dev/rust-client/actions/runs/21/jobs", { total_count: 1, jobs: [gate()] }],
-  ]);
   const fetchImpl = async (url, options) => {
     const parsed = new URL(url);
     requested.push(parsed);
     assert.equal(options.headers.Authorization, "Bearer token");
     const body = responses.get(parsed.pathname);
-    return { ok: Boolean(body), status: body ? 200 : 404, json: async () => body };
+    return { ok: Boolean(body), status: body ? 200 : 502, json: async () => body };
   };
-  assert.equal(await resolveCandidateCi({ repository: REPOSITORY, sha: SHA, token: "token", fetchImpl }), 21);
+  const resolve = () => resolveCandidateCi({ repository: REPOSITORY, sha: SHA, token: "token", fetchImpl });
+  return { requested, resolve };
+}
+
+const RUNS_PATH = "/repos/lpm-dev/rust-client/actions/workflows/ci.yml/runs";
+
+test("the resolver reads main's push runs of the commit and the jobs of the attempt it read", async () => {
+  const { requested, resolve } = fakeGitHub(new Map([
+    [RUNS_PATH, { total_count: 2, workflow_runs: [pushRun(21, { conclusion: "failure", run_attempt: 2 }), pushRun(22, { event: "merge_group" })] }],
+    ["/repos/lpm-dev/rust-client/actions/runs/21/attempts/2/jobs", { total_count: 1, jobs: [gate()] }],
+  ]));
+  assert.equal(await resolve(), 21);
   const [runs, jobs] = requested;
   assert.equal(runs.searchParams.get("branch"), "main");
   assert.equal(runs.searchParams.get("event"), "push");
   assert.equal(runs.searchParams.get("head_sha"), SHA);
   assert.equal(runs.searchParams.get("status"), null, "a run that failed only for a missing macOS runner must still be read");
-  assert.equal(jobs.searchParams.get("filter"), "latest");
+  assert.equal(jobs.pathname, "/repos/lpm-dev/rust-client/actions/runs/21/attempts/2/jobs", "a rerun started after the run was read must not answer for it");
   assert.equal(requested.length, 2, "jobs are read only for runs that can verify the candidate");
+});
+
+test("a passing run verifies the candidate even when another run's jobs cannot be read", async () => {
+  const { resolve } = fakeGitHub(new Map([
+    [RUNS_PATH, { total_count: 2, workflow_runs: [pushRun(31), pushRun(32)] }],
+    ["/repos/lpm-dev/rust-client/actions/runs/32/attempts/1/jobs", { total_count: 1, jobs: [gate()] }],
+  ]));
+  assert.equal(await resolve(), 32);
+});
+
+test("a candidate whose runs' jobs cannot be read is refused with the reason", async () => {
+  const { resolve } = fakeGitHub(new Map([[RUNS_PATH, { total_count: 1, workflow_runs: [pushRun(41)] }]]));
+  await assert.rejects(resolve, /no push run .* passed CI gate.*run 41: GitHub API request failed with 502/);
 });
 
 test("the release candidate reuses main CI through the CI gate verdict", () => {

@@ -179,7 +179,7 @@ def unstarted_jobs(needs, api, run_id):
     def never_ran(name):
         attempts = [job for job in jobs if job.get('name') == name]
         return (len(attempts) == 1 and attempts[0].get('conclusion') == 'cancelled'
-                and not attempts[0].get('runner_id') and not attempts[0].get('steps'))
+                and attempts[0].get('runner_id') == 0 and attempts[0].get('steps') == [])
     return frozenset(job for job in candidates if never_ran(FIRST_ATTEMPT[job]))
 
 

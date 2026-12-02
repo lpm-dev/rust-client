@@ -284,6 +284,10 @@ class UnstartedTests(unittest.TestCase):
                      [api_job(name, steps=[{'name': 'Set up job'}])],
                      [api_job(name, conclusion='failure')],
                      [api_job(name), api_job(name)],
+                     # A record missing the runner or steps proves nothing.
+                     [{'name': name, 'conclusion': 'cancelled'}],
+                     [{'name': name, 'conclusion': 'cancelled', 'runner_id': None, 'steps': []}],
+                     [{'name': name, 'conclusion': 'cancelled', 'runner_id': 0}],
                      []):
             with self.subTest(jobs=jobs):
                 api, _ = self.api(jobs)
