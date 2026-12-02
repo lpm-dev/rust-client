@@ -72,7 +72,7 @@ pub(super) fn select_lockfile_install_plan(
     input: LockfileSelectionInput<'_>,
 ) -> Result<Option<LockfileFastPath>, LpmError> {
     if input.frozen_lockfile_active {
-        if let Ok(lockfile) = workspace_lockfile::read_full_shared(input.lockfile_path)
+        if let Ok(lockfile) = workspace_lockfile::read_metadata_shared(input.lockfile_path)
             && lockfile.metadata.lockfile_version
                 < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
         {

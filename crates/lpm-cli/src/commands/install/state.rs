@@ -127,14 +127,21 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
             Ok((pkg, stamp)) => (pkg, stamp, true),
             Err(_) => (String::new(), None, false),
         };
-    let lock_disk = crate::install_state::read_regular_file_capped_with_stamp(
-        &lock.path,
-        lpm_common::STATE_FILE_SIZE_CAP_BYTES.max(64 * 1024 * 1024),
-    );
-    let lock_matches_on_disk = match &lock_disk {
-        Ok((lock_raw, _)) => lock_raw.as_slice() == lock.content.as_bytes(),
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => lock.content.is_empty(),
-        Err(_) => false,
+    let (lock_disk, lock_matches_on_disk, pre_read_lock_stamp) = if lock.is_workspace_projection {
+        (None, false, None)
+    } else if let Some(stamp) = lock.disk_stamp {
+        (None, true, Some(stamp))
+    } else {
+        let disk = crate::install_state::read_regular_file_capped_with_stamp(
+            &lock.path,
+            lpm_common::STATE_FILE_SIZE_CAP_BYTES.max(64 * 1024 * 1024),
+        );
+        let matches = match &disk {
+            Ok((lock_raw, _)) => lock_raw.as_slice() == lock.content.as_bytes(),
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => lock.content.is_empty(),
+            Err(_) => false,
+        };
+        (Some(disk), matches, None)
     };
     // Compute the proof from the exact on-disk `package.json` and `lpm.lock`
     // bytes hashed into `.lpm/install-hash` so concurrent edits during install
@@ -154,8 +161,14 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
         }
         let pkg_stripped = lpm_common::strip_utf8_bom_str(&pkg);
         let fresh_package: lpm_workspace::PackageJson = serde_json::from_str(pkg_stripped).ok()?;
-        let (lock_raw, lock_stamp) = lock_disk.as_ref().ok()?;
-        let owned_lockfile;
+        let (lock_raw, lock_stamp): (&[u8], Option<crate::install_state::SyncNoopFileStamp>) =
+            if let Some(stamp) = pre_read_lock_stamp {
+                (lock.content.as_bytes(), stamp)
+            } else {
+                let (raw, stamp) = lock_disk.as_ref()?.as_ref().ok()?;
+                (raw.as_slice(), *stamp)
+            };
+        let shared_lockfile;
         let current_stamp = std::fs::metadata(&lock.path)
             .ok()
             .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
@@ -165,8 +178,8 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
             parsed
         } else {
             let lock_raw_str = std::str::from_utf8(lock_raw).ok()?;
-            owned_lockfile = lpm_lockfile::Lockfile::from_toml(lock_raw_str).ok()?;
-            &owned_lockfile
+            shared_lockfile = lpm_lockfile::Lockfile::from_toml_shared(lock_raw_str).ok()?;
+            shared_lockfile.as_ref()
         };
         Some(super::sync_noop::compute_sync_noop_proof(
             project_dir,
@@ -178,7 +191,7 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
             ctx.routes,
             ctx.auto_install_peers,
             pkg_stamp,
-            *lock_stamp,
+            lock_stamp,
         ))
     });
     let file_link_bytes =
@@ -197,12 +210,18 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
         },
     );
     let mtime_policy = if pkg_read_ok && lock_matches_on_disk {
-        let verified_lock_stamp = match &lock_disk {
-            Ok((_, Some(stamp))) => Some(Some(*stamp)),
-            Err(lpm_common::BoundedReadError::NotFound { .. }) if lock.content.is_empty() => {
-                Some(None)
+        let verified_lock_stamp = if let Some(Some(stamp)) = pre_read_lock_stamp {
+            Some(Some(stamp))
+        } else {
+            match lock_disk.as_ref() {
+                Some(Ok((_, Some(stamp)))) => Some(Some(*stamp)),
+                Some(Err(lpm_common::BoundedReadError::NotFound { .. }))
+                    if lock.content.is_empty() =>
+                {
+                    Some(None)
+                }
+                _ => None,
             }
-            _ => None,
         };
         match (pkg_stamp, verified_lock_stamp) {
             (Some(pkg_stamp), Some(lock_stamp)) => {
@@ -1367,6 +1386,8 @@ mod workspace_freshness_tests {
         let lock_snapshot = super::workspace_lockfile::ActiveLockfileSnapshot {
             path: lock_path,
             content: Arc::from(installed_content),
+            is_workspace_projection: false,
+            disk_stamp: None,
         };
         write_post_install_hash_with_context_and_proof(
             project,
@@ -1446,6 +1467,8 @@ mod workspace_freshness_tests {
         let lock_snapshot = super::workspace_lockfile::ActiveLockfileSnapshot {
             path: lock_path,
             content: Arc::from(installed_content),
+            is_workspace_projection: false,
+            disk_stamp: None,
         };
         write_post_install_hash_with_context_and_proof_with_hook(
             project,
@@ -1530,6 +1553,8 @@ mod workspace_freshness_tests {
         let lock_snapshot = super::workspace_lockfile::ActiveLockfileSnapshot {
             path: lock_path,
             content: Arc::from(installed_content),
+            is_workspace_projection: false,
+            disk_stamp: None,
         };
         write_post_install_hash_with_context_and_proof_with_hook(
             project,
@@ -1585,6 +1610,8 @@ mod workspace_freshness_tests {
         let lock_snapshot = super::workspace_lockfile::ActiveLockfileSnapshot {
             path: lock_path,
             content: Arc::from(lock_content),
+            is_workspace_projection: false,
+            disk_stamp: None,
         };
         write_post_install_hash_with_context_and_proof_with_hook(
             project,

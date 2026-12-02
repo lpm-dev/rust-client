@@ -226,15 +226,28 @@ pub fn write(path: &Path, registry: &Registry) -> Result<(), LpmError> {
 /// [`LpmError`] — but the install pipeline's call site logs + drops the
 /// error so a flaky registry write never blocks a successful install.
 pub fn register(path: &Path, project_dir: &Path) -> Result<Entry, LpmError> {
-    let canonical = std::fs::canonicalize(project_dir).map_err(|e| {
-        LpmError::Io(std::io::Error::new(
-            e.kind(),
-            format!(
-                "known-projects: failed to canonicalize {}: {e}",
-                project_dir.display()
-            ),
-        ))
-    })?;
+    let mut entries = register_many(path, &[project_dir])?;
+    Ok(entries.swap_remove(0))
+}
+
+/// Add or refresh multiple `project_dirs` in a single locked read-modify-write.
+pub fn register_many(path: &Path, project_dirs: &[&Path]) -> Result<Vec<Entry>, LpmError> {
+    if project_dirs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut canonicals = Vec::with_capacity(project_dirs.len());
+    for project_dir in project_dirs {
+        let canonical = std::fs::canonicalize(project_dir).map_err(|e| {
+            LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "known-projects: failed to canonicalize {}: {e}",
+                    project_dir.display()
+                ),
+            ))
+        })?;
+        canonicals.push(canonical);
+    }
     // Installs share the store lock, so registry updates need their own serialization.
     crate::with_exclusive_lock(path.with_extension("lock"), || {
         let mut registry = match try_load(path) {
@@ -247,19 +260,22 @@ pub fn register(path: &Path, project_dir: &Path) -> Result<Entry, LpmError> {
             }
         };
         let now = Timestamp::now();
-        if let Some(existing) = registry.projects.iter_mut().find(|e| e.path == canonical) {
-            existing.last_seen = now;
-            let entry = existing.clone();
-            write(path, &registry)?;
-            return Ok(entry);
+        let mut out = Vec::with_capacity(canonicals.len());
+        for canonical in canonicals {
+            if let Some(existing) = registry.projects.iter_mut().find(|e| e.path == canonical) {
+                existing.last_seen = now;
+                out.push(existing.clone());
+            } else {
+                let entry = Entry {
+                    path: canonical,
+                    last_seen: now,
+                };
+                registry.projects.push(entry.clone());
+                out.push(entry);
+            }
         }
-        let entry = Entry {
-            path: canonical,
-            last_seen: now,
-        };
-        registry.projects.push(entry.clone());
         write(path, &registry)?;
-        Ok(entry)
+        Ok(out)
     })
 }
 
@@ -451,5 +467,26 @@ mod tests {
             .map(|e| e.path.to_str().unwrap())
             .collect();
         assert_eq!(paths, vec!["/a/alpha", "/m/middle", "/z/zeta"]);
+    }
+
+    #[test]
+    fn register_many_updates_and_inserts_in_one_write() {
+        let dir = tempdir().unwrap();
+        let registry_path = dir.path().join("known-projects.json");
+        let proj_a = dir.path().join("a");
+        let proj_b = dir.path().join("b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        register(&registry_path, &proj_a).unwrap();
+        let entries = register_many(&registry_path, &[proj_a.as_path(), proj_b.as_path()]).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let loaded = load(&registry_path);
+        assert_eq!(loaded.projects.len(), 2);
+        let canonical_a = std::fs::canonicalize(&proj_a).unwrap();
+        let canonical_b = std::fs::canonicalize(&proj_b).unwrap();
+        assert!(loaded.projects.iter().any(|e| e.path == canonical_a));
+        assert!(loaded.projects.iter().any(|e| e.path == canonical_b));
     }
 }

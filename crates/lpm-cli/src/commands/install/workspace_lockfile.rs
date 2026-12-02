@@ -31,6 +31,7 @@ pub(super) struct WorkspaceLockfileCoordinator {
     /// commit that stages nothing doesn't rewrite it to drop URLs it no
     /// longer keeps.
     frozen: std::sync::atomic::AtomicBool,
+    committed_sync_noop_flags: Mutex<Option<(bool, bool)>>,
     #[cfg(test)]
     projection_materializations: AtomicUsize,
 }
@@ -136,9 +137,31 @@ impl WorkspaceLockfileCoordinator {
             staged: Mutex::new(BTreeMap::new()),
             non_persisting_importers: Mutex::new(BTreeSet::new()),
             frozen: std::sync::atomic::AtomicBool::new(false),
+            committed_sync_noop_flags: Mutex::new(None),
             #[cfg(test)]
             projection_materializations: AtomicUsize::new(0),
         })
+    }
+
+    pub(super) fn sync_noop_lockfile_flags(&self) -> Option<(bool, bool)> {
+        if let Some(flags) = *self
+            .committed_sync_noop_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return Some(flags);
+        }
+        self.existing
+            .as_ref()
+            .map(|existing| lockfile_sync_noop_flags(existing.as_lockfile()))
+    }
+
+    pub(super) fn is_multi_importer(&self) -> bool {
+        self.valid_importers.len() > 1
+            || self
+                .existing
+                .as_ref()
+                .is_some_and(|existing| existing.as_lockfile().importers.len() > 1)
     }
 
     pub(super) fn projection(
@@ -728,6 +751,7 @@ impl WorkspaceLockfileCoordinator {
 
         let mut union = union;
         drop_unrecordable_tarball_hints(&mut union).map_err(lockfile_error)?;
+        let flags = lockfile_sync_noop_flags(&union);
         let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);
         if !self.migration_pending
             && self
@@ -736,11 +760,74 @@ impl WorkspaceLockfileCoordinator {
                 .is_some_and(|existing| existing.as_lockfile() == &union)
         {
             lpm_lockfile::remove_obsolete_binary_lockfile(&path).map_err(lockfile_error)?;
+            *self
+                .committed_sync_noop_flags
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(flags);
             return Ok(true);
         }
         union.write_all(&path).map_err(lockfile_error)?;
+        *self
+            .committed_sync_noop_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(flags);
         Ok(true)
     }
+}
+
+fn lockfile_sync_noop_flags(lockfile: &lpm_lockfile::Lockfile) -> (bool, bool) {
+    let mut mentions_lpm_scope = false;
+    let mut has_node_engines = false;
+    for package in lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+    {
+        if !has_node_engines && package.node_engine.is_some() {
+            has_node_engines = true;
+        }
+        if !mentions_lpm_scope
+            && (package.name.contains("@lpm.dev/")
+                || package
+                    .source
+                    .as_deref()
+                    .is_some_and(|s| s.contains("@lpm.dev/"))
+                || package
+                    .tarball
+                    .as_deref()
+                    .is_some_and(|s| s.contains("@lpm.dev/"))
+                || package
+                    .dependencies
+                    .iter()
+                    .any(|dep| dep.contains("@lpm.dev/"))
+                || package.peers.iter().any(|peer| peer.contains("@lpm.dev/")))
+        {
+            mentions_lpm_scope = true;
+        }
+        if mentions_lpm_scope && has_node_engines {
+            return (true, true);
+        }
+    }
+    if !mentions_lpm_scope {
+        mentions_lpm_scope = lockfile.root_resolutions.iter().any(|(k, v)| {
+            k.contains("@lpm.dev/")
+                || v.package.contains("@lpm.dev/")
+                || v.source.as_deref().is_some_and(|s| s.contains("@lpm.dev/"))
+        }) || lockfile.importers.values().any(|snapshot| {
+            snapshot
+                .dependencies
+                .iter()
+                .chain(snapshot.dev_dependencies.iter())
+                .chain(snapshot.optional_dependencies.iter())
+                .any(|(k, v)| k.contains("@lpm.dev/") || v.contains("@lpm.dev/"))
+                || snapshot.root_resolutions.iter().any(|(k, v)| {
+                    k.contains("@lpm.dev/")
+                        || v.package.contains("@lpm.dev/")
+                        || v.source.as_deref().is_some_and(|s| s.contains("@lpm.dev/"))
+                })
+        });
+    }
+    (mentions_lpm_scope, has_node_engines)
 }
 
 fn is_unrecordable_tarball_hint(row: &lpm_lockfile::LockedPackage) -> bool {
@@ -1604,6 +1691,32 @@ pub(crate) fn active_lockfile_path(project_dir: &Path) -> PathBuf {
     )
 }
 
+fn read_standalone_lockfile_snapshot(project_dir: &Path) -> Option<ActiveLockfileSnapshot> {
+    let local_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
+    let (raw, stamp) = crate::install_state::read_text_regular_file_capped_with_stamp(
+        &local_path,
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES.max(64 * 1024 * 1024),
+    )
+    .ok()?;
+    let Ok(lockfile) = lpm_lockfile::Lockfile::from_toml_shared(&raw) else {
+        return Some(ActiveLockfileSnapshot {
+            path: local_path,
+            content: Arc::from(""),
+            is_workspace_projection: false,
+            disk_stamp: None,
+        });
+    };
+    if lockfile.workspace_packages.is_empty() && lockfile.importers.keys().all(|key| key == ".") {
+        return Some(ActiveLockfileSnapshot {
+            path: local_path,
+            content: Arc::from(raw),
+            is_workspace_projection: false,
+            disk_stamp: Some(stamp),
+        });
+    }
+    None
+}
+
 pub(crate) fn active_lockfile_content(project_dir: &Path) -> Arc<str> {
     ACTIVE_TARGET
         .try_with(|target| {
@@ -1613,6 +1726,9 @@ pub(crate) fn active_lockfile_content(project_dir: &Path) -> Arc<str> {
                 .unwrap_or_default()
         })
         .unwrap_or_else(|_| {
+            if let Some(snapshot) = read_standalone_lockfile_snapshot(project_dir) {
+                return snapshot.content;
+            }
             Arc::from(
                 lpm_lockfile::Lockfile::read_for_project(project_dir)
                     .and_then(|project| project.lockfile.to_toml())
@@ -1624,6 +1740,8 @@ pub(crate) fn active_lockfile_content(project_dir: &Path) -> Arc<str> {
 pub(super) struct ActiveLockfileSnapshot {
     pub(super) path: PathBuf,
     pub(super) content: Arc<str>,
+    pub(super) is_workspace_projection: bool,
+    pub(super) disk_stamp: Option<Option<crate::install_state::SyncNoopFileStamp>>,
 }
 
 pub(super) fn active_lockfile_snapshot(project_dir: &Path) -> ActiveLockfileSnapshot {
@@ -1633,12 +1751,19 @@ pub(super) fn active_lockfile_snapshot(project_dir: &Path) -> ActiveLockfileSnap
             .coordinator
             .projection_content(&target.importer)
             .unwrap_or_default(),
+        is_workspace_projection: target.coordinator.is_multi_importer(),
+        disk_stamp: None,
     }) {
         return snapshot;
     }
     let transaction_path = ACTIVE_TRANSACTION
         .try_with(|transaction| transaction.root.join(lpm_lockfile::LOCKFILE_NAME))
         .ok();
+    if transaction_path.is_none()
+        && let Some(snapshot) = read_standalone_lockfile_snapshot(project_dir)
+    {
+        return snapshot;
+    }
     let project = lpm_lockfile::Lockfile::read_for_project(project_dir);
     let path = transaction_path.unwrap_or_else(|| {
         project.as_ref().map_or_else(
@@ -1652,6 +1777,8 @@ pub(super) fn active_lockfile_snapshot(project_dir: &Path) -> ActiveLockfileSnap
     ActiveLockfileSnapshot {
         path,
         content: Arc::from(content),
+        is_workspace_projection: false,
+        disk_stamp: None,
     }
 }
 

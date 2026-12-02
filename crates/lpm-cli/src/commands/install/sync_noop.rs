@@ -772,11 +772,28 @@ fn member_has_custom_lpm_install_policy(package: &lpm_workspace::PackageJson) ->
         || !lpm.minimum_release_age_exclude.is_empty()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn write_workspace_sync_noop_state(
     workspace: &lpm_workspace::Workspace,
     target_inputs: &[WorkspaceSyncNoopTargetInput<'_>],
     options: &super::recursive::RecursiveInstallOptions,
     filters_empty: bool,
+) {
+    write_workspace_sync_noop_state_with_flags(
+        workspace,
+        target_inputs,
+        options,
+        filters_empty,
+        None,
+    );
+}
+
+pub(super) fn write_workspace_sync_noop_state_with_flags(
+    workspace: &lpm_workspace::Workspace,
+    target_inputs: &[WorkspaceSyncNoopTargetInput<'_>],
+    options: &super::recursive::RecursiveInstallOptions,
+    filters_empty: bool,
+    precomputed_lockfile_flags: Option<(bool, bool)>,
 ) {
     let root = &workspace.root;
     let eligible = filters_empty
@@ -851,17 +868,28 @@ pub(super) fn write_workspace_sync_noop_state(
         let lock_path = root.join(lpm_lockfile::LOCKFILE_NAME);
         let lockfile_stamp =
             FileStamp::from_path(&lock_path).ok_or_else(|| "missing lockfile stamp".to_string())?;
-        let lock_raw = lpm_common::read_file_capped(
-            &lock_path,
-            lpm_common::STATE_FILE_SIZE_CAP_BYTES.max(64 * 1024 * 1024),
-        )
-        .map_err(|e| format!("read lockfile: {e}"))?;
-        if raw_lockfile_mentions_lpm_scope(&lock_raw) {
+        let (mentions_lpm_scope, has_node_engines) =
+            if let Some((mentions, has_engines)) = precomputed_lockfile_flags {
+                (mentions, has_engines)
+            } else {
+                let lock_raw = lpm_common::read_file_capped(
+                    &lock_path,
+                    lpm_common::STATE_FILE_SIZE_CAP_BYTES.max(64 * 1024 * 1024),
+                )
+                .map_err(|e| format!("read lockfile: {e}"))?;
+                let mentions = raw_lockfile_mentions_lpm_scope(&lock_raw);
+                let has_engines = if mentions {
+                    false
+                } else {
+                    let lock_text = std::str::from_utf8(&lock_raw)
+                        .map_err(|e| format!("lockfile utf8: {e}"))?;
+                    crate::engine_check::lockfile_has_dependency_node_engines(lock_text)
+                };
+                (mentions, has_engines)
+            };
+        if mentions_lpm_scope {
             return Err("lockfile references @lpm.dev/".into());
         }
-        let lock_text =
-            std::str::from_utf8(&lock_raw).map_err(|e| format!("lockfile utf8: {e}"))?;
-        let has_node_engines = crate::engine_check::lockfile_has_dependency_node_engines(lock_text);
 
         let (linker, _) = crate::linker_config::resolve_effective_linker_with_source_and_workspace(
             options.linker_override,
