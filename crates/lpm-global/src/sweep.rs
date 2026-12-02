@@ -1526,8 +1526,11 @@ mod tests {
         let expected_bytes = seed_install_root(&root, "installs/locked-tree@1.0.0");
         seed_manifest_with_tombstones(&root, &["installs/locked-tree@1.0.0"]);
 
-        // Make a nested directory read-only so Phase 2 fails after Phase 1 stages the root.
+        // Make both nested directories read-only so Phase 2 fails after Phase 1 stages the root,
+        // regardless of filesystem readdir order between `nested/a.txt` and `nested/deeper`.
         let nested_dir = root.global_root().join("installs/locked-tree@1.0.0/nested");
+        let deeper_dir = nested_dir.join("deeper");
+        fs::set_permissions(&deeper_dir, fs::Permissions::from_mode(0o555)).unwrap();
         fs::set_permissions(&nested_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
         let first = try_sweep_tombstones(&root).unwrap();
@@ -1556,6 +1559,11 @@ mod tests {
             .expect("staged directory must stay on disk");
         fs::set_permissions(
             staged_path.join("nested"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::set_permissions(
+            staged_path.join("nested/deeper"),
             fs::Permissions::from_mode(0o755),
         )
         .unwrap();
