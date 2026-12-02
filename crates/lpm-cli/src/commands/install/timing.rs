@@ -385,6 +385,10 @@ struct SpeculativeTaskInterval {
 }
 
 impl SpeculativeWork {
+    pub(super) fn slow_packages(&self) -> &SlowPackageTimings {
+        &self.slow_packages
+    }
+
     fn record(
         &mut self,
         package: Option<&str>,
@@ -1136,6 +1140,7 @@ struct FetchTaskTiming {
     package: String,
     timings: TaskTimings,
     task_total_ms: u128,
+    phase: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -1155,6 +1160,7 @@ impl SlowPackageTimings {
             package: package.to_string(),
             timings,
             task_total_ms: timings.total_ms(),
+            phase: None,
         };
         Self::record_fetch_task(&mut self.fetch_tasks_by_total, &row, |entry| {
             entry.task_total_ms
@@ -1178,6 +1184,24 @@ impl SlowPackageTimings {
         Self::record_fetch_task(&mut self.fetch_tasks_by_finalize, &row, |entry| {
             entry.timings.finalize_ms
         });
+    }
+
+    pub(super) fn merge_speculative_pipeline_tasks(&mut self, speculative: &Self) {
+        if speculative.fetch_tasks_by_pipeline.is_empty() {
+            return;
+        }
+        for row in &speculative.fetch_tasks_by_pipeline {
+            let mut tagged = row.clone();
+            tagged.phase = Some("speculative");
+            self.fetch_tasks_by_pipeline.push(tagged);
+        }
+        self.fetch_tasks_by_pipeline.sort_unstable_by(|a, b| {
+            b.timings
+                .pipeline_wall_ms
+                .cmp(&a.timings.pipeline_wall_ms)
+                .then_with(|| a.package.cmp(&b.package))
+        });
+        self.fetch_tasks_by_pipeline.truncate(10);
     }
 
     pub(super) fn record_link_v2_one(
@@ -1265,7 +1289,7 @@ impl SlowPackageTimings {
                 .iter()
                 .map(|entry| {
                     let timings = entry.timings;
-                    serde_json::json!({
+                    let mut row = serde_json::json!({
                         "package": entry.package,
                         "task_total_ms": entry.task_total_ms,
                         "queue_wait_ms": timings.queue_wait_ms,
@@ -1294,7 +1318,11 @@ impl SlowPackageTimings {
                         "declared_unpacked_bytes": timings.declared_unpacked_bytes,
                         "supplemental_permit_hold_ms": timings.supplemental_permit_hold_ms,
                         "supplemental_permit_lease_expired": timings.supplemental_permit_lease_expired,
-                    })
+                    });
+                    if let Some(phase) = entry.phase {
+                        row["phase"] = serde_json::json!(phase);
+                    }
+                    row
                 })
                 .collect(),
         )
@@ -2083,6 +2111,33 @@ mod tests {
 
         assert_eq!(row["declared_unpacked_bytes"], 100);
         assert_eq!(row["unpacked_bytes"], 120);
+    }
+
+    #[test]
+    fn detail_trace_merges_speculative_streaming_pipeline_tasks_with_phase_tag() {
+        let mut main_slow = SlowPackageTimings::default();
+        main_slow.record_fetch(
+            "fetch-streamed@1.0.0",
+            TaskTimings::default().with_streaming_pipeline(5, 40, 50),
+        );
+        let mut spec_slow = SlowPackageTimings::default();
+        spec_slow.record_fetch(
+            "next@16.4.6",
+            TaskTimings::default().with_streaming_pipeline(10, 900, 1000),
+        );
+
+        main_slow.merge_speculative_pipeline_tasks(&spec_slow);
+        let json = main_slow.to_json();
+        let rows = json["fetch_tasks"]["by_pipeline"]
+            .as_array()
+            .expect("by_pipeline array");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["package"], "next@16.4.6");
+        assert_eq!(rows[0]["pipeline_wall_ms"], 1000);
+        assert_eq!(rows[0]["phase"], "speculative");
+        assert_eq!(rows[1]["package"], "fetch-streamed@1.0.0");
+        assert_eq!(rows[1]["pipeline_wall_ms"], 50);
+        assert!(rows[1].get("phase").is_none());
     }
 
     #[test]

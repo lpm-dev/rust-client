@@ -197,6 +197,9 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
                 .collect()
         };
 
+        let speculative_slow_packages = timing_detail_mode
+            .trace()
+            .then(|| spec_stats.work.slow_packages().clone());
         let mut json = serde_json::json!({
                    "schema_version": crate::json_contract::INSTALL_JSON_SCHEMA_VERSION,
                    "success": true,
@@ -523,7 +526,11 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
                 },
             });
             if timing_detail_mode.trace() {
-                let mut slow_packages = slow_package_timings.to_json();
+                let mut merged_slow_packages = slow_package_timings.clone();
+                if let Some(speculative) = speculative_slow_packages.as_ref() {
+                    merged_slow_packages.merge_speculative_pipeline_tasks(speculative);
+                }
+                let mut slow_packages = merged_slow_packages.to_json();
                 if let serde_json::Value::Object(slow_packages) = &mut slow_packages {
                     slow_packages.insert(
                         "provenance_verify".to_string(),
