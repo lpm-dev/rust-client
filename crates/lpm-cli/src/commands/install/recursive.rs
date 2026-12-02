@@ -653,6 +653,8 @@ pub(crate) async fn run_recursive_workspace_install(
                             .map(|start| duration_ms(start.elapsed()))
                             .unwrap_or_default();
                         outcome.report = result.report;
+                        workspace_lockfile_coordinator
+                            .release_projection_content(&outcome.importer);
                     }
                     (index, Err(error)) => {
                         match resolution_coordinator
@@ -1009,6 +1011,7 @@ fn spawn_workspace_target_install(
                     ),
                 ),
             );
+            let install = Box::pin(install);
             let install = async {
                 match root_provider_coordinator {
                     Some(coordinator) => {
@@ -1092,7 +1095,9 @@ async fn run_workspace_target_install(
         base_workspace
     };
 
-    let capture = options.json_output.then(report_capture::new_capture);
+    let capture = options
+        .json_output
+        .then(|| report_capture::new_summary_capture(TARGET_REPORT_FIELDS));
     let caller_context = if locked_integrities.is_some() || options.firewall_bypass_report.is_some()
     {
         Some(super::InstallCallerContext {

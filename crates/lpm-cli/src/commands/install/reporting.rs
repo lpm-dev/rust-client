@@ -180,17 +180,22 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         .to_json();
         let metadata_dispatcher = metadata_dispatcher_json(resolver_stage_timing);
         let workspace_union = workspace_union_timing_json(resolver_stage_timing);
-        let pkg_list: Vec<serde_json::Value> = packages
-            .iter()
-            .map(|p| {
-                serde_json::json!({
-                    "name": p.name,
-                    "version": p.version,
-                    "source": p.source,
-                    "direct": p.is_direct,
+        let summary_only = report_capture::is_summary_only();
+        let pkg_list: Vec<serde_json::Value> = if summary_only {
+            Vec::new()
+        } else {
+            packages
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "name": p.name,
+                        "version": p.version,
+                        "source": p.source,
+                        "direct": p.is_direct,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
 
         let mut json = serde_json::json!({
                    "schema_version": crate::json_contract::INSTALL_JSON_SCHEMA_VERSION,
@@ -642,26 +647,28 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         // `(name, version)` pair. Sparse — only packages with a
         // rich-form `trustedDependencies` binding triggered a
         // fetch.
-        let trusted_for_json = read_trusted_deps_from_manifest(project_dir).unwrap_or_default();
-        json["blocked_packages"] = serde_json::Value::Array(
-            blocked_capture
-                .state
-                .blocked_packages
-                .iter()
-                .map(|bp| {
-                    crate::version_diff::blocked_to_json_with_provenance(
-                        bp,
-                        &trusted_for_json,
-                        Some(install_provenance_status_map),
-                    )
-                })
-                .collect(),
-        );
-        if !blocked_capture.state.blocked_packages.is_empty() {
-            json["next_steps"] = crate::json_contract::command_next_steps(
-                "Review blocked lifecycle scripts",
-                "lpm approve-scripts",
+        if !summary_only {
+            let trusted_for_json = read_trusted_deps_from_manifest(project_dir).unwrap_or_default();
+            json["blocked_packages"] = serde_json::Value::Array(
+                blocked_capture
+                    .state
+                    .blocked_packages
+                    .iter()
+                    .map(|bp| {
+                        crate::version_diff::blocked_to_json_with_provenance(
+                            bp,
+                            &trusted_for_json,
+                            Some(install_provenance_status_map),
+                        )
+                    })
+                    .collect(),
             );
+            if !blocked_capture.state.blocked_packages.is_empty() {
+                json["next_steps"] = crate::json_contract::command_next_steps(
+                    "Review blocked lifecycle scripts",
+                    "lpm approve-scripts",
+                );
+            }
         }
         if let Some(counts) = audit_summary_for_envelope {
             json["audit_summary"] = serde_json::to_value(counts).unwrap_or(serde_json::Value::Null);
