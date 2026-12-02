@@ -898,11 +898,57 @@ impl MetadataFetchScheduler {
     ) {
         self.prefetch_inflight.insert(pending.canonical.clone());
         let policy_semaphore = Arc::clone(&self.policy_semaphore);
+        let exact_document_lane = pending.exact_version.is_some()
+            && exact_metadata_fast_path_eligible(
+                &pending.client,
+                &pending.route_table,
+                &pending.canonical,
+                &pending.policy,
+            );
         let is_plain_packument_prefetch =
             pending.exact_version.is_none() && pending.preferred_range.is_none();
         self.prefetch_jobs.spawn(async move {
             let _active_fetch = pending.telemetry.enter();
-            let result = if pending.exact_version.is_none()
+            let result = if exact_document_lane {
+                let version = pending
+                    .exact_version
+                    .as_deref()
+                    .expect("exact-document prefetch requires an exact version");
+                match try_fetch_exact_metadata_for_resolver(
+                    &pending.client,
+                    &pending.route_table,
+                    &pending.canonical,
+                    version,
+                    &pending.policy,
+                    pending.include_speculation,
+                    pending.trace_metadata_fetches,
+                )
+                .await
+                {
+                    ExactMetadataFetchOutcome::Hit(fetched) => {
+                        drop(permit);
+                        Ok(fetched)
+                    }
+                    ExactMetadataFetchOutcome::Refused(error) => {
+                        drop(permit);
+                        Err(error)
+                    }
+                    ExactMetadataFetchOutcome::Fallback => {
+                        fetch_metadata_for_resolver_with_permit_and_exact(
+                            &pending.client,
+                            &pending.route_table,
+                            &pending.canonical,
+                            &pending.policy,
+                            pending.include_speculation,
+                            pending.trace_metadata_fetches,
+                            permit,
+                            &policy_semaphore,
+                            pending.exact_version.as_deref(),
+                        )
+                        .await
+                    }
+                }
+            } else if pending.exact_version.is_none()
                 && let Some(range) = pending.preferred_range
             {
                 fetch_preferred_prefetch_metadata_for_resolver(
@@ -2011,6 +2057,106 @@ mod metadata_fetch_scheduler_tests {
         assert!(fetched.info.versions_complete);
         assert!(fetched.info.version_view("1.0.0").is_some());
         assert!(fetched.info.version_view("2.0.0").is_some());
+        server.verify().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn exact_prefetch_reuses_cached_exact_version_without_fetching_packument() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/exact-dep"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("cache-control", "public, max-age=300")
+                    .set_body_json(serde_json::json!({
+                        "name": "exact-dep",
+                        "dist-tags": { "latest": "1.2.3" },
+                        "versions": {
+                            "1.2.3": {
+                                "name": "exact-dep",
+                                "version": "1.2.3",
+                                "dist": {
+                                    "tarball": "https://example.invalid/exact-dep-1.2.3.tgz",
+                                    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                                },
+                                "dependencies": {}
+                            }
+                        }
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let route_table = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let policy = ResolverPolicy::default();
+
+        // Cold run: populate only the exact-version cache entry via the exact-document lane.
+        let cold_client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(Some(cache_dir.path().to_path_buf())),
+        );
+        let cold_outcome = try_fetch_exact_metadata_for_resolver(
+            &cold_client,
+            &route_table,
+            &CanonicalKey::npm("exact-dep"),
+            "1.2.3",
+            &policy,
+            false,
+            false,
+        )
+        .await;
+        assert!(matches!(cold_outcome, ExactMetadataFetchOutcome::Hit(_)));
+        cold_client.flush_pending_cache_writes().await;
+
+        // Warm run: fresh RegistryClient backed by the same disk cache. Speculative exact
+        // prefetch must hit the exact-version cache rather than requesting the full packument.
+        let warm_client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(Some(cache_dir.path().to_path_buf())),
+        );
+        let metadata_semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+        let exact_document_semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+        let telemetry = Arc::new(MetadataFetchTelemetry::default());
+        let dispatch = MetadataFetchDispatch {
+            timeline: None,
+            telemetry: &telemetry,
+            client: &warm_client,
+            route_table: &route_table,
+            policy: &policy,
+            trace_metadata_fetches: false,
+        };
+        let mut scheduler =
+            MetadataFetchScheduler::new(Arc::clone(&metadata_semaphore), exact_document_semaphore);
+
+        assert!(scheduler.enqueue_prefetch(
+            &dispatch,
+            CanonicalKey::npm("exact-dep"),
+            Some("1.2.3".to_string()),
+            None,
+            false,
+        ));
+        scheduler.enqueue_preferred(
+            &dispatch,
+            CanonicalKey::npm("exact-dep"),
+            Some("1.2.3".to_string()),
+            false,
+            None,
+        );
+
+        let (_, result) = tokio::time::timeout(Duration::from_secs(2), scheduler.join_next())
+            .await
+            .expect("exact prefetch should complete")
+            .expect("scheduler item")
+            .expect("task join");
+        let fetched = result.expect("exact prefetch result");
+        assert!(fetched.info.version_view("1.2.3").is_some());
         server.verify().await;
     }
 }
