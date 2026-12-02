@@ -898,6 +898,24 @@ fn add_security_entries(
         source_analysis_source,
         GROUP_SECURITY,
     ));
+    let socket_request = crate::socket_config::firewall_request(global)?;
+    let (socket_firewall, socket_firewall_source) = select_security_value(
+        socket_request.enabled,
+        match socket_request.source {
+            crate::socket_config::FirewallRequestSource::Env => crate::socket_config::FIREWALL_ENV,
+            crate::socket_config::FirewallRequestSource::Config => user_source,
+            crate::socket_config::FirewallRequestSource::Default => DEFAULT_SOURCE,
+        },
+        posture.posture.socket_firewall(),
+        posture.sources.socket_firewall,
+        |candidate, floor| !candidate && floor,
+    );
+    entries.push(EffectiveConfigEntry::new(
+        crate::socket_config::FIREWALL_SETTING,
+        socket_firewall,
+        socket_firewall_source,
+        GROUP_SECURITY,
+    ));
     let insights = crate::lpm_insights_config::read_fetch_lpm_security_insights(global)?;
     entries.push(EffectiveConfigEntry::new(
         crate::lpm_insights_config::FETCH_LPM_SECURITY_INSIGHTS_KEY,

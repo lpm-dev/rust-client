@@ -21,7 +21,7 @@ use lpm_common::{LpmError, LpmRoot};
 use std::io::IsTerminal;
 
 pub use global_config::GlobalConfig;
-pub(crate) use global_config::parse_env_bool;
+pub(crate) use global_config::{parse_env_bool, parse_user_bool};
 pub(crate) use wizards::{
     TRUST_POLICY_KEY, TYPOSQUAT_GUARD_KEY, TyposquatGuardSelection, resolve_object_integrity_policy,
 };
@@ -37,20 +37,22 @@ use io::{
 };
 pub(crate) use io::{redact_config_json_value, update_config, with_config_transaction_lock};
 use wizards::{
-    FIREWALL_GUIDED_MENU_LABEL, INTEGRITY_GUIDED_MENU_LABEL, INTEGRITY_KEY,
-    RELEASE_AGE_GUIDED_MENU_LABEL, RELEASE_AGE_KEY, RELEASE_AGE_POLICY_KEY, SANDBOX_MODE_VALUES,
-    SCRIPT_POLICY_KEY, SCRIPT_POLICY_VALUES, SIGNATURES_KEY, SIGSTORE_AVAILABILITY_VALUES,
-    SIGSTORE_SCOPE_VALUES, SIGSTORE_VERIFY_VALUES, SKILL_SETTINGS, TRIAGE_ADVISOR_KEY,
-    TRIAGE_ADVISOR_VALUES, TRUST_POLICY_VALUES, apply_firewall_mode, apply_sandbox_mode,
-    apply_sigstore_assignment, format_bool_enabled, format_current_firewall_mode,
-    format_current_integrity_policy, format_current_release_age, format_current_skill_settings,
-    format_current_typosquat_guard, parse_config_bool, parse_firewall_mode_selection,
-    parse_integrity_policy_selection, parse_sigstore_assignment, parse_typosquat_guard_selection,
-    persist_skill_settings, read_skill_settings, read_string_value, run_firewall_wizard,
-    run_integrity_wizard, run_lpm_dev_wizard, run_lpm_insights_wizard, run_lpm_skills_wizard,
-    run_npm_skills_wizard, run_release_age_configuration_wizard, run_release_age_policy_wizard,
-    run_release_age_wizard, run_sandbox_wizard, run_scripts_wizard, run_signatures_wizard,
-    run_sigstore_wizard, run_skills_wizard, run_source_analysis_wizard, run_triage_wizard,
+    FIREWALL_GUIDED_MENU_LABEL, INTEGRATIONS_GUIDED_MENU_LABEL, INTEGRITY_GUIDED_MENU_LABEL,
+    INTEGRITY_KEY, RELEASE_AGE_GUIDED_MENU_LABEL, RELEASE_AGE_KEY, RELEASE_AGE_POLICY_KEY,
+    SANDBOX_MODE_VALUES, SCRIPT_POLICY_KEY, SCRIPT_POLICY_VALUES, SIGNATURES_KEY,
+    SIGSTORE_AVAILABILITY_VALUES, SIGSTORE_SCOPE_VALUES, SIGSTORE_VERIFY_VALUES, SKILL_SETTINGS,
+    TRIAGE_ADVISOR_KEY, TRIAGE_ADVISOR_VALUES, TRUST_POLICY_VALUES, apply_firewall_mode,
+    apply_sandbox_mode, apply_sigstore_assignment, format_bool_enabled,
+    format_current_firewall_mode, format_current_integrity_policy, format_current_release_age,
+    format_current_skill_settings, format_current_typosquat_guard, format_socket_settings,
+    parse_config_bool, parse_firewall_mode_selection, parse_integrity_policy_selection,
+    parse_sigstore_assignment, parse_typosquat_guard_selection, persist_skill_settings,
+    persist_socket_firewall, read_skill_settings, read_socket_settings, read_string_value,
+    run_firewall_wizard, run_integrations_menu, run_integrity_wizard, run_lpm_dev_wizard,
+    run_lpm_insights_wizard, run_lpm_skills_wizard, run_npm_skills_wizard,
+    run_release_age_configuration_wizard, run_release_age_policy_wizard, run_release_age_wizard,
+    run_sandbox_wizard, run_scripts_wizard, run_signatures_wizard, run_sigstore_wizard,
+    run_skills_wizard, run_socket_wizard, run_source_analysis_wizard, run_triage_wizard,
     run_trust_policy_wizard, run_typosquat_wizard, validate_trust_policy_value,
 };
 
@@ -68,6 +70,10 @@ enum GenericSetTarget {
     SkillsSection,
     /// `skills.security-provider`.
     SkillSecurityProvider,
+    /// `socket.firewall`.
+    SocketFirewall,
+    /// The `[socket]` table itself, which holds the Socket.dev settings.
+    SocketSection,
     UnsupportedNested,
 }
 
@@ -104,21 +110,12 @@ fn generic_set_target(key: &str) -> GenericSetTarget {
         _ if SKILL_SETTINGS.contains(&key) => GenericSetTarget::SkillSetting,
         crate::lpm_skills_config::SKILLS_TABLE => GenericSetTarget::SkillsSection,
         SECURITY_PROVIDER_SETTING => GenericSetTarget::SkillSecurityProvider,
+        crate::socket_config::FIREWALL_SETTING => GenericSetTarget::SocketFirewall,
+        crate::socket_config::SOCKET_TABLE => GenericSetTarget::SocketSection,
         "policy" | "tunnel" => GenericSetTarget::UnsupportedNested,
         _ if key.contains('.') => GenericSetTarget::UnsupportedNested,
         _ => GenericSetTarget::Scalar,
     }
-}
-
-/// Writes `[skills] security-provider` in the user config, as `lpm login
-/// --socket` and `lpm logout --socket` do.
-pub(crate) async fn set_skill_security_provider(
-    provider: crate::lpm_skills_config::SecurityProvider,
-) -> Result<(), LpmError> {
-    let config_path = LpmRoot::from_env()?.root().join("config.toml");
-    wizards::persist_security_provider(&config_path, provider.as_str())
-        .await
-        .map(|_| ())
 }
 
 /// CLI configuration management.
@@ -263,6 +260,9 @@ pub async fn run(
     if action == "source-analysis" {
         return run_source_analysis_wizard(&config_path, set, json_output).await;
     }
+    if action == "socket" {
+        return run_socket_wizard(&config_path, set, json_output).await;
+    }
 
     match action {
         "get" => {
@@ -324,6 +324,17 @@ pub async fn run(
                         json_output,
                     );
                     return Ok(());
+                }
+                GenericSetTarget::SocketFirewall => {
+                    let enabled = persist_socket_firewall(&config_path, value, json_output).await?;
+                    announce_generic_set(key, value, serde_json::json!(enabled), json_output);
+                    return Ok(());
+                }
+                GenericSetTarget::SocketSection => {
+                    return Err(LpmError::Config(format!(
+                        "`{key}` holds the Socket.dev settings; use `lpm config set {} <true|false>`, or `lpm config socket`",
+                        crate::socket_config::FIREWALL_SETTING
+                    )));
                 }
                 GenericSetTarget::Sandbox => {
                     apply_sandbox_mode(
@@ -604,6 +615,13 @@ pub async fn run(
                         &format!("lpm config delete {key}"),
                     )?;
                     }
+                    crate::socket_config::SOCKET_TABLE | crate::socket_config::FIREWALL_SETTING => {
+                        crate::security_approval::authorize_persistent_socket_firewall(
+                            crate::socket_config::DEFAULT_FIREWALL,
+                            json_output,
+                            &format!("lpm config delete {key}"),
+                        )?;
+                    }
                     _ => {}
                 }
                 if let Some(after) =
@@ -653,7 +671,7 @@ pub async fn run(
             return Err(LpmError::Config(format!(
                 "unknown config action: {action}. \
                  Use: get, set, delete (alias: unset), list (alias: ls), \
-                 scripts, triage, sandbox, sigstore, signatures, trust-policy, typosquat, firewall, integrity, release-age, release-age-policy, release-age-exclude, source-analysis, skills, lpm-skills, npm-skills, lpm-dev, lpm-insights"
+                 scripts, triage, sandbox, sigstore, signatures, trust-policy, typosquat, firewall, integrity, release-age, release-age-policy, release-age-exclude, source-analysis, skills, lpm-skills, npm-skills, lpm-dev, lpm-insights, socket"
             )));
         }
     }
@@ -707,7 +725,7 @@ fn validate_action_arguments(
             "scripts" | "triage" | "sandbox" | "sigstore" | "signatures" | "trust-policy"
             | "typosquat" | "firewall" | "integrity" | "release-age" | "release-age-policy"
             | "source-analysis" | "skills" | "lpm-dev" | "lpm-skills" | "npm-skills"
-            | "lpm-insights",
+            | "lpm-insights" | "socket",
         ) => key.is_some() || value.is_some(),
         Some(_) => false,
     };
@@ -810,6 +828,11 @@ async fn run_guided_config_menu(
             )
             .item("skills", "Skill settings", summary.skill_settings.clone())
             .item(
+                "integrations",
+                INTEGRATIONS_GUIDED_MENU_LABEL,
+                summary.integrations.clone(),
+            )
+            .item(
                 "lpm-insights",
                 "LPM.dev security insights",
                 format!("current: {}", summary.lpm_insights),
@@ -837,6 +860,7 @@ async fn run_guided_config_menu(
             "release-age-configuration" => run_release_age_configuration_wizard(config_path).await,
             "source-analysis" => run_source_analysis_wizard(config_path, None, false).await,
             "skills" => run_skills_wizard(config_path, None, false).await,
+            "integrations" => run_integrations_menu(config_path).await,
             "lpm-insights" => run_lpm_insights_wizard(config_path, None, false).await,
             "done" => return Ok(()),
             _ => unreachable!("guided config select returned unexpected setting"),
@@ -882,6 +906,7 @@ struct GuidedConfigSummary {
     release_age_policy: String,
     source_analysis: &'static str,
     skill_settings: String,
+    integrations: String,
     lpm_insights: &'static str,
 }
 
@@ -943,6 +968,7 @@ fn read_guided_config_summary(
             crate::source_analysis_config::read_install_time_source_analysis(&global)?,
         ),
         skill_settings: format_current_skill_settings(read_skill_settings(config_path)?),
+        integrations: format_socket_settings(read_socket_settings(config_path)?),
         lpm_insights: format_bool_enabled(
             crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)?,
         ),

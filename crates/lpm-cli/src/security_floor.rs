@@ -379,6 +379,16 @@ fn reject_below_floor(
                 "true".to_owned(),
             )
         }
+        Setting::SocketFirewall(requested) => {
+            if requested || !crate::socket_config::read_firewall(global)? {
+                return Ok(());
+            }
+            (
+                crate::socket_config::FIREWALL_SETTING,
+                "false",
+                "true".to_owned(),
+            )
+        }
     };
     Err(security_floor_write_error(knob, requested, floor))
 }
@@ -444,6 +454,16 @@ pub fn reject_looser_install_time_source_analysis_write(
         &[PersistentSecuritySetting::InstallTimeSourceAnalysis(
             requested,
         )],
+    )
+}
+
+pub fn reject_looser_socket_firewall_write(
+    global: &GlobalConfig,
+    requested: bool,
+) -> Result<(), LpmError> {
+    reject_looser_writes(
+        global,
+        &[PersistentSecuritySetting::SocketFirewall(requested)],
     )
 }
 

@@ -76,6 +76,7 @@ pub mod security_check;
 mod security_floor;
 mod sigstore;
 mod sigstore_verify;
+mod socket_config;
 mod source_analysis_config;
 mod step_up;
 mod swift_manifest;

@@ -4,9 +4,24 @@ use std::path::Path;
 /// Runs `f` with the security store, managed policy and LPM home under
 /// `dir`, a fixed signing secret, and native approval answering "approve".
 pub(crate) fn with_test_env<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    let _env = test_env(dir);
+    f()
+}
+
+/// The environment [`with_test_env`] runs in, held until the guard drops, for
+/// tests that await while it applies.
+pub(crate) fn test_env(dir: &Path) -> crate::test_env::ScopedEnv {
+    test_env_answering(dir, Some("approve"))
+}
+
+/// [`test_env`] with native approval answering `answer`, or with no answer at
+/// all, so a command run with `--json` meets the approval an unattended run
+/// does. The guard holds the process environment lock: drop it before
+/// taking another.
+pub(crate) fn test_env_answering(dir: &Path, answer: Option<&str>) -> crate::test_env::ScopedEnv {
     let policy_path = dir.join("managed-security-policy.toml");
     let lpm_home = dir.join("lpm-home");
-    let _env = crate::test_env::ScopedEnv::update([
+    crate::test_env::ScopedEnv::update([
         ("LPM_HOME", Some(lpm_home.as_os_str().to_owned())),
         (SECURITY_DIR_ENV, Some(dir.as_os_str().to_owned())),
         (
@@ -19,16 +34,13 @@ pub(crate) fn with_test_env<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             )),
         ),
-        (
-            TEST_AUTH_RESULT_ENV,
-            Some(std::ffi::OsString::from("approve")),
-        ),
+        (TEST_AUTH_RESULT_ENV, answer.map(std::ffi::OsString::from)),
         ("LPM_NPM_FIREWALL", None),
         ("LPM_EXPERIMENT_NPM_FIREWALL", None),
         ("LPM_PROVENANCE_ENFORCE", None),
         ("LPM_FORCE_FILE_VAULT", None),
-    ]);
-    f()
+        (crate::socket_config::FIREWALL_ENV, None),
+    ])
 }
 
 /// How many `persistent-guarded-attempt` entries the audit log holds.

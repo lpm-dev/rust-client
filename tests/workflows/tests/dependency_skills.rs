@@ -4825,10 +4825,11 @@ async fn with_the_socket_check_on_and_no_token_npm_skills_wait() {
 }
 
 #[tokio::test]
-async fn socket_login_turns_the_check_on_and_logout_turns_it_off() {
+async fn socket_login_and_logout_only_store_and_clear_the_token() {
     let socket = socket_api(&[]).await;
     let project = TempProject::empty(&manifest(&[], None));
     let config = project.home().join(".lpm/config.toml");
+    let read_config = || std::fs::read_to_string(&config).unwrap_or_default();
 
     let login = support::lpm(&project)
         .args(["--json", "login", "--socket", "--token", SOCKET_TOKEN])
@@ -4842,21 +4843,25 @@ async fn socket_login_turns_the_check_on_and_logout_turns_it_off() {
         ".storage_degraded" => "[degraded]",
     });
     assert!(
-        std::fs::read_to_string(&config)
-            .unwrap()
-            .contains("security-provider = \"socket\"")
+        !read_config().contains("security-provider"),
+        "{}",
+        read_config()
     );
+    assert!(!read_config().contains("[socket]"), "{}", read_config());
 
+    std::fs::write(
+        &config,
+        "[skills]\nsecurity-provider = \"socket\"\n\n[socket]\nfirewall = true\n",
+    )
+    .unwrap();
+    let settings = read_config();
     let logout = support::lpm(&project)
         .args(["logout", "--socket"])
         .output()
         .unwrap();
     assert!(logout.status.success(), "{}", combined(&logout));
-    assert!(
-        std::fs::read_to_string(&config)
-            .unwrap()
-            .contains("security-provider = \"none\"")
-    );
+    assert!(combined(&logout).contains("Logged out from Socket.dev"));
+    assert_eq!(read_config(), settings);
 }
 
 #[tokio::test]
@@ -5509,34 +5514,24 @@ async fn a_clean_package_linking_a_name_fresh_wins_over_another_packages_kept_co
 }
 
 #[test]
-fn logout_all_turns_the_socket_check_off_only_when_it_was_on() {
+fn logout_all_leaves_the_socket_dev_settings_as_they_were() {
     let project = TempProject::empty(&manifest(&[], None));
     let config = project.home().join(".lpm/config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(&config, "[skills]\nother-packages = true\n").unwrap();
+    for settings in [
+        "[skills]\nother-packages = true\n",
+        "[skills]\nsecurity-provider = \"socket\"\n\n[socket]\nfirewall = true\n",
+    ] {
+        std::fs::write(&config, settings).unwrap();
 
-    let logout = support::lpm(&project)
-        .args(["logout", "--all"])
-        .output()
-        .unwrap();
-    assert!(logout.status.success(), "{}", combined(&logout));
-    assert!(
-        !std::fs::read_to_string(&config)
-            .unwrap()
-            .contains("security-provider")
-    );
+        let logout = support::lpm(&project)
+            .args(["logout", "--all"])
+            .output()
+            .unwrap();
 
-    turn_socket_check_on(&project);
-    let logout = support::lpm(&project)
-        .args(["logout", "--all"])
-        .output()
-        .unwrap();
-    assert!(logout.status.success(), "{}", combined(&logout));
-    assert!(
-        std::fs::read_to_string(&config)
-            .unwrap()
-            .contains("security-provider = \"none\"")
-    );
+        assert!(logout.status.success(), "{}", combined(&logout));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), settings);
+    }
 }
 
 #[test]
