@@ -55,21 +55,51 @@ impl FetchExtractCapacity {
     }
 }
 
-#[derive(Default)]
+pub(super) const DEFAULT_V2_STREAMING_CONCURRENCY: usize = 2;
+pub(super) const STREAMING_V2_ROLLING_MIN_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(super) struct V2StreamingSlotGuard {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
 pub(super) struct V2StreamingLane {
-    claimed: std::sync::atomic::AtomicBool,
+    slots: Arc<Semaphore>,
+    claims: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for V2StreamingLane {
+    fn default() -> Self {
+        Self::with_slots(DEFAULT_V2_STREAMING_CONCURRENCY)
+    }
 }
 
 impl V2StreamingLane {
-    pub(super) fn try_claim(&self) -> bool {
-        self.claimed
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
-            .is_ok()
+    pub(super) fn with_slots(slots: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(slots.max(1))),
+            claims: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn try_claim(&self) -> Option<V2StreamingSlotGuard> {
+        let permit = Arc::clone(&self.slots).try_acquire_owned().ok()?;
+        self.claims
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(V2StreamingSlotGuard { _permit: permit })
+    }
+
+    #[cfg(test)]
+    pub(super) fn claims_count(&self) -> usize {
+        self.claims.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn claim_all_for_test(&self) -> Vec<V2StreamingSlotGuard> {
+        let mut guards = Vec::new();
+        while let Some(guard) = self.try_claim() {
+            guards.push(guard);
+        }
+        guards
     }
 }
 
@@ -2363,20 +2393,32 @@ pub(super) async fn run_online_fetch_phase(
 
     let downloaded = to_download.len();
     super::resolve::prioritize_fetch_schedule(&mut to_download);
-    let mut v2_streaming_candidate = if !to_download.is_empty()
+    let reserved_candidates = if !to_download.is_empty()
         && streaming_fetch
         && !force
         && store_v2_handle
             .as_ref()
             .is_some_and(|store| store.supports_streamed_object_ingest())
     {
-        super::resolve::reserve_v2_streaming_candidate(&to_download, &fetch_coord).await
+        super::resolve::reserve_v2_streaming_candidates(
+            &to_download,
+            &fetch_coord,
+            DEFAULT_V2_STREAMING_CONCURRENCY,
+        )
+        .await
     } else {
-        None
+        Vec::new()
     };
-    if let Some((candidate_key, _)) = v2_streaming_candidate.as_ref() {
+    for (candidate_key, _) in reserved_candidates.iter().rev() {
         super::resolve::promote_fetch_candidate(&mut to_download, candidate_key);
     }
+    let mut v2_streaming_candidates: HashMap<String, tokio::sync::OwnedMutexGuard<()>> =
+        reserved_candidates.into_iter().collect();
+    let rolling_streaming_enabled = streaming_fetch
+        && !force
+        && store_v2_handle
+            .as_ref()
+            .is_some_and(|store| store.supports_streamed_object_ingest());
     //: accumulate per-task timings across the parallel pool so we
     // can emit a proper fetch-stage breakdown in `lpm install --json`. Empty
     // breakdown on the cached-everything path; filled in below when work runs.
@@ -2400,15 +2442,13 @@ pub(super) async fn run_online_fetch_phase(
         let mut handles = Vec::new();
 
         for p in to_download {
-            let reserved_key_guard = if v2_streaming_candidate
-                .as_ref()
-                .is_some_and(|(selected, _)| *selected == install_pkg_key(&p))
-            {
-                v2_streaming_candidate.take().map(|(_, guard)| guard)
-            } else {
-                None
-            };
-            let is_v2_streaming_candidate = reserved_key_guard.is_some();
+            let pkg_key = install_pkg_key(&p);
+            let reserved_key_guard = v2_streaming_candidates.remove(&pkg_key);
+            let is_v2_streaming_candidate = reserved_key_guard.is_some()
+                || (rolling_streaming_enabled
+                    && super::resolve::is_streaming_candidate(&p)
+                    && p.unpacked_size
+                        .is_some_and(|size| size.get() >= STREAMING_V2_ROLLING_MIN_BYTES));
             let sem = semaphore.clone();
             let client = arc_client.clone();
             let store_ref = store.clone();
@@ -4660,7 +4700,7 @@ pub(super) async fn speculative_download_and_store(
         let streaming_lane = streaming_lane.filter(|_| {
             v2.supports_streamed_object_ingest()
                 && integrity.is_some()
-                && unpacked_size.is_some_and(|size| size.get() >= LARGE_V2_STREAMING_OBJECT_BYTES)
+                && unpacked_size.is_some_and(|size| size.get() >= STREAMING_V2_ROLLING_MIN_BYTES)
         });
         let downloaded = if let Some(lane) = streaming_lane {
             let response = client
@@ -4671,7 +4711,7 @@ pub(super) async fn speculative_download_and_store(
                     install_accounting,
                 )
                 .await?;
-            if lane.try_claim() {
+            if let Some(_streaming_slot) = lane.try_claim() {
                 tracing::debug!(package = name, version, "streaming speculative tarball");
                 let (_, timings, _) = extract_v2_registry_response(V2StreamInput {
                     response,
@@ -6071,7 +6111,7 @@ pub(super) async fn fetch_and_store_streaming(
     if let Some(store_v2) = store_v2 {
         let lane = v2_streaming_lane
             .expect("V2 streamed-object ingest requires an explicit critical lane");
-        if !lane.try_claim() {
+        let Some(streaming_slot) = lane.try_claim() else {
             return spool_open_registry_response_and_store(
                 &request,
                 response,
@@ -6085,8 +6125,8 @@ pub(super) async fn fetch_and_store_streaming(
                 fetch_extract_limiter,
             )
             .await;
-        }
-        let failure = match extract_v2_registry_response(V2StreamInput {
+        };
+        let outcome = extract_v2_registry_response(V2StreamInput {
             response,
             store_v2,
             expected_integrity: p.integrity.as_deref(),
@@ -6098,8 +6138,9 @@ pub(super) async fn fetch_and_store_streaming(
             url_lookup_ms,
             download_headers_ms,
         })
-        .await
-        {
+        .await;
+        drop(streaming_slot);
+        let failure = match outcome {
             Ok((computed_sri, timings, object)) => {
                 return Ok((computed_sri, timings, final_url, Some(object)));
             }
