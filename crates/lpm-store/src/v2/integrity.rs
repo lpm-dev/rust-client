@@ -1188,6 +1188,22 @@ pub(crate) fn refresh_link_snapshot_shallow_guard_best_effort(
     let Some(shallow_guard) = read_shallow_package_guard(package_dir) else {
         return;
     };
+    refresh_link_snapshot_shallow_guard_with_guard_best_effort(
+        dir,
+        snapshot,
+        actual_metadata_integrity,
+        actual_metadata_no_ctime,
+        shallow_guard,
+    );
+}
+
+pub(crate) fn refresh_link_snapshot_shallow_guard_with_guard_best_effort(
+    dir: &Path,
+    snapshot: &TreeSnapshot,
+    actual_metadata_integrity: &str,
+    actual_metadata_no_ctime: Option<&str>,
+    shallow_guard: ShallowPackageGuard,
+) {
     let needs_backfill =
         snapshot.metadata_integrity_no_ctime.is_none() && actual_metadata_no_ctime.is_some();
     if !shallow_guard.is_non_racy() && !needs_backfill {

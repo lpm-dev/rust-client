@@ -7420,6 +7420,73 @@ fn shallow_package_guard_requires_strict_ctime_and_non_racy_window() {
     assert!(!base.matches_non_racy(&racy));
 }
 
+#[test]
+fn deferred_shallow_guard_heal_stamps_observed_guard_and_rejects_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"deferred-heal\",\"version\":\"1.0.0\"}",
+        ),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let key = arc_key("deferred-heal", "1.0.0");
+    let first = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: object.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    let pkg_dir = link_entry_package_dir(&first.link_dir, &key);
+
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::set_times(
+        pkg_dir.join("package.json"),
+        std::fs::FileTimes::new().set_modified(old),
+    )
+    .unwrap();
+    std::fs::set_times(&pkg_dir, std::fs::FileTimes::new().set_modified(old)).unwrap();
+    let aged_metadata = crate::v2::tree_hash::compute_tree_metadata_integrities(&pkg_dir).unwrap();
+    let mut snapshot = read_tree_snapshot(&first.link_dir).unwrap();
+    snapshot.metadata_integrity = aged_metadata.metadata.clone();
+    snapshot.metadata_integrity_no_ctime = Some(aged_metadata.metadata_no_ctime.clone());
+    let observed_guard = crate::v2::integrity::read_shallow_package_guard(&pkg_dir).unwrap();
+    assert!(observed_guard.is_non_racy());
+
+    let heal = DeferredLinkSnapshotHeal::ShallowGuard {
+        snapshot: Box::new(snapshot),
+        expected_metadata: aged_metadata.metadata,
+        expected_no_ctime: Some(aged_metadata.metadata_no_ctime),
+        observed_guard,
+    };
+    assert!(
+        apply_deferred_link_snapshot_heal(&first.link_dir, &pkg_dir, &key, &sri, &[], None, &heal,)
+            .unwrap()
+            .is_some()
+    );
+    let healed = read_tree_snapshot(&first.link_dir).unwrap();
+    assert_eq!(healed.shallow_guard(), Some(observed_guard));
+
+    // Mutating package.json invalidates the observed guard and falls back to full verification.
+    std::fs::write(
+        pkg_dir.join("package.json"),
+        b"{\"name\":\"deferred-heal\",\"version\":\"1.0.0\",\"extra\":true}",
+    )
+    .unwrap();
+    assert!(
+        apply_deferred_link_snapshot_heal(&first.link_dir, &pkg_dir, &key, &sri, &[], None, &heal,)
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn local_source_object_ignores_trust_restored_store_and_object_snapshot_refuses_symlink_integrity()
@@ -7541,10 +7608,12 @@ fn deferred_link_snapshot_heal_rejects_sidecar_and_sibling_link_mutations() {
     let pkg_dir = link_entry_package_dir(&first.link_dir, &root_key);
     let expected_meta = compute_tree_metadata_integrity(&pkg_dir).unwrap();
     let snapshot = read_tree_snapshot(&first.link_dir).unwrap();
+    let observed_guard = crate::v2::integrity::read_shallow_package_guard(&pkg_dir).unwrap();
     let heal = DeferredLinkSnapshotHeal::ShallowGuard {
         snapshot: Box::new(snapshot),
         expected_metadata: expected_meta,
         expected_no_ctime: None,
+        observed_guard,
     };
 
     // Unchanged entry accepts the deferred heal.

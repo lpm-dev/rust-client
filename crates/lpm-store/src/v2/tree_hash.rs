@@ -449,13 +449,16 @@ fn hash_object_tree_dir(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn has_persistent_root_fd_headroom() -> bool {
-    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-    // SAFETY: `limit` is valid writable storage for `getrlimit`.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    // SAFETY: `getrlimit` succeeded and initialized `limit`.
-    unsafe { limit.assume_init() }.rlim_cur >= 256
+    static HEADROOM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HEADROOM.get_or_init(|| {
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: `limit` is valid writable storage for `getrlimit`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: `getrlimit` succeeded and initialized `limit`.
+        unsafe { limit.assume_init() }.rlim_cur >= 256
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
