@@ -910,7 +910,7 @@ pub(super) async fn pre_resolve_non_registry_deps(
         &HashSet::new(),
         true,
         None,
-        &super::socket_firewall::SocketFirewall::Off,
+        &TarballFirewalls::OFF,
     )
     .await
 }
@@ -929,7 +929,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
     promoted_git_root_names: &HashSet<String>,
     auto_install_peers: bool,
     locked_integrities: Option<&super::LockedIntegrities>,
-    socket_firewall: &super::socket_firewall::SocketFirewall,
+    firewalls: &TarballFirewalls<'_>,
 ) -> Result<NonRegistryPreResolveResult, LpmError> {
     // Gate the manifest boundary for non-registry specifiers.
     //
@@ -1430,14 +1430,19 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                 is_optional,
             });
         }
-        socket_precheck = super::socket_firewall::precheck_tarball_urls(
-            socket_firewall,
-            prepared_tarballs
-                .iter()
-                .map(|spec| (spec.local_name.as_str(), spec.url.as_str())),
-            json_output,
-        )
-        .await?;
+        socket_precheck = firewalls
+            .precheck(
+                &prepared_tarballs
+                    .iter()
+                    .map(|spec| TarballDependency {
+                        name: &spec.local_name,
+                        url: &spec.url,
+                        integrity: spec.declared_integrity.as_deref(),
+                    })
+                    .collect::<Vec<_>>(),
+                json_output,
+            )
+            .await?;
 
         let materialized_tarballs: HashMap<(String, Option<String>), TarballMaterializeOutcome> =
             stream::iter(unique_tarballs.into_iter().map(
@@ -1986,6 +1991,58 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         fresh_non_registry_materialized,
         socket_precheck,
     })
+}
+
+/// A tarball URL dependency as the firewalls check it: its name, its URL,
+/// and the integrity it declares, if any.
+pub(super) struct TarballDependency<'a> {
+    pub(super) name: &'a str,
+    pub(super) url: &'a str,
+    pub(super) integrity: Option<&'a str>,
+}
+
+/// The firewalls that check the npm versions tarball URL dependencies name,
+/// before pre-resolution downloads them.
+pub(super) struct TarballFirewalls<'a> {
+    pub(super) npm: Option<super::firewall::NpmFirewallPrecheck<'a>>,
+    pub(super) socket: &'a super::socket_firewall::SocketFirewall,
+}
+
+impl TarballFirewalls<'_> {
+    #[cfg(test)]
+    pub(super) const OFF: TarballFirewalls<'static> = TarballFirewalls {
+        npm: None,
+        socket: &super::socket_firewall::SocketFirewall::Off,
+    };
+
+    /// Checks `dependencies`, LPM Firewall first, so its block is the one
+    /// reported when both block.
+    async fn precheck(
+        &self,
+        dependencies: &[TarballDependency<'_>],
+        json_output: bool,
+    ) -> Result<Option<super::socket_firewall::SocketPrecheck>, LpmError> {
+        let lifted = match &self.npm {
+            Some(npm) => {
+                super::firewall::precheck_npm_tarball_urls(npm, dependencies, json_output).await?
+            }
+            None => Vec::new(),
+        };
+        let socket = super::socket_firewall::precheck_tarball_urls(
+            self.socket,
+            dependencies
+                .iter()
+                .map(|dependency| (dependency.name, dependency.url)),
+            json_output,
+        )
+        .await?;
+        // What a rule let through downloads next, so it is recorded as
+        // reaching the download only once Socket.dev let it through too.
+        if let Some(npm) = &self.npm {
+            npm.release(&lifted)?;
+        }
+        Ok(socket)
+    }
 }
 
 pub(super) struct NonRegistryDependencySpecs {

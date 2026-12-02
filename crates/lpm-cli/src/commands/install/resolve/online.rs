@@ -204,7 +204,18 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
             &v2_workspace_root_pre_resolve.promoted_git_root_names,
             auto_install_peers,
             locked_integrities,
-            &socket_firewall,
+            &TarballFirewalls {
+                npm: Some(NpmFirewallPrecheck {
+                    mode: npm_firewall_mode,
+                    lookup_mode: npm_firewall_lookup_mode,
+                    policy_profile: npm_firewall_policy_profile,
+                    bypass: &npm_firewall_bypass,
+                    client: &arc_client,
+                    force,
+                    released_bypasses: &npm_firewall_released_bypasses,
+                }),
+                socket: &socket_firewall,
+            },
         )
         .await?
     };
@@ -557,6 +568,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                                 released_bypasses: npm_firewall_released_bypasses
                                                     .clone(),
                                                 stopped: socket_gate_stop.clone(),
+                                                pre_resolved: npm_firewall_packages(
+                                                    &tarball_url_install_pkgs,
+                                                    &route_table,
+                                                    arc_client.as_ref(),
+                                                    npm_firewall_lookup_mode,
+                                                ),
                                             },
                                         ));
                                     Some(selected_tx)

@@ -289,6 +289,17 @@ pub(crate) enum PublicNpmTarball {
     Unrecognized,
 }
 
+impl PublicNpmTarball {
+    /// The npm name and version, when the URL names one on the public
+    /// registry.
+    pub(crate) fn into_release(self) -> Option<(String, String)> {
+        match self {
+            Self::Release { name, version } => Some((name, version)),
+            Self::Elsewhere | Self::Unrecognized => None,
+        }
+    }
+}
+
 /// Reads a tarball URL on the public npm registry as the package version it
 /// downloads: the registry's tarball path `/<name>/-/<file name>-<version>.tgz`,
 /// where the file name is the package name without its scope, and a scoped
@@ -302,6 +313,24 @@ pub(crate) fn public_npm_tarball(url: &str) -> PublicNpmTarball {
         .map_or(PublicNpmTarball::Unrecognized, |(name, version)| {
             PublicNpmTarball::Release { name, version }
         })
+}
+
+/// The npm release a tarball URL dependency downloads, when the URL is on the
+/// public npm registry. One there that names no package version is refused,
+/// since no firewall could check it.
+pub(crate) fn tarball_url_release(
+    dependency: &str,
+    url: &str,
+) -> Result<Option<(String, String)>, lpm_common::LpmError> {
+    match public_npm_tarball(url) {
+        PublicNpmTarball::Elsewhere => Ok(None),
+        PublicNpmTarball::Release { name, version } => Ok(Some((name, version))),
+        PublicNpmTarball::Unrecognized => Err(lpm_common::LpmError::InstallPolicy(format!(
+            "the firewall can't check the tarball URL of '{}' ({}): its path names no npm package version; depend on the package by name and version instead",
+            lpm_common::sanitize_terminal_inline(dependency),
+            lpm_common::safe_url_origin(url),
+        ))),
+    }
 }
 
 fn public_npm_tarball_path(path: &str) -> Option<(String, String)> {

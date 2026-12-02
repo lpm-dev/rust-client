@@ -76,9 +76,10 @@ use fetch::*;
 use fetch_overlap::*;
 use firewall::{
     NpmFirewallChunkedPreflightConfig, NpmFirewallLookupMode, NpmFirewallMode, NpmFirewallOutcome,
-    NpmFirewallPreflightJoin, NpmFirewallPreflightRequest, NpmFirewallPreflightStats,
-    finish_npm_firewall_preflight_into, npm_firewall_chunk_size_from_env,
-    npm_firewall_has_packages, npm_firewall_preflight_lets_through, run_npm_firewall_preflight,
+    NpmFirewallPrecheck, NpmFirewallPreflightJoin, NpmFirewallPreflightRequest,
+    NpmFirewallPreflightStats, finish_npm_firewall_preflight_into,
+    npm_firewall_chunk_size_from_env, npm_firewall_has_packages, npm_firewall_packages,
+    npm_firewall_preflight_lets_through, run_npm_firewall_preflight,
     spawn_chunked_npm_firewall_preflight, spawn_npm_firewall_preflight,
 };
 pub(crate) use firewall::{
@@ -1271,6 +1272,25 @@ impl ReleasedFirewallBypasses {
         true
     }
 
+    /// Records `lifted` as reaching a download outside the streaming check,
+    /// as a tarball URL dependency downloads before resolution, unless the
+    /// install has closed the record. Returns whether it was recorded.
+    fn record_released<'a>(
+        &self,
+        mode: crate::npm_firewall_config::NpmFirewallMode,
+        lifted: impl IntoIterator<Item = &'a firewall::BypassedVerdict>,
+    ) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return false;
+        }
+        state.record.add(mode, lifted);
+        true
+    }
+
     /// Stops any further hand-off and returns what was handed off.
     fn close(&self) -> FirewallBypassRecord {
         let mut state = self
@@ -1329,11 +1349,37 @@ fn settle_released_firewall_bypasses(
     if released.settle_into(&PROCESS_FIREWALL_BYPASSES, settled) {
         Ok(())
     } else {
-        Err(LpmError::Io(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "the command is exiting, so this install stops before it downloads",
-        )))
+        Err(command_exiting_error())
     }
+}
+
+/// Closes `released` for an install ending with `error`: into the record of
+/// what blocked checks let through, which a block's own list leaves out, or
+/// else into what the process let through. A command keeping its own
+/// `command_report`, as one that reports a failed install and goes on does,
+/// gets what reached the download that `error` doesn't list itself.
+fn close_released_firewall_bypasses(
+    released: &ReleasedFirewallBypasses,
+    error: &LpmError,
+    command_report: Option<&FirewallBypassReport>,
+) {
+    let record = released.close_into(if matches!(error, LpmError::NpmFirewallBlocked(_)) {
+        &BLOCKED_FIREWALL_DOWNLOADS
+    } else {
+        &PROCESS_FIREWALL_BYPASSES
+    });
+    if let Some(report) = command_report {
+        report.record_all(&without_versions_the_error_lists(record, error));
+    }
+}
+
+/// Why an install stops before it downloads once its command has started
+/// exiting.
+fn command_exiting_error() -> LpmError {
+    LpmError::Io(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "the command is exiting, so this install stops before it downloads",
+    ))
 }
 
 /// Reports what the streaming firewall check handed to the downloader past a
@@ -2109,7 +2155,10 @@ async fn run_with_options_under_store_lock(
             &v2_workspace_root_pre_resolve.promoted_git_root_names,
             auto_install_peers,
             None,
-            &socket_firewall,
+            &TarballFirewalls {
+                npm: None,
+                socket: &socket_firewall,
+            },
         )
         .await?;
 
@@ -2342,6 +2391,9 @@ async fn run_with_options_under_store_lock(
     )
     .await?;
     let monitor_only = matches!(npm_firewall_mode, NpmFirewallMode::Monitor);
+    if matches!(npm_firewall_mode, NpmFirewallMode::Enforce) {
+        firewall::refuse_unrecognized_npm_tarballs(&packages)?;
+    }
     let npm_firewall = match npm_firewall_preflight_join.take() {
         Some(join) if monitor_only => NpmFirewallOutcome::Pending(join),
         Some(join) => {
@@ -2358,12 +2410,10 @@ async fn run_with_options_under_store_lock(
                 Err(error) => {
                     // What reached the downloader stays reported whichever
                     // error the command ends with; a block lists it itself.
-                    released_firewall_bypasses.close_into(
-                        if matches!(error, LpmError::NpmFirewallBlocked(_)) {
-                            &BLOCKED_FIREWALL_DOWNLOADS
-                        } else {
-                            &PROCESS_FIREWALL_BYPASSES
-                        },
+                    close_released_firewall_bypasses(
+                        released_firewall_bypasses,
+                        &error,
+                        expectations.firewall_bypass_report.as_deref(),
                     );
                     return Err(error);
                 }

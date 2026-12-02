@@ -383,6 +383,7 @@ async fn chunked_enforce_firewall_preflight_exchanges_ci_oidc_token_once() {
             bypass: crate::firewall_bypass::FirewallBypassRules::none(),
             released_bypasses: Arc::default(),
             stopped: None,
+            pre_resolved: Vec::new(),
         },
     );
 
@@ -487,6 +488,7 @@ fn chunked_config(mode: NpmFirewallMode) -> NpmFirewallChunkedPreflightConfig {
         bypass: crate::firewall_bypass::FirewallBypassRules::none(),
         released_bypasses: std::sync::Arc::default(),
         stopped: None,
+        pre_resolved: Vec::new(),
     }
 }
 
@@ -4129,4 +4131,155 @@ async fn enforce_stream_holds_uncovered_packages_until_chunk_verdict_resolves() 
         released.is_empty(),
         "enforce mode must not release uncovered packages in a chunk that blocks: {released:?}"
     );
+}
+
+#[test]
+fn a_tarball_url_and_a_registry_package_of_the_same_manifest_name_are_each_asked_about() {
+    let registry = package_with_source("nice", "registry+https://registry.npmjs.org");
+    let mut tarball = package_with_source(
+        "nice",
+        "tarball+https://registry.npmjs.org/evil/-/evil-1.0.0.tgz",
+    );
+    tarball.registry_published_at = None;
+
+    let requested = npm_firewall_packages(
+        &[registry.clone(), tarball, registry],
+        &RouteTable::from_mode_only(lpm_registry::RouteMode::Direct),
+        &firewall_client(),
+        NpmFirewallLookupMode::PackageOnly,
+    );
+
+    let names: Vec<(&str, &str)> = requested
+        .iter()
+        .map(|package| (package.name.as_str(), package.version.as_str()))
+        .collect();
+    assert_eq!(names, [("nice", "1.0.0"), ("evil", "1.0.0")]);
+}
+
+#[tokio::test]
+async fn versions_resolved_before_streaming_go_out_a_chunk_at_a_time() {
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "requestId": "req-seeds",
+            "policyMode": "product_default",
+            "summary": { "total": 1, "allow": 1, "warn": 0, "block": 0, "unknown": 0, "matched": 0 },
+            "decisions": []
+        })))
+        .expect(4)
+        .mount(&server)
+        .await;
+    let client = Arc::new(lpm_registry::RegistryClient::new().with_base_url(server.uri()));
+    let (selected_tx, selected_rx) = mpsc::channel(1);
+    let (fetch_tx, mut fetch_rx) = mpsc::channel(1);
+    let pre_resolved = ["one", "two", "three"]
+        .map(|name| lpm_registry::client::NpmFirewallBatchPackage {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            integrity: None,
+            published_at: None,
+        })
+        .to_vec();
+
+    let join = spawn_chunked_npm_firewall_preflight(
+        selected_rx,
+        fetch_tx,
+        client,
+        NpmFirewallChunkedPreflightConfig {
+            pre_resolved,
+            ..chunked_config(NpmFirewallMode::Enforce)
+        },
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while server.received_requests().await.unwrap().len() < 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "full seeded chunks go out while the resolver is still running"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    selected_tx.send(selected_event("left-pad")).await.unwrap();
+    drop(selected_tx);
+    let collect = async {
+        let mut released = Vec::new();
+        while let Some(event) = fetch_rx.recv().await {
+            released.push(event.name);
+        }
+        released
+    };
+    let (result, released) = tokio::join!(join.drain(), collect);
+    let result = result.expect("the preflight completes");
+
+    assert_eq!(result.stats.checked_count, 4);
+    assert_eq!(result.stats.chunk_count, 4);
+    assert_eq!(released, ["left-pad"]);
+    for request in server.received_requests().await.unwrap() {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["packages"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a_version_asked_about_twice_keeps_the_publish_time_one_of_its_rows_gives() {
+    let mut tarball = package_with_source(
+        "alias",
+        "tarball+https://registry.npmjs.org/evil/-/evil-1.0.0.tgz",
+    );
+    tarball.registry_published_at = None;
+    let registry = package_with_source("evil", "registry+https://registry.npmjs.org");
+
+    let requested = npm_firewall_packages(
+        &[tarball, registry],
+        &RouteTable::from_mode_only(lpm_registry::RouteMode::Direct),
+        &firewall_client(),
+        NpmFirewallLookupMode::PackageOnly,
+    );
+
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0].name, "evil");
+    assert_eq!(
+        requested[0].published_at.as_deref(),
+        Some("2025-01-01T00:00:00.000Z")
+    );
+}
+
+#[tokio::test]
+async fn an_install_ending_on_an_error_hands_what_reached_the_download_to_the_commands_report() {
+    let downloaded = lifted_verdict("downloaded-tool").await;
+    let listed = lifted_verdict("listed-tool").await;
+    let block =
+        LpmError::NpmFirewallBlocked(Box::new(lpm_common::NpmFirewallBlockedErrorContext {
+            source: lpm_common::NpmFirewallBlockSource::Preflight,
+            packages: Vec::new(),
+            unattributed_count: 0,
+            unchecked_reason: None,
+            bypassed: vec![lpm_common::NpmFirewallBypassedPackage {
+                name: "listed-tool".into(),
+                version: "1.0.0".into(),
+                rule: "listed-tool".into(),
+            }],
+            bypass_command: None,
+            bypass_unavailable_reason: None,
+        }));
+    let failure = LpmError::Workspace("the verdict request failed".into());
+
+    for (error, expected) in [
+        (&block, vec!["downloaded-tool"]),
+        (&failure, vec!["downloaded-tool", "listed-tool"]),
+    ] {
+        let released = super::super::ReleasedFirewallBypasses::default();
+        assert!(released.record_released(NpmFirewallMode::Enforce, [&downloaded, &listed]));
+        let report = super::super::FirewallBypassReport::default();
+
+        super::super::close_released_firewall_bypasses(&released, error, Some(&report));
+
+        assert_eq!(record_names(&report.take()), expected, "{error}");
+        assert!(released.close().bypassed.is_empty());
+    }
 }

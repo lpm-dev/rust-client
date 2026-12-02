@@ -1399,6 +1399,9 @@ pub(super) async fn run_offline_install_phase(
         )
         .await?;
     }
+    if matches!(npm_firewall_mode, NpmFirewallMode::Enforce) {
+        super::firewall::refuse_unrecognized_npm_tarballs(&locked)?;
+    }
     let npm_firewall_stats = run_npm_firewall_preflight(NpmFirewallPreflightRequest {
         mode: npm_firewall_mode,
         lookup_mode: npm_firewall_lookup_mode,
