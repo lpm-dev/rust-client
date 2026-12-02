@@ -1243,7 +1243,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     let cli_linker = linker.map(LinkerCli::into_linker_mode);
 
                     if recursive_install {
-                        commands::install::run_recursive_workspace_install(
+                        Box::pin(commands::install::run_recursive_workspace_install(
                             &client,
                             &cwd,
                             &filter,
@@ -1281,7 +1281,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                                 workspace_concurrency,
                                 firewall_bypass_report: None,
                             },
-                        )
+                        ))
                         .await
                         .and_then(|completion| {
                     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
@@ -3128,7 +3128,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             };
 
             if recursive_install {
-                commands::install::run_recursive_workspace_install(
+                Box::pin(commands::install::run_recursive_workspace_install(
                     &client,
                     &cwd,
                     &[],
@@ -3165,7 +3165,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         workspace_concurrency: None,
                         firewall_bypass_report: None,
                     },
-                )
+                ))
                 .await
                 .and_then(|completion| {
                     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)

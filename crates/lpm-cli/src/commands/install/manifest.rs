@@ -2478,17 +2478,20 @@ pub async fn run_install_filtered_add(
                                                         super::workspace_resolution::scope(
                                                             resolution_shared,
                                                             idx,
-                                                            async {
-                                                                if let Some(capture) =
-                                                                    capture.as_ref()
-                                                                {
-                                                                    report_capture::scope(
-                                                                        Arc::clone(capture),
-                                                                        install,
-                                                                    )
-                                                                    .await
-                                                                } else {
-                                                                    install.await
+                                                            {
+                                                                let install = Box::pin(install);
+                                                                async {
+                                                                    if let Some(capture) =
+                                                                        capture.as_ref()
+                                                                    {
+                                                                        report_capture::scope(
+                                                                            Arc::clone(capture),
+                                                                            install,
+                                                                        )
+                                                                        .await
+                                                                    } else {
+                                                                        install.await
+                                                                    }
                                                                 }
                                                             },
                                                         ),

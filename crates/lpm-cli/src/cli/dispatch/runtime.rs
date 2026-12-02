@@ -133,14 +133,19 @@ pub(super) fn keep_project_state_ignored(project_dir: &std::path::Path) {
     }
 }
 
+const WORKSPACE_INSTALL_MAX_WORKERS: usize = 8;
+const WORKSPACE_FROZEN_INSTALL_MAX_WORKERS: usize = 6;
+
 enum WorkerPoolClass {
     /// Commands whose async work stays bounded and benefits from avoiding a
     /// CPU-count Tokio thread pool at startup.
     TwoWorkers,
     /// Install-like commands that run on two workers for a single-package
-    /// project and retain the full CPU-count pool for workspaces or uncertain
-    /// layouts.
-    SingleProjectOrFull,
+    /// project and cap workspace pools to avoid multi-core contention and
+    /// stack/arena bloat (blocking linkers still scale on Tokio's blocking pool).
+    SingleProjectOrBounded {
+        workspace_max_workers: Option<usize>,
+    },
     /// Commands that run workspace-wide fan-out, watchers, servers, or heavy
     /// multi-stream install/resolve pipelines.
     FullPool,
@@ -160,26 +165,39 @@ fn classify_worker_pool(command: Option<&Commands>) -> WorkerPoolClass {
                 && args.changed_files_ignore_pattern.is_empty()
                 && args.test_pattern.is_empty()
             {
-                WorkerPoolClass::SingleProjectOrFull
+                let workspace_max_workers = if args.frozen_lockfile {
+                    Some(WORKSPACE_FROZEN_INSTALL_MAX_WORKERS)
+                } else {
+                    Some(WORKSPACE_INSTALL_MAX_WORKERS)
+                };
+                WorkerPoolClass::SingleProjectOrBounded {
+                    workspace_max_workers,
+                }
             } else {
                 WorkerPoolClass::FullPool
             }
         }
+        Some(Commands::Ci(_)) => WorkerPoolClass::SingleProjectOrBounded {
+            workspace_max_workers: Some(WORKSPACE_FROZEN_INSTALL_MAX_WORKERS),
+        },
         Some(Commands::Migrate(args)) => {
             if args.no_install || args.dry_run {
                 WorkerPoolClass::TwoWorkers
             } else {
-                WorkerPoolClass::SingleProjectOrFull
+                WorkerPoolClass::SingleProjectOrBounded {
+                    workspace_max_workers: None,
+                }
             }
         }
         Some(
-            Commands::Ci(_)
-            | Commands::Upgrade(_)
+            Commands::Upgrade(_)
             | Commands::Tidy(_)
             | Commands::Uninstall(_)
             | Commands::ApproveScripts(_)
             | Commands::PatchCommit(_),
-        ) => WorkerPoolClass::SingleProjectOrFull,
+        ) => WorkerPoolClass::SingleProjectOrBounded {
+            workspace_max_workers: None,
+        },
         Some(
             Commands::Add(_)
             | Commands::Fetch(_)
@@ -281,23 +299,30 @@ fn runtime_worker_threads(
     if explicit_worker_count {
         return None;
     }
-    match classify_worker_pool(command) {
+    let workspace_max_workers = match classify_worker_pool(command) {
         WorkerPoolClass::TwoWorkers => return Some(available_parallelism.clamp(1, 2)),
         WorkerPoolClass::FullPool => return None,
-        WorkerPoolClass::SingleProjectOrFull => {}
-    }
+        WorkerPoolClass::SingleProjectOrBounded {
+            workspace_max_workers,
+        } => workspace_max_workers,
+    };
     let project_dir = project_dir?;
     let (content, _) = lpm_common::read_text_regular_file_capped_with_metadata(
         &project_dir.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
     .ok()?;
+    if project_dir.join("Package.swift").exists() {
+        return None;
+    }
+    if lpm_workspace::find_workspace_root(project_dir)
+        .ok()?
+        .is_some()
+    {
+        return workspace_max_workers.map(|cap| available_parallelism.clamp(1, cap));
+    }
     if !install_state::is_non_workspace_package_json_object(&content)
-        || project_dir.join("Package.swift").exists()
         || install_state::has_pnpm_workspace_yaml(project_dir)
-        || lpm_workspace::find_workspace_root(project_dir)
-            .ok()?
-            .is_some()
     {
         return None;
     }
@@ -466,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_installs_retain_cpu_count_runtime_workers() {
+    fn workspace_installs_bound_runtime_workers_and_other_workspace_commands_keep_defaults() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join("package.json"),
@@ -476,22 +501,33 @@ mod tests {
         let member = project.path().join("packages/app");
         std::fs::create_dir_all(&member).unwrap();
         std::fs::write(member.join("package.json"), r#"{"name":"app"}"#).unwrap();
-        for args in [
-            vec!["lpm", "install"],
-            vec!["lpm", "ci"],
-            vec!["lpm", "migrate"],
-            vec!["lpm", "upgrade"],
-            vec!["lpm", "tidy"],
-            vec!["lpm", "uninstall", "react"],
-            vec!["lpm", "approve-scripts"],
-            vec!["lpm", "patch-commit", "staging"],
+        for (args, expected_at_18, expected_at_4) in [
+            (vec!["lpm", "install"], Some(8), Some(4)),
+            (
+                vec!["lpm", "install", "--frozen-lockfile"],
+                Some(6),
+                Some(4),
+            ),
+            (vec!["lpm", "ci"], Some(6), Some(4)),
+            (vec!["lpm", "migrate"], None, None),
+            (vec!["lpm", "upgrade"], None, None),
+            (vec!["lpm", "tidy"], None, None),
+            (vec!["lpm", "uninstall", "react"], None, None),
+            (vec!["lpm", "approve-scripts"], None, None),
+            (vec!["lpm", "patch-commit", "staging"], None, None),
         ] {
             let cli = Cli::try_parse_from(&args).unwrap();
             for path in [project.path(), member.as_path()] {
                 assert_eq!(
                     runtime_worker_threads(cli.command.as_ref(), false, 18, Some(path)),
-                    None,
-                    "{args:?} at {}",
+                    expected_at_18,
+                    "{args:?} at {} (18 cpus)",
+                    path.display()
+                );
+                assert_eq!(
+                    runtime_worker_threads(cli.command.as_ref(), false, 4, Some(path)),
+                    expected_at_4,
+                    "{args:?} at {} (4 cpus)",
                     path.display()
                 );
             }
