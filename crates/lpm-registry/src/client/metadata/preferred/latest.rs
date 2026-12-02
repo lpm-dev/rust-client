@@ -9,7 +9,8 @@ enum Preference<P> {
 enum PreferenceProbe<P> {
     Hit(Preference<P>),
     Miss {
-        has_stale_history_validator: bool,
+        has_stale_complete_validator: bool,
+        stale_preferred_coverage: Option<StalePreferredCoverage>,
         stale_latest_validator_version: Option<String>,
     },
 }
@@ -185,11 +186,16 @@ impl RegistryClient {
                 }
             },
             PreferenceProbe::Miss {
-                has_stale_history_validator,
+                has_stale_complete_validator,
+                stale_preferred_coverage,
                 stale_latest_validator_version,
             } => {
                 crate::timing::record_metadata_cache_miss();
-                if has_stale_history_validator {
+                let has_usable_stale_history_validator = has_stale_complete_validator
+                    || stale_preferred_coverage
+                        .as_ref()
+                        .is_some_and(|coverage| coverage.covers(&accepts));
+                if has_usable_stale_history_validator {
                     self.fetch_npm_preferred_history::<_, true, P>(name, access, accepts, timings)
                         .await
                 } else if stale_latest_validator_version
@@ -253,13 +259,17 @@ impl RegistryClient {
                 });
             }
             PreferenceProbe::Miss {
-                has_stale_history_validator: true,
+                has_stale_complete_validator,
+                stale_preferred_coverage,
                 ..
-            } => return Ok(None),
-            PreferenceProbe::Miss {
-                has_stale_history_validator: false,
-                ..
-            } => {}
+            } if has_stale_complete_validator
+                || stale_preferred_coverage
+                    .as_ref()
+                    .is_some_and(|coverage| coverage.covers(&accepts)) =>
+            {
+                return Ok(None);
+            }
+            PreferenceProbe::Miss { .. } => {}
         }
         let (latest_result, mut latest_timings) =
             self.fetch_latest_leg::<P>(name, access, &latest_key).await;
@@ -375,7 +385,8 @@ impl RegistryClient {
                 }
             }
             return PreferenceProbe::Miss {
-                has_stale_history_validator: false,
+                has_stale_complete_validator: false,
+                stale_preferred_coverage: None,
                 stale_latest_validator_version: None,
             };
         }
@@ -383,42 +394,45 @@ impl RegistryClient {
         let mutations = Arc::clone(&self.metadata_cache_mutations);
         let target_name = name.to_owned();
         tokio::task::spawn_blocking(move || {
-            let mut has_stale_history_validator = false;
+            let mut has_stale_complete_validator = false;
+            let mut stale_preferred_coverage = None;
             if let Some(path) = preferred_path {
                 let mutation = RegistryClient::metadata_cache_mutation_in(&mutations, &path);
                 let content_revision = mutation
                     .content_revision
                     .load(std::sync::atomic::Ordering::Acquire);
-                if let Some(entry) = crate::client::cache::open_metadata_cache_entry(&path) {
+                if let Some(mut entry) = crate::client::cache::open_metadata_cache_entry(&path) {
                     let entry_has_etag = entry.header.etag.is_some();
-                    if entry.remaining_freshness().is_some()
-                        && let Some(resolution) = entry.resolve::<ResolverPreferred, P>(
+                    if entry.remaining_freshness().is_some() {
+                        if let Some(resolution) = entry.resolve::<ResolverPreferred, P>(
                             &path,
                             Arc::clone(&mutation),
                             content_revision,
-                        )
-                    {
-                        match resolution {
-                            CachedResolution::Projected { value, facts, .. } => {
-                                return PreferenceProbe::Hit(Preference::History(Box::new(
-                                    CachedHistory::projected(value, facts),
-                                )));
-                            }
-                            CachedResolution::Document { value, source } => {
-                                let preferred = PreferredMetadata::from(value);
-                                if preferred.is_valid(&target_name) {
+                        ) {
+                            match resolution {
+                                CachedResolution::Projected { value, facts, .. } => {
                                     return PreferenceProbe::Hit(Preference::History(Box::new(
-                                        CachedHistory::document(
-                                            preferred.metadata,
-                                            preferred.versions_complete,
-                                            source,
-                                        ),
+                                        CachedHistory::projected(value, facts),
                                     )));
+                                }
+                                CachedResolution::Document { value, source } => {
+                                    let preferred = PreferredMetadata::from(value);
+                                    if preferred.is_valid(&target_name) {
+                                        return PreferenceProbe::Hit(Preference::History(Box::new(
+                                            CachedHistory::document(
+                                                preferred.metadata,
+                                                preferred.versions_complete,
+                                                source,
+                                            ),
+                                        )));
+                                    }
                                 }
                             }
                         }
+                    } else if entry_has_etag {
+                        stale_preferred_coverage =
+                            read_stale_preferred_coverage_from_entry(&mut entry, &target_name);
                     }
-                    has_stale_history_validator |= entry_has_etag;
                 }
             }
             if let Some(path) = complete_path {
@@ -451,7 +465,7 @@ impl RegistryClient {
                             }
                         }
                     }
-                    has_stale_history_validator |= entry_has_etag;
+                    has_stale_complete_validator |= entry_has_etag;
                 }
             }
             if let Some(body) = mem_latest_body
@@ -481,13 +495,15 @@ impl RegistryClient {
                 }
             }
             PreferenceProbe::Miss {
-                has_stale_history_validator,
+                has_stale_complete_validator,
+                stale_preferred_coverage,
                 stale_latest_validator_version,
             }
         })
         .await
         .unwrap_or(PreferenceProbe::Miss {
-            has_stale_history_validator: false,
+            has_stale_complete_validator: false,
+            stale_preferred_coverage: None,
             stale_latest_validator_version: None,
         })
     }

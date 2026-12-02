@@ -1311,3 +1311,107 @@ async fn stale_latest_with_etag_revalidates_before_fetching_packument() {
     assert_eq!(result.fetched.metadata.dist_tags["latest"], "2.0.0");
     server.verify().await;
 }
+
+#[tokio::test]
+async fn stale_partial_preferred_entry_skips_doomed_304_when_range_is_uncovered() {
+    let server = MockServer::start().await;
+    let body = downloadable_history(&server);
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+
+    let partial = parse_preferred(
+        &serde_json::to_vec(&body).unwrap(),
+        "pkg",
+        &|version| version == "2.0.0",
+    )
+    .unwrap();
+    assert!(!partial.versions_complete);
+    let preferred_key = client.npm_preferred_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
+    client.write_metadata_cache_with_directive(
+        &preferred_key,
+        &partial,
+        Some("\"partial-etag\""),
+        MetadataCacheDirective::Store {
+            fresh_for: Duration::from_secs(300),
+        },
+    );
+    std::fs::set_times(
+        client.cache_path(&preferred_key).unwrap(),
+        std::fs::FileTimes::new()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+    )
+    .unwrap();
+
+    // Must not send If-None-Match with the uncovered partial ETag, and must
+    // satisfy the request in one unconditional packument GET.
+    Mock::given(method("GET"))
+        .and(path("/pkg"))
+        .respond_with(move |request: &wiremock::Request| {
+            assert!(
+                !request.headers.contains_key("if-none-match"),
+                "uncovered stale partial entry must not trigger a doomed conditional GET"
+            );
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "max-age=300")
+                .insert_header("ETag", "\"partial-etag\"")
+                .set_body_json(&body)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let result = client
+        .fetch_npm_preferred_history::<_, true, NoProjection>(
+            "pkg",
+            PublicNpmAccess::ANONYMOUS,
+            |version| version == "1.0.0",
+            PackageMetadataFetchTimings::default(),
+        )
+        .await
+        .unwrap();
+    assert!(result.versions_complete);
+    assert!(!result.timings.not_modified);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn concurrent_complete_and_preferred_history_share_one_abbreviated_flight() {
+    let server = MockServer::start().await;
+    let body = downloadable_history(&server);
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+
+    Mock::given(method("GET"))
+        .and(path("/pkg"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(80))
+                .insert_header("Cache-Control", "max-age=300")
+                .set_body_json(&body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let complete_fut = client.get_npm_metadata_direct_resolution_with_timings::<NoProjection>(
+        "pkg",
+        PublicNpmAccess::ANONYMOUS,
+    );
+    let preferred_fut = async {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        client
+            .fetch_npm_preferred_history::<_, true, NoProjection>(
+                "pkg",
+                PublicNpmAccess::ANONYMOUS,
+                |version| version == "2.0.0",
+                PackageMetadataFetchTimings::default(),
+            )
+            .await
+    };
+    let (complete, preferred) = tokio::join!(complete_fut, preferred_fut);
+    complete.unwrap();
+    let preferred = preferred.unwrap();
+    assert!(preferred.timings.cache_hit);
+    assert!(preferred.versions_complete);
+    server.verify().await;
+}
