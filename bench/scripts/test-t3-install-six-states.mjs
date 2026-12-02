@@ -158,7 +158,155 @@ process.exit(23);
     assert.ok(failed.filter(row => row.manager === 'lpm').every(row => row.ok));
     assert.ok(failed.filter(row => row.manager === 'lpm-monitor').every(row => !row.ok));
   }
-  console.log('blocked-preparation and resume integration tests passed');
+
+  // End-to-end integration test for workspace/monorepo staging, --min-release-age,
+  // stale-cache-warm, fixture-agnostic verification, and node_modules entry counting.
+  const monoFixture = path.join(root, 'mono-fixture');
+  const monoOutput = path.join(root, 'mono-results');
+  const monoLpm = path.join(root, 'fake-mono-lpm.cjs');
+  const monoBun = path.join(root, 'fake-mono-bun.cjs');
+  const monoPnpm = path.join(root, 'fake-mono-pnpm.cjs');
+  const monoBins = path.join(root, 'mono-bins.json');
+  const sharedStoreTarget = path.join(root, 'shared-store-storybook');
+
+  fs.mkdirSync(path.join(monoFixture, 'apps', 'web'), { recursive: true });
+  fs.mkdirSync(path.join(monoFixture, 'node_modules', 'should-not-copy'), { recursive: true });
+  fs.mkdirSync(path.join(sharedStoreTarget, 'dist'), { recursive: true });
+  writeJson(path.join(sharedStoreTarget, 'package.json'), { name: 'storybook', version: '8.2.0', main: 'dist/index.js' });
+  fs.writeFileSync(path.join(sharedStoreTarget, 'dist', 'index.js'), 'module.exports = {};\n');
+  writeJson(path.join(monoFixture, 'package.json'), {
+    name: 'mono-bench',
+    private: true,
+    scripts: { build: 'echo ok', postinstall: 'exit 99' },
+    devDependencies: { storybook: '^8.2.0' },
+  });
+  fs.writeFileSync(path.join(monoFixture, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n');
+  fs.writeFileSync(path.join(monoFixture, 'pnpm-lock.yaml'), 'stale-lock\n');
+  writeJson(path.join(monoFixture, 'apps', 'web', 'package.json'), {
+    name: '@mono/web',
+    version: '1.0.0',
+    dependencies: { react: '^19.0.0' },
+  });
+
+  fs.writeFileSync(monoLpm, `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+if (process.argv.includes('--version')) { console.log('fake-lpm 1.0.0'); process.exit(0); }
+if (!process.argv.includes('--policy=deny')) throw new Error('missing --policy=deny');
+if (!process.argv.includes('--min-release-age=7d')) throw new Error('missing --min-release-age=7d');
+const cfg = fs.readFileSync(path.join(process.env.LPM_HOME, 'config.toml'), 'utf8');
+if (!cfg.includes('release-age-policy = "strict"')) throw new Error('missing strict policy in config.toml');
+const rootPkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+if (rootPkg.scripts && rootPkg.scripts.postinstall) throw new Error('root postinstall was not stripped');
+if (!fs.existsSync('pnpm-workspace.yaml')) throw new Error('workspace config not staged');
+if (fs.existsSync('node_modules/should-not-copy')) throw new Error('fixture node_modules leaked');
+const upToDate = fs.existsSync('node_modules/storybook/package.json') && fs.existsSync('apps/web/node_modules/react/package.json');
+fs.mkdirSync('node_modules', { recursive: true });
+if (!fs.existsSync('node_modules/storybook')) {
+  fs.symlinkSync(${JSON.stringify(sharedStoreTarget)}, 'node_modules/storybook');
+}
+fs.mkdirSync('apps/web/node_modules/react', { recursive: true });
+fs.writeFileSync('apps/web/node_modules/react/package.json', JSON.stringify({ name: 'react', version: '19.1.0', main: 'index.js' }));
+fs.writeFileSync('apps/web/node_modules/react/index.js', 'module.exports = {};\\n');
+for (const target of [path.join(process.env.LPM_HOME, 'cache'), path.join(process.env.LPM_HOME, 'store')]) {
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, 'entry'), 'fixture');
+}
+fs.writeFileSync('lpm.lock', 'fixture lock');
+console.log(JSON.stringify({ duration_ms: 2, count: 2, up_to_date: upToDate, timing: { resolve_ms: 1, fetch_ms: 0, link_ms: 1 } }));
+`, { mode: 0o755 });
+
+  fs.writeFileSync(monoBun, `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+if (process.argv.includes('--version')) { console.log('fake-bun 1.0.0'); process.exit(0); }
+if (!process.argv.includes('--minimum-release-age=604800')) throw new Error('missing bun release-age seconds');
+fs.mkdirSync('node_modules/storybook', { recursive: true });
+fs.writeFileSync('node_modules/storybook/package.json', JSON.stringify({ name: 'storybook', version: '8.2.0', main: 'index.js' }));
+fs.writeFileSync('node_modules/storybook/index.js', 'module.exports = {};\\n');
+fs.mkdirSync('node_modules/react', { recursive: true });
+fs.writeFileSync('node_modules/react/package.json', JSON.stringify({ name: 'react', version: '19.1.0', main: 'index.js' }));
+fs.writeFileSync('node_modules/react/index.js', 'module.exports = {};\\n');
+fs.mkdirSync(process.env.BUN_INSTALL_CACHE_DIR, { recursive: true });
+fs.writeFileSync(path.join(process.env.BUN_INSTALL_CACHE_DIR, 'meta'), 'cached');
+fs.writeFileSync('bun.lock', 'fixture lock');
+`, { mode: 0o755 });
+
+  fs.writeFileSync(monoPnpm, `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+if (process.argv.includes('--version')) { console.log('fake-pnpm 1.0.0'); process.exit(0); }
+if (!process.argv.includes('--config.minimum-release-age=10080')) throw new Error('missing pnpm release-age minutes');
+const storeIdx = process.argv.indexOf('--store-dir');
+const storeDir = process.argv[storeIdx + 1];
+fs.mkdirSync(storeDir, { recursive: true });
+fs.writeFileSync(path.join(storeDir, 'meta'), 'cached');
+fs.mkdirSync('node_modules/storybook', { recursive: true });
+fs.writeFileSync('node_modules/storybook/package.json', JSON.stringify({ name: 'storybook', version: '8.2.0', main: 'index.js' }));
+fs.writeFileSync('node_modules/storybook/index.js', 'module.exports = {};\\n');
+fs.mkdirSync('apps/web/node_modules/react', { recursive: true });
+fs.writeFileSync('apps/web/node_modules/react/package.json', JSON.stringify({ name: 'react', version: '19.1.0', main: 'index.js' }));
+fs.writeFileSync('apps/web/node_modules/react/index.js', 'module.exports = {};\\n');
+fs.writeFileSync('pnpm-lock.yaml', 'fixture lock');
+`, { mode: 0o755 });
+
+  writeJson(monoBins, { bun: monoBun, pnpm: monoPnpm });
+  const monoRun = spawnSync(process.execPath, [
+    harness,
+    '--samples', '1',
+    '--timing-samples', '0',
+    '--managers', 'lpm,bun,pnpm',
+    '--manager-bins', monoBins,
+    '--lpm-bin', monoLpm,
+    '--fixture', monoFixture,
+    '--scenarios', 'first-install,stale-cache-warm,up-to-date',
+    '--min-release-age', '7d',
+    '--output', monoOutput,
+    '--work-dir', path.join(root, 'mono-work'),
+    '--timeout-ms', '5000',
+  ], { encoding: 'utf8', timeout: 30_000, env: { PATH: process.env.PATH } });
+  assert.equal(monoRun.error, undefined);
+  assert.equal(monoRun.status, 0, `${monoRun.stdout}\n${monoRun.stderr}`);
+
+  const monoPlan = JSON.parse(fs.readFileSync(path.join(monoOutput, 'plan.json'), 'utf8'));
+  assert.equal(monoPlan.min_release_age.raw, '7d');
+  assert.equal(monoPlan.lpm_release_age_policy, 'strict');
+  assert.equal(monoPlan.stale_age_secs, 7200);
+  assert.deepEqual(monoPlan.fixture.workspace_packages, ['apps/web']);
+  assert.deepEqual(monoPlan.fixture.stripped_project_scripts, ['package.json:postinstall']);
+  assert.equal(monoPlan.scenarios.length, 3);
+
+  const monoRows = JSON.parse(fs.readFileSync(path.join(monoOutput, 'rows.json'), 'utf8'));
+  assert.equal(monoRows.length, 9);
+  assert.ok(monoRows.every((row) => row.ok && row.verification.ok));
+  assert.ok(monoRows.filter((row) => row.scenario === 'stale-cache-warm').every((row) => row.setup.cache_aged_files >= 1));
+  const lpmMonoRow = monoRows.find((row) => row.manager === 'lpm' && row.scenario === 'first-install');
+  assert.equal(lpmMonoRow.node_modules_stats.symlinks, 1);
+  assert.equal(lpmMonoRow.node_modules_stats.total_entries, 4);
+  assert.equal(lpmMonoRow.verification.direct_dependency_count, 2);
+  assert.equal(lpmMonoRow.verification.workspace_member_count, 1);
+
+  const monoSummary = JSON.parse(fs.readFileSync(path.join(monoOutput, 'summary.json'), 'utf8'));
+  assert.equal(monoSummary.find((row) => row.scenario === 'first-install').managers.lpm.node_modules_entries.median, 4);
+  const monoMd = fs.readFileSync(path.join(monoOutput, 'summary.md'), 'utf8');
+  assert.match(monoMd, /Min release age: 7d \(604800s; LPM policy: strict\)/);
+  assert.match(monoMd, /node_modules entries \(median\)/);
+  assert.match(monoMd, /Workspace packages: 1 \(apps\/web\)/);
+
+  // Verify unsupported managers fail fast under --min-release-age.
+  const badMra = spawnSync(process.execPath, [
+    harness,
+    '--samples', '1',
+    '--managers', 'lpm,npm',
+    '--lpm-bin', monoLpm,
+    '--fixture', monoFixture,
+    '--min-release-age', '7d',
+    '--output', path.join(root, 'bad-mra'),
+  ], { encoding: 'utf8', timeout: 10_000, env: { PATH: process.env.PATH } });
+  assert.notEqual(badMra.status, 0);
+  assert.match(badMra.stderr, /--min-release-age is not supported for: npm/);
+
+  console.log('blocked-preparation, resume, monorepo, min-release-age, and stale-cache integration tests passed');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }

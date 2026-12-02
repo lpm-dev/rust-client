@@ -1,5 +1,23 @@
 #!/usr/bin/env node
 
+/**
+ * Multi-fixture install benchmark harness for LPM and reference package managers.
+ *
+ * LINUX BENCHMARK ENVIRONMENT NOTE:
+ * Never run this harness with `--work-dir`, `--output`, or `TMPDIR` on a
+ * host-shared VM mount (such as macOS OrbStack/Docker `/Users/...` VirtioFS or
+ * FUSE bind mounts). VirtioFS crosses the guest-kernel <-> host boundary on
+ * every syscall (`open`, `stat`, `lstat`, `symlink`, `flock`, `readdir`),
+ * adding 5x-20x artificial I/O latency, altering Linux-native `FICLONE` /
+ * `copy_file_range` / hardlink behavior, and asymmetrically skewing manager
+ * rankings.
+ *
+ * Always place `--work-dir` (and isolated HOME/store/cache directories) on a
+ * native Linux filesystem inside the VM or Linux host (`/tmp`, `/var/tmp`, or a
+ * dedicated native `ext4`, `btrfs`, or `xfs` volume), and install GNU
+ * `/usr/bin/time` (`apt-get install -y time`) so Linux Peak RSS is recorded.
+ */
+
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -12,10 +30,11 @@ const firewallToken = process.env.LPM_TOKEN;
 delete process.env.LPM_TOKEN;
 
 const repoRoot = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
+const DEFAULT_FIXTURE_DIR = path.join(repoRoot, 'bench/audit-fixtures/t3-install');
 
 const MANAGER_ORDER_SCHEME = 'shuffle-reverse-pairs-v1';
 
-const SCENARIOS = [
+const ALL_SCENARIOS = [
   {
     id: 'first-install',
     title: 'First install, ever',
@@ -25,6 +44,11 @@ const SCENARIOS = [
     id: 'fresh-checkout-warm-cache',
     title: 'Fresh checkout, warm cache',
     state: 'no lockfile · warm dependency cache · no node_modules',
+  },
+  {
+    id: 'stale-cache-warm',
+    title: 'Stale cache, unlocked',
+    state: 'no lockfile · dependency cache aged past TTL · no node_modules',
   },
   {
     id: 'ci-cold-cache',
@@ -48,12 +72,60 @@ const SCENARIOS = [
   },
 ];
 
+const DEFAULT_SCENARIO_IDS = [
+  'first-install',
+  'fresh-checkout-warm-cache',
+  'ci-cold-cache',
+  'ci-warm-cache',
+  'installed-cache-gone',
+  'up-to-date',
+];
+
+const SCENARIOS_BY_ID = new Map(ALL_SCENARIOS.map((scenario) => [scenario.id, scenario]));
+const DEFAULT_SCENARIOS = DEFAULT_SCENARIO_IDS.map((id) => SCENARIOS_BY_ID.get(id));
+
 const SUPPORTED_MANAGERS = ['lpm', 'lpm-monitor', 'bun', 'pnpm', 'npm', 'aube', 'nub', 'deno', 'vlt', 'upm', 'yarn'];
+const MIN_RELEASE_AGE_MANAGERS = new Set(['lpm', 'lpm-monitor', 'bun', 'pnpm', 'yarn']);
 const DEFAULT_MANAGERS = ['lpm', 'bun'];
+const PROJECT_INSTALL_LIFECYCLE_SCRIPTS = [
+  'pnpm:devPreinstall',
+  'preinstall',
+  'install',
+  'postinstall',
+  'preprepare',
+  'prepare',
+  'postprepare',
+];
+const FIXTURE_SKIP_DIRS = new Set(['node_modules', '.git', '.lpm', '.yarn', '.pnpm-store']);
+const ALL_LOCKFILE_NAMES = new Set([
+  'lpm.lock',
+  'lpm.lockb',
+  'bun.lock',
+  'bun.lockb',
+  'pnpm-lock.yaml',
+  'package-lock.json',
+  'npm-shrinkwrap.json',
+  'aube-lock.yaml',
+  'nub.lock',
+  'deno.lock',
+  'vlt-lock.json',
+  'upm.lock',
+  'yarn.lock',
+]);
+const HOST_SHARED_LINUX_FS_RE = /^(virtiofs|fuse\.virtiofs|osxfs|fuse\.osxfs|9p|vboxsf|vmhgfs|prl_fs)$/i;
+
 class PreparationError extends Error {}
-const SCENARIO_POSITIONS = new Map(SCENARIOS.map(({ id }, index) => [id, index]));
+const SCENARIO_POSITIONS = new Map(ALL_SCENARIOS.map(({ id }, index) => [id, index]));
 const argv = parseArgs(process.argv.slice(2));
 const lpmFirewallMode = parseFirewallMode(argv.lpmFirewall);
+const minReleaseAge = parseMinReleaseAge(argv.minReleaseAge);
+const lpmReleaseAgePolicy = parseReleaseAgePolicy(argv.lpmReleaseAgePolicy, minReleaseAge);
+const lpmNoEngineStrict = Boolean(argv.lpmNoEngineStrict);
+const stripProjectScripts = !argv.keepProjectScripts;
+const staleAgeSecs = positiveInteger(argv.staleAgeSecs ?? '7200', '--stale-age-secs');
+const verifyModules = parseVerifyModules(argv.verifyModule);
+const SCENARIOS = parseScenarioList(argv.scenarios);
+const lpmBin = path.resolve(argv.lpmBin ?? path.join(repoRoot, 'target/release/lpm-rs'));
 const binaryOverrides = argv.managerBins
   ? JSON.parse(fs.readFileSync(path.resolve(argv.managerBins), 'utf8'))
   : {};
@@ -69,16 +141,14 @@ if (argv.selfTest) {
 }
 
 const managers = parseManagerList(argv.managers ?? DEFAULT_MANAGERS.join(','));
+validateMinReleaseAgeManagers(managers, minReleaseAge);
 const timingManagers = managers.filter(isLpmManager);
 if (!managers.includes('lpm')) {
   throw new Error('--managers must include lpm because the harness records LPM timing diagnostics');
 }
 const samples = positiveInteger(argv.samples ?? '10', '--samples');
-const timingSamples = positiveInteger(argv.timingSamples ?? '3', '--timing-samples');
-const lpmBin = path.resolve(argv.lpmBin ?? path.join(repoRoot, 'target/release/lpm-rs'));
-const fixtureDir = path.resolve(
-  argv.fixture ?? path.join(repoRoot, 'bench/audit-fixtures/t3-install'),
-);
+const timingSamples = nonNegativeInteger(argv.timingSamples ?? '3', '--timing-samples');
+const fixtureDir = path.resolve(argv.fixture ?? DEFAULT_FIXTURE_DIR);
 const packageJsonPath = path.join(fixtureDir, 'package.json');
 const outputDir = path.resolve(
   argv.output ?? path.join(os.tmpdir(), `lpm-t3-six-${new Date().toISOString().replaceAll(/[:.]/g, '-')}`),
@@ -98,28 +168,50 @@ const orderSeed = argv.orderSeed ?? previousPlan?.order_seed ?? newOrderSeed();
 if (resume && fs.existsSync(path.join(outputDir, 'summary.json'))) throw new Error('run already complete');
 
 const fixturePackageJson = fs.readFileSync(packageJsonPath);
+const fixtureInspection = inspectFixture(fixtureDir, { stripProjectScripts });
 const workspaceDir = argv.workDir ? path.resolve(argv.workDir) : path.join(outputDir, 'work');
 if (fs.existsSync(workspaceDir) && !resume) throw new Error(`work directory already exists: ${workspaceDir}`);
 const artifactDir = path.join(outputDir, 'artifacts');
+const workFilesystem = detectFilesystemType(workspaceDir);
+
+if (process.platform === 'linux' && workFilesystem && isHostSharedLinuxFilesystem(workFilesystem)) {
+  console.warn(
+    `WARNING: work directory ${workspaceDir} is on host-shared VM filesystem "${workFilesystem}". ` +
+      'VirtioFS/FUSE mounts distort Linux syscall latency and reflink/hardlink behavior. ' +
+      'Pass --work-dir /tmp/... (or another native ext4/btrfs/xfs path) for valid Linux benchmarks.',
+  );
+}
 
 const managerInfo = Object.fromEntries(
   managers.map((manager) => [manager, describeManager(manager)]),
 );
 
+const isDefaultT3Fixture = path.resolve(fixtureDir) === path.resolve(DEFAULT_FIXTURE_DIR);
 const metadata = {
   created_at: new Date().toISOString(),
   samples,
   timing_samples: timingSamples,
   managers,
   work_directory: workspaceDir,
+  work_filesystem: workFilesystem,
   command_line: process.argv.slice(2),
   repository_commit: spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).stdout.trim(),
   harness_sha256: sha256(fs.readFileSync(fileURLToPath(import.meta.url))),
   statistics: 'Median averages the two middle samples for even counts. p95 uses nearest rank; with 10 samples it is the maximum.',
-  policy: 'Product security and release-age defaults. Lifecycle scripts disabled. Direct npm registry. Yarn node-modules linker.' +
+  policy:
+    (minReleaseAge
+      ? `Explicit min-release-age override: ${minReleaseAge.raw} (${minReleaseAge.seconds}s; LPM policy: ${lpmReleaseAgePolicy}).`
+      : 'Product security and release-age defaults.') +
+    ' Lifecycle scripts disabled. Direct npm registry. Yarn node-modules linker.' +
     (lpmFirewallMode ? ` LPM firewall override: ${lpmFirewallMode}.` : '') +
+    (lpmNoEngineStrict ? ' LPM engine checks set to warning-only (--no-engine-strict).' : '') +
     (managers.includes('lpm-monitor') ? ' lpm-monitor uses the same binary with monitor mode and an independent home/cache.' : ''),
   lpm_firewall_override: lpmFirewallMode,
+  lpm_no_engine_strict: lpmNoEngineStrict || undefined,
+  min_release_age: minReleaseAge ?? undefined,
+  lpm_release_age_policy: lpmReleaseAgePolicy ?? undefined,
+  stale_age_secs: SCENARIOS.some((scenario) => scenario.id === 'stale-cache-warm') ? staleAgeSecs : undefined,
+  verify_modules: verifyModules.length > 0 ? verifyModules : undefined,
   manager_order: MANAGER_ORDER_SCHEME,
   order_seed: orderSeed,
   firewall_validation: managers.some((manager) => ['monitor', 'enforce'].includes(firewallModeFor(manager)))
@@ -127,9 +219,16 @@ const metadata = {
   scenarios: SCENARIOS,
   fixture: {
     directory: fixtureDir,
-    upstream_url: 'https://github.com/oven-sh/bun/tree/main/bench/install',
-    upstream_commit: '9dd73746c7b51b6450bb675ce2abcf86a0ae076f',
+    ...(isDefaultT3Fixture
+      ? {
+          upstream_url: 'https://github.com/oven-sh/bun/tree/main/bench/install',
+          upstream_commit: '9dd73746c7b51b6450bb675ce2abcf86a0ae076f',
+        }
+      : {}),
     package_json_sha256: sha256(fixturePackageJson),
+    fixture_tree_sha256: fixtureInspection.tree_sha256,
+    workspace_packages: fixtureInspection.workspace_packages,
+    stripped_project_scripts: fixtureInspection.stripped_project_scripts,
     package_json: JSON.parse(fixturePackageJson),
   },
   manager_info: managerInfo,
@@ -146,7 +245,9 @@ const metadata = {
   lpm_npm_fanout_override: process.env.LPM_NPM_FANOUT,
   timing_scope:
     'scored wall/RSS samples omit timing instrumentation; separate LPM-only diagnostics use --timing with trace detail',
-  script_policy: 'install scripts disabled for every manager',
+  script_policy: stripProjectScripts
+    ? 'install scripts disabled for every manager (LPM --policy=deny + staged project install lifecycle scripts stripped)'
+    : 'dependency install scripts disabled for every manager (staged project lifecycle scripts kept)',
   state_mapping: {
     lpm_cache: 'LPM_HOME/cache (ephemeral metadata)',
     lpm_store: 'LPM_HOME/store (content store backing V2 node_modules symlinks)',
@@ -162,6 +263,8 @@ const metadata = {
     yarn_cache: 'YARN_GLOBAL_FOLDER; node-modules linker',
     installed_cache_gone:
       'clear each manager dependency cache; preserve LPM_HOME/store because V2 node_modules links target it',
+    stale_cache_warm:
+      'preserve warm cache/store, remove lockfiles and all node_modules, and age dependency cache file mtimes past TTL',
   },
 };
 if (resume) assertResumeCompatible(previousPlan, metadata);
@@ -192,8 +295,9 @@ for (let sample = 1; sample <= samples; sample += 1) {
     for (const manager of pendingManagers) {
       const root = path.join(workspaceDir, `sample-${sample}-${scenario.id}-${manager}`);
       resetInterruptedRoot(root);
+      let prepInfo;
       try {
-        prepareScenario({ manager, scenario: scenario.id, root });
+        prepInfo = prepareScenario({ manager, scenario: scenario.id, root });
       } catch (error) {
         if (!(error instanceof PreparationError)) throw error;
         const row = { sample, comparison_id: comparisonId, manager_order: managerOrder.join('-'), manager_order_ids: managerOrder,
@@ -206,7 +310,7 @@ for (let sample = 1; sample <= samples; sample += 1) {
         if (!keepWork) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
         continue;
       }
-      const setup = captureState(manager, root);
+      const setup = captureState(manager, root, prepInfo);
       assertScenarioState(manager, scenario.id, setup);
       prepared.set(manager, { root, setup });
     }
@@ -217,6 +321,7 @@ for (let sample = 1; sample <= samples; sample += 1) {
       const result = runInstall({ manager, root, output, measured: true,
         allowUpToDate: ['installed-cache-gone', 'up-to-date'].includes(scenario.id) });
       const verification = verifyInstalledProject(root);
+      const nodeModulesStats = countNodeModulesEntries(projectDir(root));
       const row = {
         sample,
         comparison_id: comparisonId,
@@ -228,6 +333,7 @@ for (let sample = 1; sample <= samples; sample += 1) {
         manager,
         setup,
         verification,
+        node_modules_stats: nodeModulesStats,
         ...result,
       };
       rows.push(row);
@@ -239,7 +345,7 @@ for (let sample = 1; sample <= samples; sample += 1) {
       }
       console.log(
         `[${scenario.id} ${manager}] ${sample}/${samples} ${result.ok && verification.ok ? 'ok' : 'FAIL'} ` +
-          `wall=${result.wall_ms}ms rss=${formatMiB(result.max_rss_bytes)} ` +
+          `wall=${result.wall_ms}ms rss=${formatMiB(result.max_rss_bytes)} entries=${nodeModulesStats.total_entries} ` +
           `${isLpmManager(manager) ? `resolve=${formatMs(result.resolve_ms)} fetch=${formatMs(result.fetch_ms)} link=${formatMs(result.link_ms)}` : ''}`,
       );
       if (!keepWork) {
@@ -257,8 +363,9 @@ for (let sample = 1; sample <= timingSamples; sample += 1) {
     const root = path.join(workspaceDir, `timing-${sample}-${scenario.id}-${manager}`);
     resetInterruptedRoot(root);
     const output = path.join(artifactDir, 'timing', scenario.id, manager, `sample-${sample}`);
+    let prepInfo;
     try {
-      prepareScenario({ manager, scenario: scenario.id, root });
+      prepInfo = prepareScenario({ manager, scenario: scenario.id, root });
     } catch (error) {
       if (!(error instanceof PreparationError)) throw error;
       const row = { sample, scenario: scenario.id, manager, ok: false,
@@ -270,7 +377,7 @@ for (let sample = 1; sample <= timingSamples; sample += 1) {
       if (!keepWork) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       continue;
     }
-    const setup = captureState(manager, root);
+    const setup = captureState(manager, root, prepInfo);
     assertScenarioState(manager, scenario.id, setup);
     const result = runInstall({
       manager,
@@ -328,33 +435,40 @@ function prepareScenario({ manager, scenario, root }) {
   }
   switch (scenario) {
     case 'first-install':
-      break;
+      return {};
     case 'fresh-checkout-warm-cache':
       removeInstallState(root);
       removeLockfiles(manager, projectDir(root));
-      break;
+      return {};
+    case 'stale-cache-warm': {
+      removeInstallState(root);
+      removeLockfiles(manager, projectDir(root));
+      const agedFiles = ageDependencyCache(manager, root, staleAgeSecs);
+      return { cache_aged_files: agedFiles };
+    }
     case 'ci-cold-cache':
       removeInstallState(root);
       clearAllDependencyState(manager, root);
-      break;
+      return {};
     case 'ci-warm-cache':
       removeInstallState(root);
-      break;
+      return {};
     case 'installed-cache-gone':
       clearDependencyCache(manager, root);
-      break;
+      return {};
     case 'up-to-date':
-      break;
+      return {};
     default:
       throw new Error(`unknown scenario: ${scenario}`);
   }
 }
 
 function assertResumeCompatible(previous, current) {
-  for (const key of ['samples', 'timing_samples', 'managers', 'work_directory', 'repository_commit',
+  for (const key of ['samples', 'timing_samples', 'managers', 'work_directory', 'work_filesystem', 'repository_commit',
     'statistics', 'policy', 'scenarios', 'fixture', 'manager_info', 'node', 'platform', 'os_release',
-    'cpu', 'total_memory_bytes', 'timeout_ms', 'lpm_npm_fanout_override', 'lpm_firewall_override', 'firewall_validation', 'script_policy', 'state_mapping',
-    'manager_order', 'order_seed']) {
+    'cpu', 'total_memory_bytes', 'timeout_ms', 'lpm_npm_fanout_override', 'lpm_firewall_override',
+    'lpm_no_engine_strict', 'min_release_age', 'lpm_release_age_policy', 'stale_age_secs', 'verify_modules',
+    'firewall_validation', 'script_policy', 'state_mapping', 'manager_order', 'order_seed']) {
     assert.deepEqual(current[key], previous[key], `resume changed ${key}`);
   }
 }
@@ -425,13 +539,257 @@ function createFreshRoot(root) {
   fs.mkdirSync(projectDir(root), { recursive: true });
   fs.mkdirSync(homeDir(root), { recursive: true });
   fs.mkdirSync(lpmHomeDir(root), { recursive: true });
-  fs.writeFileSync(path.join(projectDir(root), 'package.json'), fixturePackageJson);
+  stageFixture(fixtureDir, projectDir(root), { stripProjectScripts });
+  if (lpmReleaseAgePolicy) {
+    fs.writeFileSync(
+      path.join(lpmHomeDir(root), 'config.toml'),
+      `release-age-policy = "${lpmReleaseAgePolicy}"\n`,
+    );
+  }
+}
+
+function stripInstallLifecycleScriptsFromManifest(rawBuffer) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawBuffer.toString('utf8'));
+  } catch {
+    return { buffer: rawBuffer, stripped: [] };
+  }
+  if (!parsed || typeof parsed !== 'object' || !parsed.scripts || typeof parsed.scripts !== 'object') {
+    return { buffer: rawBuffer, stripped: [] };
+  }
+  const stripped = [];
+  for (const scriptName of PROJECT_INSTALL_LIFECYCLE_SCRIPTS) {
+    if (Object.prototype.hasOwnProperty.call(parsed.scripts, scriptName)) {
+      delete parsed.scripts[scriptName];
+      stripped.push(scriptName);
+    }
+  }
+  if (stripped.length === 0) {
+    return { buffer: rawBuffer, stripped: [] };
+  }
+  return {
+    buffer: Buffer.from(`${JSON.stringify(parsed, null, 2)}\n`, 'utf8'),
+    stripped,
+  };
+}
+
+function collectFixtureEntries(srcDir) {
+  const entries = [];
+  const walk = (relDir) => {
+    const absDir = relDir ? path.join(srcDir, relDir) : srcDir;
+    const dirents = fs.readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const dirent of dirents) {
+      if (FIXTURE_SKIP_DIRS.has(dirent.name)) continue;
+      if (!relDir && ALL_LOCKFILE_NAMES.has(dirent.name)) continue;
+      const relPath = relDir ? path.posix.join(relDir, dirent.name) : dirent.name;
+      const absPath = path.join(absDir, dirent.name);
+      if (dirent.isDirectory()) {
+        entries.push({ kind: 'dir', relPath, absPath });
+        walk(relPath);
+      } else if (dirent.isSymbolicLink()) {
+        entries.push({ kind: 'symlink', relPath, absPath, target: fs.readlinkSync(absPath) });
+      } else if (dirent.isFile()) {
+        entries.push({ kind: 'file', relPath, absPath });
+      }
+    }
+  };
+  walk('');
+  return entries;
+}
+
+function inspectFixture(srcDir, { stripProjectScripts: shouldStrip = true } = {}) {
+  const hash = crypto.createHash('sha256');
+  const workspacePackages = [];
+  const strippedProjectScripts = [];
+  for (const entry of collectFixtureEntries(srcDir)) {
+    hash.update(`${entry.kind}:${entry.relPath}\0`);
+    if (entry.kind === 'symlink') {
+      hash.update(`${entry.target}\0`);
+    } else if (entry.kind === 'file') {
+      const raw = fs.readFileSync(entry.absPath);
+      let staged = raw;
+      if (path.posix.basename(entry.relPath) === 'package.json') {
+        const parentRel = path.posix.dirname(entry.relPath);
+        if (parentRel !== '.') {
+          workspacePackages.push(parentRel);
+        }
+        if (shouldStrip) {
+          const result = stripInstallLifecycleScriptsFromManifest(raw);
+          staged = result.buffer;
+          for (const scriptName of result.stripped) {
+            strippedProjectScripts.push(`${entry.relPath}:${scriptName}`);
+          }
+        }
+      }
+      hash.update(staged);
+      hash.update('\0');
+    }
+  }
+  return {
+    tree_sha256: hash.digest('hex'),
+    workspace_packages: workspacePackages.sort(),
+    stripped_project_scripts: strippedProjectScripts.sort(),
+  };
+}
+
+function stageFixture(srcDir, dstDir, { stripProjectScripts: shouldStrip = true } = {}) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of collectFixtureEntries(srcDir)) {
+    const destPath = path.join(dstDir, ...entry.relPath.split('/'));
+    if (entry.kind === 'dir') {
+      fs.mkdirSync(destPath, { recursive: true });
+    } else if (entry.kind === 'symlink') {
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      fs.symlinkSync(entry.target, destPath);
+    } else if (entry.kind === 'file') {
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      const raw = fs.readFileSync(entry.absPath);
+      if (shouldStrip && path.posix.basename(entry.relPath) === 'package.json') {
+        const { buffer } = stripInstallLifecycleScriptsFromManifest(raw);
+        fs.writeFileSync(destPath, buffer);
+      } else {
+        fs.writeFileSync(destPath, raw);
+      }
+    }
+  }
+}
+
+function findNodeModulesDirs(projectRoot) {
+  const roots = [];
+  const stack = [projectRoot];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let dirents;
+    try {
+      dirents = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const dirent of dirents) {
+      if (dirent.name === '.git' || dirent.name === '.lpm' || dirent.name === '.yarn') continue;
+      if (dirent.isSymbolicLink() || !dirent.isDirectory()) continue;
+      const fullPath = path.join(current, dirent.name);
+      if (dirent.name === 'node_modules') {
+        roots.push(fullPath);
+      } else {
+        stack.push(fullPath);
+      }
+    }
+  }
+  return roots.sort();
+}
+
+function countNodeModulesEntries(projectRoot) {
+  const roots = findNodeModulesDirs(projectRoot);
+  let totalEntries = 0;
+  let files = 0;
+  let directories = 0;
+  let symlinks = 0;
+  let other = 0;
+  const stack = [...roots];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let dirents;
+    try {
+      dirents = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const dirent of dirents) {
+      totalEntries += 1;
+      if (dirent.isSymbolicLink()) {
+        symlinks += 1;
+      } else if (dirent.isDirectory()) {
+        directories += 1;
+        stack.push(path.join(current, dirent.name));
+      } else if (dirent.isFile()) {
+        files += 1;
+      } else {
+        other += 1;
+      }
+    }
+  }
+  return {
+    node_modules_roots: roots.length,
+    total_entries: totalEntries,
+    files,
+    directories,
+    symlinks,
+    other,
+  };
 }
 
 function removeInstallState(root) {
-  fs.rmSync(path.join(projectDir(root), 'node_modules'), { recursive: true, force: true });
-  fs.rmSync(path.join(projectDir(root), '.lpm'), { recursive: true, force: true });
-  fs.rmSync(path.join(projectDir(root), '.yarn'), { recursive: true, force: true });
+  const project = projectDir(root);
+  for (const nmDir of findNodeModulesDirs(project)) {
+    fs.rmSync(nmDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+  const stack = [project];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let dirents;
+    try {
+      dirents = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const dirent of dirents) {
+      if (dirent.name === '.git' || dirent.isSymbolicLink() || !dirent.isDirectory()) continue;
+      const fullPath = path.join(current, dirent.name);
+      if (dirent.name === '.lpm' || dirent.name === '.yarn') {
+        fs.rmSync(fullPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } else {
+        stack.push(fullPath);
+      }
+    }
+  }
+}
+
+function ageDependencyCache(manager, root, ageSecs) {
+  const targetSecs = Date.now() / 1000 - ageSecs;
+  const dirs = [...dependencyCacheDirs(manager, root)];
+  if (isLpmManager(manager)) {
+    dirs.push(path.join(lpmHomeDir(root), 'metadata-cache'));
+  }
+  let agedFiles = 0;
+  const dirsToAge = [];
+  for (const base of dirs) {
+    if (!fs.existsSync(base)) continue;
+    const stack = [base];
+    while (stack.length > 0) {
+      const current = stack.pop();
+      dirsToAge.push(current);
+      let dirents;
+      try {
+        dirents = fs.readdirSync(current, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const dirent of dirents) {
+        const fullPath = path.join(current, dirent.name);
+        if (dirent.isSymbolicLink()) continue;
+        if (dirent.isDirectory()) {
+          stack.push(fullPath);
+        } else if (dirent.isFile()) {
+          try {
+            fs.utimesSync(fullPath, targetSecs, targetSecs);
+            agedFiles += 1;
+          } catch {
+            // Ignore transient/unwritable cache files.
+          }
+        }
+      }
+    }
+  }
+  for (let index = dirsToAge.length - 1; index >= 0; index -= 1) {
+    try {
+      fs.utimesSync(dirsToAge[index], targetSecs, targetSecs);
+    } catch {
+      // Ignore directory mtime errors.
+    }
+  }
+  return agedFiles;
 }
 
 function removeLockfiles(manager, project) {
@@ -444,6 +802,9 @@ function clearDependencyCache(manager, root) {
   for (const target of dependencyCacheDirs(manager, root)) {
     fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+  if (isLpmManager(manager)) {
+    fs.rmSync(path.join(lpmHomeDir(root), 'metadata-cache'), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 }
 
 function clearAllDependencyState(manager, root) {
@@ -453,13 +814,16 @@ function clearAllDependencyState(manager, root) {
   }
 }
 
-function captureState(manager, root) {
-  const nodeModules = fs.existsSync(path.join(projectDir(root), 'node_modules'));
+function captureState(manager, root, prepInfo = {}) {
+  const nodeModulesDirs = findNodeModulesDirs(projectDir(root));
+  const nodeModules = nodeModulesDirs.length > 0;
   return {
     lockfile: lockfilePresent(manager, projectDir(root)),
     node_modules: nodeModules,
+    node_modules_roots: nodeModulesDirs.length,
     project_lpm: fs.existsSync(path.join(projectDir(root), '.lpm')),
     cache: dependencyCachePresent(manager, root),
+    cache_aged_files: prepInfo?.cache_aged_files,
     package_store: isLpmManager(manager) ? hasEntries(path.join(lpmHomeDir(root), 'store')) : undefined,
     installed_resolves: nodeModules ? verifyInstalledProject(root).ok : false,
   };
@@ -469,6 +833,7 @@ function assertScenarioState(manager, scenario, state) {
   const expected = {
     'first-install': { lockfile: false, node_modules: false, cache: false },
     'fresh-checkout-warm-cache': { lockfile: false, node_modules: false, cache: true },
+    'stale-cache-warm': { lockfile: false, node_modules: false, cache: true },
     'ci-cold-cache': { lockfile: true, node_modules: false, cache: false },
     'ci-warm-cache': { lockfile: true, node_modules: false, cache: true },
     'installed-cache-gone': { lockfile: true, node_modules: true, cache: false },
@@ -484,6 +849,12 @@ function assertScenarioState(manager, scenario, state) {
     expected.node_modules,
     `${manager} ${scenario} installed graph validity`,
   );
+  if (scenario === 'stale-cache-warm') {
+    assert.ok(
+      Number.isSafeInteger(state.cache_aged_files) && state.cache_aged_files > 0,
+      `${manager} stale-cache-warm must age at least one dependency cache file`,
+    );
+  }
   if (isLpmManager(manager)) {
     const storeExpected = !['first-install', 'ci-cold-cache'].includes(scenario);
     assert.equal(state.package_store, storeExpected, `lpm ${scenario} package store setup`);
@@ -574,7 +945,9 @@ function runInstall({ manager, root, output, measured, timing = false, allowUpTo
   const command = installCommand(manager, root, timing);
   const env = managerEnv(manager, root, timing);
   writeJson(path.join(output, 'command.json'), { command, cwd: projectDir(root), manager,
-    lpm_firewall_override: isLpmManager(manager) ? env.LPM_NPM_FIREWALL : undefined });
+    lpm_firewall_override: isLpmManager(manager) ? env.LPM_NPM_FIREWALL : undefined,
+    min_release_age: minReleaseAge ?? undefined,
+    lpm_release_age_policy: isLpmManager(manager) ? lpmReleaseAgePolicy : undefined });
   const timePath = path.join(output, 'time.txt');
   const timed = measured ? timedCommand(command, timePath) : { command, enabled: false };
   const actual = timed.command;
@@ -738,25 +1111,45 @@ function drainManagerWorkers(manager) {
   throw new Error('vlt background workers did not finish within 30 seconds');
 }
 
-function installCommand(manager, root, timing) {
+function installCommand(
+  manager,
+  root,
+  timing,
+  {
+    releaseAge = minReleaseAge,
+    noEngineStrict = lpmNoEngineStrict,
+  } = {},
+) {
   switch (baseManager(manager)) {
     case 'lpm': {
       const command = [
         lpmBin,
         '--json',
         'install',
+        '--policy=deny',
         '--no-security-summary',
         '--no-skills',
       ];
+      if (noEngineStrict) {
+        command.push('--no-engine-strict');
+      }
+      if (releaseAge) {
+        command.push(`--min-release-age=${releaseAge.lpm_arg}`);
+      }
       if (timing) {
         command.push('--timing');
       }
       return command;
     }
-    case 'bun':
-      return [managerBinary(manager), 'install', '--ignore-scripts'];
-    case 'pnpm':
-      return [
+    case 'bun': {
+      const command = [managerBinary(manager), 'install', '--ignore-scripts'];
+      if (releaseAge) {
+        command.push(`--minimum-release-age=${releaseAge.seconds}`);
+      }
+      return command;
+    }
+    case 'pnpm': {
+      const command = [
         managerBinary(manager),
         'install',
         '--ignore-scripts',
@@ -765,6 +1158,11 @@ function installCommand(manager, root, timing) {
         '--store-dir',
         dependencyCacheDir(manager, root),
       ];
+      if (releaseAge) {
+        command.push(`--config.minimum-release-age=${releaseAge.minutes}`);
+      }
+      return command;
+    }
     case 'npm':
       return [managerBinary(manager), 'install', '--ignore-scripts', '--no-fund', '--loglevel', 'silent'];
     case 'aube':
@@ -784,7 +1182,13 @@ function installCommand(manager, root, timing) {
   }
 }
 
-function managerEnv(manager, root, timing = false, firewallMode = firewallModeFor(manager)) {
+function managerEnv(
+  manager,
+  root,
+  timing = false,
+  firewallMode = firewallModeFor(manager),
+  releaseAge = minReleaseAge,
+) {
   const keep = [
     'PATH',
     'SHELL',
@@ -833,6 +1237,9 @@ function managerEnv(manager, root, timing = false, firewallMode = firewallModeFo
   env.YARN_NODE_LINKER = 'node-modules';
   env.YARN_ENABLE_SCRIPTS = 'false';
   env.YARN_ENABLE_IMMUTABLE_INSTALLS = 'false';
+  if (releaseAge && baseManager(manager) === 'yarn') {
+    env.YARN_NPM_MINIMAL_AGE_GATE = String(releaseAge.minutes);
+  }
   if (isLpmManager(manager)) {
     for (const key of ['LPM_REGISTRY_URL', 'LPM_NPM_FANOUT']) {
       if (process.env[key] !== undefined) env[key] = process.env[key];
@@ -848,28 +1255,164 @@ function managerEnv(manager, root, timing = false, firewallMode = firewallModeFo
   return env;
 }
 
-function verifyInstalledProject(root) {
-  const result = spawnSync(process.execPath, ['-e', `
-    const fs = require('node:fs');
-    const path = require('node:path');
-    const manifest = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-    const versions = {};
-    for (const name of Object.keys({...manifest.dependencies, ...manifest.devDependencies})) {
-      versions[name] = JSON.parse(fs.readFileSync(path.join('node_modules', name, 'package.json'), 'utf8')).version;
-    }
-    require.resolve('next/package.json');
-    process.stdout.write(JSON.stringify(versions));
-  `], {
-    cwd: projectDir(root),
-    env: { PATH: process.env.PATH, NODE_PATH: path.join(projectDir(root), 'node_modules') },
-    encoding: 'utf8',
-    timeout: 30_000,
-  });
+function verifyInstalledProject(root, { explicitVerifyModules = verifyModules } = {}) {
+  const project = projectDir(root);
+  const result = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const { createRequire } = require('node:module');
+
+        const projectRoot = process.cwd();
+        const explicitModules = JSON.parse(process.argv[1]);
+        const SKIP_DIRS = new Set(['node_modules', '.git', '.lpm', '.yarn', '.pnpm-store']);
+
+        function findManifestRelDirs(rootDir) {
+          const found = [];
+          const walk = (relDir) => {
+            const absDir = relDir ? path.join(rootDir, relDir) : rootDir;
+            if (fs.existsSync(path.join(absDir, 'package.json'))) {
+              found.push(relDir);
+            }
+            let dirents;
+            try {
+              dirents = fs.readdirSync(absDir, { withFileTypes: true });
+            } catch {
+              return;
+            }
+            for (const dirent of dirents.sort((a, b) => a.name.localeCompare(b.name))) {
+              if (SKIP_DIRS.has(dirent.name) || dirent.isSymbolicLink() || !dirent.isDirectory()) continue;
+              walk(relDir ? path.posix.join(relDir, dirent.name) : dirent.name);
+            }
+          };
+          walk('');
+          return found;
+        }
+
+        function findInstalledManifest(startDir, stopDir, depName) {
+          let current = path.resolve(startDir);
+          const rootResolved = path.resolve(stopDir);
+          while (true) {
+            const candidate = path.join(current, 'node_modules', depName, 'package.json');
+            if (fs.existsSync(candidate)) {
+              return candidate;
+            }
+            if (current === rootResolved) break;
+            const parent = path.dirname(current);
+            if (parent === current) break;
+            current = parent;
+          }
+          return null;
+        }
+
+        const manifestRelDirs = findManifestRelDirs(projectRoot);
+        const directVersions = {};
+        const workspaceDirectVersions = {};
+        let directDependencyCount = 0;
+        const autoResolveCandidates = [];
+
+        for (const relDir of manifestRelDirs) {
+          const absDir = relDir ? path.join(projectRoot, ...relDir.split('/')) : projectRoot;
+          const manifestPath = path.join(absDir, 'package.json');
+          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          const deps = { ...manifest.dependencies, ...manifest.devDependencies };
+          const versionsForManifest = {};
+          for (const depName of Object.keys(deps)) {
+            const installedPkgJson = findInstalledManifest(absDir, projectRoot, depName);
+            if (!installedPkgJson) {
+              throw new Error(\`missing installed dependency \${depName} for \${relDir || '.'}\`);
+            }
+            const installed = JSON.parse(fs.readFileSync(installedPkgJson, 'utf8'));
+            versionsForManifest[depName] = installed.version;
+            directDependencyCount += 1;
+            if (!depName.startsWith('@types/')) {
+              autoResolveCandidates.push({ relDir, manifestPath, depName });
+            }
+          }
+          if (!relDir) {
+            Object.assign(directVersions, versionsForManifest);
+          } else {
+            workspaceDirectVersions[relDir] = versionsForManifest;
+          }
+        }
+
+        const verifiedModules = [];
+        if (explicitModules.length > 0) {
+          for (const entry of explicitModules) {
+            const colonIndex = entry.indexOf(':');
+            let baseRel = '';
+            let specifier = entry;
+            if (colonIndex > 0 && !entry.startsWith('node:')) {
+              const maybeRel = entry.slice(0, colonIndex);
+              if (fs.existsSync(path.join(projectRoot, ...maybeRel.split('/'), 'package.json'))) {
+                baseRel = maybeRel;
+                specifier = entry.slice(colonIndex + 1);
+              }
+            }
+            const baseManifest = path.join(
+              baseRel ? path.join(projectRoot, ...baseRel.split('/')) : projectRoot,
+              'package.json',
+            );
+            const req = createRequire(baseManifest);
+            req.resolve(specifier);
+            verifiedModules.push(baseRel ? \`\${baseRel}:\${specifier}\` : specifier);
+          }
+        } else if (Object.prototype.hasOwnProperty.call(directVersions, 'next')) {
+          const req = createRequire(path.join(projectRoot, 'package.json'));
+          req.resolve('next/package.json');
+          verifiedModules.push('next/package.json');
+        } else if (autoResolveCandidates.length > 0) {
+          let resolvedAny = false;
+          let lastError = null;
+          for (const candidate of autoResolveCandidates.slice(0, 10)) {
+            const req = createRequire(candidate.manifestPath);
+            for (const spec of [\`\${candidate.depName}/package.json\`, candidate.depName]) {
+              try {
+                req.resolve(spec);
+                verifiedModules.push(candidate.relDir ? \`\${candidate.relDir}:\${spec}\` : spec);
+                resolvedAny = true;
+                break;
+              } catch (error) {
+                lastError = error;
+              }
+            }
+            if (resolvedAny) break;
+          }
+          if (!resolvedAny && lastError) {
+            throw lastError;
+          }
+        }
+
+        process.stdout.write(JSON.stringify({
+          direct_versions: directVersions,
+          workspace_direct_versions: Object.keys(workspaceDirectVersions).length > 0 ? workspaceDirectVersions : undefined,
+          direct_dependency_count: directDependencyCount,
+          workspace_member_count: Math.max(0, manifestRelDirs.length - 1),
+          verified_modules: verifiedModules,
+        }));
+      `,
+      JSON.stringify(explicitVerifyModules),
+    ],
+    {
+      cwd: project,
+      env: { PATH: process.env.PATH, NODE_PATH: path.join(project, 'node_modules') },
+      encoding: 'utf8',
+      timeout: 30_000,
+    },
+  );
+  const parsed = parseJson(result.stdout);
   return {
-    ok: result.status === 0,
+    ok: result.status === 0 && parsed !== null,
     exit_code: result.status ?? 1,
     stderr_tail: tail(result.stderr ?? ''),
-    direct_versions: parseJson(result.stdout),
+    direct_versions: parsed?.direct_versions ?? null,
+    workspace_direct_versions: parsed?.workspace_direct_versions,
+    direct_dependency_count: parsed?.direct_dependency_count ?? 0,
+    workspace_member_count: parsed?.workspace_member_count ?? 0,
+    verified_modules: parsed?.verified_modules ?? [],
   };
 }
 
@@ -888,6 +1431,8 @@ function summarize(rows) {
               ? summarizeFirewall(group) : undefined,
             wall_ms: stats(group.map((row) => row.wall_ms)),
             max_rss_bytes: stats(group.map((row) => row.max_rss_bytes)),
+            node_modules_entries: stats(group.map((row) => row.node_modules_stats?.total_entries)),
+            node_modules_symlinks: stats(group.map((row) => row.node_modules_stats?.symlinks)),
             resolve_ms: stats(group.map((row) => row.resolve_ms)),
             fetch_ms: stats(group.map((row) => row.fetch_ms)),
             link_ms: stats(group.map((row) => row.link_ms)),
@@ -1011,25 +1556,36 @@ function percentile(sorted, quantile) {
 
 function renderMarkdown(plan, summary, timingSummary) {
   const lines = [
-    '# T3 six-state install benchmark',
+    '# Install benchmark',
     '',
     `- Attempts per manager/state: ${plan.samples}`,
-    '- Wall-time and RSS statistics include successful installs only. Success counts appear for every manager/state.',
+    '- Wall-time, RSS, and node_modules entry statistics include successful installs only. Success counts appear for every manager/state.',
     `- Statistics: ${plan.statistics}`,
     `- Policy: ${plan.policy}`,
+    ...(plan.min_release_age
+      ? [`- Min release age: ${plan.min_release_age.raw} (${plan.min_release_age.seconds}s; LPM policy: ${plan.lpm_release_age_policy})`]
+      : []),
     `- Manager order: random per comparison group and reversed in the next sample, seed \`${plan.order_seed}\` (${plan.manager_order})`,
-    `- Fixture SHA-256: \`${plan.fixture.package_json_sha256}\``,
+    `- Fixture SHA-256: \`${plan.fixture.package_json_sha256}\`` +
+      (plan.fixture.fixture_tree_sha256 ? ` (tree \`${plan.fixture.fixture_tree_sha256}\`)` : ''),
+    ...(plan.fixture.workspace_packages?.length
+      ? [`- Workspace packages: ${plan.fixture.workspace_packages.length} (${plan.fixture.workspace_packages.join(', ')})`]
+      : []),
+    ...(plan.fixture.stripped_project_scripts?.length
+      ? [`- Stripped project install scripts: ${plan.fixture.stripped_project_scripts.join(', ')}`]
+      : []),
     ...plan.managers.map((manager) => {
       const info = plan.manager_info[manager];
       const digest = info.binary_sha256 ? ` (\`${info.binary_sha256}\`)` : '';
       return `- ${manager}: ${info.version}${digest}`;
     }),
-    `- Host: ${plan.cpu}, ${formatMiB(plan.total_memory_bytes)} RAM, ${plan.platform}`,
+    `- Host: ${plan.cpu}, ${formatMiB(plan.total_memory_bytes)} RAM, ${plan.platform}` +
+      (plan.work_filesystem ? `, filesystem ${plan.work_filesystem}` : ''),
     `- Timing: ${plan.timing_scope}`,
     `- Scripts: ${plan.script_policy}`,
     '',
-    '| Scenario | Manager | Successes / attempts | Wall median / p95 | LPM/manager wall | RSS median / p95 | LPM/manager RSS | LPM resolve / fetch / link median |',
-    '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |',
+    '| Scenario | Manager | Successes / attempts | Wall median / p95 | LPM/manager wall | RSS median / p95 | LPM/manager RSS | node_modules entries (median) | LPM resolve / fetch / link median |',
+    '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   ];
   for (const row of summary) {
     for (const [index, manager] of plan.managers.entries()) {
@@ -1039,7 +1595,7 @@ function renderMarkdown(plan, summary, timingSummary) {
           ? `${formatMs(result.resolve_ms?.median)} / ${formatMs(result.fetch_ms?.median)} / ${formatMs(result.link_ms?.median)}`
           : 'n/a';
       lines.push(
-        `| ${index === 0 ? `${row.title}<br><sub>${row.state}</sub>` : ''} | ${manager} | ${result.successful_samples}/${plan.samples} | ${wallCell(result.wall_ms)} | ${formatRatio(row.lpm_ratios[manager].wall)} | ${rssCell(result.max_rss_bytes)} | ${formatRatio(row.lpm_ratios[manager].rss)} | ${timing} |`,
+        `| ${index === 0 ? `${row.title}<br><sub>${row.state}</sub>` : ''} | ${manager} | ${result.successful_samples}/${plan.samples} | ${wallCell(result.wall_ms)} | ${formatRatio(row.lpm_ratios[manager].wall)} | ${rssCell(result.max_rss_bytes)} | ${formatRatio(row.lpm_ratios[manager].rss)} | ${formatNumber(result.node_modules_entries?.median)} | ${timing} |`,
       );
     }
   }
@@ -1349,11 +1905,163 @@ function positiveInteger(raw, flag) {
   return value;
 }
 
+function nonNegativeInteger(raw, flag) {
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${flag} must be a non-negative integer`);
+  }
+  return value;
+}
+
 function parseFirewallMode(raw) {
   if (raw !== undefined && !['off', 'monitor', 'enforce'].includes(raw)) {
     throw new Error('--lpm-firewall must be off, monitor, or enforce');
   }
   return raw;
+}
+
+function parseMinReleaseAge(raw) {
+  if (raw === undefined) return null;
+  const trimmed = String(raw).trim().toLowerCase();
+  if (trimmed === '' || trimmed === 'off' || trimmed === '0') {
+    return null;
+  }
+  const match = trimmed.match(/^(\d+)([smhd])?$/);
+  if (!match) {
+    throw new Error(`--min-release-age must be <N>d, <N>h, <N>m, <N>s, or plain seconds (got "${raw}")`);
+  }
+  const amount = Number(match[1]);
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
+    throw new Error(`--min-release-age must be a positive duration (got "${raw}")`);
+  }
+  const unit = match[2] ?? 's';
+  const multiplier = { s: 1, m: 60, h: 3600, d: 86_400 }[unit];
+  const seconds = amount * multiplier;
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) {
+    throw new Error(`--min-release-age overflow: "${raw}"`);
+  }
+  return {
+    raw: trimmed,
+    seconds,
+    minutes: seconds % 60 === 0 ? seconds / 60 : null,
+    lpm_arg: unit === 's' ? String(seconds) : `${amount}${unit}`,
+  };
+}
+
+function parseReleaseAgePolicy(raw, releaseAge) {
+  if (raw !== undefined) {
+    if (!['strict', 'direct'].includes(raw)) {
+      throw new Error('--lpm-release-age-policy must be strict or direct');
+    }
+    return raw;
+  }
+  return releaseAge ? 'strict' : undefined;
+}
+
+function validateMinReleaseAgeManagers(selectedManagers, releaseAge) {
+  if (!releaseAge) return;
+  const unsupported = selectedManagers.filter((manager) => !MIN_RELEASE_AGE_MANAGERS.has(manager));
+  if (unsupported.length > 0) {
+    throw new Error(
+      `--min-release-age is not supported for: ${unsupported.join(', ')} ` +
+        `(supported: ${[...MIN_RELEASE_AGE_MANAGERS].join(', ')})`,
+    );
+  }
+  if (
+    releaseAge.minutes === null &&
+    selectedManagers.some((manager) => ['pnpm', 'yarn'].includes(baseManager(manager)))
+  ) {
+    throw new Error(
+      `--min-release-age=${releaseAge.raw} must be a whole number of minutes when pnpm or yarn is included`,
+    );
+  }
+}
+
+function parseScenarioList(raw) {
+  if (raw === undefined) {
+    return DEFAULT_SCENARIOS;
+  }
+  const trimmed = String(raw).trim();
+  if (trimmed === 'default') return DEFAULT_SCENARIOS;
+  if (trimmed === 'all') return ALL_SCENARIOS;
+  const requested = trimmed
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  if (requested.length === 0) {
+    throw new Error('--scenarios must not be empty');
+  }
+  if (new Set(requested).size !== requested.length) {
+    throw new Error('--scenarios must not contain duplicates');
+  }
+  return requested.map((id) => {
+    const scenario = SCENARIOS_BY_ID.get(id);
+    if (!scenario) {
+      throw new Error(`unsupported scenario: ${id} (supported: ${ALL_SCENARIOS.map((item) => item.id).join(', ')})`);
+    }
+    return scenario;
+  });
+}
+
+function parseVerifyModules(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  const out = [];
+  for (const raw of rawList) {
+    for (const part of String(raw).split(',')) {
+      const trimmed = part.trim();
+      if (trimmed) out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function isHostSharedLinuxFilesystem(fsType) {
+  return typeof fsType === 'string' && HOST_SHARED_LINUX_FS_RE.test(fsType.trim());
+}
+
+function detectFilesystemType(targetPath) {
+  let probe = path.resolve(targetPath);
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (process.platform === 'linux') {
+    const res = spawnSync('df', ['-PT', probe], { encoding: 'utf8', timeout: 5000 });
+    if (res.status === 0) {
+      const lines = res.stdout.trim().split('\n');
+      if (lines.length >= 2) {
+        const cols = lines[1].trim().split(/\s+/);
+        if (cols[1]) return cols[1];
+      }
+    }
+    return undefined;
+  }
+  if (process.platform === 'darwin') {
+    const dfRes = spawnSync('df', ['-P', probe], { encoding: 'utf8', timeout: 5000 });
+    if (dfRes.status === 0) {
+      const lines = dfRes.stdout.trim().split('\n');
+      if (lines.length >= 2) {
+        const match = lines[1].match(/\s(\/.*)$/);
+        const mountPoint = match?.[1]?.trim();
+        if (mountPoint) {
+          const mountRes = spawnSync('mount', [], { encoding: 'utf8', timeout: 5000 });
+          if (mountRes.status === 0) {
+            for (const line of mountRes.stdout.split('\n')) {
+              const idx = line.indexOf(` on ${mountPoint} (`);
+              if (idx !== -1) {
+                const rest = line.slice(idx + ` on ${mountPoint} (`.length);
+                const fsType = rest.split(/[,)]/)[0]?.trim();
+                if (fsType) return fsType;
+              }
+            }
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+  return undefined;
 }
 
 function parseManagerList(raw) {
@@ -1395,6 +2103,23 @@ function parseArgs(values) {
       out.resume = true;
       continue;
     }
+    if (argument === '--keep-project-scripts') {
+      out.keepProjectScripts = true;
+      continue;
+    }
+    if (argument === '--lpm-no-engine-strict') {
+      out.lpmNoEngineStrict = true;
+      continue;
+    }
+    if (argument === '--verify-module') {
+      if (values[index + 1] === undefined) {
+        throw new Error(`unsupported or incomplete argument: ${argument}`);
+      }
+      out.verifyModule = out.verifyModule ?? [];
+      out.verifyModule.push(values[index + 1]);
+      index += 1;
+      continue;
+    }
     const key = {
       '-n': 'samples',
       '--samples': 'samples',
@@ -1403,6 +2128,10 @@ function parseArgs(values) {
       '--manager-bins': 'managerBins',
       '--lpm-bin': 'lpmBin',
       '--lpm-firewall': 'lpmFirewall',
+      '--min-release-age': 'minReleaseAge',
+      '--lpm-release-age-policy': 'lpmReleaseAgePolicy',
+      '--scenarios': 'scenarios',
+      '--stale-age-secs': 'staleAgeSecs',
       '--fixture': 'fixture',
       '--output': 'output',
       '--work-dir': 'workDir',
@@ -1724,22 +2453,34 @@ function selfTest() {
   const expectedStates = {
     'first-install': { lockfile: false, node_modules: false, cache: false },
     'fresh-checkout-warm-cache': { lockfile: false, node_modules: false, cache: true },
+    'stale-cache-warm': { lockfile: false, node_modules: false, cache: true },
     'ci-cold-cache': { lockfile: true, node_modules: false, cache: false },
     'ci-warm-cache': { lockfile: true, node_modules: false, cache: true },
     'installed-cache-gone': { lockfile: true, node_modules: true, cache: false },
     'up-to-date': { lockfile: true, node_modules: true, cache: true },
   };
   for (const manager of SUPPORTED_MANAGERS) {
-    for (const scenario of SCENARIOS) {
+    for (const scenario of ALL_SCENARIOS) {
       const expected = expectedStates[scenario.id];
       assertScenarioState(manager, scenario.id, {
         ...expected,
+        cache_aged_files: scenario.id === 'stale-cache-warm' ? 1 : undefined,
         installed_resolves: expected.node_modules,
         package_store:
           isLpmManager(manager) && !['first-install', 'ci-cold-cache'].includes(scenario.id),
       });
     }
   }
+  assert.throws(
+    () =>
+      assertScenarioState('lpm', 'stale-cache-warm', {
+        ...expectedStates['stale-cache-warm'],
+        cache_aged_files: 0,
+        installed_resolves: false,
+        package_store: true,
+      }),
+    /age at least one/,
+  );
   assert.throws(
     () =>
       assertScenarioState('lpm', 'installed-cache-gone', {
@@ -1749,6 +2490,154 @@ function selfTest() {
       }),
     /installed graph validity/,
   );
+
+  // Release-age parsing, validation, and command/env mapping.
+  assert.equal(parseMinReleaseAge(undefined), null);
+  assert.equal(parseMinReleaseAge('off'), null);
+  assert.equal(parseMinReleaseAge('0'), null);
+  assert.deepEqual(parseMinReleaseAge('7d'), { raw: '7d', seconds: 604_800, minutes: 10_080, lpm_arg: '7d' });
+  assert.deepEqual(parseMinReleaseAge('1d'), { raw: '1d', seconds: 86_400, minutes: 1_440, lpm_arg: '1d' });
+  assert.deepEqual(parseMinReleaseAge('12h'), { raw: '12h', seconds: 43_200, minutes: 720, lpm_arg: '12h' });
+  assert.deepEqual(parseMinReleaseAge('90s'), { raw: '90s', seconds: 90, minutes: null, lpm_arg: '90' });
+  assert.throws(() => parseMinReleaseAge('7w'), /--min-release-age/);
+  assert.equal(parseReleaseAgePolicy(undefined, parseMinReleaseAge('7d')), 'strict');
+  assert.equal(parseReleaseAgePolicy('direct', parseMinReleaseAge('7d')), 'direct');
+  assert.equal(parseReleaseAgePolicy(undefined, null), undefined);
+  assert.throws(() => parseReleaseAgePolicy('transitive', null), /--lpm-release-age-policy/);
+  assert.doesNotThrow(() => validateMinReleaseAgeManagers(['lpm', 'lpm-monitor', 'bun', 'pnpm', 'yarn'], parseMinReleaseAge('7d')));
+  assert.throws(() => validateMinReleaseAgeManagers(['lpm', 'npm'], parseMinReleaseAge('7d')), /not supported for: npm/);
+  assert.throws(() => validateMinReleaseAgeManagers(['lpm', 'pnpm'], parseMinReleaseAge('90s')), /whole number of minutes/);
+
+  const sevenDays = parseMinReleaseAge('7d');
+  const lpmMraCmd = installCommand('lpm', '/tmp/lpm-bench-self-test', false, {
+    releaseAge: sevenDays,
+    noEngineStrict: true,
+  });
+  assert.ok(lpmMraCmd.includes('--policy=deny'));
+  assert.ok(lpmMraCmd.includes('--no-engine-strict'));
+  assert.ok(lpmMraCmd.includes('--min-release-age=7d'));
+  assert.deepEqual(installCommand('bun', '/tmp/lpm-bench-self-test', false, { releaseAge: sevenDays }), [
+    'bun',
+    'install',
+    '--ignore-scripts',
+    '--minimum-release-age=604800',
+  ]);
+  assert.ok(
+    installCommand('pnpm', '/tmp/lpm-bench-self-test', false, { releaseAge: sevenDays }).includes(
+      '--config.minimum-release-age=10080',
+    ),
+  );
+  assert.equal(
+    managerEnv('yarn', '/tmp/lpm-bench-self-test', false, undefined, sevenDays).YARN_NPM_MINIMAL_AGE_GATE,
+    '10080',
+  );
+
+  // Scenario list parsing.
+  assert.equal(parseScenarioList(undefined).length, 6);
+  assert.equal(parseScenarioList('default').length, 6);
+  assert.equal(parseScenarioList('all').length, 7);
+  assert.deepEqual(
+    parseScenarioList('first-install,stale-cache-warm,up-to-date').map((item) => item.id),
+    ['first-install', 'stale-cache-warm', 'up-to-date'],
+  );
+  assert.throws(() => parseScenarioList('first-install,first-install'), /duplicates/);
+  assert.throws(() => parseScenarioList('bogus'), /unsupported scenario/);
+
+  // Filesystem host-shared VM mount detection.
+  for (const shared of ['virtiofs', 'fuse.virtiofs', 'osxfs', '9p', 'vboxsf']) {
+    assert.equal(isHostSharedLinuxFilesystem(shared), true, shared);
+  }
+  for (const nativeFs of ['ext4', 'btrfs', 'xfs', 'tmpfs', 'apfs']) {
+    assert.equal(isHostSharedLinuxFilesystem(nativeFs), false, nativeFs);
+  }
+
+  // Monorepo staging, script stripping, member cleanup, node_modules entry counting, stale aging, and verification.
+  const monoTestRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lpm-six-state-mono-test-'));
+  try {
+    const srcFixture = path.join(monoTestRoot, 'fixture');
+    const stagedRoot = path.join(monoTestRoot, 'run');
+    const storeTarget = path.join(monoTestRoot, 'external-store-pkg');
+    fs.mkdirSync(path.join(srcFixture, 'apps', 'web'), { recursive: true });
+    fs.mkdirSync(path.join(srcFixture, 'node_modules', 'stale-dep'), { recursive: true });
+    fs.mkdirSync(path.join(storeTarget, 'nested'), { recursive: true });
+    fs.writeFileSync(path.join(storeTarget, 'package.json'), JSON.stringify({ name: 'storybook', version: '8.0.0', main: 'index.js' }));
+    fs.writeFileSync(path.join(storeTarget, 'index.js'), 'module.exports = {};\n');
+    fs.writeFileSync(path.join(storeTarget, 'nested', 'extra.js'), 'module.exports = 1;\n');
+    fs.writeFileSync(
+      path.join(srcFixture, 'package.json'),
+      JSON.stringify({
+        name: 'mono-root',
+        private: true,
+        scripts: { build: 'turbo build', postinstall: 'pnpm lint:ws' },
+        devDependencies: { storybook: '^8.0.0' },
+      }),
+    );
+    fs.writeFileSync(path.join(srcFixture, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n');
+    fs.writeFileSync(path.join(srcFixture, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
+    fs.writeFileSync(
+      path.join(srcFixture, 'apps', 'web', 'package.json'),
+      JSON.stringify({
+        name: '@mono/web',
+        version: '0.1.0',
+        dependencies: { react: '^19.0.0' },
+      }),
+    );
+
+    const inspected = inspectFixture(srcFixture, { stripProjectScripts: true });
+    assert.deepEqual(inspected.workspace_packages, ['apps/web']);
+    assert.deepEqual(inspected.stripped_project_scripts, ['package.json:postinstall']);
+
+    stageFixture(srcFixture, projectDir(stagedRoot), { stripProjectScripts: true });
+    assert.equal(fs.existsSync(path.join(projectDir(stagedRoot), 'pnpm-workspace.yaml')), true);
+    assert.equal(fs.existsSync(path.join(projectDir(stagedRoot), 'pnpm-lock.yaml')), false);
+    assert.equal(fs.existsSync(path.join(projectDir(stagedRoot), 'node_modules')), false);
+    const stagedRootPkg = JSON.parse(fs.readFileSync(path.join(projectDir(stagedRoot), 'package.json'), 'utf8'));
+    assert.equal(stagedRootPkg.scripts.postinstall, undefined);
+    assert.equal(stagedRootPkg.scripts.build, 'turbo build');
+
+    // Simulate V2 symlinked root dep + strict workspace-member dep.
+    fs.mkdirSync(path.join(projectDir(stagedRoot), 'node_modules'), { recursive: true });
+    fs.symlinkSync(storeTarget, path.join(projectDir(stagedRoot), 'node_modules', 'storybook'));
+    const memberReactDir = path.join(projectDir(stagedRoot), 'apps', 'web', 'node_modules', 'react');
+    fs.mkdirSync(memberReactDir, { recursive: true });
+    fs.writeFileSync(path.join(memberReactDir, 'package.json'), JSON.stringify({ name: 'react', version: '19.1.0', main: 'index.js' }));
+    fs.writeFileSync(path.join(memberReactDir, 'index.js'), 'module.exports = {};\n');
+
+    const nmStats = countNodeModulesEntries(projectDir(stagedRoot));
+    assert.equal(nmStats.node_modules_roots, 2);
+    assert.equal(nmStats.symlinks, 1, 'symlink must be counted once without traversing store target');
+    assert.equal(nmStats.directories, 1);
+    assert.equal(nmStats.files, 2);
+    assert.equal(nmStats.total_entries, 4);
+
+    const verified = verifyInstalledProject(stagedRoot, { explicitVerifyModules: [] });
+    assert.equal(verified.ok, true, verified.stderr_tail);
+    assert.equal(verified.direct_dependency_count, 2);
+    assert.equal(verified.workspace_member_count, 1);
+    assert.equal(verified.direct_versions.storybook, '8.0.0');
+    assert.equal(verified.workspace_direct_versions['apps/web'].react, '19.1.0');
+
+    const verifiedExplicit = verifyInstalledProject(stagedRoot, {
+      explicitVerifyModules: ['apps/web:react/package.json'],
+    });
+    assert.equal(verifiedExplicit.ok, true, verifiedExplicit.stderr_tail);
+    assert.deepEqual(verifiedExplicit.verified_modules, ['apps/web:react/package.json']);
+
+    removeInstallState(stagedRoot);
+    assert.deepEqual(findNodeModulesDirs(projectDir(stagedRoot)), []);
+
+    // Verify stale cache mtime aging.
+    const cacheFile = path.join(lpmHomeDir(stagedRoot), 'cache', 'meta.msgpack');
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    fs.writeFileSync(cacheFile, 'cached');
+    const agedCount = ageDependencyCache('lpm', stagedRoot, 7200);
+    assert.equal(agedCount, 1);
+    const ageObservedSecs = Date.now() / 1000 - fs.statSync(cacheFile).mtimeMs / 1000;
+    assert.ok(ageObservedSecs >= 7100, `expected aged mtime >= 7100s, got ${ageObservedSecs}`);
+  } finally {
+    fs.rmSync(monoTestRoot, { recursive: true, force: true });
+  }
+
   const fixtureBytes = fs.readFileSync(
     path.join(repoRoot, 'bench/audit-fixtures/t3-install/package.json'),
   );
@@ -1756,18 +2645,30 @@ function selfTest() {
     sha256(fixtureBytes),
     'fa994042232e39e73fd1c4436c5e90974b47c4656e9c4a742c3988c6097b9871',
   );
+  // T3 fixture has no project install lifecycle scripts, so stripping leaves it byte-identical.
+  assert.equal(
+    Buffer.compare(stripInstallLifecycleScriptsFromManifest(fixtureBytes).buffer, fixtureBytes),
+    0,
+  );
   console.log('self-test passed');
 }
 
 function printHelp() {
   console.log(`Usage: node bench/scripts/run-t3-install-six-states.mjs [options]
 
-Benchmark LPM and selected reference managers against the T3-stack manifest in
-six install states.
+Benchmark LPM and selected reference managers against single-package or
+workspace/monorepo fixtures across up to seven install states.
 Each state is prepared outside the measured interval, pre-state assertions
 must pass, each comparison group runs its managers in a seeded random order
-that the next sample reverses, and every measured install must resolve
-next/package.json and contain every direct dependency.
+that the next sample reverses, every measured install verifies direct
+dependencies and Node module resolution, and node_modules entry counts are
+recorded outside the timed interval.
+
+Linux benchmark setup note:
+  Never place --work-dir or --output on a host-shared VM mount (such as macOS
+  OrbStack/Docker /Users/... VirtioFS/FUSE mounts). Always use a native Linux
+  filesystem (/tmp, /var/tmp, or dedicated ext4/btrfs/xfs) and install GNU
+  /usr/bin/time for Peak RSS tracking.
 
 Options:
   -n, --samples N      Samples per manager/state (default: 10)
@@ -1778,7 +2679,20 @@ Options:
       --manager-bins FILE  JSON object mapping manager names to executable paths
       --lpm-bin PATH   LPM binary (default: target/release/lpm-rs)
       --lpm-firewall MODE  Explicit LPM firewall mode: off, monitor, or enforce
-      --fixture DIR    Override the directory containing package.json
+      --lpm-no-engine-strict  Pass --no-engine-strict to LPM (for fixtures with strict engines)
+      --min-release-age DUR  Apply minimum release-age cooldown across supported managers
+                             (lpm, lpm-monitor, bun, pnpm, yarn), e.g. 1d, 3d, 7d, 12h
+      --lpm-release-age-policy MODE  LPM release-age policy: strict or direct
+                             (defaults to strict when --min-release-age is set for parity)
+      --scenarios LIST Comma-separated scenario IDs, "default" (6 states), or "all" (7 states)
+                       Supported: first-install, fresh-checkout-warm-cache, stale-cache-warm,
+                       ci-cold-cache, ci-warm-cache, installed-cache-gone, up-to-date
+      --stale-age-secs N  Seconds to age cache mtimes for stale-cache-warm (default: 7200)
+      --verify-module SPEC  Explicit module specifier to resolve via Node createRequire
+                            (repeatable; supports "<workspace-rel-dir>:<specifier>")
+      --keep-project-scripts  Keep root/member install lifecycle scripts in staged manifests
+                              (stripped by default so LPM matches --ignore-scripts parity)
+      --fixture DIR    Override the fixture directory (single-package or workspace/monorepo)
       --output DIR     Result directory (default: /tmp/lpm-t3-six-*)
       --work-dir DIR   Separate temporary install directory (default: OUTPUT/work)
       --timeout-ms N   Per-install timeout (default: 600000)

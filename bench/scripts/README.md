@@ -220,35 +220,67 @@ The harness writes raw rows plus JSON and Markdown summaries under
 ## T3 six-state install benchmark
 
 `run-t3-install-six-states.mjs` compares LPM with selected reference package
-managers. It uses the tracked T3-stack manifest from the install benchmark in
-Bun. The default manager set remains `lpm,bun`.
+managers against single-package or workspace/monorepo fixtures. By default it
+uses the tracked T3-stack manifest from the install benchmark in Bun, and
+supports `--fixture <dir>` for peer-heavy (e.g., Storybook) or monorepo
+(e.g., `create-t3-turbo`) repositories. The default manager set remains `lpm,bun`.
 The supported managers are LPM, Bun, pnpm, npm, Aube, Nub, Deno, vlt, UPM, and Yarn.
 Each state that needs preparation requires a successful preparation install.
 Policy failures remain visible and do not stop the other managers.
 
-The harness measures six states:
+**Linux benchmark setup note:** Never place `--work-dir`, `--output`, or `TMPDIR`
+on a host-shared VM mount (such as macOS OrbStack/Docker `/Users/...` VirtioFS
+or FUSE bind mounts). VirtioFS crosses the guest-kernel ↔ host boundary on every
+syscall (`open`, `stat`, `lstat`, `symlink`, `flock`, `readdir`), adding 5×–20×
+artificial latency and skewing manager rankings asymmetrically. Always run
+against a native Linux filesystem inside the VM or Linux host (`/tmp`, `/var/tmp`,
+or a dedicated `ext4`/`btrfs`/`xfs` volume), and install GNU `/usr/bin/time`
+(`apt-get install -y time`) so Linux Peak RSS is recorded. The harness records
+`work_filesystem` in `plan.json` and warns when Linux runs on a host-shared mount.
+
+By default the harness measures six states (pass `--scenarios all` to include
+`stale-cache-warm`, or `--scenarios <list>` to select a subset):
 
 | State | Lockfile | Dependency cache | `node_modules` |
 | --- | --- | --- | --- |
-| First install | No | Cold | No |
-| Fresh checkout | No | Warm | No |
-| CI without cache | Yes | Cold | No |
-| CI with cache | Yes | Warm | No |
-| Installed, cache removed | Yes | Cold | Yes |
-| Up to date | Yes | Warm | Yes |
+| `first-install` | No | Cold | No |
+| `fresh-checkout-warm-cache` | No | Warm | No |
+| `stale-cache-warm` *(opt-in)* | No | Warm, aged past TTL (default `7200s`) | No |
+| `ci-cold-cache` | Yes | Cold | No |
+| `ci-warm-cache` | Yes | Warm | No |
+| `installed-cache-gone` | Yes | Cold | Yes |
+| `up-to-date` | Yes | Warm | Yes |
 
-The harness prepares each state outside the measured interval. It makes sure
-that each prepared state has the required files before the install starts.
+The harness prepares each state outside the measured interval. It recursively
+stages the fixture (excluding any pre-existing `node_modules`, `.git`, `.lpm`,
+`.yarn`, `.pnpm-store`, and root lockfiles) and cleans root plus all workspace
+member `node_modules` between states. It makes sure that each prepared state
+has the required files before the install starts.
 
-LPM V2 project links point into `LPM_HOME/store`. Thus, the fifth state removes
-`LPM_HOME/cache` but keeps `LPM_HOME/store`. The harness also makes sure that
-`next/package.json` resolves before and after this measured install.
-It also checks every direct dependency and records its installed version.
+LPM V2 project links point into `LPM_HOME/store`. Thus, `installed-cache-gone`
+removes `LPM_HOME/cache` but keeps `LPM_HOME/store`, and `stale-cache-warm`
+ages cache metadata mtimes past TTL (`--stale-age-secs`, default 2 hours) while
+preserving the store. After each install (outside the timed interval), the
+harness verifies direct dependencies across root and workspace members, runs a
+Node `createRequire` resolution check (configurable via `--verify-module`),
+and walks root + member `node_modules` with `lstat` (without following symlinks)
+to record `node_modules` entry and symlink counts.
 pnpm metadata and content caches are cleared together.
 Nub runtime files and UPM compile caches remain separate from dependency caches.
 
-Release-age and security settings retain their product defaults unless an explicit option overrides them.
-Lifecycle scripts are disabled for every manager.
+Release-age and security settings retain their product defaults unless an explicit option overrides them:
+- Pass `--min-release-age <dur>` (e.g., `1d`, `3d`, `7d`) to apply an explicit
+  minimum release-age cooldown across supported managers (`lpm`, `lpm-monitor`,
+  `bun`, `pnpm`, `yarn`). By default `--lpm-release-age-policy` is set to
+  `strict` (written to `$LPM_HOME/config.toml`) whenever `--min-release-age`
+  is active so LPM matches Bun/pnpm's direct+transitive scope; pass
+  `--lpm-release-age-policy direct` to measure LPM's direct-only policy instead.
+- Lifecycle scripts are disabled for every manager (`--policy=deny` for LPM,
+  `--ignore-scripts` / `YARN_ENABLE_SCRIPTS=false` for reference managers, and
+  project install lifecycle scripts such as root `postinstall` are stripped from
+  staged manifests unless `--keep-project-scripts` is passed).
+- Pass `--lpm-no-engine-strict` when benchmarking fixtures whose `engines.node`
+  constraint does not match the host Node version.
 Yarn uses the `node-modules` linker. Deno creates local `node_modules`.
 vlt uses the public npm registry. npm retains its default audit behavior.
 Different defaults can produce different dependency graphs, even with the same fixture.
