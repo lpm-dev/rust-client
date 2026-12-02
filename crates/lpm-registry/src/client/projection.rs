@@ -39,7 +39,7 @@ impl MetadataProjection for NoProjection {
 #[derive(Debug)]
 pub enum ResolutionMetadata<P> {
     Document {
-        metadata: Box<PackageMetadata>,
+        metadata: Arc<PackageMetadata>,
         /// Present when the document is the cached entry, so the caller can
         /// store its projection for later reads.
         projection: Option<ProjectionSlot>,
@@ -50,7 +50,7 @@ pub enum ResolutionMetadata<P> {
 impl ResolutionMetadata<NoProjection> {
     pub fn into_document(self) -> PackageMetadata {
         match self {
-            Self::Document { metadata, .. } => *metadata,
+            Self::Document { metadata, .. } => Arc::unwrap_or_clone(metadata),
             Self::Projected(never) => match never {},
         }
     }

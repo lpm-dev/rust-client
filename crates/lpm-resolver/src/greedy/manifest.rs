@@ -4,6 +4,18 @@ use super::prelude::*;
 use super::state::{MetadataEdgeMissLatest, PendingRootConstraints, ResolveState};
 use super::types::Edge;
 
+fn parse_arc_metadata_to_cache_info(
+    metadata: Arc<lpm_registry::PackageMetadata>,
+    versions_complete: bool,
+) -> CachedPackageInfo {
+    match Arc::try_unwrap(metadata) {
+        Ok(owned) if versions_complete => parse_owned_metadata_to_cache_info(owned),
+        Ok(owned) => parse_owned_partial_metadata_to_cache_info(owned),
+        Err(shared) if versions_complete => parse_metadata_to_cache_info(&shared),
+        Err(shared) => parse_partial_metadata_to_cache_info(&shared),
+    }
+}
+
 /// Fast cache hit, then short-lived per-canonical wait, then escape-hatch
 /// direct fetch. Mirrors `LpmDependencyProvider::ensure_cached` but yields an
 /// owned `Arc<CachedPackageInfo>` instead of a `RefCell` borrow.
@@ -357,7 +369,7 @@ async fn fetch_metadata_for_resolver_inner(
                 lpm_registry::ResolutionMetadata::Document { metadata, .. } => {
                     let version_count = metadata.versions.len() as u64;
                     let dist_tags = metadata.dist_tags.clone();
-                    let info = parse_owned_metadata_to_cache_info(*metadata);
+                    let info = parse_arc_metadata_to_cache_info(metadata, true);
                     (info, dist_tags, version_count, false)
                 }
             };
@@ -611,11 +623,7 @@ pub(super) async fn fetch_preferred_metadata_for_resolver(
         } => {
             let version_count = metadata.versions.len() as u64;
             let dist_tags = metadata.dist_tags.clone();
-            let info = if versions_complete {
-                parse_owned_metadata_to_cache_info(*metadata)
-            } else {
-                parse_owned_partial_metadata_to_cache_info(*metadata)
-            };
+            let info = parse_arc_metadata_to_cache_info(metadata, versions_complete);
             if let Some(slot) = projection {
                 client.store_metadata_projection(
                     slot,
@@ -727,11 +735,7 @@ pub(super) async fn fetch_preferred_prefetch_metadata_for_resolver(
                 } => {
                     let version_count = metadata.versions.len() as u64;
                     let dist_tags = metadata.dist_tags.clone();
-                    let info = if versions_complete {
-                        parse_owned_metadata_to_cache_info(*metadata)
-                    } else {
-                        parse_owned_partial_metadata_to_cache_info(*metadata)
-                    };
+                    let info = parse_arc_metadata_to_cache_info(metadata, versions_complete);
                     if let Some(slot) = projection {
                         client.store_metadata_projection(
                             slot,

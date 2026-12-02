@@ -33,7 +33,7 @@ pub(crate) use parse::parse_full_metadata_to_cache_info;
 pub(crate) use parse::{
     merge_release_times_into_cache_info, parse_metadata_to_cache_info,
     parse_owned_full_metadata_to_cache_info, parse_owned_metadata_to_cache_info,
-    parse_owned_partial_metadata_to_cache_info,
+    parse_owned_partial_metadata_to_cache_info, parse_partial_metadata_to_cache_info,
 };
 #[cfg(test)]
 pub(crate) use platform::Platform;

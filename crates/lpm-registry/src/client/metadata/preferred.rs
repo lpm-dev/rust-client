@@ -256,7 +256,7 @@ impl<P: MetadataProjection> CachedHistory<P> {
         let projection = source.and_then(|source| source.slot::<P>(facts.clone()));
         Self {
             metadata: ResolutionMetadata::Document {
-                metadata: Box::new(metadata),
+                metadata: std::sync::Arc::new(metadata),
                 projection,
             },
             facts,
@@ -711,7 +711,7 @@ impl RegistryClient {
                 timings,
             });
         }
-        if let Some(cached) = self.read_metadata_memory_cache(&memory_cache_key)
+        if let Some(cached) = self.read_metadata_memory_cache_arc(&memory_cache_key)
             && batch_metadata_entry_matches_name(name, &cached)
         {
             timings.cache_read_ms = cache_read_start.elapsed().as_millis();
@@ -719,7 +719,7 @@ impl RegistryClient {
             crate::timing::record_metadata_cache_hit();
             return Ok(TimedDirectResolution {
                 metadata: ResolutionMetadata::Document {
-                    metadata: Box::new(cached),
+                    metadata: cached,
                     projection: None,
                 },
                 projection_slot: None,
@@ -745,7 +745,7 @@ impl RegistryClient {
                 timings,
             });
         }
-        if let Some(cached) = self.read_metadata_memory_cache(&memory_cache_key)
+        if let Some(cached) = self.read_metadata_memory_cache_arc(&memory_cache_key)
             && batch_metadata_entry_matches_name(name, &cached)
         {
             timings.cache_read_ms = timings
@@ -754,7 +754,7 @@ impl RegistryClient {
             timings.cache_hit = true;
             return Ok(TimedDirectResolution {
                 metadata: ResolutionMetadata::Document {
-                    metadata: Box::new(cached),
+                    metadata: cached,
                     projection: None,
                 },
                 projection_slot: None,
@@ -831,7 +831,7 @@ impl RegistryClient {
                         let slot = source.and_then(|s| s.slot::<P>(facts));
                         (
                             ResolutionMetadata::Document {
-                                metadata: Box::new(value),
+                                metadata: std::sync::Arc::new(value),
                                 projection: slot.clone(),
                             },
                             slot,
@@ -899,9 +899,10 @@ impl RegistryClient {
             Err(error) => return finish!(Err(error)),
         };
         timings.cache_write_dispatch_ms = cache_write_start.elapsed().as_millis();
-        self.remember_metadata_for_command(
+        let metadata = std::sync::Arc::new(metadata);
+        self.remember_metadata_for_command_arc(
             &memory_cache_key,
-            &metadata,
+            std::sync::Arc::clone(&metadata),
             cache_directive.local_freshness().unwrap_or_default(),
         );
         let facts = ProjectionFacts {
@@ -913,7 +914,7 @@ impl RegistryClient {
             .and_then(|source| source.slot::<P>(facts));
         finish!(Ok(TimedDirectResolution {
             metadata: ResolutionMetadata::Document {
-                metadata: Box::new(metadata),
+                metadata,
                 projection: projection_slot.clone(),
             },
             projection_slot,
@@ -948,7 +949,7 @@ impl RegistryClient {
                     let slot = source.and_then(|s| s.slot::<P>(facts));
                     (
                         ResolutionMetadata::Document {
-                            metadata: Box::new(value.0),
+                            metadata: std::sync::Arc::new(value.0),
                             projection: slot.clone(),
                         },
                         slot,
