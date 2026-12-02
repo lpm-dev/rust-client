@@ -7,6 +7,36 @@ pub const MAX_COMPRESSED_TARBALL_SIZE: u64 = 500 * 1024 * 1024;
 /// Maximum aggregate compressed bytes retained in install temp files.
 pub const MAX_COMPRESSED_TARBALL_SPOOL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub(super) const COMPRESSED_TARBALL_SPOOL_PERMIT_BYTES: u64 = 64 * 1024;
+/// Maximum compressed tarball size eligible for in-memory buffering before
+/// falling back to a temporary file spool.
+pub const MAX_IN_MEMORY_TARBALL_BYTES: u64 = 512 * 1024;
+const IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+const IN_MEMORY_TARBALL_PERMIT_BYTES: u64 = 16 * 1024;
+
+pub(super) fn in_memory_tarball_permits(bytes: u64) -> usize {
+    usize::try_from(bytes.div_ceil(IN_MEMORY_TARBALL_PERMIT_BYTES).clamp(
+        1,
+        IN_MEMORY_TARBALL_BUDGET_BYTES / IN_MEMORY_TARBALL_PERMIT_BYTES,
+    ))
+    .unwrap_or(1)
+}
+
+fn in_memory_tarball_budget() -> &'static Arc<tokio::sync::Semaphore> {
+    static BUDGET: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    BUDGET.get_or_init(|| {
+        let total_permits =
+            usize::try_from(IN_MEMORY_TARBALL_BUDGET_BYTES / IN_MEMORY_TARBALL_PERMIT_BYTES)
+                .unwrap_or(1024);
+        Arc::new(tokio::sync::Semaphore::new(total_permits))
+    })
+}
+
+fn try_reserve_in_memory_tarball(bytes: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let permits = u32::try_from(in_memory_tarball_permits(bytes)).ok()?;
+    Arc::clone(in_memory_tarball_budget())
+        .try_acquire_many_owned(permits)
+        .ok()
+}
 
 /// Attempts, including the first, that one tarball download gets when its
 /// body fails mid-stream. Failures before the response headers arrive are
@@ -363,6 +393,131 @@ impl RegistryClient {
             .await
     }
 
+    /// Drain an already-authenticated tarball response into bounded memory for
+    /// small archives (`<= MAX_IN_MEMORY_TARBALL_BYTES`), falling back cleanly
+    /// to a temporary file spool for larger archives or when memory budget is full.
+    #[tracing::instrument(
+        target = "lpm_install_timeline",
+        level = "trace",
+        name = "tarball_spool",
+        skip_all
+    )]
+    pub async fn spool_tarball_response_adaptive(
+        &self,
+        response: reqwest::Response,
+    ) -> Result<AdaptiveDownloadedTarball, TarballBodyError> {
+        self.spool_tarball_response_adaptive_with_limit(response, MAX_COMPRESSED_TARBALL_SIZE)
+            .await
+    }
+
+    pub(super) async fn spool_tarball_response_adaptive_with_limit(
+        &self,
+        mut response: reqwest::Response,
+        max_compressed_size: u64,
+    ) -> Result<AdaptiveDownloadedTarball, TarballBodyError> {
+        let content_length = response.content_length();
+        if let Some(len) = content_length
+            && len > max_compressed_size
+        {
+            return Err(LpmError::Archive(format!(
+                "tarball Content-Length exceeds maximum compressed size ({len} bytes > {max_compressed_size} bytes limit)"
+            ))
+            .into());
+        }
+        let memory_cap = MAX_IN_MEMORY_TARBALL_BYTES.min(max_compressed_size);
+        let memory_reservation = match content_length {
+            Some(len) if len <= memory_cap => try_reserve_in_memory_tarball(len),
+            Some(_) => None,
+            None => try_reserve_in_memory_tarball(memory_cap),
+        };
+        let Some(memory_permit) = memory_reservation else {
+            return self
+                .spool_tarball_response_with_limit(response, max_compressed_size)
+                .await
+                .map(AdaptiveDownloadedTarball::File);
+        };
+
+        use base64::Engine;
+        use sha2::{Digest, Sha512};
+
+        let mut hasher = Sha512::new();
+        let initial_cap = content_length
+            .and_then(|len| usize::try_from(len).ok())
+            .unwrap_or(16 * 1024)
+            .min(memory_cap as usize);
+        let mut buffer = Vec::with_capacity(initial_cap);
+        let mut compressed_size = 0u64;
+        let mut spilled: Option<(tempfile::NamedTempFile, CompressedTarballSpoolReservation)> =
+            None;
+        let mut memory_permit = Some(memory_permit);
+
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            TarballBodyError::Transport(LpmError::Network(format!(
+                "failed to read tarball chunk: {error}"
+            )))
+        })? {
+            compressed_size += chunk.len() as u64;
+            if compressed_size > max_compressed_size {
+                return Err(LpmError::Archive(format!(
+                    "tarball exceeds maximum compressed size ({compressed_size} bytes > {max_compressed_size} bytes limit)"
+                ))
+                .into());
+            }
+            hasher.update(&chunk);
+            if let Some((temp_file, spool_reservation)) = spilled.as_mut() {
+                spool_reservation.ensure_size(compressed_size)?;
+                write_tarball_chunk(temp_file, &chunk)?;
+            } else if compressed_size <= memory_cap {
+                buffer.extend_from_slice(&chunk);
+            } else {
+                let spool_reservation =
+                    reserve_compressed_tarball_spool(content_length, max_compressed_size).await?;
+                spool_reservation.ensure_size(compressed_size)?;
+                let mut temp_file = tempfile::NamedTempFile::new().map_err(|error| {
+                    LpmError::Io(std::io::Error::other(format!(
+                        "failed to create temp file for tarball: {error}"
+                    )))
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = temp_file
+                        .as_file()
+                        .set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
+                if !buffer.is_empty() {
+                    write_tarball_chunk(&mut temp_file, &buffer)?;
+                    buffer = Vec::new();
+                }
+                drop(memory_permit.take());
+                write_tarball_chunk(&mut temp_file, &chunk)?;
+                spilled = Some((temp_file, spool_reservation));
+            }
+        }
+
+        let sri = format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+        );
+        if let Some((mut temp_file, spool_reservation)) = spilled {
+            flush_tarball_file(&mut temp_file)?;
+            return Ok(AdaptiveDownloadedTarball::File(DownloadedTarball::new(
+                temp_file,
+                sri.clone(),
+                sri,
+                compressed_size,
+                spool_reservation,
+            )?));
+        }
+        let permit = memory_permit.expect("in-memory path retains memory budget permit");
+        Ok(AdaptiveDownloadedTarball::InMemory(BufferedTarball::new(
+            buffer,
+            sri.clone(),
+            sri,
+            permit,
+        )))
+    }
+
     pub(super) async fn spool_tarball_response_with_limit(
         &self,
         mut response: reqwest::Response,
@@ -639,6 +794,27 @@ impl RegistryClient {
                 .await
             }
             _ => self.download_tarball_routed(route_table, name, url).await,
+        }
+    }
+
+    /// Adaptive variant of [`Self::download_tarball_routed_managed`] that keeps
+    /// small compressed archives in bounded memory and spools larger ones to disk.
+    pub async fn download_tarball_routed_managed_adaptive(
+        &self,
+        route_table: &crate::route::RouteTable,
+        name: &str,
+        url: &str,
+        accounting: ManagedInstallAccounting,
+    ) -> Result<AdaptiveDownloadedTarball, LpmError> {
+        let mut retry = TarballBodyRetry::default();
+        loop {
+            let response = self
+                .download_tarball_streaming_routed_managed(route_table, name, url, accounting)
+                .await?;
+            match self.spool_tarball_response_adaptive(response).await {
+                Ok(downloaded) => return Ok(downloaded),
+                Err(error) => retry.before_retry(error).await?,
+            }
         }
     }
 

@@ -4688,10 +4688,15 @@ pub(super) async fn speculative_download_and_store(
                 .await?;
                 return Ok((SpeculativeFetchOutcome::Stored, timings));
             }
-            client.spool_tarball_response(response).await?
+            client.spool_tarball_response_adaptive(response).await?
         } else {
             client
-                .download_tarball_routed_managed(route_table, name, url, install_accounting)
+                .download_tarball_routed_managed_adaptive(
+                    route_table,
+                    name,
+                    url,
+                    install_accounting,
+                )
                 .await?
         };
         let download_ms = download_start.elapsed().as_millis();
@@ -4703,25 +4708,34 @@ pub(super) async fn speculative_download_and_store(
         let stream_file =
             v2.supports_streamed_object_ingest() && speculative_file_needs_streaming(unpacked_size);
         let (stage, integrity_ms) =
-            run_speculative_blocking_extract(key_guard, extract_permit, move || {
-                if stream_file {
-                    let file = downloaded.file.reopen()?;
-                    return v2_clone
-                        .extract_object_from_file_with_known_sha512(
-                            file,
-                            &downloaded.sha512_sri,
-                            expected_integrity.as_deref(),
-                            lpm_registry::MAX_COMPRESSED_TARBALL_SIZE,
-                        )
-                        .map(|(_, _, stage)| (stage, 0));
-                }
-                v2_clone
-                    .extract_object_from_file_with_fresh_integrity_timed(
-                        downloaded.file.path(),
-                        &downloaded.sha512_sri,
+            run_speculative_blocking_extract(key_guard, extract_permit, move || match downloaded {
+                lpm_registry::AdaptiveDownloadedTarball::InMemory(buffered) => v2_clone
+                    .extract_object_from_bytes_with_fresh_integrity_timed(
+                        &buffered.bytes,
+                        &buffered.sha512_sri,
                         expected_integrity.as_deref(),
                     )
-                    .map(|(_, _, stage, integrity_ms)| (stage, integrity_ms))
+                    .map(|(_, _, stage, integrity_ms)| (stage, integrity_ms)),
+                lpm_registry::AdaptiveDownloadedTarball::File(downloaded) => {
+                    if stream_file {
+                        let file = downloaded.file.reopen()?;
+                        return v2_clone
+                            .extract_object_from_file_with_known_sha512(
+                                file,
+                                &downloaded.sha512_sri,
+                                expected_integrity.as_deref(),
+                                lpm_registry::MAX_COMPRESSED_TARBALL_SIZE,
+                            )
+                            .map(|(_, _, stage)| (stage, 0));
+                    }
+                    v2_clone
+                        .extract_object_from_file_with_fresh_integrity_timed(
+                            downloaded.file.path(),
+                            &downloaded.sha512_sri,
+                            expected_integrity.as_deref(),
+                        )
+                        .map(|(_, _, stage, integrity_ms)| (stage, integrity_ms))
+                }
             })
             .await?;
         return Ok((
@@ -5108,7 +5122,7 @@ pub(super) fn artifact_unavailable_error(
 
 #[allow(clippy::too_many_arguments)]
 async fn store_downloaded_registry_tarball(
-    downloaded: lpm_registry::DownloadedTarball,
+    downloaded: lpm_registry::AdaptiveDownloadedTarball,
     store: &PackageStore,
     store_v2: Option<&lpm_store::v2::Store>,
     p: &InstallPackage,
@@ -5142,17 +5156,30 @@ async fn store_downloaded_registry_tarball(
     let store_v2 = store_v2.cloned();
     let ((stage, fresh_object, result_sri), integrity_ms) =
         run_blocking_extract(extract_permit, move || {
-            let computed_sri = downloaded.sri.clone();
             if let Some(store_v2) = store_v2 {
-                let (object, sri, timings, integrity_ms) = store_v2
-                    .extract_object_from_file_with_fresh_integrity_timed(
-                        downloaded.file.path(),
-                        &downloaded.sha512_sri,
-                        integrity.as_deref(),
-                    )?;
+                let (object, sri, timings, integrity_ms) = match downloaded {
+                    lpm_registry::AdaptiveDownloadedTarball::InMemory(buffered) => store_v2
+                        .extract_object_from_bytes_with_fresh_integrity_timed(
+                            &buffered.bytes,
+                            &buffered.sha512_sri,
+                            integrity.as_deref(),
+                        )?,
+                    lpm_registry::AdaptiveDownloadedTarball::File(downloaded) => store_v2
+                        .extract_object_from_file_with_fresh_integrity_timed(
+                            downloaded.file.path(),
+                            &downloaded.sha512_sri,
+                            integrity.as_deref(),
+                        )?,
+                };
                 return Ok(((timings, Some(object), sri), integrity_ms));
             }
 
+            let lpm_registry::AdaptiveDownloadedTarball::File(downloaded) = downloaded else {
+                return Err(LpmError::Internal(
+                    "in-memory tarball download requires virtual store v2".into(),
+                ));
+            };
+            let computed_sri = downloaded.sri.clone();
             let integrity_start = std::time::Instant::now();
             if let Some(ref integrity) = integrity {
                 if computed_sri != *integrity {
@@ -5243,9 +5270,18 @@ impl RegistryTarballRequest<'_> {
         &self,
         mut response: reqwest::Response,
         mut body_retry: TarballBodyRetry,
-    ) -> Result<lpm_registry::DownloadedTarball, LpmError> {
+        allow_in_memory: bool,
+    ) -> Result<lpm_registry::AdaptiveDownloadedTarball, LpmError> {
         loop {
-            match self.client.spool_tarball_response(response).await {
+            let outcome = if allow_in_memory {
+                self.client.spool_tarball_response_adaptive(response).await
+            } else {
+                self.client
+                    .spool_tarball_response(response)
+                    .await
+                    .map(lpm_registry::AdaptiveDownloadedTarball::File)
+            };
+            match outcome {
                 Ok(downloaded) => return Ok(downloaded),
                 Err(error) => body_retry.before_retry(error).await?,
             }
@@ -5276,7 +5312,9 @@ async fn spool_open_registry_response_and_store(
     LpmError,
 > {
     let download_start = std::time::Instant::now();
-    let downloaded = request.spool_body(response, body_retry).await?;
+    let downloaded = request
+        .spool_body(response, body_retry, store_v2.is_some())
+        .await?;
     let download_ms = download_start.elapsed().as_millis();
     store_downloaded_registry_tarball(
         downloaded,
@@ -5367,10 +5405,22 @@ pub(super) async fn fetch_and_store_legacy(
     let mut final_url = initial_url.clone();
 
     let download_start = std::time::Instant::now();
-    let downloaded = match client
-        .download_tarball_routed_managed(route_table, &p.name, &initial_url, install_accounting)
-        .await
-    {
+    let initial_download = if store_v2.is_some() {
+        client
+            .download_tarball_routed_managed_adaptive(
+                route_table,
+                &p.name,
+                &initial_url,
+                install_accounting,
+            )
+            .await
+    } else {
+        client
+            .download_tarball_routed_managed(route_table, &p.name, &initial_url, install_accounting)
+            .await
+            .map(lpm_registry::AdaptiveDownloadedTarball::File)
+    };
+    let downloaded = match initial_download {
         Ok(r) => r,
         Err(error) if error.is_not_found() && p.tarball_url.is_some() && p.integrity.is_some() => {
             // Stored URL went stale — package was republished, or
@@ -5414,15 +5464,27 @@ pub(super) async fn fetch_and_store_legacy(
                     artifact_selection,
                 ));
             }
-            match client
-                .download_tarball_routed_managed(
-                    route_table,
-                    &p.name,
-                    &fresh_url,
-                    install_accounting,
-                )
-                .await
-            {
+            let retry_download = if store_v2.is_some() {
+                client
+                    .download_tarball_routed_managed_adaptive(
+                        route_table,
+                        &p.name,
+                        &fresh_url,
+                        install_accounting,
+                    )
+                    .await
+            } else {
+                client
+                    .download_tarball_routed_managed(
+                        route_table,
+                        &p.name,
+                        &fresh_url,
+                        install_accounting,
+                    )
+                    .await
+                    .map(lpm_registry::AdaptiveDownloadedTarball::File)
+            };
+            match retry_download {
                 Ok(r) => {
                     gate_stats.stale_recovery.fetch_add(1, Ordering::Relaxed);
                     final_url = fresh_url;

@@ -1209,6 +1209,74 @@ async fn download_to_file_temp_file_cleaned_on_drop() {
 }
 
 #[tokio::test]
+async fn adaptive_download_keeps_small_tarballs_in_memory_and_spills_oversized_to_file() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None);
+    let routes = crate::route::RouteTable::from_mode_only(crate::route::RouteMode::Direct);
+
+    let small_body = b"small-tarball-payload".to_vec();
+    let large_body = vec![0xAB; (MAX_IN_MEMORY_TARBALL_BYTES as usize) + 1024];
+
+    Mock::given(method("GET"))
+        .and(path("/small.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(small_body.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/large.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(large_body.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let small = client
+        .download_tarball_routed_managed_adaptive(
+            &routes,
+            "small-pkg",
+            &format!("{}/small.tgz", server.uri()),
+            ManagedInstallAccounting,
+        )
+        .await
+        .expect("small adaptive download succeeds");
+    match small {
+        AdaptiveDownloadedTarball::InMemory(buffered) => {
+            assert_eq!(buffered.bytes, small_body);
+            assert!(buffered.sha512_sri.starts_with("sha512-"));
+        }
+        AdaptiveDownloadedTarball::File(_) => {
+            panic!("small tarball should stay in memory under the adaptive budget");
+        }
+    }
+
+    let large = client
+        .download_tarball_routed_managed_adaptive(
+            &routes,
+            "large-pkg",
+            &format!("{}/large.tgz", server.uri()),
+            ManagedInstallAccounting,
+        )
+        .await
+        .expect("large adaptive download succeeds");
+    match large {
+        AdaptiveDownloadedTarball::File(file) => {
+            assert_eq!(file.compressed_size, large_body.len() as u64);
+            assert_eq!(std::fs::read(file.file.path()).unwrap(), large_body);
+        }
+        AdaptiveDownloadedTarball::InMemory(_) => {
+            panic!("oversized tarball must spill to a temporary file");
+        }
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn download_to_file_hash_mismatch_detected_by_caller() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
