@@ -402,9 +402,17 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
     let force_security_floor = global_config
         .get_bool("force-security-floor")
         .unwrap_or(false);
+    let no_trusted_entries = match &policy.trusted_dependencies {
+        lpm_workspace::TrustedDependencies::Legacy(entries) => entries.is_empty(),
+        lpm_workspace::TrustedDependencies::Rich(entries) => entries.is_empty(),
+    };
     let all_trusted_for_auto_build = if auto_build
         || config_auto_build
         || effective_policy == crate::script_policy_config::ScriptPolicy::Allow
+        || force_security_floor
+        || (effective_policy == crate::script_policy_config::ScriptPolicy::Deny
+            && no_trusted_entries
+            && script_policy_cfg.trusted_scopes.is_empty())
     {
         false
     } else {
@@ -1139,23 +1147,34 @@ pub(super) async fn build_blocked_set_metadata(
     // consume this enrichment. Fetch those candidates concurrently.
     // Each manifest's first read after linking waits on lookups in the
     // directories linking just created, so the scan runs in parallel.
+    let coordinator = workspace_materialization::current();
     const PARALLEL_METADATA_SCAN_THRESHOLD: usize = 32;
     let metadata_packages: Vec<&InstallPackage> =
         if packages.len() >= PARALLEL_METADATA_SCAN_THRESHOLD {
+            let coordinator_ref = coordinator.as_deref();
             packages
                 .par_iter()
                 .zip(capture_packages)
                 .filter(|(package, capture)| {
-                    package_requires_blocked_set_metadata(package, &capture.package_dir)
+                    package_requires_blocked_set_metadata_with_coordinator(
+                        package,
+                        &capture.package_dir,
+                        coordinator_ref,
+                    )
                 })
                 .map(|(package, _)| package)
                 .collect()
         } else {
+            let coordinator_ref = coordinator.as_deref();
             packages
                 .iter()
                 .zip(capture_packages)
                 .filter(|(package, capture)| {
-                    package_requires_blocked_set_metadata(package, &capture.package_dir)
+                    package_requires_blocked_set_metadata_with_coordinator(
+                        package,
+                        &capture.package_dir,
+                        coordinator_ref,
+                    )
                 })
                 .map(|(package, _)| package)
                 .collect()
@@ -1171,31 +1190,41 @@ pub(super) async fn build_blocked_set_metadata(
     }
     let meta_ns = std::sync::atomic::AtomicU64::new(0);
     let meta_ns_ref = &meta_ns;
-    let metadata_futures = groups
-        .into_iter()
-        .map(|((name, is_lpm), versions)| async move {
+    let metadata_futures = groups.into_iter().map(|((name, is_lpm), versions)| {
+        let coordinator = coordinator.clone();
+        async move {
             let meta_start = std::time::Instant::now();
-            let meta: Option<lpm_registry::types::BlockedSetPackageMeta> = if is_lpm {
-                match lpm_common::PackageName::parse(name) {
-                    Ok(pkg_name) => client
-                        .get_package_metadata(&pkg_name)
+            let load = || async {
+                if is_lpm {
+                    match lpm_common::PackageName::parse(name) {
+                        Ok(pkg_name) => client
+                            .get_package_metadata(&pkg_name)
+                            .await
+                            .ok()
+                            .map(|full| blocked_metadata_for_versions(full, &versions)),
+                        Err(_) => None,
+                    }
+                } else {
+                    let route = route_table.route_for_package(name);
+                    client
+                        .get_npm_blocked_set_meta_for_versions(name, &versions, route)
                         .await
-                        .ok()
-                        .map(|full| blocked_metadata_for_versions(full, &versions)),
-                    Err(_) => None,
                 }
-            } else {
-                let route = route_table.route_for_package(name);
-                client
-                    .get_npm_blocked_set_meta_for_versions(name, &versions, route)
+            };
+            let meta = if let Some(coordinator) = coordinator {
+                coordinator
+                    .cached_blocked_set_meta(name, is_lpm, &versions, load)
                     .await
+            } else {
+                load().await.map(std::sync::Arc::new)
             };
             meta_ns_ref.fetch_add(
                 meta_start.elapsed().as_nanos() as u64,
                 std::sync::atomic::Ordering::Relaxed,
             );
             ((name, is_lpm), meta)
-        });
+        }
+    });
     let metadata_by_source: HashMap<_, _> = futures::future::join_all(metadata_futures)
         .await
         .into_iter()
@@ -1274,12 +1303,35 @@ pub(super) async fn build_blocked_set_metadata(
     out
 }
 
+pub(super) fn package_requires_blocked_set_metadata_with_coordinator(
+    package: &InstallPackage,
+    package_dir: &Path,
+    coordinator: Option<&workspace_materialization::WorkspaceMaterializationCoordinator>,
+) -> bool {
+    if !install_package_is_registry_source(package) {
+        return false;
+    }
+    if let Some(coordinator) = coordinator {
+        return match coordinator.cached_script_hash_with_phase_bodies(package_dir) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(_) => !crate::build_state::read_install_phase_bodies(package_dir).is_empty(),
+        };
+    }
+    !crate::build_state::read_install_phase_bodies(package_dir).is_empty()
+}
+
+#[cfg(test)]
 pub(super) fn package_requires_blocked_set_metadata(
     package: &InstallPackage,
     package_dir: &Path,
 ) -> bool {
-    install_package_is_registry_source(package)
-        && !crate::build_state::read_install_phase_bodies(package_dir).is_empty()
+    let coordinator = workspace_materialization::current();
+    package_requires_blocked_set_metadata_with_coordinator(
+        package,
+        package_dir,
+        coordinator.as_deref(),
+    )
 }
 
 // is_install_up_to_date() moved to crate::install_state::check_install_state()

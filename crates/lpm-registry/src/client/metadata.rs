@@ -4333,12 +4333,32 @@ impl RegistryClient {
         versions: &[&str],
         route: crate::UpstreamRoute,
     ) -> Option<crate::types::BlockedSetPackageMeta> {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct CachedBlockedSetVersionEntry {
+            source_content_id: u128,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            time: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            version_meta: Option<crate::types::BlockedSetVersionMeta>,
+        }
+
         let mut result = crate::types::BlockedSetPackageMeta {
             time: HashMap::with_capacity(versions.len()),
             versions: HashMap::with_capacity(versions.len()),
         };
         let mut missing = std::collections::HashSet::with_capacity(versions.len());
         let access = self.public_npm_access(&route);
+        let source_cache_key = match (&route, access) {
+            (_, Some(access)) => Some(self.npm_direct_metadata_cache_key(name, access)),
+            (crate::UpstreamRoute::LpmWorker, None) => {
+                self.npm_worker_metadata_cache_key(name).ok()
+            }
+            (_, None) => None,
+        };
+        let source_content_id = match source_cache_key.as_deref() {
+            Some(key) => self.read_fresh_metadata_cache_content_id(key).await,
+            None => None,
+        };
         for &version in versions {
             if result.versions.contains_key(version) || missing.contains(version) {
                 continue;
@@ -4365,6 +4385,23 @@ impl RegistryClient {
                         dist: manifest.dist.map(Into::into),
                     },
                 );
+            } else if let (Some(source_key), Some(content_id)) =
+                (source_cache_key.as_deref(), source_content_id)
+                && let Some((entry, _)) = self
+                    .read_metadata_cache_as_async::<CachedBlockedSetVersionEntry>(&format!(
+                        "npm-blocked-v1:{source_key}:{version}"
+                    ))
+                    .await
+                && entry.source_content_id == content_id
+            {
+                crate::timing::record_metadata_request(name);
+                crate::timing::record_metadata_cache_hit();
+                if let Some(time) = entry.time {
+                    result.time.insert(version.to_owned(), time);
+                }
+                if let Some(version_meta) = entry.version_meta {
+                    result.versions.insert(version.to_owned(), version_meta);
+                }
             } else {
                 missing.insert(version);
             }
@@ -4372,10 +4409,37 @@ impl RegistryClient {
         if !missing.is_empty()
             && let Some(mut fallback) = self.get_npm_blocked_set_meta(name, route).await
         {
+            let content_id_for_write = match source_cache_key.as_deref() {
+                Some(key) => {
+                    if let Some(cid) = source_content_id {
+                        Some(cid)
+                    } else {
+                        self.read_fresh_metadata_cache_content_id(key).await
+                    }
+                }
+                None => None,
+            };
             for version in missing {
-                if let Some(manifest) = fallback.versions.remove(version) {
+                let manifest = fallback.versions.remove(version);
+                let time = fallback.time.remove(version);
+                if let (Some(source_key), Some(content_id)) =
+                    (source_cache_key.as_deref(), content_id_for_write)
+                {
+                    let entry = CachedBlockedSetVersionEntry {
+                        source_content_id: content_id,
+                        time: time.clone(),
+                        version_meta: manifest.clone(),
+                    };
+                    self.write_metadata_cache_entry(
+                        &format!("npm-blocked-v1:{source_key}:{version}"),
+                        &entry,
+                        None,
+                        MetadataCacheDirective::Unspecified,
+                    );
+                }
+                if let Some(manifest) = manifest {
                     result.versions.insert(version.to_owned(), manifest);
-                    if let Some(time) = fallback.time.remove(version) {
+                    if let Some(time) = time {
                         result.time.insert(version.to_owned(), time);
                     }
                 }

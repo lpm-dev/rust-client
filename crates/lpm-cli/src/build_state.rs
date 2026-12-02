@@ -1323,26 +1323,48 @@ pub fn build_state_path(project_dir: &Path) -> PathBuf {
 /// assume a body is present in the store — the prior version may
 /// have been evicted by `lpm cache clean` or a fresh clone.
 pub fn read_install_phase_bodies(pkg_dir: &Path) -> Vec<(String, String)> {
+    #[derive(serde::Deserialize)]
+    struct InstallPhaseManifest {
+        #[serde(default)]
+        scripts: Option<serde_json::Value>,
+        #[serde(default)]
+        gypfile: Option<bool>,
+    }
+
     let pkg_json_path = pkg_dir.join("package.json");
     let Ok(content) =
         lpm_common::read_text_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
     else {
         return vec![];
     };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) else {
+    let trimmed = lpm_common::strip_utf8_bom_str(&content);
+    let raw = trimmed.as_bytes();
+    let has_install_needle = raw.windows(7).any(|w| w == b"install") || raw.contains(&b'\\');
+    let has_gyp = lpm_security::native_build::has_binding_gyp(pkg_dir);
+    if !has_install_needle && !has_gyp {
+        return vec![];
+    }
+    let Ok(manifest) = serde_json::from_str::<InstallPhaseManifest>(trimmed) else {
         return vec![];
     };
-    let Some(manifest) = parsed.as_object() else {
-        return vec![];
-    };
-    let scripts = match manifest.get("scripts") {
+    let scripts = match manifest.scripts.as_ref() {
         Some(scripts) => match scripts.as_object() {
             Some(scripts) => Some(scripts),
             None => return vec![],
         },
         None => None,
     };
-    let implied_install = lpm_security::native_build::implied_install_script(pkg_dir, manifest);
+    let implied_install = (has_gyp
+        && lpm_security::native_build::scripts_leave_install_to_binding_gyp(
+            scripts
+                .and_then(|s| s.get("install"))
+                .and_then(serde_json::Value::as_str),
+            scripts
+                .and_then(|s| s.get("preinstall"))
+                .and_then(serde_json::Value::as_str),
+            manifest.gypfile,
+        ))
+    .then_some(lpm_security::native_build::IMPLIED_INSTALL_SCRIPT);
 
     lpm_security::EXECUTED_INSTALL_PHASES
         .iter()
@@ -3012,6 +3034,32 @@ mod tests {
         let pkg_dir = store.package_dir("x", "1.0.0");
         let pairs = read_install_phase_bodies(&pkg_dir);
         assert_eq!(pairs, vec![("postinstall".to_string(), "tsc".to_string())]);
+    }
+
+    #[test]
+    fn read_install_phase_bodies_prescan_handles_unicode_escapes_and_non_install_scripts() {
+        let project = tempdir().unwrap();
+
+        let non_install = project.path().join("non-install");
+        std::fs::create_dir_all(&non_install).unwrap();
+        std::fs::write(
+            non_install.join("package.json"),
+            r#"{"name":"x","version":"1.0.0","scripts":{"build":"tsc","test":"vitest"}}"#,
+        )
+        .unwrap();
+        assert!(read_install_phase_bodies(&non_install).is_empty());
+
+        let escaped = project.path().join("escaped");
+        std::fs::create_dir_all(&escaped).unwrap();
+        std::fs::write(
+            escaped.join("package.json"),
+            r#"{"name":"x","version":"1.0.0","scripts":{"post\u0069nstall":"node setup.js"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_install_phase_bodies(&escaped),
+            vec![("postinstall".to_string(), "node setup.js".to_string())]
+        );
     }
 
     #[test]

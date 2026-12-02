@@ -1271,6 +1271,18 @@ impl RegistryClient {
         self.read_metadata_cache_as_async(key).await
     }
 
+    pub(super) async fn read_fresh_metadata_cache_content_id(&self, key: &str) -> Option<u128> {
+        let path = self.cache_path(key)?;
+        tokio::task::spawn_blocking(move || {
+            let opened = open_metadata_cache_entry(&path)?;
+            remaining_cache_freshness(opened.modified)?;
+            Some(opened.header.content_id)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     pub(super) async fn read_metadata_cache_as_async<
         T: serde::de::DeserializeOwned + Send + 'static,
     >(
