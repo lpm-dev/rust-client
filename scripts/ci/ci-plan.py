@@ -5,8 +5,9 @@ give the one verdict branch protection requires.
   plan     picks the run's mode from its event and writes the job switches
   cancel   cancels the runs of a queue entry's dead merge groups
   follow   waits for the CI gate of the build a stack member follows
-  verdict  passes only when every job the mode needs succeeded and none failed;
-           a following stack member first waits for the build it follows
+  verdict  passes only when every job the mode needs succeeded, or never got a
+           runner and its retry did, and none failed; a following stack
+           member first waits for the build it follows
 
 Modes:
   pr      a pull request: the pull request tier
@@ -42,6 +43,19 @@ TIER = frozenset({
 })
 PLATFORM = frozenset({'windows-filesystem', 'macos-workspace-tests'})
 POST_MERGE = frozenset({'audit-fixtures'})
+
+# GitHub sometimes finds no macOS runner for a job and gives up on it. Each of
+# these jobs has a twin that runs once more in the same run when that
+# happened, so a shortage costs a second wait instead of the queue entry.
+RETRIED_BY = {
+    'macos-build-checks': 'macos-build-checks-retry',
+    'macos-workspace-tests': 'macos-workspace-tests-retry',
+}
+# The name the jobs API gives each retried job's first attempt.
+FIRST_ATTEMPT = {
+    'macos-build-checks': 'macOS clippy, release warnings, keychain and app bundle checks',
+    'macos-workspace-tests': 'macos-workspace-tests / macOS workspace tests (focused)',
+}
 
 EXPECTED = {
     'pr': TIER,
@@ -135,8 +149,43 @@ def switches(mode):
     }
 
 
-def verdict(mode, needs):
-    """The reasons the gate fails; empty when it passes."""
+def excusable(needs):
+    """The retried jobs a retry could excuse: GitHub reported the first attempt
+    `abandoned`, a result its documentation doesn't list, and the retry
+    passed."""
+    return [
+        job for job, retry in RETRIED_BY.items()
+        if (needs.get(job) or {}).get('result') == 'abandoned'
+        and (needs.get(retry) or {}).get('result') == 'success'
+    ]
+
+
+def unstarted_jobs(needs, api, run_id):
+    """The excusable jobs whose first attempt the jobs API shows GitHub gave up
+    on without ever giving it a runner. A runner lost after taking its job
+    leaves the job abandoned and its outputs unset too, but the API still
+    names that runner and the steps it ran."""
+    candidates = excusable(needs)
+    if not candidates:
+        return frozenset()
+    jobs, page = [], 1
+    while True:
+        batch = api('GET', f'repos/{{repo}}/actions/runs/{run_id}/jobs?filter=latest&per_page=100&page={page}').get('jobs', [])
+        jobs += batch
+        if len(batch) < 100:
+            break
+        page += 1
+
+    def never_ran(name):
+        attempts = [job for job in jobs if job.get('name') == name]
+        return (len(attempts) == 1 and attempts[0].get('conclusion') == 'cancelled'
+                and attempts[0].get('runner_id') == 0 and attempts[0].get('steps') == [])
+    return frozenset(job for job in candidates if never_ran(FIRST_ATTEMPT[job]))
+
+
+def verdict(mode, needs, unstarted=frozenset()):
+    """The reasons the gate fails; empty when it passes. A job in `unstarted`
+    that GitHub abandoned is excused when its retry passed."""
     problems = []
     plan = (needs.get('plan') or {}).get('result')
     if plan != 'success':
@@ -154,6 +203,8 @@ def verdict(mode, needs):
             continue
         result = (needs[job] or {}).get('result')
         if job in expected and result != 'success':
+            if job in unstarted and job in excusable(needs):
+                continue
             problems.append(f'{job}: {result}')
         elif job not in expected and result not in ('success', 'skipped'):
             problems.append(f'{job}: {result}')
@@ -487,7 +538,17 @@ def run_follow(arguments, clock=time.monotonic, pause=time.sleep):
 
 
 def run_verdict(arguments):
-    problems = verdict(arguments.mode, json.loads(os.environ['NEEDS']))
+    needs = json.loads(os.environ['NEEDS'])
+    unstarted = frozenset()
+    if excusable(needs):
+        api = github(os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_TOKEN'],
+                     os.environ.get('GITHUB_API_URL', 'https://api.github.com'),
+                     deadline=time.monotonic() + PLAN_BUDGET_SECONDS)
+        try:
+            unstarted = unstarted_jobs(needs, api, os.environ['GITHUB_RUN_ID'])
+        except SystemExit as error:
+            print(f'::warning::Could not read this run\'s jobs, so no retry excuses its first attempt: {error}')
+    problems = verdict(arguments.mode, needs, unstarted)
     # A following member's gate waits itself, so the queue is read for the
     # last time right before its verdict is reported. A verdict that already
     # fails needs no wait.

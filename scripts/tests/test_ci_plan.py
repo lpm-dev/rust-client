@@ -33,7 +33,7 @@ def passed(*jobs):
 
 
 def everything_else_skipped(needs):
-    jobs = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE
+    jobs = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE | set(ci_plan.RETRIED_BY.values())
     return {**{job: {'result': 'skipped'} for job in jobs}, **needs}
 
 
@@ -58,6 +58,16 @@ class InventoryTests(unittest.TestCase):
             'mirror': {'audit-fixtures'},
             'full': tier | platform | {'audit-fixtures'},
             'frozen': set(),
+        })
+
+    def test_only_the_macos_jobs_get_a_second_try_at_a_runner(self):
+        self.assertEqual(ci_plan.RETRIED_BY, {
+            'macos-build-checks': 'macos-build-checks-retry',
+            'macos-workspace-tests': 'macos-workspace-tests-retry',
+        })
+        self.assertEqual(ci_plan.FIRST_ATTEMPT, {
+            'macos-build-checks': 'macOS clippy, release warnings, keychain and app bundle checks',
+            'macos-workspace-tests': 'macos-workspace-tests / macOS workspace tests (focused)',
         })
 
 
@@ -197,6 +207,114 @@ class VerdictTests(unittest.TestCase):
     def test_a_frozen_queue_entry_fails(self):
         problems = ci_plan.verdict('frozen', everything_else_skipped(passed()))
         self.assertTrue(any('MERGE_FREEZE' in problem for problem in problems))
+
+    def retried(self, mode, job, first, retry, unstarted=None):
+        needs = everything_else_skipped(passed(*ci_plan.EXPECTED[mode]))
+        needs[job] = first
+        needs[ci_plan.RETRIED_BY[job]] = retry
+        return ci_plan.verdict(mode, needs, frozenset({job} if unstarted is None else unstarted))
+
+    def test_a_job_that_never_got_a_runner_passes_on_its_retry(self):
+        for mode in ('pr', 'queue', 'full'):
+            for job in sorted(ci_plan.RETRIED_BY.keys() & ci_plan.EXPECTED[mode]):
+                # GitHub reports a job it found no runner for as abandoned.
+                with self.subTest(mode=mode, job=job):
+                    self.assertEqual(self.retried(mode, job, {'result': 'abandoned'}, {'result': 'success'}), [])
+
+    def test_a_retry_never_excuses_a_job_that_ran(self):
+        for job in ci_plan.RETRIED_BY:
+            # A runner lost after taking its job reports it abandoned too, but
+            # the jobs API shows that runner; a timed-out job is cancelled.
+            for first, unstarted in (({'result': 'abandoned'}, set()),
+                                     ({'result': 'cancelled'}, {job}),
+                                     ({'result': 'failure'}, {job}),
+                                     ({'result': 'skipped'}, {job})):
+                with self.subTest(job=job, first=first, unstarted=unstarted):
+                    problems = self.retried('queue', job, first, {'result': 'success'}, unstarted)
+                    self.assertIn(f"{job}: {first['result']}", problems)
+
+    def test_a_retry_that_fails_or_finds_no_runner_fails_the_gate(self):
+        for job, retry in ci_plan.RETRIED_BY.items():
+            for result in ('failure', 'abandoned', 'cancelled', 'skipped'):
+                with self.subTest(job=job, retry=result):
+                    problems = self.retried('queue', job, {'result': 'abandoned'}, {'result': result})
+                    self.assertIn(f'{job}: abandoned', problems)
+                    if result != 'skipped':
+                        self.assertIn(f'{retry}: {result}', problems)
+
+    def test_only_a_job_that_has_a_retry_is_excused_for_finding_no_runner(self):
+        needs = everything_else_skipped(passed(*ci_plan.EXPECTED['queue']))
+        needs['windows-filesystem'] = {'result': 'abandoned'}
+        self.assertIn('windows-filesystem: abandoned', ci_plan.verdict('queue', needs, frozenset({'windows-filesystem'})))
+
+
+def api_job(name, runner_id=0, steps=(), conclusion='cancelled'):
+    return {'name': name, 'conclusion': conclusion, 'runner_id': runner_id, 'steps': list(steps)}
+
+
+class UnstartedTests(unittest.TestCase):
+    """The gate excuses a first attempt only when the jobs API shows GitHub
+    never gave it a runner: a runner lost mid-job leaves the job abandoned and
+    its outputs unset too, but the API still names that runner."""
+
+    def needs(self, job='macos-build-checks', retry='success'):
+        needs = everything_else_skipped(passed(*ci_plan.EXPECTED['queue']))
+        needs[job] = {'result': 'abandoned'}
+        needs[ci_plan.RETRIED_BY[job]] = {'result': retry}
+        return needs
+
+    def api(self, jobs):
+        calls = []
+
+        def api(method, path, body=None):
+            calls.append(path)
+            return {'jobs': jobs}
+        return api, calls
+
+    def test_the_jobs_api_confirms_which_first_attempts_never_got_a_runner(self):
+        for job, name in ci_plan.FIRST_ATTEMPT.items():
+            with self.subTest(job=job):
+                api, calls = self.api([api_job(name), api_job('Lint', 7, [{'name': 'x'}], 'success')])
+                self.assertEqual(ci_plan.unstarted_jobs(self.needs(job), api, '42'), frozenset({job}))
+                self.assertEqual(calls, ['repos/{repo}/actions/runs/42/jobs?filter=latest&per_page=100&page=1'])
+
+    def test_a_first_attempt_a_runner_took_is_never_unstarted(self):
+        name = ci_plan.FIRST_ATTEMPT['macos-build-checks']
+        for jobs in ([api_job(name, runner_id=1000062326)],
+                     [api_job(name, steps=[{'name': 'Set up job'}])],
+                     [api_job(name, conclusion='failure')],
+                     [api_job(name), api_job(name)],
+                     # A record missing the runner or steps proves nothing.
+                     [{'name': name, 'conclusion': 'cancelled'}],
+                     [{'name': name, 'conclusion': 'cancelled', 'runner_id': None, 'steps': []}],
+                     [{'name': name, 'conclusion': 'cancelled', 'runner_id': 0}],
+                     []):
+            with self.subTest(jobs=jobs):
+                api, _ = self.api(jobs)
+                self.assertEqual(ci_plan.unstarted_jobs(self.needs(), api, '42'), frozenset())
+
+    def test_the_api_is_asked_only_when_a_retry_could_excuse_a_job(self):
+        def refuse(*arguments):
+            raise AssertionError('no API call expected')
+        for needs in (everything_else_skipped(passed(*ci_plan.EXPECTED['queue'])), self.needs(retry='failure')):
+            with self.subTest(needs=needs):
+                self.assertEqual(ci_plan.unstarted_jobs(needs, refuse, '42'), frozenset())
+
+    def verdict(self, api):
+        arguments = ci_plan.argparse.Namespace(mode='queue', branch='main', deadline_minutes=1, interval=0)
+        env = {'NEEDS': ci_plan.json.dumps(self.needs()), 'GITHUB_REPOSITORY': 'o/r', 'GITHUB_TOKEN': 't',
+               'GITHUB_RUN_ID': '42'}
+        with patch.dict(os.environ, env), patch.object(ci_plan, 'github', return_value=api):
+            return quietly(ci_plan.run_verdict, arguments)
+
+    def test_the_gate_passes_when_the_api_confirms_the_first_attempt_never_ran(self):
+        api, _ = self.api([api_job(ci_plan.FIRST_ATTEMPT['macos-build-checks'])])
+        self.assertEqual(self.verdict(api), 0)
+
+    def test_the_gate_fails_when_the_jobs_api_cannot_be_read(self):
+        def broken(*arguments):
+            raise SystemExit('GitHub API failed')
+        self.assertEqual(self.verdict(broken), 1)
 
 
 
@@ -693,11 +811,48 @@ class WorkflowAgreementTests(unittest.TestCase):
         self.assertIsNotNone(gate, 'ci.yml has no gate job')
         needs = re.search(r'^    needs: \[([^\]]+)\]$', gate.group(1), re.M).group(1)
         jobs = {job.strip() for job in needs.split(',')}
-        named = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE | {'plan'}
+        named = ci_plan.TIER | ci_plan.PLATFORM | ci_plan.POST_MERGE | set(ci_plan.RETRIED_BY.values()) | {'plan'}
         self.assertEqual(jobs, named)
         for job in named:
             self.assertRegex(workflow, rf'(?m)^  {re.escape(job)}:$', f'ci.yml has no {job} job')
 
+
+    def test_each_retry_reruns_its_job_only_when_no_runner_ever_started_it(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+
+        def block(text, job):
+            found = re.search(rf'^  {re.escape(job)}:\n((?:    .*\n|\n)+)', text, re.M)
+            self.assertIsNotNone(found, f'no {job} job')
+            return found.group(1)
+
+        def line(text, key):
+            found = re.search(rf'^    {key}: (.*)$', text, re.M)
+            return found.group(1) if found else None
+
+        def calls(text):
+            return re.findall(r'^    with:\n(?:      .*\n)+', text, re.M)
+
+        for job, retry in ci_plan.RETRIED_BY.items():
+            with self.subTest(job=job):
+                first, second = block(workflow, job), block(workflow, retry)
+                self.assertEqual(line(second, 'needs'), job)
+                self.assertEqual(line(second, 'if'), f"${{{{ !cancelled() && needs.{job}.result == 'abandoned' }}}}")
+                uses = line(first, 'uses')
+                if uses:
+                    self.assertEqual(line(second, 'uses'), uses)
+                    self.assertEqual(calls(second), calls(first), 'the retry must run the same suite')
+                    self.assertNotRegex(first, r'(?m)^      suite:', 'the first attempt runs the default suite')
+                    reusable = (ROOT / uses.removeprefix('./')).read_text()
+                    default = re.search(r'^      suite:\n(?:        .*\n)*?        default: (\S+)$', reusable, re.M).group(1)
+                    name = re.search(r'^    name: (.*)$', reusable.split('\njobs:\n', 1)[1], re.M).group(1)
+                    self.assertEqual(f"{job} / {name.replace('${{ inputs.suite }}', default)}", ci_plan.FIRST_ATTEMPT[job],
+                                     'the gate looks the first attempt up by this name')
+                else:
+                    for key in ('runs-on', 'timeout-minutes'):
+                        self.assertEqual(line(second, key), line(first, key))
+                    self.assertEqual(line(first, 'steps'), f'&{job}-steps')
+                    self.assertEqual(line(second, 'steps'), f'*{job}-steps', 'the retry must run the same steps')
+                    self.assertEqual(line(first, 'name'), ci_plan.FIRST_ATTEMPT[job], 'the gate looks the first attempt up by this name')
 
 
 if __name__ == '__main__':
