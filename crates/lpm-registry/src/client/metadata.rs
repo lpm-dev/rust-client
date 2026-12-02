@@ -2298,13 +2298,14 @@ impl RegistryClient {
         }
         let etag = Self::response_etag(&response);
         let cache_directive = Self::metadata_cache_directive(response.headers());
-        let (metadata, body_timings) = match parse_capped_metadata_with_timing::<PackageMetadata>(
-            response,
-            &format!("get_npm_metadata_direct {name}"),
+        let (metadata, body_timings) = match parse_capped_metadata_with_timing::<
+            preferred::resolver_cache::ResolverMetadata,
+        >(
+            response, &format!("get_npm_metadata_direct {name}")
         )
         .await
         {
-            Ok(parsed) => parsed,
+            Ok((parsed, body_timings)) => (parsed.0, body_timings),
             Err(e) => return finish!(Err(e)),
         };
         let metadata =
@@ -4849,15 +4850,16 @@ impl RegistryClient {
         let etag = Self::response_etag(&response);
         let cache_directive = Self::metadata_cache_directive(response.headers());
         let safe_base_url = super::config::safe_url_for_diagnostic(base_url);
-        let (metadata, body_timings) = match parse_capped_metadata_with_timing::<PackageMetadata>(
-            response,
-            &format!("get_npm_metadata_from {name} @ {safe_base_url}"),
-        )
-        .await
-        {
-            Ok(m) => m,
-            Err(e) => return finish!(Err(e)),
-        };
+        let (metadata, body_timings) =
+            match parse_capped_metadata_with_timing::<preferred::resolver_cache::ResolverMetadata>(
+                response,
+                &format!("get_npm_metadata_from {name} @ {safe_base_url}"),
+            )
+            .await
+            {
+                Ok((m, body_timings)) => (m.0, body_timings),
+                Err(e) => return finish!(Err(e)),
+            };
         let metadata =
             match Self::validate_package_metadata_identity(name, metadata, "custom npm registry") {
                 Ok(metadata) => metadata,
