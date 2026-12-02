@@ -8,7 +8,10 @@ enum Preference<P> {
 
 enum PreferenceProbe<P> {
     Hit(Preference<P>),
-    Miss { has_stale_history_validator: bool },
+    Miss {
+        has_stale_history_validator: bool,
+        stale_latest_validator_version: Option<String>,
+    },
 }
 
 /// How one known preference answers a ranged request.
@@ -183,11 +186,32 @@ impl RegistryClient {
             },
             PreferenceProbe::Miss {
                 has_stale_history_validator,
+                stale_latest_validator_version,
             } => {
                 crate::timing::record_metadata_cache_miss();
                 if has_stale_history_validator {
                     self.fetch_npm_preferred_history::<_, true, P>(name, access, accepts, timings)
                         .await
+                } else if stale_latest_validator_version
+                    .as_deref()
+                    .is_some_and(&accepts)
+                {
+                    let (latest_result, mut latest_timings) =
+                        self.fetch_latest_leg::<P>(name, access, &latest_key).await;
+                    latest_timings.add_attempt(&timings);
+                    if let Ok(preference) = latest_result
+                        && let Selection::Ready(selected) =
+                            select_preference(name, preference, &accepts)
+                    {
+                        return Ok(selected.with_timings(latest_timings));
+                    }
+                    self.fetch_npm_preferred_history::<_, true, P>(
+                        name,
+                        access,
+                        accepts,
+                        latest_timings,
+                    )
+                    .await
                 } else {
                     self.race_latest_and_history(name, access, &latest_key, accepts, timings)
                         .await
@@ -230,9 +254,11 @@ impl RegistryClient {
             }
             PreferenceProbe::Miss {
                 has_stale_history_validator: true,
+                ..
             } => return Ok(None),
             PreferenceProbe::Miss {
                 has_stale_history_validator: false,
+                ..
             } => {}
         }
         let (latest_result, mut latest_timings) =
@@ -350,6 +376,7 @@ impl RegistryClient {
             }
             return PreferenceProbe::Miss {
                 has_stale_history_validator: false,
+                stale_latest_validator_version: None,
             };
         }
 
@@ -435,23 +462,33 @@ impl RegistryClient {
             {
                 return PreferenceProbe::Hit(Preference::Latest(Box::new(manifest)));
             }
+            let mut stale_latest_validator_version = None;
             if let Some(path) = latest_path
                 && let Some(mut entry) = crate::client::cache::open_metadata_cache_entry(&path)
-                && entry.remaining_freshness().is_some()
-                && let Some(manifest) = crate::client::cache::decode_metadata_cache_payload::<
-                    VersionMetadata,
-                >(&mut entry.reader)
-                && valid_latest(&target_name, &manifest)
             {
-                return PreferenceProbe::Hit(Preference::Latest(Box::new(manifest)));
+                let is_fresh = entry.remaining_freshness().is_some();
+                let has_etag = entry.header.etag.is_some();
+                if (is_fresh || has_etag)
+                    && let Some(manifest) = crate::client::cache::decode_metadata_cache_payload::<
+                        VersionMetadata,
+                    >(&mut entry.reader)
+                    && valid_latest(&target_name, &manifest)
+                {
+                    if is_fresh {
+                        return PreferenceProbe::Hit(Preference::Latest(Box::new(manifest)));
+                    }
+                    stale_latest_validator_version = Some(manifest.version);
+                }
             }
             PreferenceProbe::Miss {
                 has_stale_history_validator,
+                stale_latest_validator_version,
             }
         })
         .await
         .unwrap_or(PreferenceProbe::Miss {
             has_stale_history_validator: false,
+            stale_latest_validator_version: None,
         })
     }
 

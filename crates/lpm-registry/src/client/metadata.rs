@@ -2492,7 +2492,7 @@ impl RegistryClient {
                 let target_version = version.to_owned();
                 let cached_hit =
                     tokio::task::spawn_blocking(move || {
-                        let mut stale_version_hit: Option<PackageMetadata> = None;
+                        let mut stale_version_hit: Option<(PackageMetadata, bool)> = None;
                         if let Some(mut entry) =
                             super::cache::open_metadata_cache_entry(&cache_path)
                         {
@@ -2511,38 +2511,55 @@ impl RegistryClient {
                                     {
                                         return Some((doc, from_history));
                                     }
-                                } else if !from_history
+                                } else if batch_metadata_entry_matches_name(&target_name, &doc)
                                     && version_doc_has_immutable_dist(
                                         &target_name,
                                         &target_version,
                                         &doc,
                                     )
                                 {
-                                    stale_version_hit = Some(doc);
+                                    stale_version_hit = Some((doc, from_history));
                                 }
                             }
                         }
                         if let Some(legacy_path) = legacy_path
                             && let Some(mut entry) =
                                 super::cache::open_metadata_cache_entry(&legacy_path)
-                            && entry.remaining_freshness().is_some()
-                            && let Some(doc) = super::cache::decode_metadata_cache_payload::<
-                                PackageMetadata,
-                            >(&mut entry.reader)
-                            && package_metadata_matches_version_doc(
-                                &target_name,
-                                &target_version,
-                                &doc,
-                            )
                         {
-                            return Some((doc, false));
+                            let is_fresh = entry.remaining_freshness().is_some();
+                            if (is_fresh || stale_version_hit.is_none())
+                                && let Some(doc) =
+                                    super::cache::decode_metadata_cache_payload::<PackageMetadata>(
+                                        &mut entry.reader,
+                                    )
+                            {
+                                if is_fresh
+                                    && package_metadata_matches_version_doc(
+                                        &target_name,
+                                        &target_version,
+                                        &doc,
+                                    )
+                                {
+                                    return Some((doc, false));
+                                }
+                                if !is_fresh
+                                    && stale_version_hit.is_none()
+                                    && version_doc_has_immutable_dist(
+                                        &target_name,
+                                        &target_version,
+                                        &doc,
+                                    )
+                                {
+                                    stale_version_hit = Some((doc, false));
+                                }
+                            }
                         }
                         if let Some(full_path) = full_packument_path
                             && let Some(mut entry) =
                                 super::cache::open_metadata_cache_entry(&full_path)
                         {
                             let is_fresh = entry.remaining_freshness().is_some();
-                            if is_fresh || (!from_history && stale_version_hit.is_none()) {
+                            if is_fresh || stale_version_hit.is_none() {
                                 let seed = version_selection::SingleVersionPackumentSeed {
                                     expected_name: target_name.clone(),
                                     target_version: target_version.clone(),
@@ -2569,7 +2586,7 @@ impl RegistryClient {
                                 }
                             }
                         }
-                        stale_version_hit.map(|doc| (doc, false))
+                        stale_version_hit
                     })
                     .await
                     .ok()
