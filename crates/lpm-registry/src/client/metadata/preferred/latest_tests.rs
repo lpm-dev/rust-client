@@ -1256,3 +1256,58 @@ async fn a_stale_complete_history_is_revalidated_with_its_etag() {
     assert!(fresh.timings.cache_hit);
     server.verify().await;
 }
+
+#[tokio::test]
+async fn stale_latest_with_etag_revalidates_before_fetching_packument() {
+    let server = MockServer::start().await;
+    let body = downloadable_history(&server)["versions"]["2.0.0"].clone();
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+    let key = client.npm_latest_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
+    let manifest: VersionMetadata = serde_json::from_value(body).unwrap();
+    client.write_metadata_cache_with_directive(
+        &key,
+        &manifest,
+        Some("\"latest-etag\""),
+        MetadataCacheDirective::Store {
+            fresh_for: Duration::from_secs(300),
+        },
+    );
+    std::fs::set_times(
+        client.cache_path(&key).unwrap(),
+        std::fs::FileTimes::new()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+    )
+    .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/pkg/latest"))
+        .and(header("If-None-Match", "\"latest-etag\""))
+        .respond_with(
+            ResponseTemplate::new(304)
+                .insert_header("Cache-Control", "max-age=300")
+                .insert_header("ETag", "\"latest-etag\""),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(downloadable_history(&server)))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let result = client
+        .get_npm_preferred_resolution_metadata_with_timings(
+            "pkg",
+            PublicNpmAccess::ANONYMOUS,
+            |version| version == "2.0.0",
+        )
+        .await
+        .unwrap();
+    assert!(result.fetched.timings.not_modified);
+    assert_eq!(result.fetched.timings.body_bytes, 0);
+    assert_eq!(result.fetched.metadata.dist_tags["latest"], "2.0.0");
+    server.verify().await;
+}

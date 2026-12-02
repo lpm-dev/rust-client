@@ -217,6 +217,46 @@ impl WorkspaceLockfileCoordinator {
         }
     }
 
+    pub(super) fn importer_package_count(&self, importer: &str) -> Option<usize> {
+        let lockfile = self.existing.as_ref()?.as_lockfile();
+        if let Some(snapshot) = lockfile.importers.get(importer) {
+            return Some(snapshot.locked_packages.len());
+        }
+        (importer == "." && lockfile.workspace_packages.is_empty())
+            .then_some(lockfile.packages.len())
+    }
+
+    pub(super) fn unique_source_integrities(&self) -> Vec<String> {
+        let Some(existing) = self.existing.as_ref() else {
+            return Vec::new();
+        };
+        let lockfile = existing.as_lockfile();
+        let packages_iter = if lockfile.workspace_packages.is_empty() {
+            lockfile.packages.iter().collect::<Vec<_>>()
+        } else {
+            lockfile.workspace_packages.values().collect::<Vec<_>>()
+        };
+        let mut seen = std::collections::HashSet::with_capacity(packages_iter.len());
+        let mut result = Vec::with_capacity(packages_iter.len());
+        for package in packages_iter {
+            if matches!(
+                package.source_kind(),
+                Some(Ok(
+                    lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. }
+                ))
+            ) {
+                continue;
+            }
+            if let Some(integrity) = package.integrity.as_deref()
+                && !integrity.is_empty()
+                && seen.insert(integrity)
+            {
+                result.push(integrity.to_owned());
+            }
+        }
+        result
+    }
+
     pub(super) fn projection_metadata_shared(
         &self,
         importer: &str,

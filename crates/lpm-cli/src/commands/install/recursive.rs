@@ -440,6 +440,12 @@ pub(crate) async fn run_recursive_workspace_install(
                 unshared_local_source_roots,
             ),
         );
+        if lockfile_replay_ready {
+            let source_sris = workspace_lockfile_coordinator.unique_source_integrities();
+            if !source_sris.is_empty() {
+                materialization_coordinator.publish_union_object_candidates(source_sris);
+            }
+        }
         let mut resolution_task_indices = vec![None; targets.len()];
         let resolution_coordinator = if workspace_union_enabled {
             for (task_index, target_index) in
@@ -507,9 +513,20 @@ pub(crate) async fn run_recursive_workspace_install(
         let scheduler = async {
             let mut active_workspace = Arc::new(workspace);
             let target_count = targets.len();
+            let replay_package_counts = lockfile_replay_ready.then(|| {
+                targets
+                    .iter()
+                    .map(|target| {
+                        workspace_lockfile_coordinator
+                            .importer_package_count(&target.importer)
+                            .unwrap_or(target.dependency_count)
+                    })
+                    .collect::<Vec<_>>()
+            });
             let scheduling_order = workspace_target_scheduling_order(
                 &targets,
                 resolution_coordinator.is_some() || root_provider_coordinator.is_some(),
+                replay_package_counts.as_deref(),
             );
             let mut plans: Vec<Option<WorkspaceInstallTarget>> =
                 targets.drain(..).map(Some).collect();
@@ -1207,8 +1224,20 @@ fn automatic_workspace_resolution_concurrency(
 fn workspace_target_scheduling_order(
     targets: &[WorkspaceInstallTarget],
     resolve_ahead: bool,
+    replay_package_counts: Option<&[usize]>,
 ) -> Vec<usize> {
     let mut order: Vec<usize> = (0..targets.len()).collect();
+    if let Some(counts) = replay_package_counts {
+        // Under lockfile replay, scriptless targets have no cross-target wait
+        // dependency; launch the largest graphs first (LPT) so heavy downloads
+        // and link materializations start at t=0 rather than tailing leaf libs.
+        order.sort_by_key(|&index| {
+            let has_scripts = targets[index].lifecycle.has_scripts();
+            let weight = counts.get(index).copied().unwrap_or(0);
+            (has_scripts, std::cmp::Reverse(weight), index)
+        });
+        return order;
+    }
     if resolve_ahead
         && let Some(root_position) = targets.iter().position(|target| target.kind == "root")
     {
@@ -1353,11 +1382,15 @@ fn workspace_targets_are_lockfile_replay_ready(
         packages_by_path.insert(member.path.as_path(), &member.package);
     }
 
+    let Ok(root_route_table) = RouteTable::from_env_and_filesystem(&workspace.root) else {
+        return false;
+    };
     let context = ReplayReadinessContext {
         client,
         workspace,
         global_auto_install_peers,
         root_provider_fingerprint,
+        root_route_table: &root_route_table,
     };
     targets.iter().all(|target| {
         let Some(package) = packages_by_path.get(target.path.as_path()).copied() else {
@@ -1378,6 +1411,21 @@ struct ReplayReadinessContext<'a> {
     workspace: &'a lpm_workspace::Workspace,
     global_auto_install_peers: Option<bool>,
     root_provider_fingerprint: Option<&'a str>,
+    root_route_table: &'a RouteTable,
+}
+
+fn member_has_nested_npmrc(project_dir: &Path, workspace_root: &Path) -> bool {
+    let mut current = project_dir;
+    while current != workspace_root {
+        if current.join(".npmrc").is_file() {
+            return true;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    false
 }
 
 fn target_lockfile_is_replay_ready(
@@ -1392,6 +1440,7 @@ fn target_lockfile_is_replay_ready(
         workspace,
         global_auto_install_peers,
         root_provider_fingerprint,
+        root_route_table,
     } = context;
     if package
         .lpm
@@ -1461,8 +1510,15 @@ fn target_lockfile_is_replay_ready(
     }
     let dependency_catalog_resolution_count = overrides.dependency_catalog_resolution_count;
 
-    let Ok(route_table) = RouteTable::from_env_and_filesystem(project_dir) else {
-        return false;
+    let local_route_table;
+    let route_table = if member_has_nested_npmrc(project_dir, &workspace.root) {
+        let Ok(table) = RouteTable::from_env_and_filesystem(project_dir) else {
+            return false;
+        };
+        local_route_table = table;
+        &local_route_table
+    } else {
+        root_route_table
     };
     super::lockfile::lockfile_satisfies_fast_path_with_packages(
         lockfile,
@@ -1475,7 +1531,7 @@ fn target_lockfile_is_replay_ready(
                 dependency_catalog_resolution_count,
             ),
             workspace: Some(workspace),
-            registry_source: RegistrySourceContext::new(&route_table, client),
+            registry_source: RegistrySourceContext::new(route_table, client),
             policy: super::lockfile::LockfileReplayPolicy {
                 accept_unsafe_sources: false,
                 emit_warnings: false,
@@ -2276,7 +2332,7 @@ mod tests {
 
         assert!(policy.parallel_fresh());
         assert_eq!(
-            workspace_target_scheduling_order(&targets, false),
+            workspace_target_scheduling_order(&targets, false, None),
             vec![0, 1]
         );
     }
@@ -2330,8 +2386,27 @@ mod tests {
         let root = workspace_target("root", "root", &package);
 
         assert_eq!(
-            workspace_target_scheduling_order(&[member_a, member_b, root], true),
+            workspace_target_scheduling_order(&[member_a, member_b, root], true, None),
             vec![2, 0, 1],
+        );
+    }
+
+    #[test]
+    fn recursive_workspace_replay_schedules_largest_scriptless_targets_first() {
+        let package = replay_ready_package();
+        let mut scripted_package = replay_ready_package();
+        scripted_package
+            .scripts
+            .insert("postinstall".to_string(), "node postinstall.js".to_string());
+        let tiny_lib = workspace_target("tiny", "member", &package);
+        let medium_lib = workspace_target("medium", "member", &package);
+        let scripted_app = workspace_target("scripted", "member", &scripted_package);
+        let huge_app = workspace_target("huge", "member", &package);
+        let targets = [tiny_lib, medium_lib, scripted_app, huge_app];
+
+        assert_eq!(
+            workspace_target_scheduling_order(&targets, false, Some(&[25, 350, 900, 1012])),
+            vec![3, 1, 0, 2],
         );
     }
 
@@ -2488,12 +2563,14 @@ mod tests {
         let lockfile = read_replay_ready_lockfile(directory.path());
         let packages = lockfile.packages.iter().collect::<Vec<_>>();
 
+        let root_route_table = RouteTable::from_env_and_filesystem(directory.path()).unwrap();
         assert!(!target_lockfile_is_replay_ready(
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
                 workspace: &workspace,
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
+                root_route_table: &root_route_table,
             },
             directory.path(),
             &package,
@@ -2515,6 +2592,7 @@ mod tests {
         );
         let lockfile = read_replay_ready_lockfile(directory.path());
         let packages = lockfile.packages.iter().collect::<Vec<_>>();
+        let root_route_table = RouteTable::from_env_and_filesystem(directory.path()).unwrap();
 
         assert!(target_lockfile_is_replay_ready(
             ReplayReadinessContext {
@@ -2522,6 +2600,7 @@ mod tests {
                 workspace: &workspace,
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
+                root_route_table: &root_route_table,
             },
             directory.path(),
             &package,
@@ -2552,6 +2631,7 @@ mod tests {
         write_replay_ready_lockfile(directory.path(), &package, "^4.17.0", mirror);
         let lockfile = read_replay_ready_lockfile(directory.path());
         let packages = lockfile.packages.iter().collect::<Vec<_>>();
+        let root_route_table = RouteTable::from_env_and_filesystem(directory.path()).unwrap();
         let replay_ready = |client: &RegistryClient| {
             target_lockfile_is_replay_ready(
                 ReplayReadinessContext {
@@ -2559,6 +2639,7 @@ mod tests {
                     workspace: &workspace,
                     global_auto_install_peers: None,
                     root_provider_fingerprint: None,
+                    root_route_table: &root_route_table,
                 },
                 directory.path(),
                 &package,
@@ -2593,6 +2674,7 @@ mod tests {
             .projection(".")
             .expect("project preloaded root importer");
         let packages = preloaded.packages.iter().collect::<Vec<_>>();
+        let root_route_table = RouteTable::from_env_and_filesystem(directory.path()).unwrap();
 
         assert!(target_lockfile_is_replay_ready(
             ReplayReadinessContext {
@@ -2600,6 +2682,7 @@ mod tests {
                 workspace: &workspace,
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
+                root_route_table: &root_route_table,
             },
             directory.path(),
             &package,

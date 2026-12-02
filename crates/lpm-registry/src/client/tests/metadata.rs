@@ -2929,6 +2929,73 @@ async fn get_npm_version_metadata_direct_reuses_stale_immutable_version_without_
 }
 
 #[tokio::test]
+async fn selected_history_reuses_stale_immutable_version_without_network() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let npm_server = MockServer::start().await;
+    let pkg = "stale-selected-history-immutable";
+    let version = "1.2.3";
+    let history = serde_json::json!({
+        "name": pkg,
+        "dist-tags": { "latest": version },
+        "versions": {
+            version: {
+                "name": pkg,
+                "version": version,
+                "dist": {
+                    "tarball": format!("{}/{pkg}/-/{pkg}-{version}.tgz", npm_server.uri()),
+                    "integrity": format!("sha512-{}==", "A".repeat(86)),
+                }
+            }
+        }
+    });
+
+    Mock::given(method("GET"))
+        .and(path(format!("/{pkg}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "max-age=300")
+                .insert_header("ETag", "\"v1\"")
+                .set_body_json(history),
+        )
+        .expect(1)
+        .mount(&npm_server)
+        .await;
+
+    let tmp = tempfile::tempdir().expect("tmp");
+    let mut client = RegistryClient::new()
+        .with_npm_registry_url(npm_server.uri())
+        .with_synchronous_cache_writes(true);
+    client.cache_dir = Some(tmp.path().to_path_buf());
+
+    let first = client
+        .get_npm_version_from_history_with_timings(pkg, version)
+        .await
+        .expect("initial selected-history fetch should succeed");
+    assert!(!first.timings.cache_hit);
+    assert!(first.timings.selected_from_history);
+
+    let key = client.npm_selected_history_cache_key(pkg, version, PublicNpmAccess::ANONYMOUS);
+    let cache_path = client.cache_path(&key).unwrap();
+    std::fs::set_times(
+        &cache_path,
+        std::fs::FileTimes::new()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+    )
+    .unwrap();
+
+    let second = client
+        .get_npm_version_from_history_with_timings(pkg, version)
+        .await
+        .expect("stale immutable selected-history entry should reuse cache without network");
+    assert!(second.timings.cache_hit);
+    assert!(second.timings.selected_from_history);
+    assert!(second.metadata.versions.contains_key(version));
+    npm_server.verify().await;
+}
+
+#[tokio::test]
 async fn get_npm_version_metadata_direct_rejects_wrong_network_version_document() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

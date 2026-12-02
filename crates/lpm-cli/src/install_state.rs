@@ -2547,6 +2547,7 @@ fn fast_lane_mode_from_args(args: &[&str]) -> Option<FastLaneMode> {
     let mut min_release_age: Option<String> = None;
     let mut min_release_age_exclude: Vec<String> = Vec::new();
     let mut linker: Option<lpm_linker::LinkerMode> = None;
+    let mut policy_seen = false;
     let mut no_engine_strict = false;
     let mut found_install = false;
     let mut is_ci = false;
@@ -2558,6 +2559,32 @@ fn fast_lane_mode_from_args(args: &[&str]) -> Option<FastLaneMode> {
     while i < args.len() {
         let arg = args[i];
         if found_install {
+            if let Some(value) = arg.strip_prefix("--policy=") {
+                if policy_seen
+                    || crate::script_policy_config::ScriptPolicy::parse(value).ok()
+                        != Some(crate::script_policy_config::ScriptPolicy::Deny)
+                {
+                    return None;
+                }
+                policy_seen = true;
+                i += 1;
+                continue;
+            }
+            if arg == "--policy" {
+                if policy_seen {
+                    return None;
+                }
+                let value = *args.get(i + 1)?;
+                if value.starts_with('-')
+                    || crate::script_policy_config::ScriptPolicy::parse(value).ok()
+                        != Some(crate::script_policy_config::ScriptPolicy::Deny)
+                {
+                    return None;
+                }
+                policy_seen = true;
+                i += 2;
+                continue;
+            }
             if let Some(value) = arg.strip_prefix("--min-release-age=") {
                 if min_release_age.is_some() {
                     return None;
@@ -2892,6 +2919,63 @@ mod tests {
                 fast_lane_mode_from_args(rejected),
                 None,
                 "rejected args should fall back to clap: {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_lane_mode_from_args_accepts_policy_deny_and_rejects_other_policies() {
+        use crate::commands::install::FrozenLockfileMode;
+
+        assert_eq!(
+            fast_lane_mode_from_args(&[
+                "install",
+                "--policy=deny",
+                "--no-engine-strict",
+                "--no-security-summary",
+                "--no-skills",
+                "--json",
+            ]),
+            Some(FastLaneMode {
+                json: true,
+                timing: false,
+                frozen_lockfile: FrozenLockfileMode::Auto,
+                no_skills: true,
+                min_release_age: None,
+                min_release_age_exclude: Vec::new(),
+                linker: None,
+                no_engine_strict: true,
+            })
+        );
+        assert_eq!(
+            fast_lane_mode_from_args(&["ci", "--policy", "deny"]),
+            Some(FastLaneMode {
+                json: false,
+                timing: false,
+                frozen_lockfile: FrozenLockfileMode::Always,
+                no_skills: false,
+                min_release_age: None,
+                min_release_age_exclude: Vec::new(),
+                linker: None,
+                no_engine_strict: false,
+            })
+        );
+        for rejected in [
+            &["--policy=deny", "install"][..],
+            &["install", "--policy"][..],
+            &["install", "--policy", "--json"][..],
+            &["install", "--policy=allow"][..],
+            &["install", "--policy", "triage"][..],
+            &["install", "--policy=bogus"][..],
+            &["install", "--policy=deny", "--policy=deny"][..],
+            &["install", "--policy", "deny", "--policy=deny"][..],
+            &["install", "--policy=deny", "--yolo"][..],
+            &["install", "--policy=deny", "--triage"][..],
+        ] {
+            assert_eq!(
+                fast_lane_mode_from_args(rejected),
+                None,
+                "rejected policy args should fall back to full pipeline: {rejected:?}"
             );
         }
     }

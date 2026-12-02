@@ -1140,6 +1140,7 @@ fn project_peer_context(
                 &canonical,
                 &required_refs,
                 &union.cache,
+                context.overrides,
                 context.policy,
             ) {
                 UnionPeerCandidate::Selected {
@@ -1338,15 +1339,30 @@ fn select_union_peer_candidate<'a>(
     canonical: &str,
     requirements: &[&'a PeerRequirement],
     cache: &HashMap<CanonicalKey, Arc<CachedPackageInfo>>,
+    overrides: &OverrideSet,
     policy: &ResolverPolicy,
 ) -> UnionPeerCandidate<'a> {
     let canonical_key = CanonicalKey::from_dep_name(canonical);
     let Some(info) = cache.get(&canonical_key) else {
         return UnionPeerCandidate::Unavailable;
     };
+    let preferred_latest_eligible = (overrides.is_empty()
+        || !overrides.may_match_package(canonical))
+        && !policy.requires_trust_history()
+        && !policy.release_age_applies_to_package(&canonical_key)
+        && info.preferred_latest.as_ref().is_some_and(|latest| {
+            (!info.has_platform_metadata()
+                || !info
+                    .platform_is_compatible_for(latest)
+                    .is_some_and(|compatible| !compatible))
+                && version_allowed_by_policy(&canonical_key, info, latest, policy)
+        });
     let mut unfetched_ranges = requirements
         .iter()
-        .filter(|requirement| info.needs_metadata_for_range(&requirement.2))
+        .filter(|requirement| {
+            info.needs_metadata_for_range(&requirement.2)
+                && !(preferred_latest_eligible && info.preferred_latest_satisfies(&requirement.2))
+        })
         .map(|requirement| requirement.2.raw().to_owned())
         .collect::<Vec<_>>();
     if !unfetched_ranges.is_empty() {
@@ -2044,6 +2060,60 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(runtime_versions, vec![vec!["1.0.0"], vec!["2.0.0"]]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_ambient_peer_reuses_preferred_latest_without_stalling() {
+        let server = npm_registry_with_runtime_history().await;
+        let mut preferred_runtime = partial_package(&[("2.0.0", &[], &[])]);
+        {
+            let info = Arc::make_mut(&mut preferred_runtime);
+            let latest = crate::NpmVersion::parse("2.0.0").unwrap();
+            info.latest_version = Some(latest.clone());
+            info.preferred_latest = Some(latest);
+        }
+
+        let roots = vec![
+            RootDependencies::required(HashMap::from([(
+                "runtime".to_string(),
+                "^2.0.0".to_string(),
+            )])),
+            RootDependencies::required(HashMap::from([(
+                "consumer".to_string(),
+                "1.0.0".to_string(),
+            )])),
+        ];
+        let policies = vec![ResolverPolicy::default(); roots.len()];
+        let outcome = resolve_roots_with_client(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+            roots,
+            vec![
+                (
+                    "consumer",
+                    cached_package(&[("1.0.0", &[], &[("runtime", ">=1.0.0")])]),
+                ),
+                ("runtime", preferred_runtime),
+            ],
+            policies,
+            OverrideSet::empty(),
+        )
+        .await;
+
+        let WorkspaceResolveOutcome::Projected { results, timing } = outcome else {
+            panic!("ambient peer satisfied by preferred latest should stay in the union")
+        };
+        assert_eq!(timing.ambient_peer_stalled_isolated_count, 0);
+        assert_eq!(timing.isolated_importer_count, 0);
+        assert_eq!(timing.projected_importer_count, 2);
+        assert_eq!(timing.ambient_peer_expansion_pass_count, 0);
+        let consumer_result = results[1]
+            .as_ref()
+            .expect("consumer importer should project without stalling");
+        assert!(consumer_result.packages.iter().any(|package| {
+            package.package.canonical_name() == "runtime" && package.version.to_string() == "2.0.0"
+        }));
     }
 
     #[tokio::test(flavor = "current_thread")]

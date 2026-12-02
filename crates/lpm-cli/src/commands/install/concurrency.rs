@@ -79,13 +79,14 @@ pub(super) type LinkHandle =
 
 pub(super) enum V2LinkHandle {
     Task(tokio::task::JoinHandle<Result<V2LinkTaskResult, LpmError>>),
+    Batched(tokio::sync::oneshot::Receiver<Result<V2LinkTaskResult, LpmError>>),
     Workspace(workspace_materialization::WorkspaceLinkHandle),
 }
 
 impl V2LinkHandle {
     pub(super) fn dispatched(&self) -> bool {
         match self {
-            Self::Task(_) => true,
+            Self::Task(_) | Self::Batched(_) => true,
             Self::Workspace(handle) => handle.performed(),
         }
     }
@@ -94,6 +95,9 @@ impl V2LinkHandle {
         match self {
             Self::Task(handle) => handle.await.map_err(|error| {
                 LpmError::Internal(format!("virtual-store link task panicked: {error}"))
+            })?,
+            Self::Batched(receiver) => receiver.await.map_err(|_| {
+                LpmError::Internal("batched virtual-store link worker dropped result".into())
             })?,
             Self::Workspace(handle) => {
                 let coordinated = handle.wait().await?;
@@ -209,6 +213,54 @@ pub(super) fn spawn_cached_v2_link_tasks(
             "cached link tasks require a virtual store plan".into(),
         ));
     };
+    if workspace_coordinator.is_none() && jobs.jobs.len() > 1 {
+        jobs.jobs
+            .sort_unstable_by_key(|(ordinal, size, _)| (std::cmp::Reverse(*size), *ordinal));
+        let total = jobs.jobs.len();
+        let mut ordered_receivers = Vec::with_capacity(total);
+        let mut work_items = Vec::with_capacity(total);
+        for (ordinal, _, target) in jobs.jobs.drain(..) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            ordered_receivers.push((ordinal, V2LinkHandle::Batched(rx)));
+            work_items.push((target, tx));
+        }
+        let work_queue = Arc::new(std::sync::Mutex::new(work_items.into_iter()));
+        let worker_count = v2_cached_link_task_concurrency(total).min(total);
+        let worker_span = tracing::Span::current();
+        for _ in 0..worker_count {
+            let work_queue = Arc::clone(&work_queue);
+            let plan = Arc::clone(plan);
+            let store = Arc::clone(store);
+            let worker_span = worker_span.clone();
+            tokio::task::spawn_blocking(move || {
+                let _entered = worker_span.enter();
+                loop {
+                    let next = work_queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .next();
+                    let Some((target, tx)) = next else {
+                        break;
+                    };
+                    let start = Instant::now();
+                    let result = lpm_linker::v2::link_v2_one_with_timings(&plan, &target, &store)
+                        .map(
+                            |(materialized, freshly_populated, timings)| V2LinkTaskResult {
+                                materialized,
+                                freshly_populated,
+                                ms: start.elapsed().as_millis(),
+                                timings,
+                            },
+                        );
+                    let _ = tx.send(result);
+                }
+            });
+        }
+        // Scheduling must not change materialized-result or error-reporting order.
+        ordered_receivers.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+        handles.extend(ordered_receivers.into_iter().map(|(_, handle)| handle));
+        return Ok(total as u64);
+    }
     let batch = jobs.dispatch(|target| {
         spawn_v2_link_task(
             Arc::clone(plan),
@@ -287,7 +339,7 @@ pub(super) async fn prevalidate_v2_reusable_objects(
     // Under V2 Source policy each warm check is a single stat + tiny sidecar read (~10 µs),
     // so fanning out up to 16 blocking threads adds thread/arena RSS for no wall gain.
     // V3 file-CAS stores validate blob files, and cold legacy migrations/backfills take
-    // longer, so we keep V3 parallel and spill to parallel if any inline check is slow.
+    // longer, so we keep V3 parallel and spill to parallel if inline validation exceeds 10 ms.
     let inline_source_check = store_v2.object_integrity_policy()
         == lpm_store::v2::ObjectIntegrityPolicy::Source
         && store_v2.supports_streamed_object_ingest()
