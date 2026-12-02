@@ -5653,7 +5653,7 @@ async fn fusion_fetches_distinct_exact_versions_concurrently() {
     let (requested_tx, mut requested_rx) = tokio::sync::mpsc::channel(4);
     let server = tokio::spawn(async move {
         let mut requests = tokio::task::JoinSet::new();
-        for _ in 0..4 {
+        for _ in 0..2 {
             let (mut socket, _) = listener.accept().await.unwrap();
             let gate = Arc::clone(&gate);
             let tx = requested_tx.clone();
@@ -5829,15 +5829,22 @@ async fn resolve_direct_and_transitive_overlap_with_seeded_cache(
         .expect(u64::from(!seed_parent))
         .mount(&server)
         .await;
-    for accept in ["application/json", "application/vnd.npm.install-v1+json"] {
-        Mock::given(method("GET"))
-            .and(path("/shared-child"))
-            .and(header("accept", accept))
-            .respond_with(ResponseTemplate::new(200).set_body_json(shared_metadata.clone()))
-            .expect(u64::from(!seed_shared))
-            .mount(&server)
-            .await;
-    }
+    Mock::given(method("GET"))
+        .and(path("/shared-child/1.0.0"))
+        .and(header("accept", "application/json"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(shared_metadata["versions"]["1.0.0"].clone()),
+        )
+        .expect(u64::from(!seed_shared))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/shared-child"))
+        .and(header("accept", "application/vnd.npm.install-v1+json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(shared_metadata.clone()))
+        .expect(u64::from(!seed_shared))
+        .mount(&server)
+        .await;
 
     let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
     if seed_parent {
@@ -7911,14 +7918,13 @@ async fn trace_metadata_keeps_failed_exact_attempts_before_packument_recovery() 
     let _timing_guard = crate::metadata_fetch_detail_test_lock().lock().await;
     lpm_registry::timing::reset_metadata_detail();
     let server = MockServer::start().await;
-    let broken_history = b"{broken history";
     let broken_exact = b"{broken version";
     let complete = serde_json::to_vec(&metadata_json("failed-exact-trace", &[])).unwrap();
     Mock::given(method("GET"))
         .and(path("/failed-exact-trace"))
         .and(header("accept", "application/json"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(broken_history.to_vec()))
-        .expect(1)
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -7956,14 +7962,64 @@ async fn trace_metadata_keeps_failed_exact_attempts_before_packument_recovery() 
     let snapshot = lpm_registry::timing::snapshot_metadata_fetch_detail();
     assert_eq!(
         snapshot.calls, 2,
-        "failed selected lookup and successful packument must each be recorded"
+        "failed exact version lookup and successful packument must each be recorded"
     );
     assert_eq!(
         snapshot.body_bytes_sum as usize,
-        broken_history.len() + broken_exact.len() + complete.len()
+        broken_exact.len() + complete.len()
     );
     assert_eq!(snapshot.route_npm_direct_count, 1);
     lpm_registry::timing::reset_metadata_detail();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cold_exact_pin_fetches_version_document_without_full_history() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/pinned-direct"))
+        .and(header("accept", "application/json"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pinned-direct/2.3.4"))
+        .and(header("accept", "application/json"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(version_document_json(
+                "pinned-direct",
+                "2.3.4",
+                &[],
+            )),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None);
+    let routes = RouteTable::from_mode_only(RouteMode::Direct);
+    let canonical = CanonicalKey::npm("pinned-direct");
+    let outcome = try_fetch_exact_metadata_for_resolver(
+        &client,
+        &routes,
+        &canonical,
+        "2.3.4",
+        &ResolverPolicy::default(),
+        false,
+        false,
+    )
+    .await;
+    let ExactMetadataFetchOutcome::Hit(fetched) = outcome else {
+        panic!("cold exact pin must hit the exact version document directly");
+    };
+    assert_eq!(fetched.info.versions.len(), 1);
+    assert_eq!(fetched.info.versions[0].to_string(), "2.3.4");
+    server.verify().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -8366,13 +8422,7 @@ async fn fusion_reports_an_exact_document_firewall_refusal_without_the_packument
         })
         .collect();
     let json = "application/json".to_string();
-    assert_eq!(
-        requests,
-        [
-            ("/blocked-exact".to_string(), json.clone()),
-            ("/blocked-exact/1.0.0".to_string(), json),
-        ]
-    );
+    assert_eq!(requests, [("/blocked-exact/1.0.0".to_string(), json)]);
 }
 
 #[tokio::test(flavor = "current_thread")]

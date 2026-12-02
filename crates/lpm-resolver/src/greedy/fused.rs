@@ -1764,7 +1764,7 @@ mod metadata_fetch_scheduler_tests {
             }
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    if server.received_requests().await.unwrap().len() == 16
+                    if server.received_requests().await.unwrap().len() == 8
                         && telemetry.active.load(Ordering::Relaxed) == 0
                     {
                         break;
@@ -2067,24 +2067,18 @@ mod metadata_fetch_scheduler_tests {
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/exact-dep"))
+            .and(path("/exact-dep/1.2.3"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("cache-control", "public, max-age=300")
                     .set_body_json(serde_json::json!({
                         "name": "exact-dep",
-                        "dist-tags": { "latest": "1.2.3" },
-                        "versions": {
-                            "1.2.3": {
-                                "name": "exact-dep",
-                                "version": "1.2.3",
-                                "dist": {
-                                    "tarball": "https://example.invalid/exact-dep-1.2.3.tgz",
-                                    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
-                                },
-                                "dependencies": {}
-                            }
-                        }
+                        "version": "1.2.3",
+                        "dist": {
+                            "tarball": "https://example.invalid/exact-dep-1.2.3.tgz",
+                            "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                        },
+                        "dependencies": {}
                     })),
             )
             .expect(1)

@@ -2375,7 +2375,11 @@ impl RegistryClient {
 
     /// Whether this package's full history is known to exceed the size cap for
     /// selecting one version from it, in this command or a recent one.
-    async fn history_known_oversized(&self, name: &str, access: PublicNpmAccess<'_>) -> bool {
+    pub(super) async fn history_known_oversized(
+        &self,
+        name: &str,
+        access: PublicNpmAccess<'_>,
+    ) -> bool {
         let history_key = self.npm_access_cache_key("npm-direct-raw-full", name, access);
         if self.history_cache.is_oversized(&history_key) {
             return true;
@@ -2479,13 +2483,13 @@ impl RegistryClient {
         let result = async {
             let cache_read_start = std::time::Instant::now();
             if let Some(cache_path) = self.cache_path(&cache_key) {
-                let legacy_path = from_history
-                    .then(|| {
-                        self.cache_path(
-                            &self.npm_direct_version_metadata_cache_key(name, version, access),
-                        )
-                    })
-                    .flatten();
+                let secondary_path = if from_history {
+                    self.cache_path(
+                        &self.npm_direct_version_metadata_cache_key(name, version, access),
+                    )
+                } else {
+                    self.cache_path(&self.npm_selected_history_cache_key(name, version, access))
+                };
                 let full_packument_path =
                     self.cache_path(&self.npm_direct_metadata_cache_key(name, access));
                 let target_name = name.to_owned();
@@ -2522,9 +2526,9 @@ impl RegistryClient {
                                 }
                             }
                         }
-                        if let Some(legacy_path) = legacy_path
+                        if let Some(secondary_path) = secondary_path
                             && let Some(mut entry) =
-                                super::cache::open_metadata_cache_entry(&legacy_path)
+                                super::cache::open_metadata_cache_entry(&secondary_path)
                         {
                             let is_fresh = entry.remaining_freshness().is_some();
                             if (is_fresh || stale_version_hit.is_none())
@@ -2534,23 +2538,25 @@ impl RegistryClient {
                                     )
                             {
                                 if is_fresh
+                                    && batch_metadata_entry_matches_name(&target_name, &doc)
                                     && package_metadata_matches_version_doc(
                                         &target_name,
                                         &target_version,
                                         &doc,
                                     )
                                 {
-                                    return Some((doc, false));
+                                    return Some((doc, !from_history));
                                 }
                                 if !is_fresh
                                     && stale_version_hit.is_none()
+                                    && batch_metadata_entry_matches_name(&target_name, &doc)
                                     && version_doc_has_immutable_dist(
                                         &target_name,
                                         &target_version,
                                         &doc,
                                     )
                                 {
-                                    stale_version_hit = Some((doc, false));
+                                    stale_version_hit = Some((doc, !from_history));
                                 }
                             }
                         }
@@ -2631,16 +2637,16 @@ impl RegistryClient {
             let cache_validator = self.read_cache_validator_async(&cache_key).await;
             timings.validator_read_ms = validator_start.elapsed().as_millis();
 
-            let history_key = (from_history
-                && cache_validator.is_none()
+            let raw_history_key = (cache_validator.is_none()
                 && (self.cache_dir.is_some() || self.metadata_memory_cache.is_some()))
             .then(|| self.npm_access_cache_key("npm-direct-raw-full", name, access));
+            let history_key = from_history.then_some(()).and(raw_history_key.clone());
             let mut history_flight = match history_key.as_deref() {
                 Some(key) => self.history_cache.flight(key).await,
                 None => None,
             };
             let history_lookup_active = history_key.is_some();
-            let (history_generation, reused_history) = match history_key.as_deref() {
+            let (history_generation, reused_history) = match raw_history_key.as_deref() {
                 Some(key) => self.history_cache.lookup(key),
                 _ => (0, None),
             };
@@ -2663,32 +2669,40 @@ impl RegistryClient {
                     LpmError::Internal(format!("history projection task failed: {error}"))
                 })?;
                 timings.json_decode_ms = parse_ms;
-                let selected = selected.map_err(|error| {
+                let selected_result = selected.map_err(|error| {
                     LpmError::Registry(format!("history projection failed: {error}"))
-                })?;
-                let mut metadata =
-                    package_metadata_from_version_doc(name, version, selected.manifest)?;
-                if let Some(published_at) = selected.published_at {
-                    metadata.time.insert(version.to_owned(), published_at);
+                });
+                let selected = match selected_result {
+                    Ok(selected) => Some(selected),
+                    Err(_) if !from_history => None,
+                    Err(error) => return Err(error),
+                };
+                if let Some(selected) = selected {
+                    let mut metadata =
+                        package_metadata_from_version_doc(name, version, selected.manifest)?;
+                    if let Some(published_at) = selected.published_at {
+                        metadata.time.insert(version.to_owned(), published_at);
+                    }
+                    let write_start = std::time::Instant::now();
+                    let (metadata, _written) = self
+                        .write_metadata_cache_entry_async(
+                            &cache_key,
+                            metadata,
+                            history.etag.as_deref(),
+                            MetadataCacheDirective::Store {
+                                fresh_for: history
+                                    .expires_at
+                                    .saturating_duration_since(std::time::Instant::now()),
+                            },
+                            Some(history_generation),
+                        )
+                        .await?;
+                    timings.cache_write_dispatch_ms = write_start.elapsed().as_millis();
+                    timings.cache_hit = true;
+                    timings.selected_from_history = true;
+                    crate::timing::record_metadata_cache_hit();
+                    return Ok(TimedPackageMetadata { metadata, timings });
                 }
-                let write_start = std::time::Instant::now();
-                let (metadata, _written) = self
-                    .write_metadata_cache_entry_async(
-                        &cache_key,
-                        metadata,
-                        history.etag.as_deref(),
-                        MetadataCacheDirective::Store {
-                            fresh_for: history
-                                .expires_at
-                                .saturating_duration_since(std::time::Instant::now()),
-                        },
-                        Some(history_generation),
-                    )
-                    .await?;
-                timings.cache_write_dispatch_ms = write_start.elapsed().as_millis();
-                timings.cache_hit = true;
-                crate::timing::record_metadata_cache_hit();
-                return Ok(TimedPackageMetadata { metadata, timings });
             }
 
             if history_flight.as_ref().is_some_and(|flight| !flight.first) {
@@ -2784,6 +2798,17 @@ impl RegistryClient {
             }
             let etag = Self::response_etag(&response);
             let cache_directive = Self::metadata_cache_directive(response.headers());
+            if from_history
+                && response
+                    .content_length()
+                    .is_some_and(|len| len > MAX_VERSION_METADATA_BYTES as u64)
+            {
+                crate::timing::record_oversized_history();
+                self.remember_oversized_history(name, access);
+                return finish!(Err(LpmError::Registry(format!(
+                    "npm history for {name} exceeds the exact-version size cap"
+                ))));
+            }
             let history_expiry = cache_directive
                 .local_freshness()
                 .filter(|fresh_for| !fresh_for.is_zero())
