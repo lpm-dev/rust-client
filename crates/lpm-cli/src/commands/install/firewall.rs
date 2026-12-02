@@ -227,6 +227,7 @@ pub(super) struct NpmFirewallPreflightStats {
     pub(super) lookup_mode: NpmFirewallLookupMode,
     pub(super) checked_count: u64,
     pub(super) batch_ms: u128,
+    pub(super) join_wait_ms: u128,
     pub(super) chunk_count: u64,
     pub(super) chunk_sum_ms: u128,
     pub(super) chunk_max_ms: u128,
@@ -349,6 +350,7 @@ impl NpmFirewallPreflightStats {
             json["cache_hit_count"] = serde_json::json!(self.cache_hit_count);
         }
         if self.mode.is_enabled() {
+            json["join_wait_ms"] = serde_json::json!(self.join_wait_ms);
             json["unattributed_block_count"] = serde_json::json!(self.unattributed_block_count);
             json["bypassed_count"] = serde_json::json!(self.bypassed.len());
         }
@@ -2925,7 +2927,14 @@ impl NpmFirewallOutcome {
     ) -> Result<NpmFirewallPreflightStats, LpmError> {
         match self {
             Self::Settled(stats) => Ok(*stats),
-            Self::Pending(join) => finish_npm_firewall_preflight(join.drain().await?, json_output),
+            Self::Pending(join) => {
+                let wait_started = std::time::Instant::now();
+                let outcome = join.drain().await?;
+                let join_wait_ms = wait_started.elapsed().as_millis();
+                let mut stats = finish_npm_firewall_preflight(outcome, json_output)?;
+                stats.join_wait_ms = join_wait_ms;
+                Ok(stats)
+            }
         }
     }
 }

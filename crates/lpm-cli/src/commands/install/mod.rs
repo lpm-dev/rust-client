@@ -2661,10 +2661,6 @@ async fn run_with_options_under_store_lock(
     let wf_link_root_symlinks_ms = link_phase.root_symlinks_ms;
     let wf_link_compatibility_ms = link_phase.compatibility_ms;
     let wf_link_bin_shims_ms = link_phase.bin_shims_ms;
-    let npm_firewall_stats = npm_firewall.settle(json_output).await?;
-    if let Some(report) = &expectations.firewall_bypass_report {
-        report.record(&npm_firewall_stats);
-    }
     // `link_ms` lands in the verbose footer and the JSON timing object;
     // no dedicated "Linked in Xms" line.
 
@@ -3043,8 +3039,6 @@ async fn run_with_options_under_store_lock(
         link_result.bin_linked = bin_linked;
     }
 
-    let elapsed = start.elapsed();
-
     // persist `.lpm/overrides-state.json`. Three
     // cases:
     // 1. Override set is non-empty → write the fresh state (or, on the
@@ -3142,6 +3136,16 @@ async fn run_with_options_under_store_lock(
     .await;
     install_warnings.extend(attribution.warning);
     let completion = attribution.completion;
+
+    // Settle monitor-mode verdicts after independent tail work (patches,
+    // lifecycle prepare, skills, lockfile write, state persistence) so slow
+    // verdict responses overlap with the entire install tail. Enforce-mode
+    // verdicts already settled before downloads began.
+    let npm_firewall_stats = npm_firewall.settle(json_output).await?;
+    if let Some(report) = &expectations.firewall_bypass_report {
+        report.record(&npm_firewall_stats);
+    }
+    let elapsed = start.elapsed();
 
     // An unconfirmed attribution is the command's error, so the install
     // reports nothing of its own: `--json` prints only that error.
