@@ -418,13 +418,13 @@ impl RegistryClient {
                                 CachedResolution::Document { value, source } => {
                                     let preferred = PreferredMetadata::from(value);
                                     if preferred.is_valid(&target_name) {
-                                        return PreferenceProbe::Hit(Preference::History(Box::new(
-                                            CachedHistory::document(
+                                        return PreferenceProbe::Hit(Preference::History(
+                                            Box::new(CachedHistory::document(
                                                 preferred.metadata,
                                                 preferred.versions_complete,
                                                 source,
-                                            ),
-                                        )));
+                                            )),
+                                        ));
                                     }
                                 }
                             }

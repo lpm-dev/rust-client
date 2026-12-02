@@ -1319,11 +1319,9 @@ async fn stale_partial_preferred_entry_skips_doomed_304_when_range_is_uncovered(
     let cache = tempfile::tempdir().unwrap();
     let client = preferred_test_client(&server, cache.path()).await;
 
-    let partial = parse_preferred(
-        &serde_json::to_vec(&body).unwrap(),
-        "pkg",
-        &|version| version == "2.0.0",
-    )
+    let partial = parse_preferred(&serde_json::to_vec(&body).unwrap(), "pkg", &|version| {
+        version == "2.0.0"
+    })
     .unwrap();
     assert!(!partial.versions_complete);
     let preferred_key = client.npm_preferred_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
