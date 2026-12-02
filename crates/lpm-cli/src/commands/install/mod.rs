@@ -140,7 +140,7 @@ pub(crate) struct InstallOmitPolicy {
 }
 
 impl InstallOmitPolicy {
-    fn is_default(self) -> bool {
+    pub(super) fn is_default(self) -> bool {
         !self.dev && !self.optional
     }
 }

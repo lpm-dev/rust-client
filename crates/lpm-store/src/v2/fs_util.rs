@@ -1180,13 +1180,14 @@ pub(crate) mod linux_copy {
         warm_source: bool,
     ) -> std::io::Result<()> {
         let len = source_metadata.len();
-        let threshold = if warm_source {
+        let src_dev = source_metadata.dev();
+        let non_reflink_device = NO_REFLINK_DEVICES.contains(src_dev);
+        let threshold = if warm_source || non_reflink_device {
             WARM_MIN_REFLINK_BYTES
         } else {
             MIN_REFLINK_BYTES
         };
         if len >= threshold {
-            let src_dev = source_metadata.dev();
             let mut cached_pair: Option<u64> = None;
             let mut pair_for = || -> std::io::Result<u64> {
                 if let Some(pair) = cached_pair {
@@ -1197,7 +1198,7 @@ pub(crate) mod linux_copy {
                 cached_pair = Some(pair);
                 Ok(pair)
             };
-            if reflink(source, destination, src_dev, &mut pair_for)?
+            if (!non_reflink_device && reflink(source, destination, src_dev, &mut pair_for)?)
                 || copy_file_range(source, destination, len, &mut pair_for)?
             {
                 return Ok(());

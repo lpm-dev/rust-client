@@ -74,6 +74,7 @@ pub(in crate::commands::install) fn streaming_candidate<'a>(
         .min_by(|a, b| streaming_candidate_order(a, b))
 }
 
+#[cfg(test)]
 pub(in crate::commands::install) async fn reserve_v2_streaming_candidate(
     packages: &[InstallPackage],
     coordinator: &FetchCoordinator,

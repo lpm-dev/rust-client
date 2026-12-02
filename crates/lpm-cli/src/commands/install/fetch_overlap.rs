@@ -192,8 +192,7 @@ async fn run_workspace_fetch_overlap_hub(
                 .iter()
                 .enumerate()
                 .max_by_key(|(_, entry)| entry.package.unpacked_size.map_or(0, |s| s.get()))
-                .map(|(idx, _)| idx)
-                .unwrap_or(0);
+                .map_or(0, |(idx, _)| idx);
             let Some(item) = pending.remove(best_idx) else {
                 break;
             };
@@ -736,19 +735,34 @@ pub(super) fn spawn_fetch_overlap_for_packages(
     streaming_lane: Option<Arc<super::fetch::V2StreamingLane>>,
 ) -> FetchOverlapJoin {
     let mut packages = packages;
-    // The package the fetch phase would stream starts first, and streams.
-    let streamed_key = streaming_lane.as_ref().and_then(|_| {
-        super::resolve::streaming_candidate(
-            packages
-                .iter()
-                .filter(|package| package_platform_compatible(package)),
-        )
-        .map(install_pkg_key)
-    });
-    let mut streaming_lane = streamed_key.as_ref().and(streaming_lane);
-    if let Some(key) = &streamed_key {
-        super::resolve::promote_fetch_candidate(&mut packages, key);
-    }
+    super::resolve::prioritize_fetch_schedule(&mut packages);
+    let streamed_keys: HashSet<String> = if streaming_lane.is_some() {
+        let mut ranked: Vec<&InstallPackage> = packages
+            .iter()
+            .filter(|package| {
+                package_platform_compatible(package)
+                    && super::resolve::is_streaming_candidate(package)
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.unpacked_size
+                .cmp(&a.unpacked_size)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.version.cmp(&b.version))
+                .then_with(|| a.source.cmp(&b.source))
+        });
+        let top_keys: Vec<String> = ranked
+            .into_iter()
+            .map(install_pkg_key)
+            .take(super::fetch::DEFAULT_V2_STREAMING_CONCURRENCY)
+            .collect();
+        for key in top_keys.iter().rev() {
+            super::resolve::promote_fetch_candidate(&mut packages, key);
+        }
+        top_keys.into_iter().collect()
+    } else {
+        HashSet::new()
+    };
     let task = async move {
         let mut seen = HashSet::with_capacity(packages.len());
         let mut tasks = tokio::task::JoinSet::new();
@@ -757,7 +771,6 @@ pub(super) fn spawn_fetch_overlap_for_packages(
         let task_limit = fetch_overlap_queue_capacity(fetch_semaphore.available_permits());
 
         for package in packages {
-            let package_lane = streaming_lane.take();
             stats.selected_count = stats.selected_count.saturating_add(1);
             if !package_platform_compatible(&package) {
                 stats.skipped_platform_count = stats.skipped_platform_count.saturating_add(1);
@@ -773,6 +786,14 @@ pub(super) fn spawn_fetch_overlap_for_packages(
             ) {
                 continue;
             }
+            let qualifies_for_streaming = streamed_keys.contains(&install_pkg_key(&package))
+                || (super::resolve::is_streaming_candidate(&package)
+                    && package.unpacked_size.is_some_and(|size| {
+                        size.get() >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES
+                    }));
+            let package_lane = qualifies_for_streaming
+                .then(|| streaming_lane.clone())
+                .flatten();
             if tasks.len() >= task_limit {
                 let joined = tasks.join_next().await;
                 record_overlap_task(joined, &mut stats, &mut outcomes);

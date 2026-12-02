@@ -510,6 +510,17 @@ pub(crate) async fn run_recursive_workspace_install(
             lockfile_coordinator_ms,
             replay_check_ms,
         };
+        let _workspace_replay_prefetch = maybe_spawn_workspace_replay_prefetch(
+            lockfile_replay_ready,
+            &targets,
+            &workspace_root,
+            &lpm_root,
+            client,
+            &options,
+            locked_integrities.as_deref(),
+            &workspace_lockfile_coordinator,
+            &materialization_coordinator,
+        );
         let scheduler = async {
             let mut active_workspace = Arc::new(workspace);
             let target_count = targets.len();
@@ -1176,6 +1187,122 @@ async fn run_workspace_target_install(
         refreshed_workspace,
         deferred_after_install,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_spawn_workspace_replay_prefetch(
+    lockfile_replay_ready: bool,
+    targets: &[WorkspaceInstallTarget],
+    workspace_root: &Path,
+    lpm_root: &lpm_common::LpmRoot,
+    client: &RegistryClient,
+    options: &RecursiveInstallOptions,
+    locked_integrities: Option<&super::LockedIntegrities>,
+    workspace_lockfile_coordinator: &workspace_lockfile::WorkspaceLockfileCoordinator,
+    materialization_coordinator: &workspace_materialization::WorkspaceMaterializationCoordinator,
+) -> Option<super::fetch_overlap::FetchOverlapJoin> {
+    if !lockfile_replay_ready
+        || targets.len() <= 1
+        || options.offline
+        || !options.omit_policy.is_default()
+        || !super::fetch_overlap::lockfile_fetch_overlap_enabled(options.force)
+        || locked_integrities.is_some()
+        || targets
+            .iter()
+            .any(|target| target.path != workspace_root && target.path.join(".npmrc").exists())
+    {
+        return None;
+    }
+
+    let setup = super::setup::prepare_install_setup_context(super::setup::InstallSetupInput {
+        project_dir: workspace_root,
+        policy_project_dir: workspace_root,
+        firewall_bypass_root: Some(workspace_root),
+        json_output: options.json_output,
+        frozen_lockfile: options.frozen_lockfile,
+        allow_new: options.allow_new,
+        strict_peer_dependencies_override: options.strict_peer_dependencies_override,
+        linker_override: options.linker_override,
+        min_release_age_override: options.min_release_age_override,
+        min_release_age_exclude: &options.min_release_age_exclude,
+        timing: options.timing,
+    })
+    .ok()?;
+    if !setup.store_version.uses_virtual_store()
+        || setup.npm_firewall_mode.disables_tarball_prefetch()
+        || super::policy_extensions::policy_extensions_disable_tarball_prefetch(
+            &setup.policy_extension_configs,
+        )
+        || setup.socket_firewall.is_on()
+    {
+        return None;
+    }
+    let security_analysis_policy =
+        if crate::source_analysis_config::resolve_install_time_source_analysis(
+            &setup.global_config,
+            workspace_root,
+            options.json_output,
+        )
+        .ok()?
+        {
+            lpm_store::SecurityAnalysisPolicy::Enabled
+        } else {
+            lpm_store::SecurityAnalysisPolicy::Disabled
+        };
+    let route_table = super::load_install_route_table(workspace_root, client).ok()?;
+    let store = lpm_store::PackageStore::from_root_with_security_analysis_policy(
+        lpm_root,
+        security_analysis_policy,
+    );
+    let store_v2 = Arc::new(
+        lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
+            lpm_root,
+            setup.store_version,
+            setup.object_integrity_policy,
+            security_analysis_policy,
+        ),
+    );
+    let gate_stats = Arc::new(super::GateStats::default());
+    let prefetch_packages = workspace_lockfile_coordinator.unique_replay_packages_for_prefetch(
+        client,
+        &route_table,
+        &gate_stats,
+    );
+    if prefetch_packages.is_empty() {
+        return None;
+    }
+    // Probe the top largest packages before spawning: if they already exist in
+    // the virtual store, this is a warm replay and prefetch would only add stat work.
+    let probe_count = prefetch_packages.len().min(3);
+    let all_probed_present = prefetch_packages[..probe_count].iter().all(|package| {
+        package.integrity.as_deref().is_some_and(|integrity| {
+            let checked = store_v2.checked_pin(&package.name, &package.version, integrity);
+            store_v2
+                .paths()
+                .object_dir(checked.as_deref().unwrap_or(integrity))
+                .is_ok_and(|dir| dir.exists())
+        })
+    });
+    if all_probed_present {
+        return None;
+    }
+    let streaming_fetch = std::env::var("LPM_STREAM_FETCH").map_or(true, |v| v != "0");
+    Some(super::fetch_overlap::spawn_fetch_overlap_for_packages(
+        prefetch_packages,
+        Arc::new(client.clone_with_config()),
+        route_table,
+        store,
+        Some(store_v2),
+        materialization_coordinator.fetch_semaphore(),
+        super::FetchCoordinator::process_global(),
+        workspace_root.to_path_buf(),
+        gate_stats,
+        materialization_coordinator.fetch_extract_limiter(true),
+        lpm_registry::ManagedInstallAccounting,
+        streaming_fetch,
+        super::ArtifactSelection::LockfileReplay,
+        Some(materialization_coordinator.v2_streaming_lane()),
+    ))
 }
 
 fn resolve_workspace_install_concurrency(
