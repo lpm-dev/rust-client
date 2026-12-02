@@ -167,7 +167,7 @@ test("the focused macOS suite runs the workflow tests with macOS-specific code, 
   assert.match(ciStep(job, "Choose the macOS workflow tests") ?? "", /scripts\/ci\/macos-workflow-tests\.sh\b/);
 });
 
-test("macOS clippy, keychain and app bundle checks run beside the workspace tests", () => {
+test("macOS clippy, release warnings, keychain and app bundle checks run beside the workspace tests", () => {
   const job = ciJob(readCiWorkflow(), "macos-build-checks");
   assert.ok(job, "missing macos-build-checks job");
   assert.match(job, /^    needs: plan$/m, "the build checks must not wait for the workspace tests");
@@ -310,8 +310,7 @@ function retriedBy() {
 }
 
 function retryCondition(job) {
-  return `\${{ !cancelled() && (needs.${job}.result == 'abandoned' || ` +
-    `(needs.${job}.result == 'cancelled' && needs.${job}.outputs.started != 'true')) }}`;
+  return `\${{ !cancelled() && needs.${job}.result == 'abandoned' }}`;
 }
 
 function planJobs(group) {
@@ -405,7 +404,9 @@ test("the CI gate gives the verdict after every gated job, whatever their result
   assert.ok(gate, "missing CI gate");
   assert.match(gate, /^    name: CI gate$/m, "branch protection requires the check by this name");
   assert.match(gate, /^    if: \$\{\{ always\(\) && !github\.event\.pull_request\.draft \}\}$/m);
-  assert.match(gate, /^    permissions:\n      checks: read\n      contents: read\n      pull-requests: read\n/m);
+  // Reading the run's jobs tells the gate whether a retried macOS job's first
+  // attempt ever got a runner.
+  assert.match(gate, /^    permissions:\n      actions: read\n      checks: read\n      contents: read\n      pull-requests: read\n/m);
   assert.ok(!ciJob(ci, "follow"), "a separate wait job leaves time between the last queue read and the verdict");
   const needs = gate.match(/^    needs: \[([^\]]+)\]$/m)?.[1].split(",").map((job) => job.trim()).sort();
   const gated = ["plan", ...planJobs("TIER"), ...planJobs("PLATFORM"), ...planJobs("POST_MERGE"), ...Object.values(retriedBy())].sort();

@@ -117,7 +117,7 @@ jobs:
 
   macos-workspace-tests-retry:
     needs: macos-workspace-tests
-    if: ${{ !cancelled() && (needs.macos-workspace-tests.result == 'abandoned' || (needs.macos-workspace-tests.result == 'cancelled' && needs.macos-workspace-tests.outputs.started != 'true')) }}
+    if: ${{ !cancelled() && needs.macos-workspace-tests.result == 'abandoned' }}
     uses: ./.github/workflows/macos-workspace-tests.yml
 
   release-check:
@@ -574,15 +574,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.tier == 'true'
     name: macOS clippy, release warnings, keychain and app bundle checks
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 60
-    outputs:
-      started: ${{ steps.started.outputs.started }}
     steps: &macos-build-checks-steps
-      - name: Mark the job started
-        id: started
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
@@ -634,12 +628,10 @@ jobs:
 
   macos-build-checks-retry:
     needs: macos-build-checks
-    if: ${{ !cancelled() && (needs.macos-build-checks.result == 'abandoned' || (needs.macos-build-checks.result == 'cancelled' && needs.macos-build-checks.outputs.started != 'true')) }}
+    if: ${{ !cancelled() && needs.macos-build-checks.result == 'abandoned' }}
     name: macOS clippy, release warnings, keychain and app bundle checks (retry)
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 60
-    outputs:
-      started: ${{ steps.started.outputs.started }}
     steps: *macos-build-checks-steps
 
   osv-live:
@@ -955,6 +947,7 @@ jobs:
     # at 160, so its verdict is still reported in time.
     timeout-minutes: 170
     permissions:
+      actions: read
       checks: read
       contents: read
       pull-requests: read

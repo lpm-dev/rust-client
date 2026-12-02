@@ -425,31 +425,13 @@ jobs:
       actions: read
       contents: read
     steps:
-      - name: Require successful CI for the exact candidate commit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Require the exact candidate commit to have passed the CI gate on main
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          runs=$(gh api --method GET \
-            "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
-            -f branch=main \
-            -f event=push \
-            -f head_sha="$GITHUB_SHA" \
-            -f status=success \
-            -f per_page=100)
-          count=$(printf '%s' "$runs" | jq '[.workflow_runs[] | select(
-            .head_sha == env.GITHUB_SHA and
-            .head_branch == "main" and
-            .event == "push" and
-            .status == "completed" and
-            .conclusion == "success" and
-            .head_repository.full_name == env.GITHUB_REPOSITORY
-          )] | length')
-          if [ "$count" -lt 1 ]; then
-            echo "::error::The exact candidate commit must pass the main CI workflow before release construction starts."
-            exit 1
-          fi
-          echo "Reusing successful main CI verification for $GITHUB_SHA."
+          node npm/release/verify-candidate-ci.mjs --repository "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA"
 
   release-preflight:
     needs: release-metadata

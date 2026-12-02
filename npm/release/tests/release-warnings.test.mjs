@@ -32,7 +32,14 @@ test("PR CI rejects release-profile warnings on every supported operating system
   const macos = job(ci, "macos-build-checks", "macos-build-checks-retry");
   const step = macos.match(/^      - name: Check release binaries without warnings\n((?:        .*\n)+)/m)?.[1] ?? "";
   assert.match(step, /^        env:\n          RUSTFLAGS: "-D warnings"\n/m);
+  assert.doesNotMatch(step, /^        (?:if|continue-on-error):/m, "a release warning must fail the job");
   assert.match(step, /^        run: cargo check --locked --release -p lpm-cli -p lpm-sandbox --bins$/m);
+  // A warning that only the release image's SDK raises must fail here, not
+  // in release construction.
+  const release = job(workflow("release.yml"), "build", "notarize-macos");
+  const image = release.match(/^ {10}- target: aarch64-apple-darwin\n {12}os: (\S+)$/m)?.[1];
+  assert.ok(image, "release.yml no longer builds aarch64-apple-darwin");
+  assert.equal(macos.match(/^ {4}runs-on: (\S+)$/m)?.[1], image);
 });
 
 test("native release builds reject compiler warnings for the CLI and sandbox helper", () => {

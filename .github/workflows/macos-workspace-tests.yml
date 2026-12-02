@@ -10,9 +10,6 @@ on:
           pull request. full runs every test, as release verification does.
         type: string
         default: focused
-    outputs:
-      started:
-        value: ${{ jobs.verify.outputs.started }}
 
 permissions:
   contents: read
@@ -32,13 +29,7 @@ jobs:
     # The 3-core runner's build time varies several-fold between runs of the
     # same commit: a cold full build has taken from 5 to 35 minutes.
     timeout-minutes: ${{ inputs.suite == 'full' && 90 || 60 }}
-    outputs:
-      started: ${{ steps.started.outputs.started }}
     steps:
-      - name: Mark the job started
-        id: started
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-
       - name: Check the suite
         env:
           SUITE: ${{ inputs.suite }}
