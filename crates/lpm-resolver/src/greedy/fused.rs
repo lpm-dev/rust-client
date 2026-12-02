@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tracing::Instrument as _;
 
 const EXACT_DOCUMENT_CONCURRENCY_MULTIPLIER: usize = 4;
-const MAX_SELECTED_HISTORY_CONCURRENCY: usize = 32;
+const MAX_EXACT_DOCUMENT_CONCURRENCY: usize = 96;
 
 /// Command-scoped permit pool shared by importer-local resolver passes.
 #[derive(Clone)]
@@ -40,7 +40,7 @@ impl SharedMetadataConcurrency {
         let limit = limit.clamp(1, crate::MAX_NPM_FANOUT);
         let exact_document_limit = limit
             .saturating_mul(EXACT_DOCUMENT_CONCURRENCY_MULTIPLIER)
-            .min(MAX_SELECTED_HISTORY_CONCURRENCY);
+            .min(MAX_EXACT_DOCUMENT_CONCURRENCY);
         Self {
             semaphore: Arc::new(tokio::sync::Semaphore::new(limit)),
             exact_document_semaphore: Arc::new(tokio::sync::Semaphore::new(exact_document_limit)),
@@ -97,7 +97,7 @@ mod shared_metadata_concurrency_tests {
         assert_eq!(concurrency.limit(), crate::MAX_NPM_FANOUT);
         assert_eq!(
             concurrency.exact_document_limit(),
-            MAX_SELECTED_HISTORY_CONCURRENCY
+            MAX_EXACT_DOCUMENT_CONCURRENCY
         );
     }
 
@@ -767,6 +767,128 @@ struct PendingMetadataFetch {
     trace_metadata_fetches: bool,
     telemetry: Arc<MetadataFetchTelemetry>,
     queued_at: Instant,
+    defer_to_background: bool,
+}
+
+#[derive(Default)]
+struct PendingDemandQueue {
+    priority: VecDeque<PendingMetadataFetch>,
+    deferred: VecDeque<PendingMetadataFetch>,
+}
+
+impl PendingDemandQueue {
+    #[inline]
+    fn push(&mut self, item: PendingMetadataFetch, defer: bool) {
+        if defer {
+            self.deferred.push_back(item);
+        } else {
+            self.priority.push_back(item);
+        }
+    }
+
+    #[inline]
+    fn pop_next(&mut self) -> Option<PendingMetadataFetch> {
+        self.priority
+            .pop_front()
+            .or_else(|| self.deferred.pop_front())
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.priority.is_empty() && self.deferred.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn len(&self) -> usize {
+        self.priority.len() + self.deferred.len()
+    }
+}
+
+fn current_host_npm_os() -> Option<&'static str> {
+    match std::env::consts::OS {
+        "macos" => Some("darwin"),
+        "linux" => Some("linux"),
+        "windows" => Some("win32"),
+        "freebsd" => Some("freebsd"),
+        "openbsd" => Some("openbsd"),
+        "netbsd" => Some("netbsd"),
+        "android" => Some("android"),
+        "solaris" | "illumos" => Some("sunos"),
+        "aix" => Some("aix"),
+        _ => None,
+    }
+}
+
+fn current_host_npm_cpu() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "aarch64" => Some("arm64"),
+        "x86_64" => Some("x64"),
+        "x86" => Some("ia32"),
+        "arm" => Some("arm"),
+        "powerpc64" => Some("ppc64"),
+        "s390x" => Some("s390x"),
+        "riscv64" => Some("riscv64"),
+        "loongarch64" => Some("loong64"),
+        "mips64" => Some("mips64el"),
+        _ => None,
+    }
+}
+
+fn is_likely_foreign_platform_package_for_host(
+    name: &str,
+    host_os: Option<&str>,
+    host_cpu: Option<&str>,
+) -> bool {
+    const KNOWN_OS: &[&str] = &[
+        "darwin",
+        "linux",
+        "win32",
+        "freebsd",
+        "openbsd",
+        "netbsd",
+        "android",
+        "sunos",
+        "aix",
+        "openharmony",
+    ];
+    const KNOWN_CPU: &[&str] = &[
+        "arm64", "x64", "ia32", "arm", "ppc64", "s390x", "riscv64", "loong64", "mips64el",
+    ];
+
+    let unscoped = name.rsplit_once('/').map_or(name, |(_, rest)| rest);
+    let mut saw_os = false;
+    let mut matched_os = false;
+    let mut saw_cpu = false;
+    let mut matched_cpu = false;
+
+    for token in unscoped.split('-') {
+        if KNOWN_OS
+            .iter()
+            .any(|known| token.eq_ignore_ascii_case(known))
+        {
+            saw_os = true;
+            if host_os.is_some_and(|os| token.eq_ignore_ascii_case(os)) {
+                matched_os = true;
+            }
+        }
+        if KNOWN_CPU
+            .iter()
+            .any(|known| token.eq_ignore_ascii_case(known))
+        {
+            saw_cpu = true;
+            if host_cpu.is_some_and(|cpu| token.eq_ignore_ascii_case(cpu)) {
+                matched_cpu = true;
+            }
+        }
+    }
+
+    (saw_os && !matched_os) || (saw_cpu && !matched_cpu)
+}
+
+#[inline]
+fn is_likely_foreign_platform_package(name: &str) -> bool {
+    is_likely_foreign_platform_package_for_host(name, current_host_npm_os(), current_host_npm_cpu())
 }
 
 const MAX_PREFETCHED_READY_CACHE: usize = 256;
@@ -830,8 +952,8 @@ struct MetadataFetchScheduler {
     prefetched_ready: AHashMap<CanonicalKey, FetchResult>,
     promoted_prefetches: AHashMap<CanonicalKey, Vec<PromotedPrefetch>>,
     prefetch_cap: usize,
-    pending: VecDeque<PendingMetadataFetch>,
-    pending_exact_documents: VecDeque<PendingMetadataFetch>,
+    pending: PendingDemandQueue,
+    pending_exact_documents: PendingDemandQueue,
     ready: VecDeque<(MetadataFetchKey, FetchResult)>,
     fallback_metadata: Arc<FallbackMetadata>,
 }
@@ -884,8 +1006,8 @@ impl MetadataFetchScheduler {
             prefetched_ready: AHashMap::new(),
             promoted_prefetches: AHashMap::new(),
             prefetch_cap,
-            pending: VecDeque::new(),
-            pending_exact_documents: VecDeque::new(),
+            pending: PendingDemandQueue::default(),
+            pending_exact_documents: PendingDemandQueue::default(),
             ready: VecDeque::new(),
             fallback_metadata: Arc::default(),
         }
@@ -1117,12 +1239,30 @@ impl MetadataFetchScheduler {
         exact_version: Option<String>,
         include_speculation: bool,
     ) {
-        self.enqueue_preferred(
+        self.enqueue_with_options(
             dispatch,
             canonical,
             exact_version,
             include_speculation,
             None,
+            false,
+        );
+    }
+
+    fn enqueue_deferred(
+        &mut self,
+        dispatch: &MetadataFetchDispatch<'_>,
+        canonical: CanonicalKey,
+        exact_version: Option<String>,
+        include_speculation: bool,
+    ) {
+        self.enqueue_with_options(
+            dispatch,
+            canonical,
+            exact_version,
+            include_speculation,
+            None,
+            true,
         );
     }
 
@@ -1133,6 +1273,25 @@ impl MetadataFetchScheduler {
         exact_version: Option<String>,
         include_speculation: bool,
         preferred_range: Option<NpmRange>,
+    ) {
+        self.enqueue_with_options(
+            dispatch,
+            canonical,
+            exact_version,
+            include_speculation,
+            preferred_range,
+            false,
+        );
+    }
+
+    fn enqueue_with_options(
+        &mut self,
+        dispatch: &MetadataFetchDispatch<'_>,
+        canonical: CanonicalKey,
+        exact_version: Option<String>,
+        include_speculation: bool,
+        preferred_range: Option<NpmRange>,
+        defer_to_background: bool,
     ) {
         let timeline = dispatch
             .timeline
@@ -1186,6 +1345,7 @@ impl MetadataFetchScheduler {
                 trace_metadata_fetches: dispatch.trace_metadata_fetches,
                 telemetry: Arc::clone(dispatch.telemetry),
                 queued_at: Instant::now(),
+                defer_to_background,
             };
             self.promoted_prefetches
                 .entry(canonical)
@@ -1224,6 +1384,7 @@ impl MetadataFetchScheduler {
             trace_metadata_fetches: dispatch.trace_metadata_fetches,
             telemetry: Arc::clone(dispatch.telemetry),
             queued_at: Instant::now(),
+            defer_to_background,
         };
         self.enqueue_pending_demand(pending);
     }
@@ -1236,6 +1397,14 @@ impl MetadataFetchScheduler {
                 &pending.canonical,
                 &pending.policy,
             );
+        if pending.defer_to_background {
+            if exact_document_lane {
+                self.pending_exact_documents.push(pending, true);
+            } else {
+                self.pending.push(pending, true);
+            }
+            return;
+        }
         let semaphore = if exact_document_lane {
             &self.exact_document_semaphore
         } else {
@@ -1249,9 +1418,9 @@ impl MetadataFetchScheduler {
                     .semaphore_wait_count
                     .fetch_add(1, Ordering::Relaxed);
                 if exact_document_lane {
-                    self.pending_exact_documents.push_back(pending);
+                    self.pending_exact_documents.push(pending, false);
                 } else {
-                    self.pending.push_back(pending);
+                    self.pending.push(pending, false);
                 }
             }
             Err(tokio::sync::TryAcquireError::Closed) => {
@@ -1410,7 +1579,7 @@ impl MetadataFetchScheduler {
                     panic!("metadata semaphore must outlive the resolver")
                 }
             };
-            let pending = self.pending.pop_front().expect("checked non-empty");
+            let pending = self.pending.pop_next().expect("checked non-empty");
             self.spawn(pending, permit);
         }
         while !self.pending_exact_documents.is_empty() {
@@ -1423,7 +1592,7 @@ impl MetadataFetchScheduler {
             };
             let pending = self
                 .pending_exact_documents
-                .pop_front()
+                .pop_next()
                 .expect("checked non-empty");
             self.spawn(pending, permit);
         }
@@ -1451,7 +1620,7 @@ impl MetadataFetchScheduler {
                             .acquire_owned()
                             .await
                             .expect("metadata semaphore must outlive the resolver");
-                        (self.pending.pop_front().expect("checked non-empty"), permit)
+                        (self.pending.pop_next().expect("checked non-empty"), permit)
                     }
                     (true, false) => {
                         let permit = Arc::clone(&self.exact_document_semaphore)
@@ -1460,7 +1629,7 @@ impl MetadataFetchScheduler {
                             .expect("exact document semaphore must outlive the resolver");
                         (
                             self.pending_exact_documents
-                                .pop_front()
+                                .pop_next()
                                 .expect("checked non-empty"),
                             permit,
                         )
@@ -1471,11 +1640,11 @@ impl MetadataFetchScheduler {
                             Arc::clone(&self.exact_document_semaphore).acquire_owned();
                         tokio::select! {
                             permit = metadata_permit => (
-                                self.pending.pop_front().expect("checked non-empty"),
+                                self.pending.pop_next().expect("checked non-empty"),
                                 permit.expect("metadata semaphore must outlive the resolver"),
                             ),
                             permit = exact_document_permit => (
-                                self.pending_exact_documents.pop_front().expect("checked non-empty"),
+                                self.pending_exact_documents.pop_next().expect("checked non-empty"),
                                 permit.expect("exact document semaphore must outlive the resolver"),
                             ),
                         }
@@ -2151,6 +2320,138 @@ mod metadata_fetch_scheduler_tests {
             .expect("task join");
         let fetched = result.expect("exact prefetch result");
         assert!(fetched.info.version_view("1.2.3").is_some());
+        server.verify().await;
+    }
+
+    #[test]
+    fn foreign_platform_package_classifier_identifies_host_vs_foreign_binaries() {
+        assert!(!is_likely_foreign_platform_package_for_host(
+            "@next/swc-darwin-arm64",
+            Some("darwin"),
+            Some("arm64"),
+        ));
+        assert!(is_likely_foreign_platform_package_for_host(
+            "@next/swc-win32-x64-msvc",
+            Some("darwin"),
+            Some("arm64"),
+        ));
+        assert!(is_likely_foreign_platform_package_for_host(
+            "@esbuild/linux-arm64",
+            Some("darwin"),
+            Some("arm64"),
+        ));
+        assert!(is_likely_foreign_platform_package_for_host(
+            "@esbuild/darwin-x64",
+            Some("darwin"),
+            Some("arm64"),
+        ));
+        assert!(!is_likely_foreign_platform_package_for_host(
+            "@esbuild/linux-arm64",
+            Some("linux"),
+            Some("arm64"),
+        ));
+        assert!(!is_likely_foreign_platform_package_for_host(
+            "@tailwindcss/oxide-wasm32-wasi",
+            Some("darwin"),
+            Some("arm64"),
+        ));
+        assert!(!is_likely_foreign_platform_package_for_host(
+            "fsevents",
+            Some("darwin"),
+            Some("arm64"),
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scheduler_prioritizes_host_packages_ahead_of_deferred_foreign_optional_packages() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let foreign_body = serde_json::json!({
+            "name": "foreign-bin",
+            "version": "1.0.0",
+            "dist": {
+                "tarball": format!("{}/foreign-bin/-/foreign-bin-1.0.0.tgz", server.uri()),
+                "integrity": "sha512-foreign"
+            }
+        });
+        let host_body = serde_json::json!({
+            "name": "host-bin",
+            "version": "1.0.0",
+            "dist": {
+                "tarball": format!("{}/host-bin/-/host-bin-1.0.0.tgz", server.uri()),
+                "integrity": "sha512-host"
+            }
+        });
+        Mock::given(method("GET"))
+            .and(path("/foreign-bin/1.0.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(foreign_body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/host-bin/1.0.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(host_body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cache_dir = tempfile::tempdir().expect("cache dir");
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(Some(cache_dir.path().to_path_buf())),
+        );
+        let route_table = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let policy = ResolverPolicy::default();
+        let telemetry = Arc::new(MetadataFetchTelemetry::default());
+        let dispatch = MetadataFetchDispatch {
+            timeline: None,
+            client: &client,
+            route_table: &route_table,
+            telemetry: &telemetry,
+            policy: &policy,
+            trace_metadata_fetches: false,
+        };
+        let metadata_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let exact_document_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut scheduler =
+            MetadataFetchScheduler::new(Arc::clone(&metadata_semaphore), exact_document_semaphore);
+
+        // Enqueue foreign first, then host: host must claim the single permit first.
+        scheduler.enqueue_deferred(
+            &dispatch,
+            CanonicalKey::npm("foreign-bin"),
+            Some("1.0.0".to_string()),
+            false,
+        );
+        scheduler.enqueue(
+            &dispatch,
+            CanonicalKey::npm("host-bin"),
+            Some("1.0.0".to_string()),
+            false,
+        );
+        assert_eq!(scheduler.spawned_len(), 1);
+        assert_eq!(scheduler.queued_len(), 1);
+
+        let (first_key, first_res) =
+            tokio::time::timeout(Duration::from_secs(2), scheduler.join_next())
+                .await
+                .expect("first fetch should complete")
+                .expect("first item")
+                .expect("first task join");
+        assert!(first_res.is_ok());
+        assert_eq!(first_key.canonical, CanonicalKey::npm("host-bin"));
+
+        let (second_key, second_res) =
+            tokio::time::timeout(Duration::from_secs(2), scheduler.join_next())
+                .await
+                .expect("second fetch should complete")
+                .expect("second item")
+                .expect("second task join");
+        assert!(second_res.is_ok());
+        assert_eq!(second_key.canonical, CanonicalKey::npm("foreign-bin"));
         server.verify().await;
     }
 }
@@ -3105,6 +3406,8 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
                             counted_metadata_edge_misses.insert(request.clone());
                         }
                     }
+                    let defer_foreign_optional = edge.behavior.optional
+                        && matches!(&canonical, CanonicalKey::Npm { name } if is_likely_foreign_platform_package(name));
                     parked.entry(request).or_default().push(edge);
                     let worker_name = match &canonical {
                         CanonicalKey::Npm { name }
@@ -3126,13 +3429,22 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
                             worker_batch_candidates.push((canonical, worker_name));
                         }
                     } else if new_fetch {
-                        spawn_metadata_fetch_job(
-                            &mut metadata_jobs,
-                            &metadata_dispatch,
-                            canonical,
-                            exact_version,
-                            spec_tx.is_some(),
-                        );
+                        if defer_foreign_optional {
+                            metadata_jobs.enqueue_deferred(
+                                &metadata_dispatch,
+                                canonical,
+                                exact_version,
+                                spec_tx.is_some(),
+                            );
+                        } else {
+                            spawn_metadata_fetch_job(
+                                &mut metadata_jobs,
+                                &metadata_dispatch,
+                                canonical,
+                                exact_version,
+                                spec_tx.is_some(),
+                            );
+                        }
                         dispatcher_rpc_count += 1;
                     }
                     continue;

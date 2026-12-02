@@ -285,6 +285,7 @@ impl WorkspaceLockfileCoordinator {
         client: &lpm_registry::RegistryClient,
         route_table: &lpm_registry::route::RouteTable,
         gate_stats: &super::GateStats,
+        dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
     ) -> Vec<super::InstallPackage> {
         let Some(existing) = self.existing.as_ref() else {
             return Vec::new();
@@ -306,7 +307,15 @@ impl WorkspaceLockfileCoordinator {
             ) {
                 continue;
             }
-            if lp.integrity.as_deref().is_none_or(str::is_empty) || lp.node_engine.is_some() {
+            if lp.integrity.as_deref().is_none_or(str::is_empty) {
+                continue;
+            }
+            if lp.optional && dependency_engine_policy.skips_optional_mismatches() {
+                continue;
+            }
+            if !dependency_engine_policy
+                .allows_dependency_materialization_on_runtime(lp.node_engine.as_deref())
+            {
                 continue;
             }
             let package = super::lockfile::locked_package_to_install_package(
@@ -2784,7 +2793,8 @@ mod tests {
         engine_gated.integrity = Some(sri(b"engine"));
         engine_gated.tarball =
             Some("https://registry.npmjs.org/engine-pkg/-/engine-pkg-1.0.0.tgz".into());
-        engine_gated.node_engine = Some(">=22".into());
+        engine_gated.unpacked_size = std::num::NonZeroU64::new(40 * 1024 * 1024);
+        engine_gated.node_engine = Some(">=18".into());
 
         let mut app_a = lpm_lockfile::Lockfile::new();
         add_exact_root(&mut app_a, "small-pkg", "1.0.0", small.clone());
@@ -2806,9 +2816,21 @@ mod tests {
         let routes =
             lpm_registry::route::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
         let gate_stats = super::super::GateStats::default();
-        let prefetched =
-            coordinator.unique_replay_packages_for_prefetch(&client, &routes, &gate_stats);
+        let dependency_engine_policy = crate::engine_check::prepare_dependency_policy_in_context(
+            dir.path(),
+            dir.path(),
+            true,
+            true,
+            crate::engine_check::NodeVersionReuse::recorded(None),
+        )
+        .unwrap();
+        let prefetched = coordinator.unique_replay_packages_for_prefetch(
+            &client,
+            &routes,
+            &gate_stats,
+            &dependency_engine_policy,
+        );
         let names: Vec<&str> = prefetched.iter().map(|pkg| pkg.name.as_str()).collect();
-        assert_eq!(names, vec!["huge-pkg", "small-pkg"]);
+        assert_eq!(names, vec!["huge-pkg", "engine-pkg", "small-pkg"]);
     }
 }

@@ -521,7 +521,13 @@ pub(crate) async fn run_recursive_workspace_install(
             &workspace_lockfile_coordinator,
             &materialization_coordinator,
         );
+        let has_workspace_replay_prefetch = _workspace_replay_prefetch.is_some();
         let scheduler = async {
+            if has_workspace_replay_prefetch {
+                // Let the deduplicated LPT prefetch task enqueue the largest tarballs
+                // onto the shared fetch semaphore before member replays flood it.
+                tokio::task::yield_now().await;
+            }
             let mut active_workspace = Arc::new(workspace);
             let target_count = targets.len();
             let replay_package_counts = lockfile_replay_ready.then(|| {
@@ -1249,6 +1255,16 @@ fn maybe_spawn_workspace_replay_prefetch(
         } else {
             lpm_store::SecurityAnalysisPolicy::Disabled
         };
+    let dependency_engine_policy = crate::engine_check::prepare_dependency_policy_in_context(
+        workspace_root,
+        workspace_root,
+        options.no_engine_strict,
+        options.json_output,
+        crate::engine_check::NodeVersionReuse::recorded(
+            super::state::observed_node_from_install_state(workspace_root),
+        ),
+    )
+    .ok()?;
     let route_table = super::load_install_route_table(workspace_root, client).ok()?;
     let store = lpm_store::PackageStore::from_root_with_security_analysis_policy(
         lpm_root,
@@ -1267,6 +1283,7 @@ fn maybe_spawn_workspace_replay_prefetch(
         client,
         &route_table,
         &gate_stats,
+        &dependency_engine_policy,
     );
     if prefetch_packages.is_empty() {
         return None;

@@ -26,6 +26,7 @@ pub(in crate::commands::install) fn prioritize_fetch_schedule(packages: &mut [In
 }
 
 const LARGE_FETCH_SCHEDULE_BYTES: u64 = 8 * 1024 * 1024;
+const SECONDARY_STREAMING_CANDIDATE_MIN_BYTES: u64 = 4 * 1024 * 1024;
 
 fn large_fetch_size_bucket(package: &InstallPackage) -> u64 {
     package
@@ -102,6 +103,13 @@ pub(in crate::commands::install) async fn reserve_v2_streaming_candidates(
     let mut selected = Vec::with_capacity(limit.min(ranked.len()));
     let mut seen_keys = HashSet::with_capacity(limit.min(ranked.len()));
     for package in ranked {
+        if !selected.is_empty()
+            && !package
+                .unpacked_size
+                .is_some_and(|size| size.get() >= SECONDARY_STREAMING_CANDIDATE_MIN_BYTES)
+        {
+            break;
+        }
         let key = install_pkg_key(package);
         if !seen_keys.insert(key.clone()) {
             continue;

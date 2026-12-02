@@ -350,6 +350,14 @@ fn materialize_into_portable_with_integrity_inner(
     warm_source: bool,
     allow_parallel_files: bool,
 ) -> Result<TreeMetadataDigests, LpmError> {
+    if allow_parallel_files {
+        return materialize_tree_parallel_with_integrity(
+            src,
+            dst,
+            allow_source_symlinks,
+            warm_source,
+        );
+    }
     let mut metadata = TreeMetadataBuilder::new();
     materialize_into_inner_impl(
         src,
@@ -359,9 +367,167 @@ fn materialize_into_portable_with_integrity_inner(
         allow_source_symlinks,
         false,
         warm_source,
-        allow_parallel_files,
+        false,
         Some(&mut metadata),
     )?;
+    Ok(metadata.finish())
+}
+
+enum MaterializeWalkEvent {
+    DirEnter(PathBuf),
+    DirExit(PathBuf),
+    File(usize),
+    Symlink { src: PathBuf, dst: PathBuf },
+}
+
+fn collect_materialize_tree_plan(
+    root: &Path,
+    src: &Path,
+    dst: &Path,
+    allow_source_symlinks: bool,
+    files: &mut Vec<(PathBuf, PathBuf)>,
+    events: &mut Vec<MaterializeWalkEvent>,
+) -> Result<(), LpmError> {
+    std::fs::create_dir_all(dst).map_err(|e| {
+        LpmError::Store(format!(
+            "failed to create virtual-store link package dir at {}: {e}",
+            dst.display()
+        ))
+    })?;
+
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(src).map_err(|e| {
+        LpmError::Store(format!(
+            "failed to read virtual-store source object dir {}: {e}",
+            src.display()
+        ))
+    })? {
+        let entry = entry.map_err(|e| {
+            LpmError::Store(format!("failed to enumerate virtual-store source dir: {e}"))
+        })?;
+        let file_type = entry.file_type().map_err(|e| {
+            LpmError::Store(format!(
+                "failed to stat virtual-store source entry {}: {e}",
+                entry.path().display()
+            ))
+        })?;
+        entries.push((entry.file_name(), file_type));
+    }
+    entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+
+    for (name, file_type) in entries {
+        if is_object_metadata_sidecar_name(root, src, &name) {
+            continue;
+        }
+        let src_path = src.join(&name);
+        let dst_path = dst.join(&name);
+        if file_type.is_dir() {
+            events.push(MaterializeWalkEvent::DirEnter(dst_path.clone()));
+            collect_materialize_tree_plan(
+                root,
+                &src_path,
+                &dst_path,
+                allow_source_symlinks,
+                files,
+                events,
+            )?;
+            events.push(MaterializeWalkEvent::DirExit(dst_path));
+        } else if file_type.is_symlink() {
+            if !allow_source_symlinks {
+                let target = std::fs::read_link(&src_path).unwrap_or_default();
+                return Err(LpmError::Store(format!(
+                    "refusing virtual-store symlink entry {} → {}; symlinks must not appear under objects/",
+                    src_path.display(),
+                    target.display(),
+                )));
+            }
+            events.push(MaterializeWalkEvent::Symlink {
+                src: src_path,
+                dst: dst_path,
+            });
+        } else {
+            let slot = files.len();
+            files.push((src_path, dst_path));
+            events.push(MaterializeWalkEvent::File(slot));
+        }
+    }
+    Ok(())
+}
+
+fn materialize_tree_parallel_with_integrity(
+    src: &Path,
+    dst: &Path,
+    allow_source_symlinks: bool,
+    warm_source: bool,
+) -> Result<TreeMetadataDigests, LpmError> {
+    let mut files = Vec::new();
+    let mut events = Vec::new();
+    collect_materialize_tree_plan(
+        src,
+        src,
+        dst,
+        allow_source_symlinks,
+        &mut files,
+        &mut events,
+    )?;
+
+    let workers = if files.len() >= PARALLEL_MATERIALIZE_FILES_MIN {
+        lpm_common::resources::effective_cpu_count().clamp(1, PARALLEL_MATERIALIZE_MAX_WORKERS)
+    } else {
+        1
+    };
+    let file_metas = if workers > 1 {
+        materialize_regular_files_parallel(&files, warm_source, workers)?
+    } else {
+        let mut metas = Vec::with_capacity(files.len());
+        for (src_path, dst_path) in &files {
+            metas.push(materialize_regular_file(src_path, dst_path, warm_source)?);
+        }
+        metas
+    };
+
+    let mut metadata = TreeMetadataBuilder::new();
+    let mut dir_stack: Vec<usize> = Vec::new();
+    for event in events {
+        match event {
+            MaterializeWalkEvent::DirEnter(dst_path) => {
+                let record = metadata.reserve(dst, &dst_path, TreeMetadataKind::Directory)?;
+                dir_stack.push(record);
+            }
+            MaterializeWalkEvent::DirExit(dst_path) => {
+                let record = dir_stack.pop().ok_or_else(|| {
+                    LpmError::Store("unbalanced directory walk stack during materialization".into())
+                })?;
+                metadata.refresh(record, &dst_path, Vec::new())?;
+            }
+            MaterializeWalkEvent::File(slot) => {
+                let (_, dst_path) = &files[slot];
+                if let Some(dst_meta) = &file_metas[slot] {
+                    metadata.record_with_metadata(
+                        dst,
+                        dst_path,
+                        TreeMetadataKind::File,
+                        dst_meta,
+                        Vec::new(),
+                    )?;
+                } else {
+                    metadata.record(dst, dst_path, TreeMetadataKind::File, Vec::new())?;
+                }
+            }
+            MaterializeWalkEvent::Symlink {
+                src: src_path,
+                dst: dst_path,
+            } => {
+                materialize_symlink_entry(
+                    &src_path,
+                    &dst_path,
+                    dst,
+                    allow_source_symlinks,
+                    Some(&mut metadata),
+                )?;
+            }
+        }
+    }
     Ok(metadata.finish())
 }
 
@@ -425,7 +591,7 @@ pub(crate) fn materialize_into_inner(
 }
 
 const PARALLEL_MATERIALIZE_FILES_MIN: usize = 64;
-const PARALLEL_MATERIALIZE_MAX_WORKERS: usize = 4;
+const PARALLEL_MATERIALIZE_MAX_WORKERS: usize = 6;
 
 #[allow(clippy::too_many_arguments)]
 fn materialize_into_inner_impl(
@@ -1630,6 +1796,50 @@ mod parallel_fallback_tests {
                 std::fs::read_to_string(dst_path).unwrap(),
                 format!("export const x = {idx};\n")
             );
+        }
+        assert_eq!(
+            ACTIVE_MATERIALIZE_HELPERS.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn whole_tree_parallel_materialization_handles_nested_subdirectories_with_valid_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst_parallel = dir.path().join("dst-parallel");
+        std::fs::create_dir_all(&src).unwrap();
+        // 16 subdirs x 6 files = 96 regular files: no single directory reaches
+        // PARALLEL_MATERIALIZE_FILES_MIN, but the package tree as a whole does.
+        for sub in 0..16 {
+            let sub_dir = src.join(format!("dir-{sub:02}")).join("nested");
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            for idx in 0..6 {
+                std::fs::write(
+                    sub_dir.join(format!("mod-{idx}.js")),
+                    format!("export const v = {sub}_{idx};\n"),
+                )
+                .unwrap();
+            }
+        }
+
+        let digests =
+            materialize_into_portable_with_integrity_inner(&src, &dst_parallel, false, false, true)
+                .expect("whole-tree parallel materialization should succeed");
+        let recomputed = crate::v2::tree_hash::compute_tree_metadata_integrity(&dst_parallel)
+            .expect("recomputed tree metadata hash");
+        assert_eq!(digests.metadata, recomputed);
+        for sub in 0..16 {
+            for idx in 0..6 {
+                let p = dst_parallel
+                    .join(format!("dir-{sub:02}"))
+                    .join("nested")
+                    .join(format!("mod-{idx}.js"));
+                assert_eq!(
+                    std::fs::read_to_string(&p).unwrap(),
+                    format!("export const v = {sub}_{idx};\n")
+                );
+            }
         }
         assert_eq!(
             ACTIVE_MATERIALIZE_HELPERS.load(std::sync::atomic::Ordering::Acquire),
