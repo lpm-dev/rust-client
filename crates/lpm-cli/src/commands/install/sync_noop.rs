@@ -46,6 +46,7 @@ pub(crate) fn is_up_to_date(
     let global = crate::commands::config::GlobalConfig::load_checked()?;
     crate::npm_firewall_config::config_policy_profile(&global)?;
     crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)?;
+    super::socket_firewall::SocketFirewall::authorize(&global, project_dir, json_output)?;
     if super::peer::resolve_strict_peer_dependencies(None, &package, &global) {
         return Ok(false);
     }
@@ -822,6 +823,8 @@ pub(super) fn write_workspace_sync_noop_state(
             .map_err(|e| format!("firewall config: {e}"))?;
         crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)
             .map_err(|e| format!("insights config: {e}"))?;
+        super::socket_firewall::SocketFirewall::authorize(&global, root, options.json_output)
+            .map_err(|e| format!("Socket.dev firewall: {e}"))?;
         if super::peer::resolve_strict_peer_dependencies(
             options.strict_peer_dependencies_override,
             &workspace.root_package,
@@ -1101,6 +1104,7 @@ pub(crate) fn try_workspace_up_to_date(
     let global = crate::commands::config::GlobalConfig::load_checked()?;
     crate::npm_firewall_config::config_policy_profile(&global)?;
     crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)?;
+    super::socket_firewall::SocketFirewall::authorize(&global, workspace_root, json_output)?;
     if super::peer::resolve_strict_peer_dependencies(None, &package, &global) {
         return Ok(None);
     }

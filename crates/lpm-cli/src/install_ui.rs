@@ -658,11 +658,19 @@ pub fn phase_line(msg: TerminalLine) {
     emit_line(LineKind::Phase, &msg.0);
 }
 
-pub fn with_firewall_badge(message: TerminalLine, active: bool) -> TerminalLine {
-    if active {
-        message.text(" - 🔥 LPM Firewall active")
-    } else {
-        message
+/// Which firewalls check the packages a command is about to download.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ActiveFirewalls {
+    pub lpm: bool,
+    pub socket: bool,
+}
+
+pub fn with_firewall_badge(message: TerminalLine, active: ActiveFirewalls) -> TerminalLine {
+    match (active.lpm, active.socket) {
+        (true, true) => message.text(" - 🔥 LPM Firewall + Socket.dev Firewall active"),
+        (true, false) => message.text(" - 🔥 LPM Firewall active"),
+        (false, true) => message.text(" - Socket.dev Firewall active"),
+        (false, false) => message,
     }
 }
 

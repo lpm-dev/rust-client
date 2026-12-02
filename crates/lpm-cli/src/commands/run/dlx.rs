@@ -466,9 +466,12 @@ pub async fn dlx(
     options: DlxOptions<'_>,
 ) -> Result<(), LpmError> {
     let root = LpmRoot::from_env()?;
-    lpm_common::with_shared_lock_async(
-        root.store_lock(),
-        dlx_under_store_lock(client, project_dir, package_spec, options, &root),
+    crate::commands::install::socket_firewall::SocketScope::run(
+        crate::commands::install::socket_firewall::SocketScope::new(),
+        lpm_common::with_shared_lock_async(
+            root.store_lock(),
+            dlx_under_store_lock(client, project_dir, package_spec, options, &root),
+        ),
     )
     .await
 }
@@ -521,9 +524,9 @@ async fn dlx_under_store_lock(
                 }).await?;
                 if executed { return Ok(()); }
             }
-            prepared_generation = lpm_common::with_exclusive_lock_async(lock_path.clone(), async {
+            let prepared = lpm_common::with_exclusive_lock_async(lock_path.clone(), async {
                 caller_policy.recheck(client, &caller_root)?;
-                if !force_refresh && cached_dlx_identity(&install, &target, receipt, None).is_some() { return Ok(None); }
+                if !force_refresh && cached_dlx_identity(&install, &target, receipt, None).is_some() { return Ok(PreparedDlx::Published(None)); }
                 if install.root().exists() {
                     install_ui::phase_line(crate::install_ui::terminal_line!("Refreshing dlx cache entry for {}", install_ui::yellow(package_spec)));
                 }
@@ -532,9 +535,16 @@ async fn dlx_under_store_lock(
                     &target.install_spec, stage.path(), std::time::Duration::from_secs(lpm_runner::dlx::CACHE_TTL_SECS),
                 );
                 install_dlx_target(client, &caller_root, &target, &staged_install, &options, &caller_policy.routes).await?;
-                installed_dlx_identity(&target, stage.path())?;
+                let fully_checked = !crate::commands::install::socket_firewall::SocketScope::take_left_unchecked();
+                let identity = installed_dlx_identity(&target, stage.path())?;
                 let command = lpm_runner::dlx::build_dlx_command(project_dir, stage.path(), &target.install_spec, options.extra_args)?;
                 check_dlx_execution_engines(&command, project_dir, &caller_root, stage.path(), options.reserve_stdout)?;
+                // An install Socket.dev couldn't fully check runs once from its
+                // own staging and is never published, so it is checked again
+                // next time and no other run reuses or replaces it.
+                if !fully_checked {
+                    return Ok(PreparedDlx::Unchecked(Box::new(UncheckedDlx { stage, identity, command })));
+                }
                 if let Some(receipt) = receipt { std::fs::write(stage.path().join(".caller-policy"), receipt)?; }
                 let generation = hex::encode(rand::random::<[u8; 16]>());
                 std::fs::write(stage.path().join(".generation"), &generation)?;
@@ -542,11 +552,43 @@ async fn dlx_under_store_lock(
                 let previous = install.root().with_extension("previous");
                 replace_runtime_entry(install.root(), &previous, stage.path())?;
                 lpm_common::known_projects::register(&root.known_projects(), install.root())?;
-                Ok(Some(generation))
+                Ok(PreparedDlx::Published(Some(generation)))
             }).await?;
+            match prepared {
+                PreparedDlx::Published(generation) => prepared_generation = generation,
+                PreparedDlx::Unchecked(unchecked) => {
+                    let UncheckedDlx { stage, identity, mut command } = *unchecked;
+                    print_dlx_identity(&identity);
+                    install_ui::warn_untrusted(&format!("running `{package_spec}` inherits cwd privileges; credential env vars are stripped"));
+                    let tool = super::nested_pm::ToolRun::attach(&mut command);
+                    let result = lpm_runner::dlx::exec_built_dlx_command(command, &target.install_spec);
+                    tool.report(package_spec, project_dir);
+                    // Left for the cache sweep rather than removed now, so a
+                    // process the tool left running, such as a daemon, keeps
+                    // its files; nothing reuses an unpublished staging.
+                    let _ = stage.keep();
+                    return result;
+                }
+            }
             force_refresh = false;
         }
     }).await
+}
+
+/// What preparing a dlx installation came to.
+enum PreparedDlx {
+    /// The shared entry is ready: the generation this run published, or
+    /// `None` when another run already had.
+    Published(Option<String>),
+    /// An installation Socket.dev couldn't fully check, to run once from its
+    /// own staging directory, which the cache sweep removes later.
+    Unchecked(Box<UncheckedDlx>),
+}
+
+struct UncheckedDlx {
+    stage: tempfile::TempDir,
+    identity: DlxResolvedIdentity,
+    command: std::process::Command,
 }
 
 fn remove_cache_entry(path: &Path) -> Result<(), LpmError> {

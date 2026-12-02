@@ -604,6 +604,7 @@ pub(super) async fn run_link_and_finish(
     cached: usize,
     used_lockfile: bool,
     npm_firewall_stats: NpmFirewallPreflightStats,
+    socket_verdicts: super::socket_firewall::SocketVerdicts,
     policy_extension_stats: PolicyExtensionStats,
     json_output: bool,
     start: Instant,
@@ -1039,6 +1040,7 @@ pub(super) async fn run_link_and_finish(
             },
             "security": {
                 "firewall": npm_firewall_stats.to_security_json(),
+                "socket_firewall": socket_verdicts.to_json(),
                 "policy_extensions": policy_extension_stats.to_json(),
             },
             "warnings": [],

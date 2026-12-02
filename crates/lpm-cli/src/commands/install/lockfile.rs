@@ -1130,6 +1130,7 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) npm_firewall_mode: crate::npm_firewall_config::NpmFirewallMode,
     pub(super) npm_firewall_lookup_mode: NpmFirewallLookupMode,
     pub(super) npm_firewall_policy_profile: lpm_registry::client::NpmFirewallPolicyProfile,
+    pub(super) socket_firewall: super::socket_firewall::SocketFirewall,
     pub(super) npm_firewall_bypass: &'a crate::firewall_bypass::FirewallBypassRules,
     pub(super) policy_extension_configs: &'a [policy_extensions::PolicyExtensionConfig],
     pub(super) workspace_member_deps: &'a mut Vec<WorkspaceMemberLink>,
@@ -1183,6 +1184,7 @@ pub(super) async fn run_offline_install_phase(
         arc_client,
         route_table,
         npm_firewall_mode,
+        socket_firewall,
         npm_firewall_lookup_mode,
         npm_firewall_policy_profile,
         npm_firewall_bypass,
@@ -1415,6 +1417,19 @@ pub(super) async fn run_offline_install_phase(
     if let Some(report) = firewall_bypass_report {
         report.record(&npm_firewall_stats);
     }
+    if socket_firewall.is_on()
+        && super::socket_firewall::checks_any(&locked, route_table, arc_client.as_ref())
+    {
+        socket_firewall.announce(json_output);
+    }
+    let socket_releases = if socket_firewall.is_active() {
+        super::socket_firewall::socket_packages(&locked, route_table, arc_client.as_ref())?
+    } else {
+        Vec::new()
+    };
+    let socket_verdicts = super::socket_firewall::check(socket_firewall, socket_releases, true)
+        .await
+        .report(json_output)?;
     let policy_extension_stats =
         run_policy_extensions(policy_extension_configs, project_dir, &locked, json_output).await?;
     let mut ephemeral_packages = v2_workspace_root_pre_resolve.install_pkgs.clone();
@@ -1449,6 +1464,7 @@ pub(super) async fn run_offline_install_phase(
         0,
         true,
         npm_firewall_stats,
+        socket_verdicts,
         policy_extension_stats,
         json_output,
         start,

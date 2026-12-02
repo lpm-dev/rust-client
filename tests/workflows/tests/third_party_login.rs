@@ -185,7 +185,7 @@ async fn login_socket_with_a_token_socket_rejects_is_a_skills_error() {
     assert_eq!(envelope["error_code"], "skills", "{envelope}");
     assert_eq!(
         envelope["error"],
-        "skills error: Socket.dev refused the token: Socket rejected the API token",
+        "skills error: Socket.dev refused the token: Socket.dev rejected the API token",
         "{envelope}"
     );
     assert!(

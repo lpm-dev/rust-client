@@ -37,12 +37,13 @@ pub async fn run_socket(token: Option<String>, json_output: bool) -> Result<(), 
     if token.is_empty() {
         return Err(empty_token_error());
     }
-    let organization = crate::dependency_skills::socket_organization(token)
+    let organization = crate::socket_dev::login_organization(token)
         .await
         .map_err(|reason| LpmError::Skills(format!("Socket.dev refused the token: {reason}")))?;
     let backend = auth::set_socket_token_with_backend(token)
         .map_err(|e| LpmError::CredentialStorage(format!("failed to store token: {e}")))?;
     crate::dependency_skills::socket_credentials_changed();
+    crate::socket_dev::credentials_changed();
     let storage = auth::AuthStorageStatus::from_backend(backend);
     if json_output {
         println!(

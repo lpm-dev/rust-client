@@ -3949,6 +3949,8 @@ fn auto_install_failure(error: LpmError) -> LpmError {
             }
             LpmError::NpmFirewallBlocked(blocked)
         }
+        // A Socket.dev block lists its versions itself.
+        blocked @ LpmError::SocketFirewallBlocked(_) => blocked,
         LpmError::ProjectFile(message) => LpmError::ProjectFile(format!(
             "auto-install failed: {message}\n    Use --no-install to skip dependency installation."
         )),

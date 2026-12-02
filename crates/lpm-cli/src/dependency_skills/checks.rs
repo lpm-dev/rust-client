@@ -863,7 +863,7 @@ fn fitted_cache(file: &mut CacheFile) -> Result<Vec<u8>, lpm_common::LpmError> {
     loop {
         let mut content = serde_json::to_vec_pretty(&*file).map_err(|error| {
             lpm_common::LpmError::Json(serde::ser::Error::custom(format!(
-                "failed to serialize Socket verdicts: {error}"
+                "failed to serialize Socket.dev verdicts: {error}"
             )))
         })?;
         content.push(b'\n');
@@ -1388,6 +1388,7 @@ mod tests {
             retry_after: retry_after.map(std::time::Duration::from_secs),
             local: false,
             transient: false,
+            rate_limited: false,
         }
     }
 
@@ -1600,7 +1601,7 @@ mod tests {
             ("LPM_FORCE_FILE_AUTH", Some("1".into())),
             ("SOCKET_CLI_API_TOKEN", None),
             ("SOCKET_SECURITY_API_TOKEN", None),
-            (socket::API_OVERRIDE_VARIABLE, None),
+            (crate::socket_dev::API_OVERRIDE_VARIABLE, None),
         ]);
 
         let (answers, unsaved) = ask(&[("tool".to_string(), "1.0.0".to_string())]);

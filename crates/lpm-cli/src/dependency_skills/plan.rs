@@ -477,7 +477,7 @@ fn plan(
         })
     {
         plan.problems.push(format!(
-            "a skills selector uses `:malware`, which reads Socket's verdicts, and no security provider is on, so skills it decides wait as needs_data; `lpm config set {} socket` turns Socket on",
+            "a skills selector uses `:malware`, which reads Socket.dev's verdicts, and no security provider is on, so skills it decides wait as needs_data; `lpm config set {} socket` turns Socket on",
             crate::lpm_skills_config::SECURITY_PROVIDER_SETTING
         ));
     }
@@ -1360,7 +1360,7 @@ fn command_hold(
             None => (
                 HoldReason::NotCheckable,
                 format!(
-                    "the command it pre-approves may run {package}@{}, a copy Socket's verdicts can't vouch for",
+                    "the command it pre-approves may run {package}@{}, a copy Socket.dev's verdicts can't vouch for",
                     install.version
                 ),
             ),
@@ -1422,7 +1422,7 @@ fn provider_hold(
         Err(why) => {
             return Some((
                 HoldReason::NotCheckable,
-                format!("Socket's verdicts can't vouch for this copy: {why}"),
+                format!("Socket.dev's verdicts can't vouch for this copy: {why}"),
             ));
         }
     };
@@ -1430,7 +1430,7 @@ fn provider_hold(
     let detail = match entry.map(|entry| &entry.verdict) {
         Some(Verdict::Clean) if !entry.is_some_and(|entry| book.is_due(entry)) => return None,
         Some(Verdict::Clean) => format!(
-            "Socket's clean verdict for this version is more than a day old and LPM couldn't ask again: {}",
+            "Socket.dev's clean verdict for this version is more than a day old and LPM couldn't ask again: {}",
             unasked_reason(scope, book)
         ),
         Some(Verdict::Malware { alert }) => {
@@ -1441,13 +1441,13 @@ fn provider_hold(
             };
             return Some((
                 HoldReason::Malware,
-                format!("Socket flags {name}@{version} as {kind}"),
+                format!("Socket.dev flags {name}@{version} as {kind}"),
             ));
         }
-        Some(Verdict::Pending) => "Socket hasn't finished analyzing this version".to_string(),
-        Some(Verdict::Unknown) => "Socket has no record of this version".to_string(),
+        Some(Verdict::Pending) => "Socket.dev hasn't finished analyzing this version".to_string(),
+        Some(Verdict::Unknown) => "Socket.dev has no record of this version".to_string(),
         None => format!(
-            "LPM couldn't ask Socket about this version: {}",
+            "LPM couldn't ask Socket.dev about this version: {}",
             unasked_reason(scope, book)
         ),
     };
@@ -2905,7 +2905,7 @@ mod tests {
         unverified.note_refresh_failed();
         assert!(
             command_hold(&scope, "tool", std::slice::from_ref(&clean)).is_none(),
-            "Socket answered for it during this run"
+            "Socket.dev answered for it during this run"
         );
         let scope = Scope {
             book: Some(&unverified),

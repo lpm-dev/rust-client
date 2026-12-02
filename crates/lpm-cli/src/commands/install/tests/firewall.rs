@@ -382,6 +382,7 @@ async fn chunked_enforce_firewall_preflight_exchanges_ci_oidc_token_once() {
             chunk_size: 1,
             bypass: crate::firewall_bypass::FirewallBypassRules::none(),
             released_bypasses: Arc::default(),
+            stopped: None,
         },
     );
 
@@ -485,6 +486,7 @@ fn chunked_config(mode: NpmFirewallMode) -> NpmFirewallChunkedPreflightConfig {
         chunk_size: 1,
         bypass: crate::firewall_bypass::FirewallBypassRules::none(),
         released_bypasses: std::sync::Arc::default(),
+        stopped: None,
     }
 }
 

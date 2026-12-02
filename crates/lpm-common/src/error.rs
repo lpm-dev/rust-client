@@ -243,6 +243,48 @@ impl NpmFirewallBlockedErrorContext {
     }
 }
 
+/// One npm package version the Socket.dev firewall blocked: the
+/// organization's Socket.dev security policy acts with `error` on its alerts.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct SocketFirewallBlockedPackage {
+    pub name: String,
+    pub version: String,
+    /// The alert types the policy blocks, such as `malware`.
+    pub alerts: Vec<String>,
+}
+
+impl SocketFirewallBlockedPackage {
+    /// `name@version`.
+    pub fn coordinate(&self) -> String {
+        format!("{}@{}", self.name, self.version)
+    }
+
+    /// The version's page on socket.dev.
+    pub fn report_url(&self) -> String {
+        format!(
+            "https://socket.dev/npm/package/{}/overview/{}",
+            self.name, self.version
+        )
+    }
+}
+
+/// The packages the Socket.dev firewall blocked.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct SocketFirewallBlockedErrorContext {
+    pub packages: Vec<SocketFirewallBlockedPackage>,
+}
+
+impl fmt::Display for SocketFirewallBlockedErrorContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.packages.len();
+        write!(
+            f,
+            "{count} {} blocked by Socket.dev Firewall",
+            if count == 1 { "package" } else { "packages" }
+        )
+    }
+}
+
 impl fmt::Display for NpmFirewallBlockedErrorContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let (NpmFirewallBlockSource::Registry, [package]) =
@@ -662,6 +704,15 @@ pub enum LpmError {
         help("Review the package security report or contact LPM support with the decision ID.")
     )]
     NpmFirewallBlocked(Box<NpmFirewallBlockedErrorContext>),
+
+    #[error("{0}")]
+    #[diagnostic(
+        code(lpm::socket_firewall_blocked),
+        help(
+            "Review the alerts on socket.dev; your Socket.dev security policy decides what it blocks."
+        )
+    )]
+    SocketFirewallBlocked(Box<SocketFirewallBlockedErrorContext>),
 
     #[error("LPM npm firewall access denied: {message}")]
     #[diagnostic(
@@ -1625,6 +1676,7 @@ impl LpmError {
             LpmError::Usage { .. } => "usage",
             LpmError::Forbidden(_) => "forbidden",
             LpmError::NpmFirewallBlocked(_) => "npm_firewall_blocked",
+            LpmError::SocketFirewallBlocked(_) => "socket_firewall_blocked",
             LpmError::NpmFirewallEntitlementRequired { .. } => "npm_firewall_entitlement_required",
             LpmError::UpstreamProxyEntitlementRequired { .. } => {
                 "upstream_proxy_entitlement_required"
@@ -1809,6 +1861,28 @@ mod tests {
         assert!(!help.contains("--no-engine-strict"), "help: {help}");
         assert!(help.contains("engineStrict"), "help: {help}");
         assert!(help.contains("engine-strict"), "help: {help}");
+    }
+
+    #[test]
+    fn a_socket_dev_block_counts_its_packages_and_links_each_to_its_socket_dev_page() {
+        let package = SocketFirewallBlockedPackage {
+            name: "@acme/tool".into(),
+            version: "1.2.3".into(),
+            alerts: vec!["malware".into()],
+        };
+        assert_eq!(package.coordinate(), "@acme/tool@1.2.3");
+        assert_eq!(
+            package.report_url(),
+            "https://socket.dev/npm/package/@acme/tool/overview/1.2.3"
+        );
+        let one = SocketFirewallBlockedErrorContext {
+            packages: vec![package.clone()],
+        };
+        assert_eq!(one.to_string(), "1 package blocked by Socket.dev Firewall");
+        let two = SocketFirewallBlockedErrorContext {
+            packages: vec![package.clone(), package],
+        };
+        assert_eq!(two.to_string(), "2 packages blocked by Socket.dev Firewall");
     }
 
     #[test]
@@ -2322,6 +2396,13 @@ mod tests {
             "pinned_artifact_unavailable"
         );
         assert_eq!(LpmError::Forbidden("x".into()).error_code(), "forbidden");
+        assert_eq!(
+            LpmError::SocketFirewallBlocked(Box::new(SocketFirewallBlockedErrorContext {
+                packages: Vec::new(),
+            }))
+            .error_code(),
+            "socket_firewall_blocked"
+        );
         assert_eq!(
             LpmError::NpmFirewallBlocked(Box::new(NpmFirewallBlockedErrorContext::registry(
                 NpmFirewallBlockedPackage {

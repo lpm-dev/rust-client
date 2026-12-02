@@ -1,5 +1,6 @@
 use crate::commands::install::{
-    NpmFirewallMaterializationPackage, begin_prepared_npm_firewall_materialization_preflight,
+    NpmFirewallMaterializationPackage, SocketMaterialization,
+    begin_prepared_npm_firewall_materialization_preflight,
     prepare_npm_firewall_materialization_preflight, registry_materialization_route_is_public_npm,
 };
 use crate::install_ui;
@@ -128,6 +129,8 @@ struct FetchJsonSummary {
     elapsed_ms: u128,
     #[serde(skip_serializing_if = "Option::is_none")]
     firewall: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    socket_firewall: Option<serde_json::Value>,
 }
 
 pub async fn run(
@@ -184,6 +187,12 @@ pub async fn run(
         &firewall_packages,
         json_output,
     )?;
+    let mut socket_firewall =
+        SocketMaterialization::prepare(project_dir, &firewall_packages, json_output)?;
+    socket_firewall.add_tarball_urls(targets.iter().filter_map(|target| match &target.source {
+        FetchSource::RemoteTarball { url } => Some((target.name.as_str(), url.as_str())),
+        FetchSource::Registry { .. } | FetchSource::GitHub { .. } => None,
+    }))?;
 
     if !json_output {
         let fetch_message = install_ui::TerminalLine::new("Fetching ")
@@ -191,7 +200,10 @@ pub async fn run(
             .text(" package(s) from lpm.lock");
         install_ui::phase_line(install_ui::with_firewall_badge(
             fetch_message,
-            firewall_preflight.is_active(),
+            install_ui::ActiveFirewalls {
+                lpm: firewall_preflight.is_active(),
+                socket: socket_firewall.is_active(),
+            },
         ));
         install_ui::detail_line(crate::install_ui::terminal_line!(
             "    {} {}",
@@ -200,12 +212,16 @@ pub async fn run(
         ));
     }
 
-    let firewall_verdict = begin_prepared_npm_firewall_materialization_preflight(
-        client,
-        firewall_preflight,
-        json_output,
-    )
-    .await?;
+    let (firewall_verdict, socket_verdicts) = tokio::join!(
+        begin_prepared_npm_firewall_materialization_preflight(
+            client,
+            firewall_preflight,
+            json_output,
+        ),
+        socket_firewall.verdicts(),
+    );
+    let firewall_verdict = firewall_verdict?;
+    let socket_firewall_json = socket_verdicts.report(json_output)?;
 
     let work = coalesce_fetch_targets(targets);
     let concurrency = max_concurrent_downloads();
@@ -261,6 +277,7 @@ pub async fn run(
             packages: results,
             elapsed_ms: started.elapsed().as_millis(),
             firewall: firewall_json,
+            socket_firewall: socket_firewall_json,
         };
         println!("{}", serde_json::to_string_pretty(&summary).unwrap());
     } else {

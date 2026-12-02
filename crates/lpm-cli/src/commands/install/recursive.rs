@@ -149,6 +149,7 @@ pub(crate) async fn run_recursive_workspace_install(
     let command_started = Instant::now();
     let shared_node_versions = Arc::new(crate::engine_check::path_node_versions());
     let shared_managed_policy = crate::security_approval::new_managed_policy_cache();
+    let socket_scope = super::socket_firewall::SocketScope::new();
     let workspace_root = find_recursive_workspace_root(cwd)?;
     let timing_detail_mode = TimingDetailMode::from_env();
     let _registry_timing_scope = if options.timing {
@@ -166,6 +167,8 @@ pub(crate) async fn run_recursive_workspace_install(
         &workspace_root,
         crate::security_approval::scope_managed_policy_cache(
             Arc::clone(&shared_managed_policy),
+            super::socket_firewall::SocketScope::run(
+                Arc::clone(&socket_scope),
             crate::engine_check::scope_shared_node_versions(
                 Arc::clone(&shared_node_versions),
                 async {
@@ -590,6 +593,7 @@ pub(crate) async fn run_recursive_workspace_install(
                             Arc::clone(&any_script_ran),
                             Arc::clone(&shared_node_versions),
                             Arc::clone(&shared_managed_policy),
+                            Arc::clone(&socket_scope),
                             &mut outcomes,
                         );
                     }
@@ -772,6 +776,7 @@ pub(crate) async fn run_recursive_workspace_install(
         Ok(completion)
                 },
             ),
+            ),
         ),
     )
     .await
@@ -913,6 +918,7 @@ fn spawn_workspace_target_install(
     any_script_ran: Arc<AtomicBool>,
     shared_node_versions: Arc<lpm_runtime::effective::PathNodeVersionCache>,
     shared_managed_policy: Arc<crate::security_approval::ManagedPolicyCache>,
+    socket_scope: Arc<super::socket_firewall::SocketScope>,
     outcomes: &mut [Option<WorkspaceInstallOutcome>],
 ) {
     outcomes[index] = Some(WorkspaceInstallOutcome {
@@ -956,7 +962,7 @@ fn spawn_workspace_target_install(
                     shared_node_versions,
                     crate::security_approval::scope_managed_policy_cache(
                         shared_managed_policy,
-                        install,
+                        super::socket_firewall::SocketScope::run(socket_scope, install),
                     ),
                 ),
             );

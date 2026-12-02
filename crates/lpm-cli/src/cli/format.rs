@@ -563,6 +563,26 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "bypass_unavailable_reason": blocked.bypass_unavailable_reason,
             }
         }),
+        lpm_common::LpmError::SocketFirewallBlocked(blocked) => serde_json::json!({
+            "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+            "success": false,
+            "error_code": "socket_firewall_blocked",
+            "error": {
+                "code": "SOCKET_FIREWALL_BLOCKED",
+                "message": blocked.to_string(),
+                "blocked_count": blocked.packages.len(),
+                "packages": blocked
+                    .packages
+                    .iter()
+                    .map(|package| serde_json::json!({
+                        "name": package.name,
+                        "version": package.version,
+                        "alerts": package.alerts,
+                        "report_url": package.report_url(),
+                    }))
+                    .collect::<Vec<_>>(),
+            }
+        }),
         lpm_common::LpmError::PoolAttributionUnconfirmed { reason, retry } => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
@@ -1032,6 +1052,9 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
             diagnostic_lines("Forbidden", Some(reason), error)
         }
         lpm_common::LpmError::NpmFirewallBlocked(blocked) => npm_firewall_blocked_lines(blocked),
+        lpm_common::LpmError::SocketFirewallBlocked(blocked) => {
+            socket_firewall_blocked_lines(blocked)
+        }
         lpm_common::LpmError::NpmFirewallEntitlementRequired {
             message,
             reason,
@@ -1621,6 +1644,53 @@ fn push_blocked_package_lines(
             push_detail(lines, "report", install_ui::hyperlink(report_url));
         }
     }
+}
+
+fn socket_firewall_blocked_lines(
+    blocked: &lpm_common::SocketFirewallBlockedErrorContext,
+) -> Vec<SlimErrorLine> {
+    let mut lines = Vec::with_capacity(blocked.packages.len() * 2 + 3);
+    lines.push(SlimErrorLine::Failed(install_ui::TerminalLine::new(
+        "Blocked by Socket.dev Firewall",
+    )));
+    push_untrusted_detail(&mut lines, "reason", &blocked.to_string());
+    push_socket_blocked_package_lines(&mut lines, blocked);
+    push_detail(
+        &mut lines,
+        "note",
+        install_ui::dim(
+            "your Socket.dev security policy decides what it blocks; change it on socket.dev, or turn the firewall off with `lpm config socket`",
+        ),
+    );
+    lines
+}
+
+fn push_socket_blocked_package_lines(
+    lines: &mut Vec<SlimErrorLine>,
+    blocked: &lpm_common::SocketFirewallBlockedErrorContext,
+) {
+    for package in &blocked.packages {
+        push_untrusted_detail(
+            lines,
+            "blocked",
+            &format!("{} - {}", package.coordinate(), package.alerts.join(", ")),
+        );
+        push_detail(
+            lines,
+            "report",
+            install_ui::hyperlink(&package.report_url()),
+        );
+    }
+}
+
+/// Each version the Socket.dev firewall blocked with its alerts and page,
+/// for a command that reports a failed install and keeps going.
+pub(crate) fn socket_firewall_block_lines(
+    blocked: &lpm_common::SocketFirewallBlockedErrorContext,
+) -> Vec<install_ui::TerminalLine> {
+    let mut lines = Vec::with_capacity(blocked.packages.len() * 2);
+    push_socket_blocked_package_lines(&mut lines, blocked);
+    terminal_lines(lines)
 }
 
 fn terminal_lines(lines: Vec<SlimErrorLine>) -> Vec<install_ui::TerminalLine> {

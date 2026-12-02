@@ -1292,7 +1292,7 @@ mod tests {
                 own.clone(),
                 install("2.0.0", "sha512-two", Some("2.0.0"))
             ]),
-            "a version Socket hasn't answered for may run the command"
+            "a version Socket.dev hasn't answered for may run the command"
         );
         assert!(!allows(vec![own, install("1.0.0", "sha512-one", None)]));
         assert!(

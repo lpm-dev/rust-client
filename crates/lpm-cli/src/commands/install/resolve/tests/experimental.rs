@@ -163,6 +163,7 @@ fn benchmark_admission() -> ExperimentalResolverAdmission {
         strict_integrity: false,
         force_security_floor: false,
         npm_firewall_enabled: false,
+        socket_firewall_enabled: false,
         policy_extensions_enabled: false,
         auto_build: false,
         script_policy_override: None,
@@ -326,6 +327,7 @@ fn admission_rejects_unsupported_install_contracts() {
     admission.has_workspace_member_deps = true;
     admission.verify_registry_signatures = true;
     admission.npm_firewall_enabled = true;
+    admission.socket_firewall_enabled = true;
     admission.audit_after_install = true;
     admission.script_policy_is_default = false;
     admission.has_trusted_dependencies = true;
@@ -344,6 +346,7 @@ fn admission_rejects_unsupported_install_contracts() {
     assert!(!reasons.contains(&"patches are not supported"));
     assert!(reasons.contains(&"registry signature verification is not supported"));
     assert!(reasons.contains(&"npm firewall is not supported"));
+    assert!(reasons.contains(&"Socket.dev firewall is not supported"));
     assert!(reasons.contains(&"audit-after-install is not supported"));
     assert!(reasons.contains(&"script policy/build execution options are not supported"));
     assert!(reasons.contains(&"strict minimumReleaseAge lockfile replay is not supported"));

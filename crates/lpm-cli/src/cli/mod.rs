@@ -3,7 +3,7 @@ mod dispatch;
 mod format;
 pub(crate) use format::{
     json_error_value, npm_firewall_block_detail_lines, npm_firewall_block_failure_lines,
-    npm_firewall_block_package_lines,
+    npm_firewall_block_package_lines, socket_firewall_block_lines,
 };
 mod helpers;
 mod install_timeline;

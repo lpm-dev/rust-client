@@ -7,6 +7,7 @@ pub(super) fn print_dry_run(
     packages: &mut Vec<super::preview::PackagePreview>,
     json_output: bool,
     firewall: Option<serde_json::Value>,
+    socket_firewall: Option<serde_json::Value>,
     security: Option<serde_json::Value>,
 ) -> Result<(), LpmError> {
     let mut previews = std::mem::take(packages).into_iter();
@@ -15,6 +16,7 @@ pub(super) fn print_dry_run(
     };
     root.source_dependencies.extend(previews);
     root.firewall = firewall;
+    root.socket_firewall = socket_firewall;
     root.security = security;
     if json_output {
         let stdout = std::io::stdout();

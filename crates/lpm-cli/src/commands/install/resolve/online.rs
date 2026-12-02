@@ -41,6 +41,7 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseInput<'a> {
     /// Where the streaming firewall check keeps each version a rule lifts
     /// once it releases it to download.
     pub(in crate::commands::install) npm_firewall_released_bypasses: Arc<ReleasedFirewallBypasses>,
+    pub(in crate::commands::install) socket_firewall: super::super::socket_firewall::SocketFirewall,
     /// The integrities a migrated lockfile recorded, which a tarball-URL
     /// dependency is held to before it's extracted.
     pub(in crate::commands::install) locked_integrities: Option<&'a LockedIntegrities>,
@@ -85,6 +86,10 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseResult {
     pub(in crate::commands::install) speculation_join: Option<SpeculationJoin>,
     pub(in crate::commands::install) fetch_overlap_join: Option<FetchOverlapJoin>,
     pub(in crate::commands::install) npm_firewall_preflight_join: Option<NpmFirewallPreflightJoin>,
+    /// The Socket.dev firewall the selected versions streamed through, when
+    /// they did.
+    pub(in crate::commands::install) socket_firewall_gate:
+        Option<super::super::socket_firewall::SocketGate>,
     pub(in crate::commands::install) post_firewall_fetch_overlap_allowed: bool,
     pub(in crate::commands::install) resolved_with: &'static str,
     pub(in crate::commands::install) streaming_metrics: lpm_resolver::StreamingBfsMetrics,
@@ -142,6 +147,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         npm_firewall_bypass,
         npm_firewall_chunk_size,
         npm_firewall_released_bypasses,
+        socket_firewall,
         locked_integrities,
         tarball_prefetch_held,
         force,
@@ -171,6 +177,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         optional_registry_roots,
         resolved_git_sources,
         fresh_non_registry_materialized,
+        socket_precheck,
     } = if lockfile_result.is_some() {
         NonRegistryPreResolveResult {
             install_pkgs: Vec::new(),
@@ -181,6 +188,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                 .clone(),
             resolved_git_sources: HashMap::new(),
             fresh_non_registry_materialized: HashSet::new(),
+            socket_precheck: None,
         }
     } else {
         pre_resolve_non_registry_deps_with_optional_registry_roots(
@@ -196,6 +204,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
             &v2_workspace_root_pre_resolve.promoted_git_root_names,
             auto_install_peers,
             locked_integrities,
+            &socket_firewall,
         )
         .await?
     };
@@ -233,6 +242,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     let mut speculation_join: Option<SpeculationJoin> = None;
     let mut fetch_overlap_join: Option<FetchOverlapJoin> = None;
     let mut npm_firewall_preflight_join: Option<NpmFirewallPreflightJoin> = None;
+    let mut socket_firewall_gate: Option<super::super::socket_firewall::SocketGate> = None;
+    // Nothing downloads ahead of the Socket.dev firewall: speculation and the
+    // paths below that can't stream through its gate wait for it instead.
+    let socket_active = socket_firewall.is_active();
     let mut post_firewall_fetch_overlap_allowed = false;
     let mut resolved_with: &'static str = "greedy-fusion";
     let streaming_metrics = lpm_resolver::StreamingBfsMetrics::new();
@@ -279,7 +292,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                     || force
                     || omit_policy.optional
                     || npm_firewall_mode.disables_tarball_prefetch()
-                    || tarball_prefetch_held);
+                    || tarball_prefetch_held
+                    || socket_active);
                 let speculation_deps: HashMap<String, String> = if speculation_enabled {
                     constrained_deps
                         .iter()
@@ -311,8 +325,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                         force,
                         omit_policy.dev || omit_policy.optional,
                     );
-                    let preflight_disables_tarball_prefetch =
-                        npm_firewall_mode.disables_tarball_prefetch() || tarball_prefetch_held;
+                    let preflight_disables_tarball_prefetch = npm_firewall_mode
+                        .disables_tarball_prefetch()
+                        || tarball_prefetch_held
+                        || socket_active;
                     let fetch_overlap_downloads_during_resolve = fetch_overlap_allowed_local
                         && !resolve_ahead
                         && !preflight_disables_tarball_prefetch;
@@ -370,6 +386,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                         if fetch_overlap_allowed_local
                             && (npm_firewall_mode.disables_tarball_prefetch()
                                 || tarball_prefetch_held
+                                || socket_active
                                 || resolve_ahead)
                         {
                             post_firewall_fetch_overlap_allowed = true;
@@ -469,6 +486,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 fetch_overlap_allowed_local && !tarball_prefetch_held;
                             let serialize_fetch_after_workspace_firewall =
                                 resolve_ahead && npm_firewall_mode.disables_tarball_prefetch();
+                            // Stops the Socket.dev gate once nothing more downloads:
+                            // LPM Firewall's check blocked, or resolution failed.
+                            let socket_gate_stop =
+                                socket_active.then(tokio_util::sync::CancellationToken::new);
                             let selected_package_tx = if selected_package_fetch_overlap_allowed {
                                 if serialize_fetch_after_workspace_firewall {
                                     None
@@ -497,6 +518,29 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                         streaming_fetch.then(|| v2_streaming_lane.clone()),
                                         1,
                                     ));
+                                    // LPM Firewall's chunks stream during resolution;
+                                    // the Socket.dev gate sits behind them, so its wait
+                                    // for one request never delays LPM Firewall's.
+                                    let fetch_tx = if socket_active {
+                                        let (gated_tx, gated_rx) =
+                                            selected_package_channel(&fetch_semaphore);
+                                        socket_firewall_gate =
+                                            Some(super::super::socket_firewall::spawn_gate(
+                                                socket_firewall.clone(),
+                                                gated_rx,
+                                                fetch_tx,
+                                                super::super::socket_firewall::GateContext {
+                                                    route_table: route_table.clone(),
+                                                    client: arc_client.clone(),
+                                                    offline,
+                                                    upstream_blocked: socket_gate_stop.clone(),
+                                                },
+                                                socket_precheck.as_ref(),
+                                            ));
+                                        gated_tx
+                                    } else {
+                                        fetch_tx
+                                    };
                                     npm_firewall_preflight_join =
                                         Some(spawn_chunked_npm_firewall_preflight(
                                             selected_rx,
@@ -512,9 +556,16 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                                 chunk_size: npm_firewall_chunk_size,
                                                 released_bypasses: npm_firewall_released_bypasses
                                                     .clone(),
+                                                stopped: socket_gate_stop.clone(),
                                             },
                                         ));
                                     Some(selected_tx)
+                                } else if socket_active
+                                    && workspace_resolution::fetch_overlap_hub_available(
+                                        &route_table,
+                                    )
+                                {
+                                    None
                                 } else if let Some(hub) =
                                     workspace_resolution::fetch_overlap_hub_for_route(&route_table)
                                 {
@@ -542,6 +593,26 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                     None
                                 } else {
                                     let (tx, rx) = selected_package_channel(&fetch_semaphore);
+                                    let rx = if socket_active {
+                                        let (gated_tx, gated_rx) =
+                                            selected_package_channel(&fetch_semaphore);
+                                        socket_firewall_gate =
+                                            Some(super::super::socket_firewall::spawn_gate(
+                                                socket_firewall.clone(),
+                                                rx,
+                                                gated_tx,
+                                                super::super::socket_firewall::GateContext {
+                                                    route_table: route_table.clone(),
+                                                    client: arc_client.clone(),
+                                                    offline,
+                                                    upstream_blocked: socket_gate_stop.clone(),
+                                                },
+                                                socket_precheck.as_ref(),
+                                            ));
+                                        gated_rx
+                                    } else {
+                                        rx
+                                    };
                                     fetch_overlap_join = Some(spawn_fetch_overlap_dispatcher(
                                         rx,
                                         arc_client.clone(),
@@ -565,6 +636,20 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             } else {
                                 None
                             };
+                            // The selected versions' channel stays open until the
+                            // outcome is known, and a failed resolution stops the
+                            // gate before it closes: the guard drops first.
+                            let held_selected_tx =
+                                socket_gate_stop.as_ref().and(selected_package_tx.clone());
+                            let resolution_failed = socket_gate_stop
+                                .clone()
+                                .map(tokio_util::sync::CancellationToken::drop_guard);
+                            if socket_active
+                                && socket_firewall_gate.is_none()
+                                && fetch_overlap_allowed_local
+                            {
+                                post_firewall_fetch_overlap_allowed = true;
+                            }
                             let union_result = workspace_resolution::resolve_workspace_union(
                                 workspace_resolution::WorkspaceUnionRequest {
                                     client: arc_client.clone(),
@@ -634,6 +719,11 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                     skipped_auth: dispatcher_counters.skipped_auth,
                                 });
                             }
+                            match resolution_failed {
+                                Some(guard) if res.is_ok() => drop(guard.disarm()),
+                                guard => drop(guard),
+                            }
+                            drop(held_selected_tx);
                             (res, 0u128)
                         } else {
                             let dep_names: Vec<String> = deps
@@ -899,6 +989,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         && lockfile_fetch_overlap_enabled(force)
         && !npm_firewall_mode.disables_tarball_prefetch()
         && !tarball_prefetch_held
+        && !socket_active
     {
         // Only registry packages reachable without passing through an optional
         // engine-constrained ancestor download while Node is probed.
@@ -948,21 +1039,34 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     }
     if !json_output {
         let reported_install_count = requested_add_count.unwrap_or(packages.len());
-        let firewall_active = npm_firewall_mode.is_enabled()
+        let lpm_checks = npm_firewall_mode.is_enabled()
             && npm_firewall_has_packages(
                 &packages,
                 &route_table,
                 arc_client.as_ref(),
                 npm_firewall_lookup_mode,
             );
+        let socket_checks = socket_firewall.is_on()
+            && (lpm_checks
+                || super::super::socket_firewall::checks_any(
+                    &packages,
+                    &route_table,
+                    arc_client.as_ref(),
+                ));
         let install_message = install_ui::TerminalLine::new("Installing ")
             .bold(&reported_install_count.to_string())
             .text(" ")
             .text(install_ui::packages_word(reported_install_count));
         install_ui::phase_line(install_ui::with_firewall_badge(
             install_message,
-            firewall_active,
+            install_ui::ActiveFirewalls {
+                lpm: lpm_checks,
+                socket: socket_checks && socket_firewall.is_active(),
+            },
         ));
+        if socket_checks {
+            socket_firewall.announce(json_output);
+        }
         for report in &peer_conflicts {
             let unsatisfied_str = report
                 .unsatisfied_consumers
@@ -1013,6 +1117,11 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         speculation_join,
         fetch_overlap_join,
         npm_firewall_preflight_join,
+        socket_firewall_gate: super::super::socket_firewall::SocketGate::with_precheck(
+            socket_firewall_gate,
+            &socket_firewall,
+            socket_precheck,
+        ),
         post_firewall_fetch_overlap_allowed,
         resolved_with,
         streaming_metrics,

@@ -1160,6 +1160,54 @@ pub fn authorize_persistent_socket_firewall(
     persist_authorized_posture(&posture)
 }
 
+/// Whether the Socket.dev firewall runs for a command in `project_dir`: the
+/// approved or managed value when neither config nor the environment sets
+/// it, else what they ask for, once turning it off where that value keeps it
+/// on is approved. A managed policy holding it on can't be unlocked here.
+pub fn resolve_runtime_socket_firewall(
+    project_dir: &Path,
+    json_output: bool,
+    request: crate::socket_config::FirewallRequest,
+) -> Result<bool, LpmError> {
+    let effective = load_effective_authorized_posture()?;
+    let approved = effective.posture.socket_firewall();
+    let source = match request.source {
+        crate::socket_config::FirewallRequestSource::Default => return Ok(approved),
+        _ if request.enabled || !approved => return Ok(request.enabled),
+        crate::socket_config::FirewallRequestSource::Env => ApprovalSource::EnvVar,
+        crate::socket_config::FirewallRequestSource::Config => ApprovalSource::GlobalConfig,
+    };
+    let message = if source == ApprovalSource::EnvVar {
+        "LPM_SOCKET_FIREWALL turns the Socket.dev firewall off for this project."
+    } else {
+        "The persisted global setting turns the Socket.dev firewall off for this project."
+    };
+    if let Some(err) = managed_policy_blocks_scope(&effective, ApprovalScope::SocketFirewallDisable)
+    {
+        record_audit_event(
+            AuditRecord::new(
+                "guarded-attempt",
+                false,
+                vec![ApprovalScope::SocketFirewallDisable.as_str().to_string()],
+            )
+            .project_root(canonical_project_root(project_dir))
+            .source(source)
+            .detail("runtime Socket.dev firewall is weaker than managed policy".to_string()),
+        );
+        return Err(err);
+    }
+    ensure_project_unlock(
+        ApprovalScope::SocketFirewallDisable,
+        project_dir,
+        json_output,
+        source,
+        message,
+        None,
+        &[],
+    )?;
+    Ok(false)
+}
+
 pub fn ensure_runtime_install_time_source_analysis_authorized(
     project_dir: &Path,
     json_output: bool,

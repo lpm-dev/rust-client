@@ -14,7 +14,8 @@ pub use project::PackageManagerChoice;
 pub use security::{print_install_security_warnings, print_security_warnings};
 
 use crate::commands::install::{
-    NpmFirewallMaterializationPackage, begin_prepared_npm_firewall_materialization_preflight,
+    NpmFirewallMaterializationPackage, SocketMaterialization,
+    begin_prepared_npm_firewall_materialization_preflight,
     prepare_npm_firewall_materialization_preflight, registry_materialization_route_is_public_npm,
 };
 use crate::prompt::prompt_err;
@@ -90,6 +91,8 @@ struct AddJsonOutput<'a> {
     errors: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     firewall: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    socket_firewall: Option<serde_json::Value>,
     /// What LPM Firewall bypass rules let through in the dependency install,
     /// in the `security.firewall` shape other commands report.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -934,6 +937,8 @@ async fn run_locked(
         &firewall_packages,
         json_output,
     )?;
+    let socket_firewall =
+        SocketMaterialization::prepare(project_dir, &firewall_packages, json_output)?;
     drop(metadata);
 
     if !json_output {
@@ -941,17 +946,24 @@ async fn run_locked(
             .yellow(&format!("{}@{version}", target.display()));
         install_ui::phase_line(install_ui::with_firewall_badge(
             download_message,
-            firewall_preflight.is_active(),
+            install_ui::ActiveFirewalls {
+                lpm: firewall_preflight.is_active(),
+                socket: socket_firewall.is_active(),
+            },
         ));
     }
 
     let firewall_bypass_report = swift_traversal.firewall_bypass_report();
-    let firewall_verdict = begin_prepared_npm_firewall_materialization_preflight(
-        client,
-        firewall_preflight,
-        json_output,
-    )
-    .await?;
+    let (firewall_verdict, socket_verdicts) = tokio::join!(
+        begin_prepared_npm_firewall_materialization_preflight(
+            client,
+            firewall_preflight,
+            json_output,
+        ),
+        socket_firewall.verdicts(),
+    );
+    let firewall_verdict = firewall_verdict?;
+    let socket_firewall_json = socket_verdicts.report(json_output)?;
 
     // File-spool tarball download.
     // Uses `download_tarball_routed` so:
@@ -1406,6 +1418,7 @@ async fn run_locked(
                 &mut swift_traversal.preview.packages,
                 json_output,
                 firewall_json,
+                socket_firewall_json,
                 firewall_bypass_report.take().security_json(),
             )?;
         }
@@ -2211,6 +2224,7 @@ async fn run_locked(
             warnings: swift_traversal.warnings(),
             errors: &[],
             firewall: firewall_json,
+            socket_firewall: socket_firewall_json,
             security: firewall_bypass_report.take().security_json(),
             dependency_skills: dependency_skills
                 .as_ref()
