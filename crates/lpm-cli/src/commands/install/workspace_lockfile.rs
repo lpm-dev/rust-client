@@ -307,7 +307,14 @@ impl WorkspaceLockfileCoordinator {
             ) {
                 continue;
             }
-            if lp.integrity.as_deref().is_none_or(str::is_empty) {
+            // Only prefetch entries already indexed by SHA-512; weaker hashes
+            // must go through the importer's pin-upgrading fetch so they aren't
+            // downloaded twice.
+            if !lp
+                .integrity
+                .as_deref()
+                .is_some_and(|sri| sri.starts_with("sha512-"))
+            {
                 continue;
             }
             if lp.optional && dependency_engine_policy.skips_optional_mismatches() {
@@ -2796,10 +2803,21 @@ mod tests {
         engine_gated.unpacked_size = std::num::NonZeroU64::new(40 * 1024 * 1024);
         engine_gated.node_engine = Some(">=18".into());
 
+        let mut sha1_only = exact_package("sha1-pkg", "1.0.0", "sha1-pkg@1");
+        sha1_only.integrity = Some(
+            lpm_common::integrity::Integrity::from_bytes(
+                lpm_common::integrity::HashAlgorithm::Sha1,
+                b"sha1",
+            )
+            .to_string(),
+        );
+        sha1_only.tarball = Some("https://registry.npmjs.org/sha1-pkg/-/sha1-pkg-1.0.0.tgz".into());
+
         let mut app_a = lpm_lockfile::Lockfile::new();
         add_exact_root(&mut app_a, "small-pkg", "1.0.0", small.clone());
         add_exact_root(&mut app_a, "huge-pkg", "2.0.0", huge.clone());
         add_exact_root(&mut app_a, "engine-pkg", "1.0.0", engine_gated);
+        add_exact_root(&mut app_a, "sha1-pkg", "1.0.0", sha1_only);
 
         let mut app_b = lpm_lockfile::Lockfile::new();
         add_exact_root(&mut app_b, "small-pkg", "1.0.0", small);

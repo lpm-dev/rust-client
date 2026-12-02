@@ -4372,6 +4372,7 @@ impl RegistryClient {
             versions: HashMap::with_capacity(versions.len()),
         };
         let mut missing = std::collections::HashSet::with_capacity(versions.len());
+        let mut missing_times = std::collections::HashSet::with_capacity(versions.len());
         let access = self.public_npm_access(&route);
         let source_cache_key = match (&route, access) {
             (_, Some(access)) => Some(self.npm_direct_metadata_cache_key(name, access)),
@@ -4423,16 +4424,41 @@ impl RegistryClient {
                 crate::timing::record_metadata_cache_hit();
                 if let Some(time) = entry.time {
                     result.time.insert(version.to_owned(), time);
+                } else if entry.version_meta.is_some() {
+                    missing_times.insert(version);
                 }
                 if let Some(version_meta) = entry.version_meta {
                     result.versions.insert(version.to_owned(), version_meta);
                 }
+            } else if let Some(access) = access
+                && let Some((mut metadata, _)) = self
+                    .read_metadata_cache_async(
+                        &self.npm_direct_version_metadata_cache_key(name, version, access),
+                    )
+                    .await
+                && package_metadata_matches_version_doc(name, version, &metadata)
+                && let Some(manifest) = metadata.versions.remove(version)
+            {
+                crate::timing::record_metadata_request(name);
+                crate::timing::record_metadata_cache_hit();
+                if let Some(time) = metadata.time.remove(version) {
+                    result.time.insert(version.to_owned(), time);
+                } else {
+                    missing_times.insert(version);
+                }
+                result.versions.insert(
+                    version.to_owned(),
+                    crate::types::BlockedSetVersionMeta {
+                        behavioral_tags: manifest.behavioral_tags,
+                        dist: manifest.dist.map(Into::into),
+                    },
+                );
             } else {
                 missing.insert(version);
             }
         }
         if !missing.is_empty()
-            && let Some(mut fallback) = self.get_npm_blocked_set_meta(name, route).await
+            && let Some(mut fallback) = self.get_npm_blocked_set_meta(name, route.clone()).await
         {
             let content_id_for_write = match source_cache_key.as_deref() {
                 Some(key) => {
@@ -4466,7 +4492,18 @@ impl RegistryClient {
                     result.versions.insert(version.to_owned(), manifest);
                     if let Some(time) = time {
                         result.time.insert(version.to_owned(), time);
+                    } else {
+                        missing_times.insert(version);
                     }
+                }
+            }
+        }
+        if !missing_times.is_empty()
+            && let Ok(release_times) = self.get_npm_release_times_routed_full(name, route).await
+        {
+            for version in missing_times {
+                if let Some(time) = release_times.time.get(version) {
+                    result.time.insert(version.to_owned(), time.clone());
                 }
             }
         }

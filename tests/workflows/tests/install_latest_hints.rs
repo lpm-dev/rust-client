@@ -152,7 +152,7 @@ async fn exact_fallback_and_lock_replay_do_not_retry_history_for_hints() {
         .and(path(format!("/{name}")))
         .respond_with(ResponseTemplate::new(404))
         .with_priority(1)
-        .expect(1)
+        .expect(0)
         .mount(registry.server())
         .await;
     let project = TempProject::empty(
