@@ -1838,6 +1838,14 @@ pub(super) struct ActiveLockfileSnapshot {
     pub(super) disk_stamp: Option<Option<crate::install_state::SyncNoopFileStamp>>,
 }
 
+pub(super) fn release_active_projection_content() {
+    let _ = ACTIVE_TARGET.try_with(|target| {
+        target
+            .coordinator
+            .release_projection_content(&target.importer);
+    });
+}
+
 pub(super) fn active_lockfile_snapshot(project_dir: &Path) -> ActiveLockfileSnapshot {
     if let Ok(snapshot) = ACTIVE_TARGET.try_with(|target| ActiveLockfileSnapshot {
         path: target.coordinator.root.join(lpm_lockfile::LOCKFILE_NAME),
@@ -2926,5 +2934,43 @@ mod tests {
         );
         let toml_after = coordinator.projection_content("packages/a").unwrap();
         assert_eq!(toml_before.as_ref(), toml_after.as_ref());
+    }
+
+    #[tokio::test]
+    async fn release_active_projection_content_evicts_cached_toml_for_scoped_importer() {
+        let dir = tempfile::tempdir().unwrap();
+        let member_dir = dir.path().join("packages/a");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        let mut member_lock = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut member_lock,
+            "demo",
+            "1.0.0",
+            exact_package("demo", "1.0.0", "demo@1"),
+        );
+
+        let legacy_importers = vec![("packages/a".to_string(), member_dir.clone())];
+        let coordinator =
+            Arc::new(WorkspaceLockfileCoordinator::new(dir.path(), &legacy_importers).unwrap());
+        coordinator.stage("packages/a", member_lock);
+
+        scope(Arc::clone(&coordinator), Arc::from("packages/a"), async {
+            let snapshot = active_lockfile_snapshot(&member_dir);
+            assert!(!snapshot.content.is_empty());
+            drop(snapshot);
+            release_active_projection_content();
+        })
+        .await;
+
+        assert!(
+            coordinator
+                .projection_content
+                .lock()
+                .unwrap()
+                .get("packages/a")
+                .and_then(|entry| entry.content.as_ref())
+                .is_none(),
+            "release_active_projection_content must clear cached projection bytes"
+        );
     }
 }

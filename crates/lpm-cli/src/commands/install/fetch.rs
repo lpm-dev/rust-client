@@ -562,7 +562,7 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) project_dir: &'a Path,
     pub(super) policy_project_dir: &'a Path,
     pub(super) packages: Vec<InstallPackage>,
-    pub(super) packages_for_lockfile: Vec<InstallPackage>,
+    pub(super) packages_for_lockfile: Option<Vec<InstallPackage>>,
     pub(super) store: PackageStore,
     pub(super) store_v2_handle: Option<Arc<lpm_store::v2::Store>>,
     pub(super) fetch_semaphore: Arc<Semaphore>,
@@ -605,7 +605,7 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
 
 pub(super) struct OnlineFetchPhaseResult {
     pub(super) packages: Vec<InstallPackage>,
-    pub(super) packages_for_lockfile: Vec<InstallPackage>,
+    pub(super) packages_for_lockfile: Option<Vec<InstallPackage>>,
     pub(super) link_targets: Vec<LinkTarget>,
     pub(super) event_driven_link: bool,
     pub(super) event_link_handles: Vec<LinkHandle>,
@@ -2891,7 +2891,10 @@ pub(super) async fn run_online_fetch_phase(
             }
         }
     };
-    let proven_pins = proven_weaker_pins(&packages_for_lockfile, &integrity_map);
+    let proven_pins = proven_weaker_pins(
+        packages_for_lockfile.as_deref().unwrap_or(&packages),
+        &integrity_map,
+    );
     // The packages to install carry the integrities their fetches checked,
     // which for one held to a migrated lockfile's record is that record
     // and not the pin its lockfile row gets.
@@ -2910,7 +2913,9 @@ pub(super) async fn run_online_fetch_phase(
         }
     }
     apply_fetch_writebacks(&mut packages, false);
-    apply_fetch_writebacks(&mut packages_for_lockfile, true);
+    if let Some(lockfile_packages) = packages_for_lockfile.as_deref_mut() {
+        apply_fetch_writebacks(lockfile_packages, true);
+    }
     // Linking finds an object by what it is stored under.
     for p in &mut packages {
         if stored_integrities.is_empty() {

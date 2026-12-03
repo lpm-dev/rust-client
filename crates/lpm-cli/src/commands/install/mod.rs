@@ -1126,7 +1126,7 @@ async fn run_install_pipeline(
             )
         })
         .unwrap_or_default();
-    let workspace_root = lpm_workspace::find_workspace_root(project_dir)
+    let workspace_root = crate::workspace_discovery_cache::find_workspace_root(project_dir)
         .map_err(|error| LpmError::Workspace(error.to_string()))?;
     let transaction_root = workspace_root
         .clone()
@@ -2299,6 +2299,9 @@ async fn run_with_options_under_store_lock(
         linker_mode,
         strict_integrity,
         streaming_fetch,
+        needs_packages_for_lockfile: expectations.locked_integrities.is_some()
+            || !current_patches.is_empty()
+            || manifest_finalizer.is_some(),
         dependency_engine_policy: dependency_engine_policy.clone(),
         resolver_min_age_secs,
         override_set: override_set.clone(),
@@ -2350,7 +2353,13 @@ async fn run_with_options_under_store_lock(
     let published_integrities = expectations
         .locked_integrities
         .as_ref()
-        .map(|locked| locked.apply(&mut packages, &packages_for_lockfile))
+        .map(|locked| {
+            debug_assert!(packages_for_lockfile.is_some());
+            locked.apply(
+                &mut packages,
+                packages_for_lockfile.as_deref().unwrap_or(&[]),
+            )
+        })
         .transpose()?;
     if let Some(expected) = &expectations.root {
         let matches = packages.iter().any(|package| {
@@ -2491,6 +2500,7 @@ async fn run_with_options_under_store_lock(
         )
         .await?;
     }
+    drop(packages_as_published);
     let lockfile_provenance = prior_verified_provenance;
     let workspace_fetch_is_shared = fetch_overlap_join
         .as_ref()
@@ -2583,8 +2593,10 @@ async fn run_with_options_under_store_lock(
         }
         None => fetch_phase.await?,
     };
-    if let Some(published) = &published_integrities {
-        published.restore(&mut packages_for_lockfile);
+    if let Some(published) = &published_integrities
+        && let Some(lockfile_packages) = packages_for_lockfile.as_deref_mut()
+    {
+        published.restore(lockfile_packages);
     }
 
     if used_lockfile && strict_peer_dependencies {
@@ -2687,8 +2699,10 @@ async fn run_with_options_under_store_lock(
     //
     // Apply is unconditional even on the lockfile fast path: see the
     // module-level comment in `patch_engine.rs` for why.
-    let mut omitted_patch_targets =
-        registered_patch_targets(&current_patches, packages_for_lockfile.iter())?;
+    let mut omitted_patch_targets = registered_patch_targets(
+        &current_patches,
+        packages_for_lockfile.as_deref().unwrap_or(&packages).iter(),
+    )?;
     retain_omitted_patch_targets(&mut omitted_patch_targets, packages.iter());
     let applied_patches = apply_patches_for_install(
         &current_patches,
@@ -2716,6 +2730,7 @@ async fn run_with_options_under_store_lock(
     {
         link_result.bin_linked = bin_linked;
     }
+    drop(v2_plan);
     let baseline_index = store_version.uses_virtual_store().then(|| {
         linking::build_materialized_baseline_index(
             &packages,
@@ -2961,7 +2976,7 @@ async fn run_with_options_under_store_lock(
                 workspace.as_deref(),
                 cleaned,
                 auto_install_peers,
-                &packages_for_lockfile,
+                packages_for_lockfile.as_deref().unwrap_or(&packages),
                 &override_catalog_resolutions,
                 &mut current_importer_snapshot,
                 &mut catalog_resolutions,
@@ -2974,13 +2989,14 @@ async fn run_with_options_under_store_lock(
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    debug_assert!(used_lockfile || packages_for_lockfile.is_some());
     let lockfile_write_result = run_online_lockfile_write_phase(OnlineLockfileWritePhaseInput {
         project_dir,
         lockfile_path: &lockfile_path,
         used_lockfile,
         resolved_with,
         auto_isolated_peer_conflicts,
-        packages_for_lockfile: &packages_for_lockfile,
+        packages_for_lockfile: packages_for_lockfile.as_deref().unwrap_or(&packages),
         deps: &deps,
         ambient_peer_installs_for_lockfile: &ambient_peer_installs_for_lockfile,
         catalog_resolutions: &catalog_resolutions,
@@ -3000,6 +3016,7 @@ async fn run_with_options_under_store_lock(
         obsolete_binary_lockfile,
         json_output,
     })?;
+    drop(packages_for_lockfile);
     let wf_tail_lockfile_write_ms = lockfile_write_result.write_ms;
     let wf_tail_lockfile_write_count = lockfile_write_result.write_count;
 
@@ -3035,6 +3052,7 @@ async fn run_with_options_under_store_lock(
         user_bound: &install_user_bound,
     })
     .await?;
+    drop(link_targets);
     if let Some(bin_linked) = bin_linked {
         link_result.bin_linked = bin_linked;
     }

@@ -618,7 +618,7 @@ fn unlinked_skill_hints(packages: &[&str], skills: &[inspect::InspectedSkill]) -
 /// Where dependency skills live for `project_dir`: its workspace root in a
 /// workspace, else the project itself.
 pub(crate) fn skills_root(project_dir: &Path) -> std::path::PathBuf {
-    lpm_workspace::find_workspace_root(project_dir)
+    crate::workspace_discovery_cache::find_workspace_root(project_dir)
         .ok()
         .flatten()
         .unwrap_or_else(|| project_dir.to_path_buf())

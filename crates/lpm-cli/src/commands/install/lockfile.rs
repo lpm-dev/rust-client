@@ -3052,25 +3052,35 @@ pub(super) fn filter_dependency_engine_packages_for_install(
     ambient_peer_installs: &[String],
 ) -> Result<usize, LpmError> {
     let mut skipped = 0usize;
-    let mut kept = Vec::with_capacity(packages.len());
+    let mut keep_idx = 0usize;
+    let mut i = 0usize;
 
-    for package in packages.drain(..) {
-        let Some(required) = package.node_engine.as_deref() else {
-            kept.push(package);
-            continue;
+    while i < packages.len() {
+        let keep = match packages[i].node_engine.as_deref() {
+            None => true,
+            Some(required) => policy.enforce_dependency(
+                &packages[i].name,
+                &packages[i].version,
+                required,
+                packages[i].optional,
+            )?,
         };
-        if policy.enforce_dependency(&package.name, &package.version, required, package.optional)? {
-            kept.push(package);
+        if keep {
+            if keep_idx != i {
+                packages.swap(keep_idx, i);
+            }
+            keep_idx += 1;
         } else {
             skipped += 1;
         }
+        i += 1;
     }
+    packages.truncate(keep_idx);
 
     if skipped > 0 {
-        prune_unreachable_packages_with_ambient(&mut kept, ambient_peer_installs);
+        prune_unreachable_packages_with_ambient(packages, ambient_peer_installs);
     }
 
-    *packages = kept;
     Ok(skipped)
 }
 
