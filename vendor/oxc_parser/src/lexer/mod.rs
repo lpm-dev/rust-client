@@ -334,6 +334,10 @@ impl<'a, C: Config> Lexer<'a, C> {
             self.check_speculation_budget();
         } else {
             self.bytes_skipped += u64::from(to - from);
+            // Below the frontier, what was read since the last rewind counts too
+            if self.resume_frontier > 0 {
+                self.check_speculation_budget();
+            }
         }
     }
 
@@ -349,7 +353,7 @@ impl<'a, C: Config> Lexer<'a, C> {
     }
 
     /// Stop the parse once the lexer has read more beyond its position than the budget allows.
-    fn check_speculation_budget(&mut self) {
+    pub(crate) fn check_speculation_budget(&mut self) {
         if self.bytes_read_ahead() > self.speculation_limit {
             self.speculation_budget_exhausted = true;
             self.stop_before_every_token();

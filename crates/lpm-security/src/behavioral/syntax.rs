@@ -1939,6 +1939,12 @@ mod tests {
             parse_with_budget(&source, 2 * source.len() as u64),
             (false, false)
         );
+        // Many statements read again, each reached by moving forward to it.
+        let regions = format!(
+            "{}export {{}};\n",
+            format!("var y = await + {}1; var x = 1;\n", "1 + ".repeat(500)).repeat(100)
+        );
+        assert_eq!(parse_with_budget(&regions, 1_000), (true, true));
     }
 
     #[test]

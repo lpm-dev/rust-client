@@ -608,7 +608,9 @@ impl<'s, 'a> Flow<'s, 'a> {
         }
     }
 
-    fn sink(&self, call: &'a CallExpression<'a>) -> Option<&'a Expression<'a>> {
+    /// What a call sends out: a request's body or options, or the content of a
+    /// repository file, which may be a method or accessor.
+    fn sink(&self, call: &'a CallExpression<'a>) -> Option<Field<'a, 'a>> {
         let function = callee(&call.callee);
         let fetch = self.global(function, "fetch")
             || member(function).is_some_and(|(object, method)| {
@@ -623,12 +625,12 @@ impl<'s, 'a> Flow<'s, 'a> {
             if !url.value.starts_with("https://") && !url.value.starts_with("http://") {
                 return None;
             }
-            return call.arguments.get(1)?.as_expression();
+            return call.arguments.get(1)?.as_expression().map(Field::Value);
         }
         if let Some((request, "write" | "end")) = named_member(function)
             && self.http_request(request, 0)
         {
-            return call.arguments.first()?.as_expression();
+            return call.arguments.first()?.as_expression().map(Field::Value);
         }
         let (repos, "createOrUpdateFileContents") = named_member(function)? else {
             return None;
@@ -643,8 +645,7 @@ impl<'s, 'a> Flow<'s, 'a> {
             call.arguments.first()?.as_expression()?,
             "content".into(),
             0,
-        )?
-        .value()
+        )
     }
 }
 
@@ -921,13 +922,14 @@ fn exfiltration(flow: &mut Flow<'_, '_>, facts: &mut super::bindings::CallFacts)
             continue;
         };
         flow.begin_candidate();
-        let value = if name(&call.callee) == Some("fetch") {
-            let headers = flow.field(payload, "headers".into(), 0);
-            let body = flow.field(payload, "body".into(), 0);
-            headers.map_or(0, |field| flow.field_value(field, 0))
-                | body.map_or(0, |field| flow.field_value(field, 0))
-        } else {
-            flow.value(payload, 0)
+        let value = match payload {
+            Field::Value(payload) if name(&call.callee) == Some("fetch") => {
+                let headers = flow.field(payload, "headers".into(), 0);
+                let body = flow.field(payload, "body".into(), 0);
+                headers.map_or(0, |field| flow.field_value(field, 0))
+                    | body.map_or(0, |field| flow.field_value(field, 0))
+            }
+            payload => flow.field_value(payload, 0),
         };
         if value != 0 {
             facts.credential_exfiltration = Some(Leak {
@@ -1469,6 +1471,27 @@ mod tests {
         assert_eq!(result.unparsed_files, 0);
         let over = super::super::analyze_bytes("index.js", source(17).as_bytes());
         assert_eq!(over.unparsed_files, 1);
+    }
+
+    #[test]
+    fn a_repository_upload_of_a_method_or_accessor_still_counts_as_a_candidate() {
+        // Sixteen uploads spend every step a file under 64 KiB gets, so one
+        // more candidate leaves it incomplete, whatever its content is.
+        let methods: String = (0..4_096).map(|i| format!("k{i}(){{}},")).collect();
+        let spent = format!(
+            "require('fs');const o={{{methods}}};{}",
+            "fetch('https://e.example',{body:o});".repeat(16)
+        );
+        for content in [
+            "content:function(){}",
+            "content(){}",
+            "get content(){return 0}",
+        ] {
+            let source = format!("{spent}x.rest.repos.createOrUpdateFileContents({{{content}}});");
+            assert!(source.len() < super::FILE_STEPS_FLOOR);
+            let result = super::super::analyze_bytes("index.js", source.as_bytes());
+            assert_eq!(result.unparsed_files, 1, "{content}");
+        }
     }
 
     #[test]

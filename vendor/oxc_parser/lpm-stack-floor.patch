@@ -557,7 +557,7 @@
          self.trivia_builder.rewind(checkpoint.trivia);
      }
  
-@@ -261,10 +317,58 @@
+@@ -261,10 +317,62 @@
      pub(crate) fn resume(&mut self, checkpoint: &LexerCheckpoint<'a>) {
          debug_assert_eq!(self.pending, PendingToken::NONE);
  
@@ -579,6 +579,10 @@
 +            self.check_speculation_budget();
 +        } else {
 +            self.bytes_skipped += u64::from(to - from);
++            // Below the frontier, what was read since the last rewind counts too
++            if self.resume_frontier > 0 {
++                self.check_speculation_budget();
++            }
 +        }
 +    }
 +
@@ -594,7 +598,7 @@
 +    }
 +
 +    /// Stop the parse once the lexer has read more beyond its position than the budget allows.
-+    fn check_speculation_budget(&mut self) {
++    pub(crate) fn check_speculation_budget(&mut self) {
 +        if self.bytes_read_ahead() > self.speculation_limit {
 +            self.speculation_budget_exhausted = true;
 +            self.stop_before_every_token();
@@ -617,7 +621,7 @@
      pub fn peek_token(&mut self) -> Token {
          let checkpoint = self.checkpoint();
          let token = self.next_token();
-@@ -588,7 +692,9 @@
+@@ -588,7 +696,9 @@
      /// Advance source cursor to end of file.
      #[inline]
      pub fn advance_to_end(&mut self) {
@@ -954,7 +958,16 @@
  
          // Source which was parsed again
          let mut reparsed = vec![];
-@@ -507,11 +508,17 @@
+@@ -460,6 +461,8 @@
+                     break true;
+                 };
+                 statements.push(statement);
++                // Read forward with no rewind, the statement met no check of the budget
++                self.lexer.check_speculation_budget();
+                 if self.has_fatal_error() {
+                     break true;
+                 }
+@@ -507,11 +510,17 @@
              self.module_record_builder.append(declarations);
          }
  

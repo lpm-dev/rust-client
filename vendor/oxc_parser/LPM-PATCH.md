@@ -114,10 +114,10 @@ Speculation budget:
   going back to a statement parsed again, or to put the first parse back,
   reads none of what lies between again, and charging it stopped valid
   files of a little over 32 KiB that start with `await(0);`. What is read
-  again below the frontier is checked at the next rewind, and when the
-  first parse resumes and the frontier is cleared, so a statement read
-  again in one forward pass can go past the budget by at most its own
-  length before the parse stops.
+  again below the frontier is checked after each statement parsed again,
+  at each move forward to the next one, at rewinds, and when the first
+  parse resumes and the frontier is cleared, so the parse goes past the
+  budget by at most one statement before it stops.
 - A parse that reaches either limit stops at the next token it reads.
   `parse_impl` stops one that reads no token after, as when the first
   parse of top-level statements is put back at its end, so

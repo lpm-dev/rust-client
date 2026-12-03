@@ -461,6 +461,8 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                     break true;
                 };
                 statements.push(statement);
+                // Read forward with no rewind, the statement met no check of the budget
+                self.lexer.check_speculation_budget();
                 if self.has_fatal_error() {
                     break true;
                 }
