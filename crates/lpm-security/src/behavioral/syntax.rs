@@ -1914,6 +1914,43 @@ mod tests {
         }
     }
 
+    /// Parses `source` as an unambiguous script or module with `budget`, and
+    /// returns whether the budget ran out and whether the parse failed.
+    fn parse_with_budget(source: &str, budget: u64) -> (bool, bool) {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, source, SourceType::unambiguous())
+            .with_options(ParseOptions {
+                speculation_budget: budget,
+                ..ParseOptions::default()
+            })
+            .parse();
+        (parsed.speculation_budget_exhausted, parsed.fatal_error)
+    }
+
+    #[test]
+    fn top_level_statements_read_again_past_the_speculation_budget_stop_the_parse() {
+        // Found to be a module, `await + (…)` is an `await`, and its statement
+        // is read again in one forward pass with no rewind to check the
+        // budget at.
+        let source = format!("await + (0{});\nexport {{}};\n", " + 0".repeat(10_000));
+        let budget = source.len() as u64 / 2;
+        assert_eq!(parse_with_budget(&source, budget), (true, true));
+        assert_eq!(
+            parse_with_budget(&source, 2 * source.len() as u64),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn a_parse_over_its_speculation_budget_reports_a_fatal_error_even_when_the_first_parse_is_put_back()
+     {
+        // The script has an error and no module syntax, so its statements are
+        // parsed again as a module, which the budget stops; the script's
+        // parse, which had no fatal error, is then put back.
+        let source = format!("await(0);\n{}({{a = 1}});\n", "var x = 1;\n".repeat(400));
+        assert_eq!(parse_with_budget(&source, 64), (true, true));
+    }
+
     /// Visits `source` with the floor `room` bytes below where the visit
     /// starts, on a stack deep enough to parse it, and returns whether the
     /// visitor stopped at the floor and whether it unwound.

@@ -113,7 +113,16 @@ Speculation budget:
   and where the first parse resumes (`resume_frontier`) is subtracted too:
   going back to a statement parsed again, or to put the first parse back,
   reads none of what lies between again, and charging it stopped valid
-  files of a little over 32 KiB that start with `await(0);`. The counts change only in
+  files of a little over 32 KiB that start with `await(0);`. What is read
+  again below the frontier is checked at the next rewind, and when the
+  first parse resumes and the frontier is cleared, so a statement read
+  again in one forward pass can go past the budget by at most its own
+  length before the parse stops.
+- A parse that reaches either limit stops at the next token it reads.
+  `parse_impl` stops one that reads no token after, as when the first
+  parse of top-level statements is put back at its end, so
+  `stack_exhausted` and `speculation_budget_exhausted` always come with
+  `fatal_error`. The counts change only in
   rewinds and skips, and the lexer compares them with the budget at every
   rewind, so a parse pays nothing for them per token. Going past the budget
   stops the parse at the next token it reads, the same way the floor does,

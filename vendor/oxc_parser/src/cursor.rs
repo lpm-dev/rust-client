@@ -177,7 +177,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     /// produced, and callers discard the parse.
     #[cold]
     #[inline(never)]
-    fn stop_at_parse_limit(&mut self) {
+    pub(crate) fn stop_at_parse_limit(&mut self) {
         if self.lexer.speculation_budget_exhausted() && !self.stack_exhausted.get() {
             self.set_fatal_error(diagnostics::speculation_budget_exhausted(self.token.span()));
         } else {

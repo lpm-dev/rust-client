@@ -58,7 +58,7 @@
 +    /// produced, and callers discard the parse.
 +    #[cold]
 +    #[inline(never)]
-+    fn stop_at_parse_limit(&mut self) {
++    pub(crate) fn stop_at_parse_limit(&mut self) {
 +        if self.lexer.speculation_budget_exhausted() && !self.stack_exhausted.get() {
 +            self.set_fatal_error(diagnostics::speculation_budget_exhausted(self.token.span()));
 +        } else {
@@ -557,7 +557,7 @@
          self.trivia_builder.rewind(checkpoint.trivia);
      }
  
-@@ -261,10 +317,47 @@
+@@ -261,10 +317,58 @@
      pub(crate) fn resume(&mut self, checkpoint: &LexerCheckpoint<'a>) {
          debug_assert_eq!(self.pending, PendingToken::NONE);
  
@@ -576,10 +576,7 @@
 +        let to = self.offset();
 +        if to < from {
 +            self.bytes_rewound += u64::from(from - to);
-+            if self.bytes_read_ahead() > self.speculation_limit {
-+                self.speculation_budget_exhausted = true;
-+                self.stop_before_every_token();
-+            }
++            self.check_speculation_budget();
 +        } else {
 +            self.bytes_skipped += u64::from(to - from);
 +        }
@@ -596,17 +593,31 @@
 +            .saturating_sub(u64::from(skipped_to_frontier))
 +    }
 +
-+    /// See [`Self::resume_frontier`]: the first parse resumes at `checkpoint`, or has resumed
-+    /// for `None`.
-+    pub(crate) fn set_resume_frontier(&mut self, checkpoint: Option<&LexerCheckpoint<'a>>) {
-+        self.resume_frontier =
-+            checkpoint.map_or(0, |checkpoint| self.source.offset_of(checkpoint.source_position));
++    /// Stop the parse once the lexer has read more beyond its position than the budget allows.
++    fn check_speculation_budget(&mut self) {
++        if self.bytes_read_ahead() > self.speculation_limit {
++            self.speculation_budget_exhausted = true;
++            self.stop_before_every_token();
++        }
++    }
++
++    /// See [`Self::resume_frontier`]: the first parse resumes at `checkpoint`.
++    pub(crate) fn set_resume_frontier(&mut self, checkpoint: &LexerCheckpoint<'a>) {
++        self.resume_frontier = self.source.offset_of(checkpoint.source_position);
++    }
++
++    /// The first parse has resumed. What was read again below the frontier since the last
++    /// rewind is checked against the budget here: the budget is checked at moves back, and
++    /// source read again in one forward pass has none.
++    pub(crate) fn clear_resume_frontier(&mut self) {
++        self.resume_frontier = 0;
++        self.check_speculation_budget();
 +    }
 +
      pub fn peek_token(&mut self) -> Token {
          let checkpoint = self.checkpoint();
          let token = self.next_token();
-@@ -588,7 +681,9 @@
+@@ -588,7 +692,9 @@
      /// Advance source cursor to end of file.
      #[inline]
      pub fn advance_to_end(&mut self) {
@@ -717,7 +728,23 @@
          }
      }
  
-@@ -718,6 +764,9 @@
+@@ -637,6 +683,15 @@
+         let mut program = self.parse_program();
+         let mut has_fatal_error = false;
+ 
++        // A parse that reaches a limit stops with a fatal error at the next token it reads. One
++        // that reads none after it, as when putting back the first parse of top-level statements
++        // at its end, stops here, so a reached limit always comes with a fatal error.
++        if self.fatal_error.is_none()
++            && (self.stack_exhausted.get() || self.lexer.speculation_budget_exhausted())
++        {
++            self.stop_at_parse_limit();
++        }
++
+         if let Some(fatal_error) = self.fatal_error.take() {
+             has_fatal_error = true;
+             self.errors.truncate(fatal_error.errors_len);
+@@ -718,6 +773,9 @@
              tokens,
              fatal_error: has_fatal_error,
              is_flow_language,
@@ -878,7 +905,7 @@
          let (first, end) = (&checkpoints[0], &checkpoints[checkpoints.len() - 1]);
  
 +        // Going back to `first` reads nothing again before resuming at `end`
-+        self.lexer.set_resume_frontier(Some(end.parser.lexer()));
++        self.lexer.set_resume_frontier(end.parser.lexer());
          self.rewind_to_statement(first, statements, first_statement);
          self.set_await_context(false);
          if lexer_error_copied {
@@ -886,7 +913,7 @@
          // Its token is `Eof` or `Undetermined`, which `finalize_tokens` expects to be the last
          // token, unless there is a fatal error, which discards the tokens.
          self.resume_at(end);
-+        self.lexer.set_resume_frontier(None);
++        self.lexer.clear_resume_frontier();
      }
  
      /// Whether parsing since `checkpoint` had errors other than deferred errors, which depend on
@@ -915,7 +942,7 @@
          checkpoints.push(self.statement_checkpoint());
          let end_index = checkpoints.len() - 1;
 +        // Only the statements parsed again are read again; the source between them is skipped.
-+        self.lexer.set_resume_frontier(Some(checkpoints[end_index].parser.lexer()));
++        self.lexer.set_resume_frontier(checkpoints[end_index].parser.lexer());
          let checkpoint = |index: usize| &checkpoints[index];
          let first_statement = statements.len() - end_index;
  
@@ -942,7 +969,7 @@
                  self.state.cover_initialized_name.entry(start).or_insert(cover);
              }
          }
-+        self.lexer.set_resume_frontier(None);
++        self.lexer.clear_resume_frontier();
      }
  
      /// Move the output of the first parse after `first` out of the parser.

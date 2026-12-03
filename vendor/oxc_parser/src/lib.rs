@@ -683,6 +683,15 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
         let mut program = self.parse_program();
         let mut has_fatal_error = false;
 
+        // A parse that reaches a limit stops with a fatal error at the next token it reads. One
+        // that reads none after it, as when putting back the first parse of top-level statements
+        // at its end, stops here, so a reached limit always comes with a fatal error.
+        if self.fatal_error.is_none()
+            && (self.stack_exhausted.get() || self.lexer.speculation_budget_exhausted())
+        {
+            self.stop_at_parse_limit();
+        }
+
         if let Some(fatal_error) = self.fatal_error.take() {
             has_fatal_error = true;
             self.errors.truncate(fatal_error.errors_len);

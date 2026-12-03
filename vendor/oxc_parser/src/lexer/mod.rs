@@ -331,10 +331,7 @@ impl<'a, C: Config> Lexer<'a, C> {
         let to = self.offset();
         if to < from {
             self.bytes_rewound += u64::from(from - to);
-            if self.bytes_read_ahead() > self.speculation_limit {
-                self.speculation_budget_exhausted = true;
-                self.stop_before_every_token();
-            }
+            self.check_speculation_budget();
         } else {
             self.bytes_skipped += u64::from(to - from);
         }
@@ -351,11 +348,25 @@ impl<'a, C: Config> Lexer<'a, C> {
             .saturating_sub(u64::from(skipped_to_frontier))
     }
 
-    /// See [`Self::resume_frontier`]: the first parse resumes at `checkpoint`, or has resumed
-    /// for `None`.
-    pub(crate) fn set_resume_frontier(&mut self, checkpoint: Option<&LexerCheckpoint<'a>>) {
-        self.resume_frontier =
-            checkpoint.map_or(0, |checkpoint| self.source.offset_of(checkpoint.source_position));
+    /// Stop the parse once the lexer has read more beyond its position than the budget allows.
+    fn check_speculation_budget(&mut self) {
+        if self.bytes_read_ahead() > self.speculation_limit {
+            self.speculation_budget_exhausted = true;
+            self.stop_before_every_token();
+        }
+    }
+
+    /// See [`Self::resume_frontier`]: the first parse resumes at `checkpoint`.
+    pub(crate) fn set_resume_frontier(&mut self, checkpoint: &LexerCheckpoint<'a>) {
+        self.resume_frontier = self.source.offset_of(checkpoint.source_position);
+    }
+
+    /// The first parse has resumed. What was read again below the frontier since the last
+    /// rewind is checked against the budget here: the budget is checked at moves back, and
+    /// source read again in one forward pass has none.
+    pub(crate) fn clear_resume_frontier(&mut self) {
+        self.resume_frontier = 0;
+        self.check_speculation_budget();
     }
 
     pub fn peek_token(&mut self) -> Token {
