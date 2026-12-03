@@ -58,6 +58,8 @@ def fake_sysroot(directory):
 
 
 ENGINE_METADATA = json.dumps(metadata([package('lpm-env-ffi', source=None)], {}))
+RUSTC_COMMIT = 'c' * 40
+RUSTC_VERSION = 'rustc 1.23.4 (cccccccc 2026-01-01)\nhost: aarch64-apple-darwin\ncommit-hash: ' + RUSTC_COMMIT + '\n'
 PINNED_TOOLCHAIN = '1.23.4'
 MANIFESTS = {
     'rust-toolchain.toml': '[toolchain]\nchannel = "' + PINNED_TOOLCHAIN + '"\ncomponents = ["clippy", "rustfmt"]\n',
@@ -66,6 +68,11 @@ MANIFESTS = {
     'crates/lpm-env-source/Cargo.toml': '[dependencies]\nlpm-env.workspace = true\n',
     'crates/lpm-env-ffi/Cargo.toml': '[dependencies]\nlpm-env-source.workspace = true\n',
 }
+
+
+def library_sources_remaps(sysroot):
+    library_sources = sysroot / 'lib/rustlib/src/rust'
+    return ['--remap-path-prefix=' + path + '=/rustc/' + RUSTC_COMMIT for path in dict.fromkeys([str(library_sources.resolve()), str(library_sources)])]
 
 
 def write_sources(root, marker='original'):
@@ -213,6 +220,7 @@ class EngineExportTests(unittest.TestCase):
                         self.assertEqual(kwargs['env']['CARGO_ENCODED_RUSTFLAGS'].split('\x1f'), [
                             '--remap-path-prefix=' + str(kwargs['cwd']) + '=/lpm-rust-client',
                             *['--remap-path-prefix=' + home + '=/lpm-cargo' for home in homes],
+                            *library_sources_remaps(sysroot),
                         ])
                     if failure == 'cargo-home-alias':
                         self.assertEqual(kwargs['env']['CARGO_HOME'], str(cargo_home))
@@ -220,6 +228,7 @@ class EngineExportTests(unittest.TestCase):
                             '--remap-path-prefix=' + str(kwargs['cwd']) + '=/lpm-rust-client',
                             '--remap-path-prefix=' + str(cargo_home.resolve()) + '=/lpm-cargo',
                             '--remap-path-prefix=' + str(cargo_home) + '=/lpm-cargo',
+                            *library_sources_remaps(sysroot),
                         ])
                     builds.append(kwargs['cwd'])
                     self.assertNotEqual(kwargs['cwd'], root)
@@ -229,7 +238,11 @@ class EngineExportTests(unittest.TestCase):
                 if args[0] == 'lipo':
                     if failure in {'packaging', 'canonical', 'remap-spaces', 'cargo-home-alias'}:
                         raise subprocess.CalledProcessError(1, args)
-                    Path(args[-1]).write_bytes(b'library')
+                    leaked = {'local-sysroot': sysroot / 'lib/rustlib/src/rust/library/core/src/lib.rs',
+                              'local-cargo-home': cargo_home / 'registry/src/serde/de.rs',
+                              'local-target': target.resolve() / 'env-engine-export/aarch64-apple-darwin/release/build/out.rs',
+                              'local-home': Path.home() / 'notes.txt'}.get(failure)
+                    Path(args[-1]).write_bytes(b'library\0' + (str(leaked).encode() + b'\0' if leaked else b''))
                 if failure == 'environment' and args[0] in {'lipo', 'xcrun', 'xcodebuild'}:
                     self.assertEqual(kwargs['env']['ZERO_AR_DATE'], '1')
                 if failure == 'pinned-strip' and (args[0] == 'xcrun' or args[0].endswith('llvm-objcopy')):
@@ -249,7 +262,7 @@ class EngineExportTests(unittest.TestCase):
             def read(args, **kwargs):
                 if args[:2] == ['git', 'show']: return (root / args[2].split(':', 1)[1]).read_bytes()
                 if args[0] == 'rustc':
-                    return str(sysroot) + '\n' if '--print' in args else 'host: aarch64-apple-darwin\n'
+                    return str(sysroot) + '\n' if '--print' in args else RUSTC_VERSION
                 if args[0] == 'cargo': return ENGINE_METADATA
                 return paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
 
@@ -269,6 +282,10 @@ class EngineExportTests(unittest.TestCase):
             # An earlier step's failure, such as too little free disk, would otherwise pass the scenario without running it.
             if failure == 'mutation':
                 self.assertEqual(str(raised.exception), 'Engine sources changed during export')
+            elif failure.startswith('local-'):
+                self.assertIsInstance(raised.exception, RuntimeError)
+                self.assertTrue(str(raised.exception).startswith('The engine library names a local path, so another computer could never rebuild it: '),
+                                raised.exception)
             else:
                 self.assertIsInstance(raised.exception, subprocess.CalledProcessError)
                 self.assertEqual(raised.exception.cmd[0], 'xcodebuild' if failure in {'environment', 'pinned-strip'} else 'lipo')
@@ -302,7 +319,7 @@ class EngineExportTests(unittest.TestCase):
             def read(args, **kwargs):
                 if args[:2] == ['git', 'show']: return (root / args[2].split(':', 1)[1]).read_bytes()
                 if args[0] == 'rustc':
-                    return str(sysroot) + '\n' if '--print' in args else 'host: aarch64-apple-darwin\n'
+                    return str(sysroot) + '\n' if '--print' in args else RUSTC_VERSION
                 if args[:3] == ['cargo', '+' + PINNED_TOOLCHAIN, 'metadata']:
                     if 'workspace dependencies' not in cache:
                         if '--offline' in args:
@@ -340,7 +357,7 @@ class EngineExportTests(unittest.TestCase):
             if args[0] in {'cargo', 'rustc'}:
                 built.append(args[1])
             if args[0] == 'rustc':
-                return str(sysroot) + '\n' if '--print' in args else 'host: aarch64-apple-darwin\n'
+                return str(sysroot) + '\n' if '--print' in args else RUSTC_VERSION
             if args[0] == 'cargo': return ENGINE_METADATA
             return paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
 
@@ -442,12 +459,12 @@ class EngineExportTests(unittest.TestCase):
             output = Path(temporary) / 'engine'
             (output / 'LPMEnv.xcframework').mkdir(parents=True)
             (output / 'LPMEnv.xcframework/old').write_bytes(b'old bundle')
-            built = []
+            builds = []
             with patch.object(exporter.shutil, 'disk_usage', return_value=DiskUsage(1024 * GIB, 1014 * GIB + 1, 10 * GIB - 1)) as disk_usage:
                 with self.assertRaisesRegex(RuntimeError, 'At least 10 GiB free is required on the Cargo target volume'):
-                    self.exported_with(root, temporary, output, built)
+                    self.exported_with(root, temporary, output, [], lambda directory, env: builds.append(directory))
             disk_usage.assert_called_once_with((Path(temporary) / 'target').resolve() / 'env-engine-export')
-            self.assertEqual(built, [])
+            self.assertEqual(builds, [])
             self.assertEqual(sorted(str(path.relative_to(output)) for path in output.rglob('*')), ['LPMEnv.xcframework', 'LPMEnv.xcframework/old'])
             self.assertEqual((output / 'LPMEnv.xcframework/old').read_bytes(), b'old bundle')
 
@@ -456,12 +473,12 @@ class EngineExportTests(unittest.TestCase):
             root = Path(temporary) / 'source'
             write_sources(root)
             output = Path(temporary) / 'engine'
-            built = []
+            builds = []
             free_before_each_build = [DiskUsage(1024 * GIB, 1014 * GIB, 10 * GIB), DiskUsage(1024 * GIB, 1014 * GIB + 1, 10 * GIB - 1)]
             with patch.object(exporter.shutil, 'disk_usage', side_effect=free_before_each_build):
                 with self.assertRaisesRegex(RuntimeError, 'At least 10 GiB free is required on the Cargo target volume'):
-                    self.exported_with(root, temporary, output, built)
-            self.assertEqual(built, ['+' + PINNED_TOOLCHAIN])
+                    self.exported_with(root, temporary, output, [], lambda directory, env: builds.append(directory))
+            self.assertEqual(len(builds), 1)
             self.assertFalse(output.exists())
 
     def test_concurrent_source_changes_reject_publication(self):
@@ -484,6 +501,36 @@ class EngineExportTests(unittest.TestCase):
 
     def test_archive_stripping_uses_the_pinned_rust_llvm_tools(self):
         self.scenario('pinned-strip')
+
+    def test_a_library_naming_the_toolchain_the_cargo_home_the_target_or_the_home_folder_is_never_published(self):
+        for failure in ['local-sysroot', 'local-cargo-home', 'local-target', 'local-home']:
+            with self.subTest(failure=failure):
+                self.scenario(failure)
+
+    def test_a_toolchain_s_own_library_sources_build_as_the_paths_its_standard_library_was_built_with(self):
+        """rustc writes the library sources a toolchain has in place of /rustc/<commit>, its standard library's path."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'source'
+            write_sources(root)
+            flags = []
+            self.exported_with(root, temporary, Path(temporary) / 'engine', [],
+                               lambda directory, env: flags.append(env['CARGO_ENCODED_RUSTFLAGS'].split('\x1f')))
+            remaps = library_sources_remaps(Path(temporary) / 'sysroot')
+            self.assertEqual(len(flags), 2)
+            for each in flags:
+                self.assertEqual(each[-len(remaps):], remaps)
+
+    def test_a_rustc_that_doesn_t_name_its_commit_stops_the_export_before_any_build(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'source'
+            write_sources(root)
+            output = Path(temporary) / 'engine'
+            builds = []
+            with patch.dict(globals(), {'RUSTC_VERSION': 'rustc 1.23.4 (cccccccc 2026-01-01)\nhost: aarch64-apple-darwin\n'}):
+                with self.assertRaisesRegex(RuntimeError, 'rustc -vV'):
+                    self.exported_with(root, temporary, output, [], lambda directory, env: builds.append(directory))
+            self.assertEqual(builds, [])
+            self.assertFalse(output.exists())
 
 
 
@@ -572,7 +619,7 @@ module.shutil.disk_usage = lambda path: usage(1 << 40, 0, 1 << 40)
 marker = (root / 'crates/lpm-env/src/lib.rs').read_text()
 paths = b'\0'.join(str(path.relative_to(root)).encode() for path in root.rglob('*') if path.is_file()) + b'\0'
 engine_metadata = '{"packages": [{"id": "ffi", "name": "lpm-env-ffi", "version": "1.0.0", "source": null, "targets": []}], "workspace_members": ["ffi"], "resolve": {"nodes": [{"id": "ffi", "deps": []}]}}'
-module.subprocess.check_output = lambda args, **kwargs: (str(sysroot) + '\n' if '--print' in args else 'host: aarch64-apple-darwin\n') if args[0] == 'rustc' else engine_metadata if args[0] == 'cargo' else (root / args[2].split(':', 1)[1]).read_bytes() if args[1] == 'show' else paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
+module.subprocess.check_output = lambda args, **kwargs: (str(sysroot) + '\n' if '--print' in args else 'host: aarch64-apple-darwin\ncommit-hash: ' + 'c' * 40 + '\n') if args[0] == 'rustc' else engine_metadata if args[0] == 'cargo' else (root / args[2].split(':', 1)[1]).read_bytes() if args[1] == 'show' else paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
 def command(args, **kwargs):
     if args[0] == 'cargo':
         library = pathlib.Path(kwargs['env']['CARGO_TARGET_DIR']) / args[-1] / 'release/liblpm_env_ffi.a'
