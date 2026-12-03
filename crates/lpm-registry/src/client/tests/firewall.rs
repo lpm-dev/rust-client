@@ -540,24 +540,6 @@ fn kleur_allowed() -> wiremock::ResponseTemplate {
         }))
 }
 
-fn slow_refresh() -> wiremock::Mock {
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, ResponseTemplate};
-
-    Mock::given(method("POST"))
-        .and(path("/api/cli/refresh"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_delay(std::time::Duration::from_millis(1500))
-                .set_body_json(serde_json::json!({
-                    "token": "rotated-access",
-                    "refreshToken": "rotated-refresh",
-                    "expiresAt": "2099-01-01T00:00:00Z",
-                })),
-        )
-        .expect(1)
-}
-
 #[tokio::test]
 async fn a_verdict_deadline_gives_up_on_a_firewall_that_never_answers() {
     use wiremock::matchers::{method, path};
@@ -604,7 +586,7 @@ async fn a_verdict_deadline_lets_a_due_session_refresh_finish_and_save_the_rotat
     let home = tempfile::tempdir().unwrap();
     let _env = ScopedAuthEnv::file_backed(home.path());
     let server = MockServer::start().await;
-    slow_refresh().mount(&server).await;
+    slow_session_refresh().mount(&server).await;
     Mock::given(method("POST"))
         .and(path("/api/registry/-/npm-firewall/verdicts"))
         .and(header("authorization", "Bearer rotated-access"))
@@ -633,7 +615,7 @@ async fn a_verdict_deadline_lets_a_due_session_refresh_finish_and_save_the_rotat
             &kleur(),
             AuthPosture::AuthRequired,
             None,
-            Some(std::time::Duration::from_secs(1)),
+            Some(std::time::Duration::from_secs(2)),
         )
         .await
         .expect("the verdict arrives once the refresh has finished");
@@ -662,7 +644,7 @@ async fn a_verdict_deadline_lets_a_refresh_after_a_rejected_session_finish_and_s
         .expect(1)
         .mount(&server)
         .await;
-    slow_refresh().mount(&server).await;
+    slow_session_refresh().mount(&server).await;
     Mock::given(method("POST"))
         .and(path("/api/registry/-/npm-firewall/verdicts"))
         .and(header("authorization", "Bearer rotated-access"))
@@ -690,7 +672,7 @@ async fn a_verdict_deadline_lets_a_refresh_after_a_rejected_session_finish_and_s
             &kleur(),
             AuthPosture::AuthRequired,
             None,
-            Some(std::time::Duration::from_secs(1)),
+            Some(std::time::Duration::from_secs(2)),
         )
         .await
         .expect("the verdict arrives once the refresh has finished");

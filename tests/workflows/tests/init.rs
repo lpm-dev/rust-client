@@ -3,8 +3,11 @@ mod support;
 #[path = "init_contract/mod.rs"]
 mod init_contract;
 
+use support::auth_state::{SessionSeed, read_credentials, seed_sessions};
 use support::mock_registry::MockRegistry;
 use support::{TempProject, lpm_with_registry};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, ResponseTemplate};
 
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -176,6 +179,62 @@ async fn init_yes_json_uses_profile_username_and_leaves_gitattributes_alone() {
     assert!(
         !project.file_exists(".gitattributes"),
         "init must not create .gitattributes"
+    );
+}
+
+/// The owner lookup's session refresh takes longer than the lookup's own
+/// three seconds and still runs to its end: init names the owner from the
+/// refreshed session and keeps the rotated one, so the next command is
+/// still signed in.
+#[tokio::test]
+async fn init_keeps_the_session_its_owner_lookup_refreshes_past_the_lookup_deadline() {
+    let project = blank_project_dir();
+    let mock = MockRegistry::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/cli/refresh"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(4))
+                .set_body_json(serde_json::json!({
+                    "token": "rotated-access",
+                    "refreshToken": "rotated-refresh",
+                    "expiresAt": "2099-01-01T00:00:00Z",
+                })),
+        )
+        .expect(1)
+        .mount(mock.server())
+        .await;
+    mock.with_authenticated_whoami("rotated-access", "neo", "neo@example.com")
+        .await;
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: Some("expired-access"),
+            refresh_token: Some("valid-refresh"),
+            session_access_expires_at: Some("2000-01-01T00:00:00Z"),
+        }],
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["init", "-y", "--json"])
+        .output()
+        .expect("failed to run lpm init --json");
+
+    assert!(
+        output.status.success(),
+        "lpm init --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("init --json prints JSON");
+    assert_eq!(envelope["name"], serde_json::json!("@lpm.dev/neo.package"));
+    let credentials = read_credentials(project.home());
+    assert_eq!(
+        credentials[format!("refresh:{}", mock.url())],
+        serde_json::json!("rotated-refresh"),
+        "the rotated session is kept"
     );
 }
 

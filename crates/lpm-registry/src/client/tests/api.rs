@@ -2819,3 +2819,233 @@ async fn a_search_registry_url_with_a_query_is_a_config_error_before_any_request
     assert_eq!(error.error_code(), "config");
     assert!(!error.to_string().contains("token=abc"), "{error}");
 }
+
+#[tokio::test]
+async fn a_profile_lookup_deadline_gives_up_on_a_registry_that_never_answers() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(30))
+                .set_body_json(serde_json::json!({ "profile_username": "owner" })),
+        )
+        .mount(&server)
+        .await;
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_token("test-token");
+
+    let started = std::time::Instant::now();
+    let error = client
+        .profile_username_within(std::time::Duration::from_secs(1))
+        .await
+        .unwrap_err();
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "waited {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(&error, LpmError::Network(message) if message == "the LPM Registry didn't answer within 1 second"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_profile_lookup_deadline_lets_a_due_session_refresh_finish_and_save_the_rotated_session()
+{
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _lock = auth_env_lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = ScopedAuthEnv::file_backed(home.path());
+    let server = MockServer::start().await;
+    slow_session_refresh().mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .and(header("authorization", "Bearer rotated-access"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "profile_username": "owner",
+            "organizations_next_cursor": "00000000-0000-4000-8000-000000000001"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    lpm_auth::store_refresh_backed_session(
+        &server.uri(),
+        "expired-access",
+        "valid-refresh",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    lpm_auth::set_session_access_token_expiry(&server.uri(), "2000-01-01T00:00:00Z");
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_session(std::sync::Arc::new(lpm_auth::SessionManager::new(
+            server.uri(),
+            None,
+        )));
+
+    let profile = client
+        .profile_username_within(std::time::Duration::from_secs(2))
+        .await
+        .expect("the profile arrives once the refresh has finished");
+
+    assert_eq!(profile.as_deref(), Some("owner"));
+    assert_eq!(
+        lpm_auth::get_refresh_token(&server.uri()).as_deref(),
+        Some("rotated-refresh")
+    );
+}
+
+#[tokio::test]
+async fn a_profile_lookup_deadline_lets_a_refresh_after_a_rejected_session_finish_and_save_the_rotated_session()
+ {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _lock = auth_env_lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = ScopedAuthEnv::file_backed(home.path());
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .and(header("authorization", "Bearer stale-access"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    slow_session_refresh().mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .and(header("authorization", "Bearer rotated-access"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "profile_username": "owner" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    lpm_auth::store_refresh_backed_session(
+        &server.uri(),
+        "stale-access",
+        "valid-refresh",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_session(std::sync::Arc::new(lpm_auth::SessionManager::new(
+            server.uri(),
+            None,
+        )));
+
+    let profile = client
+        .profile_username_within(std::time::Duration::from_secs(2))
+        .await
+        .expect("the profile arrives once the refresh has finished");
+
+    assert_eq!(profile.as_deref(), Some("owner"));
+    assert_eq!(
+        lpm_auth::get_refresh_token(&server.uri()).as_deref(),
+        Some("rotated-refresh")
+    );
+}
+
+#[tokio::test]
+async fn a_caller_that_stops_waiting_leaves_its_session_refresh_to_finish_and_save_the_rotated_session()
+ {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _lock = auth_env_lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = ScopedAuthEnv::file_backed(home.path());
+    let server = MockServer::start().await;
+    slow_session_refresh().mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "profile_username": "owner" })),
+        )
+        .mount(&server)
+        .await;
+    lpm_auth::store_refresh_backed_session(
+        &server.uri(),
+        "expired-access",
+        "valid-refresh",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    lpm_auth::set_session_access_token_expiry(&server.uri(), "2000-01-01T00:00:00Z");
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_session(std::sync::Arc::new(lpm_auth::SessionManager::new(
+            server.uri(),
+            None,
+        )));
+
+    let gave_up =
+        tokio::time::timeout(std::time::Duration::from_millis(500), client.whoami()).await;
+    assert!(gave_up.is_err(), "the caller stops waiting mid-refresh");
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while lpm_auth::get_refresh_token(&server.uri()).as_deref() != Some("rotated-refresh") {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the refresh the caller stopped waiting for saves the rotated session");
+}
+
+#[tokio::test]
+async fn a_profile_lookup_deadline_gives_up_on_an_answer_whose_body_never_finishes() {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut connection, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 4096];
+        let _ = connection.read(&mut request);
+        connection
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{\"profile_username\":",
+            )
+            .unwrap();
+        connection.flush().unwrap();
+        let _ = stopped.recv();
+    });
+    let client = RegistryClient::new()
+        .with_base_url(format!("http://{address}"))
+        .with_token("test-token");
+
+    let started = std::time::Instant::now();
+    let error = client
+        .profile_username_within(std::time::Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    let waited = started.elapsed();
+    stop.send(()).unwrap();
+    server.join().unwrap();
+
+    assert!(
+        waited < std::time::Duration::from_secs(10),
+        "waited {waited:?} for a body that never finished"
+    );
+    assert!(
+        matches!(&error, LpmError::Network(message) if message == "the LPM Registry didn't answer within 1 second"),
+        "{error:?}"
+    );
+}

@@ -1,6 +1,6 @@
 use super::transport::{
-    Answered, FailedResponse, MAX_RETRIES, backoff_delay, publish_refusal_is_version_exists,
-    version_exists_error,
+    Answered, ExchangeDeadline, FailedResponse, MAX_RETRIES, backoff_delay,
+    publish_refusal_is_version_exists, version_exists_error,
 };
 use super::*;
 
@@ -413,6 +413,34 @@ impl RegistryClient {
 
     // ─── Auth Endpoints ─────────────────────────────────────────────
 
+    /// The signed-in account's lpm.dev profile name, from the first
+    /// [`Self::whoami`] page without the organization pages after it. A
+    /// request, its answer's body included, gives up `timeout` after it
+    /// starts, with [`LpmError::Network`]. The session recovery around it,
+    /// a silent refresh and the one retry after it, stays outside that
+    /// deadline, so the lookup can take two requests' time plus the refresh.
+    pub async fn profile_username_within(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<String>, LpmError> {
+        #[derive(serde::Deserialize)]
+        struct Profile {
+            #[serde(default)]
+            profile_username: Option<String>,
+        }
+
+        let url = format!("{}/api/registry/-/whoami", self.base_url);
+        let profile: Profile = self
+            .execute_with_recovery(AuthPosture::AuthRequired, || {
+                ExchangeDeadline::bound(
+                    Some(ExchangeDeadline::starting_now(timeout, "the LPM Registry")),
+                    self.get_json(&url),
+                )
+            })
+            .await?;
+        Ok(profile.profile_username)
+    }
+
     /// Get current user info.
     ///
     /// Posture: `AuthRequired`. On 401 with a refresh-backed session,
@@ -720,6 +748,33 @@ impl RegistryClient {
         name: &str,
         version: &str,
     ) -> Result<PublicationStatusResponse, LpmError> {
+        self.get_publication_status_bounded(name, version, None)
+            .await
+    }
+
+    /// [`Self::get_publication_status`] whose requests give up at
+    /// `deadline`, with [`LpmError::Network`]; the session recovery around
+    /// them, a silent refresh, stays outside that deadline.
+    pub async fn get_publication_status_until(
+        &self,
+        name: &str,
+        version: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<PublicationStatusResponse, LpmError> {
+        self.get_publication_status_bounded(
+            name,
+            version,
+            Some(ExchangeDeadline::until(deadline, "the LPM Registry")),
+        )
+        .await
+    }
+
+    async fn get_publication_status_bounded(
+        &self,
+        name: &str,
+        version: &str,
+        deadline: Option<ExchangeDeadline>,
+    ) -> Result<PublicationStatusResponse, LpmError> {
         let url = format!(
             "{}/api/registry/-/package/publication-status?name={}&version={}",
             self.base_url,
@@ -727,7 +782,9 @@ impl RegistryClient {
             urlencoding::encode(version)
         );
         let response: PublicationStatusResponse = self
-            .execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
+            .execute_with_recovery(AuthPosture::AuthRequired, || {
+                ExchangeDeadline::bound(deadline, self.get_json(&url))
+            })
             .await?;
         if response.name != name || response.version != version {
             return Err(LpmError::Registry(format!(
