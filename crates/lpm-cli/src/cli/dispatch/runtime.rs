@@ -115,7 +115,9 @@ fn resolve_max_blocking_threads(env_override: Option<&str>) -> Option<usize> {
 
 /// Keeps the project's `.lpm` and the LPM home out of git after any
 /// command, whichever path wrote state there. A project `.lpm` that is the
-/// LPM home is kept as the LPM home.
+/// LPM home is kept as the LPM home. One that is the user's default home,
+/// `~/.lpm`, while `LPM_HOME` names another, is left alone: a command run
+/// from the home directory with an isolated home must not change the real one.
 pub(super) fn keep_project_state_ignored(project_dir: &std::path::Path) {
     let state_dir = lpm_common::project_state_dir(project_dir);
     let home = lpm_common::LpmRoot::from_env().ok();
@@ -124,7 +126,7 @@ pub(super) fn keep_project_state_ignored(project_dir: &std::path::Path) {
             (Ok(state), Ok(home)) => state == home,
             _ => false,
         }
-    });
+    }) || lpm_common::LpmRoot::from_dir(&state_dir).is_default();
     if !is_lpm_home {
         lpm_common::keep_existing_project_state_ignored(project_dir);
     }
