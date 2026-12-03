@@ -183,6 +183,113 @@ test("macOS release builds one current binary per target", () => {
   assert.doesNotMatch(build, /--features legacy-macos-keychain/);
 });
 
+test("every Linux release build links with the swap the arm64 link needs", () => {
+  const build = jobSource(read(".github/workflows/release.yml"), "build", "notarize-macos");
+  const steps = stepsOf(build);
+  const position = (name) => steps.findIndex((step) => step.startsWith(`name: ${name}\n`));
+  const swap = position("Add swap for the release link");
+
+  assert.notEqual(swap, -1, "the build job must add swap before linking");
+  assert.match(steps[swap], /\n        if: runner\.os == 'Linux'\n/);
+  assert.match(steps[swap], /sudo swapon "\$swap"/);
+  assert.match(steps[swap], /if \[ "\$RUNNER_ARCH" = ARM64 \]; then\n\s+echo "::error::\$1"\n\s+exit 1/);
+  for (const name of [
+    "Build portable GNU Linux binary",
+    "Build static musl binary",
+    "Build scheduled acceptance binary",
+  ]) {
+    const linked = position(name);
+    assert.notEqual(linked, -1, `missing ${name}`);
+    assert.ok(swap < linked, `the swap must be in place before ${name}`);
+  }
+});
+
+test("the swap step stops an arm64 build that can't have its swap and lets x64 build without it", {
+  skip: process.platform === "win32" && "runs the swap step with bash",
+}, () => {
+  const build = jobSource(read(".github/workflows/release.yml"), "build", "notarize-macos");
+  const scripts = runScripts(build).filter(({ script }) => script.includes("swap=/lpm-release-swap"));
+  assert.equal(scripts.length, 1, "missing the swap script");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lpm-release-swap-"));
+  const bin = path.join(directory, "bin");
+  fs.mkdirSync(bin);
+  const script = path.join(directory, "swap.sh");
+  fs.writeFileSync(script, scripts[0].script.replace(/^ {10}/gm, ""));
+  const stub = (name, body) =>
+    fs.writeFileSync(path.join(bin, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+  stub("df", 'printf "Avail\\n%s\\n" "$FREE_KB"');
+  stub(
+    "swapon",
+    [
+      'case "$1" in',
+      '  --show=NAME) [ "$ACTIVE" = yes ] && echo /lpm-release-swap; exit 0 ;;',
+      "  --show) exit 0 ;;",
+      "esac",
+      'echo "swapon $*" >> "$LOG"',
+      '[ "$SWAPON_FAILS" = yes ] && exit 1',
+      "exit 0",
+    ].join("\n"),
+  );
+  stub("sudo", 'echo "sudo $*" >> "$LOG"\n[ "$1" = swapon ] && { shift; exec swapon "$@"; }\nexit 0');
+  const run = (arch, freeKb, { active = "no", swaponFails = "no" } = {}) => {
+    const log = path.join(directory, "log");
+    fs.writeFileSync(log, "");
+    const result = spawnSync("bash", [script], {
+      encoding: "utf8",
+      env: {
+        PATH: `${bin}:/usr/bin:/bin`,
+        RUNNER_ARCH: arch,
+        FREE_KB: freeKb,
+        ACTIVE: active,
+        SWAPON_FAILS: swaponFails,
+        LOG: log,
+      },
+    });
+    return {
+      status: result.status,
+      output: result.stdout + result.stderr,
+      log: fs.readFileSync(log, "utf8"),
+    };
+  };
+  const plenty = String(100 * 1024 * 1024);
+  const short = String(20 * 1024 * 1024);
+  try {
+    for (const arch of ["ARM64", "X64"]) {
+      const added = run(arch, plenty);
+      assert.equal(added.status, 0, added.output);
+      assert.match(added.log, /^sudo fallocate -l 12G \/lpm-release-swap$/m);
+      assert.match(added.log, /^swapon \/lpm-release-swap$/m);
+    }
+
+    const armShort = run("ARM64", short);
+    assert.equal(armShort.status, 1, armShort.output);
+    assert.match(armShort.output, /::error::only 20 GB free on \//);
+    assert.doesNotMatch(armShort.log, /fallocate/);
+    const x64Short = run("X64", short);
+    assert.equal(x64Short.status, 0, x64Short.output);
+    assert.match(x64Short.output, /::warning::only 20 GB free on \/.*; building without extra swap/);
+    assert.doesNotMatch(x64Short.log, /fallocate/);
+
+    const armFailed = run("ARM64", plenty, { swaponFails: "yes" });
+    assert.equal(armFailed.status, 1, armFailed.output);
+    assert.match(armFailed.output, /::error::couldn't add 12 GB of swap/);
+    assert.match(armFailed.log, /^sudo rm -f \/lpm-release-swap$/m);
+    const x64Failed = run("X64", plenty, { swaponFails: "yes" });
+    assert.equal(x64Failed.status, 0, x64Failed.output);
+    assert.match(x64Failed.output, /::warning::couldn't add 12 GB of swap.*; building without extra swap/);
+
+    const unreadable = run("ARM64", "unknown");
+    assert.equal(unreadable.status, 1, unreadable.output);
+    assert.match(unreadable.output, /::error::couldn't read the free space on \//);
+
+    const active = run("ARM64", plenty, { active: "yes" });
+    assert.equal(active.status, 0, active.output);
+    assert.equal(active.log, "", "an active swap file is left as it is");
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("candidate runs require the fast macOS release preflight", () => {
   const workflow = read(".github/workflows/release.yml");
   const preflight = read(".github/workflows/release-preflight.yml");
