@@ -392,6 +392,28 @@ pub(crate) fn format_loopback_bind_error(
     message
 }
 
+/// `target` with every byte outside ASCII percent-encoded. A `Location` is
+/// an ASCII URI reference (RFC 9110 section 10.2.2), but a request target may
+/// carry raw UTF-8, which browsers would have encoded the same way.
+fn percent_encode_non_ascii(target: &str) -> std::borrow::Cow<'_, str> {
+    if target.is_ascii() {
+        return std::borrow::Cow::Borrowed(target);
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let non_ascii = target.bytes().filter(|byte| !byte.is_ascii()).count();
+    let mut encoded = String::with_capacity(target.len() + 2 * non_ascii);
+    for byte in target.bytes() {
+        if byte.is_ascii() {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    std::borrow::Cow::Owned(encoded)
+}
+
 async fn redirect_http_request_inner(
     state: HttpRedirectState,
     request: axum::extract::Request,
@@ -417,6 +439,7 @@ async fn redirect_http_request_inner(
     };
 
     let path = request.uri().path_and_query().map_or("/", |p| p.as_str());
+    let path = percent_encode_non_ascii(path);
     let location = if state.https_port == 443 {
         format!("https://{route_host}{path}")
     } else {
@@ -429,10 +452,6 @@ async fn redirect_http_request_inner(
         .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "").into_response())
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "Ok and Err are both a Response, so boxing Err would not make the Result smaller"
-)]
 pub(crate) async fn proxy_http_request_inner(
     state: Arc<HttpProxyState>,
     request: axum::extract::Request,
@@ -548,10 +567,6 @@ pub(crate) async fn proxy_http_request_inner(
         .map_err(|_| (StatusCode::BAD_GATEWAY, "failed to build proxy response").into_response())
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "Ok and Err are both a Response, so boxing Err would not make the Result smaller"
-)]
 async fn proxy_upgrade_request(
     mut request: axum::extract::Request,
     upstream: lpm_common::LocalTarget,

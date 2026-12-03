@@ -1284,7 +1284,7 @@ fn build_websocket_connect_request(
     if let Some(auth) = tunnel_auth {
         request.headers_mut().insert(
             "X-Tunnel-Auth",
-            tokio_tungstenite::tungstenite::http::HeaderValue::from_str(auth)
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_bytes(auth.as_bytes())
                 .map_err(|e| LpmError::Tunnel(format!("invalid X-Tunnel-Auth header: {e}")))?,
         );
     }
@@ -3988,10 +3988,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::result_large_err,
-        reason = "tungstenite fixes the handshake callback's rejection type"
-    )]
     async fn rejected_dynamic_bearer_refreshes_once_and_reconnects_without_backoff() {
         let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_address = relay_listener.local_addr().unwrap();
@@ -4109,10 +4105,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::result_large_err,
-        reason = "tungstenite fixes the handshake callback's rejection type"
-    )]
     async fn transient_refresh_failure_allows_a_later_tunnel_refresh() {
         let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_address = relay_listener.local_addr().unwrap();
@@ -5047,6 +5039,39 @@ mod tests {
             request.headers().get("X-Tunnel-Auth").unwrap(),
             tunnel_auth,
             "X-Tunnel-Auth header must contain the tunnel auth value"
+        );
+    }
+
+    #[test]
+    fn tunnel_auth_header_keeps_a_non_ascii_value_byte_for_byte() {
+        let request = build_websocket_connect_request(
+            "wss://relay.lpm.fyi/connect?port=3000",
+            "test-token",
+            Some("café-secret"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            request
+                .headers()
+                .get("X-Tunnel-Auth")
+                .map(|value| value.as_bytes()),
+            Some("café-secret".as_bytes())
+        );
+    }
+
+    #[test]
+    fn tunnel_auth_header_rejects_a_control_character() {
+        let error = build_websocket_connect_request(
+            "wss://relay.lpm.fyi/connect?port=3000",
+            "test-token",
+            Some("secret\r\nx-injected: 1"),
+        )
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains("invalid X-Tunnel-Auth header"),
+            "{error}"
         );
     }
 
