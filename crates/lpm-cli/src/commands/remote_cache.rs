@@ -4,7 +4,7 @@ use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use lpm_common::{LpmError, LpmRoot, format_bytes};
 use reqwest::StatusCode;
-use reqwest::header::{CONTENT_LENGTH, LOCATION};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use reqwest::{Body, Client};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -13,7 +13,7 @@ use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{IsTerminal, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -32,7 +32,16 @@ const MAX_LIMIT_PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The longest wait an upload refused with 429 sits out before going once
 /// more; a longer one is a spent limit.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(5);
-const REMOTE_CACHE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a remote cache request may wait for an answer, or a transfer go
+/// without moving a byte, before it counts as stalled. A transfer that keeps
+/// moving has no deadline: a 100 MiB artifact takes minutes on a slow link.
+const REMOTE_CACHE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most of an upload the operating system may still be sending once its
+/// last bytes are handed over: the largest send buffer Linux and macOS grow a
+/// socket's to by default.
+const UPLOAD_BYTES_IN_FLIGHT: u64 = 4 * 1024 * 1024;
+/// The slowest uplink an upload allows for while those bytes drain: 1 Mbit/s.
+const SLOWEST_UPLINK_BYTES_PER_SECOND: u64 = 128 * 1024;
 /// A cache server that a firewall silently drops reaches this long before
 /// the request timeout, so an unreachable cache costs a run seconds, not a
 /// timeout per task.
@@ -66,6 +75,7 @@ pub struct RemoteCacheClient {
     read_only: bool,
     env_policy: lpm_runner::lpm_json::RemoteCacheEnvConfig,
     max_artifact_bytes: u64,
+    idle_timeout: Duration,
     limits: Arc<RequestLimits>,
 }
 
@@ -678,6 +688,7 @@ impl RemoteCacheClient {
         let key = key.as_str();
         let client = lookup_client()?;
         let url = self.artifact_url(key)?;
+        let idle = self.idle_timeout;
         let mut retried = false;
         let response = loop {
             let response = self
@@ -688,14 +699,18 @@ impl RemoteCacheClient {
                         let request = client
                             .get(url.clone())
                             .bearer_auth(bearer)
+                            .header(ACCEPT_ENCODING, STORED_ENCODING)
                             .header(DOWNLOAD_REDIRECT_HEADER, "1");
                         async move {
-                            let response = request.send().await.map_err(|error| {
-                                RemoteCacheRequestError::from_send(
-                                    "remote cache lookup failed",
-                                    &error,
-                                )
-                            })?;
+                            let response = tokio::time::timeout(idle, request.send())
+                                .await
+                                .map_err(|_| no_answer("remote cache lookup failed", idle))?
+                                .map_err(|error| {
+                                    RemoteCacheRequestError::from_send(
+                                        "remote cache lookup failed",
+                                        &error,
+                                    )
+                                })?;
                             if response.status() == StatusCode::UNAUTHORIZED {
                                 Err(RemoteCacheRequestError::Unauthorized)
                             } else {
@@ -708,7 +723,7 @@ impl RemoteCacheClient {
             if response.status() != StatusCode::TOO_MANY_REQUESTS {
                 break response;
             }
-            let limit = read_limit_reached(response).await;
+            let limit = read_limit_reached(response, idle).await;
             // A wait this short is the server's room for requests at once, not
             // a spent limit: a hit is worth looking up again after it, unless
             // lookups were paused meanwhile.
@@ -741,7 +756,7 @@ impl RemoteCacheClient {
                 if self.signature_key.is_some() && tag.is_none() {
                     return Err(MISSING_SIGNATURE_TAG.into());
                 }
-                match fetch_redirected_artifact(&url, &response).await {
+                match fetch_redirected_artifact(&url, &response, idle).await {
                     Ok(Some(artifact)) => artifact,
                     Ok(None) => return Ok(None),
                     Err(RemoteCacheRequestError::Unreachable(message)) => {
@@ -755,7 +770,7 @@ impl RemoteCacheClient {
             }
             StatusCode::NOT_FOUND => return Ok(None),
             StatusCode::FORBIDDEN | StatusCode::PAYMENT_REQUIRED => {
-                let refusal = read_refusal(response, "lookup").await;
+                let refusal = read_refusal(response, "lookup", idle).await;
                 if self.limits.refuse_lookups() {
                     install_ui::warn_untrusted(&format!(
                         "{}; skipping the remote cache for this run",
@@ -764,7 +779,7 @@ impl RemoteCacheClient {
                 }
                 return Ok(None);
             }
-            _ => return Err(remote_cache_http_error(response, "lookup").await),
+            _ => return Err(remote_cache_http_error(response, "lookup", idle).await),
         };
 
         if let Some(length) = response.content_length()
@@ -780,6 +795,7 @@ impl RemoteCacheClient {
             &mut temp,
             self.signature_key.as_deref(),
             self.max_artifact_bytes,
+            idle,
         )
         .await?;
 
@@ -879,6 +895,7 @@ impl RemoteCacheClient {
     ) -> Result<(), String> {
         let client = http_client()?;
         let url = self.artifact_url(key)?;
+        let idle = self.idle_timeout;
         let mut retried = false;
         loop {
             let response = self
@@ -896,12 +913,21 @@ impl RemoteCacheClient {
                             duration_ms,
                         );
                         async move {
-                            let response = request?.send().await.map_err(|error| {
-                                RemoteCacheRequestError::from_send(
-                                    "remote cache upload failed",
-                                    &error,
-                                )
-                            })?;
+                            let (request, progress) = request?;
+                            let response = until_stalled(&progress, idle, request.send())
+                                .await
+                                .ok_or_else(|| {
+                                    RemoteCacheRequestError::Unreachable(format!(
+                                        "remote cache upload stalled: nothing moved for {}",
+                                        format_wait(idle)
+                                    ))
+                                })?
+                                .map_err(|error| {
+                                    RemoteCacheRequestError::from_send(
+                                        "remote cache upload failed",
+                                        &error,
+                                    )
+                                })?;
                             if response.status() == StatusCode::UNAUTHORIZED {
                                 Err(RemoteCacheRequestError::Unauthorized)
                             } else {
@@ -919,7 +945,7 @@ impl RemoteCacheClient {
             }
             let status = response.status();
             if matches!(status, StatusCode::FORBIDDEN | StatusCode::PAYMENT_REQUIRED) {
-                let refusal = read_refusal(response, "upload").await;
+                let refusal = read_refusal(response, "upload", idle).await;
                 // A cache too full for this upload may still take a later or
                 // smaller one.
                 if refusal.code.as_deref() == Some(QUOTA_EXCEEDED_CODE) {
@@ -939,9 +965,9 @@ impl RemoteCacheClient {
                 return Ok(());
             }
             if response.status() != StatusCode::TOO_MANY_REQUESTS {
-                return Err(remote_cache_http_error(response, "upload").await);
+                return Err(remote_cache_http_error(response, "upload", idle).await);
             }
-            let limit = read_limit_reached(response).await;
+            let limit = read_limit_reached(response, idle).await;
             // A wait this short is the server's room for uploads at once, not a
             // spent limit: the upload goes again rather than being dropped,
             // unless uploads were paused meanwhile.
@@ -1107,6 +1133,7 @@ fn resolve_client(
         } else {
             MAX_REMOTE_ARTIFACT_BYTES
         },
+        idle_timeout: REMOTE_CACHE_IDLE_TIMEOUT,
         limits,
     }))
 }
@@ -1192,6 +1219,7 @@ impl RemoteCacheClient {
     async fn fetch_status_async(self) -> Result<FetchedRemoteStatus, String> {
         let client = http_client()?;
         let url = self.status_url()?;
+        let idle = self.idle_timeout;
         let rejected = match self.auth {
             RemoteCacheAuth::Static(_) => {
                 "the remote cache rejected LPM_REMOTE_CACHE_TOKEN (HTTP 401); check that the token is valid and has a cache scope"
@@ -1204,12 +1232,15 @@ impl RemoteCacheClient {
             .send_authenticated(None, rejected, |bearer: String| {
                 let request = client.get(url.clone()).bearer_auth(bearer);
                 async move {
-                    let response = request.send().await.map_err(|error| {
-                        RemoteCacheRequestError::Message(format!(
-                            "remote cache status failed: {}",
-                            lpm_http::display_error(&error)
-                        ))
-                    })?;
+                    let response = tokio::time::timeout(idle, request.send())
+                        .await
+                        .map_err(|_| no_answer("remote cache status failed", idle))?
+                        .map_err(|error| {
+                            RemoteCacheRequestError::Message(format!(
+                                "remote cache status failed: {}",
+                                lpm_http::display_error(&error)
+                            ))
+                        })?;
                     if response.status() == StatusCode::UNAUTHORIZED {
                         Err(RemoteCacheRequestError::Unauthorized)
                     } else {
@@ -1220,10 +1251,10 @@ impl RemoteCacheClient {
             .await?;
 
         if !response.status().is_success() {
-            return Err(remote_cache_http_error(response, "status").await);
+            return Err(remote_cache_http_error(response, "status", idle).await);
         }
 
-        let body = read_remote_status_body(response).await?;
+        let body = read_remote_status_body(response, idle).await?;
         Ok(FetchedRemoteStatus {
             status: body
                 .get("status")
@@ -1241,9 +1272,11 @@ impl RemoteCacheClient {
     }
 }
 
-/// Read a status or error body of at most `MAX_REMOTE_STATUS_BYTES`.
+/// Read a status or error body of at most `MAX_REMOTE_STATUS_BYTES`, giving
+/// up once it stops arriving for `idle`.
 async fn read_remote_status_body(
     mut response: reqwest::Response,
+    idle: Duration,
 ) -> Result<serde_json::Value, String> {
     let limit = MAX_REMOTE_STATUS_BYTES as usize;
     let content_length = response.content_length();
@@ -1251,9 +1284,14 @@ async fn read_remote_status_body(
         return Err(status_body_too_large());
     }
     let mut bytes = Vec::with_capacity(content_length.unwrap_or(0) as usize);
-    while let Some(chunk) = response
-        .chunk()
+    while let Some(chunk) = tokio::time::timeout(idle, response.chunk())
         .await
+        .map_err(|_| {
+            format!(
+                "remote cache response stalled: nothing arrived for {}",
+                format_wait(idle)
+            )
+        })?
         .map_err(|error| format!("failed to read remote cache status response: {error}"))?
     {
         if bytes.len() + chunk.len() > limit {
@@ -1275,13 +1313,13 @@ fn status_body_too_large() -> String {
 /// Reads a 429's message and wait: `Retry-After`, in seconds or as a date,
 /// else the body's `retryAfter` seconds, else a minute; at least a second and
 /// at most a day.
-async fn read_limit_reached(response: reqwest::Response) -> LimitReached {
+async fn read_limit_reached(response: reqwest::Response, idle: Duration) -> LimitReached {
     let header_wait = response
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| parse_retry_after(value, SystemTime::now()));
-    let body = read_remote_status_body(response).await.ok();
+    let body = read_remote_status_body(response, idle).await.ok();
     let message = body
         .as_ref()
         .and_then(|body| body.get("error"))
@@ -1326,17 +1364,21 @@ fn format_wait(wait: Duration) -> String {
     }
 }
 
-async fn remote_cache_http_error(response: reqwest::Response, operation: &str) -> String {
+async fn remote_cache_http_error(
+    response: reqwest::Response,
+    operation: &str,
+    idle: Duration,
+) -> String {
     let status = response.status();
     if status == StatusCode::TOO_MANY_REQUESTS {
-        let limit = read_limit_reached(response).await;
+        let limit = read_limit_reached(response, idle).await;
         return format!(
             "{}; try again in {}",
             limit.message,
             format_wait(limit.wait)
         );
     }
-    let refusal = read_refusal(response, operation).await;
+    let refusal = read_refusal(response, operation, idle).await;
     if operation == "status" {
         refusal.detail
     } else {
@@ -1355,10 +1397,10 @@ struct Refusal {
     code: Option<String>,
 }
 
-async fn read_refusal(response: reqwest::Response, operation: &str) -> Refusal {
+async fn read_refusal(response: reqwest::Response, operation: &str, idle: Duration) -> Refusal {
     let status = response.status();
     let body = if matches!(status, StatusCode::FORBIDDEN | StatusCode::PAYMENT_REQUIRED) {
-        read_remote_status_body(response).await.ok()
+        read_remote_status_body(response, idle).await.ok()
     } else {
         None
     };
@@ -1513,6 +1555,7 @@ fn allow_redirect_ip(
 async fn fetch_redirected_artifact(
     lookup_url: &reqwest::Url,
     redirect: &reqwest::Response,
+    idle: Duration,
 ) -> Result<Option<reqwest::Response>, RemoteCacheRequestError> {
     let mut current_url = lookup_url.clone();
     let mut next_location = redirect
@@ -1524,7 +1567,10 @@ async fn fetch_redirected_artifact(
     for _ in 0..MAX_ARTIFACT_REDIRECTS {
         let target = redirect_target(lookup_url, &current_url, next_location.as_deref())
             .map_err(RemoteCacheRequestError::Message)?;
-        let response = send_redirected_artifact_hop(lookup_url, &target).await?;
+        let response =
+            tokio::time::timeout(idle, send_redirected_artifact_hop(lookup_url, &target))
+                .await
+                .map_err(|_| no_answer("remote cache download failed", idle))??;
         // The download host's refusals aren't the cache server's: a 403 there
         // is the URL's, which may have expired, not the token's.
         match response.status() {
@@ -1633,7 +1679,6 @@ fn redirect_hop_client(
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
         .connect_timeout(REMOTE_CACHE_CONNECT_TIMEOUT)
-        .timeout(REMOTE_CACHE_TIMEOUT)
         .resolve_to_addrs(&key.domain, &key.addrs)
         .build()
         .map_err(|e| {
@@ -1694,12 +1739,17 @@ async fn send_redirected_artifact_hop(
         }
     };
 
-    request.send().await.map_err(|error| {
-        RemoteCacheRequestError::from_send("remote cache download failed", &error.without_url())
-    })
+    request
+        .header(ACCEPT_ENCODING, STORED_ENCODING)
+        .send()
+        .await
+        .map_err(|error| {
+            RemoteCacheRequestError::from_send("remote cache download failed", &error.without_url())
+        })
 }
 
-/// One upload attempt's request, reading the artifact from its start.
+/// One upload attempt's request, reading the artifact from its start, and
+/// how its body moves.
 fn upload_request(
     client: &Client,
     url: &reqwest::Url,
@@ -1708,7 +1758,7 @@ fn upload_request(
     artifact_len: u64,
     digests: &ArtifactDigests,
     duration_ms: u64,
-) -> Result<reqwest::RequestBuilder, RemoteCacheRequestError> {
+) -> Result<(reqwest::RequestBuilder, Arc<UploadProgress>), RemoteCacheRequestError> {
     let mut body_file = artifact.try_clone().map_err(|error| {
         RemoteCacheRequestError::Message(format!(
             "failed to retain remote cache artifact for upload: {error}"
@@ -1719,9 +1769,24 @@ fn upload_request(
             "failed to rewind remote cache artifact for upload: {error}"
         ))
     })?;
+    let progress = UploadProgress::new(artifact_len);
+    let moved = Arc::clone(&progress);
+    let body = futures::StreamExt::inspect(
+        tokio_util::io::ReaderStream::with_capacity(
+            tokio::fs::File::from_std(body_file),
+            UPLOAD_READ_BYTES,
+        ),
+        move |chunk| {
+            if let Ok(chunk) = chunk {
+                moved.moved(chunk.len());
+            }
+        },
+    );
     let mut request = client
         .put(url.clone())
         .bearer_auth(bearer)
+        // Vercel's cache refuses an upload without it (HTTP 415).
+        .header(CONTENT_TYPE, "application/octet-stream")
         .header(CONTENT_LENGTH, artifact_len.to_string())
         .header(ARTIFACT_DURATION_HEADER, duration_ms.to_string())
         .header(ARTIFACT_SHA_HEADER, digests.sha256_hex.as_str())
@@ -1737,16 +1802,85 @@ fn upload_request(
                 "0"
             },
         )
-        .body(Body::wrap_stream(
-            tokio_util::io::ReaderStream::with_capacity(
-                tokio::fs::File::from_std(body_file),
-                UPLOAD_READ_BYTES,
-            ),
-        ));
+        .body(Body::wrap_stream(body));
     if let Some(tag) = digests.hmac_tag.as_deref() {
         request = request.header(ARTIFACT_TAG_HEADER, tag);
     }
-    Ok(request)
+    Ok((request, progress))
+}
+
+/// When an upload's body last handed bytes to its connection, and whether it
+/// has handed over all of them, for [`until_stalled`].
+struct UploadProgress {
+    started: tokio::time::Instant,
+    last_moved_ms: AtomicU64,
+    sent: AtomicU64,
+    len: u64,
+}
+
+impl UploadProgress {
+    fn new(len: u64) -> Arc<Self> {
+        Arc::new(Self {
+            started: tokio::time::Instant::now(),
+            last_moved_ms: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
+            len,
+        })
+    }
+
+    fn moved(&self, bytes: usize) {
+        self.sent.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.last_moved_ms.store(
+            u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn quiet_for(&self) -> Duration {
+        self.started.elapsed().saturating_sub(Duration::from_millis(
+            self.last_moved_ms.load(Ordering::Relaxed),
+        ))
+    }
+
+    fn body_sent(&self) -> bool {
+        self.sent.load(Ordering::Relaxed) >= self.len
+    }
+}
+
+/// Runs an upload's request until it answers, or until its body stops moving
+/// for `idle`; None when it stalled. The operating system may still be
+/// sending up to [`UPLOAD_BYTES_IN_FLIGHT`] once the body is all handed over,
+/// so the server then gets as long as those bytes take at the slowest uplink,
+/// on top of `idle`, to receive them and answer.
+async fn until_stalled<T>(
+    progress: &UploadProgress,
+    idle: Duration,
+    request: impl Future<Output = T>,
+) -> Option<T> {
+    let draining = idle + in_flight_drain(progress.len);
+    tokio::pin!(request);
+    loop {
+        let allowed = if progress.body_sent() { draining } else { idle };
+        let quiet = progress.quiet_for();
+        if quiet >= allowed {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            answered = &mut request => return Some(answered),
+            () = tokio::time::sleep(allowed - quiet) => {}
+        }
+    }
+}
+
+/// How long the part of an upload of `len` bytes the operating system may
+/// still hold takes to leave at the slowest uplink allowed for.
+fn in_flight_drain(len: u64) -> Duration {
+    Duration::from_millis(len.min(UPLOAD_BYTES_IN_FLIGHT) * 1000 / SLOWEST_UPLINK_BYTES_PER_SECOND)
+}
+
+fn no_answer(context: &str, idle: Duration) -> RemoteCacheRequestError {
+    RemoteCacheRequestError::Unreachable(format!("{context}: no answer for {}", format_wait(idle)))
 }
 
 /// Where a lookup's redirect leads: its location, resolved against the
@@ -1826,8 +1960,16 @@ static REMOTE_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .expect("the remote cache runtime builds")
 });
 
+// None of the clients has a whole-request timeout: a healthy transfer of a
+// large artifact takes minutes on a slow link. Each request instead gives up
+// once it goes `idle_timeout` without an answer or without moving a byte.
 static LOOKUP_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(build_lookup_client);
 static HTTP_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(build_http_client);
+
+/// Asks for an artifact as it was stored. It's already gzip-compressed, and a
+/// server that compresses it again for the transfer, as Vercel's does, spends
+/// time on both ends and drops the Content-Length the size check reads first.
+const STORED_ENCODING: &str = "identity";
 
 /// The client for lookups, which leaves redirects to
 /// `fetch_redirected_artifact`, so the token never follows one.
@@ -1835,7 +1977,6 @@ fn build_lookup_client() -> Result<Client, String> {
     lpm_http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(REMOTE_CACHE_CONNECT_TIMEOUT)
-        .timeout(REMOTE_CACHE_TIMEOUT)
         .build()
         .map_err(|e| format!("failed to initialize remote cache HTTP client: {e}"))
 }
@@ -1845,7 +1986,6 @@ fn build_http_client() -> Result<Client, String> {
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
         .connect_timeout(REMOTE_CACHE_CONNECT_TIMEOUT)
-        .timeout(REMOTE_CACHE_TIMEOUT)
         .build()
         .map_err(|e| format!("failed to initialize remote cache HTTP client: {e}"))
 }
@@ -2141,6 +2281,7 @@ async fn copy_response_to_temp(
     temp: &mut tempfile::NamedTempFile,
     signature_key: Option<&str>,
     max_artifact_bytes: u64,
+    idle: Duration,
 ) -> Result<ArtifactDigests, String> {
     use tokio::io::AsyncWriteExt as _;
 
@@ -2154,12 +2295,21 @@ async fn copy_response_to_temp(
         .map_err(|e| format!("failed to open remote cache artifact handle: {e}"))?;
     let mut writer = tokio::io::BufWriter::with_capacity(UPLOAD_READ_BYTES, async_file);
 
-    while let Some(buffer) = response.chunk().await.map_err(|error| {
-        format!(
-            "failed to read remote cache artifact: {}",
-            error.without_url()
-        )
-    })? {
+    while let Some(buffer) = tokio::time::timeout(idle, response.chunk())
+        .await
+        .map_err(|_| {
+            format!(
+                "remote cache download stalled: nothing arrived for {}; treating it as a miss",
+                format_wait(idle)
+            )
+        })?
+        .map_err(|error| {
+            format!(
+                "failed to read remote cache artifact: {}",
+                error.without_url()
+            )
+        })?
+    {
         let read = buffer.len();
         total = total.saturating_add(read as u64);
         if total > max_artifact_bytes {
@@ -2495,9 +2645,12 @@ mod tests {
         body.extend_from_slice(suffix);
         let chunks = body.chunks(16 * 1024).map(<[u8]>::to_vec).collect();
 
-        let decoded = read_remote_status_body(chunked_status_response(chunks).await)
-            .await
-            .unwrap();
+        let decoded = read_remote_status_body(
+            chunked_status_response(chunks).await,
+            REMOTE_CACHE_IDLE_TIMEOUT,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(decoded["padding"].as_str().unwrap().len(), padding);
     }
@@ -2506,9 +2659,12 @@ mod tests {
     async fn remote_status_body_rejects_a_chunk_that_crosses_the_size_limit() {
         let chunks = vec![b"{".to_vec(), vec![b'x'; MAX_REMOTE_STATUS_BYTES as usize]];
 
-        let error = read_remote_status_body(chunked_status_response(chunks).await)
-            .await
-            .unwrap_err();
+        let error = read_remote_status_body(
+            chunked_status_response(chunks).await,
+            REMOTE_CACHE_IDLE_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
 
         assert!(error.contains("exceeds"), "{error}");
     }
@@ -2731,7 +2887,7 @@ mod tests {
             .mount(&server)
             .await;
         let response = reqwest::get(server.uri()).await.unwrap();
-        read_limit_reached(response).await
+        read_limit_reached(response, REMOTE_CACHE_IDLE_TIMEOUT).await
     }
 
     #[tokio::test]
@@ -2835,6 +2991,7 @@ mod tests {
             read_only: false,
             env_policy: lpm_runner::lpm_json::RemoteCacheEnvConfig::default(),
             max_artifact_bytes,
+            idle_timeout: REMOTE_CACHE_IDLE_TIMEOUT,
             limits: Arc::new(RequestLimits::default()),
         }
     }
@@ -2948,6 +3105,283 @@ mod tests {
             ),
             Ok(_) => panic!("an artifact past the cap was restored"),
         }
+    }
+
+    fn idle_after(client: RemoteCacheClient, idle: Duration) -> RemoteCacheClient {
+        RemoteCacheClient {
+            idle_timeout: idle,
+            ..client
+        }
+    }
+
+    fn read_request_head(stream: &mut std::net::TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+            head.push(byte[0]);
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    fn request_content_length(head: &str) -> usize {
+        head.lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().ok())?
+            })
+            .unwrap_or(0)
+    }
+
+    /// A cache server that reads each upload's body `piece` bytes at a time,
+    /// `pause` apart, then accepts it.
+    fn slow_reading_upload_server(piece: usize, pause: Duration) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let head = read_request_head(&mut stream);
+                let mut left = request_content_length(&head);
+                let mut buffer = vec![0u8; piece];
+                while left > 0 {
+                    std::thread::sleep(pause);
+                    let mut read = 0;
+                    while read < piece.min(left) {
+                        match stream.read(&mut buffer[read..piece.min(left)]) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => read += n,
+                        }
+                    }
+                    left -= read;
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 202 Accepted\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"urls\":[]}",
+                );
+            }
+        });
+        url
+    }
+
+    /// A cache server that reads each request's head, then neither reads nor
+    /// answers anything more while the connection stays open.
+    fn silent_server() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                read_request_head(&mut stream);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(10));
+                    drop(stream);
+                });
+            }
+        });
+        url
+    }
+
+    /// A cache server that answers each lookup with an artifact of `chunks`
+    /// 64 KiB pieces of zeros, `pause` apart, going silent for good after
+    /// `stall_after` of them when given.
+    fn paced_artifact_server(chunks: usize, pause: Duration, stall_after: Option<usize>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let chunk = vec![0u8; 64 * 1024];
+        let sha = hex::encode(Sha256::digest(chunk.repeat(chunks)));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                read_request_head(&mut stream);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\n{ARTIFACT_SHA_HEADER}: {sha}\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+                );
+                if stream.write_all(head.as_bytes()).is_err() {
+                    continue;
+                }
+                for sent in 0..chunks {
+                    if stall_after == Some(sent) {
+                        std::thread::sleep(Duration::from_secs(10));
+                        break;
+                    }
+                    std::thread::sleep(pause);
+                    let piece =
+                        [format!("{:x}\r\n", chunk.len()).as_bytes(), &chunk, b"\r\n"].concat();
+                    if stream.write_all(&piece).is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+            }
+        });
+        url
+    }
+
+    fn artifact_of(bytes: u64) -> File {
+        let artifact = tempfile::tempfile().unwrap();
+        artifact.set_len(bytes).unwrap();
+        artifact
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_has_no_deadline_while_its_body_keeps_moving() {
+        let idle = Duration::from_secs(30);
+        let progress = UploadProgress::new(10 * MIB);
+        let moving = Arc::clone(&progress);
+        let started = tokio::time::Instant::now();
+
+        let answered = until_stalled(&progress, idle, async move {
+            for _ in 0..9 {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                moving.moved(MIB as usize);
+            }
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            "answered"
+        })
+        .await;
+
+        assert_eq!(answered, Some("answered"));
+        assert_eq!(started.elapsed(), Duration::from_secs(205));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_whose_body_stops_moving_is_given_up_after_the_idle_timeout() {
+        let idle = Duration::from_secs(30);
+        let progress = UploadProgress::new(10 * MIB);
+        progress.moved(MIB as usize);
+        let started = tokio::time::Instant::now();
+
+        let answered = until_stalled(&progress, idle, std::future::pending::<()>()).await;
+
+        assert_eq!(answered, None);
+        assert_eq!(started.elapsed(), idle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sent_upload_waits_for_the_bytes_the_os_still_holds_to_drain() {
+        let idle = Duration::from_secs(30);
+        let drain = in_flight_drain(64 * MIB);
+        assert_eq!(drain, Duration::from_secs(32), "4 MiB at 1 Mbit/s");
+        assert_eq!(in_flight_drain(64 * 1024), Duration::from_millis(500));
+
+        let sent = UploadProgress::new(64 * MIB);
+        sent.moved(64 * MIB as usize);
+        let answered = until_stalled(&sent, idle, async {
+            tokio::time::sleep(idle + drain - Duration::from_secs(1)).await;
+            "answered"
+        })
+        .await;
+        assert_eq!(answered, Some("answered"));
+
+        let unanswered = UploadProgress::new(64 * MIB);
+        unanswered.moved(64 * MIB as usize);
+        let started = tokio::time::Instant::now();
+        let answered = until_stalled(&unanswered, idle, std::future::pending::<()>()).await;
+        assert_eq!(answered, None);
+        assert_eq!(started.elapsed(), idle + drain);
+    }
+
+    #[tokio::test]
+    async fn an_upload_slower_than_the_idle_timeout_overall_still_finishes() {
+        let idle = Duration::from_millis(250);
+        let url = slow_reading_upload_server(MIB as usize, Duration::from_millis(60));
+        let client = idle_after(test_client(&format!("{url}/v8"), 64 * MIB), idle);
+        let artifact = artifact_of(16 * MIB);
+        let started = Instant::now();
+
+        let uploaded = client
+            .upload_artifact(&"a".repeat(64), &artifact, 16 * MIB, &test_digests(), 10)
+            .await;
+
+        assert_eq!(uploaded, Ok(()));
+        assert!(started.elapsed() > 2 * idle, "{:?}", started.elapsed());
+        assert!(!client.limits.uploads_refused());
+    }
+
+    #[tokio::test]
+    async fn an_upload_the_server_stops_reading_stops_uploads_after_the_idle_timeout() {
+        let idle = Duration::from_millis(300);
+        let client = idle_after(
+            test_client(&format!("{}/v8", silent_server()), 128 * MIB),
+            idle,
+        );
+        let artifact = artifact_of(64 * MIB);
+        let started = Instant::now();
+
+        let uploaded = client
+            .upload_artifact(&"a".repeat(64), &artifact, 64 * MIB, &test_digests(), 10)
+            .await;
+
+        let message = uploaded.expect_err("a stalled upload is reported");
+        assert!(
+            message.starts_with("remote cache upload stalled: nothing moved for 1 second"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("skipping remote cache uploads for the rest of this run"),
+            "{message}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(client.limits.uploads_refused() && !client.limits.lookups_refused());
+    }
+
+    #[tokio::test]
+    async fn a_download_slower_than_the_idle_timeout_overall_still_restores() {
+        let idle = Duration::from_millis(250);
+        let url = paced_artifact_server(20, Duration::from_millis(50), None);
+        let client = idle_after(test_client(&format!("{url}/v8"), MIB * 4), idle);
+        let started = Instant::now();
+
+        let restored = client.clone().fetch_verified_artifact("a".repeat(64)).await;
+
+        assert!(matches!(restored, Ok(Some(_))), "{:?}", restored.err());
+        assert!(started.elapsed() > 2 * idle, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_download_that_stops_arriving_is_a_miss_after_the_idle_timeout() {
+        let idle = Duration::from_millis(300);
+        let url = paced_artifact_server(20, Duration::ZERO, Some(2));
+        let client = idle_after(test_client(&format!("{url}/v8"), MIB * 4), idle);
+        let started = Instant::now();
+
+        let restored = client.clone().fetch_verified_artifact("a".repeat(64)).await;
+
+        assert_eq!(
+            restored.err().as_deref(),
+            Some(
+                "remote cache download stalled: nothing arrived for 1 second; treating it as a miss"
+            )
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(!client.limits.lookups_refused());
+    }
+
+    #[tokio::test]
+    async fn a_lookup_the_server_never_answers_stops_the_cache_after_the_idle_timeout() {
+        let idle = Duration::from_millis(300);
+        let client = idle_after(test_client(&format!("{}/v8", silent_server()), MIB), idle);
+        let started = Instant::now();
+
+        let restored = client.clone().fetch_verified_artifact("a".repeat(64)).await;
+
+        assert_eq!(
+            restored.err().as_deref(),
+            Some(
+                "remote cache lookup failed: no answer for 1 second; skipping the remote cache for the rest of this run"
+            )
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(client.limits.lookups_refused());
     }
 
     async fn upload_to(server: &wiremock::MockServer) -> (RemoteCacheClient, Result<(), String>) {
@@ -3396,6 +3830,80 @@ mod tests {
         assert_eq!(uploaded, Ok(()));
         assert!(!client.limits.uploads_paused());
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_upload_declares_its_artifact_as_an_octet_stream() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::header(
+                "content-type",
+                "application/octet-stream",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(202)
+                    .set_body_json(serde_json::json!({ "urls": [] })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Vercel's cache answers an upload without a Content-Type this way.
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(415).set_body_json(
+                serde_json::json!({ "error": { "message": "Unsupported Media Type" } }),
+            ))
+            .mount(&server)
+            .await;
+
+        let (client, uploaded) = upload_to(&server).await;
+
+        assert_eq!(uploaded, Ok(()));
+        assert!(!client.limits.uploads_refused());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_and_its_redirect_ask_for_the_artifact_as_stored() {
+        let server = wiremock::MockServer::start().await;
+        let artifact = b"gzip-compressed artifact bytes".to_vec();
+        let sha = hex::encode(Sha256::digest(&artifact));
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v8/artifacts/{}",
+                "a".repeat(64)
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("location", "/download/a")
+                    .insert_header(ARTIFACT_SHA_HEADER, sha.as_str()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/download/a"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(artifact))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = test_client(&format!("{}/v8", server.uri()), MIB);
+
+        let restored = client.clone().fetch_verified_artifact("a".repeat(64)).await;
+
+        assert!(matches!(restored, Ok(Some(_))));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(
+                request
+                    .headers
+                    .get("accept-encoding")
+                    .and_then(|value| value.to_str().ok()),
+                Some("identity"),
+                "{}",
+                request.url
+            );
+        }
     }
 
     #[tokio::test]
@@ -4013,7 +4521,9 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let err = match fetch_redirected_artifact(&lookup_url, &initial).await {
+        let err = match fetch_redirected_artifact(&lookup_url, &initial, REMOTE_CACHE_IDLE_TIMEOUT)
+            .await
+        {
             Ok(_) => panic!("second hop to metadata IP must fail"),
             Err(err) => err,
         };
